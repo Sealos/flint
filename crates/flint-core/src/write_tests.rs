@@ -116,9 +116,27 @@ fn reviewed() -> ReviewedEdit {
         stops: WorkloadStop::No,
         reviewed_spec: None,
         reviewed_metadata: None,
+        spec_change: SpecChange::Nothing,
         before: String::new(),
         after: String::new(),
     }
+}
+
+// covers #1073: an apply's review says whether it changes the pod template, only counts, or
+// nothing of the spec, so a rollout is followed only after a change that rolls out.
+#[test]
+fn the_spec_change_of_an_apply_is_read_from_the_live_object_and_its_dry_run() {
+    let live = json!({"metadata": {"labels": {"a": "1"}},
+        "spec": {"replicas": 2, "template": {"spec": {"containers": [{"image": "web:1"}]}}}});
+    let mut labelled = live.clone();
+    labelled["metadata"]["labels"]["a"] = json!("2");
+    assert_eq!(spec_change(&live, &labelled), SpecChange::Nothing);
+    let mut scaled = live.clone();
+    scaled["spec"]["replicas"] = json!(3);
+    assert_eq!(spec_change(&live, &scaled), SpecChange::Counts);
+    let mut image = live.clone();
+    image["spec"]["template"]["spec"]["containers"][0]["image"] = json!("web:2");
+    assert_eq!(spec_change(&live, &image), SpecChange::Template);
 }
 
 #[test]

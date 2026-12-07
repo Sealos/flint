@@ -883,6 +883,19 @@ impl ClusterManager {
                     .collect();
                 let _ = reply.send(identities);
             }
+            Request::ConnectionIdentityOf { cluster, reply } => {
+                let identity = self
+                    .cluster(&cluster)
+                    .map(|c| {
+                        c.summary(
+                            &self.contexts,
+                            self.unsettled(&cluster),
+                            self.paused(&cluster),
+                        )
+                    })
+                    .and_then(|c| c.connection_identity());
+                let _ = reply.send(identity);
+            }
             Request::OfferKeepWatching {
                 cluster,
                 shown,

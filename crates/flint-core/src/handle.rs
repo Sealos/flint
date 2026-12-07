@@ -346,6 +346,11 @@ pub(crate) enum Request {
     ConnectionIdentities {
         reply: oneshot::Sender<std::collections::BTreeMap<ClusterId, ConnectionIdentity>>,
     },
+    /// One context's connection, as `ConnectionIdentities` would give it.
+    ConnectionIdentityOf {
+        cluster: ClusterId,
+        reply: oneshot::Sender<Option<ConnectionIdentity>>,
+    },
     /// Makes the running set exactly these pins, or changes nothing if any does not hold.
     AdmitRunningSet {
         pins: Vec<ClusterPin>,
@@ -1059,6 +1064,21 @@ impl CoreHandle {
         let (reply, rx) = oneshot::channel();
         let _ = self.requests.push(Request::ConnectionIdentities { reply });
         async move { rx.await.unwrap_or_default() }
+    }
+
+    /// The connection of `cluster` a write could be asked for on now, as
+    /// [`Self::connection_identities`] gives it, built for that context alone. `None` if it has
+    /// none, or the core stopped.
+    pub fn connection_identity_of(
+        &self,
+        cluster: &str,
+    ) -> impl Future<Output = Option<ConnectionIdentity>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.requests.push(Request::ConnectionIdentityOf {
+            cluster: cluster.into(),
+            reply,
+        });
+        async move { rx.await.ok().flatten() }
     }
 
     /// Each cluster's keep-watching toggle. Empty if the core stopped.
