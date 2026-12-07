@@ -36,14 +36,15 @@ fn event(uid: &str, kind: &str, name: &str, reason: &str) -> serde_json::Value {
     })
 }
 
-/// Reads the recording until `done` holds.
+/// Reads the recording until `done` holds. On a timeout, says what the recording held.
 async fn until(
     core: &Core,
     id: RecordingId,
     what: &str,
     done: impl Fn(&Contents) -> bool,
 ) -> Contents {
-    tokio::time::timeout(WAIT, async {
+    let mut last = Contents::default();
+    let found = tokio::time::timeout(WAIT, async {
         loop {
             let contents = core
                 .handle
@@ -53,11 +54,23 @@ async fn until(
             if done(&contents) {
                 return contents;
             }
+            last = contents;
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+    .await;
+    found.unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for {what}; lines {:?}, events {:?}, samples {:?}, gaps {:?}",
+            texts(&last),
+            last.events
+                .iter()
+                .map(|e| (&e.object_kind, &e.object_name))
+                .collect::<Vec<_>>(),
+            last.samples,
+            last.gaps
+        )
+    })
 }
 
 fn texts(contents: &Contents) -> Vec<String> {
