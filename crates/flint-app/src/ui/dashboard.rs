@@ -24,6 +24,7 @@ use flint_core::telemetry::{
     UsageRead, WatchedKind,
 };
 use flint_core::thresholds::{ThresholdLevel, ThresholdMetric, Thresholds};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -1594,6 +1595,8 @@ impl Render for DashboardView {
                 &links,
                 theme,
             ))
+            // Registered so automation can scroll the overview to a section below the fold.
+            .test_support()
     }
 }
 
