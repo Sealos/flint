@@ -2,6 +2,10 @@
 //!
 //! Each read reports its own state. A read that fails replaces what it held, so a list that can no
 //! longer be read is never shown as if it were current.
+//!
+//! Each poll runs only while someone reads it ([`super::demand`]): it reads at once when the first
+//! reader comes, and when the last one goes it stops and forgets what it read, so a later reader
+//! waits for a fresh read rather than seeing old values as current.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,6 +17,7 @@ use kube::api::{Api, ListParams};
 use serde::de::DeserializeOwned;
 use tokio::sync::{Semaphore, watch};
 
+use super::demand::{SideDemand, SideNeed, unwanted, wanted};
 use super::feed::{PAGE_SIZE, failure_of, timed_out};
 use super::objects::MAX_OBJECTS_PER_KIND;
 use super::usage::{Bounded, read_pods};
@@ -134,6 +139,8 @@ pub(super) struct SideFeed {
     pub(super) target: Target,
     pub(super) timing: TelemetryTiming,
     pub(super) reads: watch::Sender<SideReads>,
+    /// Who reads what now.
+    pub(super) demand: watch::Receiver<SideDemand>,
 }
 
 impl SideFeed {
@@ -153,19 +160,36 @@ impl SideFeed {
             .await;
     }
 
-    pub(super) async fn run_pod_usage(self) {
+    pub(super) async fn run_pod_usage(mut self) {
+        let slot: fn(&mut SideReads) -> &mut UsageRead<PodKey, PodSample> =
+            |reads| &mut reads.pod_usage;
         loop {
+            wanted(&mut self.demand, SideNeed::PodUsage).await;
             let next = match read_pods(&self.client, &self.requests).await {
                 Bounded::Listed(result) => SideReads::pod_usage_of(&result),
                 Bounded::TooLarge => UsageRead::TooLarge,
             };
-            publish(&self.reads, |reads| &mut reads.pod_usage, next);
-            tokio::time::sleep(self.timing.metrics_every).await;
+            publish(&self.reads, slot, next);
+            self.rest(SideNeed::PodUsage, self.timing.metrics_every, slot)
+                .await;
+        }
+    }
+
+    /// Sleeps `every`, or until nobody wants `need`; then what `slot` held is forgotten.
+    async fn rest<T: Default + PartialEq>(
+        &mut self,
+        need: SideNeed,
+        every: std::time::Duration,
+        slot: fn(&mut SideReads) -> &mut T,
+    ) {
+        tokio::select! {
+            () = tokio::time::sleep(every) => {}
+            () = unwanted(&mut self.demand, need) => publish(&self.reads, slot, T::default()),
         }
     }
 
     async fn poll<K>(
-        self,
+        mut self,
         api: Api<K>,
         params: ListParams,
         trim: fn(&mut K),
@@ -173,10 +197,12 @@ impl SideFeed {
     ) where
         K: Clone + DeserializeOwned + std::fmt::Debug + PartialEq,
     {
+        let need = SideNeed::EventsAndClaims;
         loop {
+            wanted(&mut self.demand, need).await;
             let next = self.read(&api, params.clone(), trim).await;
             publish(&self.reads, slot, next);
-            tokio::time::sleep(self.timing.lists_every).await;
+            self.rest(need, self.timing.lists_every, slot).await;
         }
     }
 
@@ -246,6 +272,7 @@ fn publish<T: PartialEq>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use super::*;
@@ -282,8 +309,81 @@ mod tests {
                 ..TelemetryTiming::default()
             },
             reads,
+            demand: watch::channel(SideDemand::EVERYTHING).1,
         };
         (feed, seen)
+    }
+
+    /// A feed on a server that answers every list with one empty page, counting the requests, and
+    /// polling every few milliseconds while `demands` wants it.
+    #[allow(clippy::disallowed_methods)] // No cluster and no credentials: a stub transport.
+    fn counted_feed(
+        demands: &super::super::SideDemands,
+    ) -> (SideFeed, watch::Receiver<SideReads>, Arc<AtomicUsize>) {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&sent);
+        let service = tower::service_fn(move |_: http::Request<kube::client::Body>| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async {
+                let page = r#"{"apiVersion":"v1","kind":"EventList","metadata":{},"items":[]}"#;
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(page.as_bytes().to_vec()))
+                        .unwrap(),
+                )
+            }
+        });
+        let (reads, seen) = watch::channel(SideReads::default());
+        let feed = SideFeed {
+            client: Client::new(service, "default"),
+            limiter: Arc::new(Semaphore::new(1)),
+            requests: RequestGate::default(),
+            target: Target::default(),
+            timing: TelemetryTiming {
+                lists_every: Duration::from_millis(5),
+                ..TelemetryTiming::default()
+            },
+            reads,
+            demand: demands.follow("a"),
+        };
+        (feed, seen, sent)
+    }
+
+    #[tokio::test]
+    async fn events_are_polled_only_while_someone_reads_them() {
+        let demands = super::super::SideDemands::default();
+        let (feed, mut seen, sent) = counted_feed(&demands);
+        let poll = tokio::spawn(feed.run_warning_events());
+        let _usage_only = demands.want("a", SideNeed::PodUsage);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "nobody reads events");
+        assert_eq!(seen.borrow().warning_events, SideRead::Waiting);
+
+        let reader = demands.want("a", SideNeed::EventsAndClaims);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            seen.wait_for(|reads| reads.warning_events.current().is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(sent.load(Ordering::SeqCst) >= 1);
+
+        drop(reader);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            seen.wait_for(|reads| reads.warning_events == SideRead::Waiting),
+        )
+        .await
+        .expect("the last read is forgotten once nobody reads it")
+        .unwrap();
+        // A read already under way when the reader left may still land; none starts after it.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let stopped_at = sent.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(sent.load(Ordering::SeqCst), stopped_at, "polling stopped");
+        poll.abort();
     }
 
     #[tokio::test]

@@ -1225,6 +1225,17 @@ impl CoreHandle {
         self.telemetry.updates()
     }
 
+    /// Has `cluster`'s feed poll `need` while the result lives: Warning events and claims, or pod
+    /// usage, which a feed reads only while someone does. A feed that starts later polls it too.
+    /// Starts no feed and connects nothing. Never blocks.
+    pub fn want_side_reads(
+        &self,
+        cluster: &str,
+        need: crate::telemetry::SideNeed,
+    ) -> crate::telemetry::SideInterest {
+        self.telemetry.want_side_reads(cluster, need)
+    }
+
     /// Opens a live list of `kind` on `cluster`. While the subscription lives, the kind is
     /// watched whenever the cluster is active, in both watch modes. The first
     /// [`Subscription::changed`] resolves at once, or, for a kind watched with nobody reading it,
@@ -1327,6 +1338,9 @@ impl CoreHandle {
         OverviewInterest {
             id,
             requests: self.requests.clone(),
+            _counts: self
+                .telemetry
+                .want_side_reads(cluster, crate::telemetry::SideNeed::EventsAndClaims),
             bound: Some(BoundOverview {
                 cluster: cluster.to_owned(),
                 board: self.telemetry.clone(),
@@ -2761,6 +2775,8 @@ impl Drop for Subscription {
 pub struct OverviewInterest {
     id: u64,
     requests: crate::core_queue::CoreQueue<Request>,
+    /// Keeps the cluster's Warning events and claims polled while the overview shows.
+    _counts: crate::telemetry::SideInterest,
     /// Set by [`CoreHandle::open_overview_on`].
     bound: Option<BoundOverview>,
 }

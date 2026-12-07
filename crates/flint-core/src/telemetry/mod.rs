@@ -25,7 +25,8 @@
 //! after a failure, its categories are unknown in [`TelemetrySnapshot::counts`] and its problem
 //! kinds are in [`TelemetrySnapshot::unchecked`]. Warning events and pending claims are not
 //! watched: they are polled into [`SideReads`], each with its own state, and those two categories
-//! of the snapshot stay unknown.
+//! of the snapshot stay unknown. Those polls, and the one of pod usage, run only while a reader
+//! holds a [`SideInterest`] in them: alerting reads none of them.
 //!
 //! # Bounds
 //!
@@ -37,6 +38,7 @@
 mod board;
 mod capacity;
 mod checked;
+mod demand;
 mod external_secrets;
 mod feed;
 mod kept_discovery;
@@ -73,6 +75,8 @@ use crate::rollout::Rollout;
 pub(crate) use board::TelemetryBoard;
 pub use board::{ClusterTelemetry, FeedDiscovery, TelemetryUpdates};
 pub use capacity::{Allocatable, ClusterCapacity, Inventory, NodeCapacity, Reserved};
+pub(crate) use demand::{SideDemand, SideDemands};
+pub use demand::{SideInterest, SideNeed};
 use feed::KindFeed;
 pub(crate) use feed::NamespaceProblemLane;
 pub use kept_discovery::KeptCoverage;
@@ -492,7 +496,9 @@ pub struct Telemetry {
 impl Telemetry {
     /// Starts the feed of `cluster` on `client`, a read client. Must run inside a tokio runtime.
     /// Its metrics poll records into `trends`, the cluster's history, and leaves it as it is when
-    /// the feed stops. Every request goes through `requests`.
+    /// the feed stops. Every request goes through `requests`. Warning events, claims and pod usage
+    /// are polled only while `demand` wants them.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         cluster: Arc<str>,
         client: kube::Client,
@@ -501,6 +507,7 @@ impl Telemetry {
         timing: TelemetryTiming,
         requests: RequestGate,
         waits: ProblemWaits,
+        demand: watch::Receiver<SideDemand>,
     ) -> Self {
         let shared = Arc::new(Shared::new(waits));
         let first = Arc::new(TelemetrySnapshot::starting(
@@ -519,6 +526,7 @@ impl Telemetry {
             target: target.clone(),
             timing,
             reads: reads.clone(),
+            demand,
         };
         tasks.spawn(polls.clone().run_warning_events());
         tasks.spawn(polls.clone().run_pending_claims());
@@ -699,5 +707,6 @@ pub async fn start_for_tests(
         timing,
         RequestGate::default(),
         ProblemWaits::default(),
+        watch::channel(SideDemand::EVERYTHING).1,
     ))
 }

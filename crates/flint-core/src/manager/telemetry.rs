@@ -265,6 +265,7 @@ impl ClusterManager {
             timing,
             requests,
             waits,
+            self.telemetry.side_demand(id),
         );
         self.telemetry
             .publish(id, generation, pin, &mut feed, trends);

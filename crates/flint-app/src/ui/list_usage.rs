@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use flint_core::metrics::{Cpu, Memory, PodSample, Usage};
 use flint_core::settings::SavedColumnWidths;
-use flint_core::telemetry::{ClusterCapacity, ClusterTelemetry, PodIndex, PodKey, UsageRead};
+use flint_core::telemetry::{
+    ClusterCapacity, ClusterTelemetry, PodIndex, PodKey, SideNeed, UsageRead,
+};
 use flint_core::thresholds::{ThresholdMetric, Thresholds};
 use flint_core::{Column, ColumnRole, ColumnType, KindId, MetricsError, Row};
 
@@ -91,6 +93,14 @@ impl UsageSubject {
     /// The kinds whose detail pane shows usage: only pods and nodes so far.
     pub(in crate::ui) fn of_detail(kind: &KindId) -> Option<Self> {
         Self::of(kind).filter(|subject| !matches!(subject, Self::Workloads(_)))
+    }
+
+    /// The read the feed polls only while someone shows it. Node usage is always read.
+    pub(in crate::ui) fn need(&self) -> Option<SideNeed> {
+        match self {
+            Self::Pods | Self::Workloads(_) => Some(SideNeed::PodUsage),
+            Self::Nodes => None,
+        }
     }
 
     pub(in crate::ui) fn of(kind: &KindId) -> Option<Self> {

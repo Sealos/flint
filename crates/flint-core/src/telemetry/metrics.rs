@@ -217,6 +217,7 @@ mod tests {
             TelemetryTiming::default(),
             RequestGate::default(),
             crate::problems::ProblemWaits::default(),
+            tokio::sync::watch::channel(super::super::SideDemand::EVERYTHING).1,
         );
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -286,6 +287,7 @@ mod tests {
             TelemetryTiming::default(),
             RequestGate::default(),
             crate::problems::ProblemWaits::default(),
+            tokio::sync::watch::channel(super::super::SideDemand::EVERYTHING).1,
         );
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
