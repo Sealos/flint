@@ -221,6 +221,30 @@ pub(crate) async fn run(
     capture.end().await
 }
 
+/// `batch` in parts of at most [`SUBMIT_BYTES`] of lines each, in order. The first part has the
+/// events and samples.
+pub(super) fn split(mut batch: Batch) -> Vec<Batch> {
+    let mut parts = Vec::new();
+    let mut part = Vec::new();
+    let mut bytes = 0;
+    for line in std::mem::take(&mut batch.lines) {
+        let size = row_bytes(&line);
+        if !part.is_empty() && bytes + size > SUBMIT_BYTES {
+            let lines = std::mem::take(&mut part);
+            parts.push(Batch {
+                lines,
+                ..std::mem::take(&mut batch)
+            });
+            bytes = 0;
+        }
+        bytes += size;
+        part.push(line);
+    }
+    batch.lines = part;
+    parts.push(batch);
+    parts
+}
+
 /// Ready once any of `logs` made progress.
 async fn ready(logs: &mut [Logs]) {
     std::future::poll_fn(|cx| {
@@ -277,24 +301,10 @@ pub(super) struct Pods {
 
 impl Capture {
     /// Queues `batch`, in parts the writer's queue can take.
-    fn submit(&self, mut batch: Batch) {
-        let mut part = Vec::new();
-        let mut bytes = 0;
-        for line in std::mem::take(&mut batch.lines) {
-            let size = row_bytes(&line);
-            if !part.is_empty() && bytes + size > SUBMIT_BYTES {
-                let lines = std::mem::take(&mut part);
-                self.send(Batch {
-                    lines,
-                    ..std::mem::take(&mut batch)
-                });
-                bytes = 0;
-            }
-            bytes += size;
-            part.push(line);
+    fn submit(&self, batch: Batch) {
+        for part in split(batch) {
+            self.send(part);
         }
-        batch.lines = part;
-        self.send(batch);
     }
 
     fn send(&self, batch: Batch) {

@@ -502,17 +502,48 @@ fn a_single_containers_lines_carry_its_name() {
     assert_eq!(stored(&mut store, id, rows), ["p/sidecar hello"]);
 }
 
-// A burst bigger than the writer's whole queue is queued in parts, so no valid line is lost to
-// batching.
+// A burst bigger than the writer's whole queue goes in parts it can take, in order.
+#[test]
+fn a_burst_is_split_into_parts_the_writer_takes() {
+    let source = LogSource::new("p", "app");
+    let text = "x".repeat(40 * 1024);
+    let lines: Vec<LogRow> = (0..512)
+        .map(|i| source.row(i, text.clone(), false))
+        .collect();
+    let event = event_row(&event("1", "Pod", "p", 1), "Pod", "p", 1);
+
+    let parts = split(Batch {
+        lines,
+        events: vec![event],
+        ..Batch::default()
+    });
+
+    assert!(parts.len() > 4, "20 MiB of lines is more than one part");
+    for part in &parts {
+        let bytes: usize = part.lines.iter().map(row_bytes).sum();
+        assert!(bytes <= SUBMIT_BYTES);
+    }
+    let at: Vec<i64> = parts
+        .iter()
+        .flat_map(|p| p.lines.iter().map(|l| l.at_ms))
+        .collect();
+    assert_eq!(at, (0..512).collect::<Vec<_>>(), "every line, in order");
+    assert_eq!(parts[0].events.len(), 1);
+    assert!(parts[1..].iter().all(|p| p.events.is_empty()));
+}
+
+// A backlog as big as the most a paused recording holds is stored whole.
 #[tokio::test]
-async fn a_burst_of_long_lines_is_stored_in_parts() {
+async fn the_largest_backlog_is_stored_whole() {
     let dir = tempfile::tempdir().unwrap();
     let answer = Arc::new(Mutex::new(Ok(())));
     let capture = capture(dir.path(), &answer).await;
     let source = LogSource::new("p", "app");
     let text = "x".repeat(40 * 1024);
-    let lines: Vec<LogRow> = (0..512)
-        .map(|i| source.row(i, text.clone(), false))
+    let count = HELD_BYTES / row_bytes(&source.row(0, text.clone(), false));
+    let source = LogSource::new("p", "app");
+    let lines: Vec<LogRow> = (0..count)
+        .map(|i| source.row(now_ms() + i as i64, text.clone(), false))
         .collect();
 
     capture.submit(Batch {
@@ -529,8 +560,7 @@ async fn a_burst_of_long_lines_is_stored_in_parts() {
     let stored = store
         .contents(capture.id, i64::MIN, i64::MAX, 1000)
         .unwrap();
-    assert_eq!(stored.lines.len(), 512);
-    assert!(stored.lines.iter().all(|l| l.text.len() == text.len()));
+    assert_eq!(stored.lines.len(), count);
 }
 
 fn in_series(count: i32, second: i64) -> Event {
