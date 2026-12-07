@@ -565,6 +565,14 @@ async fn a_section_another_cluster_serves_is_remembered(cx: &mut TestAppContext)
 
     discover(cx, &t, "kind-alpha", Some(without_widgets()), None);
     assert_eq!(sections_of_alpha(cx, &t), ["Network", "example.com"]);
+    let mut partial = without_widgets();
+    partial.incomplete_groups = vec!["example.com".into()];
+    discover(cx, &t, "kind-beta", Some(partial), None);
+    assert_eq!(
+        sections_of_alpha(cx, &t),
+        ["Network", "example.com"],
+        "the other cluster could not tell"
+    );
     discover(cx, &t, "kind-beta", Some(without_widgets()), None);
     assert_eq!(sections_of_alpha(cx, &t), ["Network"]);
 }

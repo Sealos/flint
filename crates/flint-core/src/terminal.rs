@@ -11,9 +11,11 @@
 //! The history above the screen is capped twice: at [`SCROLLBACK_LINES`] (10,000) lines, and at
 //! [`SCROLLBACK_BYTES`] (32 MiB) of cells. A line's cost grows with the width, so a terminal wider
 //! than about 139 columns keeps fewer lines (about 5,600 at 250 columns). Resizing applies the
-//! limit of the new width, and lines dropped by it do not come back. The budget counts the cells
-//! themselves, not what a few of them allocate besides (combining marks, hyperlinks), and the
-//! grid may hold up to 1,000 rows more than it shows or keeps, as spare.
+//! limit of the new width (after wrapped lines have joined, when widening), and lines dropped by
+//! it do not come back. Resized rows are rebuilt to their width, on leaving the alternate screen
+//! if the resize happened there. The budget counts the cells in use, so the memory held can be
+//! somewhat more: some cells allocate besides (combining marks, hyperlinks), and the grid may
+//! keep up to 1,000 spare rows.
 //!
 //! Colors are left as the terminal reports them ([`Color`]): named and indexed colors are mapped
 //! to the theme by the front end, except where the remote program redefined them (OSC 4), which
@@ -22,7 +24,7 @@
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Row, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Cell as GridCell;
@@ -467,6 +469,8 @@ pub struct TerminalModel {
     size: TerminalSize,
     title: Option<String>,
     bells: u64,
+    /// The width changed and [`Self::compact_rows`] has not run since.
+    compact_due: bool,
 }
 
 impl TerminalModel {
@@ -481,6 +485,7 @@ impl TerminalModel {
             size,
             title: None,
             bells: 0,
+            compact_due: false,
         }
     }
 
@@ -500,6 +505,7 @@ impl TerminalModel {
         let parser = &mut self.parser;
         self.osc_limiter
             .filter(bytes, |run| parser.advance(&mut term, run));
+        self.compact_rows();
         self.take_events()
     }
 
@@ -517,6 +523,7 @@ impl TerminalModel {
             return Vec::new();
         }
         self.parser.stop_sync(&mut MarkLimitedTerm(&mut self.term));
+        self.compact_rows();
         self.take_events()
     }
 
@@ -541,13 +548,45 @@ impl TerminalModel {
     pub fn resize(&mut self, size: TerminalSize) {
         let size = size.normalized();
         if size != self.size {
-            // Before the grid is rewrapped: a wider one is never built with more lines than it
-            // may keep, and a narrower one has room for the lines that wrapping adds.
-            if history_limit(size.cols) != history_limit(self.size.cols) {
-                self.term.set_options(config(size.cols));
-            }
+            let (old, new) = (history_limit(self.size.cols), history_limit(size.cols));
+            self.compact_due |= size.cols != self.size.cols;
             self.size = size;
+            // A narrower grid needs the room before it is rewrapped, for the lines that adds. A
+            // wider one joins lines first, so only what still does not fit is dropped.
+            if new > old {
+                self.apply_history_limit();
+            }
             self.term.resize(size);
+            if new < old {
+                self.apply_history_limit();
+            }
+            self.compact_rows();
+        }
+    }
+
+    fn apply_history_limit(&mut self) {
+        self.term.set_options(config(self.size.cols));
+        // That queues the title again. An ended session parses nothing more, so nothing else
+        // would take it.
+        self.take_events();
+    }
+
+    /// Rebuilds the rows after a width change: the grid grows a row's buffer by doubling it and
+    /// keeps it whole when narrowing, which could hold twice the scrollback budget. Waits while
+    /// the alternate screen is shown, when the history is out of reach.
+    fn compact_rows(&mut self) {
+        if !self.compact_due || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        self.compact_due = false;
+        let grid = self.term.grid_mut();
+        // The spare rows, which are out of reach too.
+        grid.truncate();
+        for line in -(grid.history_size() as i32)..grid.screen_lines() as i32 {
+            let row = &mut grid[Line(line)];
+            let cells = row[..].to_vec();
+            let occupied = cells.len();
+            *row = Row::from_vec(cells, occupied);
         }
     }
 
@@ -745,6 +784,35 @@ mod tests {
         assert_eq!(term.snapshot().history_lines, SCROLLBACK_LINES);
     }
 
+    // Lines that wrapped at the narrow width join at the wide one, and then fit its budget.
+    #[test]
+    fn widening_keeps_wrapped_output_that_still_fits() {
+        let mut term = model(80, 24);
+        for i in 0..2_000 {
+            term.advance(format!("{i:0>400}\r\n").as_bytes());
+        }
+        assert!(term.snapshot().history_lines > history_limit(500));
+        term.resize(TerminalSize::new(500, 24));
+        let lines = term.snapshot().history_lines;
+        assert!((1_900..=2_000).contains(&lines), "{lines}");
+        term.scroll(i32::MAX / 2);
+        assert_eq!(term.snapshot().row_text(0), format!("{:0>400}", 0));
+    }
+
+    #[test]
+    fn rows_rebuilt_after_a_resize_keep_their_text_and_take_more() {
+        let mut term = model(80, 3);
+        term.advance(b"one\r\ntwo\r\nthree\r\nfour");
+        term.resize(TerminalSize::new(100, 3));
+        term.advance(b"\x1b[?1049h");
+        term.resize(TerminalSize::new(60, 3));
+        term.advance(b"\x1b[?1049l");
+        term.advance(b"\r\nfive");
+        assert_eq!(term.snapshot().text(), "three\nfour\nfive");
+        term.scroll(2);
+        assert_eq!(term.snapshot().text(), "one\ntwo\nthree");
+    }
+
     // The program on the alternate screen (an editor, a pager) is resized; the primary screen's
     // history behind it follows the budget too.
     #[test]
@@ -757,13 +825,15 @@ mod tests {
         assert_eq!(term.snapshot().history_lines, history_limit(500));
     }
 
-    // Changing the limit makes the terminal repeat its title; it stays as it was.
+    // Changing the limit makes the terminal repeat its title; it stays as it was, and the
+    // repeats do not pile up on a terminal that gets no more output.
     #[test]
     fn a_resize_keeps_the_title() {
         let mut term = model(80, 24);
         term.advance(b"\x1b]0;shell\x07");
         term.resize(TerminalSize::new(500, 24));
-        term.advance(b"x");
+        term.resize(TerminalSize::new(400, 24));
+        assert!(term.events.0.lock().unwrap().is_empty());
         assert_eq!(term.snapshot().title.as_deref(), Some("shell"));
     }
 

@@ -342,17 +342,18 @@ impl NavPanel {
     /// Forgets the toggles of sections that are gone (a CRD group uninstalled), going by what
     /// is `known` of every listed cluster. A cluster's toggles are pruned only once its own
     /// discovery arrived whole: nothing goes while it is loading, failed or partial. A section
-    /// another cluster still serves stays, since a set keeps every member's sections under one
-    /// name; for the same reason nothing goes while a set is open.
+    /// another cluster still serves, or could not vouch for, stays, since a set keeps every
+    /// member's sections under one name; for the same reason nothing goes while a set is open.
     pub(in crate::ui) fn retain_sections(&mut self, known: &HashMap<&str, &Discovered>) {
         if self.set.is_some() {
             return;
         }
-        let serves = |found: &Discovered, title: &str| {
-            found
-                .discovery
-                .as_ref()
-                .is_some_and(|d| d.navigation.sections.iter().any(|s| s.title == title))
+        // An API group's section is titled by the group's name.
+        let may_serve = |found: &Discovered, title: &str| {
+            found.discovery.as_ref().is_some_and(|d| {
+                d.navigation.sections.iter().any(|s| s.title == title)
+                    || d.incomplete_groups.iter().any(|group| group == title)
+            })
         };
         for (cluster, collapsed) in &mut self.collapsed {
             let Some(own) = known.get(cluster.as_str()) else {
@@ -365,7 +366,7 @@ impl NavPanel {
                     .is_some_and(|d| d.incomplete_groups.is_empty());
             if whole {
                 collapsed.0.retain(|title, _| {
-                    serves(own, title) || known.values().any(|other| serves(other, title))
+                    may_serve(own, title) || known.values().any(|other| may_serve(other, title))
                 });
             }
         }
