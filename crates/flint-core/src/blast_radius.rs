@@ -34,6 +34,7 @@ use crate::api_error::{ApiError, ApiErrorKind};
 use crate::api_path;
 use crate::autoscaler_hold::{self, HoldState};
 use crate::cluster::ClusterError;
+use crate::paging::null_as_default;
 use crate::read::{KindId, KindInfo};
 use crate::write::{ResourceChange, WriteError, WriteTarget};
 use crate::write_actions::{
@@ -351,9 +352,7 @@ where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    Ok(Some(
-        Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default(),
-    ))
+    null_as_default(deserializer).map(Some)
 }
 
 /// The `kind` of an answer, and nothing else of it.
