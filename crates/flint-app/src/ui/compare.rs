@@ -7,6 +7,7 @@
 //! re-pointed cluster is not asked, and what a re-pointed one answered is dropped.
 //! The comparison itself is [`flint_core::compare`].
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use flint_core::compare::{
@@ -78,6 +79,8 @@ const REMOVED: &str = "no longer in kubeconfig";
 pub const CHANGED: &str = "its connection changed since this comparison opened; open it again";
 /// Why there is nothing to compare with.
 pub const NO_OTHER_CLUSTER: &str = "no other cluster is connected";
+/// Why there is nothing in the open set to compare with.
+pub const NO_OTHER_SET_MEMBER: &str = "no other member of this set is connected";
 
 /// A row's height.
 const ROW_HEIGHT: f32 = 24.;
@@ -245,6 +248,56 @@ fn is_connected(cluster: &ClusterSummary) -> bool {
     matches!(cluster.state, ConnectionState::Connected(_))
 }
 
+/// The clusters an object can be compared across: the open set's current members when comparing
+/// from inside a set, otherwise every cluster in kubeconfig.
+#[derive(Debug, Clone)]
+pub struct CompareCandidates<'a> {
+    pub clusters: Cow<'a, [ClusterSummary]>,
+    pub in_set: bool,
+}
+
+impl CompareCandidates<'_> {
+    /// The columns for an object on `origin`.
+    pub fn columns(&self, origin: &str) -> Vec<String> {
+        compare_clusters(origin, &self.clusters)
+    }
+
+    /// Whether an object on `origin` can be compared now: `Err` says why not.
+    pub fn can_compare(&self, origin: &str) -> Result<(), String> {
+        can_compare_in(origin, &self.clusters, self.in_set)
+    }
+
+    /// Whether a cluster other than `origin` could be compared with now.
+    pub fn has_other(&self, origin: &str) -> bool {
+        has_other_cluster(origin, &self.clusters)
+    }
+}
+
+/// Narrows `clusters` to `set_members` when a set is open and holds `origin`; otherwise keeps all.
+pub fn candidates<'a>(
+    origin: &str,
+    clusters: &'a [ClusterSummary],
+    set_members: Option<&[&str]>,
+) -> CompareCandidates<'a> {
+    if let Some(members) = set_members
+        && members.contains(&origin)
+    {
+        return CompareCandidates {
+            clusters: clusters
+                .iter()
+                .filter(|c| members.contains(&c.info.name.as_str()))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into(),
+            in_set: true,
+        };
+    }
+    CompareCandidates {
+        clusters: Cow::Borrowed(clusters),
+        in_set: false,
+    }
+}
+
 /// The columns for an object on `origin`: it first, then every other connected cluster, and the
 /// paused ones, which show why they were not read rather than disappear.
 pub fn compare_clusters(origin: &str, clusters: &[ClusterSummary]) -> Vec<String> {
@@ -258,8 +311,7 @@ pub fn compare_clusters(origin: &str, clusters: &[ClusterSummary]) -> Vec<String
         .collect()
 }
 
-/// Whether an object on `origin` can be compared now: `Err` says why not.
-pub fn can_compare(origin: &str, clusters: &[ClusterSummary]) -> Result<(), String> {
+fn can_compare_in(origin: &str, clusters: &[ClusterSummary], in_set: bool) -> Result<(), String> {
     if let Some(why) = held_back(origin, clusters) {
         return Err(format!("this cluster is {why}"));
     }
@@ -271,6 +323,8 @@ pub fn can_compare(origin: &str, clusters: &[ClusterSummary]) -> Result<(), Stri
     }
     if has_other_cluster(origin, clusters) {
         Ok(())
+    } else if in_set {
+        Err(NO_OTHER_SET_MEMBER.to_owned())
     } else {
         Err(NO_OTHER_CLUSTER.to_owned())
     }

@@ -702,7 +702,8 @@ impl Workspace {
             .add::<CompareObject>(
                 |_, _| true,
                 |ws, a, cx| {
-                    compare::can_compare(&a.cluster, ws.known_clusters(cx))
+                    ws.compare_candidates(&a.cluster, cx)
+                        .can_compare(&a.cluster)
                         .map_err(ActionError::rejected::<CompareObject>)
                 },
             )
@@ -1821,7 +1822,7 @@ impl Workspace {
     pub(in crate::ui) fn compare_check(&self, cx: &App) -> Result<(), String> {
         let detail = self.detail_view().ok_or("no object is selected")?;
         let origin = &detail.read(cx).object().cluster;
-        compare::can_compare(origin, &self.model.read(cx).clusters)
+        self.compare_candidates(origin, cx).can_compare(origin)
     }
 
     /// Opens (or shows) the selected object's compare tab, focused. Strictly read-only.
@@ -1844,7 +1845,10 @@ impl Workspace {
 
     /// Opens (or shows) the compare tab of the exact object a row's menu was opened on.
     fn compare_object(&mut self, a: &CompareObject, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(why) = compare::can_compare(&a.cluster, self.known_clusters(cx)) {
+        if let Err(why) = self
+            .compare_candidates(&a.cluster, cx)
+            .can_compare(&a.cluster)
+        {
             self.refuse(compare::refused(&why), cx);
             return;
         }
@@ -1858,7 +1862,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let clusters = compare::compare_clusters(&origin, self.known_clusters(cx));
+        let clusters = self.compare_candidates(&origin, cx).columns(&origin);
         let key = TabKey::Compare(origin.clone(), target.clone());
         let tab_cluster = self.tab_cluster(&key, cx);
         let model = self.model.clone();
@@ -1880,9 +1884,22 @@ impl Workspace {
         }
     }
 
-    /// Every cluster in kubeconfig, as last reported.
-    pub(in crate::ui) fn known_clusters<'a>(&self, cx: &'a App) -> &'a [ClusterSummary] {
-        &self.model.read(cx).clusters
+    /// The clusters an object on `origin` can be compared across: the open set's current members
+    /// when `origin` is a member of it, otherwise every cluster in kubeconfig.
+    pub(in crate::ui) fn compare_candidates<'a>(
+        &self,
+        origin: &str,
+        cx: &'a App,
+    ) -> compare::CompareCandidates<'a> {
+        let mut members = super::sets::sidebar_set_members(self.sets.running.as_ref());
+        // A member that just left must not widen its own comparison to clusters outside the set.
+        if let Some(members) = &mut members
+            && self.sets.has_member(Some(origin))
+            && !members.contains(&origin)
+        {
+            members.push(origin);
+        }
+        compare::candidates(origin, &self.model.read(cx).clusters, members.as_deref())
     }
 
     /// Opens the confirmation naming the context and its server; confirming unlocks it until

@@ -2,7 +2,7 @@
 
 use anyhow::{Context as _, Result};
 use flint_e2e::app::{App, AppOptions};
-use flint_e2e::fake_api::{FakeApiServer, Gvr};
+use flint_e2e::fake_api::{FakeApiServer, Gvr, Options, write_kubeconfigs};
 use http::Method;
 use serde_json::{Value, json};
 
@@ -92,5 +92,101 @@ fn compare_an_object_from_its_row_menu() -> Result<()> {
     assert!(two.a.writes().is_empty(), "{:?}", two.a.writes());
     assert!(two.b.writes().is_empty(), "{:?}", two.b.writes());
     app.quit()?;
+    Ok(())
+}
+
+fn set_row_id(state: &Value, cluster: &str, name: &str) -> Option<String> {
+    state["sets"]["open"]["list"]["rows"]
+        .as_array()?
+        .iter()
+        .find(|r| r["cells_by_column"]["Cluster"] == cluster && r["name"] == name)
+        .and_then(|r| r["id"].as_str())
+        .map(str::to_owned)
+}
+
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn compare_from_a_cluster_set_shows_only_its_members() -> Result<()> {
+    const C: &str = "kind-fake-c";
+    let two = TwoClusters::start()?;
+    let c = FakeApiServer::start_blocking(Options::default())?;
+    seed(&two.a, "blue");
+    seed(&two.b, "green");
+    seed(&c, "red");
+    let kubeconfig = two.kubeconfig();
+    write_kubeconfigs(
+        &kubeconfig,
+        &[
+            (&two.a, TwoClusters::A, None),
+            (&two.b, TwoClusters::B, None),
+            (&c, C, None),
+        ],
+    )?;
+
+    let app = App::launch(AppOptions::new(&kubeconfig))?;
+    connect(&app, C)?;
+    connect(&app, TwoClusters::B)?;
+    connect(&app, TwoClusters::A)?;
+
+    app.dispatch("cluster_sets::ToggleClusterPicking", Value::Null)?;
+    app.wait_for("/sets/picking", Equals(true.into()))?;
+    for cluster in [TwoClusters::A, TwoClusters::B] {
+        app.mark_selected(cluster);
+        app.dispatch(
+            "cluster_sets::TogglePickedCluster",
+            json!({ "cluster": cluster }),
+        )?;
+    }
+    app.wait_for(
+        "/sets/picked",
+        Equals(json!([TwoClusters::A, TwoClusters::B])),
+    )?;
+    app.dispatch("cluster_sets::OpenPickedClusters", Value::Null)?;
+    app.wait_for("/sets/open", Exists(true))?;
+
+    app.open_view("configmaps")?;
+    app.wait_for("/sets/open/list/kind", Equals("configmaps".into()))?;
+    let row = until(
+        "a's configmap row in the set",
+        || {
+            app.state()
+                .ok()
+                .and_then(|state| set_row_id(&state, TwoClusters::A, NAME))
+        },
+        Option::is_some,
+    )?
+    .context("a's configmap row")?;
+    assert_eq!(sidebar(&app.state()?, C)["connection"], "connected");
+
+    let c_reads = reads(&c);
+    app.right_click(&row)?;
+    app.wait_for(
+        "/menu/entries",
+        Any(json!({"label": "Compare Across Clusters", "enabled": true})),
+    )?;
+    app.press_key("down")?;
+    app.press_key("enter")?;
+
+    let state = wait_compare(&app, json!({"verdict": "1 field differs."}))?;
+    let compare = state["dock"]["tabs"]
+        .as_array()
+        .and_then(|tabs| tabs.iter().find(|t| t["kind"] == "compare"))
+        .map(|t| &t["compare"])
+        .context("the compare tab")?;
+    let sides = compare["sides"].as_array().context("the compare sides")?;
+    assert_eq!(sides.len(), 2, "{sides:?}");
+    assert_eq!(sides[0]["name"], TwoClusters::A);
+    assert_eq!(sides[1]["name"], TwoClusters::B);
+    assert_eq!(compare["rows"], json!(["data.mode: blue, green"]));
+
+    app.quit()?;
+    assert_eq!(
+        reads(&c),
+        c_reads,
+        "the cluster outside the set was not read"
+    );
+    assert!(two.a.writes().is_empty(), "{:?}", two.a.writes());
+    assert!(two.b.writes().is_empty(), "{:?}", two.b.writes());
+    assert!(c.writes().is_empty(), "{:?}", c.writes());
     Ok(())
 }

@@ -4100,3 +4100,111 @@ async fn home_lists_the_saved_sets(cx: &mut TestAppContext) {
     )
     .await;
 }
+
+// Inside a cluster set, Compare offers only its current members, never a connected cluster
+// outside the set, and names the set when no other member is connected.
+#[gpui_kit::test]
+async fn compare_in_a_set_offers_only_its_current_members(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, servers| {
+        let path = dir.join("kubeconfig");
+        let contexts = [
+            ("kind-alpha", servers.silent.as_str()),
+            ("kind-beta", servers.silent.as_str()),
+            ("kind-gamma", servers.silent.as_str()),
+        ];
+        std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
+        vec![path]
+    })
+    .await;
+    connect(cx, &t, "kind-alpha");
+    connect(cx, &t, "kind-beta");
+    connect(cx, &t, "kind-gamma");
+    open_both(cx, &t).await;
+    select_row(cx, &t, "kind-beta");
+
+    t.workspace.read_with(cx, |ws, cx| {
+        assert_eq!(ws.compare_check(cx), Ok(()));
+        assert_eq!(
+            ws.compare_candidates("kind-beta", cx).columns("kind-beta"),
+            ["kind-beta", "kind-alpha"]
+        );
+        let entry = crate::ui::row_menu::row_actions(ws, cx)
+            .expect("the row menu")
+            .compare
+            .expect("Compare is offered");
+        assert_eq!(entry.can, Ok(()));
+    });
+
+    t.dispatch(cx, "compare::OpenCompare", Value::Null).unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace
+            .read(cx)
+            .dock
+            .read(cx)
+            .active_compare()
+            .is_some_and(|view| !view.read(cx).model().headers.is_empty())
+    })
+    .await;
+    let headers: Vec<String> = t.workspace.read_with(cx, |ws, cx| {
+        ws.dock
+            .read(cx)
+            .active_compare()
+            .expect("the compare tab")
+            .read(cx)
+            .model()
+            .headers
+            .iter()
+            .map(|h| h.name.clone())
+            .collect()
+    });
+    assert_eq!(headers, ["kind-beta", "kind-alpha"]);
+
+    // Once the other member leaves, the connected cluster outside the set is still not offered.
+    t.workspace.update(cx, |ws, cx| {
+        ws.discard_member("kind-alpha", "kind-alpha changed".into(), cx);
+    });
+    cx.run_until_parked();
+    t.workspace.read_with(cx, |ws, cx| {
+        assert_eq!(
+            ws.compare_check(cx).unwrap_err(),
+            crate::ui::compare::NO_OTHER_SET_MEMBER
+        );
+        assert_eq!(
+            crate::ui::row_menu::row_actions(ws, cx)
+                .expect("the row menu")
+                .compare,
+            None
+        );
+        // Nor is it offered to the member that left.
+        assert_eq!(
+            ws.compare_candidates("kind-alpha", cx)
+                .columns("kind-alpha"),
+            ["kind-alpha", "kind-beta"]
+        );
+        // A cluster outside the set keeps its unfiltered candidates.
+        assert_eq!(
+            ws.compare_candidates("kind-gamma", cx)
+                .columns("kind-gamma"),
+            ["kind-gamma", "kind-alpha", "kind-beta"]
+        );
+    });
+    assert!(t.dispatch(cx, "compare::OpenCompare", Value::Null).is_err());
+    let refused = t
+        .dispatch(
+            cx,
+            "compare::CompareObject",
+            json!({
+                "cluster": "kind-beta",
+                "kind": "pods",
+                "namespace": "default",
+                "name": "web",
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{refused:?}").contains(crate::ui::compare::NO_OTHER_SET_MEMBER),
+        "{refused:?}"
+    );
+}
