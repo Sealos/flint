@@ -7,6 +7,7 @@ use std::rc::Rc;
 use flint_core::{ClusterSummary, ConnectionIdentity};
 use gpui_kit::*;
 
+use super::cluster_tag::ClusterMark;
 use super::clusters::ClustersModel;
 
 /// What a notice says when an open confirmation closed because its connection changed.
@@ -31,7 +32,13 @@ pub(in crate::ui) struct ConnectionGuard {
     holds: Rc<dyn Fn(&App) -> bool>,
     /// The one connection it was opened on, if it is about one.
     opened: Option<ConnectionIdentity>,
+    /// What a confirmation shows of each cluster it is about, read as it is drawn. For display
+    /// only: nothing decides from it whether the dialog can be answered.
+    marks: Rc<Marks>,
 }
+
+/// Reads the [`ClusterMark`]s of the clusters a guard is about.
+type Marks = dyn Fn(&App) -> Vec<ClusterMark>;
 
 impl ConnectionGuard {
     /// A guard on the connection of `cluster` now; `None` if it has no settled connection.
@@ -43,6 +50,7 @@ impl ConnectionGuard {
         let opened = identity_of(&model.read(cx).clusters, cluster)?;
         let (model, cluster) = (model.downgrade(), cluster.to_owned());
         let held = opened.clone();
+        let (shown, named) = (model.clone(), cluster.clone());
         Some(Self {
             holds: Rc::new(move |cx| {
                 model.upgrade().is_some_and(|model| {
@@ -50,6 +58,12 @@ impl ConnectionGuard {
                 })
             }),
             opened: Some(opened),
+            marks: Rc::new(move |cx| {
+                vec![match shown.upgrade() {
+                    Some(model) => ClusterMark::of(model.read(cx), &named),
+                    None => ClusterMark::unknown(&named),
+                }]
+            }),
         })
     }
 
@@ -65,6 +79,7 @@ impl ConnectionGuard {
         Self {
             holds: Rc::new(|_| true),
             opened: None,
+            marks: Rc::new(|_| Vec::new()),
         }
     }
 
@@ -74,22 +89,55 @@ impl ConnectionGuard {
         Self {
             holds: Rc::new(move |_| check()),
             opened: None,
+            marks: Rc::new(|_| Vec::new()),
+        }
+    }
+
+    /// This guard, showing `marks`, for a dialog test.
+    #[cfg(test)]
+    pub(in crate::ui) fn showing(self, marks: Vec<ClusterMark>) -> Self {
+        Self {
+            marks: Rc::new(move |_| marks.clone()),
+            ..self
         }
     }
 
     /// A guard that holds only while every one of `guards` does, for a dialog about several
     /// connections (a fleet action's). With none, it never holds.
     pub(in crate::ui) fn all(guards: Vec<ConnectionGuard>) -> Self {
+        let shown = guards.clone();
         Self {
             holds: Rc::new(move |cx| {
                 !guards.is_empty() && guards.iter().all(|guard| guard.holds(cx))
             }),
             opened: None,
+            marks: Rc::new(move |cx| shown.iter().flat_map(|guard| guard.marks(cx)).collect()),
         }
     }
 
     pub(in crate::ui) fn holds(&self, cx: &App) -> bool {
         (self.holds)(cx)
+    }
+
+    /// This guard, marking only `clusters` of those it is about: a fleet plan's members that will
+    /// be written. Whether it holds is unchanged.
+    pub(in crate::ui) fn marking_only(self, clusters: Vec<String>) -> Self {
+        let marks = self.marks.clone();
+        Self {
+            marks: Rc::new(move |cx| {
+                marks(cx)
+                    .into_iter()
+                    .filter(|mark| clusters.contains(&mark.cluster))
+                    .collect()
+            }),
+            ..self
+        }
+    }
+
+    /// Each cluster this guard is about, as a confirmation shows it now: its colour tag and
+    /// whether it is protected. Display only.
+    pub(in crate::ui) fn marks(&self, cx: &App) -> Vec<ClusterMark> {
+        (self.marks)(cx)
     }
 }
 

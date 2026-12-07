@@ -174,8 +174,8 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
   the same union and the objects each member's watches hold, and the set's list has a namespace filter of its own: a
   filter over rows already listed, kept with the open set, that changes no cluster's saved filter or watches. Every member of an open set
   is connected and watched like the active cluster. Rows keep their cluster: details and actions act on the row's
-  own cluster. Each cluster may have an optional colour tag, shown in the sidebar, the Cluster column and the detail
-  header.
+  own cluster. Each cluster may have an optional colour tag, shown in the sidebar, the Cluster column, the detail
+  header and every write confirmation, beside the cluster's protection.
 - **Merged rows (planned, deferred until cluster sets are scheduled, #199):** the Namespaces list will be the one
   combined list that merges rows. Namespaces with the same name become one row whose columns are summed across
   members, with a member count, the worst status and the oldest age; usage from members without metrics is marked
