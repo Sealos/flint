@@ -1,0 +1,279 @@
+//! Undo a Deployment's rollout (#1073): put back its previous revision's pod template through
+//! `review_write` and `run_write`, against the fake API server. No cluster needed.
+
+use flint_core::rollout_undo::REVISION;
+use flint_core::write::{
+    ResourceChange, Stored, WriteAction, WriteError, WriteProposal, WriteReview, WriteTarget,
+};
+use flint_core::{KindId, Settings, WriteRefusal};
+use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Verb};
+use serde_json::{Value, json};
+
+#[allow(dead_code, reason = "this binary uses only the started core")]
+mod core_support;
+
+use core_support::{Core, deployments};
+
+const NAMESPACE: &str = "demo";
+const NAME: &str = "shop";
+const UID: &str = "uid-shop";
+const PATH: &str = "/apis/apps/v1/namespaces/demo/deployments/shop";
+
+fn replica_sets() -> Gvr {
+    Gvr::new("apps", "v1", "replicasets")
+}
+
+/// A pod template running `image`, with the hash label a ReplicaSet's copy carries.
+fn template(image: &str, hash: Option<&str>) -> Value {
+    let mut labels = json!({"app": NAME});
+    if let Some(hash) = hash {
+        labels["pod-template-hash"] = json!(hash);
+    }
+    json!({"metadata": {"labels": labels},
+           "spec": {"containers": [{"name": NAME, "image": image}]}})
+}
+
+/// The Deployment at `revision`, running `image`.
+fn deployment(revision: u64, image: &str) -> Value {
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+            "name": NAME, "namespace": NAMESPACE, "uid": UID, "resourceVersion": "300",
+            "generation": 3, "annotations": {REVISION: revision.to_string()},
+        },
+        "spec": {"replicas": 2, "selector": {"matchLabels": {"app": NAME}},
+                 "template": template(image, None)},
+        "status": {"observedGeneration": 3, "replicas": 2, "updatedReplicas": 2,
+                   "readyReplicas": 2, "availableReplicas": 2},
+    })
+}
+
+/// A ReplicaSet of the Deployment, at `revision`, running `image`.
+fn replica_set(revision: u64, image: &str) -> Value {
+    let name = format!("{NAME}-{revision}");
+    json!({
+        "apiVersion": "apps/v1",
+        "kind": "ReplicaSet",
+        "metadata": {
+            "name": name, "namespace": NAMESPACE, "uid": format!("uid-{name}"),
+            "labels": {"app": NAME, "pod-template-hash": name},
+            "annotations": {REVISION: revision.to_string()},
+            "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": NAME,
+                                 "uid": UID, "controller": true}],
+        },
+        "spec": {"replicas": 0, "template": template(image, Some(&name))},
+    })
+}
+
+/// A server with the Deployment at revision 3 and the ReplicaSets of `kept` revisions.
+async fn server_keeping(kept: &[u64]) -> FakeApiServer {
+    let server = FakeApiServer::start().await.unwrap();
+    server.set_object(&deployments(), deployment(3, "shop:3"));
+    for revision in kept {
+        server.set_object(
+            &replica_sets(),
+            replica_set(*revision, &format!("shop:{revision}")),
+        );
+    }
+    server
+}
+
+fn target(server: &FakeApiServer) -> WriteTarget {
+    WriteTarget {
+        cluster: CONTEXT.into(),
+        server: Some(server.url()),
+        kind: KindId::new("apps", "deployments"),
+        namespace: Some(NAMESPACE.to_owned()),
+        name: NAME.to_owned(),
+        uid: None,
+        resource_version: None,
+    }
+}
+
+fn live(server: &FakeApiServer) -> Value {
+    server
+        .object(&deployments(), Some(NAMESPACE), NAME)
+        .expect("the Deployment")
+}
+
+async fn review(core: &Core, server: &FakeApiServer) -> Result<WriteReview, WriteError> {
+    core.handle
+        .review_write(target(server), WriteProposal::UndoRollout)
+        .await
+}
+
+/// Every write sent, as (dry run, content type, body).
+fn writes(server: &FakeApiServer) -> Vec<(bool, String, Value)> {
+    server
+        .writes()
+        .iter()
+        .map(|w| {
+            assert_eq!((w.method.as_str(), w.path.as_str()), ("PATCH", PATH));
+            (w.is_dry_run(), w.content_type.clone(), w.json().unwrap())
+        })
+        .collect()
+}
+
+// covers #1073: an undo goes back to the highest revision below the current one, shows the pod
+// template, current against it, has the server check it in a dry run, and writes it once: a JSON
+// Patch that tests the uid and version and replaces the template whole, without the
+// ReplicaSet's hash label. The stored template is the one shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_puts_back_the_previous_revisions_template() {
+    let server = server_keeping(&[1, 2, 3]).await;
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let review = review(&core, &server).await.expect("the review");
+    let WriteAction::Resource(action) = review.action() else {
+        panic!("a resource action");
+    };
+    let ResourceChange::UndoRollout { plan } = action.change() else {
+        panic!("an undo: {:?}", action.change());
+    };
+    assert_eq!((plan.from_revision(), plan.to_revision()), (3, 2));
+    assert_eq!(plan.replica_set(), "shop-2");
+    assert!(plan.before().contains("image: shop:3"), "{}", plan.before());
+    assert!(plan.after().contains("image: shop:2"), "{}", plan.after());
+    let reviewed = writes(&server);
+    assert_eq!(reviewed.len(), 1, "one dry run at review");
+    assert!(reviewed[0].0, "the review's write is a dry run");
+
+    let outcome = core
+        .handle
+        .run_write(review.into_intent())
+        .await
+        .expect("the write");
+    let sent = writes(&server);
+    assert_eq!(sent.len(), 2, "one write, never retried");
+    let (dry_run, content_type, body) = &sent[1];
+    assert!(!dry_run);
+    assert!(content_type.starts_with("application/json-patch+json"));
+    assert_eq!(
+        body[0],
+        json!({"op": "test", "path": "/metadata/uid", "value": UID})
+    );
+    assert_eq!(
+        body[1],
+        json!({"op": "test", "path": "/metadata/resourceVersion", "value": "300"})
+    );
+    assert_eq!(
+        body[2],
+        json!({"op": "replace", "path": "/spec/template", "value": template("shop:2", None)})
+    );
+    assert_eq!(live(&server)["spec"]["template"], template("shop:2", None));
+    assert!(
+        matches!(outcome.stored, Stored::Generation(_)),
+        "{:?}",
+        outcome.stored
+    );
+}
+
+// covers #1073: with no earlier revision kept, or the earlier one the same template, the review
+// refuses with a plain reason and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_without_an_earlier_revision_is_refused() {
+    let server = server_keeping(&[3]).await;
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let Err(WriteError::Rejected(why)) = review(&core, &server).await else {
+        panic!("refused");
+    };
+    assert!(
+        why.starts_with("Nothing to undo: no revision before 3 is kept."),
+        "{why}"
+    );
+    assert!(server.writes().is_empty());
+
+    let server = server_keeping(&[3]).await;
+    server.set_object(&replica_sets(), replica_set(2, "shop:3"));
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let Err(WriteError::Rejected(why)) = review(&core, &server).await else {
+        panic!("refused");
+    };
+    assert_eq!(
+        why,
+        "Nothing to undo: revision 2 has the same pod template as revision 3."
+    );
+    assert!(server.writes().is_empty());
+}
+
+// covers #1073: a paused Deployment is refused, as kubectl does, and so is any kind other than
+// Deployments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_deployment_or_another_kind_is_refused() {
+    let server = server_keeping(&[2, 3]).await;
+    let mut paused = deployment(3, "shop:3");
+    paused["spec"]["paused"] = json!(true);
+    server.set_object(&deployments(), paused);
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let Err(WriteError::Rejected(why)) = review(&core, &server).await else {
+        panic!("refused");
+    };
+    assert!(why.contains("is paused"), "{why}");
+
+    let stateful_sets = Gvr::new("apps", "v1", "statefulsets");
+    server.set_object(
+        &stateful_sets,
+        json!({"apiVersion": "apps/v1", "kind": "StatefulSet",
+               "metadata": {"name": "db", "namespace": NAMESPACE, "uid": "uid-db",
+                            "resourceVersion": "1"},
+               "spec": {"template": template("db", None)}}),
+    );
+    let other = WriteTarget {
+        kind: KindId::new("apps", "statefulsets"),
+        name: "db".to_owned(),
+        ..target(&server)
+    };
+    let result = core
+        .handle
+        .review_write(other, WriteProposal::UndoRollout)
+        .await;
+    assert!(matches!(result, Err(WriteError::Rejected(_))), "{result:?}");
+    assert!(server.writes().is_empty());
+}
+
+// covers #1073: a Deployment whose template or revision changed after the review is a conflict
+// before any write, and its new template is left as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_since_the_review_is_a_conflict() {
+    let server = server_keeping(&[2, 3]).await;
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let review = review(&core, &server).await.expect("the review");
+    let mut moved = deployment(4, "shop:4");
+    moved["metadata"]["resourceVersion"] = json!("400");
+    server.set_object(&deployments(), moved);
+    let result = core.handle.run_write(review.into_intent()).await;
+    assert_eq!(result.unwrap_err(), WriteError::Conflict);
+    assert_eq!(writes(&server).len(), 1, "only the review's dry run");
+    assert_eq!(live(&server)["spec"]["template"], template("shop:4", None));
+}
+
+// covers #1073: a protected cluster refuses the undo at review, before its ReplicaSets are read,
+// and RBAC refusing the patch refuses it at the dry run; nothing is stored either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_protected_cluster_or_a_forbidden_patch_refuses_the_undo() {
+    let server = server_keeping(&[2, 3]).await;
+    let settings = Settings {
+        protect_local_clusters: true,
+        ..Settings::default()
+    };
+    let core = Core::start_with(&server, None, settings).await;
+    assert_eq!(
+        review(&core, &server).await.unwrap_err(),
+        WriteError::Refused(WriteRefusal::Protected {
+            cluster: CONTEXT.to_owned(),
+        })
+    );
+    assert!(server.writes().is_empty());
+
+    let server = server_keeping(&[2, 3]).await;
+    server.inject(
+        Fault::forbidden_as("patch")
+            .on(&deployments())
+            .verb(Verb::Other),
+    );
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let result = review(&core, &server).await;
+    assert!(matches!(result, Err(WriteError::Rejected(_))), "{result:?}");
+    assert!(server.writes().iter().all(|w| w.is_dry_run()));
+    assert_eq!(live(&server)["spec"]["template"], template("shop:3", None));
+}

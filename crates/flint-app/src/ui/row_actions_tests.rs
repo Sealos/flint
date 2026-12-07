@@ -729,7 +729,8 @@ async fn a_workload_rows_logs_merge_its_pods(cx: &mut TestAppContext) {
             "Copy Name",
             "",
             "Scale…",
-            "Rollout Restart…"
+            "Rollout Restart…",
+            "Undo Rollout…"
         ]
     );
     assert_eq!(registry::label::<registry::OpenLogs>(), "Open Logs");
@@ -854,7 +855,8 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
             "Copy Name",
             "",
             "Scale…",
-            "Rollout Restart…"
+            "Rollout Restart…",
+            "Undo Rollout…"
         ]
     );
     assert_eq!(pods.asked(), 1, "the pods listed still hold");
@@ -885,7 +887,8 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
             "Copy Name",
             "",
             "Scale…",
-            "Rollout Restart…"
+            "Rollout Restart…",
+            "Undo Rollout…"
         ]
     );
     assert_eq!(pods.waiting(), [Freshness::Cached]);
@@ -909,7 +912,8 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
             "Copy Name",
             "",
             "Scale…",
-            "Rollout Restart…"
+            "Rollout Restart…",
+            "Undo Rollout…"
         ]
     );
     assert_eq!(shell_button_disabled(cx, &t), Some(false));
@@ -2186,7 +2190,8 @@ async fn a_stale_or_failed_pod_list_does_not_disable_shell(cx: &mut TestAppConte
             "Copy Name",
             "",
             "Scale…",
-            "Rollout Restart…"
+            "Rollout Restart…",
+            "Undo Rollout…"
         ]
     );
     press(cx, &t, "escape");
@@ -2695,7 +2700,8 @@ async fn a_workload_rows_shell_picks_the_pod_then_the_container(cx: &mut TestApp
             "Copy Name",
             "",
             "Scale…",
-            "Rollout Restart…"
+            "Rollout Restart…",
+            "Undo Rollout…"
         ],
         "several pods: no pod is named in the entry"
     );

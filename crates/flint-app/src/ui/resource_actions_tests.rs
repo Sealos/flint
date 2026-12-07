@@ -29,7 +29,7 @@ use crate::ui::support_tests::{
     open_workspace_with, standard_sections,
 };
 
-const WRITES: [&str; 2] = ["Scale…", "Rollout Restart…"];
+const WRITES: [&str; 3] = ["Scale…", "Rollout Restart…", "Undo Rollout…"];
 
 /// Connects `kind-alpha` with a discovery in which every kind can be deleted.
 pub(super) async fn connect_deletable(cx: &mut TestAppContext, t: &TestWorkspace) {
@@ -418,6 +418,7 @@ async fn a_protected_clusters_actions_are_disabled_with_unlock(cx: &mut TestAppC
         [
             WRITES[0],
             WRITES[1],
+            WRITES[2],
             "Delete…",
             crate::ui::detail::PROTECTED_NOTE,
         ]
@@ -435,7 +436,7 @@ async fn a_protected_clusters_actions_are_disabled_with_unlock(cx: &mut TestAppC
         .workspace
         .read_with(cx, |ws, cx| row_menu::row_actions(ws, cx).unwrap());
     let (_, entries) = row_menu::menu_state(&actions);
-    for label in ["Scale…", "Rollout Restart…", "Delete…"] {
+    for label in ["Scale…", "Rollout Restart…", "Undo Rollout…", "Delete…"] {
         let entry = entries.iter().find(|e| e.label == label).expect(label);
         assert!(!entry.enabled, "{label}");
         assert_eq!(

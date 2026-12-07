@@ -14,6 +14,7 @@ use flint_core::cronjob_trigger::JobManifest;
 use flint_core::display::{ClusterNames, single_line};
 use flint_core::external_secrets::refresh::FORCE_SYNC;
 use flint_core::karpenter_protect::{DO_NOT_DISRUPT, ProtectChange, Protection};
+use flint_core::rollout_undo::UndoPlan;
 use flint_core::write::{
     DrainProgress, ResourceChange, Stored, WorkloadStop, WriteAction, WriteError, WriteOutcome,
     WriteReview, WriteTarget, WriteWarning,
@@ -96,6 +97,8 @@ fn change_wording(change: &ResourceChange) -> Wording {
         },
         // A create, which stops nothing and changes no object: Enter confirms, as for Suspend.
         ResourceChange::TriggerNow { .. } => ("Start a Job from", "Create Job", false),
+        // It replaces every pod with an older template: Enter cancels, as for a delete.
+        ResourceChange::UndoRollout { .. } => ("Undo the rollout of", "Undo Rollout", true),
         _ => return CAREFUL,
     };
     let at_replicas = match change {
@@ -182,8 +185,40 @@ pub(in crate::ui) fn change_lines(change: &ResourceChange) -> Vec<String> {
             active_jobs,
             concurrency_policy,
         } => trigger_lines(job, *suspended, *active_jobs, concurrency_policy),
+        ResourceChange::UndoRollout { plan } => undo_lines(plan),
         _ => Vec::new(),
     }
+}
+
+/// What undoing a Deployment's rollout does, as its review read it: the revision it goes back
+/// to and where that is kept, that only the pod template changes, then the template's whole
+/// diff, current against that revision, so what is confirmed is all of what is written.
+fn undo_lines(plan: &UndoPlan) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "Goes back from revision {} to revision {}: the pod template kept in ReplicaSet {}.",
+            plan.from_revision(),
+            plan.to_revision(),
+            single_line(plan.replica_set())
+        ),
+        "Replaces its pods with that template, following its update strategy. The Deployment \
+         counts it as a new revision."
+            .to_owned(),
+        "Only the pod template changes: replicas, strategy and the rest of the spec stay."
+            .to_owned(),
+        String::new(),
+        format!(
+            "The pod template, revision {} against revision {}:",
+            plan.from_revision(),
+            plan.to_revision()
+        ),
+    ];
+    lines.extend(super::yaml_diff::hunk_lines(
+        plan.before(),
+        plan.after(),
+        usize::MAX,
+    ));
+    lines
 }
 
 /// What triggering a CronJob does, as its live object said at review: the Job it creates, shown
@@ -740,6 +775,10 @@ fn change_done(change: &ResourceChange, name: &str) -> String {
         ResourceChange::TriggerNow { job, .. } => {
             format!("Created Job {} from {name}.", single_line(job.name()))
         }
+        ResourceChange::UndoRollout { plan } => format!(
+            "Put back revision {} of {name}: its pods are being replaced.",
+            plan.to_revision()
+        ),
         _ => format!("Changed {name}."),
     }
 }
