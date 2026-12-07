@@ -1864,16 +1864,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let clusters = self.compare_candidates(&origin, cx).columns(&origin);
+        let candidates = self.compare_candidates(&origin, cx);
+        let clusters = candidates.columns(&origin);
+        let scope = candidates.scope;
         let key = TabKey::Compare(origin.clone(), target.clone());
         let tab_cluster = self.tab_cluster(&key, cx);
         let model = self.model.clone();
-        let columns = clusters.clone();
+        let (columns, opened_in) = (clusters.clone(), scope.clone());
         let id = self.open_tab(
             key,
             tab_cluster,
             move |_, cx| {
-                DockTab::Compare(cx.new(|cx| CompareView::new(model, origin, target, columns, cx)))
+                DockTab::Compare(cx.new(|cx| {
+                    CompareView::new(model, origin, target, columns, cx).scoped(opened_in)
+                }))
             },
             true,
             window,
@@ -1882,7 +1886,7 @@ impl Workspace {
         // A tab already open may hold a column whose cluster has changed since.
         if let Some(DockTab::Compare(view)) = self.dock.read(cx).tab(id) {
             let view = view.clone();
-            view.update(cx, |view, cx| view.reopen(clusters, cx));
+            view.update(cx, |view, cx| view.reopen(clusters, scope, cx));
         }
     }
 
@@ -1893,15 +1897,9 @@ impl Workspace {
         origin: &str,
         cx: &'a App,
     ) -> compare::CompareCandidates<'a> {
-        let mut members = super::sets::sidebar_set_members(self.sets.running.as_ref());
-        // A member that just left must not widen its own comparison to clusters outside the set.
-        if let Some(members) = &mut members
-            && self.sets.has_member(Some(origin))
-            && !members.contains(&origin)
-        {
-            members.push(origin);
-        }
-        compare::candidates(origin, &self.model.read(cx).clusters, members.as_deref())
+        let members = super::sets::sidebar_set_members(self.sets.running.as_ref())
+            .filter(|_| self.sets.has_member(Some(origin)));
+        compare::candidates(&self.model.read(cx).clusters, members.as_deref())
     }
 
     /// Opens the confirmation naming the context and its server; confirming unlocks it until

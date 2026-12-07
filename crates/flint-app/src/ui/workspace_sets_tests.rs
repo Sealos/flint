@@ -4101,6 +4101,16 @@ async fn home_lists_the_saved_sets(cx: &mut TestAppContext) {
     .await;
 }
 
+/// The column names of the compare tab shown.
+fn compare_columns(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<String> {
+    cx.run_until_parked();
+    t.workspace.read_with(cx, |ws, cx| {
+        let view = ws.dock.read(cx).active_compare().expect("the compare tab");
+        let headers = &view.read(cx).model().headers;
+        headers.iter().map(|h| h.name.clone()).collect()
+    })
+}
+
 // Inside a cluster set, Compare offers only its current members, never a connected cluster
 // outside the set, and names the set when no other member is connected.
 #[gpui_kit::test]
@@ -4120,6 +4130,19 @@ async fn compare_in_a_set_offers_only_its_current_members(cx: &mut TestAppContex
     connect(cx, &t, "kind-alpha");
     connect(cx, &t, "kind-beta");
     connect(cx, &t, "kind-gamma");
+    // A comparison of the same object from before the set, which reaches the outside cluster.
+    let web = json!({
+        "cluster": "kind-beta",
+        "kind": "pods",
+        "namespace": "default",
+        "name": "web",
+    });
+    t.dispatch(cx, "compare::CompareObject", web.clone())
+        .unwrap();
+    assert_eq!(
+        compare_columns(cx, &t),
+        ["kind-beta", "kind-alpha", "kind-gamma"]
+    );
     open_both(cx, &t).await;
     // Opening the set starts a real attempt on a member, which the silent server never answers.
     connect(cx, &t, "kind-alpha");
@@ -4140,29 +4163,12 @@ async fn compare_in_a_set_offers_only_its_current_members(cx: &mut TestAppContex
     });
 
     t.dispatch(cx, "compare::OpenCompare", Value::Null).unwrap();
-    let workspace = t.workspace.clone();
-    cx.wait_for(t.window, WAIT, move |_, cx| {
-        workspace
-            .read(cx)
-            .dock
-            .read(cx)
-            .active_compare()
-            .is_some_and(|view| !view.read(cx).model().headers.is_empty())
-    })
-    .await;
-    let headers: Vec<String> = t.workspace.read_with(cx, |ws, cx| {
-        ws.dock
-            .read(cx)
-            .active_compare()
-            .expect("the compare tab")
-            .read(cx)
-            .model()
-            .headers
-            .iter()
-            .map(|h| h.name.clone())
-            .collect()
-    });
-    assert_eq!(headers, ["kind-beta", "kind-alpha"]);
+    cx.run_until_parked();
+    assert_eq!(compare_columns(cx, &t), ["kind-beta", "kind-alpha"]);
+    let tabs = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.dock.read(cx).tab_count());
+    assert_eq!(tabs, 1, "the earlier tab was reused");
 
     // Once the other member leaves, the connected cluster outside the set is still not offered.
     t.workspace.update(cx, |ws, cx| {
@@ -4180,11 +4186,12 @@ async fn compare_in_a_set_offers_only_its_current_members(cx: &mut TestAppContex
                 .compare,
             None
         );
-        // Nor is it offered to the member that left.
+        // The member that left is not compared at all.
         assert_eq!(
             ws.compare_candidates("kind-alpha", cx)
-                .columns("kind-alpha"),
-            ["kind-alpha", "kind-beta"]
+                .can_compare("kind-alpha")
+                .unwrap_err(),
+            crate::ui::compare::LEFT_SET
         );
         // A cluster outside the set keeps its unfiltered candidates.
         assert_eq!(
@@ -4194,18 +4201,7 @@ async fn compare_in_a_set_offers_only_its_current_members(cx: &mut TestAppContex
         );
     });
     assert!(t.dispatch(cx, "compare::OpenCompare", Value::Null).is_err());
-    let refused = t
-        .dispatch(
-            cx,
-            "compare::CompareObject",
-            json!({
-                "cluster": "kind-beta",
-                "kind": "pods",
-                "namespace": "default",
-                "name": "web",
-            }),
-        )
-        .unwrap_err();
+    let refused = t.dispatch(cx, "compare::CompareObject", web).unwrap_err();
     assert!(
         format!("{refused:?}").contains(crate::ui::compare::NO_OTHER_SET_MEMBER),
         "{refused:?}"

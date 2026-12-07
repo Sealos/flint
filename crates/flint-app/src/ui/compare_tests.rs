@@ -215,19 +215,14 @@ fn columns_are_the_origin_then_connected_and_paused_clusters() {
 fn a_comparison_needs_another_readable_cluster() {
     let alone = [connected("origin"), paused("held")];
     assert_eq!(
-        candidates("origin", &alone, None)
-            .can_compare("origin")
-            .unwrap_err(),
+        candidates(&alone, None).can_compare("origin").unwrap_err(),
         NO_OTHER_CLUSTER
     );
     let two = [connected("origin"), connected("other")];
-    assert_eq!(
-        candidates("origin", &two, None).can_compare("origin"),
-        Ok(())
-    );
+    assert_eq!(candidates(&two, None).can_compare("origin"), Ok(()));
     let origin_paused = [paused("origin"), connected("other")];
     assert!(
-        candidates("origin", &origin_paused, None)
+        candidates(&origin_paused, None)
             .can_compare("origin")
             .unwrap_err()
             .contains(PAUSED)
@@ -243,8 +238,8 @@ fn set_candidates_keep_only_current_members_with_origin_first() {
         paused("held-outside"),
         connected("origin"),
     ];
-    let scoped = candidates("origin", &clusters, Some(&["origin", "member"]));
-    assert!(scoped.in_set);
+    let scoped = candidates(&clusters, Some(&["origin", "member"]));
+    assert!(scoped.scope.is_some());
     assert!(scoped.has_other("origin"));
     assert_eq!(scoped.can_compare("origin"), Ok(()));
     assert_eq!(scoped.columns("origin"), ["origin", "member"]);
@@ -259,8 +254,8 @@ fn set_candidates_refuse_with_set_reason_when_no_other_member_is_connected() {
         connected("origin"),
     ];
     // Another cluster outside the set is connected, and a set member is paused or disconnected.
-    let paused_other = candidates("origin", &clusters, Some(&["origin", "held-member"]));
-    assert!(paused_other.in_set);
+    let paused_other = candidates(&clusters, Some(&["origin", "held-member"]));
+    assert!(paused_other.scope.is_some());
     assert!(!paused_other.has_other("origin"));
     assert_eq!(
         paused_other.can_compare("origin").unwrap_err(),
@@ -268,8 +263,8 @@ fn set_candidates_refuse_with_set_reason_when_no_other_member_is_connected() {
     );
 
     // Every other member left the set, leaving only origin in current_members.
-    let alone = candidates("origin", &clusters, Some(&["origin"]));
-    assert!(alone.in_set);
+    let alone = candidates(&clusters, Some(&["origin"]));
+    assert!(alone.scope.is_some());
     assert!(!alone.has_other("origin"));
     assert_eq!(
         alone.can_compare("origin").unwrap_err(),
@@ -284,17 +279,17 @@ fn candidates_stay_unfiltered_outside_a_set() {
         connected("member"),
         connected("origin"),
     ];
-    let no_set = candidates("origin", &clusters, None);
-    assert!(!no_set.in_set);
+    let no_set = candidates(&clusters, None);
+    assert_eq!(no_set.scope, None);
     assert_eq!(no_set.columns("origin"), ["origin", "outside", "member"]);
+}
 
-    // A set is open, but origin is not one of its current members.
-    let other_origin = candidates("outside", &clusters, Some(&["origin", "member"]));
-    assert!(!other_origin.in_set);
-    assert_eq!(
-        other_origin.columns("outside"),
-        ["outside", "member", "origin"]
-    );
+#[test]
+fn a_member_that_left_the_set_is_not_compared() {
+    // Connected again, perhaps on another server, with two members still there to compare with.
+    let clusters = [connected("origin"), connected("a"), connected("b")];
+    let left = candidates(&clusters, Some(&["a", "b"]));
+    assert_eq!(left.can_compare("origin").unwrap_err(), LEFT_SET);
 }
 
 #[test]
