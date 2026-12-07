@@ -1,12 +1,16 @@
 //! The recordings database's tables. Every value has a typed column.
-// module-tests: store_tests.rs
 
 use rusqlite::Connection;
 
 use super::store::RecordingError;
 
-/// `PRAGMA user_version` of this schema.
-pub(super) const VERSION: i64 = 1;
+/// `PRAGMA user_version` of this schema: how many of [`MIGRATIONS`] a database has had.
+#[cfg(test)]
+pub(super) const VERSION: i64 = MIGRATIONS.len() as i64;
+
+/// Each schema change, in order. Version `n` is the database after the first `n`. Only ever
+/// append: a database already at some version has had every step up to it.
+const MIGRATIONS: &[&str] = &[TABLES];
 
 /// The tables holding a recording's rows, each with `id`, `recording_id`, `at_ms` and `bytes`.
 pub(super) const ROW_TABLES: [&str; 3] = ["log_lines", "events", "metric_samples"];
@@ -85,19 +89,83 @@ CREATE UNIQUE INDEX gaps_open ON gaps (recording_id) WHERE to_ms IS NULL;
 CREATE INDEX gaps_by_time ON gaps (recording_id, from_ms);
 ";
 
-/// Creates the tables in a new database. A database of any other version is refused and left as
-/// it is.
+/// Brings a database up to the newest version, each step in a transaction of its own with its version,
+/// so a step that fails leaves the database at the version before it. A database of a newer
+/// version is refused and left as it is.
 pub(super) fn ensure(conn: &mut Connection) -> Result<(), RecordingError> {
+    migrate(conn, MIGRATIONS)
+}
+
+fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<(), RecordingError> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    match version {
-        VERSION => Ok(()),
-        0 => {
-            let tx = conn.transaction()?;
-            tx.execute_batch(TABLES)?;
-            tx.pragma_update(None, "user_version", VERSION)?;
-            tx.commit()?;
-            Ok(())
-        }
-        found => Err(RecordingError::UnknownSchema(found)),
+    let Some(pending) = usize::try_from(version).ok().and_then(|v| steps.get(v..)) else {
+        return Err(RecordingError::UnknownSchema(version));
+    };
+    for (at, step) in pending.iter().enumerate() {
+        let tx = conn.transaction()?;
+        tx.execute_batch(step)?;
+        tx.pragma_update(None, "user_version", version + at as i64 + 1)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(conn: &Connection) -> i64 {
+        conn.pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_new_database_gets_every_step() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        ensure(&mut conn).unwrap();
+        assert_eq!(version(&conn), VERSION);
+        ensure(&mut conn).unwrap();
+        assert_eq!(
+            version(&conn),
+            VERSION,
+            "a current database is left as it is"
+        );
+    }
+
+    #[test]
+    fn an_older_database_gets_only_the_steps_it_lacks() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let steps = [
+            "CREATE TABLE a (x INTEGER) STRICT;",
+            "ALTER TABLE a ADD y INTEGER;",
+        ];
+        migrate(&mut conn, &steps[..1]).unwrap();
+        assert_eq!(version(&conn), 1);
+        migrate(&mut conn, &steps).unwrap();
+        assert_eq!(version(&conn), 2);
+        conn.execute("INSERT INTO a (x, y) VALUES (1, 2)", [])
+            .unwrap();
+    }
+
+    #[test]
+    fn a_failed_step_keeps_the_version_before_it() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let steps = [
+            "CREATE TABLE a (x INTEGER) STRICT;",
+            "ALTER TABLE missing ADD y;",
+        ];
+        assert!(migrate(&mut conn, &steps).is_err());
+        assert_eq!(version(&conn), 1);
+    }
+
+    #[test]
+    fn a_newer_database_is_refused() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "user_version", VERSION + 1)
+            .unwrap();
+        assert!(matches!(
+            ensure(&mut conn),
+            Err(RecordingError::UnknownSchema(v)) if v == VERSION + 1
+        ));
     }
 }

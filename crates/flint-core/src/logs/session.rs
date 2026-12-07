@@ -564,6 +564,39 @@ impl Output {
     }
 }
 
+/// A feed's output read by something other than a log view: a recording takes every line once,
+/// in arrival order, instead of showing snapshots. Nothing is published and no budget applies.
+pub(crate) struct Tap {
+    out: Output,
+}
+
+impl Tap {
+    pub fn new(config: &SessionConfig) -> Self {
+        Tap {
+            out: Output::new(config),
+        }
+    }
+
+    /// Makes progress on `feed`, as [`run`] does.
+    pub fn poll(&mut self, feed: &mut dyn Feed, cx: &mut Context<'_>) -> Poll<()> {
+        feed.poll(cx, &mut self.out)
+    }
+
+    /// The lines the buffer still holds. A line whose id is below [`LogLines::first_id`] was
+    /// dropped before it was taken.
+    pub fn lines(&self) -> LogLines {
+        self.out.buffer.view()
+    }
+
+    pub fn pods(&self) -> Option<&Arc<PodSetStatus>> {
+        self.out.pods.as_ref()
+    }
+
+    pub fn state(&self) -> &LogState {
+        &self.out.state
+    }
+}
+
 /// A session's place in the shared budget: registered while it runs.
 pub(crate) struct Budgeted {
     budget: Arc<LogBudget>,

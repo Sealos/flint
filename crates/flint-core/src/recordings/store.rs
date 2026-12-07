@@ -116,7 +116,7 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    fn column(self) -> &'static str {
+    pub(super) fn column(self) -> &'static str {
         match self {
             EventKind::Normal => "normal",
             EventKind::Warning => "warning",
@@ -236,7 +236,7 @@ pub enum GapReason {
 }
 
 impl GapReason {
-    fn column(self) -> &'static str {
+    pub(super) fn column(self) -> &'static str {
         match self {
             GapReason::SignInNeeded => "sign_in_needed",
             GapReason::Disconnected => "disconnected",
@@ -357,7 +357,7 @@ fn is_full(error: &RecordingError) -> bool {
 
 /// The recordings database. Use it from one thread: [`super::Recorder`] gives it one.
 pub struct Store {
-    conn: Connection,
+    pub(super) conn: Connection,
     retention: Retention,
     page_size: u64,
     /// The total budget less the write-ahead log's part: what the main file may use.

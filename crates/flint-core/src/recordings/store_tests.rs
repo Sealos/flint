@@ -1116,3 +1116,58 @@ fn deleting_a_recording_removes_its_rows() {
         Err(RecordingError::UnknownRecording)
     ));
 }
+
+#[test]
+fn contents_reads_a_time_range_oldest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path());
+    let id = running(&mut store, "a");
+    let batch = Batch {
+        lines: vec![line(30, "third"), line(10, "first"), line(20, "second")],
+        events: vec![EventRow {
+            at_ms: 15,
+            kind: EventKind::Warning,
+            reason: "BackOff".into(),
+            object_kind: "Pod".into(),
+            object_name: "a".into(),
+            message: "restarting".into(),
+            count: 3,
+        }],
+        samples: vec![SampleRow {
+            at_ms: 25,
+            pod: "a".into(),
+            cpu_millicores: 5,
+            memory_bytes: 6,
+        }],
+    };
+    store.append(id, &identity(), batch).unwrap();
+    store.pause(id, GapReason::Disconnected, 40).unwrap();
+
+    let all = store.contents(id, 0, 100, 10).unwrap();
+    let texts: Vec<_> = all.lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(texts, ["first", "second", "third"]);
+    assert_eq!(
+        (all.lines[0].pod.as_str(), all.lines[0].container.as_str()),
+        ("p", "c")
+    );
+    assert_eq!(all.events[0].kind, EventKind::Warning);
+    assert_eq!(all.events[0].count, 3);
+    assert_eq!(all.samples[0].cpu_millicores, 5);
+    assert_eq!(
+        all.gaps,
+        [super::Gap {
+            from_ms: 40,
+            to_ms: None,
+            reason: GapReason::Disconnected
+        }]
+    );
+
+    let some = store.contents(id, 15, 30, 1).unwrap();
+    let texts: Vec<_> = some.lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(texts, ["second"], "from inclusive, to exclusive, limited");
+    assert!(some.gaps.is_empty(), "the gap starts after the range");
+    assert!(matches!(
+        store.contents(RecordingId(999), 0, 1, 1),
+        Err(RecordingError::UnknownRecording)
+    ));
+}

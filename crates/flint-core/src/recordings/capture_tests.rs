@@ -1,0 +1,453 @@
+//! Tests for one recording's capture: streams, deduplication, and pausing on a sign-in.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::task::{Context, Poll, Waker};
+
+use k8s_openapi::api::core::v1::ObjectReference;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
+use k8s_openapi::jiff::Timestamp;
+
+use super::*;
+use crate::logs::{LogBuffer, LogLine, LogState, Output, StreamStatus};
+use crate::metrics::{ContainerMetrics, Cpu, Memory, Usage};
+use crate::recordings::{RecordingTarget, Retention, Store};
+
+fn identity() -> ConnectionIdentity {
+    ConnectionIdentity::for_tests(7)
+}
+
+fn tag(pod: &str, container: &str) -> Arc<LineSource> {
+    Arc::new(LineSource::new(pod, container))
+}
+
+fn line(source: &Arc<LineSource>, text: &str) -> LogLine {
+    let mut line = LogLine::parse(&format!("2024-05-01T12:00:00Z {text}"), false);
+    line.source = Some(source.clone());
+    line
+}
+
+fn open_store(dir: &std::path::Path) -> (Store, RecordingId) {
+    let mut store = Store::open(dir, Retention::default()).unwrap();
+    store.set_enabled(&identity(), "dev", true, 0).unwrap();
+    let target = RecordingTarget::Selector {
+        selector: "app=web".into(),
+    };
+    let id = store.start(&identity(), "demo", &target, 0).unwrap();
+    (store, id)
+}
+
+/// Stores `rows` and returns every stored line as `pod/container text`.
+fn stored(store: &mut Store, id: RecordingId, rows: Vec<LogRow>) -> Vec<String> {
+    let batch = Batch {
+        lines: rows,
+        ..Batch::default()
+    };
+    store.append(id, &identity(), batch).unwrap();
+    let contents = store.contents(id, i64::MIN, i64::MAX, 1000).unwrap();
+    contents
+        .lines
+        .into_iter()
+        .map(|l| format!("{}/{} {}", l.pod, l.container, l.text))
+        .collect()
+}
+
+fn has(lines: &[String], wanted: &str) -> bool {
+    lines.iter().any(|l| l == wanted)
+}
+
+#[test]
+fn each_pod_container_is_a_stream_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, id) = open_store(dir.path());
+    let (a, b) = (tag("web-1", "app"), tag("web-1", "proxy"));
+    let mut buffer = LogBuffer::new(1000);
+    buffer.push(line(&a, "a1"));
+    buffer.push(line(&b, "b1"));
+    let mut streams = Streams::new(&Watched::Selector("app=web".into()));
+    let mut rows = Vec::new();
+
+    streams.take(&buffer.view(), &mut rows, 0);
+    streams.take(&buffer.view(), &mut rows, 0);
+
+    assert_eq!(rows.len(), 2, "each line is taken once");
+    assert_eq!(rows[0].at_ms, 1_714_564_800_000, "the server's timestamp");
+    let lines = stored(&mut store, id, rows);
+    assert_eq!(lines, ["web-1/app a1", "web-1/proxy b1"]);
+}
+
+#[test]
+fn lines_dropped_before_they_were_taken_silence_every_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, id) = open_store(dir.path());
+    let (a, b) = (tag("web-1", "app"), tag("web-2", "app"));
+    let mut buffer = LogBuffer::new(1000);
+    let mut streams = Streams::new(&Watched::Selector("app=web".into()));
+    let mut rows = Vec::new();
+    buffer.push(line(&a, "a1"));
+    buffer.push(line(&b, "b1"));
+    streams.take(&buffer.view(), &mut rows, 0);
+    for text in ["a2", "b2", "a3", "b3"] {
+        let source = if text.starts_with('a') { &a } else { &b };
+        buffer.push(line(source, text));
+    }
+
+    // a2 and b2 were dropped before they were taken.
+    streams.take(&buffer.view().trimmed(4), &mut rows, 0);
+
+    let lines = stored(&mut store, id, rows);
+    assert!(has(&lines, "web-1/app a1") && has(&lines, "web-2/app b1"));
+    assert!(
+        !lines.iter().any(|l| l.ends_with("a3") || l.ends_with("b3")),
+        "after a loss nothing of either stream is stored: {lines:?}"
+    );
+}
+
+#[test]
+fn a_reconnect_that_lost_its_place_silences_only_its_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, id) = open_store(dir.path());
+    let (a, b) = (tag("web-1", "app"), tag("web-2", "app"));
+    let mut buffer = LogBuffer::new(1000);
+    buffer.push(line(&a, "a1"));
+    let mut notice = LogLine::parse(RESUME_GAP_NOTICE, false);
+    notice.source = Some(a.clone());
+    buffer.push(notice);
+    buffer.push(line(&a, "a2"));
+    buffer.push(line(&b, "b1"));
+    let mut streams = Streams::new(&Watched::Selector("app=web".into()));
+    let mut rows = Vec::new();
+
+    streams.take(&buffer.view(), &mut rows, 0);
+
+    let lines = stored(&mut store, id, rows);
+    assert!(has(&lines, "web-1/app a1"));
+    assert!(!lines.iter().any(|l| l.contains("a2")), "{lines:?}");
+    assert!(
+        !lines.iter().any(|l| l.contains("[flint]")),
+        "the notice is not a line"
+    );
+    assert!(has(&lines, "web-2/app b1"), "the other stream goes on");
+}
+
+#[test]
+fn a_replaced_pod_is_a_new_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, id) = open_store(dir.path());
+    // A StatefulSet's pod recreated under its name: the feed gives its stream a new source.
+    let (old, new) = (tag("db-0", "db"), tag("db-0", "db"));
+    let mut buffer = LogBuffer::new(1000);
+    let mut notice = LogLine::parse(RESUME_GAP_NOTICE, false);
+    notice.source = Some(old.clone());
+    buffer.push(notice);
+    buffer.push(line(&old, "old"));
+    buffer.push(line(&new, "new"));
+    let mut streams = Streams::new(&Watched::Selector("app=db".into()));
+    let mut rows = Vec::new();
+
+    streams.take(&buffer.view(), &mut rows, 0);
+
+    let lines = stored(&mut store, id, rows);
+    assert!(has(&lines, "db-0/db new"), "{lines:?}");
+    assert!(!has(&lines, "db-0/db old"));
+}
+
+#[test]
+fn streams_the_feed_dropped_are_forgotten() {
+    let (a, b) = (tag("web-1", "app"), tag("web-2", "app"));
+    let mut buffer = LogBuffer::new(1000);
+    buffer.push(line(&a, "a1"));
+    buffer.push(line(&b, "b1"));
+    let mut streams = Streams::new(&Watched::Selector("app=web".into()));
+    streams.take(&buffer.view(), &mut Vec::new(), 0);
+    assert_eq!(streams.runs(), 2);
+
+    streams.retain(&pods_streaming(&[&a]));
+
+    assert_eq!(streams.runs(), 1);
+}
+
+fn pods_streaming(sources: &[&Arc<LineSource>]) -> PodSetStatus {
+    PodSetStatus {
+        streams: sources
+            .iter()
+            .map(|s| StreamStatus {
+                source: Arc::clone(s),
+                uid: "u".into(),
+                state: LogState::Streaming,
+                queued: false,
+            })
+            .collect(),
+        ..PodSetStatus::default()
+    }
+}
+
+fn event(uid: &str, kind: &str, name: &str, count: i32) -> Event {
+    Event {
+        metadata: ObjectMeta {
+            uid: Some(uid.into()),
+            ..ObjectMeta::default()
+        },
+        involved_object: ObjectReference {
+            kind: Some(kind.into()),
+            name: Some(name.into()),
+            ..ObjectReference::default()
+        },
+        reason: Some("BackOff".into()),
+        message: Some("Back-off restarting failed container".into()),
+        type_: Some("Warning".into()),
+        count: Some(count),
+        last_timestamp: Some(Time(Timestamp::from_second(1_800_000_000).unwrap())),
+        ..Event::default()
+    }
+}
+
+#[test]
+fn an_event_listed_again_unchanged_is_recorded_once() {
+    let watched = Watched::Workload {
+        kind: "Deployment".into(),
+        name: "web".into(),
+    };
+    let pods = HashSet::from(["web-1".to_owned()]);
+    let mut seen = Seen::default();
+    let list = [
+        event("1", "Pod", "web-1", 1),
+        event("2", "Deployment", "web", 1),
+        event("3", "Pod", "other-1", 1),
+        event("4", "Deployment", "other", 1),
+    ];
+
+    let first = seen.events(&list, &watched, &pods);
+    let again = seen.events(&list, &watched, &pods);
+
+    let names: Vec<_> = first.iter().map(|e| e.object_name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["web-1", "web"],
+        "only the workload's and its pods' events"
+    );
+    assert_eq!(first[0].kind, EventKind::Warning);
+    assert_eq!(first[0].at_ms, 1_800_000_000_000);
+    assert!(again.is_empty());
+
+    // The same event, counted again: a new row with the new count.
+    let counted = seen.events(&[event("1", "Pod", "web-1", 2)], &watched, &pods);
+    assert_eq!(counted.len(), 1);
+    assert_eq!(counted[0].count, 2);
+}
+
+fn metrics(pod: &str, second: i64, cpu_millis: u64) -> PodMetrics {
+    PodMetrics {
+        namespace: "demo".into(),
+        name: pod.into(),
+        timestamp: Some(Timestamp::from_second(second).unwrap()),
+        window: None,
+        containers: vec![ContainerMetrics {
+            name: "app".into(),
+            usage: Usage {
+                cpu: Cpu::from_nanos(cpu_millis * 1_000_000),
+                memory: Memory::from_bytes(64 << 20),
+            },
+        }],
+    }
+}
+
+#[test]
+fn a_sample_read_again_is_recorded_once() {
+    let pods = HashSet::from(["web-1".to_owned()]);
+    let mut seen = Seen::default();
+    let list = [metrics("web-1", 100, 250), metrics("other-1", 100, 10)];
+
+    let first = seen.samples(&list, &pods, 0);
+    let again = seen.samples(&list, &pods, 0);
+    let newer = seen.samples(&[metrics("web-1", 115, 300)], &pods, 0);
+
+    assert_eq!(
+        first,
+        [SampleRow {
+            at_ms: 100_000,
+            pod: "web-1".into(),
+            cpu_millicores: 250,
+            memory_bytes: 64 << 20,
+        }]
+    );
+    assert!(
+        again.is_empty(),
+        "metrics-server's sample until its next scrape"
+    );
+    assert_eq!(newer.len(), 1);
+    assert_eq!(newer[0].cpu_millicores, 300);
+}
+
+/// A feed the test hands lines to.
+#[derive(Clone, Default)]
+struct FakeFeed(Arc<Mutex<(VecDeque<LogLine>, Option<Waker>)>>);
+
+impl FakeFeed {
+    fn send(&self, line: LogLine) {
+        let mut state = self.0.lock().unwrap();
+        state.0.push_back(line);
+        if let Some(waker) = state.1.take() {
+            waker.wake();
+        }
+    }
+}
+
+impl Feed for FakeFeed {
+    fn poll(&mut self, cx: &mut Context<'_>, out: &mut Output) -> Poll<()> {
+        let mut state = self.0.lock().unwrap();
+        match state.0.pop_front() {
+            Some(line) => {
+                out.append(line);
+                Poll::Ready(())
+            }
+            None => {
+                state.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// A server that has nothing: every read answers 404.
+#[allow(clippy::disallowed_methods)] // No cluster and no credentials: a stub transport.
+fn empty_client() -> kube::Client {
+    let service = tower::service_fn(|_: http::Request<kube::client::Body>| {
+        std::future::ready(Ok::<_, std::convert::Infallible>(
+            http::Response::builder()
+                .status(404)
+                .body(kube::client::Body::from(b"{}".to_vec()))
+                .unwrap(),
+        ))
+    });
+    kube::Client::new(service, "default")
+}
+
+/// Clients whose answer the test sets.
+fn clients(answer: &Arc<Mutex<Result<(), Unavailable>>>) -> Clients {
+    let answer = answer.clone();
+    Arc::new(move || {
+        let now = *answer.lock().unwrap();
+        Box::pin(async move { now.map(|()| empty_client()) })
+    })
+}
+
+async fn eventually<T>(what: &str, mut check: impl AsyncFnMut() -> Option<T>) -> T {
+    for _ in 0..500 {
+        if let Some(found) = check().await {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+async fn contents(recorder: &Recorder, id: RecordingId) -> crate::recordings::Contents {
+    recorder
+        .call(move |s| s.contents(id, i64::MIN, i64::MAX, 1000))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn texts(contents: &crate::recordings::Contents) -> Vec<String> {
+    contents.lines.iter().map(|l| l.text.clone()).collect()
+}
+
+/// A capture of a recording in `dir`, with clients answering `answer`.
+async fn capture(dir: &std::path::Path, answer: &Arc<Mutex<Result<(), Unavailable>>>) -> Capture {
+    let recorder = Arc::new(
+        Recorder::open(dir.to_owned(), Retention::default())
+            .await
+            .unwrap(),
+    );
+    let id = recorder
+        .call(|s| {
+            s.set_enabled(&identity(), "dev", true, 0)?;
+            let target = RecordingTarget::Pod { name: "p".into() };
+            s.start(&identity(), "demo", &target, 0)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    Capture {
+        id,
+        identity: identity(),
+        namespace: "demo".into(),
+        watched: Watched::Pod("p".into()),
+        recorder,
+        clients: clients(answer),
+        every: Duration::from_millis(20),
+    }
+}
+
+// A credential that needs a sign-in pauses the recording with a gap; lines read meanwhile wait,
+// and are stored once it resumes.
+#[tokio::test]
+async fn a_sign_in_gap_holds_lines_until_the_recording_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(Ok(())));
+    let capture = capture(dir.path(), &answer).await;
+    let (id, recorder) = (capture.id, capture.recorder.clone());
+    let feed = FakeFeed::default();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let config = SessionConfig::new(1000, 1 << 20);
+    let task = tokio::spawn(run(capture, Box::new(feed.clone()), config, async {
+        let _ = stopped.await;
+    }));
+    let source = tag("p", "app");
+
+    feed.send(line(&source, "before"));
+    eventually("the first line", async || {
+        texts(&contents(&recorder, id).await)
+            .contains(&"before".to_owned())
+            .then_some(())
+    })
+    .await;
+
+    *answer.lock().unwrap() = Err(Unavailable::SignInNeeded);
+    eventually("the gap", async || {
+        let c = contents(&recorder, id).await;
+        c.gaps.iter().any(|g| g.to_ms.is_none()).then_some(())
+    })
+    .await;
+    feed.send(line(&source, "during"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!texts(&contents(&recorder, id).await).contains(&"during".to_owned()));
+
+    *answer.lock().unwrap() = Ok(());
+    let resumed = eventually("the resume", async || {
+        let c = contents(&recorder, id).await;
+        texts(&c).contains(&"during".to_owned()).then_some(c)
+    })
+    .await;
+    assert_eq!(resumed.gaps.len(), 1);
+    assert_eq!(resumed.gaps[0].reason, GapReason::SignInNeeded);
+    assert!(resumed.gaps[0].to_ms.is_some(), "the gap is closed");
+
+    stop.send(()).unwrap();
+    task.await.unwrap();
+    let info = recorder.call(move |s| s.info(id)).await.unwrap().unwrap();
+    assert!(info.ended_ms.is_some(), "stopping ends the recording");
+}
+
+// A context that changed ends the recording: it never reads from another definition.
+#[tokio::test]
+async fn a_changed_context_ends_the_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(Err(Unavailable::Ended)));
+    let capture = capture(dir.path(), &answer).await;
+    let (id, recorder) = (capture.id, capture.recorder.clone());
+    let config = SessionConfig::new(1000, 1 << 20);
+
+    run(
+        capture,
+        Box::new(FakeFeed::default()),
+        config,
+        std::future::pending(),
+    )
+    .await;
+
+    let info = recorder.call(move |s| s.info(id)).await.unwrap().unwrap();
+    assert!(info.ended_ms.is_some());
+}

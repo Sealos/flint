@@ -180,7 +180,7 @@ const RESUME_HELD_IDLE: Duration = Duration::from_secs(5);
 
 /// Shown before lines released without their overlap found: some of them may repeat lines shown
 /// before the reconnect, since only the newest [`RESUME_GROUP`] are remembered.
-const RESUME_GAP_NOTICE: &str =
+pub(crate) const RESUME_GAP_NOTICE: &str =
     "[flint] Reconnected without finding where the log left off: lines below may repeat";
 
 /// `text` cut to [`MAX_LINE_BYTES`] on a character boundary, and whether it was cut. The source

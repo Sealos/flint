@@ -534,6 +534,25 @@ pub(crate) enum Request {
     CloseLogs {
         id: u64,
     },
+    /// Start recording a target ([`crate::CoreHandle::start_recording`]).
+    StartRecording {
+        cluster: ClusterId,
+        namespace: String,
+        target: crate::recordings::RecordingTarget,
+        reply: oneshot::Sender<Result<crate::recordings::RecordingId, String>>,
+    },
+    /// End a running recording ([`crate::CoreHandle::stop_recording`]).
+    StopRecording {
+        id: crate::recordings::RecordingId,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Read a recording back ([`crate::CoreHandle::read_recording`]): from, to, and the most
+    /// rows of each kind.
+    ReadRecording {
+        id: crate::recordings::RecordingId,
+        range: (i64, i64, usize),
+        reply: oneshot::Sender<Result<crate::recordings::Contents, String>>,
+    },
     /// The cluster's client, if it is connected. For sessions, which run on their own tasks.
     Client {
         cluster: ClusterId,
@@ -1942,6 +1961,68 @@ impl CoreHandle {
             requests: self.requests.clone(),
             budget: self.log_budget.clone(),
             trim_cutoff,
+        }
+    }
+
+    /// Starts recording `target` in `namespace` on `cluster` (ADR-0018): its logs, its and its
+    /// pods' events and its pods' usage, kept in `recordings.sqlite` until retention removes them.
+    /// Recording reads only, through the cluster's existing connection, and is turned on for
+    /// that exact connection. Answers with the recording, the running one if `target` is
+    /// recorded already.
+    pub fn start_recording(
+        &self,
+        cluster: &str,
+        namespace: &str,
+        target: crate::recordings::RecordingTarget,
+    ) -> impl Future<Output = Result<crate::recordings::RecordingId, String>> + Send + 'static {
+        let (reply, answer) = oneshot::channel();
+        let sent = self.requests.push(Request::StartRecording {
+            cluster: cluster.to_owned(),
+            namespace: namespace.to_owned(),
+            target,
+            reply,
+        });
+        async move {
+            sent.map_err(|_| "the core is not running".to_owned())?;
+            answer
+                .await
+                .map_err(|_| "the core stopped before answering".to_owned())?
+        }
+    }
+
+    /// Ends a running recording; resolves once it has ended. `false` if it was not running.
+    pub fn stop_recording(
+        &self,
+        id: crate::recordings::RecordingId,
+    ) -> impl Future<Output = bool> + Send + 'static {
+        let (reply, answer) = oneshot::channel();
+        let sent = self
+            .requests
+            .push(Request::StopRecording { id, reply })
+            .is_ok();
+        async move { sent && answer.await.unwrap_or(false) }
+    }
+
+    /// What recording `id` holds from `from_ms` up to `to_ms`, oldest first, at most `limit`
+    /// rows of each kind.
+    pub fn read_recording(
+        &self,
+        id: crate::recordings::RecordingId,
+        from_ms: i64,
+        to_ms: i64,
+        limit: usize,
+    ) -> impl Future<Output = Result<crate::recordings::Contents, String>> + Send + 'static {
+        let (reply, answer) = oneshot::channel();
+        let sent = self.requests.push(Request::ReadRecording {
+            id,
+            range: (from_ms, to_ms, limit),
+            reply,
+        });
+        async move {
+            sent.map_err(|_| "the core is not running".to_owned())?;
+            answer
+                .await
+                .map_err(|_| "the core stopped before answering".to_owned())?
         }
     }
 
