@@ -372,10 +372,13 @@ async fn an_undo_patches_against_the_newest_resource_version() {
     let server = server_keeping(&[2, 3]).await;
     let core = Core::start_with(&server, None, Settings::default()).await;
     let review = review(&core, &server).await.expect("the review");
+    let reviewed = live(&server)["metadata"]["resourceVersion"].clone();
     let mut status_only = live(&server);
-    status_only["metadata"]["resourceVersion"] = json!("301");
     status_only["status"]["readyReplicas"] = json!(1);
+    // The fake server stores it at a new resourceVersion of its own.
     server.set_object(&deployments(), status_only);
+    let newest = live(&server)["metadata"]["resourceVersion"].clone();
+    assert_ne!(newest, reviewed, "the change moved the version");
     core.handle
         .run_write(review.into_intent())
         .await
@@ -384,7 +387,7 @@ async fn an_undo_patches_against_the_newest_resource_version() {
     assert_eq!(sent.len(), 2, "the review's dry run and one write");
     assert_eq!(
         sent[1].2[1],
-        json!({"op": "test", "path": "/metadata/resourceVersion", "value": "301"})
+        json!({"op": "test", "path": "/metadata/resourceVersion", "value": newest})
     );
     assert_eq!(live(&server)["spec"]["template"], template("shop:2", None));
 }
