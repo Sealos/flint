@@ -675,10 +675,12 @@ impl AlertTracker {
     ///
     /// An incident of an earlier run goes only if the context that left had its server, compared
     /// exactly, when this run last listed it: a context of the same name may belong to another
-    /// process or kubeconfig and point elsewhere. One whose server is not known to match stays.
-    /// Returns whether any went.
+    /// process or kubeconfig and point elsewhere. One whose server is not known to match stays,
+    /// and one listed whose context no longer shows its server waits again, kept but not shown,
+    /// until [`Self::resume`] finds that server again. Returns whether the inbox or the history
+    /// changed.
     fn purge_removed<'a>(&mut self, present: impl Fn(&str) -> Option<Option<&'a str>>) -> bool {
-        let before = self.recent.len() + self.waiting.len();
+        let before = (self.recent.len(), self.waiting.len());
         let listed = &self.listed;
         let removed_on = |cluster: &str, server: Option<&str>| {
             present(cluster).is_none()
@@ -686,17 +688,30 @@ impl AlertTracker {
                     .get(cluster)
                     .is_some_and(|last| last.as_deref() == server)
         };
+        let mut unlisted = Vec::new();
         self.recent.retain(|r| {
             let cluster = &r.notification.cluster;
-            if r.earlier_run {
-                !removed_on(cluster, r.origin.pin.server.as_deref())
-            } else {
+            if !r.earlier_run {
                 // Raised in this run, on this run's context.
-                present(cluster).is_some()
+                return present(cluster).is_some();
             }
+            let server = r.origin.pin.server.as_deref();
+            if removed_on(cluster, server) {
+                return false;
+            }
+            if present(cluster) == Some(server) {
+                return true;
+            }
+            // Its context left or shows another server: never listed against another cluster.
+            unlisted.extend(r.incident());
+            false
         });
         self.waiting
             .retain(|i| !removed_on(&i.cluster, Some(i.server.as_str())));
+        if !unlisted.is_empty() {
+            self.waiting.extend(unlisted);
+            self.waiting.sort_by_key(|i| i.at);
+        }
         let mut listed = HashMap::new();
         let clusters = (self.recent.iter().filter(|r| r.earlier_run))
             .map(|r| &r.notification.cluster)
@@ -707,7 +722,7 @@ impl AlertTracker {
             }
         }
         self.listed = listed;
-        self.recent.len() + self.waiting.len() != before
+        (self.recent.len(), self.waiting.len()) != before
     }
 
     /// Cancels what was still on its way to the OS for `cluster`. Its alerts stay listed and its

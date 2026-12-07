@@ -2527,17 +2527,52 @@ fn a_context_removed_while_its_incidents_wait_keeps_them_unless_its_server_match
     tracker.observe(std::slice::from_ref(&other), at(900));
     assert_eq!(tracker.incidents(), before.incidents());
 
-    // Listed on its own server, re-pointed, then removed: what went was not its definition.
+    // Listed on its own server, re-pointed, then removed: what went was not its definition. It
+    // is kept, but never listed against the other server nor once its context is gone.
     tracker.observe(&[input(&prod, Reading::NotWatched)], at(1000));
     assert_eq!(tracker.recent().count(), 1);
     tracker.observe(&[input(&repointed, Reading::NotWatched)], at(1100));
+    assert_eq!(tracker.recent().count(), 0);
+    assert_eq!(tracker.incidents(), before.incidents());
+    tracker.observe(&[input(&prod, Reading::NotWatched)], at(1150));
+    assert_eq!(
+        tracker.recent().count(),
+        1,
+        "listed again on its own server"
+    );
+    tracker.observe(&[input(&repointed, Reading::NotWatched)], at(1175));
     tracker.observe(std::slice::from_ref(&other), at(1200));
+    assert_eq!(tracker.recent().count(), 0);
     assert_eq!(tracker.incidents(), before.incidents());
 
     // Listed on its own server, then removed.
     tracker.observe(&[input(&prod, Reading::NotWatched)], at(1300));
     tracker.observe(&[other], at(1400));
     assert_eq!(tracker.incidents(), Vec::new());
+}
+
+#[test]
+fn a_restored_alert_whose_context_loses_its_server_leaves_the_inbox_untouched() {
+    let prod = connected(PROD);
+    let mut before = tracker();
+    raised(&mut before, &prod, "n1");
+    let mut tracker = restarted(&before);
+    tracker.observe(&[input(&prod, Reading::NotWatched)], at(700));
+    assert_eq!(tracker.unacknowledged_count(), 1);
+
+    // Its cluster entry deleted: the context is still listed, with no server.
+    let mut serverless = connected(PROD);
+    serverless.info.server = None;
+    tracker.observe(&[input(&serverless, Reading::NotWatched)], at(800));
+    assert_eq!(tracker.recent().count(), 0);
+    assert_eq!(tracker.unacknowledged_count(), 0, "not on the badge");
+    tracker.acknowledge_all();
+    assert_eq!(tracker.incidents(), before.incidents(), "kept as it was");
+
+    // The context then goes: what went was not its definition, so it stays on disk.
+    tracker.observe(&[input(&connected("other"), Reading::NotWatched)], at(900));
+    assert_eq!(tracker.recent().count(), 0);
+    assert_eq!(tracker.incidents(), before.incidents());
 }
 
 #[test]
