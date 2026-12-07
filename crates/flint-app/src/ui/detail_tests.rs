@@ -913,3 +913,79 @@ async fn measure_frame_cost_with_a_large_yaml_document(cx: &mut TestAppContext) 
     let (p50, p95) = (times[frames / 2], times[frames * 95 / 100]);
     eprintln!("large YAML: p50 {p50:?}, p95 {p95:?} per frame (headless, {frames} frames)");
 }
+
+/// How long the annotation's key is: far more than the pane fits.
+const LONG_KEY: usize = 400;
+
+/// A pod whose annotation is far wider than the pane. In its key: a long value would be written
+/// as a folded block of short lines.
+fn long_line_pod() -> ObjectDetail {
+    fetched(
+        json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {
+                "name": "api", "namespace": "demo", "uid": "uid-api", "resourceVersion": "1",
+                "annotations": {"x".repeat(LONG_KEY): "note"}
+            },
+            "spec": {"containers": [{"name": "app", "image": "nginx"}]}
+        }),
+        vec![],
+    )
+}
+
+/// The heights of the long annotation's line and of the first line, and how far right the editor
+/// reaches past the window.
+fn yaml_layout(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    editor: &Entity<EditorState>,
+) -> (f32, f32, f32) {
+    for _ in 0..2 {
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+    cx.update_window(t.window, |_, window, cx| {
+        let editor = editor.read(cx);
+        let long = editor
+            .value()
+            .lines()
+            .position(|line| line.len() > LONG_KEY)
+            .expect("the annotation is one line of the YAML");
+        let height = |row| f32::from(editor.row_bounds(row).expect("laid out").size.height);
+        let past = editor.input_bounds().right() - window.viewport_size().width;
+        (height(long), height(0), f32::from(past))
+    })
+    .unwrap()
+}
+
+// covers UP-23: a long line wraps in the read-only YAML. The edit keeps it on one line, which
+// scrolls inside the pane.
+#[gpui_kit::test]
+async fn long_yaml_lines_wrap_when_read_and_scroll_when_edited(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_and_select(cx, &t, KindId::pods(), &[("demo", "api", 0)], "api").await;
+    wait_for_failed_fetch(cx, &t).await;
+    show_fetched(cx, &t, long_line_pod());
+    t.dispatch(cx, "detail::ShowYaml", Value::Null).unwrap();
+    cx.run_until_parked();
+
+    let pane = view(cx, &t);
+    let yaml = pane.read_with(cx, |d, _| d.yaml.clone());
+    let (long, short, past) = yaml_layout(cx, &t, &yaml);
+    assert!(long >= short * 2., "wrapped: {long} against {short}");
+    assert!(past <= 0.5, "inside the window: {past}");
+
+    cx.update_window(t.window, |_, window, cx| {
+        pane.update(cx, |pane, cx| pane.start_edit(window, cx))
+    })
+    .unwrap();
+    let editor = pane.read_with(cx, |d, _| d.edit.as_ref().expect("editing").editor.clone());
+    let (long, short, past) = yaml_layout(cx, &t, &editor);
+    assert!(
+        (long - short).abs() < 0.5,
+        "one line: {long} against {short}"
+    );
+    assert!(past <= 0.5, "inside the window: {past}");
+}

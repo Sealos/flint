@@ -4,9 +4,9 @@
 //! CPU and Memory columns against the fake metrics-server, and the hint without one.
 //!
 //! Not here: UP-60 (the detail pane's container states, rollout progress and endpoints) has no
-//! automation state to read yet, UP-62 to UP-64 need the diagram, which is not built, and
-//! watching UP-66's sparkline grow needs a clock control. UP-66's figures and UP-65's counts are in
-//! `dashboard_usage.rs` and `dashboard_counts.rs`; what a count opens is below.
+//! automation state to read yet, and UP-62 to UP-64 need the diagram, which is not built. UP-66's
+//! figures and sparklines and UP-65's counts are in `dashboard_usage.rs` and
+//! `dashboard_counts.rs`; what a count opens is below.
 
 use std::time::Duration;
 
@@ -316,7 +316,7 @@ fn up_65_the_failing_pods_count_opens_the_failing_pods() -> Result<()> {
 // covers UP-65: a click on the short-workloads tile opens the Deployments that are short of
 // their replicas, not the ones that are whole. With only one kind counted the tile opens its list
 // at once; the choice between kinds (`dashboard::OpenShortWorkloads`) appears only once a short
-// StatefulSet has outlasted its hold-down, which needs clock control (#129).
+// StatefulSet has outlasted its two-minute hold-down, which this test does not wait for.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_65_the_short_workloads_count_opens_the_short_deployments() -> Result<()> {
