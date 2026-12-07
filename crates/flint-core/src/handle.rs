@@ -1237,6 +1237,17 @@ impl CoreHandle {
         self.telemetry.updates()
     }
 
+    /// Has `cluster`'s feed poll `need` while the result lives: Warning events and claims, or pod
+    /// usage, which a feed reads only while someone does. A feed that starts later polls it too.
+    /// Starts no feed and connects nothing. Never blocks.
+    pub fn want_side_reads(
+        &self,
+        cluster: &str,
+        need: crate::telemetry::SideNeed,
+    ) -> crate::telemetry::SideInterest {
+        self.telemetry.want_side_reads(cluster, need)
+    }
+
     /// Opens a live list of `kind` on `cluster`. While the subscription lives, the kind is
     /// watched whenever the cluster is active, in both watch modes. The first
     /// [`Subscription::changed`] resolves at once, or, for a kind watched with nobody reading it,
@@ -1322,9 +1333,10 @@ impl CoreHandle {
 
     /// Marks the overview of the slot `generation` of `cluster` as showing until the result is
     /// dropped. The cluster's feed runs whether or not one is showing, in either watch mode
-    /// (#715). Reads only. A handle bound to a member starts nothing. Never blocks. The core
-    /// compares the generation as it registers, so a context re-pointed meanwhile registers
-    /// nothing, and [`OverviewInterest::telemetry`] never reads the feed of a later slot.
+    /// (#715). While it shows, the feed also polls the cluster's Warning events and claims, on the
+    /// connection it already has. Reads only. A handle bound to a member starts no connection.
+    /// Never blocks. The core compares the generation as it registers, so a context re-pointed
+    /// meanwhile registers nothing, and [`OverviewInterest::telemetry`] never reads the feed of a later slot.
     pub fn open_overview_on(&self, cluster: &str, generation: u64) -> OverviewInterest {
         let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
         let (live, seen) = watch::channel(false);
@@ -1339,6 +1351,9 @@ impl CoreHandle {
         OverviewInterest {
             id,
             requests: self.requests.clone(),
+            _counts: self
+                .telemetry
+                .want_side_reads(cluster, crate::telemetry::SideNeed::EventsAndClaims),
             bound: Some(BoundOverview {
                 cluster: cluster.to_owned(),
                 board: self.telemetry.clone(),
@@ -2773,6 +2788,8 @@ impl Drop for Subscription {
 pub struct OverviewInterest {
     id: u64,
     requests: crate::core_queue::CoreQueue<Request>,
+    /// Keeps the cluster's Warning events and claims polled while the overview shows.
+    _counts: crate::telemetry::SideInterest,
     /// Set by [`CoreHandle::open_overview_on`].
     bound: Option<BoundOverview>,
 }

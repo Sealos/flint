@@ -2,7 +2,8 @@
 //! problem list, then a card per member, worst first.
 //!
 //! It reads only the telemetry the core already holds, through
-//! [`flint_core::CoreHandle::member_telemetry`], and so adds no LIST, watch or feed. A member with
+//! [`flint_core::CoreHandle::member_telemetry`], and so adds no watch or feed; while it shows,
+//! the members' feeds poll their Warning events and claims for its counts. A member with
 //! no usable feed shows why, counts as unknown and is never healthy, and a total that lacks a
 //! member says so. A card keeps counts and two sparklines, never the objects behind them: those
 //! are read from the member's feed when a count is clicked.
@@ -312,6 +313,8 @@ pub struct SetDashboardView {
     held_row: Option<FocusHandle>,
     #[cfg(test)]
     pub(in crate::ui) test_feeds: Option<TestFeeds>,
+    /// Keeps the members' Warning events and claims polled while the dashboard shows.
+    pub(in crate::ui) counts: flint_core::telemetry::SideInterests,
     /// A build is running.
     pub(in crate::ui) reading: bool,
     /// Something changed during a build: build again when it ends.
@@ -340,6 +343,7 @@ impl SetDashboardView {
             held_row: None,
             #[cfg(test)]
             test_feeds: None,
+            counts: Default::default(),
             reading: false,
             dirty: false,
             _read: Task::ready(()),

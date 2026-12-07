@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use flint_core::ClusterId;
 use flint_core::handle::ReadPin;
+use flint_core::telemetry::SideInterests;
 use flint_core::thresholds::Thresholds;
 use gpui_kit::*;
 
@@ -21,6 +22,8 @@ pub(super) struct SetUsage {
     /// holds them. Newer readings do not count, or a busy set would publish nothing.
     pub revoked: u64,
     follow: Task<()>,
+    /// Keeps the members' pod usage polled while the open kind shows it.
+    interests: SideInterests,
 }
 
 impl Default for SetUsage {
@@ -30,6 +33,7 @@ impl Default for SetUsage {
             gates: Arc::default(),
             revoked: 0,
             follow: Task::ready(()),
+            interests: SideInterests::default(),
         }
     }
 }
@@ -38,10 +42,23 @@ impl Workspace {
     /// Replace the subscription when admission or settings change. Its first notification
     /// reads the current feeds, even if the change comes between metrics polls.
     pub(in crate::ui::workspace) fn refresh_set_usage(&mut self, cx: &mut Context<Self>) {
-        let Some(run) = &self.sets.running else {
+        let core = self.model.read(cx).core().clone();
+        let Some(run) = &mut self.sets.running else {
             return;
         };
-        let Some(subject) = UsageSubject::of(&run.kind) else {
+        let subject = UsageSubject::of(&run.kind);
+        match subject.as_ref().and_then(UsageSubject::need) {
+            Some(need) => run.usage.interests.hold(
+                &core,
+                need,
+                run.members.iter().map(|member| member.context()),
+            ),
+            None => run.usage.interests.clear(),
+        }
+        let Some(subject) = subject else {
+            return;
+        };
+        let Some(run) = &self.sets.running else {
             return;
         };
         let gates: Gates = run
