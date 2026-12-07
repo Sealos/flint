@@ -803,6 +803,18 @@ impl DetailView {
         self.fetched_containers()
     }
 
+    /// The containers of a workload's pod template its Logs can pick one of; none while RBAC
+    /// forbids its logs, or before the fetch.
+    pub(in crate::ui) fn workload_log_containers(&self) -> &[super::super::object::PodContainer] {
+        if self.access.forbidden(Gated::Logs).is_some() {
+            return &[];
+        }
+        match &self.fetch {
+            Fetch::Loaded { overview, .. } => &overview.template_containers,
+            _ => &[],
+        }
+    }
+
     /// The fetched pod's containers; empty for other kinds or before the fetch.
     fn fetched_containers(&self) -> &[super::super::object::PodContainer] {
         match &self.fetch {
@@ -814,7 +826,7 @@ impl DetailView {
     /// The log tab [`OpenLogs`], [`OpenPreviousLogs`] and [`OpenContainerLogs`] open: for a
     /// pod, the named container (or the default one), and its previous instance only if it ran
     /// before (waiting for the pod to load when no container is named); for a workload, every
-    /// container of its pods, merged (UP-45).
+    /// container of its pods, merged (UP-45), or the named one of each.
     pub(in crate::ui) fn log_plan<A: Action>(
         &self,
         container: Option<&str>,
@@ -829,13 +841,34 @@ impl DetailView {
         let namespace = self.object.namespace.clone().unwrap_or_default();
         match self.subject {
             Subject::Workload(kind) => {
-                if previous || container.is_some() {
+                if previous {
                     return Err(ActionError::rejected::<A>(format!(
-                        "a {}'s logs merge its pods; open one pod for a container or its \
-                         previous instance",
+                        "a {}'s logs merge its pods; open one pod for its previous instance",
                         kind.name()
                     )));
                 }
+                // One container of every pod, named in the pod template.
+                let container = match container {
+                    None => None,
+                    Some(name) => {
+                        if !matches!(self.fetch, Fetch::Loaded { .. }) {
+                            return Err(ActionError::rejected::<A>(
+                                "the containers are not known yet (still loading)",
+                            ));
+                        }
+                        if !self
+                            .workload_log_containers()
+                            .iter()
+                            .any(|c| c.name == name)
+                        {
+                            return Err(ActionError::rejected::<A>(format!(
+                                "the {}'s pods have no container {name}",
+                                kind.name()
+                            )));
+                        }
+                        Some(name.to_owned())
+                    }
+                };
                 return Ok(Plan::Open(LogRequest {
                     cluster,
                     subject: LogSubject::Workload(WorkloadTarget {
@@ -844,7 +877,7 @@ impl DetailView {
                             kind,
                             name: self.object.name.clone(),
                         },
-                        container: None,
+                        container,
                     }),
                     previous: false,
                 }));
