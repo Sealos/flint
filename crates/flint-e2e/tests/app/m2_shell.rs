@@ -187,26 +187,6 @@ fn size(state: &Value, index: usize) -> TtySize {
     }
 }
 
-/// Chooses the entry `label` of the open menu with the keyboard, as a user does (Down skips
-/// disabled entries), and waits for the menu to close.
-fn choose(app: &App, label: &str) -> Result<()> {
-    let state = app.wait_for("/menu/entries", Any(json!({"label": label})))?;
-    let entries = state["menu"]["entries"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let index = entries
-        .iter()
-        .position(|e| e["label"] == label)
-        .context("the entry")?;
-    for _ in entries[..=index].iter().filter(|e| e["enabled"] != false) {
-        app.press_key("down")?;
-    }
-    app.press_key("enter")?;
-    app.wait_for("/menu", Equals(Value::Null))?;
-    Ok(())
-}
-
 /// The id of the row of pod `name` in the open list.
 fn row_id(state: &Value, name: &str) -> Result<String> {
     state["list"]["rows"]
@@ -336,7 +316,7 @@ fn up_41_shell_into_a_container() -> Result<()> {
             .subresource("exec")
             .times(1),
     );
-    let (shell, i) = new_tab(&app, &[], || choose(&app, "Shell"))?;
+    let (shell, i) = new_tab(&app, &[], || choose_menu_entry(&app, "Shell"))?;
     let state = app.wait_for(&at(i, "status/state"), Equals("connecting".into()))?;
     assert_eq!(tab_at(&state, i)["kind"], "shell");
     assert_eq!(tab_at(&state, i)["status_text"], "Connecting…");

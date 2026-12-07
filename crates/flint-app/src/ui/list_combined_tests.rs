@@ -1205,3 +1205,207 @@ fn a_limited_member_counts_the_namespaces_it_left_out() {
          its namespace filter."
     ));
 }
+
+#[test]
+fn usage_sorts_the_members_raw_values_and_keeps_unknown_last_within_groups() {
+    use crate::ui::list_combined_usage::MemberSources;
+    use crate::ui::list_usage::UsageSource;
+    use flint_core::combined::CombinedSort;
+    use flint_core::metrics::{Cpu, Memory, Usage};
+
+    let nodes = |cluster: &str, shown: &str| {
+        let mut snap = snapshot(
+            cluster,
+            "Status",
+            &[("same", "ok"), ("unknown", "ok"), ("zero", "ok")],
+            SyncState::Synced,
+        );
+        Arc::make_mut(&mut snap).kind = KindId::new("", "nodes");
+        member(snap, shown, None)
+    };
+    let measured = |cpu, memory| {
+        let sample = |cpu, memory| Usage {
+            cpu: Cpu::from_nanos(cpu),
+            memory: Memory::from_bytes(memory),
+        };
+        UsageSource::Nodes(
+            Arc::new(
+                [
+                    ("same".into(), sample(cpu, memory)),
+                    ("zero".into(), sample(0, 0)),
+                ]
+                .into(),
+            ),
+            None,
+        )
+    };
+    let members = vec![nodes("west", "B"), nodes("east", "A")];
+    let sources: MemberSources = [
+        ("west".into(), (measured(10, 9), Default::default())),
+        ("east".into(), (measured(9, 10), Default::default())),
+    ]
+    .into();
+    let source = CombinedSource::with_usage(members, &sources).unwrap();
+    let order = |column, descending, grouped| {
+        let query = CombinedQuery {
+            sort: Some(CombinedSort {
+                column: key(column),
+                descending,
+            }),
+            group_by_cluster: grouped,
+            ..Default::default()
+        };
+        let computed = compute_view(&source, &query, None, None, None, None, 100);
+        computed
+            .view
+            .rows()
+            .iter()
+            .map(|&at| {
+                let member = &source.list.members()[at.member()];
+                format!(
+                    "{}:{}",
+                    member.display_name(),
+                    source.list.row_info(at).unwrap().name
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        order("flint:cpu-usage", false, false),
+        [
+            "A:zero",
+            "B:zero",
+            "A:same",
+            "B:same",
+            "A:unknown",
+            "B:unknown"
+        ]
+    );
+    assert_eq!(
+        order("flint:cpu-usage", true, false),
+        [
+            "B:same",
+            "A:same",
+            "A:zero",
+            "B:zero",
+            "A:unknown",
+            "B:unknown"
+        ]
+    );
+    assert_eq!(
+        order("flint:memory-usage", true, false),
+        [
+            "A:same",
+            "B:same",
+            "A:zero",
+            "B:zero",
+            "A:unknown",
+            "B:unknown"
+        ]
+    );
+    assert_eq!(
+        order("flint:memory-usage", false, true),
+        [
+            "A:zero",
+            "A:same",
+            "A:unknown",
+            "B:zero",
+            "B:same",
+            "B:unknown"
+        ]
+    );
+    assert_eq!(
+        order("flint:memory-usage", true, true),
+        [
+            "A:same",
+            "A:zero",
+            "A:unknown",
+            "B:same",
+            "B:zero",
+            "B:unknown"
+        ]
+    );
+}
+
+#[test]
+fn missing_metrics_name_the_members_and_hide_columns_when_none_can_show_them() {
+    use crate::ui::list_combined_usage::MemberSources;
+    use crate::ui::list_usage::UsageSource;
+    use flint_core::combined::CombinedCell;
+
+    let members = ["a", "b"].map(|cluster| {
+        member(
+            snapshot(cluster, "Status", &[("same", "ok")], SyncState::Synced),
+            &format!("shown-{cluster}"),
+            None,
+        )
+    });
+    let mut sources: MemberSources = [
+        ("a".into(), (UsageSource::Unknown, Default::default())),
+        ("b".into(), (UsageSource::NotInstalled, Default::default())),
+    ]
+    .into();
+    let source = CombinedSource::with_usage(members.to_vec(), &sources).unwrap();
+    let view = source.list.compute(&CombinedQuery::default(), 0);
+    let col = source.list.column_index(&key("flint:cpu-usage")).unwrap();
+    assert_eq!(
+        source.cell(view.rows()[0], col, 0),
+        CombinedCell::Value("unknown".into())
+    );
+    assert_eq!(source.cell(view.rows()[1], col, 0), CombinedCell::Blank);
+    assert_eq!(
+        source.usage.hint.as_deref(),
+        Some("No metrics-server on shown-b.")
+    );
+
+    sources.get_mut("a").unwrap().0 = UsageSource::NoFeed;
+    let source = CombinedSource::with_usage(members.to_vec(), &sources).unwrap();
+    assert!(source.list.column_index(&key("flint:cpu-usage")).is_none());
+    assert!(
+        source
+            .list
+            .column_index(&key("flint:memory-usage"))
+            .is_none()
+    );
+    assert_eq!(
+        source.usage.hint.as_deref(),
+        Some("No metrics-server on shown-b. No CPU and memory readings from shown-a.")
+    );
+}
+
+#[test]
+fn unchanged_members_keep_their_usage_values() {
+    use crate::ui::list_combined_usage::MemberSources;
+    use crate::ui::list_usage::UsageSource;
+    use flint_core::thresholds::Thresholds;
+
+    let listed = |cluster: &str| {
+        member(
+            snapshot(cluster, "Status", &[("same", "ok")], SyncState::Synced),
+            cluster,
+            None,
+        )
+    };
+    let mut members = vec![listed("a"), listed("b")];
+    let sources: MemberSources = ["a", "b"]
+        .map(|c| (c.into(), (UsageSource::Unknown, Thresholds::default())))
+        .into();
+    let first = CombinedSource::with_usage(members.clone(), &sources).unwrap();
+    // Only b's rows changed: a's values are the ones already worked out.
+    members[1] = listed("b");
+    let next =
+        CombinedSource::with_usage_after(members.clone(), &sources, Some(&first.usage)).unwrap();
+    let values = |source: &CombinedSource, member: usize| {
+        let view = source.list.compute(&CombinedQuery::default(), 0);
+        source.usage_values(view.rows()[member]).unwrap().0.clone()
+    };
+    assert!(Arc::ptr_eq(&values(&first, 0), &values(&next, 0)));
+    assert!(!Arc::ptr_eq(&values(&first, 1), &values(&next, 1)));
+
+    // New readings of the same rows are worked out again.
+    let mut sources = sources;
+    sources.get_mut("a").unwrap().0 = UsageSource::Nodes(Default::default(), None);
+    let read = CombinedSource::with_usage_after(members, &sources, Some(&next.usage)).unwrap();
+    assert!(!Arc::ptr_eq(&values(&next, 0), &values(&read, 0)));
+    assert!(Arc::ptr_eq(&values(&next, 1), &values(&read, 1)));
+}

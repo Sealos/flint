@@ -1,7 +1,8 @@
 //! The resource actions of a selected row (UP-53, UP-54, UP-134, UP-135, UP-140, UP-160): delete,
 //! scale, rollout restart, cordon, uncordon, drain, an autoscaler's pause, hold and resume, a
 //! Karpenter node's protection from disruption, a CronJob's suspension, and a CronJob's Trigger
-//! Now (UP-161), which creates a Job from its template.
+//! Now (UP-161), which creates a Job from its template, and a Deployment's Undo Rollout (#1073),
+//! which puts back its previous revision's pod template.
 //!
 //! Each is a registered action. It asks what it needs first (a replica count, a drain's options),
 //! has the core review it ([`CoreHandle::review_write`](flint_core::CoreHandle::review_write)),
@@ -26,6 +27,7 @@ use flint_core::cronjob_suspend::{self, SuspendChange};
 use flint_core::display::{ClusterNames, cluster_name_key, single_line};
 use flint_core::karpenter_protect::{self, ProtectChange};
 use flint_core::redact::first_line;
+use flint_core::rollout_undo;
 use flint_core::write::{
     BlockedReason, DrainProgress, DrainReport, PodName, ResourceChange, WriteAction, WriteError,
     WriteOutcome, WriteProposal, WriteReview, WriteTarget,
@@ -44,7 +46,7 @@ use super::notice::{notice, notice_with};
 use super::registry::{
     self, Bind, CordonNode, DeleteObject, DrainNode, DrainOption, HoldReplicas, OnView,
     PauseAutoscaler, ProtectNode, RestartObject, ResumeAutoscaler, ResumeCronJob, ScaleObject,
-    ShowDrainReport, SuspendCronJob, ToggleDrainOption, TriggerCronJob, UncordonNode,
+    ShowDrainReport, SuspendCronJob, ToggleDrainOption, TriggerCronJob, UncordonNode, UndoRollout,
     UnprotectNode,
 };
 use super::row_menu::Availability;
@@ -94,6 +96,9 @@ pub(in crate::ui) enum ResourceAction {
     ResumeCronJob,
     /// A CronJob's ([`flint_core::cronjob_trigger`]): creates a Job from its template now.
     TriggerCronJob,
+    /// A Deployment's ([`flint_core::rollout_undo`]): puts back its previous revision's pod
+    /// template.
+    UndoRollout,
 }
 
 impl ResourceAction {
@@ -123,6 +128,7 @@ impl ResourceAction {
             ResourceAction::SuspendCronJob => "Suspend…",
             ResourceAction::ResumeCronJob => "Resume Schedule…",
             ResourceAction::TriggerCronJob => "Trigger Now…",
+            ResourceAction::UndoRollout => "Undo Rollout…",
         }
     }
 
@@ -143,6 +149,7 @@ impl ResourceAction {
             ResourceAction::SuspendCronJob => Box::new(SuspendCronJob),
             ResourceAction::ResumeCronJob => Box::new(ResumeCronJob),
             ResourceAction::TriggerCronJob => Box::new(TriggerCronJob),
+            ResourceAction::UndoRollout => Box::new(UndoRollout),
         }
     }
 
@@ -164,6 +171,7 @@ impl ResourceAction {
             (any.is::<SuspendCronJob>(), ResourceAction::SuspendCronJob),
             (any.is::<ResumeCronJob>(), ResourceAction::ResumeCronJob),
             (any.is::<TriggerCronJob>(), ResourceAction::TriggerCronJob),
+            (any.is::<UndoRollout>(), ResourceAction::UndoRollout),
         ]
         .into_iter()
         .find_map(|(is, resource)| is.then_some(resource))
@@ -186,6 +194,7 @@ impl ResourceAction {
             ResourceAction::SuspendCronJob => "suspended",
             ResourceAction::ResumeCronJob => "resumed",
             ResourceAction::TriggerCronJob => "triggered",
+            ResourceAction::UndoRollout => "rolled back",
         }
     }
 
@@ -206,6 +215,7 @@ impl ResourceAction {
             ResourceAction::SuspendCronJob => "Can't suspend it",
             ResourceAction::ResumeCronJob => "Can't resume it",
             ResourceAction::TriggerCronJob => "Can't trigger it",
+            ResourceAction::UndoRollout => "Can't undo its rollout",
         }
     }
 }
@@ -361,6 +371,9 @@ pub(in crate::ui) fn offered_for(
     }
     if action_kinds::restarts(kind) {
         actions.push(ResourceAction::RolloutRestart);
+    }
+    if rollout_undo::is_deployments(kind) {
+        actions.push(ResourceAction::UndoRollout);
     }
     let holds = autoscaler_hold::offered(kind);
     actions.extend(holds.iter().copied().map(ResourceAction::of_hold));
@@ -651,6 +664,7 @@ pub(in crate::ui) fn request(
         ResourceAction::SuspendCronJob => WriteProposal::Suspend(SuspendChange::Suspend),
         ResourceAction::ResumeCronJob => WriteProposal::Suspend(SuspendChange::Resume),
         ResourceAction::TriggerCronJob => WriteProposal::TriggerNow,
+        ResourceAction::UndoRollout => WriteProposal::UndoRollout,
         ResourceAction::Delete => WriteProposal::Delete,
         ResourceAction::RolloutRestart => WriteProposal::RolloutRestart,
         ResourceAction::Cordon => WriteProposal::Cordon,
@@ -1768,7 +1782,7 @@ mod tests {
                 apps("deployments"),
                 true,
                 None,
-                &[A::Scale, A::RolloutRestart, A::Delete][..],
+                &[A::Scale, A::RolloutRestart, A::UndoRollout, A::Delete][..],
             ),
             (
                 apps("statefulsets"),

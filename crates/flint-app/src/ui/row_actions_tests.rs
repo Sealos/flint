@@ -729,7 +729,8 @@ async fn a_workload_rows_logs_merge_its_pods(cx: &mut TestAppContext) {
             "Copy Name",
             "",
             "Scale…",
-            "Rollout Restart…"
+            "Rollout Restart…",
+            "Undo Rollout…"
         ]
     );
     assert_eq!(registry::label::<registry::OpenLogs>(), "Open Logs");
@@ -854,7 +855,8 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
             "Copy Name",
             "",
             "Scale…",
-            "Rollout Restart…"
+            "Rollout Restart…",
+            "Undo Rollout…"
         ]
     );
     assert_eq!(pods.asked(), 1, "the pods listed still hold");
@@ -885,7 +887,8 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
             "Copy Name",
             "",
             "Scale…",
-            "Rollout Restart…"
+            "Rollout Restart…",
+            "Undo Rollout…"
         ]
     );
     assert_eq!(pods.waiting(), [Freshness::Cached]);
@@ -909,7 +912,8 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
             "Copy Name",
             "",
             "Scale…",
-            "Rollout Restart…"
+            "Rollout Restart…",
+            "Undo Rollout…"
         ]
     );
     assert_eq!(shell_button_disabled(cx, &t), Some(false));
@@ -2186,7 +2190,8 @@ async fn a_stale_or_failed_pod_list_does_not_disable_shell(cx: &mut TestAppConte
             "Copy Name",
             "",
             "Scale…",
-            "Rollout Restart…"
+            "Rollout Restart…",
+            "Undo Rollout…"
         ]
     );
     press(cx, &t, "escape");
@@ -2695,7 +2700,8 @@ async fn a_workload_rows_shell_picks_the_pod_then_the_container(cx: &mut TestApp
             "Copy Name",
             "",
             "Scale…",
-            "Rollout Restart…"
+            "Rollout Restart…",
+            "Undo Rollout…"
         ],
         "several pods: no pod is named in the entry"
     );
@@ -3751,11 +3757,9 @@ async fn job_logs_stay_on_their_cluster_and_name(cx: &mut TestAppContext) {
     assert!(refusal(cx, &t).is_some());
 }
 
-// covers #251: a cluster set's rows do not show pods (the list is the set's, not the member's),
-// and a Job's logs on a member open only on the server it was admitted on. A set's combined
-// rows have no row menu yet, so these are the registry's actions, dispatched directly.
+// Both reads refuse a pin for a different server, even for an admitted set member.
 #[gpui_kit::test]
-async fn set_rows_refuse_show_pods_and_other_servers(cx: &mut TestAppContext) {
+async fn set_row_reads_refuse_other_servers(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     let pods = FakePods::install(cx);
@@ -3773,12 +3777,11 @@ async fn set_rows_refuse_show_pods_and_other_servers(cx: &mut TestAppContext) {
         .unwrap();
     t.wait_for_element(cx, "cluster-set-view").await;
     let pin = row_pin(cx, &t, "kind-alpha");
-    let asked = pods.asked();
-    assert!(dispatch(cx, &t, "row::ShowPods", show_pods_of("web", &pin)).is_err());
-    assert_eq!(pods.asked(), asked, "nothing is read");
-
     let mut elsewhere = pin.clone();
     elsewhere.server = Some(MOVED.into());
+    let asked = pods.asked();
+    assert!(dispatch(cx, &t, "row::ShowPods", show_pods_of("web", &elsewhere)).is_err());
+    assert_eq!(pods.asked(), asked, "nothing is read");
     dispatch(
         cx,
         &t,

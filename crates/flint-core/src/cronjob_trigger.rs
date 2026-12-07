@@ -217,7 +217,7 @@ const CONTAINER_FIELDS: [&str; 6] = ["name", "image", "command", "args", "env", 
 /// Whether `written` holds everything `sent` holds: each field of an object (and nothing for an
 /// absent one), each item of a list of the same length, each other value equal. What the server
 /// adds as a default (`fieldRef.apiVersion`, say) is not a change.
-fn holds(sent: &Value, written: &Value) -> bool {
+pub(crate) fn holds(sent: &Value, written: &Value) -> bool {
     match (sent, written) {
         (Value::Object(sent), Value::Object(written)) => sent
             .iter()

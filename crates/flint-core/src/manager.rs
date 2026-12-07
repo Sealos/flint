@@ -1212,8 +1212,15 @@ impl ClusterManager {
             } => {
                 let _ = reply.send(self.helm_client(&cluster, pin, member.as_ref()));
             }
-            Request::MemberClient { member, reply } => {
-                let _ = reply.send(self.member_client(&member));
+            Request::MemberClient { member, pin, reply } => {
+                let result = match pin
+                    .as_ref()
+                    .and_then(|pin| self.read_pin_changed(member.context(), pin))
+                {
+                    Some(why) => Err(why),
+                    None => self.member_client(&member),
+                };
+                let _ = reply.send(result);
             }
             Request::FetchObject {
                 cluster,
@@ -7241,6 +7248,39 @@ users:
             None,
             "other is intact"
         );
+    }
+
+    #[tokio::test]
+    async fn a_member_client_checks_the_row_definition_even_on_the_same_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_reading(dir.path(), &kubeconfig_with("https://remote-a")).await;
+        let member = manager
+            .admit_running_set(vec![
+                crate::settings::ClusterPin::new("dev", "https://remote-a"),
+                crate::settings::ClusterPin::new("other", "https://other"),
+            ])
+            .unwrap()
+            .remove(0);
+        let server = Some(member.server().to_owned());
+        let definition = manager
+            .contexts
+            .shown(member.context(), server.as_deref())
+            .definition;
+        let (reply, result) = tokio::sync::oneshot::channel();
+        manager.handle_request(Request::MemberClient {
+            member,
+            pin: Some(crate::handle::ReadPin {
+                definition: definition + 1,
+                server,
+            }),
+            reply,
+        });
+        let why = result
+            .await
+            .unwrap()
+            .err()
+            .expect("the stale row pin is refused");
+        assert!(why.contains("changed since this view opened"), "{why}");
     }
 
     // A member that left its server, even if it came back, gets no watch from a new subscription.

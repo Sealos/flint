@@ -83,7 +83,7 @@ use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
     NamespacePickerPrevious, OpenNamespaceFilter, PauseAutoscaler, ProtectNode, RestartObject,
     ResumeAutoscaler, ResumeCronJob, ScaleObject, ShowDrainReport, StopFollowingRollouts,
-    SuspendCronJob, TriggerCronJob, UncordonNode, UnprotectNode,
+    SuspendCronJob, TriggerCronJob, UncordonNode, UndoRollout, UnprotectNode,
 };
 use super::super::registry::{
     ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
@@ -287,6 +287,9 @@ impl Workspace {
         })
         .bind::<TriggerCronJob>(|this, _, window, cx| {
             resource_actions::request(this, ResourceAction::TriggerCronJob, window, cx)
+        })
+        .bind::<UndoRollout>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::UndoRollout, window, cx)
         })
         .bind::<ShowDrainReport>(|this, _, window, cx| {
             let names = this.cluster_names(cx);
@@ -673,6 +676,9 @@ impl Workspace {
             .when::<TriggerCronJob>(|ws, cx| {
                 resource_actions::available(ws, ResourceAction::TriggerCronJob, cx).is_ok()
             })
+            .when::<UndoRollout>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::UndoRollout, cx).is_ok()
+            })
             .when::<RestartAcrossSet>(|ws, cx| {
                 fleet_view::available(ws, FleetChoice::RolloutRestart, cx).is_ok()
             })
@@ -704,7 +710,8 @@ impl Workspace {
             .add::<CompareObject>(
                 |_, _| true,
                 |ws, a, cx| {
-                    compare::can_compare(&a.cluster, ws.known_clusters(cx))
+                    ws.compare_candidates(&a.cluster, cx)
+                        .can_compare(&a.cluster)
                         .map_err(ActionError::rejected::<CompareObject>)
                 },
             )
@@ -1823,7 +1830,7 @@ impl Workspace {
     pub(in crate::ui) fn compare_check(&self, cx: &App) -> Result<(), String> {
         let detail = self.detail_view().ok_or("no object is selected")?;
         let origin = &detail.read(cx).object().cluster;
-        compare::can_compare(origin, &self.model.read(cx).clusters)
+        self.compare_candidates(origin, cx).can_compare(origin)
     }
 
     /// Opens (or shows) the selected object's compare tab, focused. Strictly read-only.
@@ -1846,7 +1853,10 @@ impl Workspace {
 
     /// Opens (or shows) the compare tab of the exact object a row's menu was opened on.
     fn compare_object(&mut self, a: &CompareObject, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(why) = compare::can_compare(&a.cluster, self.known_clusters(cx)) {
+        if let Err(why) = self
+            .compare_candidates(&a.cluster, cx)
+            .can_compare(&a.cluster)
+        {
             self.refuse(compare::refused(&why), cx);
             return;
         }
@@ -1860,16 +1870,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let clusters = compare::compare_clusters(&origin, self.known_clusters(cx));
+        let candidates = self.compare_candidates(&origin, cx);
+        let clusters = candidates.columns(&origin);
+        let scope = candidates.scope;
         let key = TabKey::Compare(origin.clone(), target.clone());
         let tab_cluster = self.tab_cluster(&key, cx);
         let model = self.model.clone();
-        let columns = clusters.clone();
+        let (columns, opened_in) = (clusters.clone(), scope.clone());
         let id = self.open_tab(
             key,
             tab_cluster,
             move |_, cx| {
-                DockTab::Compare(cx.new(|cx| CompareView::new(model, origin, target, columns, cx)))
+                DockTab::Compare(cx.new(|cx| {
+                    CompareView::new(model, origin, target, columns, cx).scoped(opened_in)
+                }))
             },
             true,
             window,
@@ -1878,13 +1892,20 @@ impl Workspace {
         // A tab already open may hold a column whose cluster has changed since.
         if let Some(DockTab::Compare(view)) = self.dock.read(cx).tab(id) {
             let view = view.clone();
-            view.update(cx, |view, cx| view.reopen(clusters, cx));
+            view.update(cx, |view, cx| view.reopen(clusters, scope, cx));
         }
     }
 
-    /// Every cluster in kubeconfig, as last reported.
-    pub(in crate::ui) fn known_clusters<'a>(&self, cx: &'a App) -> &'a [ClusterSummary] {
-        &self.model.read(cx).clusters
+    /// The clusters an object on `origin` can be compared across: the open set's current members
+    /// when `origin` is a member of it, otherwise every cluster in kubeconfig.
+    pub(in crate::ui) fn compare_candidates<'a>(
+        &self,
+        origin: &str,
+        cx: &'a App,
+    ) -> compare::CompareCandidates<'a> {
+        let members = super::sets::sidebar_set_members(self.sets.running.as_ref())
+            .filter(|_| self.sets.has_member(Some(origin)));
+        compare::candidates(&self.model.read(cx).clusters, members.as_deref())
     }
 
     /// Opens the confirmation naming the context and its server; confirming unlocks it until

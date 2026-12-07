@@ -65,7 +65,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   empty `KUBECONFIG` falls back to `~/.kube/config`, as with kubectl.)
 - **When** I open Flint.
 - **Then** an empty state names the paths that were searched and the value of `KUBECONFIG`. Broken files show their file
-  name and the first line of the error, with details in a tooltip. Valid files still load. Nothing crashes.
+  name and the first line of the error, with details in a tooltip. Valid files still load. Missing configured files are
+  shown with their path, Copy Path, and Open Settings alongside loaded clusters as well. Nothing crashes.
 - Tests: unit, ui.
 
 ### UP-03 Connect to a cluster
@@ -1329,6 +1330,37 @@ Deferred until cluster sets are scheduled (#199).
   `crates/flint-app/src/ui/write_confirm.rs`, `crates/flint-app/src/ui/detail_access.rs`), ui
   (`crates/flint-app/src/ui/resource_actions.rs`, `crates/flint-app/src/ui/resource_actions_tests.rs`), e2e
   (`crates/flint-e2e/tests/cronjob_trigger.rs`).
+
+### UP-163 Undo a Deployment's rollout
+- **When** I select a Deployment and choose Undo Rollout… from its row menu (or the Resource menu or command palette).
+- **Then** Flint reads the ReplicaSets the Deployment controls (listed by its whole selector) and picks its previous revision: the highest
+  `deployment.kubernetes.io/revision` below the Deployment's own. A confirmation names the cluster, server, namespace
+  and Deployment, the revision it goes back from and to, and the ReplicaSet that revision is kept in; it says only the
+  pod template changes (replicas, strategy and the rest of the spec stay) and shows the pod template's whole diff,
+  current against that revision (without the `pod-template-hash` label the controller adds). Unlike `kubectl rollout
+  undo`, the Deployment's annotations are not copied from the ReplicaSet: what is shown is all that is written. The
+  GitOps "will be reverted" warning is read from the live Deployment, as for any write.
+- **Refused, saying why**, before any confirmation: no earlier revision is kept (its `revisionHistoryLimit`), the
+  Deployment never rolled out (no revision annotation), it is paused, the earlier revision has the same template, or its
+  controller has not taken up its latest change yet (its template is not the one of the revision it says), so the
+  revision below would not be the previous one, or two of its ReplicaSets claim the same revision (which one is meant
+  is ambiguous, so none is picked).
+- The server dry-runs the change at review, so RBAC, a webhook or a quota refusing it shows before the confirmation.
+  The review binds the Deployment's uid, pod template, revision and `paused`. On confirm, Flint reads it once more:
+  another value of any of those is a conflict that opens a new review, and nothing is written; a status update or a
+  scale is not. Then the write is one JSON Patch that tests the uid and the `resourceVersion` of that last read and
+  replaces `spec.template` whole: a change after that read fails the test (the server's 422) or is refused as a
+  conflict (409), told either way as the Deployment changed since the review, never overwritten,
+  and never retried. A cluster that stores another template than the one its dry run stored at review (a webhook
+  putting back a field the undo removes, say) shows a warning, not "Put back".
+- Enter cancels: it replaces every pod with an older template. A protected cluster, a kubeconfig that can't be read,
+  or RBAC refusing the patch of the Deployment or the list of ReplicaSets in its namespace disables or refuses it as
+  for UP-53 and UP-54.
+- Once written, its rollout is followed as for a restart (UP-53): done, stuck or failed, in the same notice.
+- For one Deployment on one cluster: it does not run across a cluster set.
+- Tests: unit (`crates/flint-core/src/rollout_undo.rs`, `crates/flint-app/src/ui/write_confirm.rs`), ui
+  (`crates/flint-app/src/ui/resource_actions.rs`, `crates/flint-app/src/ui/row_actions_tests.rs`), e2e
+  (`crates/flint-e2e/tests/rollout_undo.rs`).
 
 ### UP-158 Give the list more room
 - **When** I collapse the cluster sidebar (Cmd-B, or View > Hide Cluster Sidebar), the navigation pane (Cmd-Alt-B, or

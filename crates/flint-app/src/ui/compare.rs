@@ -7,6 +7,7 @@
 //! re-pointed cluster is not asked, and what a re-pointed one answered is dropped.
 //! The comparison itself is [`flint_core::compare`].
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use flint_core::compare::{
@@ -78,6 +79,10 @@ const REMOVED: &str = "no longer in kubeconfig";
 pub const CHANGED: &str = "its connection changed since this comparison opened; open it again";
 /// Why there is nothing to compare with.
 pub const NO_OTHER_CLUSTER: &str = "no other cluster is connected";
+/// Why there is nothing in the open set to compare with.
+pub const NO_OTHER_SET_MEMBER: &str = "no other member of this set is connected";
+/// Why a member that left the open set is not compared: it may now be another server.
+pub const LEFT_SET: &str = "this cluster has left the set";
 
 /// A row's height.
 const ROW_HEIGHT: f32 = 24.;
@@ -245,6 +250,58 @@ fn is_connected(cluster: &ClusterSummary) -> bool {
     matches!(cluster.state, ConnectionState::Connected(_))
 }
 
+/// The clusters an object can be compared across: the open set's current members when comparing
+/// from inside a set, otherwise every cluster in kubeconfig.
+#[derive(Debug, Clone)]
+pub struct CompareCandidates<'a> {
+    pub clusters: Cow<'a, [ClusterSummary]>,
+    /// The open set's current members, when the comparison is kept inside it.
+    pub scope: Option<Vec<String>>,
+}
+
+impl CompareCandidates<'_> {
+    /// The columns for an object on `origin`.
+    pub fn columns(&self, origin: &str) -> Vec<String> {
+        compare_clusters(origin, &self.clusters)
+    }
+
+    /// Whether an object on `origin` can be compared now: `Err` says why not.
+    pub fn can_compare(&self, origin: &str) -> Result<(), String> {
+        match &self.scope {
+            Some(members) if !members.iter().any(|m| m == origin) => Err(LEFT_SET.to_owned()),
+            scope => can_compare_in(origin, &self.clusters, scope.is_some()),
+        }
+    }
+
+    /// Whether a cluster other than `origin` could be compared with now.
+    pub fn has_other(&self, origin: &str) -> bool {
+        has_other_cluster(origin, &self.clusters)
+    }
+}
+
+/// Narrows `clusters` to `set_members`, the current members of the open set that admitted
+/// `origin`; `None` when no set did, which keeps all. An `origin` missing from them has left.
+pub fn candidates<'a>(
+    clusters: &'a [ClusterSummary],
+    set_members: Option<&[&str]>,
+) -> CompareCandidates<'a> {
+    let Some(members) = set_members else {
+        return CompareCandidates {
+            clusters: Cow::Borrowed(clusters),
+            scope: None,
+        };
+    };
+    CompareCandidates {
+        clusters: clusters
+            .iter()
+            .filter(|c| members.contains(&c.info.name.as_str()))
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        scope: Some(members.iter().map(|&m| m.to_owned()).collect()),
+    }
+}
+
 /// The columns for an object on `origin`: it first, then every other connected cluster, and the
 /// paused ones, which show why they were not read rather than disappear.
 pub fn compare_clusters(origin: &str, clusters: &[ClusterSummary]) -> Vec<String> {
@@ -258,8 +315,7 @@ pub fn compare_clusters(origin: &str, clusters: &[ClusterSummary]) -> Vec<String
         .collect()
 }
 
-/// Whether an object on `origin` can be compared now: `Err` says why not.
-pub fn can_compare(origin: &str, clusters: &[ClusterSummary]) -> Result<(), String> {
+fn can_compare_in(origin: &str, clusters: &[ClusterSummary], in_set: bool) -> Result<(), String> {
     if let Some(why) = held_back(origin, clusters) {
         return Err(format!("this cluster is {why}"));
     }
@@ -271,6 +327,8 @@ pub fn can_compare(origin: &str, clusters: &[ClusterSummary]) -> Result<(), Stri
     }
     if has_other_cluster(origin, clusters) {
         Ok(())
+    } else if in_set {
+        Err(NO_OTHER_SET_MEMBER.to_owned())
     } else {
         Err(NO_OTHER_CLUSTER.to_owned())
     }
@@ -353,6 +411,8 @@ pub struct CompareView {
     clusters: Vec<String>,
     /// What each column's cluster was when it opened. `None`: it was not in kubeconfig.
     pins: Vec<Option<ReadPin>>,
+    /// The set members the columns were chosen among ([`CompareCandidates::scope`]).
+    scope: Option<Vec<String>>,
     names: ClusterNames,
     reads: Vec<SideRead>,
     options: CompareOptions,
@@ -396,6 +456,7 @@ impl CompareView {
             reads: vec![SideRead::Reading; clusters.len()],
             clusters,
             pins,
+            scope: None,
             names,
             options: CompareOptions::default(),
             show_same: false,
@@ -408,6 +469,12 @@ impl CompareView {
         };
         view.refresh(cx);
         view
+    }
+
+    /// Records the scope the columns given to [`Self::new`] were chosen in.
+    pub fn scoped(mut self, scope: Option<Vec<String>>) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// The handlers of this view's registered actions.
@@ -469,9 +536,15 @@ impl CompareView {
         self.recompare(cx);
     }
 
-    /// Opened again on this object: if a column's cluster has changed, every column takes the
-    /// clusters as they are now. A tab whose columns all still hold is left as it is.
-    pub fn reopen(&mut self, clusters: Vec<String>, cx: &mut Context<Self>) {
+    /// Opened again on this object: if a column's cluster has changed, or the comparison is now
+    /// scoped to other members (a set opened, closed or lost one), every column takes the clusters
+    /// as they are now. A tab whose columns all still hold is left as it is.
+    pub fn reopen(
+        &mut self,
+        clusters: Vec<String>,
+        scope: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
         let stale = {
             let known = &self.source.read(cx).clusters;
             self.clusters
@@ -479,9 +552,10 @@ impl CompareView {
                 .zip(&self.pins)
                 .any(|(c, pin)| column_held(c, pin.as_ref(), known) == Some(CHANGED))
         };
-        if !stale {
+        if !stale && scope == self.scope {
             return;
         }
+        self.scope = scope;
         self.clusters = distinct(clusters);
         self.pins = column_pins(&self.clusters, &self.source.read(cx).clusters);
         self.follow_names(cx);

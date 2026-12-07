@@ -230,6 +230,11 @@ impl ObjectAccess {
                 | ResourceAction::SuspendCronJob
                 | ResourceAction::ResumeCronJob,
             ) => vec![object("patch")],
+            // A Deployment's undo patches it, from its ReplicaSets listed in its namespace.
+            Gated::Write(ResourceAction::UndoRollout) => vec![
+                object("patch"),
+                on("apps", "replicasets", None, None, "list"),
+            ],
             // A CronJob's trigger creates a Job in its namespace; the CronJob is only read.
             Gated::Write(ResourceAction::TriggerCronJob) => {
                 vec![on("batch", "jobs", None, None, "create")]

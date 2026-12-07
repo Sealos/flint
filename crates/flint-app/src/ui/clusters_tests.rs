@@ -163,7 +163,7 @@ async fn the_empty_sidebar_opens_the_paths_settings(cx: &mut TestAppContext) {
     assert!(t.find(cx, "settings-kubeconfig-add").is_some());
 }
 
-// With contexts loaded, a configured file that is not there is still named.
+// With contexts loaded, a configured file that is not there is still named with its actions.
 #[gpui_kit::test]
 async fn a_missing_file_is_named_next_to_loaded_contexts(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -176,8 +176,16 @@ async fn a_missing_file_is_named_next_to_loaded_contexts(cx: &mut TestAppContext
     })
     .await;
     assert_eq!(
-        t.label(cx, "kubeconfig-missing-0"),
-        Some(format!("Not found: {shown}"))
+        t.label(cx, ("searched-path", 0usize)),
+        Some(format!("{shown} (not found)"))
+    );
+    assert_eq!(
+        t.label(cx, format!("copy-searched-path-{shown}")),
+        Some("Copy Path".to_owned())
+    );
+    assert_eq!(
+        t.label(cx, "kubeconfig-open-settings"),
+        Some("Open Settings".to_owned())
     );
 }
 
