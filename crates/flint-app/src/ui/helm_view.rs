@@ -35,6 +35,10 @@ const PANE_LOADING: &str = "Loading…";
 /// Lines moved by Page Up and Page Down.
 const PAGE: usize = 20;
 pub const EMPTY: &str = "No Helm releases on this cluster.";
+/// Above a list the read ran out of time for.
+pub const TIMED_OUT_NOTE: &str = "The cluster did not answer in time, so this list is \
+                                  incomplete: releases may be missing, and a row may not be its \
+                                  release's newest revision.";
 pub const NO_VALUES: &str = "This release has no user-supplied values.";
 /// Ends a history that leaves revisions out.
 pub const HISTORY_INCOMPLETE: &str =
@@ -213,12 +217,11 @@ const NAMESPACE_MAX_WIDTH: f32 = 110.;
 /// One row, in one line, for accessibility and tests.
 pub fn release_label(r: &HelmRelease) -> String {
     format!(
-        "{} in {}, revision {}, {}, {}",
+        "{} in {}, revision {}, {}",
         one_line(&r.name),
         one_line(&r.namespace),
         r.revision,
         one_line(&r.status),
-        one_line(&r.chart),
     )
 }
 
@@ -256,9 +259,11 @@ pub struct HelmView {
     /// answers.
     pin: Option<Result<HelmPin, HelmError>>,
     _pinning: Task<()>,
-    /// What the list leaves out when only some namespaces' Secrets could be read
-    /// ([`flint_core::helm::LimitedView::note`]), from the last list read.
+    /// What the list shown leaves out: that its read ran out of time ([`TIMED_OUT_NOTE`]), or
+    /// that only some namespaces could be read ([`flint_core::helm::LimitedView::note`]).
     limited: Option<String>,
+    /// The list shown is one its read ran out of time for.
+    timed_out: bool,
     focus: FocusHandle,
     releases: Load<Arc<[HelmRelease]>>,
     /// When `releases` was last read successfully.
@@ -298,6 +303,7 @@ impl HelmView {
             pin: None,
             _pinning,
             limited: None,
+            timed_out: false,
             focus: cx.focus_handle(),
             releases: Load::Loading,
             read_at: None,
@@ -436,19 +442,26 @@ impl HelmView {
             .map(|(name, namespace)| (name.to_owned(), namespace.to_owned()));
         self.refreshing = false;
         let kept = matches!(self.releases, Load::Ready(_));
+        // A whole list already on screen is not given up for part of one: that read failed.
+        let whole =
+            matches!(&self.releases, Load::Ready(shown) if !shown.is_empty()) && !self.timed_out;
         match result {
+            Ok(HelmOutput::Releases {
+                timed_out: true, ..
+            }) if whole => self.read_error = Some(HelmError::TimedOut),
             Ok(HelmOutput::Releases {
                 releases,
                 truncated,
+                timed_out,
                 limited,
             }) => {
-                self.limited = (!limited.is_empty()).then(|| {
-                    limited
-                        .iter()
-                        .map(|limited| limited.note())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                });
+                let notes: Vec<String> = timed_out
+                    .then(|| TIMED_OUT_NOTE.to_owned())
+                    .into_iter()
+                    .chain(limited.iter().map(|limited| limited.note()))
+                    .collect();
+                self.limited = (!notes.is_empty()).then(|| notes.join(" "));
+                self.timed_out = timed_out;
                 self.read_at = Some(jiff::Timestamp::now());
                 self.read_error = None;
                 self.selected = keep_selection(
@@ -777,6 +790,7 @@ impl Render for HelmView {
             (Load::Loading, _) => "Loading…".to_owned(),
             (Load::Failed(_), _) => "Helm releases".to_owned(),
             (Load::Ready(_), true) if count >= MAX_ROWS => format!("First {MAX_ROWS} releases"),
+            (Load::Ready(_), true) if count == 1 => "1 release, list incomplete".to_owned(),
             (Load::Ready(_), true) => format!("{count} releases, list incomplete"),
             (Load::Ready(_), false) if count == 1 => "1 release".to_owned(),
             (Load::Ready(_), false) => format!("{count} releases"),
@@ -962,8 +976,8 @@ mod tests {
     use crate::ui::support_tests::{TestWorkspace, open_workspace};
 
     use super::{
-        HISTORY_INCOMPLETE, HelmView, Lines, Load, NO_VALUES, Pane, details_text, history_text,
-        keep_selection, pane_lines, release_label,
+        HISTORY_INCOMPLETE, HelmView, Lines, Load, NO_VALUES, Pane, TIMED_OUT_NOTE, details_text,
+        history_text, keep_selection, pane_lines, release_label,
     };
     use std::sync::Arc;
 
@@ -972,9 +986,7 @@ mod tests {
             name: name.into(),
             namespace: namespace.into(),
             revision: 2,
-            updated: "now".into(),
             status: "deployed".into(),
-            chart: "web-1.0".into(),
         }
     }
 
@@ -1003,6 +1015,7 @@ mod tests {
         let list = || HelmOutput::Releases {
             releases: [release("web", "demo")].into(),
             truncated: false,
+            timed_out: false,
             limited: Vec::new(),
         };
         view.update(cx, |view, cx| view.list_loaded(Ok(list()), cx));
@@ -1339,6 +1352,7 @@ mod tests {
         let list = |limited: Vec<LimitedView>| HelmOutput::Releases {
             releases: [release("web", "demo")].into(),
             truncated: false,
+            timed_out: false,
             limited,
         };
         view.update(cx, |view, cx| {
@@ -1353,6 +1367,56 @@ mod tests {
         view.update(cx, |view, cx| view.list_loaded(Ok(list(Vec::new())), cx));
         let cleared = view.read_with(cx, |view, _| view.limited.is_none());
         assert!(cleared);
+    }
+
+    // A read that ran out of time shows its rows and says they are not all; a whole list on
+    // screen is kept instead, and a later whole one clears the note.
+    #[gpui_kit::test]
+    async fn the_view_says_when_the_list_ran_out_of_time(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = open_helm(cx, &t);
+        t.wait_for_element(cx, "helm-releases-view").await;
+        let list = |names: &[&str], timed_out: bool| HelmOutput::Releases {
+            releases: names.iter().map(|name| release(name, "demo")).collect(),
+            truncated: timed_out,
+            timed_out,
+            limited: Vec::new(),
+        };
+
+        view.update(cx, |view, cx| {
+            view.releases = Load::Loading;
+            view.list_loaded(Ok(list(&["web"], true)), cx)
+        });
+        t.wait_for_element(cx, "helm-limited-view").await;
+        assert_eq!(
+            t.label(cx, "helm-limited-view").as_deref(),
+            Some(TIMED_OUT_NOTE)
+        );
+        assert_eq!(
+            t.label(cx, "helm-count").as_deref(),
+            Some("1 release, list incomplete")
+        );
+
+        view.update(cx, |view, cx| {
+            view.list_loaded(Ok(list(&["api", "web"], false)), cx)
+        });
+        let (rows, note) = view.read_with(cx, |view, _| (view.row_labels(), view.limited.clone()));
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(note, None);
+
+        view.update(cx, |view, cx| {
+            view.list_loaded(Ok(list(&["api"], true)), cx)
+        });
+        let (rows, note, text) = view.read_with(cx, |view, _| {
+            (view.row_labels(), view.limited.clone(), view.status_text())
+        });
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(note, None);
+        assert!(
+            text.ends_with(&format!("Could not read: {}", HelmError::TimedOut)),
+            "{text}"
+        );
     }
 
     // A history that leaves revisions out says so after its last row.

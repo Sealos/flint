@@ -1,6 +1,7 @@
 //! Helm releases read from Helm's own records on a real core and a fake API server, with no
 //! `helm` program: every read goes through the cluster's read client and is held to the
-//! connection admitted, lists ask for metadata only, records are fetched by name, a cluster that
+//! connection admitted, lists ask for metadata only, records are fetched by name and only for a
+//! release's own panes, a list out of time shows what it found, a cluster that
 //! can't list Secrets across the cluster gets a limited view, and what is shown is masked.
 
 use std::time::Duration;
@@ -114,9 +115,9 @@ fn secret_requests(server: &FakeApiServer, from: usize) -> Vec<flint_e2e::fake_a
 }
 
 // covers UP-71, UP-72: the list comes from Helm's records with no `helm` installed: each
-// release's newest revision, one uninstalled left out, and a record that can't be read (the
-// fixtures' recorded `podinfo`, whose data is redacted) still listed by its labels. Lists ask for
-// metadata only, and only Helm's records are fetched, by name.
+// release's newest revision, one uninstalled left out, all from the records' metadata, so one
+// whose data can't be read (the fixtures' recorded `podinfo`) is listed like any other and no
+// Secret is read.
 #[tokio::test]
 async fn releases_are_listed_from_their_records() {
     let server = FakeApiServer::start().await.unwrap();
@@ -127,12 +128,13 @@ async fn releases_are_listed_from_their_records() {
     let HelmOutput::Releases {
         releases,
         truncated,
+        timed_out,
         limited,
     } = read(&core, HelmQuery::List).await.unwrap()
     else {
         panic!("a list");
     };
-    assert!(!truncated);
+    assert!(!truncated && !timed_out);
     assert_eq!(limited, []);
     let rows: Vec<_> = releases
         .iter()
@@ -142,19 +144,17 @@ async fn releases_are_listed_from_their_records() {
                 r.namespace.as_str(),
                 r.revision,
                 r.status.as_str(),
-                r.chart.as_str(),
             )
         })
         .collect();
     assert_eq!(
         rows,
         [
-            ("db", "data", 1, "failed", "db-1.1.0"),
-            ("podinfo", "demo", 2, "deployed", ""),
-            ("web", "apps", 2, "deployed", "web-1.2.0"),
+            ("db", "data", 1, "failed"),
+            ("podinfo", "demo", 2, "deployed"),
+            ("web", "apps", 2, "deployed"),
         ]
     );
-    assert_eq!(releases[2].updated, "2026-11-22T10:00:00Z");
 
     // Messages give counts only: a request's path names Secrets.
     let requests = secret_requests(&server, from);
@@ -163,29 +163,10 @@ async fn releases_are_listed_from_their_records() {
         .filter(|r| r.verb == Verb::List && !r.accept.contains("PartialObjectMetadataList"))
         .count();
     assert_eq!(lists_of_data, 0, "Secret lists that asked for data");
-    let other_gets = requests
-        .iter()
-        .filter(|r| r.verb == Verb::Get && !r.path.contains("/secrets/sh.helm.release.v1."))
-        .count();
-    assert_eq!(
-        other_gets, 0,
-        "Secret reads of objects that are not records"
-    );
-    let other_verbs = requests
-        .iter()
-        .filter(|r| !matches!(r.verb, Verb::List | Verb::Get))
-        .count();
-    assert_eq!(other_verbs, 0, "Secret requests that neither list nor get");
-    assert!(
-        requests.iter().all(|r| !r.path.ends_with("/db-password")),
-        "a Secret that is not a record was read"
-    );
-    assert!(
-        !requests
-            .iter()
-            .any(|r| r.path.ends_with("/sh.helm.release.v1.web.v1")),
-        "only the newest revision is fetched"
-    );
+    let gets = requests.iter().filter(|r| r.verb == Verb::Get).count();
+    assert_eq!(gets, 0, "Secrets read for the list");
+    let other_verbs = requests.iter().filter(|r| r.verb != Verb::List).count();
+    assert_eq!(other_verbs, 0, "Secret requests that are not lists");
 }
 
 // Details, values and the manifest come from the newest record, masked against its own values;
@@ -576,7 +557,7 @@ async fn a_huge_record_is_refused() {
         panic!("a list");
     };
     let row = releases.iter().find(|r| r.name == "bomb").expect("listed");
-    assert_eq!((row.status.as_str(), row.chart.as_str()), ("deployed", ""));
+    assert_eq!(row.status, "deployed");
 }
 
 // A server error is said in Flint's words: nothing the server sent is quoted.
@@ -730,4 +711,42 @@ async fn many_releases_on_a_slow_cluster_list_without_their_records() {
         .filter(|r| r.verb == Verb::Get)
         .count();
     assert_eq!(records_read, 0, "records fetched for the list");
+}
+
+// A read that runs out of time gives the releases it has and says so: here every Secret is
+// listed and the ConfigMaps never answer. With nothing at all it says it timed out, never that
+// there are no releases.
+#[tokio::test]
+async fn a_list_out_of_time_shows_what_it_found() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed(&server);
+    let core = started(&server).await;
+    let pin = core.handle.helm_pin(CONTEXT).await.unwrap();
+    let within = |limit| {
+        core.handle
+            .helm_read_within(CONTEXT, &pin, HelmQuery::List, limit)
+    };
+
+    let (hold, _held) = Fault::hold();
+    server.inject(hold.on(&config_maps()));
+    let HelmOutput::Releases {
+        releases,
+        truncated,
+        timed_out,
+        limited,
+    } = within(Duration::from_secs(5)).await.unwrap()
+    else {
+        panic!("a list");
+    };
+    assert!(truncated && timed_out);
+    assert_eq!(limited, []);
+    let names: Vec<_> = releases.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["db", "podinfo", "web"]);
+
+    let (hold, _held_too) = Fault::hold();
+    server.inject(hold.on(&secrets()));
+    assert_eq!(
+        within(Duration::from_secs(1)).await,
+        Err(HelmError::TimedOut)
+    );
 }

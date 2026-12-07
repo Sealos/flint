@@ -3,7 +3,8 @@
 //!
 //! Every read goes through the cluster's read client. List requests ask for metadata only, and
 //! an answer that is not a metadata list is refused, so a list request never brings a Secret's
-//! data. A record is fetched by name only once its labels say it is a release. Sizes are bounded
+//! data. A record is fetched by name only once its labels say it is a release, and only for
+//! that release's own panes, never for the list of releases. Sizes are bounded
 //! at each step: an error answer's body is never read, a response is read to [`RESPONSE_CAP`] at
 //! most, a record's decompressed JSON to [`DECODED_CAP`], and that JSON is parsed as it streams,
 //! keeping only the fields asked for, so a chart's templates and files never sit in memory. A
@@ -22,6 +23,7 @@ use kube::api::{GetParams, ListParams};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
+use tokio::time::Instant;
 
 use super::{HelmError, MAX_RELEASE_NAME, ReleaseRef};
 use crate::api_error::{ApiError, ApiErrorKind, classify_transport};
@@ -237,16 +239,33 @@ async fn fetch(
     Ok(bytes)
 }
 
-/// The metadata of every object a list at `path` names, page by page, to `max` objects. Also
-/// whether there were more. An answer that is not a metadata list, as from a server that
+/// What a paged list brought.
+pub(super) struct Listed<T> {
+    pub(super) items: Vec<T>,
+    /// There were more than were asked for.
+    pub(super) more: bool,
+    /// The deadline passed before the last page: `items` holds the pages answered by then.
+    pub(super) timed_out: bool,
+}
+
+/// The metadata of every object a list at `path` names, page by page, to `max` objects, until
+/// `deadline` if there is one. An answer that is not a metadata list, as from a server that
 /// ignores the ask and sends whole objects, is refused ([`HelmError::NotMetadata`]).
 pub(super) async fn list_metadata(
     client: &kube::Client,
     path: &str,
     selector: Option<&str>,
     max: usize,
-) -> Result<(Vec<ItemMeta>, bool), HelmError> {
+    deadline: Option<Instant>,
+) -> Result<Listed<ItemMeta>, HelmError> {
     let mut items = Vec::new();
+    let listed = |items, more, timed_out| {
+        Ok(Listed {
+            items,
+            more,
+            timed_out,
+        })
+    };
     let mut next: Option<String> = None;
     loop {
         let mut params = ListParams::default().limit(PAGE);
@@ -259,7 +278,15 @@ pub(super) async fn list_metadata(
         let request = kube::core::Request::new(path)
             .list_metadata(&params)
             .map_err(|_| HelmError::NotRead)?;
-        let body = fetch(client, request).await?;
+        let body = match deadline {
+            Some(deadline) => {
+                match tokio::time::timeout_at(deadline, fetch(client, request)).await {
+                    Ok(body) => body?,
+                    Err(_) => return listed(items, false, true),
+                }
+            }
+            None => fetch(client, request).await?,
+        };
         let page: MetaList = serde_json::from_slice(&body).map_err(|_| HelmError::BadOutput)?;
         drop(body);
         if page.kind != METADATA_LIST {
@@ -269,23 +296,24 @@ pub(super) async fn list_metadata(
         if items.len() >= max {
             let more = items.len() > max || page.metadata.next.is_some();
             items.truncate(max);
-            return Ok((items, more));
+            return listed(items, more, false);
         }
         match page.metadata.next.filter(|token| !token.is_empty()) {
             Some(token) => next = Some(token),
-            None => return Ok((items, false)),
+            None => return listed(items, false, false),
         }
     }
 }
 
-/// The revisions `driver` stores in `namespace`, or the whole cluster, of `release` or of all.
-/// Also whether there were more than [`MAX_RECORDS`].
+/// The revisions `driver` stores in `namespace`, or the whole cluster, of `release` or of all,
+/// to [`MAX_RECORDS`] objects and until `deadline` if there is one.
 pub(super) async fn list_stored(
     client: &kube::Client,
     driver: Driver,
     namespace: Option<&str>,
     release: Option<&str>,
-) -> Result<(Vec<Stored>, bool), HelmError> {
+    deadline: Option<Instant>,
+) -> Result<Listed<Stored>, HelmError> {
     let path = match namespace {
         Some(namespace) => format!("/api/v1/namespaces/{namespace}/{}", driver.resource()),
         None => format!("/api/v1/{}", driver.resource()),
@@ -294,16 +322,21 @@ pub(super) async fn list_stored(
         Some(release) => format!("{}={},name={release}", OWNER.0, OWNER.1),
         None => format!("{}={}", OWNER.0, OWNER.1),
     };
-    let (items, more) = list_metadata(client, &path, Some(&selector), MAX_RECORDS)
+    let listed = list_metadata(client, &path, Some(&selector), MAX_RECORDS, deadline)
         .await
         .map_err(|e| driver.error(e))?;
-    let stored = items
+    let stored = listed
+        .items
         .into_iter()
         .filter_map(|meta| Stored::of(driver, meta))
         .filter(|s| release.is_none_or(|r| s.release == r))
         .filter(|s| namespace.is_none_or(|n| s.namespace == n))
         .collect();
-    Ok((stored, more))
+    Ok(Listed {
+        items: stored,
+        more: listed.more,
+        timed_out: listed.timed_out,
+    })
 }
 
 /// The newest revision of `release`, from Secrets, or from ConfigMaps when no Secret holds it.
@@ -330,11 +363,13 @@ pub(super) async fn revisions(
     release: &ReleaseRef,
 ) -> Result<(Vec<Stored>, bool), HelmError> {
     let (namespace, name) = (Some(release.namespace()), Some(release.name()));
-    let secrets = list_stored(client, Driver::Secrets, namespace, name).await?;
-    if !secrets.0.is_empty() || secrets.1 {
-        return Ok(secrets);
+    // No deadline of its own: part of a release's revisions can't tell which is newest.
+    let secrets = list_stored(client, Driver::Secrets, namespace, name, None).await?;
+    if !secrets.items.is_empty() || secrets.more {
+        return Ok((secrets.items, secrets.more));
     }
-    list_stored(client, Driver::ConfigMaps, namespace, name).await
+    let config_maps = list_stored(client, Driver::ConfigMaps, namespace, name, None).await?;
+    Ok((config_maps.items, config_maps.more))
 }
 
 /// Whether `a` is kept over `b` as the record a release is shown from: a Secret over a
