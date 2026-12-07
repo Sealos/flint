@@ -82,8 +82,8 @@ use super::super::registry::{
 use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
     NamespacePickerPrevious, OpenNamespaceFilter, PauseAutoscaler, ProtectNode, RestartObject,
-    ResumeAutoscaler, ResumeCronJob, ScaleObject, ShowDrainReport, SuspendCronJob, TriggerCronJob,
-    UncordonNode, UnprotectNode,
+    ResumeAutoscaler, ResumeCronJob, ScaleObject, ShowDrainReport, StopFollowingRollouts,
+    SuspendCronJob, TriggerCronJob, UncordonNode, UnprotectNode,
 };
 use super::super::registry::{
     ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
@@ -292,6 +292,7 @@ impl Workspace {
             let names = this.cluster_names(cx);
             resource_actions::show_drain_report(&names, window, cx)
         })
+        .bind::<StopFollowingRollouts>(|_, _, _, cx| crate::ui::write_follow::stop_all(cx))
         .bind::<RetryConnection>(Self::retry_connection)
         .bind::<CancelConnection>(|this, _, _, cx| {
             if this.model.read(cx).can_cancel_connection() {
@@ -698,6 +699,7 @@ impl Workspace {
                 resource_actions::available(ws, ResourceAction::Drain, cx).is_ok()
             })
             .when::<ShowDrainReport>(|_, cx| resource_actions::has_drain_result(cx))
+            .when::<StopFollowingRollouts>(|_, cx| crate::ui::write_follow::is_following(cx))
             .when::<OpenCompare>(|ws, cx| ws.compare_check(cx).is_ok())
             .add::<CompareObject>(
                 |_, _| true,

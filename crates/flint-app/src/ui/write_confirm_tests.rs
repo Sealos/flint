@@ -280,6 +280,7 @@ async fn handler(
     let confirmed = write_confirm::confirmation(
         core,
         review,
+        write_confirm::Following::default(),
         move |_| {
             asked.begun.set(asked.begun.get() + 1);
             begin
