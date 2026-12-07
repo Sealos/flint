@@ -26,10 +26,11 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use super::super::support_tests::{WAIT, open_workspace, open_workspace_with, standard_sections};
 use flint_core::incident_history::IncidentStore;
 
+use super::inbox::Source;
 use super::{
     ALL_KINDS, AlertCenter, AlertOrigin, AlertTracker, Delivery, Discovered, MAX_PER_CLUSTER,
     MAX_RECENT, MutedClusters, Reading, TrackerInput, check_origin, kept_watching, menu_row,
-    out_of_scope_kinds, reading, send_batch, verified_discovery,
+    out_of_scope_kinds, reading, send_batch, source_of, verified_discovery,
 };
 use crate::notifications::{DeliveryError, FreedesktopSender, Notification, NotificationSender};
 
@@ -2730,4 +2731,33 @@ fn an_earlier_years_incident_says_its_year() {
         super::earlier_run_label(raised, next_year, &zone),
         "From an earlier run, Dec 31 2026, 23:05"
     );
+}
+
+// covers #1159: the inbox lists an alert under its cluster only while the cluster still holds the
+// identity that raised it, as Open checks it. A move away and back keeps the URL, not the
+// definition, so the alert is listed apart.
+#[test]
+fn an_alert_is_listed_under_its_cluster_only_while_open_would_accept_it() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let tag = raised(&mut tracker, &prod, "node-a").tag;
+    let alert = tracker.find(&tag).unwrap();
+    assert_eq!(
+        source_of(alert, std::slice::from_ref(&prod)),
+        Source::Cluster(PROD.into())
+    );
+
+    let mut moved_back = prod.clone();
+    moved_back.definition = 2;
+    assert_eq!(
+        source_of(alert, std::slice::from_ref(&moved_back)),
+        Source::Changed {
+            context: PROD.into(),
+            origin: AlertOrigin::of(&prod),
+        }
+    );
+    assert!(check_origin(PROD, &alert.origin, &[moved_back], PROD).is_err());
+    let Source::Changed { .. } = source_of(alert, &[]) else {
+        panic!("a removed context's alert is listed apart");
+    };
 }

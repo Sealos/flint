@@ -1,120 +1,103 @@
 # Flint
 
-Flint is a fast, native Kubernetes app for your Mac that keeps many clusters in one window: open them together, save
-them as a cluster set, keep them watched in the background, and get a desktop alert when one gets a new problem.
+Flint is a native Kubernetes app for the Mac (and, best effort, Linux) built to watch many clusters at once. Keep
+your clusters watched in the background, see the unhealthiest first, and get a desktop alert when one of them gets
+a new problem. When something needs a closer look, the same window has live lists, logs, shells and edits.
 
-Flint is written in Rust with [GPUI](https://www.gpui.rs/), so it starts
-fast, stays light on memory, and keeps up with large clusters. It runs on macOS and, best effort, Linux.
+Flint is open source (Apache-2.0), written in Rust with [GPUI](https://www.gpui.rs/), and in early development.
+[Website](https://sealos.github.io/flint/) · [Latest release](https://github.com/Sealos/flint/releases/latest) ·
+[Changelog](CHANGELOG.md)
+
+## Who it is for
+
+Flint is for people who run several Kubernetes clusters, such as platform and on-call engineers, and want to see
+trouble across all of them without switching contexts one at a time. Where single-cluster browsers (Lens, Freelens,
+Headlamp, k9s) show the cluster you are looking at, Flint keeps the clusters you choose watched (up to 32), ranks
+them by health and alerts on new problems, then lets you act on one cluster or across a set.
+
+## Getting started
+
+1. Install Flint from the [latest release](#install-from-a-release). The Mac app is not notarized yet, so macOS asks
+   you to allow it on first launch after a browser download; the install steps say how.
+2. Open Flint. It reads your kubeconfig the way `kubectl` does, lists your contexts in the sidebar and connects to
+   nothing until you select one, except clusters you keep watching, which reconnect in the background at launch.
+3. On a cluster's row menu, choose **Keep Watching Cluster…**. The cluster is then watched in the background: it
+   gets a card on the home screen and alerts on new problems while you work elsewhere.
+
+**Clusters open read-only.** Every cluster that is not on your machine is protected: lists, details and logs work,
+but edits, deletes, resource actions and shells are disabled until you allow writes. Click the lock button next to
+the cluster in the sidebar and choose **Unlock for This Session…** (until Flint quits) or **Trust This Cluster…**
+(saved in settings), or run **Unlock Cluster…** from the command palette (⇧⌘P). Both ask first and name the server.
+**Lock Again** ends a session unlock, and **Stop Trusting** in the same menu (or **Stop Trusting Cluster…**)
+ends trust. Known local clusters (kind, minikube, Docker Desktop, OrbStack on this machine) are
+writable from the start.
 
 ## Many clusters, one window
 
+- **Keep clusters watching.** **Keep Watching Cluster…** in a cluster's row menu gathers overview data and alerts
+  while you work in another cluster. For a cluster whose credentials run a plugin (`aws`, `kubelogin`), Flint asks
+  for consent to sign in in the background first, and remembers it. Closing the last window leaves Flint running
+  with no window, still watching and alerting; launch Flint again, or click its Dock icon or a notification, to
+  bring the window back, and Quit to stop. **Stop Watching** stops it.
+- **Home screen.** On launch, a card for each cluster kept watching shows its health, problem counts, usage and
+  latest alert, worst first. Every other cluster has a row with Open and Keep Watching. The home screen connects
+  nothing.
+- **Get alerts.** A new problem on a watched cluster posts a desktop notification that names the cluster; clicking it
+  opens that cluster. Notifications are on once a cluster is kept watching, unless you turned them off. On macOS they
+  need `Flint.app`; on Linux they go through `notify-send`, and clicking one does not reopen the window. **Set Cluster Alerts…** overrides that for one cluster. The header's Alerts inbox keeps recent
+  incidents, even with notifications off, with one entry per cluster saying what is new on it. Each alert inside
+  has **Open**, **Acknowledge** and **Snooze**, and **Acknowledge all** clears the inbox at once. **Investigate with agent** on an
+  alert copies a prompt describing it, for the AI agent of your choice.
 - **Open clusters together.** Choose two to five clusters in the sidebar and **Open Together** for one combined list
   with a Cluster column (or one section per cluster), problems first when you sort by status.
 - **Save a cluster set.** Name the choice, reopen it later, and open its dashboard: a card per cluster with problem
   counts and usage, the unhealthiest first. A member whose context now points at another server is left out.
-- **Keep clusters watching.** **Keep Watching Cluster…** in a cluster's row menu gathers overview data and alerts
-  while you work in another cluster. For a cluster whose credentials run a plugin (`aws`, `kubelogin`), Flint asks
-  for consent to sign in in the background first. Closing the last window then leaves Flint running with no
-  window, still watching and alerting; launch Flint again, or click its Dock icon or a notification, to bring the
-  window back, and Quit to stop.
-- **Get alerts.** A new problem on a watched cluster can post a desktop notification that names the cluster, and
-  clicking it opens that cluster. Notifications turn on by themselves once a cluster is kept watching, unless you turned them off, and need `Flint.app`.
+- **Act across a set.** **Rollout Restart Across Set…**, **Scale Across Set…**, **Apply YAML Across Set…** and
+  **Delete Across Set…** dry-run every member, show one confirmation listing each member's change, then write one
+  member at a time and stop at the first failure. Restart, scale and Apply YAML wait for each member's rollout before
+  the next; Delete does not wait. Protected members are left out; nothing
+  here unlocks a cluster.
 
-See [Status](#status) for everything else that works today.
+## What else it does
 
-## Status
+**Browse.** Every kind the cluster serves, CRDs included, from its own discovery: live lists with the `kubectl get`
+columns, a namespace and text filter, and a detail view with metadata, conditions, events and YAML. A command palette
+(⇧⌘P) runs any action by name, and a resource switcher (⌘P) jumps to a kind or object. Go Back and Go Forward
+(⌘[ ⌘]) retrace your steps. Argo CD and Flux managed rows carry a marker.
 
-Flint is in early development.
+**Problems and usage.** **Toggle Problems Only** in pod, workload, node, HPA, KEDA, Karpenter and External Secrets
+lists shows the rows with problems. A pod Pending past the threshold (5 minutes by default), a stalled rollout or a
+broken secret store counts as a problem, and on `master` (next release) so does a failed or stuck Helm release. With
+metrics-server, lists show CPU and memory as bars against the row's request and limit, the detail pane shows rings,
+and overviews show sparklines over 1 to 24 hours of history kept in memory.
 
-**Works today:**
+**Logs and shells.** A bottom dock with pod and workload logs (follow, search, regex, timestamps, previous logs, a
+time range, Matching Lines Only and Errors Only filters, save to a file) and interactive shells into containers.
 
-- Your kubeconfig contexts in a sidebar; Flint connects to the one you select and checks its health.
-- Every kind the cluster serves, CRDs included, from the cluster's own discovery: live lists with the `kubectl get`
-  columns, a namespace and text filter, and a detail view with metadata, conditions, events and YAML.
-- A watch mode for the active cluster: watch all kinds, or the kinds of open views plus the problem kinds (On view), with a default and per-cluster overrides. On view still detects problems on the selected cluster and on open set members, and a kept-watching cluster keeps its recent lists warm across switches (at most 8 kinds on at most 3 clusters), so reopening it shows rows at once.
-- YAML editing with a server dry-run and diff, plus delete, scale, rollout restart, cordon and drain, all behind the
-  cluster protection. A Secret can be edited too; its masked values are never written back, so a value you leave alone
-  stays as it was.
-- A home screen on launch (and **Go Home** in the sidebar or palette): a card for each cluster kept watching, showing
-  its health and problem counts, and a row with Open and Keep Watching for every other cluster. It connects nothing.
-- File, Cluster and Resource menus in the menu bar, with the same actions as the palette and row menus, disabled when
-  the palette would not list them.
-- A bottom dock with pod and workload logs (follow, search, timestamps, previous logs, save to a file) and shells into
-  containers. Open them from a row's context menu, the detail pane or the keyboard.
-- Log filters: Matching Lines Only (M) keeps lines that match your search, and Errors Only (E) keeps warnings and
-  errors. Use either filter or both, with adjustable context before and after each match.
-- Protected clusters: every cluster not on your machine is read-only in Flint until you unlock it for the session
-  or trust it (the lock button in the sidebar, or the palette). That covers shells, edits and resource actions.
-- GitOps markers: list rows with Argo CD or Flux tracking metadata show an `Argo` or `Flux` marker, and the detail
-  header names the manager. Helm alone does not count; a Flux HelmRelease is recognised by Flux's tracking metadata.
-  Outside Secret lists, which show no markers, typing `argo`, `flux` or `managed` in the list filter includes those
-  rows. The filter is a plain text search, so it also matches any other row with that text, such as an unmanaged
-  `argo-server` or a `managed-by=Helm` label.
-- Actions your RBAC clearly forbids (edit, delete, scale, restart, cordon, drain, logs, shell) are disabled and name
-  the missing permission. The API server still decides every request.
-- Cluster colour tags: six colours, set from a cluster's row menu or the palette, shown as a dot in the sidebar and a
-  strip over the detail pane. A tag belongs to a context at one server and changes nothing about access.
-- A command palette (⇧⌘P) that runs any action by name and shows its shortcut (see [Keys](#keys)).
-- A resource switcher (⌘P) that ranks matches for the active cluster's kinds and objects already in memory. Open a
-  kind's list or jump straight to an object's details.
-- Go Back (⌘[) returns to the previous kind and object on the active cluster and restores the list's text filter, and
-  Go Forward (⌘]) goes the other way.
-  Tab and Shift-Tab cycle through panes outside text fields and shells. Enter opens the selected list row.
-- Light and dark themes that follow the system (View > Appearance, or the `appearance` setting, overrides it).
-- Cluster sets: **Choose Clusters** in the sidebar, then **Open Together** to see two to five clusters in one combined
-  list (a Cluster column, or one section per cluster), **Save Cluster Set…** to name the choice, and **Open Cluster Set
-  Dashboard** for a card per cluster, the unhealthiest first. A member whose context now points at another server is
-  left out.
-- **Keep Watching Cluster…**, in a cluster's row menu, gathers overview data and alerts for that cluster while it is
-  not selected. For a cluster whose credentials run a plugin (`aws`, `kubelogin`), it asks for consent to sign in in
-  the background first. The caret beside the button, or **Keep Watching Cluster For This Session…**, turns it on or
-  off until Flint quits without saving it; **Use Saved Keep Watching Setting…** goes back to the saved choice.
-- Alerts: a new problem on a watched cluster can post a desktop notification, and clicking it opens that cluster.
-  **Toggle Desktop Notifications** turns them on or off (on by default once a cluster is kept watching, off before that; they need `Flint.app`), and **Set Cluster Alerts…**
-  overrides that for one cluster. **Show Alerts** focuses the header's Alerts button. Press Enter to open the inbox.
-  The button counts unacknowledged problem alerts. Choose **Acknowledge** for one entry or **Acknowledge all**
-  for the current inbox. New incidents still notify. Turning notifications off for a cluster only stops the OS
-  notification: its incidents are still listed in the inbox.
-- **Toggle Problems Only** in pod, workload, node, HPA, KEDA ScaledObject, Karpenter NodePool and NodeClaim, and
-  External Secrets lists shows the rows with problems. The **External Secrets problems** count and alerts group
-  failing ExternalSecrets under their broken store or failing ClusterExternalSecret, with an affected count.
-- CPU and memory usage from metrics-server: columns in pod, node and workload lists, drawn as bars against the
-  row's request and limit (or the node's allocatable), and rings in the detail pane. A cluster overview and the set
-  dashboard show CPU and memory sparklines over the metrics history, 1 to 24 hours (6 by default, a setting with a
-  per-cluster override). The history is kept in memory while Flint watches the cluster and starts empty after a
-  restart. Without metrics-server the columns are hidden and a hint says why.
-- **Disconnect Cluster…** stops a cluster's watches, log streams and background watching until you select it again.
-- **Forward Port** on a pod or service, and **Show Port Forwards** for the panel that lists, opens and stops them.
-  Forwards listen on `127.0.0.1` only.
-- **Show Helm Releases…**: read-only Helm releases with details, history, masked values and manifest, read from
-  the records Helm keeps in the cluster (Secrets, or ConfigMaps with Helm's ConfigMap driver) over the cluster's own
-  connection. No `helm` is needed. Reading them needs `list` and `get` on Secrets (and on ConfigMaps for that
-  driver); where either can be read only in some namespaces, or in none, the list says it is a limited view. A
-  failed release shows Helm's stored failure reason, with credential-like values masked. On a watched cluster, a
-  release whose latest revision failed, or that stays pending past the Pending threshold, is a problem and alerts;
-  watching reads only the labels of Helm's records, never their contents.
-- Connections through an HTTP CONNECT or SOCKS5 proxy: a kubeconfig cluster's `proxy-url`, the `[proxy]` setting or
-  `HTTPS_PROXY` can be `http://`, `socks5://` or `socks5h://`, with TLS to the API server itself. Settings > Network applies a proxy at once, without a restart: Flint reconnects every cluster
-  through it, and running port forwards reconnect on the same local ports (one that can't ends and says why).
-- Regex search in logs: **Toggle Regex Search** (⌥⌘R) reads the search and the Matching Lines Only filter as a regular
-  expression, and says why when it is invalid.
-- Fleet actions on a cluster set: **Rollout Restart Across Set…** and **Scale Across Set…** from a Deployment,
-  StatefulSet or DaemonSet row, and **Apply YAML Across Set…** and **Delete Across Set…**. Flint dry-runs every
-  member, shows one confirmation that lists each member's change or why it is left out, then runs one member at a
-  time and stops at the first failure. Restart, scale and Apply YAML wait for each member's rollout to finish before the
-  next member is written; a rollout that fails or does not finish within 10 minutes counts as that member's failure and
-  stops the run. Delete does not wait.
-  Protected, paused and disconnected members are left out, and nothing here unlocks a cluster.
-- A set member that needs a sign-in can be signed in from the set view.
-- A cluster overview's Recent activity lists Deployment rollouts (started, progressing, complete, stalled) next to
-  Warning events. Quit and Close Window ask first while port forwards are running.
-- Builds for macOS (Apple Silicon and Intel) and, best effort, Linux (x86_64 and arm64). From 0.5.0, every
-  uploaded release file has [build provenance](#verify-a-download); GitHub's source archives do not.
+**Change things, carefully.** On an unlocked cluster: YAML editing with a server dry-run and diff, Secret editing
+(masked values are never written back), delete, scale, rollout restart, cordon and drain, **Undo Rollout…** on a
+Deployment (back to the previous revision, with a diff), and for a CronJob **Suspend…**, **Resume Schedule…** and
+**Trigger Now…**. Undo Rollout and Trigger Now are on `master` and come in the next release. Every write asks first. Actions your RBAC clearly
+forbids are disabled and name the missing permission; the API server still decides every request.
+
+**Connect.** **Forward Port** on a pod or service, listening on `127.0.0.1` only, and **Show Port Forwards** to
+manage them. **Show Helm Releases…** reads releases, with history, masked values and manifest, read-only (on
+`master`, straight from Helm's records in the cluster with no `helm` needed). Clusters behind an HTTP CONNECT or SOCKS5
+proxy connect through it (a kubeconfig `proxy-url`, the
+`[proxy]` setting or `HTTPS_PROXY`). **Disconnect Cluster…** ends what you opened on a cluster (views, shells, log
+follows, port forwards, edits). A cluster saved as kept watching stays watched in the background after a disconnect;
+**Stop Watching** is the way to stop that.
+
+**Fit in.** Light and dark themes that follow the system, File, Cluster and Resource menus in the menu bar, cluster
+colour tags and custom cluster names. Flint never writes to your kubeconfig files.
+
+What each release added is in the [changelog](CHANGELOG.md); every user path, with its tests, is in
+[`docs/USER-PATHS.md`](docs/USER-PATHS.md).
 
 **Coming next:**
 
 - **1.0, first public release:** a signed and notarized app with a Homebrew cask, and a check on real cloud clusters.
-- **Later:** curated views for core kinds and [log time ranges](https://github.com/Sealos/flint/issues/265).
+- **Later:** curated views for core kinds.
 
 ## Install from a release
 

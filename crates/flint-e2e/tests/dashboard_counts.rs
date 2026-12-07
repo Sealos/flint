@@ -3,16 +3,17 @@
 //!
 //! Not here, and why: the click-through to the filtered list and the tiles (the app's automation
 //! state shows only the activity feed (UP-68), so `ui/dashboard_tests.rs` covers them), the usage tiles
-//! and thresholds of UP-66 and UP-67 (they need a metrics server and a clock, #129), the diagram
-//! of UP-62 to UP-64 and the cluster summary tool of UP-17 (not built, see docs/USER-PATHS.md).
-//! A short StatefulSet is left out too: it counts only after a hold-down that lasts a minute.
+//! and thresholds of UP-66 and UP-67 (the app tests in `app/dashboard_usage.rs` and
+//! `app/dashboard_thresholds.rs`), the diagram of UP-62 to UP-64 and the cluster summary tool of
+//! UP-17 (not built, see docs/USER-PATHS.md).
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flint_core::dashboard::{ProblemCategory, count_pending_claims, count_recent_warnings};
 use flint_core::metrics_trend::TrendStore;
+use flint_core::problems::WORKLOAD_HOLD_DOWN;
 use flint_core::telemetry::{
     Availability, Telemetry, TelemetrySnapshot, TelemetryTiming, start_for_tests,
 };
@@ -21,7 +22,7 @@ use flint_e2e::fake_api::clock::FIXTURE_NOW_SECONDS;
 use flint_e2e::fake_api::fixtures::{
     FIXTURES_DIR, copy_with_karpenter, copy_with_keda, node_claims, node_pools, scaled_objects,
 };
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer, FakePod, Gvr, Options};
+use flint_e2e::fake_api::{CONTEXT, FakeApiServer, FakePod, Gvr, Options, WatchStep};
 use k8s_openapi::jiff::Timestamp;
 use serde_json::{Value, json};
 
@@ -59,7 +60,17 @@ async fn until(
     what: &str,
     check: impl Fn(&TelemetrySnapshot) -> bool,
 ) -> Arc<TelemetrySnapshot> {
-    let waited = tokio::time::timeout(WAIT, async {
+    until_within(feed, WAIT, what, check).await
+}
+
+/// [`until`] with its own time limit.
+async fn until_within(
+    feed: &mut Telemetry,
+    limit: Duration,
+    what: &str,
+    check: impl Fn(&TelemetrySnapshot) -> bool,
+) -> Arc<TelemetrySnapshot> {
+    let waited = tokio::time::timeout(limit, async {
         loop {
             let latest = feed.latest();
             if check(&latest) {
@@ -377,8 +388,7 @@ async fn up_65_dashboard_counts_match_the_cluster() {
 
 // covers UP-65: a StatefulSet that is short of ready replicas is a problem from the first read,
 // but the short-workloads count leaves it out until the shortfall has lasted its hold-down (a
-// pod being replaced is not an alert); a short Deployment counts at once. That the count rises
-// once the hold-down has passed needs clock control (#129).
+// pod being replaced is not an alert); a short Deployment counts at once.
 #[tokio::test]
 async fn up_65_a_short_stateful_set_is_not_counted_while_it_is_held_down() {
     let server = FakeApiServer::start().await.unwrap();
@@ -399,6 +409,57 @@ async fn up_65_a_short_stateful_set_is_not_counted_while_it_is_held_down() {
     );
     // ... and the tile counts the Deployment only: the new feed has just seen the StatefulSet.
     assert_eq!(watched, plus(base, [0, 0, 0, 1, 0]), "{snapshot:#?}");
+    assert!(server.writes().is_empty());
+}
+
+// covers UP-65: the short-workloads count takes a short StatefulSet in once the shortfall has
+// lasted its hold-down, and lets it go when the StatefulSet is whole again. The feed times the
+// hold-down on its own clock, so this test waits it out.
+#[tokio::test]
+async fn up_65_a_short_stateful_set_is_counted_once_its_hold_down_has_passed() {
+    let server = FakeApiServer::start().await.unwrap();
+    let (_, base, _) = dashboard(&server).await;
+    let short = plus(base, [0, 0, 0, 1, 0]);
+    let hold_down = WORKLOAD_HOLD_DOWN.unsigned_abs();
+
+    let stateful_sets = Gvr::new("apps", "v1", "statefulsets");
+    server.set_object(&stateful_sets, stateful_set("short-db", 1));
+
+    // One feed throughout: the hold-down starts when this feed first sees the shortfall.
+    let started = Instant::now();
+    let mut feed = start(&server).await;
+    let first = until(&mut feed, "the first full read", |s| {
+        watched_counts(s).is_some()
+    })
+    .await;
+    assert_eq!(watched_counts(&first), Some(base), "{first:#?}");
+
+    let counted = until_within(&mut feed, hold_down + WAIT, "the held count", |s| {
+        watched_counts(s) == Some(short)
+    })
+    .await;
+    // The feed reads the wall clock and this test a monotonic one, so allow them a second.
+    let waited = started.elapsed();
+    assert!(
+        waited + Duration::from_secs(1) >= hold_down,
+        "counted after {waited:?}"
+    );
+    assert_eq!(
+        named(&counted, ProblemKind::WorkloadShort),
+        ["workload/short-db"]
+    );
+
+    server.set_object(&stateful_sets, stateful_set("short-db", 3));
+    let row = server
+        .row(&stateful_sets, Some("demo"), "short-db")
+        .expect("a row");
+    assert!(server.send_watch(&stateful_sets, WatchStep::Modified(row)) > 0);
+    let fixed = until(&mut feed, "the count to fall", |s| {
+        watched_counts(s) == Some(base)
+    })
+    .await;
+    assert!(named(&fixed, ProblemKind::WorkloadShort).is_empty());
+    feed.stop().await;
     assert!(server.writes().is_empty());
 }
 
