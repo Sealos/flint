@@ -1520,3 +1520,348 @@ fn set_row_pods_metrics_and_logs_stay_on_the_rows_member() -> Result<()> {
     assert!(two.a.log_requests().is_empty());
     assert_no_writes(&[&two.a, &two.b])
 }
+
+// covers UP-82: choosing from the keyboard. Space adds or removes the cluster under the sidebar's
+// cursor, Enter connects nothing, and a sixth is refused with a notice, the sidebar open or
+// collapsed.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_82_choose_clusters_from_the_keyboard() -> Result<()> {
+    const NAMES: [&str; 6] = [
+        A,
+        B,
+        "kind-fake-c",
+        "kind-fake-d",
+        "kind-fake-e",
+        "kind-fake-f",
+    ];
+    const REFUSAL: &str = "A cluster set holds at most 5 clusters.";
+    let fakes = NAMES
+        .iter()
+        .map(|_| FakeApiServer::start_blocking(Options::default()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let scratch = flint_e2e::scratch::Scratch::new()?;
+    let kubeconfig = scratch.path().join("kubeconfig");
+    let contexts: Vec<_> = fakes
+        .iter()
+        .zip(NAMES)
+        .map(|(fake, name)| (fake, name, None))
+        .collect();
+    write_kubeconfigs(&kubeconfig, &contexts)?;
+
+    let app = App::launch(AppOptions::new(&kubeconfig))?;
+    connect(&app, A)?;
+    // Esc in the empty cluster filter leaves it for the sidebar's rows.
+    app.click("cluster-filter")?;
+    app.wait_for("/focus", Equals("cluster_filter".into()))?;
+    app.press_key("escape")?;
+    app.wait_for("/focus", Equals("sidebar".into()))?;
+    app.dispatch("cluster_sets::ToggleClusterPicking", Value::Null)?;
+    app.wait_for("/sets/picking", Equals(true.into()))?;
+    app.wait_for("/focus", Equals("sidebar".into()))?;
+
+    let cursor_on = |name: &str| {
+        app.wait_for("/clusters", Any(json!({"name": name, "cursor": true})))
+            .map(drop)
+    };
+    cursor_on(A)?;
+    app.press_key("space")?;
+    app.wait_for("/sets/picked", Equals(json!([A])))?;
+    app.press_key("down")?;
+    cursor_on(B)?;
+    app.press_key("space")?;
+    app.wait_for("/sets/picked", Equals(json!([A, B])))?;
+    app.press_key("enter")?;
+    let state = app.state()?;
+    assert_eq!(state["active_cluster"], A, "Enter while choosing connects");
+    assert_eq!(state["sets"]["picked"], json!([A, B]));
+    for (chosen, name) in NAMES.iter().enumerate().take(5).skip(2) {
+        app.press_key("down")?;
+        cursor_on(name)?;
+        app.press_key("space")?;
+        app.wait_for("/sets/picked", Equals(json!(NAMES[..=chosen])))?;
+    }
+
+    let refused = json!({"id": "action-error", "text": REFUSAL});
+    app.press_key("down")?;
+    cursor_on(NAMES[5])?;
+    app.press_key("space")?;
+    let state = app.wait_for("/banners", Any(refused.clone()))?;
+    assert_eq!(state["sets"]["picked"], json!(NAMES[..5]));
+
+    // The notice goes by itself, so the next one is the collapsed sidebar's own.
+    until(
+        "the notice to go",
+        || app.state().unwrap_or_default()["banners"].to_string(),
+        |banners| !banners.contains("action-error"),
+    )?;
+    app.dispatch("workspace::ToggleClusterSidebar", Value::Null)?;
+    app.wait_for("/panes/clusters_collapsed", Equals(true.into()))?;
+    app.wait_for("/focus", Equals("sidebar".into()))?;
+    app.press_key("space")?;
+    let state = app.wait_for("/banners", Any(refused))?;
+    assert_eq!(state["sets"]["picked"], json!(NAMES[..5]));
+    app.screenshot("up82-sixth-cluster-refused")?;
+
+    // Space on a chosen cluster takes it out again, which makes room for the sixth.
+    app.press_key("up")?;
+    cursor_on(NAMES[4])?;
+    app.press_key("space")?;
+    app.wait_for("/sets/picked", Equals(json!(NAMES[..4])))?;
+    app.press_key("down")?;
+    cursor_on(NAMES[5])?;
+    app.press_key("space")?;
+    app.wait_for(
+        "/sets/picked",
+        Equals(json!([A, B, NAMES[2], NAMES[3], NAMES[5]])),
+    )?;
+
+    app.quit()?;
+    drain_after_quit();
+    for (fake, name) in fakes.iter().zip(NAMES).skip(1) {
+        ensure!(
+            fake.arrivals().is_empty(),
+            "choosing contacted {name}: {:?}",
+            fake.arrivals()
+        );
+    }
+    assert_no_writes(&fakes.iter().collect::<Vec<_>>())?;
+    Ok(())
+}
+
+// covers UP-82: a set row's menu closes once the row's cluster is re-pointed, and the new server
+// is not contacted.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_82_a_row_menu_closes_when_its_cluster_changes() -> Result<()> {
+    let two = TwoClusters::start()?;
+    let replacement = FakeApiServer::start_blocking(Options::default())?;
+    seed_pods(&two.a, &[("on-a", "Running")]);
+    seed_pods(&two.b, &[("on-b", "Running")]);
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    connect(&app, A)?;
+    open_together(&app, &[A, B])?;
+    let state = app.wait_for(ROWS, Test::at_least(2))?;
+    app.right_click(&row_id_of(&state, B, "on-b").context("b's row")?)?;
+    app.wait_for("/menu/entries", Any(json!({"label": "Copy Name"})))?;
+
+    app.edit_kubeconfig([two.kubeconfig()], || {
+        write_kubeconfigs(
+            &two.kubeconfig(),
+            &[(&two.a, A, None), (&replacement, B, None)],
+        )
+    })?;
+    app.wait_for("/menu", Equals(Value::Null))?;
+    let state = app.wait_for(ROWS, Test::at_most(1))?;
+    assert_eq!(shown(&state), pairs(&[(A, "on-a")]));
+
+    app.quit()?;
+    drain_after_quit();
+    ensure!(
+        replacement.arrivals().is_empty(),
+        "the replacement server was contacted: {:?}",
+        replacement.arrivals()
+    );
+    assert_no_writes(&[&two.a, &two.b, &replacement])?;
+    Ok(())
+}
+
+// covers UP-83: cancelling an edit writes nothing, a member gone from kubeconfig can still be
+// taken out, one that stays keeps its saved server, and editing contacts no cluster.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_83_cancel_an_edit_and_remove_a_member_gone_from_kubeconfig() -> Result<()> {
+    const GONE: &str = "kind-fake-gone";
+    let two = TwoClusters::start()?;
+    let (a, b) = (two.a.url().to_string(), two.b.url().to_string());
+    let settings = saved_set_toml(
+        "regions",
+        &[
+            (A, a.clone()),
+            (B, b.clone()),
+            (GONE, "https://gone.invalid".to_owned()),
+        ],
+    );
+    let app = App::launch(AppOptions::new(two.kubeconfig()).settings(&settings))?;
+    app.wait_for("/sets/saved", Equals(json!(["regions"])))?;
+    let file = app.config_dir().join("settings.toml");
+    let before = std::fs::read_to_string(&file)?;
+    let edit = || -> Result<()> {
+        app.dispatch("cluster_sets::EditClusterSet", json!({"name": "regions"}))?;
+        app.wait_for("/sets/editing", Equals("regions".into()))?;
+        app.wait_for("/sets/picked", Equals(json!([A, B, GONE])))?;
+        app.dispatch(
+            "cluster_sets::TogglePickedCluster",
+            json!({"cluster": GONE}),
+        )?;
+        app.wait_for("/sets/picked", Equals(json!([A, B])))?;
+        Ok(())
+    };
+
+    edit()?;
+    app.wait_for_stable_bounds("cancel-edit-cluster-set")?;
+    app.click("cancel-edit-cluster-set")?;
+    app.wait_for("/sets/editing", Equals(Value::Null))?;
+    app.wait_for("/sets/picking", Equals(false.into()))?;
+    assert_eq!(std::fs::read_to_string(&file)?, before, "Cancel wrote");
+
+    edit()?;
+    app.dispatch("cluster_sets::UpdateClusterSet", Value::Null)?;
+    app.wait_for("/sets/editing", Equals(Value::Null))?;
+    let written: toml::Table = std::fs::read_to_string(&file)?.parse()?;
+    let members: Vec<_> = written["cluster_sets"][0]["members"]
+        .as_array()
+        .context("the saved members")?
+        .iter()
+        .map(|m| (m["context"].as_str(), m["server"].as_str()))
+        .collect();
+    assert_eq!(
+        members,
+        [(Some(A), Some(a.as_str())), (Some(B), Some(b.as_str()))]
+    );
+    assert!(!written.contains_key("watched_clusters"), "{written}");
+
+    app.quit()?;
+    drain_after_quit();
+    ensure!(
+        two.a.arrivals().is_empty() && two.b.arrivals().is_empty(),
+        "editing contacted a cluster"
+    );
+    Ok(())
+}
+
+// covers UP-84: Open Kind… counts the members serving a kind, and a member re-pointed while the
+// set is open adds nothing to Cmd-P.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_84_open_kind_counts_members_and_a_changed_one_adds_nothing() -> Result<()> {
+    const C: &str = "kind-fake-c";
+    const GADGETS: &str = "gadgets.fixtures.flint.dev";
+    let a = FakeApiServer::start_blocking(Options {
+        hidden: vec![Gvr::new("fixtures.flint.dev", "v1", "gadgets")],
+        ..Options::default()
+    })?;
+    let b = FakeApiServer::start_blocking(Options::default())?;
+    let c = FakeApiServer::start_blocking(Options::default())?;
+    let replacement = FakeApiServer::start_blocking(Options::default())?;
+    seed_pods(&a, &[("on-a", "Running")]);
+    seed_pods(&b, &[("ledger", "Running")]);
+    seed_pods(&c, &[("on-c", "Running")]);
+    let scratch = flint_e2e::scratch::Scratch::new()?;
+    let kubeconfig = scratch.path().join("kubeconfig");
+    write_kubeconfigs(&kubeconfig, &[(&a, A, None), (&b, B, None), (&c, C, None)])?;
+
+    let app = App::launch(AppOptions::new(&kubeconfig))?;
+    connect(&app, A)?;
+    open_together(&app, &[A, B, C])?;
+    app.wait_for(ROWS, Test::at_least(3))?;
+    wait_for_badge(&app, GADGETS, "2/3")?;
+
+    app.press_key("secondary-shift-p")?;
+    app.wait_for("/palette/mode", Equals("actions".into()))?;
+    app.wait_for("/focus", Equals("palette".into()))?;
+    app.type_text("open kind")?;
+    app.wait_for("/palette/rows/0/label", Equals("Open Kind…".into()))?;
+    app.press_key("enter")?;
+    app.wait_for("/palette/argument", Equals("kind".into()))?;
+    app.type_text("gadgets")?;
+    app.wait_for(
+        "/palette/rows/0/detail",
+        Equals(format!("{GADGETS} · 2/3 clusters").into()),
+    )?;
+    app.press_key("escape")?;
+    app.wait_for("/palette", Equals(Value::Null))?;
+
+    // Cmd-P lists b's pod while b is a member, and nothing of it once b is re-pointed.
+    let search = || -> Result<()> {
+        app.press_key("secondary-p")?;
+        app.wait_for("/palette/mode", Equals("resources".into()))?;
+        app.wait_for("/focus", Equals("palette".into()))?;
+        app.type_text("ledger")?;
+        Ok(())
+    };
+    search()?;
+    app.wait_for("/palette/rows", Any(json!({"cluster": B})))?;
+    app.press_key("escape")?;
+    app.wait_for("/palette", Equals(Value::Null))?;
+    app.edit_kubeconfig([&kubeconfig], || {
+        write_kubeconfigs(
+            &kubeconfig,
+            &[(&a, A, None), (&replacement, B, None), (&c, C, None)],
+        )
+    })?;
+    app.wait_for(
+        "/sets/open/members",
+        Any(json!({"cluster": B, "note": "Changed"})),
+    )?;
+    search()?;
+    app.wait_for("/palette/rows", Test::at_most(0))?;
+    app.press_key("escape")?;
+    app.wait_for("/palette", Equals(Value::Null))?;
+
+    app.quit()?;
+    drain_after_quit();
+    ensure!(
+        replacement.arrivals().is_empty(),
+        "the replacement server was contacted: {:?}",
+        replacement.arrivals()
+    );
+    assert_no_writes(&[&a, &b, &c, &replacement])?;
+    Ok(())
+}
+
+/// A Job of `demo` that failed two hours before the fixtures' "now", past every grace period.
+fn failed_job(name: &str) -> Value {
+    let at = flint_e2e::fake_api::clock::FIXTURE_NOW_SECONDS - 2 * 60 * 60;
+    let at = k8s_openapi::jiff::Timestamp::from_second(at)
+        .map(|t| t.to_string())
+        .unwrap_or_default();
+    json!({
+        "apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {"namespace": "demo", "name": name, "uid": format!("uid-{name}"),
+                     "creationTimestamp": at},
+        "status": {"conditions": [{"type": "Failed", "status": "True",
+                                   "reason": "BackoffLimitExceeded", "lastTransitionTime": at}]},
+    })
+}
+
+// covers UP-85: the cards rank by worst severity before the number of problems.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_85_one_critical_member_ranks_over_one_with_more_warnings() -> Result<()> {
+    let two = TwoClusters::start()?;
+    seed_workloads(&two.a, &[], &["ok-a"]);
+    seed_workloads(&two.b, &["crash-b"], &[]);
+    let jobs = Gvr::new("batch", "v1", "jobs");
+    for name in ["failed-1", "failed-2", "failed-3"] {
+        two.a.set_object(&jobs, failed_job(name));
+    }
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    connect(&app, A)?;
+    open_together(&app, &[A, B])?;
+    app.dispatch("cluster_sets::OpenClusterSetDashboard", Value::Null)?;
+
+    // a has three warnings and comes first by name; b has one critical problem and ranks first.
+    until(
+        "b ranked over a with both counted",
+        || app.state().unwrap_or(Value::Null),
+        |state| {
+            let failed_jobs = dashboard(state)["cards"][1]["counts"]
+                .as_array()
+                .and_then(|counts| counts.iter().find(|c| c["category"] == "failed_jobs"))
+                .and_then(|count| count["count"].as_u64());
+            cards(state)
+                == [
+                    (B.to_owned(), "live".to_owned(), Some(1)),
+                    (A.to_owned(), "live".to_owned(), Some(0)),
+                ]
+                && failed_jobs == Some(3)
+        },
+    )?;
+    app.screenshot("up85-severity-before-count")?;
+
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b])?;
+    Ok(())
+}
