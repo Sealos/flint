@@ -45,7 +45,8 @@ writable from the start.
 - **Get alerts.** A new problem on a watched cluster posts a desktop notification that names the cluster; clicking it
   opens that cluster. Notifications are on once a cluster is kept watching, unless you turned them off. On macOS they
   need `Flint.app`; on Linux they go through `notify-send`, and clicking one does not reopen the window. **Set Cluster Alerts…** overrides that for one cluster. The header's Alerts inbox keeps recent
-  incidents, even with notifications off, to acknowledge one by one or all at once. **Investigate with agent** on an
+  incidents, even with notifications off, with one entry per cluster saying what is new on it. Each alert inside
+  has **Open**, **Acknowledge** and **Snooze**, and **Acknowledge all** clears the inbox at once. **Investigate with agent** on an
   alert copies a prompt describing it, for the AI agent of your choice.
 - **Open clusters together.** Choose two to five clusters in the sidebar and **Open Together** for one combined list
   with a Cluster column (or one section per cluster), problems first when you sort by status.
