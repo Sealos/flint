@@ -87,6 +87,7 @@ impl CardTone {
     }
 
     /// `critical`, `warning` or `plain`, for the view state.
+    #[cfg(any(test, feature = "automation"))]
     pub(in crate::ui) fn name(self) -> &'static str {
         match self {
             CardTone::Critical => "critical",
