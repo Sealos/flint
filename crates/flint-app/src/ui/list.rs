@@ -2737,8 +2737,9 @@ fn keep_rank(column: &flint_core::Column) -> Option<u8> {
 /// Fits the drawn columns into `room`, so the list beside an open detail never scrolls sideways.
 /// `mins` are the least widths of Name, Namespace and Status. Columns are left out by
 /// [`keep_rank`], the rightmost of equals first, except the one `sorted` names: hiding it would
-/// reorder the rows. Then Namespace, Status and Name narrow to their minimums, and a pane still
-/// too small shrinks every column in proportion. Cut names stay whole in their tooltips.
+/// reorder the rows. Status goes last, and only if narrowing it would not make it fit, so its text
+/// stays whole while any lesser column can leave instead. Then Namespace, Status and Name narrow
+/// to their minimums, and a pane still too small shrinks every column in proportion. Cut names stay whole in their tooltips.
 fn fit_beside_detail(
     drawn: &mut Vec<(usize, f32)>,
     columns: &[flint_core::Column],
@@ -2753,7 +2754,21 @@ fn fit_beside_detail(
         _ if is_status(&columns[i]) => width.min(status_min),
         _ => width,
     };
-    while drawn.iter().map(|&(i, w)| least(i, w)).sum::<f32>() > room {
+    loop {
+        let squeezed: f32 = drawn.iter().map(|&(i, w)| least(i, w)).sum();
+        let status_whole: f32 = drawn
+            .iter()
+            .map(|&(i, w)| {
+                if is_status(&columns[i]) {
+                    w
+                } else {
+                    least(i, w)
+                }
+            })
+            .sum();
+        if status_whole <= room {
+            break;
+        }
         let next = drawn
             .iter()
             .enumerate()
@@ -2763,6 +2778,9 @@ fn fit_beside_detail(
         let Some((_, std::cmp::Reverse(at))) = next else {
             break;
         };
+        if is_status(&columns[drawn[at].0]) && squeezed <= room {
+            break;
+        }
         drawn.remove(at);
     }
     let narrows: [&dyn Fn(&flint_core::Column) -> bool; 3] =

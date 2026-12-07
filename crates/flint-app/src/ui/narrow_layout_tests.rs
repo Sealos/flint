@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::ui::confirm::{self, DialogText};
+use crate::ui::list_model::CHAR_WIDTH;
 use crate::ui::support_tests::{
     CURRENT_GENERATION, TestWorkspace, discovery, kubeconfig_yaml, objects, open_workspace,
     open_workspace_with, pods, standard_sections,
@@ -1162,6 +1163,12 @@ async fn the_list_beside_the_detail_does_not_scroll_sideways(cx: &mut TestAppCon
     draw(cx, &t);
     let beside = drawn_columns(cx, &t);
     assert!(beside.len() < all.len(), "some leave: {beside:?}");
+    // Status keeps its whole text: lesser columns leave before it narrows.
+    let status = bounds(cx, &t, "sort-Status").size.width;
+    assert!(
+        status >= px("CrashLoopBackOff".len() as f32 * CHAR_WIDTH),
+        "Status is {status:?} wide beside {beside:?}"
+    );
     t.dispatch(cx, "resource_list::CloseDetail", Value::Null)
         .unwrap();
     draw(cx, &t);
