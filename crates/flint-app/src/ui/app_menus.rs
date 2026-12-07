@@ -3,7 +3,8 @@
 //!
 //! Every item is a registered action, the one the command palette and the row menus run, and it
 //! goes through the same guards: an item is disabled when the palette would not list the action
-//! (no cluster active, nothing selected, the kind has no such action). The menus are built again
+//! (no cluster active, nothing selected, the kind has no such action). Show Alerts is also
+//! disabled while a dialog is open or no alerts button is drawn. The menus are built again
 //! when what they show changes: the active cluster, the clusters listed, the appearance, or an
 //! action's enabled state. They add no write behaviour; Scale, Restart, Delete and the node
 //! actions still open their own review and confirmation.
@@ -14,6 +15,7 @@ use flint_core::Appearance;
 use flint_core::settings::ClusterTag;
 use gpui_kit::*;
 
+use super::alert_center::{self, ShowAlerts};
 use super::registry::{
     self, ActivateSelectedCluster, ApplyAcrossSet, CancelConnection, ClearClusterTag,
     CloseActiveTab, CloseClusterSet, CloseWindow, CordonNode, DeleteAcrossSet, DeleteObject,
@@ -95,6 +97,13 @@ struct Shown {
 }
 
 impl Global for Shown {}
+
+/// What the menu bar was last built from, and its items' enabled state.
+#[cfg(test)]
+pub(super) fn installed(cx: &App) -> Option<(MenuInputs, Vec<bool>)> {
+    cx.try_global::<Shown>()
+        .map(|shown| (shown.inputs.clone(), shown.enabled.clone()))
+}
 
 actions!(
     menu,
@@ -312,11 +321,14 @@ pub(super) fn update(cx: &mut App, change: impl FnOnce(&mut MenuInputs)) {
 }
 
 /// The enabled state of every item built by `build`, in menu order, with the menus.
-pub(super) fn build_with(inputs: &MenuInputs, cx: &App) -> (Vec<Menu>, Vec<bool>) {
+pub(super) fn build_with(inputs: &MenuInputs, cx: &mut App) -> (Vec<Menu>, Vec<bool>) {
+    // Asked of the window, which the registry's guards cannot see.
+    let alerts = alert_center::can_show(cx);
     let mut states = Vec::new();
     let menus = {
         let mut enabled = |action: &dyn Action| {
-            let ok = registry::spec_of(action).is_none_or(|spec| spec.validate(action, cx).is_ok());
+            let ok = (alerts || !action.as_any().is::<ShowAlerts>())
+                && registry::spec_of(action).is_none_or(|spec| spec.validate(action, cx).is_ok());
             states.push(ok);
             ok
         };

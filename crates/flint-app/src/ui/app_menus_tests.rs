@@ -1,17 +1,23 @@
 //! The File, Cluster and Resource menus (#781): their items, and when each is enabled.
 
+use std::path::Path;
+
 use flint_core::Appearance;
-use gpui_kit::{Action, Menu, MenuItem, TestAppContext};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::{Action, AppContext as _, Keystroke, Menu, MenuItem, TestAppContext};
+use serde_json::Value;
 
 use super::alert_center::{self, ShowAlerts};
 use super::all_menus;
-use super::app_menus::{MenuInputs, cluster_menu, file_menu, resource_menu};
+use super::app_menus::{
+    MenuInputs, Unavailable, build_with, cluster_menu, file_menu, installed, resource_menu,
+};
 use super::registry::{
     self, CloseActiveTab, CloseWindow, DeleteAcrossSet, DeleteObject, DrainNode,
     OpenClusterOverview, OpenLogs, OpenShell, RestartObject, RetryConnection, SaveLogs,
     SaveMatchingLines, SaveSelectedLines, ScaleObject, ToggleKeepWatching, WatchAllKinds,
 };
-use super::support_tests::open_workspace;
+use super::support_tests::{TestWorkspace, open_workspace};
 
 fn inputs(cluster: Option<&str>, clusters: &[&str]) -> MenuInputs {
     MenuInputs {
@@ -252,32 +258,106 @@ fn the_standard_menu_items_are_present() {
     );
 }
 
+/// A workspace on Home with the alert center running.
+async fn alerts_workspace(cx: &mut TestAppContext, dir: &Path) -> TestWorkspace {
+    let t = open_workspace(cx, dir).await;
+    cx.update(|cx| alert_center::install(&t.model, cx));
+    t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
+    t
+}
+
+/// View > Show Alerts as the bar would be built now: its action and whether it is enabled.
+fn show_alerts_item(cx: &mut TestAppContext) -> (Box<dyn Action>, bool) {
+    cx.run_until_parked();
+    let (menus, _) = cx.update(|cx| build_with(&inputs(None, &[]), cx));
+    let view = menus.into_iter().find(|m| m.name == "View").unwrap();
+    view.items
+        .into_iter()
+        .find_map(|item| match item {
+            MenuItem::Action {
+                name,
+                action,
+                disabled,
+                ..
+            } if name == registry::label::<ShowAlerts>() => Some((action, !disabled)),
+            _ => None,
+        })
+        .expect("View holds Show Alerts")
+}
+
+/// The enabled states of the installed bar, checked to be what a bar built now would have.
+fn installed_states(cx: &mut TestAppContext) -> Vec<bool> {
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let (inputs, states) = installed(cx).expect("a menu bar is set");
+        assert_eq!(states, build_with(&inputs, cx).1, "the bar is out of date");
+        states
+    })
+}
+
+/// Chooses the item's action, as the menu bar does, whether or not it is enabled.
+fn choose_show_alerts(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.dispatch_action(&ShowAlerts));
+    cx.run_until_parked();
+}
+
 #[gpui_kit::test]
 async fn the_view_menu_shows_alerts(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let t = open_workspace(cx, dir.path()).await;
-    cx.update(|cx| alert_center::install(&t.model, cx));
-    t.dispatch(cx, "workspace::OpenHome", serde_json::Value::Null)
-        .unwrap();
+    let t = alerts_workspace(cx, dir.path()).await;
     assert_ne!(t.find(cx, "alerts-menu").unwrap().focused(), Some(true));
 
-    // The bar as installed, with each item's real enabled state.
-    let (menus, _) = cx.update(|cx| super::app_menus::build_with(&inputs(None, &[]), cx));
-    let view = menus.into_iter().find(|m| m.name == "View").unwrap();
-    let action = view
-        .items
-        .into_iter()
-        .find_map(|item| match item {
-            MenuItem::Action { name, action, .. } if name == registry::label::<ShowAlerts>() => {
-                Some(action)
-            }
-            _ => None,
-        })
-        .expect("View holds Show Alerts");
+    let (action, enabled) = show_alerts_item(cx);
+    assert!(enabled);
     assert!(action.as_any().is::<ShowAlerts>());
-
-    // What choosing the item does.
     cx.update(|cx| cx.dispatch_action(&*action));
     cx.run_until_parked();
     assert_eq!(t.find(cx, "alerts-menu").unwrap().focused(), Some(true));
+}
+
+#[gpui_kit::test]
+async fn show_alerts_stays_out_from_behind_a_dialog(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = alerts_workspace(cx, dir.path()).await;
+    let before = installed_states(cx);
+    t.dispatch(cx, "flint::About", Value::Null).unwrap();
+
+    let (action, enabled) = show_alerts_item(cx);
+    assert!(!enabled);
+    assert!(action.as_any().is::<Unavailable>());
+    assert_ne!(installed_states(cx), before);
+
+    choose_show_alerts(cx);
+    assert_ne!(t.find(cx, "alerts-menu").unwrap().focused(), Some(true));
+    // The dialog still has the keys: Escape closes it.
+    cx.update_window(t.window, |_, window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| {
+        assert!(!window.has_active_dialog(cx));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn show_alerts_is_disabled_without_an_alerts_button(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = alerts_workspace(cx, dir.path()).await;
+    let before = installed_states(cx);
+    t.dispatch(cx, "workspace::ToggleDock", Value::Null)
+        .unwrap();
+    t.dispatch(cx, "workspace::MaximizeDock", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    assert!(t.find(cx, "alerts-menu").is_none());
+
+    assert!(!show_alerts_item(cx).1);
+    assert_ne!(installed_states(cx), before);
+
+    t.dispatch(cx, "workspace::MaximizeDock", Value::Null)
+        .unwrap();
+    assert!(show_alerts_item(cx).1);
 }
