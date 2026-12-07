@@ -83,7 +83,7 @@ fn single_status_health(part: &str) -> StatusHealth {
         | "Released" | "SchedulingDisabled" | "SchedulingGated" | "Unknown" => {
             StatusHealth::Waiting
         }
-        "Completed" | "Succeeded" => StatusHealth::Finished,
+        "Completed" | "Succeeded" | "Complete" => StatusHealth::Finished,
         "Running" | "Ready" | "Active" | "Bound" | "Available" | "True" | "Healthy" => {
             StatusHealth::Healthy
         }
