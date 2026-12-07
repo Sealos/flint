@@ -369,7 +369,7 @@ jobs:
         working-directory: dist
         run: |
           files=()
-          while read -r name _; do
+          while read -r name _ || [ -n "$name" ]; do
             case "$name" in '' | '#'*) continue ;; esac
             file="flint-${TAG}-${name}"
             for want in "$file" "$file.sha256"; do
@@ -451,7 +451,8 @@ jobs:
           done
           for sum in "${files[@]}"; do
             case "$sum" in *.sha256) ;; *) continue ;; esac
-            sha256sum -c "$sum" ||
+            # It must name its own file: one that names another asset would leave this one unchecked.
+            { [ "$(awk '{ print $2 }' "$sum")" = "${sum%.sha256}" ] && sha256sum -c "$sum"; } ||
               { echo "::error::${sum%.sha256} does not match $sum"; exit 1; }
           done
       # Latest only moves forward: retrying an older draft after a newer release has shipped must

@@ -35,8 +35,8 @@ trap 'rm -rf "$work"; rm -f crates/*/"$generated.json"' EXIT
 shipped=$work/shipped.txt
 filtered=$work/filtered.json
 
-while read -r asset package target; do
-  case "$asset" in *.cdx.json) ;; *) continue ;; esac
+while read -r asset package target || [ -n "$asset" ]; do
+  case "$asset" in '#'*) continue ;; *.cdx.json) ;; *) continue ;; esac
   name=flint-$tag-${asset%.cdx.json}
   rm -f crates/*/"$generated.json"
   cargo cyclonedx \

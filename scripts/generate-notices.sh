@@ -26,8 +26,8 @@ export LC_ALL=C
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-while read -r asset package target; do
-  case "$asset" in *.cdx.json) ;; *) continue ;; esac
+while read -r asset package target || [ -n "$asset" ]; do
+  case "$asset" in '#'*) continue ;; *.cdx.json) ;; *) continue ;; esac
   cargo tree --locked -p "$package" --target "$target" -e normal,no-proc-macro --prefix none --format '{p}' |
     awk '{ print $1 "@" substr($2, 2) }' >>"$work/linked.txt"
 done <packaging/release-assets.txt
