@@ -8,6 +8,13 @@
 //! window. Front ends get a [`TerminalSnapshot`] of the visible screen (ADR-0002) and send
 //! scroll, selection, and input through the session. Nothing here knows about GPUI.
 //!
+//! The history above the screen is capped twice: at [`SCROLLBACK_LINES`] (10,000) lines, and at
+//! [`SCROLLBACK_BYTES`] (32 MiB) of cells. A line's cost grows with the width, so a terminal wider
+//! than about 139 columns keeps fewer lines (about 5,600 at 250 columns). Resizing applies the
+//! limit of the new width, and lines dropped by it do not come back. The budget counts the cells
+//! themselves, not what a few of them allocate besides (combining marks, hyperlinks), and the
+//! grid may hold up to 1,000 rows more than it shows or keeps, as spare.
+//!
 //! Colors are left as the terminal reports them ([`Color`]): named and indexed colors are mapped
 //! to the theme by the front end, except where the remote program redefined them (OSC 4), which
 //! the snapshot resolves to RGB.
@@ -18,6 +25,7 @@ use alacritty_terminal::event::{Event as TermEvent, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Cell as GridCell;
 use alacritty_terminal::term::{Config, Osc52, Term};
 use alacritty_terminal::vte::ansi::{self, Handler, Processor};
 
@@ -26,8 +34,25 @@ pub use alacritty_terminal::term::TermMode;
 pub use alacritty_terminal::term::cell::Flags as CellFlags;
 pub use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 
-/// Lines kept above the screen for scrolling back.
+/// The most lines kept above the screen for scrolling back.
 pub const SCROLLBACK_LINES: usize = 10_000;
+
+/// The most memory the cells of those lines may take.
+pub const SCROLLBACK_BYTES: usize = 32 * 1024 * 1024;
+
+/// How many lines of history a terminal `cols` wide keeps, within both limits.
+fn history_limit(cols: u16) -> usize {
+    (SCROLLBACK_BYTES / (usize::from(cols) * size_of::<GridCell>())).min(SCROLLBACK_LINES)
+}
+
+fn config(cols: u16) -> Config {
+    Config {
+        scrolling_history: history_limit(cols),
+        // A remote program must not read the user's clipboard, nor fill it unasked.
+        osc52: Osc52::Disabled,
+        ..Config::default()
+    }
+}
 
 /// The longest OSC payload accepted, in bytes. The parser buffers an OSC without limit until its
 /// terminator arrives. 64 KiB leaves room for long OSC 8 hyperlinks and titles.
@@ -447,15 +472,9 @@ pub struct TerminalModel {
 impl TerminalModel {
     pub fn new(size: TerminalSize) -> Self {
         let size = size.normalized();
-        let config = Config {
-            scrolling_history: SCROLLBACK_LINES,
-            // A remote program must not read the user's clipboard, nor fill it unasked.
-            osc52: Osc52::Disabled,
-            ..Config::default()
-        };
         let events = Listener::default();
         Self {
-            term: Term::new(config, &size, events.clone()),
+            term: Term::new(config(size.cols), &size, events.clone()),
             parser: Processor::new(),
             osc_limiter: OscLimiter::new(),
             events,
@@ -522,6 +541,11 @@ impl TerminalModel {
     pub fn resize(&mut self, size: TerminalSize) {
         let size = size.normalized();
         if size != self.size {
+            // Before the grid is rewrapped: a wider one is never built with more lines than it
+            // may keep, and a narrower one has room for the lines that wrapping adds.
+            if history_limit(size.cols) != history_limit(self.size.cols) {
+                self.term.set_options(config(size.cols));
+            }
             self.size = size;
             self.term.resize(size);
         }
@@ -674,6 +698,73 @@ mod tests {
 
     fn model(cols: u16, rows: u16) -> TerminalModel {
         TerminalModel::new(TerminalSize::new(cols, rows))
+    }
+
+    /// Prints more lines than any terminal keeps.
+    fn fill(term: &mut TerminalModel) {
+        for i in 0..SCROLLBACK_LINES + 100 {
+            term.advance(format!("line {i}\r\n").as_bytes());
+        }
+    }
+
+    fn history_bytes(term: &TerminalModel) -> usize {
+        term.snapshot().history_lines * usize::from(term.size().cols) * size_of::<GridCell>()
+    }
+
+    #[test]
+    fn an_ordinary_width_keeps_every_scrollback_line() {
+        let mut term = model(80, 24);
+        fill(&mut term);
+        assert_eq!(term.snapshot().history_lines, SCROLLBACK_LINES);
+        assert!(history_bytes(&term) <= SCROLLBACK_BYTES);
+    }
+
+    #[test]
+    fn a_wide_terminal_keeps_what_fits_the_byte_budget() {
+        let mut term = model(500, 24);
+        fill(&mut term);
+        let lines = term.snapshot().history_lines;
+        assert!(lines < SCROLLBACK_LINES);
+        assert!(history_bytes(&term) <= SCROLLBACK_BYTES);
+        let one_more = (lines + 1) * 500 * size_of::<GridCell>();
+        assert!(one_more > SCROLLBACK_BYTES, "the budget is used");
+    }
+
+    #[test]
+    fn resizing_applies_the_budget_of_the_new_width() {
+        let mut term = model(80, 24);
+        fill(&mut term);
+        term.scroll(i32::MAX / 2);
+        term.resize(TerminalSize::new(500, 24));
+        let wide = term.snapshot().history_lines;
+        assert_eq!(wide, history_limit(500));
+        assert!(term.display_offset() <= wide);
+
+        term.resize(TerminalSize::new(80, 24));
+        fill(&mut term);
+        assert_eq!(term.snapshot().history_lines, SCROLLBACK_LINES);
+    }
+
+    // The program on the alternate screen (an editor, a pager) is resized; the primary screen's
+    // history behind it follows the budget too.
+    #[test]
+    fn resizing_on_the_alternate_screen_trims_the_history_behind_it() {
+        let mut term = model(80, 24);
+        fill(&mut term);
+        term.advance(b"\x1b[?1049h");
+        term.resize(TerminalSize::new(500, 24));
+        term.advance(b"\x1b[?1049l");
+        assert_eq!(term.snapshot().history_lines, history_limit(500));
+    }
+
+    // Changing the limit makes the terminal repeat its title; it stays as it was.
+    #[test]
+    fn a_resize_keeps_the_title() {
+        let mut term = model(80, 24);
+        term.advance(b"\x1b]0;shell\x07");
+        term.resize(TerminalSize::new(500, 24));
+        term.advance(b"x");
+        assert_eq!(term.snapshot().title.as_deref(), Some("shell"));
     }
 
     #[test]
