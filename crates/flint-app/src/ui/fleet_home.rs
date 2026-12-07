@@ -120,24 +120,31 @@ fn chooses_first(count: usize) -> bool {
 }
 
 /// Why `cluster` can't be changed from Home now, if it can't, by its own cluster's checks: what
-/// the plan would leave it out for. A cluster only watched in the background says how to
-/// connect it.
-fn cluster_blocked(ws: &Workspace, cluster: &str, cx: &App) -> Option<String> {
-    let shown = ws.cluster_names(cx).exact(cluster);
-    let background = ws.cluster_summary(cluster, cx).is_some_and(|summary| {
-        matches!(
-            summary.state,
-            flint_core::ConnectionState::Disconnected | flint_core::ConnectionState::Failed(_)
-        )
-    });
+/// the plan would leave it out for, or that it is still connecting and has no write connection
+/// yet. A cluster only watched in the background says how to connect it.
+fn cluster_blocked(
+    ws: &Workspace,
+    names: &ClusterNames,
+    cluster: &str,
+    cx: &App,
+) -> Option<String> {
+    let shown = names.exact(cluster);
+    let state = ws
+        .cluster_summary(cluster, cx)
+        .map(|summary| &summary.state);
     ws.cluster_sessions_blocked(cluster, cx)
-        .map(|why| match background {
+        .map(|why| match state {
             // Its watching connection is read-only: a write needs the cluster's own.
-            true => format!(
+            Some(flint_core::ConnectionState::Disconnected) => format!(
                 "{shown} is only watched in the background: select it once to connect it, \
                  then act from Home"
             ),
-            false => why,
+            _ => why,
+        })
+        .or_else(|| {
+            // A review waits for the write client the connection brings.
+            matches!(state, Some(flint_core::ConnectionState::Connecting))
+                .then(|| format!("{shown} is still connecting"))
         })
         .or_else(|| ws.writes_paused_why(cluster, cx))
         .or_else(|| {
@@ -146,18 +153,22 @@ fn cluster_blocked(ws: &Workspace, cluster: &str, cx: &App) -> Option<String> {
         })
 }
 
+/// How many clusters' reasons a disabled button names before it only counts the rest.
+const REASONS_NAMED: usize = 3;
+
 /// Why a Home fleet action on `clusters` would have nothing to run on, if it would: none of them
-/// can be changed now. Says each cluster's reason.
-fn none_can_act(ws: &Workspace, clusters: &[String], cx: &App) -> Option<String> {
-    let blocked: Vec<String> = clusters
+/// can be changed now. `blocked` gives each cluster's reason. Names the first few reasons.
+fn none_can_act(clusters: &[String], blocked: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let reasons: Vec<String> = clusters
         .iter()
-        .filter_map(|cluster| cluster_blocked(ws, cluster, cx))
+        .filter_map(|cluster| blocked(cluster))
         .collect();
-    (blocked.len() == clusters.len()).then(|| {
-        format!(
-            "none of these clusters can be changed now: {}",
-            blocked.join("; ")
-        )
+    (reasons.len() == clusters.len()).then(|| {
+        let mut named = reasons[..reasons.len().min(REASONS_NAMED)].join("; ");
+        if let Some(more) = reasons.len().checked_sub(REASONS_NAMED).filter(|n| *n > 0) {
+            named.push_str(&format!("; and {more} more"));
+        }
+        format!("none of these clusters can be changed now: {named}")
     })
 }
 
@@ -166,6 +177,13 @@ pub(in crate::ui) fn offers(ws: &Workspace, groups: &[WorkloadGroup], cx: &App) 
     let names = ws.cluster_names(cx);
     let running = (super::running(ws, cx) > 0)
         .then(|| "a fleet run is still going in this window".to_owned());
+    // Each cluster's own checks, once for this render, whatever number of groups it is in.
+    let mut blocked: std::collections::HashMap<&str, Option<String>> = Default::default();
+    for on in groups.iter().flat_map(|group| &group.on) {
+        blocked
+            .entry(on.cluster.as_str())
+            .or_insert_with(|| cluster_blocked(ws, &names, &on.cluster, cx));
+    }
     groups
         .iter()
         .map(|group| {
@@ -173,7 +191,9 @@ pub(in crate::ui) fn offers(ws: &Workspace, groups: &[WorkloadGroup], cx: &App) 
             let why = running
                 .clone()
                 .or_else(|| size_refusal(clusters.len()))
-                .or_else(|| none_can_act(ws, &clusters, cx));
+                .or_else(|| {
+                    none_can_act(&clusters, |cluster| blocked.get(cluster).cloned().flatten())
+                });
             let drawn: Vec<DrawnTarget> = group
                 .on
                 .iter()
@@ -387,7 +407,7 @@ fn choose_clusters(
         .clusters
         .iter()
         .map(|cluster| {
-            let blocked = cluster_blocked(ws, cluster, cx);
+            let blocked = cluster_blocked(ws, &names, cluster, cx);
             let chosen = blocked.is_none() && left > 0;
             if chosen {
                 left -= 1;
@@ -401,11 +421,11 @@ fn choose_clusters(
             }
         })
         .collect();
-    // Closes once any of them is no longer on the connection Home drew it on.
-    let guards: Vec<_> = action
-        .clusters
+    // Closes once any that can be chosen is no longer on the connection Home drew it on.
+    let guards: Vec<_> = rows
         .iter()
-        .filter_map(|cluster| ws.connection_guard(cluster, cx))
+        .filter(|row| row.choosable)
+        .filter_map(|row| ws.connection_guard(&row.cluster, cx))
         .collect();
     let guard = super::ConnectionGuard::all(guards);
     let marks = guard.clone();
@@ -420,6 +440,7 @@ fn choose_clusters(
     let content = targets.clone().into();
     let this = cx.weak_entity();
     let action = action.clone();
+    let drawn = checked.drawn;
     let on_ok = move |window: &mut Window, cx: &mut App| {
         let rows = &targets.read(cx).rows;
         if chosen_state(rows).1 {
@@ -430,9 +451,9 @@ fn choose_clusters(
             .filter(|row| row.chosen)
             .map(|row| row.cluster.clone())
             .collect();
+        // Held to what was checked as the list opened, a dispatch's uids included.
         let only = FleetFromHomeProblem {
-            drawn: action
-                .drawn
+            drawn: drawn
                 .iter()
                 .filter(|d| chosen.contains(&d.cluster))
                 .cloned()

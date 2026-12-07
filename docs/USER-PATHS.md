@@ -1422,7 +1422,9 @@ Deferred until cluster sets are scheduled (#199).
   dry-run diff and says how many more there are; View Full Diff opens that member's whole diff. A delete's target
   list and confirmation say, under each member, what it takes with it there (what a Namespace holds, the custom
   resources of a definition, a claim's volume), read live from that member as a delete on one cluster reads it, and
-  which counts could not be read there and why.
+  which counts could not be read there and why. The target list and the confirmation hold only while the members
+  they would still write keep their connections: a member left out after its dry run, or unchecked, may reconnect
+  without closing them.
 - Tests: unit (`fleet_tests.rs`), e2e (`flint-e2e/tests/fleet_actions.rs`), ui (`workspace_sets_tests.rs`).
 
 ### UP-102 Keep a fleet run going and read its report later
@@ -1452,7 +1454,8 @@ Deferred until cluster sets are scheduled (#199).
   so selecting it once connects it for writes. When none of the clusters can be changed, both buttons are disabled
   and say why for each, and how to connect one. With the problem on more than five clusters, the button reads
   Restart on Up to 5 of N Clusters… and first lists them all: those that can be changed are chosen up to five, the
-  others say why not and can't be chosen, and it goes on only with two to five chosen. Each cluster is judged by
+  others (a cluster still connecting included) say why not and can't be chosen, and it goes on only with two to
+  five chosen; the list scrolls when it is long. Each cluster is judged by
   its own checks, never by what an open cluster set says of its row. Where a cluster's row showed the workload's
   uid, its review is bound to it: the same name deleted and created again there is refused. The click is refused,
   and nothing is reviewed, if Home no longer shows that problem on each of the clusters it acts on, each on the

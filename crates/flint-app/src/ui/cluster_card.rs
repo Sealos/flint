@@ -64,6 +64,20 @@ impl CardTone {
         }
     }
 
+    /// The worse of `self` and `other`.
+    pub(in crate::ui) fn worse(self, other: Self) -> Self {
+        let rank = |tone| match tone {
+            CardTone::Critical => 2,
+            CardTone::Warning => 1,
+            CardTone::Plain => 0,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+
     pub(in crate::ui) fn border(self, theme: &Theme) -> Hsla {
         match self {
             CardTone::Critical => theme.danger,

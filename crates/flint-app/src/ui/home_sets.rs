@@ -31,6 +31,8 @@ pub(super) struct HomeSet {
     pub line: String,
     /// The worst [`ClusterCard::worry`] of its members.
     pub worry: u8,
+    /// How its border is drawn: as its worst member's card is ([`ClusterCard::tone`]).
+    pub tone: CardTone,
     /// The problems its members' cards list.
     pub problems: usize,
 }
@@ -66,6 +68,12 @@ fn summarise<'a>(set: &ClusterSet, card: &impl Fn(&str) -> Option<&'a ClusterCar
         .map(|card| card.map_or(WORRY_UNKNOWN, ClusterCard::worry))
         .max()
         .unwrap_or(WORRY_UNKNOWN);
+    // Critical before a warning, a warning (a member's usage past its threshold included)
+    // before none.
+    let tone = cards.iter().flatten().map(|card| card.tone()).fold(
+        CardTone::of(worry, ThresholdLevel::Healthy),
+        CardTone::worse,
+    );
     let listed = || {
         cards
             .iter()
@@ -98,6 +106,7 @@ fn summarise<'a>(set: &ClusterSet, card: &impl Fn(&str) -> Option<&'a ClusterCar
         name: set.name.clone(),
         line: parts.join(" · "),
         worry,
+        tone,
         problems,
     }
 }
@@ -119,7 +128,7 @@ pub(super) fn render(sets: &[HomeSet], theme: &Theme) -> impl IntoElement {
                 .p_2()
                 .rounded(theme.radius)
                 .border_1()
-                .border_color(CardTone::of(set.worry, ThresholdLevel::Healthy).border(theme))
+                .border_color(set.tone.border(theme))
                 .child(
                     Button::new(SharedString::from(format!("home-open-set-{name}")))
                         .xsmall()

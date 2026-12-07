@@ -2604,6 +2604,95 @@ async fn press_only_ok(cx: &mut TestAppContext, t: &TestWorkspace) {
     t.click(cx, "ok");
 }
 
+/// Moves `cluster`'s connection on, as a disconnect and reconnect would.
+fn reconnect(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) {
+    t.model.update(cx, |model, cx| {
+        let member = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == cluster)
+            .unwrap();
+        member.write_epoch += 1;
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// The title of the dialog shown now, if one is.
+fn shown_title(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<String> {
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        confirm::shown(window, cx).map(|d| d.title)
+    })
+    .unwrap()
+}
+
+// covers #1160, UP-101: a fleet confirmation holds only while the members it writes keep their
+// connections. Alpha, left out by its failed dry run, reconnecting leaves it open; beta, which it
+// writes, reconnecting closes it, and nothing more is sent.
+#[gpui_kit::test]
+async fn a_left_out_member_reconnecting_keeps_the_fleet_confirmation(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row_answering(cx, dir.path(), &[422]).await;
+    let t = &row.t;
+    ask_fleet(cx, t, FleetChoice::Delete);
+    wait_for_dialog(cx, t, "Delete web: choose the clusters").await;
+    reconnect(cx, t, "kind-alpha");
+    assert_eq!(
+        shown_title(cx, t).as_deref(),
+        Some("Delete web: choose the clusters"),
+        "alpha can't be chosen: its connection holds nothing"
+    );
+    t.click(cx, "ok");
+    wait_for_dialog(cx, t, "Delete web on 1 of 2 clusters?").await;
+    reconnect(cx, t, "kind-alpha");
+    assert_eq!(
+        shown_title(cx, t).as_deref(),
+        Some("Delete web on 1 of 2 clusters?")
+    );
+    reconnect(cx, t, "kind-beta");
+    t.wait_for_no_confirmation(cx).await;
+    assert_eq!(
+        row.alpha_writes.load(Ordering::SeqCst),
+        1,
+        "its dry run only"
+    );
+    assert_eq!(
+        row.beta_writes.load(Ordering::SeqCst),
+        1,
+        "its dry run only"
+    );
+}
+
+// covers #1160, UP-101: a member unchecked in the target list reconnecting leaves the
+// confirmation open; the run then writes only the member chosen.
+#[gpui_kit::test]
+async fn an_unchecked_member_reconnecting_keeps_the_fleet_confirmation(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    ask_fleet(cx, t, FleetChoice::Delete);
+    wait_for_dialog(cx, t, "Delete web: choose the clusters").await;
+    t.click(cx, ("fleet-target", 0usize));
+    cx.run_until_parked();
+    t.click(cx, "ok");
+    wait_for_dialog(cx, t, "Delete web on 1 of 2 clusters?").await;
+    reconnect(cx, t, "kind-alpha");
+    assert_eq!(
+        shown_title(cx, t).as_deref(),
+        Some("Delete web on 1 of 2 clusters?")
+    );
+    press_only_ok(cx, t).await;
+    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
+        .await;
+    assert_eq!(
+        row.alpha_writes.load(Ordering::SeqCst),
+        1,
+        "its dry run only"
+    );
+    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 2);
+}
+
 // covers UP-101: a delete across the set lists each member with its dry run; one whose dry run
 // failed cannot be chosen and is sent nothing more, and the rest run after one confirmation.
 #[gpui_kit::test]

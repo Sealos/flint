@@ -204,6 +204,23 @@ impl Planned {
         ConnectionGuard::all(self.guards.clone())
     }
 
+    /// A guard that holds while each of `clusters`, the members a step will still write, keeps
+    /// its connection: one left out after its dry run, or unchecked, no longer holds a dialog
+    /// (#1160). With none of them acting, nothing is written from that step, and it holds as
+    /// [`Self::guard`] does.
+    fn guard_of(&self, clusters: &[String]) -> ConnectionGuard {
+        let guards: Vec<ConnectionGuard> = self
+            .member_guards()
+            .into_iter()
+            .filter(|(cluster, _)| clusters.contains(cluster))
+            .map(|(_, guard)| guard)
+            .collect();
+        if guards.is_empty() {
+            return self.guard();
+        }
+        ConnectionGuard::all(guards)
+    }
+
     /// Each acting member with the guard on the connection it is planned on.
     fn member_guards(&self) -> Vec<(String, ConnectionGuard)> {
         self.acting
@@ -572,20 +589,30 @@ fn previewed(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let guard = planned.guard();
-    // A preview that comes back from another connection is not offered, whatever it says.
-    if !guard.holds(cx) {
-        ws.refuse_held(connection_changed_text(), cx);
-        return;
-    }
     // A member whose review or dry run failed is left out at once: it gets no request, and the
     // plan and the report say why.
     preview.drop_refused();
+    // A preview that comes back from another connection of a member it would write is not
+    // offered, whatever it says. A member left out is not held to its connection.
+    if !planned.guard_of(&will_run(&preview)).holds(cx) {
+        ws.refuse_held(connection_changed_text(), cx);
+        return;
+    }
     if FleetChoice::from(preview.action()).chooses_targets() {
         choose_targets(ws, planned, object, preview, window, cx);
         return;
     }
     confirm_plan(ws, planned, object, preview, window, cx);
+}
+
+/// The members `preview` would still write: neither refused nor left out.
+fn will_run(preview: &FleetPreview) -> Vec<String> {
+    preview
+        .entries()
+        .iter()
+        .filter(|entry| entry.will_run())
+        .map(|entry| entry.cluster().to_owned())
+        .collect()
 }
 
 /// An apply's or a delete's target list: each member with its dry run, to keep in the run or
@@ -621,10 +648,11 @@ fn choose_targets(
         }
         _ => None,
     };
-    let guard = planned.guard();
+    // Held to the members whose dry run passed: one left out already can't be chosen.
+    let guard = planned.guard_of(&will_run(&preview));
     // Each member's mark is beside its own row, so a row's choice and a failed dry run cannot be
     // read against another's; the dialog itself marks none.
-    let marks = guard.clone();
+    let marks = planned.guard();
     let guard = guard.marking_only(Vec::new());
     let targets = cx.new(|cx| FleetTargets::new(target_rows(&lines), on_edit, marks, cx));
     let text = targets_dialog(preview.action(), &object);
@@ -655,6 +683,9 @@ fn choose_targets(
     };
     confirm::open_gated_guarded(window, cx, text, content, guard, state, on_ok);
 }
+
+/// The tallest a target list is drawn: past it, it scrolls.
+const TARGETS_HEIGHT: f32 = 280.;
 
 /// Goes back from a target list to the manifest editor.
 type EditAgain = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -710,11 +741,14 @@ impl Render for FleetTargets {
         let muted = cx.theme().muted_foreground;
         let marks = self.marks.marks(cx);
         let theme = cx.theme().clone();
+        // Every cluster stays reachable however many there are: the list scrolls.
         let element = v_flex()
             .id("fleet-targets")
             .track_focus(&self.focus)
             .mt_2()
             .gap_1()
+            .max_h(px(TARGETS_HEIGHT))
+            .overflow_y_scroll()
             .children(self.rows.iter().enumerate().map(|(i, row)| {
                 v_flex()
                     .child(
@@ -775,27 +809,28 @@ fn confirm_plan(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let guard = planned.guard();
+    let names = ws.cluster_names(cx);
+    let lines = plan_lines(&planned.order, &planned.refused, Some(&preview), |c| {
+        names.exact(c)
+    });
+    // Marks only the members the plan writes, as its `Runs on:` line names them, and holds only
+    // while they keep their connections: one left out or unchecked may reconnect (#1160).
+    let acting: Vec<String> = lines
+        .iter()
+        .filter(|line| line.acts())
+        .map(|line| line.cluster.clone())
+        .collect();
+    let guard = planned.guard_of(&acting);
     // The question before this one could have been answered after the connection changed.
     if !guard.holds(cx) {
         ws.refuse_held(connection_changed_text(), cx);
         return;
     }
-    let names = ws.cluster_names(cx);
-    let lines = plan_lines(&planned.order, &planned.refused, Some(&preview), |c| {
-        names.exact(c)
-    });
     let (text, pinned) = plan_dialog(preview.action(), &object, &lines);
     if !lines.iter().any(PlanLine::acts) {
         confirm::open(window, cx, text, |_, _| {});
         return;
     }
-    // Marks only the members the plan writes, as its `Runs on:` line names them.
-    let acting = lines
-        .iter()
-        .filter(|line| line.acts())
-        .map(|line| line.cluster.clone())
-        .collect();
     let guard = guard.marking_only(acting);
     // A diff the plan cuts stays reachable whole, from a button under the plan.
     let cut = cut_diffs(&lines);
