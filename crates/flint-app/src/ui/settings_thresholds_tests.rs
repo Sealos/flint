@@ -552,12 +552,17 @@ async fn a_cleared_row_stays_under_the_cursor_until_save(cx: &mut TestAppContext
         "kind-beta is untouched"
     );
 
-    // Reset from the keyboard (past Keep watching), then Enter again: Add override, not
-    // kind-beta's Reset.
+    // Reset from the keyboard (past Keep watching and Record trouble), then Enter again: Add
+    // override, not kind-beta's Reset.
     t.press(cx, "tab");
     assert_eq!(
         state(cx, &t).settings.cursor.as_deref(),
         Some("settings-override-0-keep-watching")
+    );
+    t.press(cx, "tab");
+    assert_eq!(
+        state(cx, &t).settings.cursor.as_deref(),
+        Some("settings-override-0-record-trouble")
     );
     t.press(cx, "tab");
     t.press(cx, "enter");

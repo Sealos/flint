@@ -577,12 +577,12 @@ pub fn override_stops(layout: &OverridesLayout) -> Vec<ThresholdStop> {
             ThresholdStop::Alerts(row),
             ThresholdStop::Watch(row),
             ThresholdStop::Keep(row),
-            ThresholdStop::Record(row),
         ]);
+        // Keep watching's own switch, under the row, comes with it.
         if layout.sign_in.contains(&row) {
             stops.push(ThresholdStop::SignIn(row));
         }
-        stops.push(ThresholdStop::Reset(row));
+        stops.extend([ThresholdStop::Record(row), ThresholdStop::Reset(row)]);
     }
     stops.push(ThresholdStop::Add);
     stops.extend((0..layout.candidates.unwrap_or(0)).map(ThresholdStop::Pick));
