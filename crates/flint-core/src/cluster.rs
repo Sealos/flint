@@ -563,6 +563,7 @@ pub(crate) async fn connect_gated_with_policy(
     .await
     .map_err(|e| ClusterError::Kube(format!("client setup failed: {e}")))?;
     let ready = prepare(&held, context, access).await?;
+    let identity = crate::recordings::IdentityMaterial::of(&held, context, &ready.config);
     let target = ready.target;
     let files = credential::files_in_use(files, ready.replaced_certificate);
     let (config, token, source, grant) = (ready.config, ready.token, ready.source, ready.grant);
@@ -606,6 +607,7 @@ pub(crate) async fn connect_gated_with_policy(
             clients: ClusterClients {
                 read,
                 writes: WriteAccess::new(write),
+                identity,
             },
             credential: WriteCredential::with_grant(files, source, token, auth, grant, guarded),
         })
@@ -1122,9 +1124,10 @@ pub(crate) async fn connect_read_only_with_policy(
     context: &str,
     timeout: Duration,
     access: &CredentialAccess,
-) -> Result<Client, ClusterError> {
+) -> Result<(Client, Option<crate::recordings::IdentityMaterial>), ClusterError> {
     bounded(kubeconfig, context, timeout, Some(access), async {
         let ready = prepare(kubeconfig, context, access).await?;
+        let identity = crate::recordings::IdentityMaterial::of(kubeconfig, context, &ready.config);
         let target = ready.target;
         let (mut config, token, grant) = (ready.config, ready.token, ready.grant);
         // Each retry could run the plugin again for a short-lived token. The feed has its own
@@ -1146,7 +1149,7 @@ pub(crate) async fn connect_read_only_with_policy(
         .map_err(|e| ClusterError::Kube(format!("client setup failed: {e}")))?
         .map_err(|e| ClusterError::kube(e).for_target(&target))?;
         server_version(&client).await?;
-        Ok(client)
+        Ok((client, identity))
     })
     .await
 }

@@ -57,6 +57,7 @@ pub(crate) use forwards::ForwardSignals;
 pub(crate) use keep_watching::KeptGrants;
 #[cfg(test)]
 pub(crate) use keep_watching::QUIT_WAIT;
+pub(crate) use recordings::{CLOSE_WAIT as RECORDINGS_CLOSE_WAIT, RecordingsShared};
 
 use crate::connection::member::{AttemptOutcome, MemberEvent};
 use crate::connection::policy::{CredentialAccess, CredentialLease, ForegroundOnly, Role};
@@ -407,7 +408,7 @@ enum Internal {
     KeepWatchConnected {
         cluster: ClusterId,
         attempt: u64,
-        result: Result<Client, bool>,
+        result: Result<(Client, Option<crate::recordings::IdentityMaterial>), bool>,
     },
     /// A kept cluster's background connection had its turn and started connecting.
     KeepWatchStarted {
@@ -513,7 +514,12 @@ enum Internal {
         cluster: ClusterId,
         /// The context as it was when the recording started.
         pin: ContextPin,
-        reply: oneshot::Sender<Result<Client, crate::recordings::capture::Unavailable>>,
+        reply: oneshot::Sender<
+            Result<
+                (Client, crate::recordings::IdentityMaterial),
+                crate::recordings::capture::Unavailable,
+            >,
+        >,
     },
 }
 
@@ -5744,6 +5750,7 @@ mod tests {
             manager.cluster_mut("dev").unwrap().client = Some(ClusterClients {
                 read: client.clone(),
                 writes: crate::protection::WriteAccess::new(client.clone()),
+                identity: None,
             });
         };
         connect(&mut manager);

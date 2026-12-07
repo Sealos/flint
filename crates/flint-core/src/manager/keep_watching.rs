@@ -503,6 +503,8 @@ struct KeptFeed {
     /// The connection's read client, once up. The slot's resource watches may read through it
     /// ([`ClusterManager::sync_warm_lists`]); it has no write client.
     client: Option<kube::Client>,
+    /// What the connection was made with, for a recording's identity.
+    identity: Option<crate::recordings::IdentityMaterial>,
     /// The definition its connection was started from, which labels the feed it leads to.
     pin: crate::recheck::ContextPin,
     /// For a connection signed in once from the cluster's home card
@@ -835,6 +837,15 @@ impl ClusterManager {
     pub(super) fn kept_read_client(&self, id: &str) -> Option<(u64, kube::Client)> {
         let kept = self.live_kept_feed(id)?;
         Some((kept.attempt, kept.client.clone()?))
+    }
+
+    /// [`Self::kept_read_client`] with what its connection was made with, if that can be told.
+    pub(super) fn kept_recording_client(
+        &self,
+        id: &str,
+    ) -> Option<(kube::Client, Option<crate::recordings::IdentityMaterial>)> {
+        let kept = self.live_kept_feed(id)?;
+        Some((kept.client.clone()?, kept.identity))
     }
 
     /// Whether `id` is a member of the open set with background sign-in consent that is up or
@@ -1317,6 +1328,7 @@ impl ClusterManager {
                 connecting: Some(task.abort_handle()),
                 feed: None,
                 client: None,
+                identity: None,
                 pin,
                 once,
             },
@@ -1338,7 +1350,7 @@ impl ClusterManager {
         &mut self,
         id: &str,
         attempt: u64,
-        result: Result<kube::Client, bool>,
+        result: Result<(kube::Client, Option<crate::recordings::IdentityMaterial>), bool>,
     ) {
         let waits = self.problem_waits(id);
         let current = self.cluster(id).and_then(|slot| slot.fingerprint);
@@ -1351,7 +1363,8 @@ impl ClusterManager {
         }
         kept.connecting = None;
         match result {
-            Ok(client) => {
+            Ok((client, identity)) => {
+                kept.identity = identity;
                 let target = cluster::Target::of(&self.kubeconfig.merged, id);
                 let requests = self
                     .telemetry

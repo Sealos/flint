@@ -334,6 +334,9 @@ impl SessionUnlocks {
 pub(crate) struct ClusterClients {
     pub(crate) read: Client,
     pub(crate) writes: WriteAccess,
+    /// What the connection was made with, for a recording's identity: `None` when that can't
+    /// be told.
+    pub(crate) identity: Option<crate::recordings::IdentityMaterial>,
 }
 
 /// A connection's client that can write, which nothing can use until [`WriteAccess::grant`]

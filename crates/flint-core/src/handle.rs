@@ -1031,6 +1031,7 @@ impl CoreHandle {
         let kept = manager.kept_grants();
         let disconnects = manager.disconnect_count();
         let forwards = manager.forward_signals();
+        let recordings = manager.recordings_shared();
         let handle = Self {
             commands: cmd_tx,
             requests: req_tx,
@@ -1048,7 +1049,7 @@ impl CoreHandle {
             bound: None,
             runtime: runtime.handle().clone(),
             config_dir,
-            _runtime: Arc::new(RuntimeGuard(Some(runtime))),
+            _runtime: Arc::new(RuntimeGuard(Some(runtime), recordings)),
         };
         Ok((handle, manager.run(cmd_rx, req_rx)))
     }
@@ -2936,13 +2937,27 @@ impl std::fmt::Debug for LogSession {
     }
 }
 
-struct RuntimeGuard(Option<tokio::runtime::Runtime>);
+struct RuntimeGuard(
+    Option<tokio::runtime::Runtime>,
+    crate::manager::RecordingsShared,
+);
 
 impl Drop for RuntimeGuard {
     fn drop(&mut self) {
-        // `shutdown_background` does not block, so dropping the handle is safe from any context,
-        // including the UI thread and async tests.
         if let Some(rt) = self.0.take() {
+            // Recordings end and their rows are saved first, for up to a few seconds. Only off
+            // the runtime: inside one (an async test) waiting is not possible, and they end at
+            // the next open as before.
+            if tokio::runtime::Handle::try_current().is_err() {
+                let recordings = self.1.clone();
+                rt.block_on(async {
+                    let closing = recordings.close();
+                    let _ =
+                        tokio::time::timeout(crate::manager::RECORDINGS_CLOSE_WAIT, closing).await;
+                });
+            }
+            // `shutdown_background` does not block, so dropping the handle is safe from any
+            // context, including the UI thread and async tests.
             rt.shutdown_background();
         }
     }

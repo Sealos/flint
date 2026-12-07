@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
 use flint_core::recordings::{Contents, EventKind, RecordingId, RecordingTarget};
-use flint_e2e::fake_api::{CONTEXT, ContainerLog, FakeApiServer, MetricsTarget};
+use flint_e2e::fake_api::{CONTEXT, ContainerLog, FakeApiServer, FakePod, MetricsTarget};
 
 #[allow(dead_code)]
 mod core_support;
@@ -168,6 +168,57 @@ async fn an_unknown_workload_kind_is_not_recorded() {
     let target = RecordingTarget::Workload {
         kind: "CronJob".into(),
         name: "nightly".into(),
+    };
+
+    let refused = core.handle.start_recording(CONTEXT, "demo", target).await;
+
+    assert!(refused.is_err());
+    let file = core.dir.path().join("config").join("recordings.sqlite");
+    assert!(!file.exists(), "nothing is created for a refused recording");
+}
+
+// covers UP-110: a recording of one pod keeps each of its containers as a stream of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_of_a_pod_keeps_every_container() {
+    let server = FakeApiServer::start().await.unwrap();
+    server.add_pod(FakePod::new("demo", "multi", &["app", "sidecar"]));
+    let core = Core::start_with(&server, Some("demo"), Default::default()).await;
+    let target = RecordingTarget::Pod {
+        name: "multi".into(),
+    };
+
+    let id = core
+        .handle
+        .start_recording(CONTEXT, "demo", target)
+        .await
+        .expect("recording starts");
+    server.wait_for_log_streams(2, WAIT).await.unwrap();
+    server.append_log(
+        &ContainerLog::new("demo", "multi").container("app"),
+        "one\n",
+    );
+    server.append_log(
+        &ContainerLog::new("demo", "multi").container("sidecar"),
+        "two\n",
+    );
+
+    until(&core, id, "both containers' lines", |c| {
+        let lines = texts(c);
+        lines.contains(&"multi/app one".to_owned())
+            && lines.contains(&"multi/sidecar two".to_owned())
+    })
+    .await;
+    assert!(core.handle.stop_recording(id).await);
+    assert!(server.writes().is_empty(), "a recording reads only");
+}
+
+// covers UP-110: a blank selector would match the whole namespace, so it is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blank_selector_is_not_recorded() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&server, Some("demo"), Default::default()).await;
+    let target = RecordingTarget::Selector {
+        selector: " ".into(),
     };
 
     let refused = core.handle.start_recording(CONTEXT, "demo", target).await;

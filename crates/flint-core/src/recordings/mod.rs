@@ -21,7 +21,7 @@ mod store;
 mod store_tests;
 mod writer;
 
-pub use identity::ConnectionIdentity;
+pub use identity::{ConnectionIdentity, IdentityMaterial};
 pub use read::{Contents, Gap, StoredEvent, StoredLine};
 pub use scrub::LogSource;
 pub use store::{

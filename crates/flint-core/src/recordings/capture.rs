@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use k8s_openapi::api::core::v1::{Event, Pod};
-use kube::api::{Api, ListParams};
+use kube::api::{Api, ListParams, ObjectList};
 
 use super::store::now_ms;
 use super::{
@@ -27,13 +27,28 @@ use crate::metrics::{MetricsError, PodMetrics, fetch_pod_metrics};
 pub(crate) const SAMPLE_EVERY: Duration = Duration::from_secs(15);
 /// How often lines taken from the feed go to the writer.
 const FLUSH_EVERY: Duration = Duration::from_secs(1);
-/// Lines that go to the writer at once rather than at the next flush.
+/// Lines, or bytes of them, that go to the writer at once rather than at the next flush.
 const FLUSH_LINES: usize = 512;
-/// Most lines held while the recording is paused. Past it they are lost, and so is the rest of
-/// their streams.
+const FLUSH_BYTES: usize = 1024 * 1024;
+/// Most bytes of lines in one batch: well inside the writer's queue, which refuses a batch over
+/// its whole budget.
+const SUBMIT_BYTES: usize = 4 * 1024 * 1024;
+/// What a held or submitted line counts for beyond its text.
+const ROW_BYTES: usize = 64;
+/// Most lines, and bytes of them, held while the recording is paused. Past either they are lost,
+/// and so is the rest of their streams.
 const HELD_LINES: usize = 20_000;
-/// Most events or pods read in one list.
+const HELD_BYTES: usize = 8 * 1024 * 1024;
+/// Most events or pods read in one list request, and most pages read in one check.
 const LIST_LIMIT: u32 = 500;
+const LIST_PAGES: usize = 20;
+/// How long one check's reads may take. Past it the check is skipped: its rows come next time.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a pod's uid still claims its events after the pod was last listed, so the events of
+/// a pod deleted between two checks are kept.
+const RECENT_POD: Duration = Duration::from_secs(10 * 60);
+/// Tries at ending the recording in the store before giving up.
+const STOP_TRIES: usize = 10;
 
 /// Why there is no client now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,11 +57,13 @@ pub(crate) enum Unavailable {
     SignInNeeded,
     /// The cluster has no connection, or it is down.
     Disconnected,
-    /// The context changed or is gone: the recording can never go on.
+    /// The context changed or is gone, or the connection is another identity: the recording can
+    /// never go on.
     Ended,
 }
 
-/// The current client of the recording's cluster, asked for at every check.
+/// The current client of the recording's cluster, asked for at every check. It answers only
+/// with a client of the recording's own connection identity.
 pub(crate) type Clients =
     Arc<dyn Fn() -> BoxFuture<'static, Result<kube::Client, Unavailable>> + Send + Sync>;
 
@@ -69,91 +86,155 @@ pub(crate) struct Capture {
     pub every: Duration,
 }
 
-/// Runs `capture` until `stop` resolves or the recording can never go on, then ends the recording.
-/// `feed` reads the logs; `config` sizes the buffer lines wait in until they are taken.
+/// One log feed of a recording, and what was taken from it.
+pub(crate) struct Logs {
+    feed: Box<dyn Feed>,
+    tap: Tap,
+    streams: Streams,
+    ended: bool,
+}
+
+impl Logs {
+    /// `feed`, read into a buffer sized by `config`. Its lines without a stream of their own (a
+    /// single container's) are `untagged`'s.
+    pub(crate) fn new(feed: Box<dyn Feed>, config: &SessionConfig, untagged: LineSource) -> Self {
+        Logs {
+            feed,
+            tap: Tap::new(config),
+            streams: Streams::new(untagged),
+            ended: false,
+        }
+    }
+}
+
+/// Lines taken and not yet submitted, with what they weigh.
+#[derive(Default)]
+struct Held {
+    rows: Vec<LogRow>,
+    bytes: usize,
+}
+
+impl Held {
+    fn take(&mut self) -> Vec<LogRow> {
+        self.bytes = 0;
+        std::mem::take(&mut self.rows)
+    }
+
+    fn weigh(&mut self) {
+        self.bytes = self.rows.iter().map(row_bytes).sum();
+    }
+
+    /// Drops every held row: each is counted lost, and its stream stores nothing more.
+    fn lose(&mut self) {
+        for row in self.take() {
+            row.source.lose_next();
+            row.source.count_lost(1);
+        }
+    }
+}
+
+fn row_bytes(row: &LogRow) -> usize {
+    row.text.len() + ROW_BYTES
+}
+
+/// Runs `capture` until `stop` resolves or the recording can never go on, then ends the
+/// recording. `logs` read its log streams. Says whether the store recorded the end.
 pub(crate) async fn run(
     capture: Capture,
-    mut feed: Box<dyn Feed>,
-    config: SessionConfig,
+    mut logs: Vec<Logs>,
     stop: impl Future<Output = ()>,
-) {
-    let mut tap = Tap::new(&config);
-    let mut streams = Streams::new(&capture.watched);
+) -> bool {
     let mut seen = Seen::default();
     let mut gap: Option<GapReason> = None;
-    let mut held: Vec<LogRow> = Vec::new();
+    let mut held = Held::default();
     let mut check = tokio::time::interval(capture.every);
     let mut flush = tokio::time::interval(FLUSH_EVERY);
     for timer in [&mut check, &mut flush] {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     }
-    let mut feed_ended = false;
     let mut selector_known = false;
     tokio::pin!(stop);
     loop {
+        // Stop and the timers come before the logs, so a busy feed never holds a check back.
         tokio::select! {
             biased;
             () = &mut stop => break,
-            () = std::future::poll_fn(|cx| tap.poll(&mut *feed, cx)), if !feed_ended => {
-                streams.take(&tap.lines(), &mut held, now_ms());
-                if let Some(pods) = tap.pods() {
-                    streams.retain(pods);
-                    // A workload's pods are known once its selector is: read their events and
-                    // usage now, not a whole interval later.
-                    if !selector_known && pods.selector.is_some() {
-                        selector_known = true;
-                        check.reset_immediately();
-                    }
-                }
-                feed_ended = tap.state().has_ended();
-                if gap.is_none() && held.len() >= FLUSH_LINES {
-                    capture.submit(Batch { lines: std::mem::take(&mut held), ..Batch::default() });
-                } else if held.len() > HELD_LINES {
-                    // Paused too long: these rows are lost, and with them the rest of their streams.
-                    for row in held.drain(..) {
-                        row.source.lose_next();
-                    }
-                }
-            }
-            _ = flush.tick(), if gap.is_none() && !held.is_empty() => {
-                capture.submit(Batch { lines: std::mem::take(&mut held), ..Batch::default() });
-            }
             _ = check.tick() => {
-                let client = (capture.clients)().await;
-                let client = match client {
-                    Ok(client) => client,
-                    Err(Unavailable::Ended) => break,
-                    Err(reason) => {
-                        capture.pause(&mut gap, gap_reason(reason)).await;
-                        continue;
-                    }
+                let known = Known::of(&logs);
+                let sampled = tokio::select! {
+                    biased;
+                    () = &mut stop => break,
+                    sampled = tokio::time::timeout(READ_TIMEOUT, capture.sample(known, &mut seen)) => sampled,
                 };
-                let mut batch = Batch::default();
-                let read = capture.read(&client, &tap, &mut seen, &mut batch).await;
-                match read {
-                    Err(Unavailable::Ended) => break,
-                    Err(reason) => capture.pause(&mut gap, gap_reason(reason)).await,
-                    Ok(()) => {
+                match sampled {
+                    Err(_) => tracing::debug!("a recording's check timed out"),
+                    Ok(Err(Unavailable::Ended)) => break,
+                    Ok(Err(reason)) => capture.pause(&mut gap, gap_reason(reason)).await,
+                    Ok(Ok(mut batch)) => {
                         capture.resume(&mut gap).await;
-                        batch.lines = std::mem::take(&mut held);
+                        // Held lines go only once the store takes rows again.
+                        if gap.is_none() {
+                            batch.lines = held.take();
+                        }
                         capture.submit(batch);
                     }
                 }
             }
+            _ = flush.tick(), if gap.is_none() && !held.rows.is_empty() => {
+                capture.submit(Batch { lines: held.take(), ..Batch::default() });
+            }
+            () = ready(&mut logs), if logs.iter().any(|l| !l.ended) => {
+                for log in &mut logs {
+                    log.streams.take(&log.tap.lines(), &mut held.rows, now_ms());
+                    if let Some(pods) = log.tap.pods() {
+                        log.streams.retain(pods);
+                        // A workload's pods are known once its selector is: read their events
+                        // and usage now, not a whole interval later.
+                        if !selector_known && pods.selector.is_some() {
+                            selector_known = true;
+                            check.reset_immediately();
+                        }
+                    }
+                    log.ended = log.tap.state().has_ended();
+                }
+                held.weigh();
+                if gap.is_none() {
+                    if held.rows.len() >= FLUSH_LINES || held.bytes >= FLUSH_BYTES {
+                        capture.submit(Batch { lines: held.take(), ..Batch::default() });
+                    }
+                } else if held.rows.len() > HELD_LINES || held.bytes > HELD_BYTES {
+                    // Paused too long: these rows are lost, and with them the rest of their
+                    // streams.
+                    held.lose();
+                }
+            }
         }
     }
-    if gap.is_none() && !held.is_empty() {
+    if gap.is_none() {
         capture.submit(Batch {
-            lines: held,
+            lines: held.take(),
             ..Batch::default()
         });
+    } else {
+        held.lose();
     }
-    let id = capture.id;
-    match capture.recorder.call(move |s| s.stop(id, now_ms())).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(%error, "a recording could not be ended"),
-        Err(error) => tracing::warn!(%error, "a recording could not be ended"),
-    }
+    capture.end().await
+}
+
+/// Ready once any of `logs` made progress.
+async fn ready(logs: &mut [Logs]) {
+    std::future::poll_fn(|cx| {
+        let mut progressed = false;
+        for log in logs.iter_mut().filter(|l| !l.ended) {
+            progressed |= log.tap.poll(&mut *log.feed, cx).is_ready();
+        }
+        if progressed {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 }
 
 fn gap_reason(reason: Unavailable) -> GapReason {
@@ -163,14 +244,82 @@ fn gap_reason(reason: Unavailable) -> GapReason {
     }
 }
 
+/// What the log feeds know of the recording's pods, for a check.
+#[derive(Default)]
+struct Known {
+    /// The workload's selector, once read.
+    selector: Option<String>,
+    /// The pods streamed now.
+    streamed: HashSet<String>,
+}
+
+impl Known {
+    fn of(logs: &[Logs]) -> Self {
+        let mut known = Known::default();
+        for pods in logs.iter().filter_map(|l| l.tap.pods()) {
+            if known.selector.is_none() {
+                known.selector.clone_from(&pods.selector);
+            }
+            known
+                .streamed
+                .extend(pods.streams.iter().map(|s| s.source.pod().to_owned()));
+        }
+        known
+    }
+}
+
+/// The pods a check found: by name, with each one's uid where it was listed.
+#[derive(Default)]
+pub(super) struct Pods {
+    pub names: HashSet<String>,
+    pub uids: HashSet<String>,
+}
+
 impl Capture {
-    fn submit(&self, batch: Batch) {
+    /// Queues `batch`, in parts the writer's queue can take.
+    fn submit(&self, mut batch: Batch) {
+        let mut part = Vec::new();
+        let mut bytes = 0;
+        for line in std::mem::take(&mut batch.lines) {
+            let size = row_bytes(&line);
+            if !part.is_empty() && bytes + size > SUBMIT_BYTES {
+                let lines = std::mem::take(&mut part);
+                self.send(Batch {
+                    lines,
+                    ..std::mem::take(&mut batch)
+                });
+                bytes = 0;
+            }
+            bytes += size;
+            part.push(line);
+        }
+        batch.lines = part;
+        self.send(batch);
+    }
+
+    fn send(&self, batch: Batch) {
         if batch.rows() == 0 {
             return;
         }
         if self.recorder.submit(self.id, &self.identity, batch) == Submitted::Dropped {
             tracing::debug!("the recordings queue is full; rows were dropped and counted");
         }
+    }
+
+    /// Ends the recording in the store, trying again while the writer is busy. Says whether it
+    /// was recorded.
+    async fn end(&self) -> bool {
+        let id = self.id;
+        for _ in 0..STOP_TRIES {
+            match self.recorder.call(move |s| s.stop(id, now_ms())).await {
+                Ok(Ok(())) => return true,
+                Ok(Err(error)) => tracing::warn!(%error, "a recording could not be ended"),
+                Err(super::RecorderError::Closed) => return false,
+                Err(error) => tracing::debug!(%error, "a recording could not be ended yet"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
     }
 
     /// Opens a gap, unless one is open.
@@ -190,7 +339,7 @@ impl Capture {
         }
     }
 
-    /// Closes the open gap, if any.
+    /// Closes the open gap, if any. The gap stays open if the store did not take it.
     async fn resume(&self, gap: &mut Option<GapReason>) {
         if gap.is_none() {
             return;
@@ -203,70 +352,105 @@ impl Capture {
         }
     }
 
-    /// Reads the recording's events and its pods' usage into `batch`. A refused credential is
-    /// [`Unavailable::SignInNeeded`]; any other failure leaves that part out until the next check.
-    async fn read(
-        &self,
-        client: &kube::Client,
-        tap: &Tap,
-        seen: &mut Seen,
-        batch: &mut Batch,
-    ) -> Result<(), Unavailable> {
-        let pods = self.pods(client, tap).await?;
-        let events = Api::<Event>::namespaced(client.clone(), &self.namespace)
-            .list(&ListParams::default().limit(LIST_LIMIT))
-            .await;
-        match events {
-            Ok(list) => batch.events = seen.events(&list.items, &self.watched, &pods),
+    /// One check: the recording's events and its pods' usage not recorded yet. A refused
+    /// credential is [`Unavailable::SignInNeeded`]; any other failure leaves that part out until
+    /// the next check.
+    async fn sample(&self, known: Known, seen: &mut Seen) -> Result<Batch, Unavailable> {
+        let client = (self.clients)().await?;
+        let mut batch = Batch::default();
+        let pods = self.pods(&client, known).await?;
+        let now = now_ms();
+        let api = Api::<Event>::namespaced(client.clone(), &self.namespace);
+        match pages(
+            |p| {
+                let api = api.clone();
+                async move { api.list(&p).await }
+            },
+            ListParams::default(),
+        )
+        .await
+        {
+            Ok((events, complete)) => {
+                batch.events = seen.events(&events, &self.watched, &pods, complete, now);
+            }
             Err(error) => {
                 signed_out(&error)?;
                 tracing::debug!(error = %crate::cluster::error_chain(&error), "events not read");
             }
         }
-        match fetch_pod_metrics(client, Some(&self.namespace)).await {
-            Ok(list) => batch.samples = seen.samples(&list.items, &pods, now_ms()),
+        match fetch_pod_metrics(&client, Some(&self.namespace)).await {
+            Ok(list) => batch.samples = seen.samples(&list.items, &pods.names, now),
             Err(MetricsError::NotInstalled) => {}
             Err(error) => tracing::debug!(%error, "pod usage not read"),
         }
-        Ok(())
+        Ok(batch)
     }
 
-    /// The names of the recording's pods now.
-    async fn pods(&self, client: &kube::Client, tap: &Tap) -> Result<HashSet<String>, Unavailable> {
+    /// The recording's pods now.
+    async fn pods(&self, client: &kube::Client, known: Known) -> Result<Pods, Unavailable> {
         let selector = match &self.watched {
-            Watched::Pod(name) => return Ok(HashSet::from([name.clone()])),
-            Watched::Selector(selector) => Some(selector.as_str()),
-            Watched::Workload { .. } => tap.pods().and_then(|p| p.selector.as_deref()),
+            Watched::Pod(name) => {
+                return Ok(Pods {
+                    names: HashSet::from([name.clone()]),
+                    uids: HashSet::new(),
+                });
+            }
+            Watched::Selector(selector) => Some(selector.clone()),
+            Watched::Workload { .. } => known.selector,
         };
-        let Some(selector) = selector else {
-            return Ok(HashSet::new());
+        let Some(selector) = selector.filter(|s| !s.trim().is_empty()) else {
+            return Ok(Pods::default());
         };
-        let params = ListParams::default().labels(selector).limit(LIST_LIMIT);
-        match Api::<Pod>::namespaced(client.clone(), &self.namespace)
-            .list_metadata(&params)
-            .await
+        let api = Api::<Pod>::namespaced(client.clone(), &self.namespace);
+        let params = ListParams::default().labels(&selector);
+        match pages(
+            |p| {
+                let api = api.clone();
+                async move { api.list_metadata(&p).await }
+            },
+            params,
+        )
+        .await
         {
-            Ok(list) => Ok(list
-                .items
-                .into_iter()
-                .filter_map(|p| p.metadata.name)
-                .collect()),
+            Ok((list, _)) => {
+                let mut pods = Pods::default();
+                for meta in list.into_iter().map(|p| p.metadata) {
+                    pods.names.extend(meta.name);
+                    pods.uids.extend(meta.uid);
+                }
+                Ok(pods)
+            }
             Err(error) => {
                 signed_out(&error)?;
                 tracing::debug!(error = %crate::cluster::error_chain(&error), "pods not read");
                 // The pods streamed are still the recording's.
-                Ok(tap
-                    .pods()
-                    .map(|p| {
-                        p.streams
-                            .iter()
-                            .map(|s| s.source.pod().to_owned())
-                            .collect()
-                    })
-                    .unwrap_or_default())
+                Ok(Pods {
+                    names: known.streamed,
+                    uids: HashSet::new(),
+                })
             }
         }
     }
+}
+
+/// Every page of a list, up to [`LIST_PAGES`] of [`LIST_LIMIT`] items, and whether that was all.
+async fn pages<T, F, Fut>(list: F, params: ListParams) -> Result<(Vec<T>, bool), kube::Error>
+where
+    T: Clone,
+    F: Fn(ListParams) -> Fut,
+    Fut: Future<Output = Result<ObjectList<T>, kube::Error>>,
+{
+    let mut params = params.limit(LIST_LIMIT);
+    let mut items = Vec::new();
+    for _ in 0..LIST_PAGES {
+        let page = list(params.clone()).await?;
+        items.extend(page.items);
+        match page.metadata.continue_.filter(|t| !t.is_empty()) {
+            Some(token) => params = params.continue_token(&token),
+            None => return Ok((items, true)),
+        }
+    }
+    Ok((items, false))
 }
 
 /// [`Unavailable::SignInNeeded`] for an error that says the credential is no good.
@@ -285,20 +469,16 @@ pub(super) struct Streams {
     /// By the address of the stream's [`LineSource`], which is held here so the address is not
     /// reused while the entry lives.
     runs: HashMap<usize, (Arc<LineSource>, LogSource)>,
-    /// What lines without a source (a single pod's) are tagged as.
+    /// What lines without a source (a single container's) are tagged as.
     untagged: Arc<LineSource>,
 }
 
 impl Streams {
-    pub(super) fn new(watched: &Watched) -> Self {
-        let pod = match watched {
-            Watched::Pod(name) => name.as_str(),
-            _ => "",
-        };
+    pub(super) fn new(untagged: LineSource) -> Self {
         Streams {
             next: 0,
             runs: HashMap::new(),
-            untagged: Arc::new(LineSource::new(pod, "")),
+            untagged: Arc::new(untagged),
         }
     }
 
@@ -313,7 +493,8 @@ impl Streams {
 
     /// Makes rows of the lines `lines` has that were not taken yet. Lines the buffer dropped
     /// before they were taken are a loss in every stream. So is a reconnect that could not find
-    /// where its stream left off: lines may be missing there.
+    /// where its stream left off: lines may be missing before its next line, whether or not the
+    /// view was told.
     pub(super) fn take(&mut self, lines: &LogLines, out: &mut Vec<LogRow>, now_ms: i64) {
         if lines.first_id() > self.next {
             for (_, run) in self.runs.values() {
@@ -327,6 +508,9 @@ impl Streams {
             if line.timestamp.is_none() && &*line.text == RESUME_GAP_NOTICE {
                 run.lose_next();
                 continue;
+            }
+            if line.after_gap {
+                run.lose_next();
             }
             let at_ms = line.timestamp.map_or(now_ms, |t| t.as_millisecond());
             out.push(run.row(at_ms, line.text.to_string(), line.truncated));
@@ -357,19 +541,32 @@ impl Streams {
 pub(super) struct Seen {
     /// Each event's uid and count as last listed: one listed again unchanged is not new.
     events: HashSet<(String, i32)>,
+    /// The uids of the recording's pods, with when each was last listed.
+    pods: HashMap<String, i64>,
     /// Each pod's last sample time: metrics-server answers with the same sample until its next
     /// scrape.
     samples: HashMap<String, i64>,
 }
 
 impl Seen {
-    /// Rows for the events of `watched` or of `pods` not recorded before.
+    /// Rows for the events of `watched` or of its pods not recorded before. A pod's event
+    /// counts by the pod's uid while it was listed lately, so a pod deleted since keeps its
+    /// events and a new pod of the same name does not take its predecessor's; by name where the
+    /// pod or the event has no uid. `complete` says the list held every event.
     pub(super) fn events(
         &mut self,
         list: &[Event],
         watched: &Watched,
-        pods: &HashSet<String>,
+        pods: &Pods,
+        complete: bool,
+        now_ms: i64,
     ) -> Vec<EventRow> {
+        let recent = i64::try_from(RECENT_POD.as_millis()).unwrap_or(i64::MAX);
+        for uid in &pods.uids {
+            self.pods.insert(uid.clone(), now_ms);
+        }
+        self.pods
+            .retain(|_, seen| now_ms.saturating_sub(*seen) <= recent);
         let mut rows = Vec::new();
         let mut listed = HashSet::new();
         for event in list {
@@ -380,22 +577,33 @@ impl Seen {
             let ours = match watched {
                 Watched::Workload { kind: k, name: n } => kind == k && name == n,
                 Watched::Pod(_) | Watched::Selector(_) => false,
-            } || (kind == "Pod" && pods.contains(name));
+            } || (kind == "Pod"
+                && match object.uid.as_deref() {
+                    Some(uid) if !pods.uids.is_empty() || !self.pods.is_empty() => {
+                        self.pods.contains_key(uid)
+                    }
+                    _ => pods.names.contains(name),
+                });
             let Some(uid) = event.metadata.uid.clone() else {
                 continue;
             };
             if !ours {
                 continue;
             }
-            let count = event.count.unwrap_or(1);
+            let count = event_count(event);
             let key = (uid, count);
             if !self.events.contains(&key) {
                 rows.push(event_row(event, kind, name, count));
             }
             listed.insert(key);
         }
-        // An event gone from the list does not come back: only what is listed needs remembering.
-        self.events = listed;
+        // An event gone from the list does not come back: only what is listed needs
+        // remembering. A list cut short keeps what it did not reach.
+        if complete {
+            self.events = listed;
+        } else {
+            self.events.extend(listed);
+        }
         rows
     }
 
@@ -430,11 +638,23 @@ impl Seen {
     }
 }
 
+/// How many times the event happened: an event series counts in `series`.
+fn event_count(event: &Event) -> i32 {
+    event
+        .series
+        .as_ref()
+        .and_then(|s| s.count)
+        .or(event.count)
+        .unwrap_or(1)
+}
+
 fn event_row(event: &Event, kind: &str, name: &str, count: i32) -> EventRow {
     let at_ms = event
-        .last_timestamp
+        .series
         .as_ref()
+        .and_then(|s| s.last_observed_time.as_ref())
         .map(|t| t.0)
+        .or_else(|| event.last_timestamp.as_ref().map(|t| t.0))
         .or_else(|| event.event_time.as_ref().map(|t| t.0))
         .or_else(|| event.first_timestamp.as_ref().map(|t| t.0))
         .or_else(|| event.metadata.creation_timestamp.as_ref().map(|t| t.0))

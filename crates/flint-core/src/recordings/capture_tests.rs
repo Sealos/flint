@@ -64,7 +64,7 @@ fn each_pod_container_is_a_stream_of_its_own() {
     let mut buffer = LogBuffer::new(1000);
     buffer.push(line(&a, "a1"));
     buffer.push(line(&b, "b1"));
-    let mut streams = Streams::new(&Watched::Selector("app=web".into()));
+    let mut streams = Streams::new(LineSource::new("", ""));
     let mut rows = Vec::new();
 
     streams.take(&buffer.view(), &mut rows, 0);
@@ -82,7 +82,7 @@ fn lines_dropped_before_they_were_taken_silence_every_stream() {
     let (mut store, id) = open_store(dir.path());
     let (a, b) = (tag("web-1", "app"), tag("web-2", "app"));
     let mut buffer = LogBuffer::new(1000);
-    let mut streams = Streams::new(&Watched::Selector("app=web".into()));
+    let mut streams = Streams::new(LineSource::new("", ""));
     let mut rows = Vec::new();
     buffer.push(line(&a, "a1"));
     buffer.push(line(&b, "b1"));
@@ -115,7 +115,7 @@ fn a_reconnect_that_lost_its_place_silences_only_its_stream() {
     buffer.push(notice);
     buffer.push(line(&a, "a2"));
     buffer.push(line(&b, "b1"));
-    let mut streams = Streams::new(&Watched::Selector("app=web".into()));
+    let mut streams = Streams::new(LineSource::new("", ""));
     let mut rows = Vec::new();
 
     streams.take(&buffer.view(), &mut rows, 0);
@@ -142,7 +142,7 @@ fn a_replaced_pod_is_a_new_stream() {
     buffer.push(notice);
     buffer.push(line(&old, "old"));
     buffer.push(line(&new, "new"));
-    let mut streams = Streams::new(&Watched::Selector("app=db".into()));
+    let mut streams = Streams::new(LineSource::new("", ""));
     let mut rows = Vec::new();
 
     streams.take(&buffer.view(), &mut rows, 0);
@@ -158,7 +158,7 @@ fn streams_the_feed_dropped_are_forgotten() {
     let mut buffer = LogBuffer::new(1000);
     buffer.push(line(&a, "a1"));
     buffer.push(line(&b, "b1"));
-    let mut streams = Streams::new(&Watched::Selector("app=web".into()));
+    let mut streams = Streams::new(LineSource::new("", ""));
     streams.take(&buffer.view(), &mut Vec::new(), 0);
     assert_eq!(streams.runs(), 2);
 
@@ -208,7 +208,10 @@ fn an_event_listed_again_unchanged_is_recorded_once() {
         kind: "Deployment".into(),
         name: "web".into(),
     };
-    let pods = HashSet::from(["web-1".to_owned()]);
+    let pods = Pods {
+        names: HashSet::from(["web-1".to_owned()]),
+        uids: HashSet::new(),
+    };
     let mut seen = Seen::default();
     let list = [
         event("1", "Pod", "web-1", 1),
@@ -217,8 +220,8 @@ fn an_event_listed_again_unchanged_is_recorded_once() {
         event("4", "Deployment", "other", 1),
     ];
 
-    let first = seen.events(&list, &watched, &pods);
-    let again = seen.events(&list, &watched, &pods);
+    let first = seen.events(&list, &watched, &pods, true, 0);
+    let again = seen.events(&list, &watched, &pods, true, 0);
 
     let names: Vec<_> = first.iter().map(|e| e.object_name.as_str()).collect();
     assert_eq!(
@@ -231,7 +234,7 @@ fn an_event_listed_again_unchanged_is_recorded_once() {
     assert!(again.is_empty());
 
     // The same event, counted again: a new row with the new count.
-    let counted = seen.events(&[event("1", "Pod", "web-1", 2)], &watched, &pods);
+    let counted = seen.events(&[event("1", "Pod", "web-1", 2)], &watched, &pods, true, 0);
     assert_eq!(counted.len(), 1);
     assert_eq!(counted[0].count, 2);
 }
@@ -392,7 +395,12 @@ async fn a_sign_in_gap_holds_lines_until_the_recording_resumes() {
     let feed = FakeFeed::default();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let config = SessionConfig::new(1000, 1 << 20);
-    let task = tokio::spawn(run(capture, Box::new(feed.clone()), config, async {
+    let logs = vec![Logs::new(
+        Box::new(feed.clone()),
+        &config,
+        LineSource::new("p", "app"),
+    )];
+    let task = tokio::spawn(run(capture, logs, async {
         let _ = stopped.await;
     }));
     let source = tag("p", "app");
@@ -426,7 +434,7 @@ async fn a_sign_in_gap_holds_lines_until_the_recording_resumes() {
     assert!(resumed.gaps[0].to_ms.is_some(), "the gap is closed");
 
     stop.send(()).unwrap();
-    task.await.unwrap();
+    assert!(task.await.unwrap(), "the end is recorded");
     let info = recorder.call(move |s| s.info(id)).await.unwrap().unwrap();
     assert!(info.ended_ms.is_some(), "stopping ends the recording");
 }
@@ -440,14 +448,155 @@ async fn a_changed_context_ends_the_recording() {
     let (id, recorder) = (capture.id, capture.recorder.clone());
     let config = SessionConfig::new(1000, 1 << 20);
 
-    run(
-        capture,
+    let logs = vec![Logs::new(
         Box::new(FakeFeed::default()),
-        config,
-        std::future::pending(),
-    )
-    .await;
+        &config,
+        LineSource::new("p", "app"),
+    )];
+    run(capture, logs, std::future::pending()).await;
 
     let info = recorder.call(move |s| s.info(id)).await.unwrap().unwrap();
     assert!(info.ended_ms.is_some());
+}
+
+// A reconnect that lost its place says so on its next line even when it held no lines back to
+// show a notice for: the stream stores nothing from there on.
+#[test]
+fn a_lost_place_without_a_notice_silences_its_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, id) = open_store(dir.path());
+    let (a, b) = (tag("web-1", "app"), tag("web-2", "app"));
+    let mut buffer = LogBuffer::new(1000);
+    buffer.push(line(&a, "a1"));
+    let mut after = line(&a, "a2");
+    after.after_gap = true;
+    buffer.push(after);
+    buffer.push(line(&a, "a3"));
+    buffer.push(line(&b, "b1"));
+    let mut streams = Streams::new(LineSource::new("", ""));
+    let mut rows = Vec::new();
+
+    streams.take(&buffer.view(), &mut rows, 0);
+
+    let lines = stored(&mut store, id, rows);
+    assert!(has(&lines, "web-1/app a1"));
+    assert!(
+        !lines.iter().any(|l| l.ends_with("a2") || l.ends_with("a3")),
+        "{lines:?}"
+    );
+    assert!(has(&lines, "web-2/app b1"), "the other stream goes on");
+}
+
+// A pod's container recorded through its own feed is stored under its name.
+#[test]
+fn a_single_containers_lines_carry_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, id) = open_store(dir.path());
+    let mut buffer = LogBuffer::new(1000);
+    buffer.push(LogLine::parse("2024-05-01T12:00:00Z hello", false));
+    let mut streams = Streams::new(LineSource::new("p", "sidecar"));
+    let mut rows = Vec::new();
+
+    streams.take(&buffer.view(), &mut rows, 0);
+
+    assert_eq!(stored(&mut store, id, rows), ["p/sidecar hello"]);
+}
+
+// A burst bigger than the writer's whole queue is queued in parts, so no valid line is lost to
+// batching.
+#[tokio::test]
+async fn a_burst_of_long_lines_is_stored_in_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(Ok(())));
+    let capture = capture(dir.path(), &answer).await;
+    let source = LogSource::new("p", "app");
+    let text = "x".repeat(40 * 1024);
+    let lines: Vec<LogRow> = (0..512)
+        .map(|i| source.row(i, text.clone(), false))
+        .collect();
+
+    capture.submit(Batch {
+        lines,
+        ..Batch::default()
+    });
+
+    let (id, recorder) = (capture.id, capture.recorder.clone());
+    let stored = eventually("every line", async || {
+        let c = contents(&recorder, id).await;
+        (c.lines.len() == 512).then_some(c)
+    })
+    .await;
+    assert!(stored.lines.iter().all(|l| l.text.len() == text.len()));
+}
+
+fn in_series(count: i32, second: i64) -> Event {
+    let mut event = event("s", "Deployment", "web", 1);
+    event.count = None;
+    event.series = Some(k8s_openapi::api::core::v1::EventSeries {
+        count: Some(count),
+        last_observed_time: Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime(
+            Timestamp::from_second(second).unwrap(),
+        )),
+    });
+    event
+}
+
+// An event series counts and dates its occurrences in `series`: each new one is a new row.
+#[test]
+fn an_event_series_is_recorded_as_it_grows() {
+    let watched = Watched::Workload {
+        kind: "Deployment".into(),
+        name: "web".into(),
+    };
+    let mut seen = Seen::default();
+    let pods = Pods::default();
+
+    let first = seen.events(&[in_series(2, 100)], &watched, &pods, true, 0);
+    let grown = seen.events(&[in_series(5, 160)], &watched, &pods, true, 0);
+
+    assert_eq!((first[0].count, first[0].at_ms), (2, 100_000));
+    assert_eq!((grown[0].count, grown[0].at_ms), (5, 160_000));
+}
+
+fn pod_event(uid: &str, pod_uid: &str) -> Event {
+    let mut event = event(uid, "Pod", "web-1", 1);
+    event.involved_object.uid = Some(pod_uid.into());
+    event
+}
+
+// A pod deleted between two checks keeps its events, by its uid; a new pod of the same name
+// does not take its predecessor's.
+#[test]
+fn a_pods_events_follow_its_uid() {
+    let watched = Watched::Selector("app=web".into());
+    let mut seen = Seen::default();
+    let listed = Pods {
+        names: HashSet::from(["web-1".to_owned()]),
+        uids: HashSet::from(["pod-a".to_owned()]),
+    };
+    assert!(seen.events(&[], &watched, &listed, true, 0).is_empty());
+
+    // web-1 is gone by the next check, and an unrelated web-1 is listed instead.
+    let replaced = Pods {
+        names: HashSet::from(["web-1".to_owned()]),
+        uids: HashSet::from(["pod-b".to_owned()]),
+    };
+    let rows = seen.events(
+        &[pod_event("1", "pod-a"), pod_event("2", "pod-c")],
+        &watched,
+        &replaced,
+        true,
+        1_000,
+    );
+
+    assert_eq!(rows.len(), 1, "only the deleted pod's own event");
+    let later = 1_000 + i64::try_from(RECENT_POD.as_millis()).unwrap() + 1;
+    let forgotten = seen.events(
+        &[pod_event("3", "pod-a")],
+        &watched,
+        &Pods::default(),
+        true,
+        later,
+    );
+    assert!(forgotten.is_empty(), "a pod gone long ago is forgotten");
 }
