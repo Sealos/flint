@@ -455,6 +455,7 @@ impl Workspace {
         // Enter on a kind in the navigation opens it, as a click on it does.
         let on_nav = cx.subscribe_in(&nav, window, |this, _, event, window, cx| match event {
             NavEvent::Open(kind) => {
+                this.close_recordings(cx);
                 let open = OpenView {
                     kind: kind.to_string(),
                     ..Default::default()
@@ -4816,6 +4817,12 @@ impl Render for Workspace {
                 cx.listener(|this, _: &registry::OpenPickedClusters, _, cx| {
                     this.close_recordings(cx)
                 }),
+            )
+            .capture_action(
+                cx.listener(|this, _: &registry::GoBack, _, cx| this.close_recordings(cx)),
+            )
+            .capture_action(
+                cx.listener(|this, _: &registry::GoForward, _, cx| this.close_recordings(cx)),
             )
             // Captured, as the list reports no change for the row already selected: asking for
             // a row or object shows the detail, and asking for the filter shows the list. A

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use flint_core::handle::CoreHandle;
 use flint_core::recordings::{
-    Contents, MAX_READ_ROWS, RecordingId, RecordingSummary, StoredEvent, StoredLine,
+    Contents, MAX_LISTED, MAX_READ_ROWS, RecordingId, RecordingSummary, StoredEvent,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -24,8 +24,9 @@ use jiff::tz::TimeZone;
 
 use super::list_usage::{cpu_amount, memory_amount};
 use super::recordings_model::{
-    LEAD_MS, ListRow, TimeAxis, Timeline, bars, clock, event_text, gap_text, is_full, line_at,
-    line_text, lines_hold, list_rows, row_label, state_text, target_label, time_range_text,
+    LEAD_MS, LOOKBACK_MS, LinesRead, ListRow, MAX_GAP_NOTES, TimeAxis, Timeline, bars, clock,
+    event_text, gap_text, is_full, line_at, line_text, list_rows, row_label, state_text,
+    target_label, time_range_text,
 };
 use super::registry::{
     self, ActivateRecordingItem, BackToRecordings, Bind, CloseRecordings, OpenRecording,
@@ -66,11 +67,8 @@ pub enum Load<T> {
 struct Opened {
     summary: RecordingSummary,
     timeline: Load<Timeline>,
-    /// The log lines read, from `lines_from_ms`.
-    lines: Load<Arc<[StoredLine]>>,
-    lines_from_ms: i64,
-    /// The read of lines stopped at the row limit.
-    lines_full: bool,
+    /// The log lines read, and the time they were read over.
+    lines: Load<Arc<LinesRead>>,
     /// The event the keys are on.
     event_cursor: Option<usize>,
     /// The moment the logs were moved to, and the line it found.
@@ -152,9 +150,9 @@ impl RecordingsView {
 
     /// The open timeline's log lines, once read.
     #[cfg(test)]
-    pub fn lines(&self) -> Option<&[StoredLine]> {
+    pub fn lines(&self) -> Option<&[flint_core::recordings::StoredLine]> {
         match &self.opened.as_ref()?.lines {
-            Load::Ready(lines) => Some(lines),
+            Load::Ready(read) => Some(&read.lines),
             _ => None,
         }
     }
@@ -189,11 +187,9 @@ impl RecordingsView {
 
     /// Reads the list, or the open timeline, again.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.opened.is_some() {
-            self.read_timeline(cx);
-        } else {
-            self.read_list(cx);
-        }
+        // The list also brings the open recording's state: still running, paused, ended.
+        self.read_list(cx);
+        self.read_timeline(cx);
     }
 
     fn read_list(&mut self, cx: &mut Context<Self>) {
@@ -219,6 +215,11 @@ impl RecordingsView {
         match result {
             Ok(recordings) => {
                 self.rows = list_rows(&recordings);
+                if let Some(opened) = &mut self.opened
+                    && let Some(now) = recordings.iter().find(|r| r.id == opened.summary.id)
+                {
+                    opened.summary = now.clone();
+                }
                 self.list = Load::Ready(recordings);
             }
             // The last list stays: say why only when there is none.
@@ -255,7 +256,10 @@ impl RecordingsView {
     /// list arrives; a recording no longer listed opens nothing.
     pub fn open(&mut self, id: RecordingId, cx: &mut Context<Self>) {
         let Load::Ready(recordings) = &self.list else {
-            self.pending = Some(id);
+            // Only a read on its way opens it later: a failed list waits for the next ask.
+            if matches!(self.list, Load::Loading) {
+                self.pending = Some(id);
+            }
             return;
         };
         let Some(summary) = recordings.iter().find(|r| r.id == id).cloned() else {
@@ -266,8 +270,6 @@ impl RecordingsView {
             summary,
             timeline: Load::Loading,
             lines: Load::Loading,
-            lines_from_ms: 0,
-            lines_full: false,
             event_cursor: None,
             moment: None,
             moment_line: None,
@@ -302,13 +304,17 @@ impl RecordingsView {
         opened._live = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(LIVE_REFRESH).await;
+                // Until it ends: the list read brings its end.
                 let still = this
                     .update(cx, |view, cx| {
-                        let same = view.opened_id() == Some(id);
-                        if same {
-                            view.read_timeline(cx);
+                        let running = view
+                            .opened
+                            .as_ref()
+                            .is_some_and(|o| o.summary.id == id && o.summary.ended_ms.is_none());
+                        if running {
+                            view.refresh(cx);
                         }
-                        same
+                        running
                     })
                     .unwrap_or(false);
                 if !still {
@@ -319,6 +325,7 @@ impl RecordingsView {
     }
 
     /// Reads the open recording's whole run: its events, samples and gaps, and its first lines.
+    /// It reads from before the start too, where its first events can be.
     fn read_timeline(&mut self, cx: &mut Context<Self>) {
         let Some(opened) = &mut self.opened else {
             return;
@@ -326,16 +333,20 @@ impl RecordingsView {
         let now_ms = Timestamp::now().as_millisecond();
         let axis = TimeAxis::of(&opened.summary, now_ms);
         let id = opened.summary.id;
-        let read = self
-            .core
-            .read_recording(id, axis.from_ms, axis.to_ms + 1, MAX_READ_ROWS);
+        let read = self.core.read_recording(
+            id,
+            axis.from_ms.saturating_sub(LOOKBACK_MS),
+            axis.to_ms + 1,
+            MAX_READ_ROWS,
+        );
         opened.read_task = Some(cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |view, cx| view.set_contents(id, axis, result, cx));
         }));
     }
 
-    /// Takes a read of recording `id` over `axis`. The logs keep the moment they were moved to.
+    /// Takes a read of recording `id` over `axis`, from an hour before it. The logs keep the
+    /// moment they were moved to.
     pub fn set_contents(
         &mut self,
         id: RecordingId,
@@ -348,15 +359,19 @@ impl RecordingsView {
         };
         match result {
             Ok(mut contents) => {
+                let axis = axis.reaching(&contents);
                 let lines = std::mem::take(&mut contents.lines);
                 opened.timeline = Load::Ready(Timeline::new(axis, contents));
                 let count = opened.event_count().unwrap_or(0);
                 opened.event_cursor = opened.event_cursor.filter(|ix| *ix < count);
                 // A moment the logs were moved to keeps its own read of lines.
                 if opened.moment.is_none() {
-                    opened.lines_full = is_full(lines.len());
-                    opened.lines_from_ms = axis.from_ms;
-                    opened.lines = Load::Ready(lines.into());
+                    opened.lines = Load::Ready(Arc::new(LinesRead {
+                        from_ms: axis.from_ms,
+                        to_ms: axis.to_ms + 1,
+                        full: is_full(lines.len()),
+                        lines,
+                    }));
                 }
             }
             Err(_) if matches!(opened.timeline, Load::Ready(_)) => {}
@@ -368,8 +383,8 @@ impl RecordingsView {
         cx.notify();
     }
 
-    /// Moves the logs to the moment of event `index`, reading the lines from just before it when
-    /// the lines read do not hold it.
+    /// Moves the logs to the moment of event `index`. When the lines read do not hold it, it
+    /// reads the minute leading up to it and the lines from it on.
     pub fn show_event(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(opened) = &mut self.opened else {
             return;
@@ -384,44 +399,54 @@ impl RecordingsView {
         let axis = timeline.axis;
         opened.event_cursor = Some(index);
         opened.moment = Some(at_ms);
-        let held = match &opened.lines {
-            Load::Ready(lines) => lines_hold(lines, opened.lines_from_ms, opened.lines_full, at_ms),
-            _ => false,
-        };
+        let held = matches!(&opened.lines, Load::Ready(read) if read.holds(at_ms));
         if held {
             opened.lines_task = None;
             opened.place_moment(cx);
             return;
         }
-        let from_ms = (at_ms - LEAD_MS).max(axis.from_ms);
+        let lead_from = (at_ms - LEAD_MS).max(axis.from_ms);
+        let to_ms = axis.to_ms + 1;
         let id = opened.summary.id;
-        let read = self
-            .core
-            .read_recording(id, from_ms, axis.to_ms + 1, MAX_READ_ROWS);
+        let half = MAX_READ_ROWS / 2;
+        let lead = self.core.read_recording(id, lead_from, at_ms, half);
+        let after = self.core.read_recording(id, at_ms, to_ms, half);
         opened.lines = Load::Loading;
         opened.lines_task = Some(cx.spawn(async move |this, cx| {
-            let result = read.await;
-            let _ = this.update(cx, |view, cx| view.set_lines(id, from_ms, result, cx));
+            let result = match (lead.await, after.await) {
+                (Ok(lead), Ok(after)) => {
+                    let lead_full = lead.lines.len() >= half;
+                    let after_full = after.lines.len() >= half;
+                    Ok(LinesRead::around(
+                        at_ms,
+                        lead_from,
+                        lead.lines,
+                        lead_full,
+                        after.lines,
+                        after_full,
+                        to_ms,
+                    ))
+                }
+                (Err(error), _) | (_, Err(error)) => Err(error),
+            };
+            let _ = this.update(cx, |view, cx| view.set_lines(id, result, cx));
         }));
         cx.notify();
     }
 
-    /// Takes a read of lines of recording `id` from `from_ms`, made to show a moment.
+    /// Takes a read of lines of recording `id`, made to show a moment.
     pub fn set_lines(
         &mut self,
         id: RecordingId,
-        from_ms: i64,
-        result: Result<Contents, String>,
+        result: Result<LinesRead, String>,
         cx: &mut Context<Self>,
     ) {
         let Some(opened) = self.opened.as_mut().filter(|o| o.summary.id == id) else {
             return;
         };
         match result {
-            Ok(contents) => {
-                opened.lines_full = is_full(contents.lines.len());
-                opened.lines_from_ms = from_ms;
-                opened.lines = Load::Ready(contents.lines.into());
+            Ok(read) => {
+                opened.lines = Load::Ready(Arc::new(read));
                 opened.place_moment(cx);
             }
             Err(error) => opened.lines = Load::Failed(error),
@@ -595,7 +620,7 @@ impl RecordingsView {
         let today = Timestamp::now();
         range
             .filter_map(|ix| {
-                let line = lines.get(ix)?;
+                let line = lines.lines.get(ix)?;
                 let moment = opened.moment_line == Some(ix);
                 Some(
                     h_flex()
@@ -675,6 +700,7 @@ impl RecordingsView {
                         theme,
                         usage_plot(
                             "recording-cpu",
+                            timeline.axis,
                             &timeline.cpu,
                             cpu_amount,
                             theme.info,
@@ -688,13 +714,14 @@ impl RecordingsView {
                         theme,
                         usage_plot(
                             "recording-memory",
+                            timeline.axis,
                             &timeline.memory,
                             memory_amount,
                             theme.primary,
                             theme,
                         ),
                     ))
-                    .children(timeline.gaps.iter().map(|gap| {
+                    .children(timeline.gaps.iter().take(MAX_GAP_NOTES).map(|gap| {
                         let to = gap
                             .to_ms
                             .map_or_else(|| "now".to_owned(), |to| clock(to, today, &zone));
@@ -704,6 +731,13 @@ impl RecordingsView {
                             clock(gap.from_ms, today, &zone)
                         ))
                     }))
+                    .when(timeline.gaps.len() > MAX_GAP_NOTES, |el| {
+                        let more = timeline.gaps.len() - MAX_GAP_NOTES;
+                        el.child(div().text_xs().text_color(theme.warning).child(format!(
+                            "and {more} more {}",
+                            if more == 1 { "pause" } else { "pauses" }
+                        )))
+                    })
                     .when(timeline.tracks_cut, |el| {
                         el.child(div().text_xs().text_color(theme.warning).child(TRACKS_CUT))
                     })
@@ -734,12 +768,12 @@ impl RecordingsView {
         let logs = match &opened.lines {
             Load::Loading => Self::message("recording-lines-loading", "Loading…".into(), theme),
             Load::Failed(error) => Self::message("recording-lines-error", error.clone(), theme),
-            Load::Ready(lines) if lines.is_empty() => {
+            Load::Ready(read) if read.lines.is_empty() => {
                 Self::message("recording-lines-empty", NO_LINES.into(), theme)
             }
-            Load::Ready(lines) => v_flex()
+            Load::Ready(read) => v_flex()
                 .size_full()
-                .when(opened.lines_full, |el| {
+                .when(read.full, |el| {
                     el.child(
                         div()
                             .px_2()
@@ -751,7 +785,7 @@ impl RecordingsView {
                 .child(
                     uniform_list(
                         "recording-lines",
-                        lines.len(),
+                        read.lines.len(),
                         cx.processor(Self::render_lines),
                     )
                     .track_scroll(&opened.log_scroll)
@@ -816,6 +850,9 @@ impl RecordingsView {
             None => {
                 let count = match &self.list {
                     Load::Ready(r) if r.len() == 1 => "1 recording".to_owned(),
+                    Load::Ready(r) if r.len() >= MAX_LISTED => {
+                        format!("the newest {MAX_LISTED} recordings")
+                    }
                     Load::Ready(r) => format!("{} recordings", r.len()),
                     _ => String::new(),
                 };
@@ -901,10 +938,10 @@ impl Opened {
 
     /// Finds the moment's line in the lines read, and scrolls to it.
     fn place_moment(&mut self, cx: &mut Context<RecordingsView>) {
-        let (Some(at_ms), Load::Ready(lines)) = (self.moment, &self.lines) else {
+        let (Some(at_ms), Load::Ready(read)) = (self.moment, &self.lines) else {
             return;
         };
-        self.moment_line = line_at(lines, at_ms);
+        self.moment_line = line_at(&read.lines, at_ms);
         if let Some(line) = self.moment_line {
             self.log_scroll.scroll_to_item(line, ScrollStrategy::Top);
         }
@@ -955,12 +992,14 @@ fn track(
 /// note when nothing was sampled.
 fn usage_plot(
     label: &'static str,
+    axis: TimeAxis,
     values: &[Option<u64>],
     format: fn(u64) -> String,
     color: Hsla,
     theme: &Theme,
 ) -> AnyElement {
     let (bars, top) = bars(values);
+    let cover = axis.slots_cover();
     if bars.iter().all(Option::is_none) {
         return div()
             .text_xs()
@@ -974,9 +1013,12 @@ fn usage_plot(
         .size_full()
         .relative()
         .aria_label(format!("{label}, {peak}"))
+        .overflow_hidden()
         .child(
+            // The last slot reaches past the axis's end: the bars share the events' scale.
             h_flex()
-                .size_full()
+                .h_full()
+                .w(relative(cover))
                 .items_end()
                 .children(bars.into_iter().map(|bar| {
                     div()

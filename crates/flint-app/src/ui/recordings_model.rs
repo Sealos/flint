@@ -17,6 +17,11 @@ pub const SAMPLE_STEP_MS: i64 = 15_000;
 pub const MAX_SLOTS: usize = 2_000;
 /// How far before a moment a read of the logs starts, so that the lines leading up to it show.
 pub const LEAD_MS: i64 = 60_000;
+/// How far before its start a timeline reads: the first events a recording stores keep the
+/// time Kubernetes gave them, which can be up to an hour earlier.
+pub const LOOKBACK_MS: i64 = 60 * 60 * 1000;
+/// Most gaps the timeline names one by one.
+pub const MAX_GAP_NOTES: usize = 3;
 
 /// What a recording follows, as a row names it: "Deployment web", "Pod web-1".
 pub fn target_label(target: &RecordingTarget) -> String {
@@ -82,19 +87,33 @@ pub enum ListRow {
     Recording(RecordingSummary),
 }
 
-/// The recordings under their clusters, clusters by name, each cluster's newest first.
+/// The recordings under their clusters, clusters by name, each cluster's newest first. A
+/// context re-pointed at another cluster is another connection, so it gets a heading of its own,
+/// numbered after the first.
 pub fn list_rows(recordings: &[RecordingSummary]) -> Vec<ListRow> {
-    let mut by_cluster: BTreeMap<&str, Vec<&RecordingSummary>> = BTreeMap::new();
+    let mut by_cluster: BTreeMap<(&str, i64), Vec<&RecordingSummary>> = BTreeMap::new();
     for recording in recordings {
         by_cluster
-            .entry(recording.context.as_str())
+            .entry((recording.context.as_str(), recording.cluster))
             .or_default()
             .push(recording);
     }
     let mut rows = Vec::with_capacity(recordings.len() + by_cluster.len());
-    for (cluster, mut recordings) in by_cluster {
+    let mut previous: Option<&str> = None;
+    let mut nth = 1;
+    for ((context, _), mut recordings) in by_cluster {
+        nth = if previous == Some(context) {
+            nth + 1
+        } else {
+            1
+        };
+        previous = Some(context);
         recordings.sort_by_key(|r| (std::cmp::Reverse(r.started_ms), std::cmp::Reverse(r.id)));
-        rows.push(ListRow::Cluster(cluster.to_owned()));
+        rows.push(ListRow::Cluster(if nth == 1 {
+            context.to_owned()
+        } else {
+            format!("{context} (connection {nth})")
+        }));
         rows.extend(recordings.into_iter().cloned().map(ListRow::Recording));
     }
     rows
@@ -118,6 +137,28 @@ impl TimeAxis {
             from_ms: summary.started_ms,
             to_ms: to,
         }
+    }
+
+    /// The axis widened back to the earliest of `contents`, read from before the start.
+    pub fn reaching(self, contents: &Contents) -> Self {
+        let earliest = [
+            contents.events.first().map(|e| e.at_ms),
+            contents.lines.first().map(|l| l.at_ms),
+            contents.samples.first().map(|s| s.at_ms),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        TimeAxis {
+            from_ms: earliest.map_or(self.from_ms, |at| at.min(self.from_ms)),
+            ..self
+        }
+    }
+
+    /// How much of a track the slots fill: the last slot reaches past the axis's end.
+    pub fn slots_cover(&self) -> f32 {
+        let span = (self.to_ms - self.from_ms).max(1) as f64;
+        (self.slots() as f64 * self.slot_ms() as f64 / span) as f32
     }
 
     /// Where `at_ms` falls along the axis, from 0 to 1.
@@ -207,10 +248,49 @@ pub fn line_at(lines: &[StoredLine], at_ms: i64) -> Option<usize> {
     )
 }
 
-/// Whether `lines`, read from `from_ms`, hold the moment `at_ms`: a read cut at the row limit
-/// holds only up to its last line.
-pub fn lines_hold(lines: &[StoredLine], from_ms: i64, full: bool, at_ms: i64) -> bool {
-    at_ms >= from_ms && (!full || lines.last().is_some_and(|last| at_ms <= last.at_ms))
+/// Log lines read from `from_ms` up to `to_ms`; a read cut at the row limit is `full`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinesRead {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub lines: Vec<StoredLine>,
+    pub full: bool,
+}
+
+impl LinesRead {
+    /// Whether the read holds the moment `at_ms`: a read cut at the row limit holds only up to
+    /// its last line.
+    pub fn holds(&self, at_ms: i64) -> bool {
+        at_ms >= self.from_ms
+            && at_ms < self.to_ms
+            && (!self.full || self.lines.last().is_some_and(|last| at_ms <= last.at_ms))
+    }
+
+    /// The lines around a moment: those leading up to it, read from `lead_from_ms`, then those
+    /// from it on, read up to `to_ms`. Leading lines cut at the row limit would leave a hole
+    /// before the moment, so they are left out.
+    pub fn around(
+        at_ms: i64,
+        lead_from_ms: i64,
+        lead: Vec<StoredLine>,
+        lead_full: bool,
+        after: Vec<StoredLine>,
+        after_full: bool,
+        to_ms: i64,
+    ) -> Self {
+        let (from_ms, mut lines) = if lead_full {
+            (at_ms, Vec::new())
+        } else {
+            (lead_from_ms, lead)
+        };
+        lines.extend(after);
+        LinesRead {
+            from_ms,
+            to_ms,
+            lines,
+            full: after_full,
+        }
+    }
 }
 
 /// Whether a read returned as many rows of a kind as one read can.
@@ -299,6 +379,7 @@ mod tests {
     fn summary(id: i64, context: &str, started: i64, ended: Option<i64>) -> RecordingSummary {
         RecordingSummary {
             id: RecordingId(id),
+            cluster: 1,
             context: context.into(),
             namespace: "shop".into(),
             target: RecordingTarget::Workload {
@@ -455,11 +536,65 @@ mod tests {
 
     #[test]
     fn a_cut_read_holds_only_up_to_its_last_line() {
-        let lines = [line(10), line(20)];
-        assert!(lines_hold(&lines, 0, false, 99));
-        assert!(!lines_hold(&lines, 0, true, 99));
-        assert!(lines_hold(&lines, 0, true, 15));
-        assert!(!lines_hold(&lines, 12, false, 5));
+        let read = |full, to_ms| LinesRead {
+            from_ms: 0,
+            to_ms,
+            lines: vec![line(10), line(20)],
+            full,
+        };
+        assert!(read(false, 100).holds(99));
+        // A live recording's later lines are not in an earlier read.
+        assert!(!read(false, 100).holds(100));
+        assert!(!read(true, 100).holds(99));
+        assert!(read(true, 100).holds(15));
+        assert!(!read(false, 100).holds(-5));
+    }
+
+    #[test]
+    fn lines_around_a_moment_skip_a_cut_lead() {
+        let whole = LinesRead::around(50, 0, vec![line(40)], false, vec![line(50)], false, 99);
+        assert_eq!((whole.from_ms, whole.lines.len()), (0, 2));
+        assert!(whole.holds(10));
+        let cut = LinesRead::around(50, 0, vec![line(1)], true, vec![line(50)], true, 99);
+        assert_eq!((cut.from_ms, cut.lines.len(), cut.full), (50, 1, true));
+        assert_eq!(line_at(&cut.lines, 50), Some(0));
+    }
+
+    #[test]
+    fn the_axis_reaches_back_to_events_from_before_the_start() {
+        let axis = TimeAxis {
+            from_ms: 1_000,
+            to_ms: 2_000,
+        };
+        let contents = Contents {
+            events: vec![StoredEvent {
+                at_ms: 400,
+                kind: EventKind::Warning,
+                reason: "OOMKilled".into(),
+                object_kind: "Pod".into(),
+                object_name: "p".into(),
+                message: String::new(),
+                count: 1,
+            }],
+            ..Contents::default()
+        };
+        assert_eq!(axis.reaching(&contents).from_ms, 400);
+        assert_eq!(axis.reaching(&Contents::default()), axis);
+        let minute = TimeAxis {
+            from_ms: 0,
+            to_ms: 60_000,
+        };
+        // Five 15-second slots over a minute: they reach 75 s.
+        assert_eq!(minute.slots_cover(), 1.25);
+    }
+
+    #[test]
+    fn a_repointed_context_gets_its_own_heading() {
+        let mut other = summary(2, "dev", 5, None);
+        other.cluster = 2;
+        let rows = list_rows(&[summary(1, "dev", 0, None), other]);
+        assert_eq!(rows[0], ListRow::Cluster("dev".into()));
+        assert_eq!(rows[2], ListRow::Cluster("dev (connection 2)".into()));
     }
 
     #[test]

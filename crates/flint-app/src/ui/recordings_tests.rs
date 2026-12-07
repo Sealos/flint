@@ -10,7 +10,7 @@ use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use serde_json::json;
 
 use super::recordings::{Load, RecordingsView};
-use super::recordings_model::TimeAxis;
+use super::recordings_model::{LinesRead, TimeAxis};
 use super::registry::Scope;
 use super::registry::tests::assert_binds_scope;
 use super::support_tests::{TestWorkspace, WAIT, open_workspace};
@@ -25,6 +25,7 @@ fn summary(
 ) -> RecordingSummary {
     RecordingSummary {
         id: RecordingId(id),
+        cluster: 1,
         context: context.into(),
         namespace: "shop".into(),
         target: RecordingTarget::Workload {
@@ -236,15 +237,19 @@ async fn an_event_past_the_lines_read_reads_the_logs_from_its_moment(cx: &mut Te
     let shown = view.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| !shown.read(cx).lines_loading())
         .await;
-    // The core read of the lines from the moment arrives here instead.
+    // The core reads of the minute before the moment and the lines from it arrive here instead.
     view.update(cx, |view, cx| {
         view.set_lines(
             RecordingId(1),
-            -20_000,
-            Ok(Contents {
-                lines: vec![line(30_000, "before"), line(40_000, "killed")],
-                ..Contents::default()
-            }),
+            Ok(LinesRead::around(
+                40_000,
+                -20_000,
+                vec![line(30_000, "before")],
+                false,
+                vec![line(40_000, "killed")],
+                false,
+                60_001,
+            )),
             cx,
         )
     });

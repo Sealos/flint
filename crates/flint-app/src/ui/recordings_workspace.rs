@@ -68,7 +68,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Even over Home: it comes to the front.
+        // Even over Home: it comes to the front, and a click still opening a problem elsewhere
+        // no longer does.
+        self.navigated(cx);
         self.leave_home();
         let view = match &self.recordings {
             Some(view) => view.clone(),

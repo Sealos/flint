@@ -56,6 +56,8 @@ pub const MAX_LISTED: usize = 1_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordingSummary {
     pub id: RecordingId,
+    /// The stored connection it was made on: a context re-pointed elsewhere is another one.
+    pub cluster: i64,
     /// The kubeconfig context it was started on, as last enabled.
     pub context: String,
     pub namespace: String,
@@ -77,7 +79,8 @@ impl Store {
             .prepare_cached(
                 "SELECT r.id, c.context, r.namespace, r.target_kind, r.workload_kind, r.target,
                         r.started_ms, r.ended_ms, r.starred, r.bytes,
-                        EXISTS (SELECT 1 FROM gaps g WHERE g.recording_id = r.id AND g.to_ms IS NULL)
+                        EXISTS (SELECT 1 FROM gaps g WHERE g.recording_id = r.id AND g.to_ms IS NULL),
+                        r.cluster_id
                  FROM recordings r JOIN clusters c ON c.id = r.cluster_id
                  ORDER BY r.started_ms DESC, r.id DESC LIMIT ?1",
             )?
@@ -95,6 +98,7 @@ impl Store {
                 };
                 Ok(RecordingSummary {
                     id: RecordingId(row.get(0)?),
+                    cluster: row.get(11)?,
                     context: row.get(1)?,
                     namespace: row.get(2)?,
                     target,
@@ -241,5 +245,6 @@ mod tests {
         assert_eq!(listed[1].target, web);
         assert_eq!((listed[1].started_ms, listed[1].ended_ms), (10, Some(20)));
         assert!(!listed[1].starred && !listed[1].paused);
+        assert_eq!(listed[0].cluster, listed[1].cluster);
     }
 }

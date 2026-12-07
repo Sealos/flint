@@ -2356,9 +2356,9 @@ const TEXT_FIELD: &str = "Input";
 pub const SIDEBAR: &str = "ClusterSidebar";
 /// The search field hands its arrows and Enter to the visible cluster rows.
 pub const CLUSTER_FILTER: &str = "ClusterFilter";
-/// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
 /// The Recordings screen, outside a text field.
 const RECORDINGS_PLAIN: &str = "Recordings && !Input";
+/// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
 const PANE_KEYS: &str = "(Workspace && !Input) || (ClusterFilter > Input)";
 /// The sidebar's rows without its filter, where Space types a space.
 const SIDEBAR_ROW_KEYS: &str = "ClusterSidebar && !Input";
