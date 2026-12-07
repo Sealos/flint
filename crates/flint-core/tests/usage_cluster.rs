@@ -12,6 +12,11 @@ use std::time::Duration;
 use flint_core::metrics_trend::TrendStore;
 use flint_core::telemetry::{Telemetry, TelemetryTiming, UsageRead, start_for_tests};
 
+#[allow(dead_code, reason = "uses only a few of the shared helpers")]
+mod support;
+
+use support::{context_of, test_kubeconfig};
+
 /// A scrape comes about every 15 s, and the first can take a minute after the server starts.
 const WAIT: Duration = Duration::from_secs(120);
 
@@ -34,13 +39,9 @@ async fn until<T>(what: &str, feed: &Telemetry, read: impl Fn(&Telemetry) -> Opt
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs the dev cluster: set FLINT_TEST_KUBECONFIG and pass --include-ignored"]
 async fn up_61_metrics_from_metrics_server() {
-    let path = std::path::PathBuf::from(
-        std::env::var_os("FLINT_TEST_KUBECONFIG").expect("FLINT_TEST_KUBECONFIG is not set"),
-    );
+    let path = test_kubeconfig();
     let kubeconfig = kube::config::Kubeconfig::read_from(&path).unwrap();
-    let context = flint_core::kubeconfig::load(&[path]).contexts[0]
-        .name
-        .clone();
+    let context = context_of(&path);
     let timing = TelemetryTiming {
         metrics_every: Duration::from_millis(500),
         ..TelemetryTiming::default()

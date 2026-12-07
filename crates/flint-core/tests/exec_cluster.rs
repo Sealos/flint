@@ -4,33 +4,26 @@
 //! namespace prefixed `exec-test-`, which they delete again.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use flint_core::handle::{Command, ConnectionState, Event};
 use flint_core::{ExecRequest, ExecSession, ExecSnapshot, ExecState, TerminalSize};
-use k8s_openapi::api::core::v1::{Namespace, Pod};
 use kube::Client;
-use kube::api::{Api, DeleteParams, PostParams};
 use serde_json::json;
 
 mod support;
 
-use support::{Core, client, init_logging, two_context_kubeconfig, unique_name};
+use support::{
+    Core, create_pod, in_namespace, init_logging, is_ready, two_context_kubeconfig, until_within,
+    wait_pod,
+};
 
 /// A second context for the same cluster, to switch the active cluster away and back.
 const ALIAS: &str = "exec-test-alias";
 
-/// Creates the namespace and a pod with a `bash` container (nginx, Debian) and an `sh` one
+/// Creates a pod with a `bash` container (nginx, Debian) and an `sh` one
 /// (podinfo, Alpine: no bash), and waits until both run.
-async fn create_pod(client: &Client, namespace: &str) {
-    let namespaces: Api<Namespace> = Api::all(client.clone());
-    let ns = serde_json::from_value(json!({"metadata": {"name": namespace}})).unwrap();
-    namespaces
-        .create(&PostParams::default(), &ns)
-        .await
-        .unwrap();
-    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
-    let pod = serde_json::from_value(json!({
+async fn create_shell_pod(client: &Client, namespace: &str) {
+    let pod = json!({
         "metadata": {"name": "shell"},
         "spec": {
             "terminationGracePeriodSeconds": 0,
@@ -40,45 +33,16 @@ async fn create_pod(client: &Client, namespace: &str) {
                  "imagePullPolicy": "IfNotPresent"}
             ]
         }
-    }))
-    .unwrap();
-    pods.create(&PostParams::default(), &pod).await.unwrap();
-    let deadline = Instant::now() + Duration::from_secs(180);
-    loop {
-        let pod = pods.get("shell").await.unwrap();
-        let ready = pod
+    });
+    let pods = create_pod(client, namespace, pod).await;
+    wait_pod(&pods, "shell", |pod| {
+        let containers = pod
             .status
-            .and_then(|s| s.container_statuses)
-            .is_some_and(|cs| cs.len() == 2 && cs.iter().all(|c| c.ready));
-        if ready {
-            return;
-        }
-        assert!(Instant::now() < deadline, "the test pod did not start");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
-async fn delete_namespace(client: &Client, namespace: &str) {
-    let namespaces: Api<Namespace> = Api::all(client.clone());
-    let _ = namespaces
-        .delete(namespace, &DeleteParams::background().grace_period(0))
-        .await;
-}
-
-impl Core {
-    async fn connect(&self, name: &str) {
-        self.handle.send(Command::Activate(name.to_owned()));
-        self.wait_for_event(60, |event| match event {
-            Event::ConnectionChanged { cluster, state } if cluster == name => match state {
-                ConnectionState::Connected(_) => Some(()),
-                ConnectionState::Failed(e) => panic!("connection failed: {e}"),
-                _ => None,
-            },
-            _ => None,
-        })
-        .await
-        .expect("connected within 60 s");
-    }
+            .as_ref()
+            .and_then(|s| s.container_statuses.as_ref());
+        is_ready(pod) && containers.is_some_and(|cs| cs.len() == 2)
+    })
+    .await;
 }
 
 async fn wait_for(
@@ -86,26 +50,7 @@ async fn wait_for(
     what: &str,
     pred: impl Fn(&ExecSnapshot) -> bool,
 ) -> Arc<ExecSnapshot> {
-    let result = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let snap = session.latest();
-            if pred(&snap) {
-                return snap;
-            }
-            if !session.changed().await {
-                panic!("session ended waiting for {what}");
-            }
-        }
-    })
-    .await;
-    result.unwrap_or_else(|_| {
-        let snap = session.peek();
-        panic!(
-            "timed out waiting for {what}: {:?}\n{}",
-            snap.state,
-            snap.terminal.text()
-        )
-    })
+    until_within(session, Duration::from_secs(30), what, pred).await
 }
 
 fn has_line(snap: &ExecSnapshot, line: &str) -> bool {
@@ -192,21 +137,10 @@ async fn shell_into_a_container() {
     init_logging();
     let dir = tempfile::tempdir().unwrap();
     let (path, context, _) = two_context_kubeconfig(dir.path(), Some(ALIAS));
-    let admin = client(&path).await;
-    let namespace = unique_name("exec-test");
     let core = Core::start(path, dir.path().join("config"), Default::default());
-    // Run the checks on their own task so the namespace is deleted even when one fails.
-    let result = tokio::spawn({
-        let namespace = namespace.clone();
-        let admin = admin.clone();
-        async move {
-            create_pod(&admin, &namespace).await;
-            shell_sessions(&core, &context, &namespace).await
-        }
+    in_namespace("exec-test", move |admin, namespace| async move {
+        create_shell_pod(&admin, &namespace).await;
+        shell_sessions(&core, &context, &namespace).await
     })
     .await;
-    delete_namespace(&admin, &namespace).await;
-    if let Err(e) = result {
-        std::panic::resume_unwind(e.into_panic());
-    }
 }

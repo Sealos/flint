@@ -10,8 +10,7 @@ use std::time::{Duration, Instant};
 
 use flint_core::handle::{Command, Event};
 use flint_core::{
-    Cell, ClusterDiscovery, Feed, KindId, KindSnapshot, Settings, Subscription, SyncState,
-    WatchMode,
+    Cell, ClusterDiscovery, Feed, KindId, KindSnapshot, Settings, SyncState, WatchMode,
 };
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::Namespace;
@@ -23,7 +22,9 @@ use serde_json::json;
 
 mod support;
 
-use support::{Core, client, init_logging, test_kubeconfig, two_context_kubeconfig};
+use support::{
+    Core, client, create_namespace, start, test_kubeconfig, two_context_kubeconfig, until,
+};
 
 /// How long a change may take to show in a live list: about a second on a laptop. Shared CI
 /// runners are slower and noisier, so 5 s when `CI` is set. `FLINT_TEST_LATENCY_MS` overrides both.
@@ -39,30 +40,10 @@ fn latency_bound() -> Duration {
     Duration::from_millis(ms)
 }
 
-fn start(kubeconfig: PathBuf, settings: Settings) -> (tempfile::TempDir, Core) {
-    init_logging();
-    let dir = tempfile::tempdir().unwrap();
-    let config_dir = dir.path().join("config");
-    // On disk too, as the app would have it: settings writes edit the file.
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(
-        config_dir.join("settings.toml"),
-        toml::to_string(&settings).unwrap(),
-    )
-    .unwrap();
-    let core = Core::start(kubeconfig, config_dir, settings);
-    (dir, core)
-}
-
 impl Core {
     /// Activates the first context and waits for its discovery.
     async fn activate_first(&self) -> (String, Arc<ClusterDiscovery>) {
-        let name = self
-            .wait_for(10, |e| match e {
-                Event::ClustersChanged(s) => Some(s.clusters[0].info.name.clone()),
-                _ => None,
-            })
-            .await;
+        let name = self.first_cluster().await;
         self.activate(&name).await
     }
 
@@ -99,24 +80,6 @@ impl Core {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-}
-
-async fn until(
-    sub: &mut Subscription,
-    secs: u64,
-    pred: impl Fn(&KindSnapshot) -> bool,
-) -> Arc<KindSnapshot> {
-    tokio::time::timeout(Duration::from_secs(secs), async {
-        loop {
-            let snap = sub.latest();
-            if pred(&snap) {
-                return snap;
-            }
-            assert!(sub.changed().await, "core stopped");
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("snapshot condition not reached: {:?}", sub.peek().state))
 }
 
 fn web_pods(snap: &KindSnapshot) -> usize {
@@ -271,7 +234,6 @@ async fn crd_with_printer_columns_appears_live() {
     let path = test_kubeconfig();
     let kube = client(&path).await;
     let crds: Api<CustomResourceDefinition> = Api::all(kube.clone());
-    let namespaces: Api<Namespace> = Api::all(kube.clone());
     // Leftovers from an interrupted run, or the cleanup of the last one still running.
     remove_crd_leftovers(&kube).await;
 
@@ -308,13 +270,7 @@ async fn crd_with_printer_columns_appears_live() {
     assert_eq!(section.entries[0].label, "Widgets");
     assert!(section.entries[0].watchable && section.entries[0].namespaced);
 
-    namespaces
-        .create(
-            &PostParams::default(),
-            &serde_json::from_value(json!({"metadata": {"name": CRD_NAMESPACE}})).unwrap(),
-        )
-        .await
-        .unwrap();
+    create_namespace(&kube, CRD_NAMESPACE).await;
     let ar = ApiResource::from_gvk_with_plural(
         &GroupVersionKind::gvk(CRD_GROUP, "v1", "Widget"),
         "widgets",
@@ -506,9 +462,8 @@ async fn a_user_allowed_only_some_namespaces_can_still_browse() {
 
     // Three namespaces with a ConfigMap each. The service account may get, list and watch
     // ConfigMaps (not events) in the first two only, through Roles: nothing cluster-wide.
-    let namespaces: Api<Namespace> = Api::all(admin.clone());
     for ns in &all {
-        create(&namespaces, json!({"metadata": {"name": ns}})).await;
+        create_namespace(&admin, ns).await;
         let cms: Api<ConfigMap> = Api::namespaced(admin.clone(), ns);
         create(&cms, json!({"metadata": {"name": format!("cm-{ns}")}})).await;
     }
