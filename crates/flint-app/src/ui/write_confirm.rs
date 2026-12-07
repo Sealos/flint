@@ -1648,7 +1648,12 @@ mod tests {
                          "ownerReferences": [{"uid": "dep", "controller": true}]},
             "spec": {"template": template("web:2")},
         });
-        let plan = rollout_undo::plan(&live, &[replica_set]).unwrap();
+        let current = json!({
+            "metadata": {"name": "web-5c8b", "annotations": {REVISION: "3"},
+                         "ownerReferences": [{"uid": "dep", "controller": true}]},
+            "spec": {"template": template("web:3")},
+        });
+        let plan = rollout_undo::plan(&live, &[replica_set, current]).unwrap();
         let undo = ResourceChange::UndoRollout { plan };
         let wording = change_wording(&undo);
         assert_eq!((wording.ok, wording.deliberate), ("Undo Rollout", true));

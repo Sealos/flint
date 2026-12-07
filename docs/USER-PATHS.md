@@ -1332,7 +1332,7 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-163 Undo a Deployment's rollout
 - **When** I select a Deployment and choose Undo Rollout… from its row menu (or the Resource menu or command palette).
-- **Then** Flint reads the ReplicaSets the Deployment controls and picks its previous revision: the highest
+- **Then** Flint reads the ReplicaSets the Deployment controls (listed by its whole selector) and picks its previous revision: the highest
   `deployment.kubernetes.io/revision` below the Deployment's own. A confirmation names the cluster, server, namespace
   and Deployment, the revision it goes back from and to, and the ReplicaSet that revision is kept in; it says only the
   pod template changes (replicas, strategy and the rest of the spec stay) and shows the pod template's whole diff,
@@ -1340,13 +1340,16 @@ Deferred until cluster sets are scheduled (#199).
   undo`, the Deployment's annotations are not copied from the ReplicaSet: what is shown is all that is written. The
   GitOps "will be reverted" warning is read from the live Deployment, as for any write.
 - **Refused, saying why**, before any confirmation: no earlier revision is kept (its `revisionHistoryLimit`), the
-  Deployment never rolled out (no revision annotation), it is paused, or the earlier revision has the same template.
+  Deployment never rolled out (no revision annotation), it is paused, the earlier revision has the same template, or its
+  controller has not taken up its latest change yet (its template is not the one of the revision it says), so the
+  revision below would not be the previous one.
 - The server dry-runs the change at review, so RBAC, a webhook or a quota refusing it shows before the confirmation.
   The review binds the Deployment's uid, pod template, revision and `paused`. On confirm, Flint reads it once more:
   another value of any of those is a conflict that opens a new review, and nothing is written; a status update or a
   scale is not. Then the write is one JSON Patch that tests the uid and the `resourceVersion` of that last read and
   replaces `spec.template` whole: a change after that read is refused by the server (a conflict), never overwritten,
-  and never retried. A cluster that stores another template than the one sent shows a warning, not "Put back".
+  and never retried. A cluster that stores another template than the one its dry run stored at review (a webhook
+  putting back a field the undo removes, say) shows a warning, not "Put back".
 - Enter cancels: it replaces every pod with an older template. A protected cluster, a kubeconfig that can't be read,
   or RBAC refusing the patch of the Deployment or the list of ReplicaSets in its namespace disables or refuses it as
   for UP-53 and UP-54.

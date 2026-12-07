@@ -787,6 +787,7 @@ impl CoreHandle {
                 &action.reviewed,
             )
             .await
+            .map(|_| ())
         });
         async move { task.await.unwrap_or(Err(WriteRefusal::Stopped.into())) }
     }
@@ -1095,7 +1096,7 @@ async fn prepare(
                 }
                 _ => None,
             };
-            let change = write_actions::review(
+            let mut change = write_actions::review(
                 kind,
                 live,
                 proposal,
@@ -1116,7 +1117,12 @@ async fn prepare(
                     | ResourceChange::TriggerNow { .. }
                     | ResourceChange::UndoRollout { .. }
             ) {
-                write_actions::dry_run(gate, kind, target, &change, &reviewed).await?;
+                let answer = write_actions::dry_run(gate, kind, target, &change, &reviewed).await?;
+                // An undo is held to the template the server stored in its dry run, admission
+                // and defaults applied: the write must store that one.
+                if let ResourceChange::UndoRollout { plan } = &mut change {
+                    plan.dry_run_stored(answer.as_ref());
+                }
             }
             return Ok(WriteAction::Resource(ReviewedAction {
                 bound: target.clone(),

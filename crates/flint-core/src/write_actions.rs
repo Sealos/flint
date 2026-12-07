@@ -644,14 +644,15 @@ fn action_object(kind: &KindInfo, target: &WriteTarget) -> Result<ActionObject, 
 }
 
 /// Asks the server to validate a reviewed action without storing it, once the live object still
-/// matches its review. Only the actions with a server dry run here are accepted.
+/// matches its review. Only the actions with a server dry run here are accepted. An undo returns
+/// the Deployment the server answered, as it would store it.
 pub(crate) async fn dry_run(
     gate: &mut impl ActionGate,
     kind: &KindInfo,
     target: &WriteTarget,
     change: &ResourceChange,
     reviewed: &Reviewed,
-) -> Result<(), WriteError> {
+) -> Result<Option<Value>, WriteError> {
     let object = action_object(kind, target)?;
     let checked = recheck(gate, kind, target, change, reviewed).await?;
     let mode = PatchMode {
@@ -683,7 +684,7 @@ pub(crate) async fn dry_run(
             send_trigger(gate, kind, &object, job, true).await?;
         }
         ResourceChange::UndoRollout { plan } => {
-            send_undo(gate, kind, &object, plan, mode).await?;
+            return Ok(Some(send_undo(gate, kind, &object, plan, mode).await?));
         }
         _ => {
             return Err(WriteError::Rejected(
@@ -691,7 +692,7 @@ pub(crate) async fn dry_run(
             ));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Runs a reviewed action on `target`, once the live object still matches its review. A drain

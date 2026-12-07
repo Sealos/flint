@@ -17,6 +17,8 @@
 //!
 //! [`plan`] only reads: a review is what makes a write of it.
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
+use kube::core::Selector;
 use serde_json::{Value, json};
 
 use crate::read::KindId;
@@ -47,6 +49,9 @@ struct Parts {
     template: Value,
     before: String,
     after: String,
+    /// The pod template the server's dry run of this undo stored, admission and defaults
+    /// applied, once the review has run it.
+    stored: Option<Value>,
 }
 
 impl UndoPlan {
@@ -78,6 +83,12 @@ impl UndoPlan {
     /// The pod template the undo writes.
     pub(crate) fn template(&self) -> &Value {
         &self.0.template
+    }
+
+    /// Keeps the pod template of `answer`, the Deployment the server's dry run of this undo
+    /// answered with, which [`kept`] holds the write to.
+    pub(crate) fn dry_run_stored(&mut self, answer: Option<&Value>) {
+        self.0.stored = answer.and_then(|answer| answer.pointer("/spec/template").cloned());
     }
 }
 
@@ -121,26 +132,15 @@ fn controlled_by(replica_set: &Value, uid: &str) -> bool {
         })
 }
 
-/// The label selector a list of the Deployment's ReplicaSets can be narrowed by: its
-/// `matchLabels`, when it has no `matchExpressions`. `None`: list them all and keep those it
-/// controls, which [`plan`] does either way.
+/// The label selector a list of the Deployment's ReplicaSets is narrowed by: its whole
+/// `spec.selector`, `matchLabels` and `matchExpressions`, as the API takes it. `None` when it has
+/// none Flint can read, or an empty one: then all of them are listed. [`plan`] keeps only those it
+/// controls either way.
 pub(crate) fn selector(live: &Value) -> Option<String> {
-    let selector = live.pointer("/spec/selector")?;
-    if selector
-        .get("matchExpressions")
-        .and_then(Value::as_array)
-        .is_some_and(|expressions| !expressions.is_empty())
-    {
-        return None;
-    }
-    let labels = selector.get("matchLabels").and_then(Value::as_object)?;
-    let pairs: Option<Vec<String>> = labels
-        .iter()
-        .map(|(key, value)| Some(format!("{key}={}", value.as_str()?)))
-        .collect();
-    pairs
-        .filter(|pairs| !pairs.is_empty())
-        .map(|pairs| pairs.join(","))
+    let selector: LabelSelector =
+        serde_json::from_value(live.pointer("/spec/selector")?.clone()).ok()?;
+    let text = Selector::try_from(selector).ok()?.to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 /// `template` without the [`POD_TEMPLATE_HASH`] label the controller put on its ReplicaSet, and
@@ -155,6 +155,15 @@ fn without_hash(mut template: Value) -> Value {
         }
     }
     template
+}
+
+/// A ReplicaSet's pod template, without the hash label its controller added.
+fn template_of(replica_set: &Value) -> Option<Value> {
+    replica_set
+        .pointer("/spec/template")
+        .filter(|template| template.is_object())
+        .cloned()
+        .map(without_hash)
 }
 
 fn yaml(template: &Value) -> Result<String, String> {
@@ -175,10 +184,29 @@ pub fn plan(live: &Value, replica_sets: &[Value]) -> Result<UndoPlan, String> {
     let from = revision(live).ok_or_else(|| {
         format!("Nothing to undo: it has no {REVISION} annotation, so it has not rolled out yet.")
     })?;
-    let previous = replica_sets
+    let owned: Vec<(u64, &Value)> = replica_sets
         .iter()
         .filter(|replica_set| controlled_by(replica_set, uid))
         .filter_map(|replica_set| Some((revision(replica_set)?, replica_set)))
+        .collect();
+    let current = live
+        .pointer("/spec/template")
+        .cloned()
+        .unwrap_or(Value::Null);
+    // The controller numbers a new template only once it has taken it up: until then the
+    // revision the Deployment says is not the template it holds, and the one below it is not the
+    // previous one.
+    let caught_up = owned.iter().any(|(revision, replica_set)| {
+        *revision == from && template_of(replica_set).as_ref() == Some(&current)
+    });
+    if !caught_up {
+        return Err(format!(
+            "Can't undo its rollout yet: its pod template is not the one of revision {from}, so \
+             its controller has not taken up its latest change. Try again in a moment."
+        ));
+    }
+    let previous = owned
+        .into_iter()
         .filter(|(revision, _)| *revision < from)
         .max_by_key(|(revision, _)| *revision);
     let Some((to, replica_set)) = previous else {
@@ -190,18 +218,9 @@ pub fn plan(live: &Value, replica_sets: &[Value]) -> Result<UndoPlan, String> {
     let name = text(replica_set, "/metadata/name")
         .unwrap_or_default()
         .to_owned();
-    let template = replica_set
-        .pointer("/spec/template")
-        .filter(|template| template.is_object())
-        .cloned()
-        .map(without_hash)
-        .ok_or_else(|| {
-            format!("Can't undo its rollout: ReplicaSet {name} has no pod template Flint can read.")
-        })?;
-    let current = live
-        .pointer("/spec/template")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let template = template_of(replica_set).ok_or_else(|| {
+        format!("Can't undo its rollout: ReplicaSet {name} has no pod template Flint can read.")
+    })?;
     if template == current {
         return Err(format!(
             "Nothing to undo: revision {to} has the same pod template as revision {from}."
@@ -214,6 +233,7 @@ pub fn plan(live: &Value, replica_sets: &[Value]) -> Result<UndoPlan, String> {
         before: yaml(&current)?,
         after: yaml(&template)?,
         template,
+        stored: None,
     })))
 }
 
@@ -243,12 +263,18 @@ pub(crate) fn patch(uid: &str, resource_version: &str, plan: &UndoPlan) -> Value
     ])
 }
 
-/// Whether `answer`, the Deployment the PATCH answered with, holds the pod template `plan` sent.
-/// What the server adds as a default is not a change.
+/// Whether `answer`, the Deployment the PATCH answered with, stored the pod template `plan` was
+/// reviewed to: exactly the one its dry run stored, so a field the undo removes that admission
+/// puts back is caught. Without that dry run, every field sent must be there, defaults the server
+/// adds aside.
 pub(crate) fn kept(plan: &UndoPlan, answer: &Value) -> bool {
-    answer
-        .pointer("/spec/template")
-        .is_some_and(|written| crate::cronjob_trigger::holds(plan.template(), written))
+    let Some(written) = answer.pointer("/spec/template") else {
+        return false;
+    };
+    match &plan.0.stored {
+        Some(stored) => written == stored,
+        None => crate::cronjob_trigger::holds(plan.template(), written),
+    }
 }
 
 #[cfg(test)]
@@ -339,14 +365,33 @@ mod tests {
         paused["spec"]["paused"] = json!(true);
         let sets = [replica_set("web-2", "2", "web:2", "dep-uid")];
         assert!(plan(&paused, &sets).unwrap_err().contains("is paused"));
-        let same = [replica_set("web-2", "2", "web:3", "dep-uid")];
+        let same = [
+            replica_set("web-2", "2", "web:3", "dep-uid"),
+            replica_set("web-3", "3", "web:3", "dep-uid"),
+        ];
         assert_eq!(
             plan(&live, &same).unwrap_err(),
             "Nothing to undo: revision 2 has the same pod template as revision 3."
         );
         let mut not_controller = replica_set("web-2", "2", "web:2", "dep-uid");
         not_controller["metadata"]["ownerReferences"][0]["controller"] = json!(false);
-        assert!(plan(&live, &[not_controller]).is_err());
+        let current = replica_set("web-3", "3", "web:3", "dep-uid");
+        assert!(plan(&live, &[not_controller, current]).is_err());
+        // A template its controller has not numbered yet: revision 3 still holds the old one.
+        let behind = [
+            replica_set("web-2", "2", "web:2", "dep-uid"),
+            replica_set("web-3", "3", "web:2b", "dep-uid"),
+        ];
+        assert!(
+            plan(&live, &behind)
+                .unwrap_err()
+                .starts_with("Can't undo its rollout yet"),
+        );
+        assert!(
+            plan(&live, &behind[..1])
+                .unwrap_err()
+                .starts_with("Can't undo its rollout yet"),
+        );
     }
 
     // covers UP-163: the binding is the template, revision and pause as read; a status update or
@@ -374,8 +419,11 @@ mod tests {
     #[test]
     fn the_patch_replaces_the_template_and_kept_checks_it() {
         let live = deployment("3", "web:3");
-        let sets = [replica_set("web-2", "2", "web:2", "dep-uid")];
-        let plan = plan(&live, &sets).unwrap();
+        let sets = [
+            replica_set("web-2", "2", "web:2", "dep-uid"),
+            replica_set("web-3", "3", "web:3", "dep-uid"),
+        ];
+        let mut plan = plan(&live, &sets).unwrap();
         let sent = patch("dep-uid", "100", &plan);
         assert_eq!(
             sent[0],
@@ -393,6 +441,16 @@ mod tests {
         assert!(kept(&plan, &answer));
         answer["spec"]["template"]["spec"]["containers"][0]["image"] = json!("web:3");
         assert!(!kept(&plan, &answer));
+        // Once the dry run stored a template, the write must store exactly that one: a field the
+        // undo removes that admission puts back is not kept.
+        let mut dry = live.clone();
+        dry["spec"]["template"] = plan.template().clone();
+        dry["spec"]["template"]["spec"]["containers"][0]["imagePullPolicy"] = json!("Always");
+        plan.dry_run_stored(Some(&dry));
+        assert!(kept(&plan, &dry));
+        let mut restored = dry.clone();
+        restored["spec"]["template"]["spec"]["containers"][0]["command"] = json!(["/old"]);
+        assert!(!kept(&plan, &restored));
     }
 
     // covers UP-163: the ReplicaSets are listed by the Deployment's matchLabels, or all of them
@@ -404,6 +462,10 @@ mod tests {
         let mut expressions = live.clone();
         expressions["spec"]["selector"]["matchExpressions"] =
             json!([{"key": "tier", "operator": "Exists"}]);
-        assert_eq!(selector(&expressions), None);
+        let both = selector(&expressions).unwrap();
+        assert!(both.contains("app=web") && both.contains("tier"), "{both}");
+        let mut empty = live.clone();
+        empty["spec"]["selector"] = json!({});
+        assert_eq!(selector(&empty), None);
     }
 }
