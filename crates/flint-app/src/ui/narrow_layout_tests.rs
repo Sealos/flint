@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::ui::confirm::{self, DialogText};
+use crate::ui::list_model::CHAR_WIDTH;
 use crate::ui::support_tests::{
     CURRENT_GENERATION, TestWorkspace, discovery, kubeconfig_yaml, objects, open_workspace,
     open_workspace_with, pods, standard_sections,
@@ -1065,4 +1066,113 @@ async fn a_long_caption_wraps_under_the_header(cx: &mut TestAppContext) {
         height > px(32.),
         "the caption takes several lines: {height:?}"
     );
+}
+
+/// Pods with the columns a real list has, long names, and wide trailing values.
+fn busy_pods() -> Arc<flint_core::KindSnapshot> {
+    use flint_core::{Cell, Column, ColumnRole, ColumnType};
+
+    let rows = [
+        ("demo", "podinfo-frontend-7b9c8d5f4-abcde", 0),
+        ("team-observability", "podinfo-frontend-7b9c8d5f4-vwxyz", 0),
+    ];
+    let mut snapshot = Arc::unwrap_or_clone(objects(KindId::pods(), &rows, SyncState::Synced, 2));
+    let column = |name: &str, role| Column::synthetic(name, ColumnType::String, role);
+    snapshot.columns = vec![
+        column("Name", ColumnRole::Name),
+        column("Namespace", ColumnRole::Namespace),
+        column("Status", ColumnRole::Value),
+        column("Restarts", ColumnRole::Value),
+        column("IP", ColumnRole::Value),
+        column("Node", ColumnRole::Value),
+        column("Nominated", ColumnRole::Value),
+    ]
+    .into();
+    for row in &mut snapshot.rows {
+        let row = Arc::make_mut(row);
+        row.cells = Box::new([
+            Cell::Name,
+            Cell::Namespace,
+            Cell::Text("CrashLoopBackOff".into()),
+            Cell::Int(12),
+            Cell::Text("2001:db8:85a3::8a2e:370:7334".into()),
+            Cell::Text("ip-10-0-12-34.eu-north-1.compute.internal".into()),
+            Cell::Text("a-rather-long-nominated-node-name".into()),
+        ]);
+    }
+    Arc::new(snapshot)
+}
+
+fn drawn_columns(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<String> {
+    let list = t.list(cx).unwrap();
+    list.read_with(cx, |list, _| list.view_state().columns)
+}
+
+/// Draws until the list has settled on its pane's width, then asserts its rows fit it.
+#[track_caller]
+fn assert_no_sideways_scroll(cx: &mut TestAppContext, t: &TestWorkspace, width: f32) {
+    draw(cx, t);
+    draw(cx, t);
+    let pane = bounds(cx, t, "list-hscroll");
+    let rows = bounds(cx, t, "rows");
+    assert!(
+        rows.right() <= pane.right() + px(0.5),
+        "at {width}: the rows end at {:?}, the pane at {:?}",
+        rows.right(),
+        pane.right()
+    );
+}
+
+// covers UP-23: beside the open detail the list leaves columns out instead of scrolling
+// sideways, and they return when the detail closes.
+#[gpui_kit::test]
+async fn the_list_beside_the_detail_does_not_scroll_sideways(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, ROWS).await;
+    let list = t.list(cx).unwrap();
+    list.update(cx, |list, cx| list.set_snapshot(busy_pods(), cx));
+    draw(cx, &t);
+    draw(cx, &t);
+    let all = drawn_columns(cx, &t);
+    // By action: the middle of a row wider than its pane is not on screen to click.
+    t.dispatch(
+        cx,
+        "resource_list::SelectRow",
+        serde_json::json!({"namespace": "demo", "name": "podinfo-frontend-7b9c8d5f4-abcde"}),
+    )
+    .unwrap();
+    draw(cx, &t);
+    assert!(t.detail(cx).is_some(), "the detail is open");
+
+    for width in [1400., 1100., 960., 900.] {
+        resize(cx, &t, width, 700.);
+        if !shown(cx, &t, "list-hscroll") {
+            // Too narrow to split: the detail shows alone.
+            assert!(width < 1100., "split at {width}");
+            continue;
+        }
+        assert_no_sideways_scroll(cx, &t, width);
+        let columns = drawn_columns(cx, &t);
+        for column in ["Name", "Namespace", "Status"] {
+            assert!(columns.iter().any(|c| c == column), "{width}: {columns:?}");
+        }
+    }
+
+    resize(cx, &t, 1800., 700.);
+    draw(cx, &t);
+    draw(cx, &t);
+    let beside = drawn_columns(cx, &t);
+    assert!(beside.len() < all.len(), "some leave: {beside:?}");
+    // With room for it, Status keeps its whole text: lesser columns leave before it narrows.
+    let status = bounds(cx, &t, "sort-Status").size.width;
+    assert!(
+        status >= px("CrashLoopBackOff".len() as f32 * CHAR_WIDTH),
+        "Status is {status:?} wide beside {beside:?}"
+    );
+    t.dispatch(cx, "resource_list::CloseDetail", Value::Null)
+        .unwrap();
+    draw(cx, &t);
+    draw(cx, &t);
+    assert_eq!(drawn_columns(cx, &t), all, "all return");
 }

@@ -273,11 +273,13 @@ impl DetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Read only, so long lines wrap inside the pane. The edit's editor does not
+        // ([`Self::start_edit`]).
         let yaml = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("yaml")
                 .line_number(true)
-                .soft_wrap(false)
+                .soft_wrap(true)
         });
         let is_secret = object.kind.as_str() == "secrets";
         let subject = Subject::of(&object.kind);
