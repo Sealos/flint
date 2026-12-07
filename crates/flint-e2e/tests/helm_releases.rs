@@ -671,3 +671,63 @@ async fn another_user_on_the_same_server_reads_nothing() {
         "nothing was read"
     );
 }
+
+/// How many releases the slow cluster of the tests below holds: four pages of a metadata list.
+const MANY: usize = 1000;
+
+/// [`MANY`] releases `r0000`, `r0001`… in `apps`, each with a record of some size that does not
+/// compress away.
+fn seed_many(server: &FakeApiServer) {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let filler: String = (0..1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            format!("{state:016x}")
+        })
+        .collect();
+    for n in 0..MANY {
+        let name = format!("r{n:04}");
+        let mut large = record(&name, "apps", 1, "deployed", "");
+        large["manifest"] = Value::String(filler.clone());
+        server.set_object(
+            &secrets(),
+            helm_release_secret("apps", &name, 1, "deployed", &large),
+        );
+    }
+}
+
+// A thousand large releases a quarter of a second away: the list comes from the records' labels,
+// so every row shows well within the read's limit, and no record is fetched.
+#[tokio::test]
+async fn many_releases_on_a_slow_cluster_list_without_their_records() {
+    let server = FakeApiServer::start().await.unwrap();
+    seed_many(&server);
+    let core = started(&server).await;
+    server.inject(Fault::delay(Duration::from_millis(250)).on(&secrets()));
+    let from = server.requests().len();
+
+    let listed = tokio::time::timeout(Duration::from_secs(20), read(&core, HelmQuery::List))
+        .await
+        .expect("rows well within the read's limit");
+    let HelmOutput::Releases {
+        releases,
+        truncated,
+        ..
+    } = listed.unwrap()
+    else {
+        panic!("a list");
+    };
+    assert!(
+        truncated,
+        "the fixtures' own release is one past the rows shown"
+    );
+    assert_eq!(releases.len(), 1000);
+    assert!(releases.iter().any(|r| r.name == "r0000"));
+    let records_read = secret_requests(&server, from)
+        .iter()
+        .filter(|r| r.verb == Verb::Get)
+        .count();
+    assert_eq!(records_read, 0, "records fetched for the list");
+}
