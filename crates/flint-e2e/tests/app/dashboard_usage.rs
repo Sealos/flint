@@ -84,8 +84,9 @@ fn collected_seconds(state: &Value) -> Option<u64> {
     (cpu == memory).then_some(count.parse::<u64>().ok()? * unit)
 }
 
-// covers UP-66: both sparklines gain a point with each poll of the metrics server, and the tiles
-// show the reading of the newest one. The app times its polls itself, so this waits for them.
+// covers UP-66: the history behind both sparklines grows as the metrics server is polled, and the
+// tiles show each new reading. The app times its polls itself, so this waits for them. The plotted
+// samples are not read here; `metrics_trend.rs` covers what the trend keeps.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_66_the_sparklines_grow_as_samples_arrive() -> Result<()> {
