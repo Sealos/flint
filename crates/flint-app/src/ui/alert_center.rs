@@ -1174,15 +1174,7 @@ impl AlertTracker {
             .filter(|r| {
                 !r.acknowledged
                     && r.snoozed_until.is_none()
-                    && match &r.event {
-                        AlertEvent::Raised(_) | AlertEvent::ClusterUnavailable { .. } => true,
-                        // A summary of recoveries alone needs no attention.
-                        AlertEvent::Summary(summary) => summary.new > 0 || summary.untracked > 0,
-                        AlertEvent::FleetSummary(summary) => {
-                            summary.new > 0 || summary.untracked > 0
-                        }
-                        AlertEvent::Resolved(_) | AlertEvent::ClusterAvailable { .. } => false,
-                    }
+                    && inbox::Level::of(&r.event).needs_attention()
             })
             .count()
     }
@@ -2126,15 +2118,31 @@ impl AlertCenter {
     /// The prompt for `recent`, or why Investigate is unavailable. Checks the alert's identity as
     /// it is now, so the menu and the click cannot disagree.
     fn investigation(&self, recent: &RecentAlert, cx: &App) -> Result<String, String> {
-        let context = &*recent.notification.cluster;
         let model = self.model.read(cx);
-        let label = model.names().exact(context);
-        let origin = recent.origin_now(&model.clusters);
-        check_origin_for(context, &origin, &model.clusters, &label, true)?;
-        match event_prompt(&recent.event) {
-            InvestigatePrompt::Ready(prompt) => Ok(prompt),
-            InvestigatePrompt::Disabled(reason) => Err(reason.message().to_owned()),
-        }
+        investigation_in(recent, model, &model.names())
+    }
+
+    /// The inbox, by cluster, with the cluster names built once for every alert in it.
+    fn inbox(&self, cx: &App) -> Vec<inbox::Group> {
+        let model = self.model.read(cx);
+        let names = model.names();
+        let (now, zone) = (Timestamp::now(), jiff::tz::TimeZone::system());
+        let rows = self.tracker.recent().map(|alert| {
+            let investigate = investigation_in(alert, model, &names).map(drop);
+            let row = inbox::Row::of(alert, investigate, now, &zone);
+            let source = match &alert.event {
+                AlertEvent::FleetSummary(_) => inbox::Source::Fleet,
+                _ => source_of(alert, &model.clusters),
+            };
+            (source, row)
+        });
+        inbox::group(rows, |source| match source {
+            inbox::Source::Fleet => inbox::FLEET_LABEL.to_owned(),
+            inbox::Source::Cluster(context) => names.exact(context),
+            inbox::Source::Changed { context, .. } => {
+                format!("{} (changed since raised)", names.exact(context))
+            }
+        })
     }
 
     /// Copies `recent`'s prompt if the alert's identity still allows it.
@@ -2465,6 +2473,38 @@ pub(in crate::ui) fn install_full(
     });
 }
 
+/// The inbox entry of `alert`'s cluster: the context while it still holds the identity that raised
+/// the alert, checked as Open checks it, else that identity apart.
+fn source_of(alert: &RecentAlert, clusters: &[ClusterSummary]) -> inbox::Source {
+    let context = &alert.notification.cluster;
+    let origin = alert.origin_now(clusters);
+    let now = clusters.iter().find(|c| *c.info.name == **context);
+    if now.is_some_and(|summary| origin.holds(summary)) {
+        inbox::Source::Cluster(Arc::clone(context))
+    } else {
+        inbox::Source::Changed {
+            context: Arc::clone(context),
+            origin,
+        }
+    }
+}
+
+/// The prompt for `recent`, or why Investigate is unavailable, with `names` built by the caller.
+fn investigation_in(
+    recent: &RecentAlert,
+    model: &ClustersModel,
+    names: &flint_core::display::ClusterNames,
+) -> Result<String, String> {
+    let context = &*recent.notification.cluster;
+    let label = names.exact(context);
+    let origin = recent.origin_now(&model.clusters);
+    check_origin_for(context, &origin, &model.clusters, &label, true)?;
+    match event_prompt(&recent.event) {
+        InvestigatePrompt::Ready(prompt) => Ok(prompt),
+        InvestigatePrompt::Disabled(reason) => Err(reason.message().to_owned()),
+    }
+}
+
 /// Says an entry is old news, and how old, in `zone`. The year shows once it is not `now`'s.
 fn earlier_run_label(at: Timestamp, now: Timestamp, zone: &jiff::tz::TimeZone) -> String {
     let (at, now) = (at.to_zoned(zone.clone()), now.to_zoned(zone.clone()));
@@ -2551,7 +2591,9 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
                 }
                 let count = state.tracker.unacknowledged_count();
                 if !state.tracker.recent.is_empty() {
-                    menu = menu.separator().label(format!("Alerts ({count})"));
+                    menu = menu
+                        .separator()
+                        .label(inbox::heading(count, state.tracker.recent.len()));
                 }
                 if count > 0 {
                     menu = menu.item(
@@ -2559,67 +2601,14 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
                             .on_click(registry::on_click(AcknowledgeAllAlerts)),
                     );
                 }
-                for alert in state.tracker.recent() {
-                    let tag = alert.notification.tag.clone();
-                    let text = menu_row(&alert.notification);
-                    let text = if alert.acknowledged {
-                        format!("Acknowledged: {text}")
-                    } else if alert.snoozed_until.is_some() {
-                        format!("Snoozed: {text}")
-                    } else {
-                        text
-                    };
-                    menu = menu.item(
-                        PopupMenuItem::new(text)
-                            .on_click(registry::on_click(OpenAlert { tag: tag.clone() })),
-                    );
-                    if alert.earlier_run {
-                        menu = menu.label(earlier_run_label(
-                            alert.at,
-                            Timestamp::now(),
-                            &jiff::tz::TimeZone::system(),
-                        ));
-                    }
-                    if alert.delivery == Delivery::Off {
-                        menu = menu.label(alert.delivery.text());
-                    }
-                    if !alert.acknowledged {
-                        menu =
-                            menu.item(PopupMenuItem::new("Acknowledge").on_click(
-                                registry::on_click(AcknowledgeAlert { tag: tag.clone() }),
-                            ));
-                        if alert.snoozed_until.is_none() {
-                            for hours in SNOOZE_HOURS {
-                                let label = if hours == 1 {
-                                    "Snooze for 1 hour".to_owned()
-                                } else {
-                                    format!("Snooze for {hours} hours")
-                                };
-                                menu = menu.item(PopupMenuItem::new(label).on_click(
-                                    registry::on_click(SnoozeAlert {
-                                        tag: tag.clone(),
-                                        hours,
-                                    }),
-                                ));
-                            }
-                        } else {
-                            menu =
-                                menu.item(PopupMenuItem::new("Unsnooze").on_click(
-                                    registry::on_click(UnsnoozeAlert { tag: tag.clone() }),
-                                ));
-                        }
-                    }
-                    menu = menu.item(match state.investigation(alert, cx) {
-                        Ok(_) => PopupMenuItem::new("Investigate with agent (copies a prompt)")
-                            .on_click(registry::on_click(InvestigateAlert { tag })),
-                        Err(why) => PopupMenuItem::new(format!("Investigate unavailable: {why}"))
-                            .disabled(true),
-                    });
-                }
-                menu
+                let groups = state.inbox(cx);
+                inbox::add_groups(menu, groups, window, cx)
             }),
     )
 }
+
+#[path = "alert_inbox.rs"]
+mod inbox;
 
 #[cfg(test)]
 #[path = "alert_center_tests.rs"]
