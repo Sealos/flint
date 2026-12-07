@@ -88,6 +88,7 @@ pub(crate) async fn run(
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     }
     let mut feed_ended = false;
+    let mut selector_known = false;
     tokio::pin!(stop);
     loop {
         tokio::select! {
@@ -97,6 +98,12 @@ pub(crate) async fn run(
                 streams.take(&tap.lines(), &mut held, now_ms());
                 if let Some(pods) = tap.pods() {
                     streams.retain(pods);
+                    // A workload's pods are known once its selector is: read their events and
+                    // usage now, not a whole interval later.
+                    if !selector_known && pods.selector.is_some() {
+                        selector_known = true;
+                        check.reset_immediately();
+                    }
                 }
                 feed_ended = tap.state().has_ended();
                 if gap.is_none() && held.len() >= FLUSH_LINES {
