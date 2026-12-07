@@ -3,9 +3,10 @@
 //!
 //! What the app shows today, and what this reads: the lists' Ready, Status, Restarts, Node and
 //! rollout columns, the Endpoints list, the node list, and the detail pane's Owners and
-//! Conditions sections. The detail pane has no section of its own for container states,
-//! rollout progress, endpoints or node allocation, and the automation state does not report its
-//! usage rings, so those parts of UP-60 are not asserted (docs/E2E-COVERAGE.md).
+//! Conditions sections, and the node list's CPU and Memory readings. The detail pane has no
+//! section of its own for container states, rollout progress, endpoints or node allocation, and
+//! the automation state reports neither its usage rings nor what a node can allocate and its pods
+//! request, so those are not asserted (docs/E2E-COVERAGE.md).
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -13,7 +14,7 @@ use std::time::Duration;
 use anyhow::Result;
 use flint_e2e::app::{App, AppOptions};
 use flint_e2e::backend::TestCluster;
-use flint_e2e::fake_api::{Gvr, Options, WatchStep};
+use flint_e2e::fake_api::{Gvr, MetricsTarget, Options, WatchStep};
 use serde_json::{Value, json};
 
 use crate::support::*;
@@ -68,7 +69,7 @@ fn addresses(cell: &str) -> BTreeSet<String> {
 
 // covers UP-60: opening pods, a Deployment, its Endpoints and the node shows, against the
 // fixtures, the containers' state and restarts, the rollout's progress, the pods behind the
-// service and the node they run on.
+// service, and the node they run on with its CPU and memory use.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_60_workload_at_a_glance() -> Result<()> {
@@ -180,9 +181,14 @@ fn up_60_workload_at_a_glance() -> Result<()> {
         state["detail"]
     );
 
-    // The node the pods run on, and its status.
+    // The node the pods run on, its status, and how much of it is in use.
+    fake.set_metrics(&MetricsTarget::node(NODE), "500m", "128Mi");
     let state = open_live(&app, "nodes", 1)?;
     assert_eq!(cell(&state, NODE, "Status"), "Ready");
+    app.wait_for(
+        "/list/rows",
+        Any(json!({"name": NODE, "cells_by_column": {"CPU": "500m", "Memory": "128Mi"}})),
+    )?;
     app.screenshot_themes("up60-node")?;
     select(&app, None, NODE)?;
     let state = app.state()?;

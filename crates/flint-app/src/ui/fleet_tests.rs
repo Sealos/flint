@@ -320,6 +320,84 @@ fn the_target_list_offers_only_members_whose_dry_run_passed() {
     assert!(!FleetChoice::Scale.chooses_targets());
 }
 
+// #1072: in an apply's or a delete's target list, each member's colour tag and protection is
+// beside its own row, not in a list of its own above them; a member with no mark shows none.
+#[gpui_kit::test]
+async fn each_target_row_shows_its_members_mark(cx: &mut TestAppContext) {
+    use flint_core::protection::Protection;
+    use flint_core::settings::ClusterTag;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Bounds, Point, WindowBounds, WindowOptions, px, size};
+
+    use crate::ui::cluster_tag::ClusterMark;
+    use crate::ui::fleet_view::FleetTargets;
+    use crate::ui::write_binding::ConnectionGuard;
+
+    let mark = |cluster: &str, tag, protection| ClusterMark {
+        cluster: cluster.to_owned(),
+        shown: cluster.to_owned(),
+        tag,
+        protection,
+        writes_paused: false,
+    };
+    let marks = ConnectionGuard::all(vec![
+        ConnectionGuard::always().showing(vec![mark(
+            "stage",
+            Some(ClusterTag::Yellow),
+            Protection::Trusted,
+        )]),
+        ConnectionGuard::always().showing(vec![mark(
+            "prod",
+            Some(ClusterTag::Red),
+            Protection::Unlocked,
+        )]),
+    ]);
+    let rows = target_rows(&[
+        acts("prod", "Creates it."),
+        acts("dev", "No change."),
+        left_out("stage", "the dry run failed"),
+    ]);
+    let window = cx
+        .update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::registry::init(cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(600.), px(400.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|cx| FleetTargets::new(rows, None, marks, cx)),
+            )
+        })
+        .unwrap()
+        .0;
+    cx.run_until_parked();
+    let shown = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            (0..3usize)
+                .map(|i| {
+                    window
+                        .try_find(("fleet-target-mark", i))
+                        .and_then(|e| e.label().map(str::to_owned))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    assert_eq!(
+        shown,
+        [
+            Some("prod: colour tag Red, unlocked until Flint quits".to_owned()),
+            None,
+            Some("stage: colour tag Yellow, trusted".to_owned()),
+        ]
+    );
+}
+
 // covers UP-101: the plan shows each member's dry-run diff under its line.
 #[test]
 fn the_plan_shows_each_members_diff() {
