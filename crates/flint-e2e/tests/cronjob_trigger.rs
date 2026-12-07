@@ -428,3 +428,37 @@ async fn a_trigger_review_never_prints_the_template() {
     let printed = format!("{intent:?}");
     assert!(!printed.contains("SENTINEL"), "{printed}");
 }
+
+// covers UP-161, UP-54: a cluster locked after the confirmation, while the run's recheck read is
+// on its way, refuses the trigger at its next request: the Job is never sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_just_before_the_post_sends_no_job() {
+    let server = plain_server().await;
+    let settings = Settings {
+        protect_local_clusters: true,
+        ..Settings::default()
+    };
+    let core = Core::start_with(&server, None, settings).await;
+    core.handle.unlock(CONTEXT, &server.url());
+    let review = review(&core, &server).await;
+    let (name, ..) = reviewed_job(&review);
+    let before = server.writes().len();
+    let (fault, hold) = Fault::hold();
+    server.inject(fault.on(&cron_jobs()).verb(Verb::Get).named(NAME).times(1));
+    let handle = core.handle.clone();
+    let mut run = tokio::spawn(async move { handle.run_write(review.into_intent()).await });
+    tokio::select! {
+        () = hold.reached() => {}
+        ended = &mut run => panic!("the run ended before its recheck: {ended:?}"),
+    }
+    assert!(core.handle.lock(CONTEXT));
+    hold.release();
+    assert_eq!(
+        run.await.unwrap().unwrap_err(),
+        WriteError::Refused(WriteRefusal::Protected {
+            cluster: CONTEXT.to_owned(),
+        })
+    );
+    assert!(posts(&server, before).is_empty(), "no Job was sent");
+    assert!(server.object(&jobs(), Some(NAMESPACE), &name).is_none());
+}

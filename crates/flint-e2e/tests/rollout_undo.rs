@@ -326,3 +326,105 @@ async fn an_undo_is_followed_until_its_rollout_finishes() {
     let real = server.writes().iter().filter(|w| !w.is_dry_run()).count();
     assert_eq!(real, 1, "following writes nothing");
 }
+
+// covers UP-163, UP-54: a cluster locked after the confirmation, while the run's recheck read is
+// on its way, refuses the undo at its next request: no PATCH is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_just_before_the_patch_sends_nothing() {
+    let server = server_keeping(&[2, 3]).await;
+    let settings = Settings {
+        protect_local_clusters: true,
+        ..Settings::default()
+    };
+    let core = Core::start_with(&server, None, settings).await;
+    core.handle.unlock(CONTEXT, &server.url());
+    let review = review(&core, &server).await.expect("the review");
+    let (fault, hold) = Fault::hold();
+    server.inject(
+        fault
+            .on(&deployments())
+            .verb(Verb::Get)
+            .named(NAME)
+            .times(1),
+    );
+    let handle = core.handle.clone();
+    let mut run = tokio::spawn(async move { handle.run_write(review.into_intent()).await });
+    tokio::select! {
+        () = hold.reached() => {}
+        ended = &mut run => panic!("the run ended before its recheck: {ended:?}"),
+    }
+    assert!(core.handle.lock(CONTEXT));
+    hold.release();
+    assert_eq!(
+        run.await.unwrap().unwrap_err(),
+        WriteError::Refused(WriteRefusal::Protected {
+            cluster: CONTEXT.to_owned(),
+        })
+    );
+    assert_eq!(writes(&server).len(), 1, "only the review's dry run");
+    assert_eq!(live(&server)["spec"]["template"], template("shop:3", None));
+}
+
+// covers UP-163: the PATCH is bound to the newest read, the run's recheck, not the review's: a
+// new resourceVersion that leaves the template and revision as reviewed is the one tested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_patches_against_the_newest_resource_version() {
+    let server = server_keeping(&[2, 3]).await;
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let review = review(&core, &server).await.expect("the review");
+    let reviewed = live(&server)["metadata"]["resourceVersion"].clone();
+    let mut status_only = live(&server);
+    status_only["status"]["readyReplicas"] = json!(1);
+    // The fake server stores it at a new resourceVersion of its own.
+    server.set_object(&deployments(), status_only);
+    let newest = live(&server)["metadata"]["resourceVersion"].clone();
+    assert_ne!(newest, reviewed, "the change moved the version");
+    core.handle
+        .run_write(review.into_intent())
+        .await
+        .expect("the write");
+    let sent = writes(&server);
+    assert_eq!(sent.len(), 2, "the review's dry run and one write");
+    assert_eq!(
+        sent[1].2[1],
+        json!({"op": "test", "path": "/metadata/resourceVersion", "value": newest})
+    );
+    assert_eq!(live(&server)["spec"]["template"], template("shop:2", None));
+}
+
+// covers UP-163: a Deployment changed between the run's recheck read and its PATCH fails the
+// PATCH's resourceVersion test: a conflict, sent once and never retried, and the newer change is
+// left as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_between_the_read_and_the_patch_is_a_conflict() {
+    let server = server_keeping(&[2, 3]).await;
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let review = review(&core, &server).await.expect("the review");
+    let (fault, hold) = Fault::hold();
+    server.inject(
+        fault
+            .on(&deployments())
+            .verb(Verb::Other)
+            .named(NAME)
+            .times(1),
+    );
+    let handle = core.handle.clone();
+    let mut run = tokio::spawn(async move { handle.run_write(review.into_intent()).await });
+    tokio::select! {
+        () = hold.reached() => {}
+        ended = &mut run => panic!("the run ended before its PATCH: {ended:?}"),
+    }
+    let mut changed = deployment(4, "shop:4");
+    changed["metadata"]["resourceVersion"] = json!("400");
+    server.set_object(&deployments(), changed);
+    hold.release();
+    assert_eq!(run.await.unwrap().unwrap_err(), WriteError::Conflict);
+    let sent = writes(&server);
+    assert_eq!(
+        sent.len(),
+        2,
+        "the review's dry run and one PATCH, never retried"
+    );
+    assert!(!sent[1].0);
+    assert_eq!(live(&server)["spec"]["template"], template("shop:4", None));
+}
