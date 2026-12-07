@@ -1745,8 +1745,8 @@ fn up_84_open_kind_counts_members_and_a_changed_one_adds_nothing() -> Result<()>
     let c = FakeApiServer::start_blocking(Options::default())?;
     let replacement = FakeApiServer::start_blocking(Options::default())?;
     seed_pods(&a, &[("on-a", "Running")]);
-    seed_pods(&b, &[("ledger", "Running")]);
-    seed_pods(&c, &[("on-c", "Running")]);
+    seed_pods(&b, &[("zqxj-b", "Running")]);
+    seed_pods(&c, &[("zqxj-c", "Running")]);
     let scratch = flint_e2e::scratch::Scratch::new()?;
     let kubeconfig = scratch.path().join("kubeconfig");
     write_kubeconfigs(&kubeconfig, &[(&a, A, None), (&b, B, None), (&c, C, None)])?;
@@ -1775,16 +1775,20 @@ fn up_84_open_kind_counts_members_and_a_changed_one_adds_nothing() -> Result<()>
     app.press_key("escape")?;
     app.wait_for("/palette", Equals(Value::Null))?;
 
-    // Cmd-P lists b's pod while b is a member, and nothing of it once b is re-pointed.
+    // Cmd-P lists b's pod while b is a member, and nothing of it once b is re-pointed. c's pod
+    // matches the same search, so the list is read once it has answered.
     let search = || -> Result<()> {
         app.press_key("secondary-p")?;
         app.wait_for("/palette/mode", Equals("resources".into()))?;
         app.wait_for("/focus", Equals("palette".into()))?;
-        app.type_text("ledger")?;
+        app.type_text("zqxj")?;
         Ok(())
     };
     search()?;
-    app.wait_for("/palette/rows", Any(json!({"cluster": B})))?;
+    app.wait_for(
+        "/palette/rows",
+        Any(json!({"label": "demo/zqxj-b", "cluster": B})),
+    )?;
     app.press_key("escape")?;
     app.wait_for("/palette", Equals(Value::Null))?;
     app.edit_kubeconfig([&kubeconfig], || {
@@ -1798,7 +1802,12 @@ fn up_84_open_kind_counts_members_and_a_changed_one_adds_nothing() -> Result<()>
         Any(json!({"cluster": B, "note": "Changed"})),
     )?;
     search()?;
-    app.wait_for("/palette/rows", Test::at_most(0))?;
+    let state = app.wait_for(
+        "/palette/rows",
+        Any(json!({"label": "demo/zqxj-c", "cluster": C})),
+    )?;
+    let rows = state["palette"]["rows"].as_array().context("the rows")?;
+    ensure!(rows.iter().all(|row| row["cluster"] != B), "{rows:?}");
     app.press_key("escape")?;
     app.wait_for("/palette", Equals(Value::Null))?;
 
