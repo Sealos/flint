@@ -1769,6 +1769,9 @@ fn up_84_open_kind_counts_members_and_a_changed_one_adds_nothing() -> Result<()>
         "/palette/rows/0/detail",
         Equals(format!("{GADGETS} · 2/3 clusters").into()),
     )?;
+    // Esc goes back to the actions, and then closes the palette.
+    app.press_key("escape")?;
+    app.wait_for("/palette/argument", Equals(Value::Null))?;
     app.press_key("escape")?;
     app.wait_for("/palette", Equals(Value::Null))?;
 
