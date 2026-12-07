@@ -433,9 +433,9 @@ pub struct CompareEntry {
 /// The Compare entry for `object`: offered when another cluster is connected, whatever the
 /// object's kind can otherwise do.
 fn compare_entry(ws: &Workspace, object: CompareObject, cx: &App) -> Option<CompareEntry> {
-    let clusters = ws.known_clusters(cx);
-    compare::has_other_cluster(&object.cluster, clusters).then(|| CompareEntry {
-        can: compare::can_compare(&object.cluster, clusters),
+    let candidates = ws.compare_candidates(&object.cluster, cx);
+    candidates.has_other(&object.cluster).then(|| CompareEntry {
+        can: candidates.can_compare(&object.cluster),
         object,
     })
 }
