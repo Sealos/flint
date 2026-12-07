@@ -12,14 +12,18 @@
 //! run asserts at the end of the warm-up that the log tab has dropped lines and that the shell
 //! has printed more than its scrollback and screen hold.
 //!
+//! The app has a warm-up of its own, which no burst shortens: over about the first eight minutes
+//! its resident memory climbs by some 20 MB and then levels off (the UI's layout nodes, as far
+//! as profiling showed). A verdict therefore starts after [`SETTLE_SECS`]. A window that opens
+//! inside the climb reads it as a leak of 2 MiB a minute.
+//!
 //! Nightly only (`macos-soak` in `memory.yml`): the PR and master suite skips it by name. Set:
 //!
-//! - `FLINT_E2E_SOAK_SECS`: the run's length (default 1800 when `CI` is set, else 600, which fits
-//!   a 15-minute local cap; `120` is a quick local check, whose slope is a smoke test, not a
-//!   verdict).
+//! - `FLINT_E2E_SOAK_SECS`: the run's length (default 1800 when `CI` is set, else 900; `120` is a
+//!   quick local check, whose slope is a smoke test, not a verdict).
 //! - `FLINT_E2E_SOAK_SAMPLE_SECS`: the time between samples (default 10).
-//! - `FLINT_E2E_SOAK_WARMUP_SECS`: samples before this are left out of the slope (default 20% of
-//!   the run: 6 minutes of 30, 2 of 10, after the burst has filled the buffers).
+//! - `FLINT_E2E_SOAK_WARMUP_SECS`: samples before this are left out of the slope (default
+//!   [`SETTLE_SECS`], 9 minutes; 20% of a run shorter than the local default).
 //! - `FLINT_E2E_SOAK_MAX_SLOPE_KIB_PER_MIN`: the bound (default 1024, 1 MiB a minute: far above
 //!   the noise of the allocator and well below a real leak of a line buffer or a watch cache,
 //!   which grows with the 1,200 lines a minute the run feeds it).
@@ -45,8 +49,10 @@ const NAMESPACE: &str = "demo";
 const WEB: &str = "web-69c6f74b8b-qv4xv";
 /// Under CI, where the job's timeout allows it.
 const CI_SECS: u64 = 1800;
-/// Locally, to fit a 15-minute cap with the build and the setup.
-const LOCAL_SECS: u64 = 600;
+/// Locally: six minutes of judged samples after the warm-up.
+const LOCAL_SECS: u64 = 900;
+/// How long the app's memory climbs before it levels off, with a minute to spare (see above).
+const SETTLE_SECS: u64 = 540;
 const DEFAULT_SAMPLE_SECS: u64 = 10;
 const DEFAULT_MAX_SLOPE_KIB_PER_MIN: u64 = 1024;
 /// The log tab's line cap for the run (`log_buffer_lines`, at its smallest), so eviction runs.
@@ -84,7 +90,13 @@ impl Plan {
         let default_secs = if under_ci { CI_SECS } else { LOCAL_SECS };
         let soak = env_number("FLINT_E2E_SOAK_SECS")?.unwrap_or(default_secs);
         let sample = env_number("FLINT_E2E_SOAK_SAMPLE_SECS")?.unwrap_or(DEFAULT_SAMPLE_SECS);
-        let warmup = env_number("FLINT_E2E_SOAK_WARMUP_SECS")?.unwrap_or(soak / 5);
+        // A shorter run cannot outlast the climb, so it is only a smoke check.
+        let settled = if soak >= LOCAL_SECS {
+            SETTLE_SECS
+        } else {
+            soak / 5
+        };
+        let warmup = env_number("FLINT_E2E_SOAK_WARMUP_SECS")?.unwrap_or(settled);
         let bound = env_number("FLINT_E2E_SOAK_MAX_SLOPE_KIB_PER_MIN")?
             .unwrap_or(DEFAULT_MAX_SLOPE_KIB_PER_MIN);
         ensure!(sample > 0, "FLINT_E2E_SOAK_SAMPLE_SECS must be above 0");
