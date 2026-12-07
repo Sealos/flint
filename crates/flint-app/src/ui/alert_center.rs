@@ -45,9 +45,9 @@ use flint_core::incident_history::{
 use flint_core::keep_watching::{KeepWatchView, KeepWatching};
 use flint_core::problems::ProblemKind;
 use flint_core::telemetry::{ClusterTelemetry, FeedDiscovery, KeptCoverage, TelemetrySnapshot};
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{Sizable as _, WindowExt as _};
 use gpui_kit::*;
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
@@ -2277,6 +2277,41 @@ pub fn test_status(cx: &App) -> Option<String> {
     })
 }
 
+const NO_BUTTON: &str = "The alerts button is not shown in this view.";
+
+/// The window Show Alerts acts in.
+fn alerts_window(cx: &App) -> Option<AnyWindowHandle> {
+    cx.active_window().or_else(|| cx.windows().first().copied())
+}
+
+/// Why Show Alerts cannot focus the button in `window` now: a dialog holds the keys, or the
+/// view draws no alerts button.
+fn button_blocker(focus: &FocusHandle, window: &mut Window, cx: &mut App) -> Option<&'static str> {
+    if window.has_active_dialog(cx) {
+        Some("Close the open dialog to show alerts.")
+    } else if !focus.is_rendered(window) {
+        Some(NO_BUTTON)
+    } else {
+        None
+    }
+}
+
+/// Whether Show Alerts would reach the button, for its menu item. With no window it would open
+/// one.
+pub(in crate::ui) fn can_show(cx: &mut App) -> bool {
+    let Some(center) = cx.try_global::<Alerts>() else {
+        return true;
+    };
+    let focus = center.0.read(cx).button_focus.clone();
+    alerts_window(cx).is_none_or(|window| {
+        window
+            .update(cx, |_, window, cx| {
+                button_blocker(&focus, window, cx).is_none()
+            })
+            .unwrap_or(true)
+    })
+}
+
 /// Starts notifications for the app and routes a click on one back to its alert.
 pub fn install(model: &Entity<ClustersModel>, cx: &mut App) {
     let history = cx
@@ -2332,28 +2367,20 @@ pub(in crate::ui) fn install_full(
         // The palette dispatches through the window. Focus it once dispatch finishes.
         cx.defer(move |cx| {
             super::background::show_window(cx);
-            let focused = cx
-                .active_window()
-                .or_else(|| cx.windows().first().copied())
-                .and_then(|window| {
-                    window
-                        .update(cx, |_, window, cx| {
-                            let shown = focus.is_rendered(window);
-                            if shown {
-                                focus.focus(window, cx);
-                            }
-                            shown
-                        })
-                        .ok()
-                })
-                .unwrap_or(false);
-            if !focused {
-                center.update(cx, |center, cx| {
-                    center.refuse(
-                        "The alerts button is not shown in this view.".to_owned(),
-                        cx,
-                    );
-                });
+            let refused = match alerts_window(cx) {
+                Some(window) => window
+                    .update(cx, |_, window, cx| {
+                        let why = button_blocker(&focus, window, cx);
+                        if why.is_none() {
+                            focus.focus(window, cx);
+                        }
+                        why
+                    })
+                    .unwrap_or(Some(NO_BUTTON)),
+                None => Some(NO_BUTTON),
+            };
+            if let Some(why) = refused {
+                center.update(cx, |center, cx| center.refuse(why.to_owned(), cx));
             }
         });
     });
