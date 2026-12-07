@@ -1154,12 +1154,13 @@ async fn the_list_beside_the_detail_does_not_scroll_sideways(cx: &mut TestAppCon
         }
         assert_no_sideways_scroll(cx, &t, width);
         let columns = drawn_columns(cx, &t);
-        for column in ["Name", "Namespace"] {
+        for column in ["Name", "Namespace", "Status"] {
             assert!(columns.iter().any(|c| c == column), "{width}: {columns:?}");
         }
     }
 
-    resize(cx, &t, 1100., 700.);
+    resize(cx, &t, 1400., 700.);
+    draw(cx, &t);
     draw(cx, &t);
     let beside = drawn_columns(cx, &t);
     assert!(beside.len() < all.len(), "some leave: {beside:?}");
