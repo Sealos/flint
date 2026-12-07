@@ -594,6 +594,8 @@ impl DetailView {
                 return;
             }
         };
+        // Not wrapped: indentation carries the meaning, and a wrapped line reads like another
+        // line of YAML. Long lines scroll sideways inside the pane.
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language("yaml")

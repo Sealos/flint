@@ -60,6 +60,9 @@ thread_local! {
 /// for its header and the sort arrow, as measured. Name stops at [`list_model::NAME_MIN_CHARS`].
 const SQUEEZED_NAMESPACE_CHARS: usize = 11;
 
+/// The least a Status column keeps beside an open detail, in characters, before it is left out.
+const SQUEEZED_STATUS_CHARS: usize = 9;
+
 /// The object a list has selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selected {
@@ -1549,6 +1552,8 @@ impl ResourceList {
     }
 
     /// Keep the requested columns reachable by horizontal scrolling, with room for usage bars.
+    /// With a row selected its detail is open beside the list: the columns then fit the pane
+    /// instead ([`fit_beside_detail`]).
     fn layout(&self, available: Option<f32>) -> Vec<(usize, f32)> {
         let columns = &self.shown_columns;
         let width = |chars: usize| chars as f32 * CHAR_WIDTH + CELL_PADDING;
@@ -1573,7 +1578,17 @@ impl ResourceList {
                 rules,
                 |i| sort.is_some_and(|s| columns[i].key() == s.column),
             );
-            list_model::squeeze_identity(&mut drawn, columns, room, name_min, namespace_min);
+            let room = if self.selected.is_some() {
+                let room = room - SCROLLBAR_TRACK;
+                let mins = [name_min, namespace_min, width(SQUEEZED_STATUS_CHARS)];
+                fit_beside_detail(&mut drawn, columns, room, mins, |i| {
+                    sort.is_some_and(|s| columns[i].key() == s.column)
+                });
+                room
+            } else {
+                list_model::squeeze_identity(&mut drawn, columns, room, name_min, namespace_min);
+                room
+            };
             if let Some(name) = columns.iter().position(|c| c.role == ColumnRole::Name) {
                 let wanted = width(self.widths.wanted(name, &columns[name]));
                 list_model::widen_name(&mut drawn, columns, room, wanted);
@@ -2693,6 +2708,80 @@ impl RowMenuHost for ResourceList {
 
     fn row_menu_name(uid: &String) -> String {
         format!("row-menu-{uid}")
+    }
+}
+
+/// Whether the column is the one that says how the object is doing.
+fn is_status(column: &flint_core::Column) -> bool {
+    column.role == ColumnRole::NamespaceProblems
+        || column.role == ColumnRole::Value && column.name.eq_ignore_ascii_case("Status")
+}
+
+/// How long a column stays as the pane narrows, lowest left out first. `None` always stays: the
+/// columns that tell rows apart.
+fn keep_rank(column: &flint_core::Column) -> Option<u8> {
+    let named = |name: &str| column.name.eq_ignore_ascii_case(name);
+    Some(match column.role {
+        ColumnRole::Name | ColumnRole::Namespace => return None,
+        _ if is_status(column) => 6,
+        ColumnRole::Ready => 5,
+        _ if named("Ready") => 5,
+        _ if named("Restarts") => 4,
+        ColumnRole::Age => 3,
+        role if list_usage::is_usage(role) => 2,
+        _ if column.priority == 0 => 1,
+        _ => 0,
+    })
+}
+
+/// Fits the drawn columns into `room`, so the list beside an open detail never scrolls sideways.
+/// `mins` are the least widths of Name, Namespace and Status. Columns are left out by
+/// [`keep_rank`], the rightmost of equals first, except the one `sorted` names: hiding it would
+/// reorder the rows. Then Namespace, Status and Name narrow to their minimums, and a pane still
+/// too small shrinks every column in proportion. Cut names stay whole in their tooltips.
+fn fit_beside_detail(
+    drawn: &mut Vec<(usize, f32)>,
+    columns: &[flint_core::Column],
+    room: f32,
+    mins: [f32; 3],
+    sorted: impl Fn(usize) -> bool,
+) {
+    let [name_min, namespace_min, status_min] = mins;
+    let least = |i: usize, width: f32| match columns[i].role {
+        ColumnRole::Name => width.min(name_min),
+        ColumnRole::Namespace => width.min(namespace_min),
+        _ if is_status(&columns[i]) => width.min(status_min),
+        _ => width,
+    };
+    while drawn.iter().map(|&(i, w)| least(i, w)).sum::<f32>() > room {
+        let next = drawn
+            .iter()
+            .enumerate()
+            .filter(|&(_, &(i, _))| !sorted(i))
+            .filter_map(|(at, &(i, _))| Some((keep_rank(&columns[i])?, std::cmp::Reverse(at))))
+            .min();
+        let Some((_, std::cmp::Reverse(at))) = next else {
+            break;
+        };
+        drawn.remove(at);
+    }
+    let narrows: [&dyn Fn(&flint_core::Column) -> bool; 3] =
+        [&|c| c.role == ColumnRole::Namespace, &is_status, &|c| {
+            c.role == ColumnRole::Name
+        }];
+    for narrow in narrows {
+        let over = drawn.iter().map(|(_, w)| w).sum::<f32>() - room;
+        if over <= 0. {
+            return;
+        }
+        if let Some((i, width)) = drawn.iter_mut().find(|(i, _)| narrow(&columns[*i])) {
+            *width = (*width - over).max(least(*i, *width));
+        }
+    }
+    let total: f32 = drawn.iter().map(|(_, w)| w).sum();
+    if total > room {
+        let scale = room.max(0.) / total;
+        drawn.iter_mut().for_each(|(_, width)| *width *= scale);
     }
 }
 
