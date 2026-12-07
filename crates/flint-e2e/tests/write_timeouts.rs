@@ -180,6 +180,14 @@ async fn an_unanswered_secret_edit_is_unknown_and_not_retried() {
         }),
     );
     let core = Core::start_with(&server, Some("demo"), Settings::default()).await;
+    // Bound to the Secret as stored: the fake server gives it a resourceVersion of its own.
+    let stored = server
+        .object(&secrets, Some("demo"), "db")
+        .expect("the Secret");
+    let version = stored["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let target = WriteTarget {
         cluster: CONTEXT.into(),
         server: Some(server.url()),
@@ -187,7 +195,7 @@ async fn an_unanswered_secret_edit_is_unknown_and_not_retried() {
         namespace: Some("demo".to_owned()),
         name: "db".to_owned(),
         uid: Some("uid-db".to_owned()),
-        resource_version: Some("5000".to_owned()),
+        resource_version: Some(version),
     };
     let edit = WriteProposal::ApplyYaml {
         yaml: "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db\n  namespace: demo\n\
