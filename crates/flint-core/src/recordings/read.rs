@@ -109,9 +109,17 @@ impl Reader {
     /// Opens the store in `dir` for reading. `None` when there is none yet, or it was never set
     /// up; a store of another schema is refused.
     pub fn open(dir: &Path) -> Result<Option<Self>, RecordingError> {
+        // The directory resolved as the writer resolves it: the file itself is never followed.
+        let dir = match std::fs::canonicalize(dir) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
         let path = dir.join(DATABASE_FILE);
-        if !path.exists() {
-            return Ok(None);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
         }
         let conn = Connection::open_with_flags(
             &path,
