@@ -556,6 +556,42 @@ actions!(
     ]
 );
 
+/// Open a recording's timeline on the Recordings screen (ADR-0018), read from the local store.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenRecording {
+    pub id: i64,
+}
+
+/// Move the open timeline's logs to the moment of one of its events, as clicking it does.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowRecordingEvent {
+    pub index: usize,
+}
+
+actions!(
+    recordings,
+    [
+        /// Show the recordings, by cluster, workload and time.
+        ShowRecordings,
+        /// Close the Recordings screen.
+        CloseRecordings,
+        /// Read the recordings, or the open timeline, from the store again.
+        RefreshRecordings,
+        /// Go from a recording's timeline back to the list of recordings, or close the list.
+        BackToRecordings,
+        /// Move to the next recording in the list, or the next event of a timeline.
+        SelectNextRecordingItem,
+        /// Move to the previous recording in the list, or the previous event of a timeline.
+        SelectPreviousRecordingItem,
+        /// Open the recording the keys are on, or move the logs to their event.
+        ActivateRecordingItem,
+    ]
+);
+
 /// Ask to unlock a protected cluster until Flint quits: opens the confirmation naming its
 /// server (ADR-0015).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -1252,6 +1288,8 @@ pub enum Scope {
     Terminal,
     /// The compare tab shown in the dock.
     Compare,
+    /// The Recordings screen and a recording's timeline.
+    Recordings,
     /// The open command palette.
     Palette,
     /// The focused text field (gpui-component's own actions: Cut, Copy, Paste, Select All).
@@ -2319,6 +2357,8 @@ pub const SIDEBAR: &str = "ClusterSidebar";
 /// The search field hands its arrows and Enter to the visible cluster rows.
 pub const CLUSTER_FILTER: &str = "ClusterFilter";
 /// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
+/// The Recordings screen, outside a text field.
+const RECORDINGS_PLAIN: &str = "Recordings && !Input";
 const PANE_KEYS: &str = "(Workspace && !Input) || (ClusterFilter > Input)";
 /// The sidebar's rows without its filter, where Space types a space.
 const SIDEBAR_ROW_KEYS: &str = "ClusterSidebar && !Input";
@@ -2758,6 +2798,12 @@ const ROW: &[Arg] = &[
     },
     arg("name", "object name", ArgKind::Text),
 ];
+const RECORDING: &[Arg] = &[arg("id", "the recording's number", ArgKind::Number)];
+const RECORDING_EVENT: &[Arg] = &[arg(
+    "index",
+    "the event's place on the timeline, from 0",
+    ArgKind::Number,
+)];
 const HELM_RELEASE: &[Arg] = &[
     arg("namespace", "the release's namespace", ArgKind::Namespace),
     arg("name", "release name", ArgKind::Text),
@@ -3459,6 +3505,56 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Show the selected release's manifest, with secrets masked.",
         )
         .of(C::Cluster, S::Workspace),
+        Spec::unit::<ShowRecordings>(
+            "Show Recordings",
+            "See the recordings by cluster, workload and time, and open one as a timeline.",
+        )
+        .of(C::View, S::Recordings),
+        Spec::with_args::<OpenRecording>(
+            "Open Recording…",
+            "Open a recording's timeline: its events, CPU and memory above its logs.",
+            RECORDING,
+        )
+        .of(C::View, S::Recordings)
+        .hidden(),
+        Spec::with_args::<ShowRecordingEvent>(
+            "Show Recording Event…",
+            "Move the open timeline's logs to the moment of one of its events.",
+            RECORDING_EVENT,
+        )
+        .of(C::View, S::Recordings)
+        .hidden(),
+        Spec::unit::<RefreshRecordings>(
+            "Refresh Recordings",
+            "Read the recordings, or the open timeline, from the store again.",
+        )
+        .of(C::View, S::Recordings),
+        Spec::unit::<BackToRecordings>(
+            "Back to Recordings",
+            "Go from a recording's timeline back to the list of recordings, or close the list.",
+        )
+        .of(C::View, S::Recordings)
+        .keys(&["escape"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<SelectNextRecordingItem>(
+            "Select Next Recording Item",
+            "Move to the next recording in the list, or the next event of a timeline.",
+        )
+        .of(C::View, S::Recordings)
+        .keys(&["tab", "down"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<SelectPreviousRecordingItem>(
+            "Select Previous Recording Item",
+            "Move to the previous recording in the list, or the previous event of a timeline.",
+        )
+        .of(C::View, S::Recordings)
+        .keys(&["shift-tab", "up"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<ActivateRecordingItem>(
+            "Activate Recording Item",
+            "Open the recording the keys are on, or move the logs to their event.",
+        )
+        .of(C::View, S::Recordings)
+        .keys(&["enter"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<CloseRecordings>("Close Recordings", "Close the Recordings screen.")
+            .of(C::View, S::Recordings),
         Spec::with_args::<UnlockCluster>(
             "Unlock Cluster…",
             "Let Flint change a protected cluster and open shells in it until Flint quits, after \

@@ -559,6 +559,10 @@ pub(crate) enum Request {
         range: (i64, i64, usize),
         reply: oneshot::Sender<Result<crate::recordings::Contents, String>>,
     },
+    /// List the recordings ([`crate::CoreHandle::list_recordings`]).
+    ListRecordings {
+        reply: oneshot::Sender<Result<Vec<crate::recordings::RecordingSummary>, String>>,
+    },
     /// The cluster's client, if it is connected. For sessions, which run on their own tasks.
     Client {
         cluster: ClusterId,
@@ -2023,6 +2027,22 @@ impl CoreHandle {
             .push(Request::StopRecording { id, reply })
             .is_ok();
         async move { sent && answer.await.unwrap_or(false) }
+    }
+
+    /// Every recording, newest first, read from `recordings.sqlite` only: no cluster is asked.
+    /// Empty while no recording was ever made.
+    pub fn list_recordings(
+        &self,
+    ) -> impl Future<Output = Result<Vec<crate::recordings::RecordingSummary>, String>> + Send + 'static
+    {
+        let (reply, answer) = oneshot::channel();
+        let sent = self.requests.push(Request::ListRecordings { reply });
+        async move {
+            sent.map_err(|_| "the core is not running".to_owned())?;
+            answer
+                .await
+                .map_err(|_| "the core stopped before answering".to_owned())?
+        }
     }
 
     /// What recording `id` holds from `from_ms` up to `to_ms`, oldest first, at most `limit`

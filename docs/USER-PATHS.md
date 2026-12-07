@@ -1469,9 +1469,13 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (triggers, caps, auto-stop), e2e.
 
 ### UP-112 Replay what happened
-- **When** I open a recording and click the OOMKilled event on its timeline.
-- **Then** the logs jump to that moment, with the CPU and memory tracks above showing usage leading up to it.
-- Tests: ui, e2e.
+- **When** I open Recordings (the navigation's entry, or Show Recordings in the palette), pick a recording from its
+  cluster's list, and click the OOMKilled event on its timeline.
+- **Then** the logs jump to that moment, with the CPU and memory tracks above showing usage leading up to it. The list
+  marks recordings still running, Tab and the arrows move through recordings and events, Return opens or jumps, and
+  Esc goes back. Everything is read from this computer's store, so it works with every cluster offline.
+- Tests: unit (`recordings_model`, `recordings/read.rs`), ui (`ui/recordings_tests.rs`, leaks too), e2e (planned:
+  open a seeded recording and click an event).
 
 ### UP-113 Recordings stay within their limits
 - **When** recordings reach their age or size limits.

@@ -328,6 +328,36 @@ impl ClusterManager {
         });
     }
 
+    /// Every recording, newest first. A store that was never made stays unmade: the list is empty.
+    pub(super) fn list_recordings(
+        &self,
+        reply: oneshot::Sender<Result<Vec<crate::recordings::RecordingSummary>, String>>,
+    ) {
+        let shared = self.recordings.shared.clone();
+        let config_dir = self.config.config_dir.clone();
+        let retention = self.settings.recording_retention();
+        tokio::spawn(async move {
+            let made = shared.recorder.initialized()
+                || config_dir.join(crate::recordings::DATABASE_FILE).exists();
+            if !made {
+                let _ = reply.send(Ok(Vec::new()));
+                return;
+            }
+            let recorder = match shared.recorder(config_dir, retention).await {
+                Ok(recorder) => recorder,
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            };
+            let read = recorder.call(|s| s.recordings());
+            let _ = reply.send(match read.await {
+                Ok(listed) => listed.map_err(|e| e.to_string()),
+                Err(error) => Err(error.to_string()),
+            });
+        });
+    }
+
     /// The client a recording of `cluster`, pinned to `pin`, reads with now, and what its
     /// connection was made with. Starts nothing: a cluster with no connection is
     /// [`Unavailable::Disconnected`], however its credential signs in. So is one whose identity

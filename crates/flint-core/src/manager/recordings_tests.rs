@@ -235,6 +235,27 @@ async fn a_recording_of_an_earlier_run_can_be_read() {
     );
 }
 
+// The list reads an earlier run's store; with no store it is empty and makes none.
+#[tokio::test]
+async fn the_list_reads_the_store_and_makes_none() {
+    let plugin = token_plugin();
+    let empty = tempfile::tempdir().unwrap();
+    let manager = set_manager(&plugin, empty.path().to_owned(), "other");
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    manager.list_recordings(reply);
+    assert_eq!(answer.await.unwrap().unwrap(), Vec::new());
+    assert!(!empty.path().join("recordings.sqlite").exists());
+
+    let config = tempfile::tempdir().unwrap();
+    let id = recorded_earlier(config.path()).await;
+    let manager = set_manager(&plugin, config.path().to_owned(), "other");
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    manager.list_recordings(reply);
+    let listed = answer.await.unwrap().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!((listed[0].id, listed[0].context.as_str()), (id, "dev"));
+}
+
 // Quitting ends every running recording, and waits for its end to be stored, before the store
 // closes.
 #[tokio::test]

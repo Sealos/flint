@@ -3,7 +3,9 @@
 
 use rusqlite::params;
 
-use super::store::{EventKind, GapReason, RecordingError, RecordingId, SampleRow, Store};
+use super::store::{
+    EventKind, GapReason, RecordingError, RecordingId, RecordingTarget, SampleRow, Store,
+};
 
 /// A stored log line. Its text is stored redacted, or is a gap marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +49,66 @@ pub struct Contents {
 /// Most rows of each kind one read returns.
 pub const MAX_READ_ROWS: usize = 5_000;
 
+/// Most recordings one listing returns.
+pub const MAX_LISTED: usize = 1_000;
+
+/// A recording as a list shows it: what it follows, where, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingSummary {
+    pub id: RecordingId,
+    /// The kubeconfig context it was started on, as last enabled.
+    pub context: String,
+    pub namespace: String,
+    pub target: RecordingTarget,
+    pub started_ms: i64,
+    /// `None` while it is still recording.
+    pub ended_ms: Option<i64>,
+    pub starred: bool,
+    /// Waiting on a sign-in or a connection: it has an open gap.
+    pub paused: bool,
+    pub bytes: u64,
+}
+
 impl Store {
+    /// Every recording, newest first, at most [`MAX_LISTED`]. Reads only.
+    pub fn recordings(&self) -> Result<Vec<RecordingSummary>, RecordingError> {
+        let listed = self
+            .conn
+            .prepare_cached(
+                "SELECT r.id, c.context, r.namespace, r.target_kind, r.workload_kind, r.target,
+                        r.started_ms, r.ended_ms, r.starred, r.bytes,
+                        EXISTS (SELECT 1 FROM gaps g WHERE g.recording_id = r.id AND g.to_ms IS NULL)
+                 FROM recordings r JOIN clusters c ON c.id = r.cluster_id
+                 ORDER BY r.started_ms DESC, r.id DESC LIMIT ?1",
+            )?
+            .query_map([MAX_LISTED as i64], |row| {
+                let kind: String = row.get(3)?;
+                let workload_kind: String = row.get(4)?;
+                let name: String = row.get(5)?;
+                let target = match kind.as_str() {
+                    "workload" => RecordingTarget::Workload {
+                        kind: workload_kind,
+                        name,
+                    },
+                    "selector" => RecordingTarget::Selector { selector: name },
+                    _ => RecordingTarget::Pod { name },
+                };
+                Ok(RecordingSummary {
+                    id: RecordingId(row.get(0)?),
+                    context: row.get(1)?,
+                    namespace: row.get(2)?,
+                    target,
+                    started_ms: row.get(6)?,
+                    ended_ms: row.get(7)?,
+                    starred: row.get(8)?,
+                    bytes: row.get::<_, i64>(9)?.max(0) as u64,
+                    paused: row.get(10)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(listed)
+    }
+
     /// At most `limit` rows (and never more than [`MAX_READ_ROWS`]) of each kind of `id`, from `from_ms` up to but not including
     /// `to_ms`, oldest first, and the gaps that overlap that time.
     pub fn contents(
@@ -143,5 +204,42 @@ impl Store {
             samples,
             gaps,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::identity::ConnectionIdentity;
+    use super::super::store::Retention;
+    use super::*;
+
+    #[test]
+    fn recordings_lists_newest_first_with_their_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), Retention::default()).unwrap();
+        let identity = ConnectionIdentity::for_tests(1);
+        assert!(store.recordings().unwrap().is_empty());
+        store.set_enabled(&identity, "dev", true, 0).unwrap();
+        let web = RecordingTarget::Workload {
+            kind: "Deployment".into(),
+            name: "web".into(),
+        };
+        let old = store.start(&identity, "shop", &web, 10).unwrap();
+        store.stop(old, 20).unwrap();
+        let selector = RecordingTarget::Selector {
+            selector: "app=db".into(),
+        };
+        let new = store.start(&identity, "data", &selector, 30).unwrap();
+        let listed = store.recordings().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, new);
+        assert_eq!(listed[0].target, selector);
+        assert_eq!(listed[0].namespace, "data");
+        assert_eq!(listed[0].ended_ms, None);
+        assert_eq!(listed[1].id, old);
+        assert_eq!(listed[1].context, "dev");
+        assert_eq!(listed[1].target, web);
+        assert_eq!((listed[1].started_ms, listed[1].ended_ms), (10, Some(20)));
+        assert!(!listed[1].starred && !listed[1].paused);
     }
 }
