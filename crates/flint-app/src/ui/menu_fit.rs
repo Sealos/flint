@@ -31,6 +31,10 @@ const SHELL_ENTRY_REST: Rems = rems(4.);
 const WIDE_CHAR: Rems = rems(0.6);
 /// The least of a pod's name an entry shows.
 const MIN_POD_CHARS: usize = 8;
+/// What a submenu's entry holds beside its text: the arrow that says it opens, and its gap.
+const SUBMENU_ARROW: Rems = rems(1.75);
+/// The least of a submenu entry's text that is shown.
+const MIN_SUBMENU_CHARS: usize = 12;
 
 /// The widest a menu of at most `widest` can be in this window.
 fn fitted(widest: Pixels, window: &Window) -> Pixels {
@@ -86,6 +90,23 @@ pub(in crate::ui) fn pod_name_chars(most: usize, window: &Window) -> usize {
     let fits = (room / WIDE_CHAR.to_pixels(rem)) as usize;
     fits.saturating_sub("Shell in ".len())
         .clamp(MIN_POD_CHARS, most)
+}
+
+/// How many characters of a submenu entry's text fit in a [`fit_menu`] menu beside its arrow.
+/// gpui-component draws the text whole, then the arrow, so text past this would hide the arrow.
+pub(in crate::ui) fn submenu_chars(window: &Window) -> usize {
+    let rem = window.rem_size();
+    let room = (note_width(window) - SUBMENU_ARROW.to_pixels(rem)).max(px(0.));
+    ((room / WIDE_CHAR.to_pixels(rem)) as usize).max(MIN_SUBMENU_CHARS)
+}
+
+/// `text` cut to at most `most` characters, ending in an ellipsis when cut.
+pub(in crate::ui) fn shorten(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(most.saturating_sub(1)).collect();
+    format!("{}…", kept.trim_end())
 }
 
 /// A container picker: wide enough for full names when there is room (names that differ only in
