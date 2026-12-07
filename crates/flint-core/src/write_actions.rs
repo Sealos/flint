@@ -3632,6 +3632,55 @@ mod tests {
         assert_eq!(log.lock().unwrap().len(), 1, "not retried");
     }
 
+    // covers UP-163: an undo whose JSON Patch test fails (the API server's 422) or that the
+    // server refuses as a conflict (409) is said as the Deployment changed since the review, sent
+    // once and never retried.
+    #[tokio::test]
+    async fn a_failed_undo_precondition_says_the_deployment_changed() {
+        let template = |image: &str| {
+            json!({"metadata": {"labels": {"app": "web"}},
+                   "spec": {"containers": [{"name": "web", "image": image}]}})
+        };
+        let revision = |n: &str| json!({ rollout_undo::REVISION: n });
+        let live = json!({
+            "metadata": {"name": "web", "uid": "uid-web", "annotations": revision("3")},
+            "spec": {"template": template("web:3")},
+        });
+        let replica_set = |n: &str, image: &str| {
+            json!({"metadata": {"name": format!("web-{n}"), "annotations": revision(n),
+                                "ownerReferences": [{"uid": "uid-web", "controller": true}]},
+                   "spec": {"template": template(image)}})
+        };
+        let sets = [replica_set("2", "web:2"), replica_set("3", "web:3")];
+        let plan = rollout_undo::plan(&live, &sets).unwrap();
+        let kind = kind_info(resource("apps", "v1", "Deployment", "deployments"));
+        let held = Held {
+            resource_version: "42".to_owned(),
+        };
+        let mode = PatchMode {
+            dry_run: false,
+            held: Some(&held),
+        };
+        let bare = json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "code": 422,
+                          "reason": "Invalid", "message": GENERIC_INVALID, "details": {}});
+        for (code, answer) in [(422, bare), (409, status(409, "Conflict"))] {
+            let (client, log) = fake(Arc::new(move |_| (code, answer.clone())));
+            let mut gated = writes(client, open());
+            let result = send_undo(&mut gated, &kind, &deployment(), &plan, mode).await;
+            let Err(error) = result else {
+                panic!("{code}: refused");
+            };
+            assert!(
+                matches!(error, ActionError::Conflict(_)),
+                "{code}: {error:?}"
+            );
+            let said = WriteError::from(error);
+            assert_eq!(said, WriteError::Conflict, "{code}");
+            assert!(said.to_string().contains("changed since"), "{said}");
+            assert_eq!(log.lock().unwrap().len(), 1, "{code}: not retried");
+        }
+    }
+
     // covers UP-53: only workloads with replicas can be scaled, and nothing is sent otherwise.
     #[tokio::test]
     async fn scale_refuses_other_kinds() {

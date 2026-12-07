@@ -10,8 +10,8 @@
 //! - The review binds the Deployment's pod template, revision and `paused`, exactly as read
 //!   (`binding`): another value of any by the run is a conflict and a new review. The write is
 //!   one JSON Patch that tests the Deployment's uid and the `resourceVersion` of the run's own
-//!   read and replaces `spec.template` whole (`patch`), so a change after that read is a 409,
-//!   never overwritten. It is never retried.
+//!   read and replaces `spec.template` whole (`patch`), so a change after that read fails the
+//!   test (the API server answers 422) and is a conflict and a new review, never overwritten. It is never retried.
 //! - Only the pod template changes. Unlike kubectl, the Deployment's annotations are not copied
 //!   from the ReplicaSet: what the confirmation shows is all that is written.
 //!
@@ -205,6 +205,19 @@ pub fn plan(live: &Value, replica_sets: &[Value]) -> Result<UndoPlan, String> {
              its controller has not taken up its latest change. Try again in a moment."
         ));
     }
+    // Two of them numbered alike (an annotation edited by hand, an adopted ReplicaSet): which one
+    // is that revision is not known, so neither is undone to.
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(twice) = owned
+        .iter()
+        .map(|(revision, _)| *revision)
+        .find(|revision| !seen.insert(*revision))
+    {
+        return Err(format!(
+            "Can't undo its rollout: two of its ReplicaSets claim revision {twice}, so which one \
+             to go back to is ambiguous."
+        ));
+    }
     let previous = owned
         .into_iter()
         .filter(|(revision, _)| *revision < from)
@@ -394,6 +407,37 @@ mod tests {
         );
     }
 
+    // covers UP-163: two ReplicaSets claiming one revision make the undo ambiguous, whichever
+    // revision it is: refused, never one picked.
+    #[test]
+    fn two_replica_sets_of_one_revision_are_refused() {
+        let live = deployment("3", "web:3");
+        let current = replica_set("web-3", "3", "web:3", "dep-uid");
+        for twins in [
+            [
+                replica_set("web-2a", "2", "web:2", "dep-uid"),
+                replica_set("web-2b", "2", "web:2b", "dep-uid"),
+            ],
+            [
+                replica_set("web-2", "2", "web:2", "dep-uid"),
+                replica_set("web-3b", "3", "web:3b", "dep-uid"),
+            ],
+        ] {
+            let sets = [current.clone(), twins[0].clone(), twins[1].clone()];
+            let why = plan(&live, &sets).unwrap_err();
+            assert!(why.contains("claim revision"), "{why}");
+            assert!(why.ends_with("ambiguous."), "{why}");
+        }
+        // Another Deployment's ReplicaSet of the same number is not one of its revisions.
+        let other = replica_set("other-2", "2", "other", "other-uid");
+        let sets = [
+            current,
+            replica_set("web-2", "2", "web:2", "dep-uid"),
+            other,
+        ];
+        assert_eq!(plan(&live, &sets).unwrap().replica_set(), "web-2");
+    }
+
     // covers UP-163: the binding is the template, revision and pause as read; a status update or
     // a scale does not move it.
     #[test]
@@ -453,8 +497,8 @@ mod tests {
         assert!(!kept(&plan, &restored));
     }
 
-    // covers UP-163: the ReplicaSets are listed by the Deployment's matchLabels, or all of them
-    // when it selects by expressions.
+    // covers UP-163: the ReplicaSets are listed by the Deployment's whole selector, labels and
+    // expressions, or all of them when it has an empty one.
     #[test]
     fn replica_sets_are_listed_by_match_labels() {
         let live = deployment("3", "web:3");

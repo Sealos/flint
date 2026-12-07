@@ -1342,12 +1342,14 @@ Deferred until cluster sets are scheduled (#199).
 - **Refused, saying why**, before any confirmation: no earlier revision is kept (its `revisionHistoryLimit`), the
   Deployment never rolled out (no revision annotation), it is paused, the earlier revision has the same template, or its
   controller has not taken up its latest change yet (its template is not the one of the revision it says), so the
-  revision below would not be the previous one.
+  revision below would not be the previous one, or two of its ReplicaSets claim the same revision (which one is meant
+  is ambiguous, so none is picked).
 - The server dry-runs the change at review, so RBAC, a webhook or a quota refusing it shows before the confirmation.
   The review binds the Deployment's uid, pod template, revision and `paused`. On confirm, Flint reads it once more:
   another value of any of those is a conflict that opens a new review, and nothing is written; a status update or a
   scale is not. Then the write is one JSON Patch that tests the uid and the `resourceVersion` of that last read and
-  replaces `spec.template` whole: a change after that read is refused by the server (a conflict), never overwritten,
+  replaces `spec.template` whole: a change after that read fails the test (the server's 422) or is refused as a
+  conflict (409), told either way as the Deployment changed since the review, never overwritten,
   and never retried. A cluster that stores another template than the one its dry run stored at review (a webhook
   putting back a field the undo removes, say) shows a warning, not "Put back".
 - Enter cancels: it replaces every pod with an older template. A protected cluster, a kubeconfig that can't be read,
