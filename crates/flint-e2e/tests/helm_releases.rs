@@ -108,7 +108,7 @@ fn web() -> ReleaseRef {
 fn secret_requests(server: &FakeApiServer, from: usize) -> Vec<flint_e2e::fake_api::RequestRecord> {
     server.requests()[from..]
         .iter()
-        .filter(|r| r.is_about(&secrets()))
+        .filter(|r| r.is_about(&secrets()) && !r.is_problem_feed_helm_read())
         .cloned()
         .collect()
 }

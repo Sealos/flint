@@ -10,13 +10,14 @@ use flint_core::keep_watching::BackgroundSignIn;
 use flint_core::{KindId, NavEntry, WatchMode};
 use gpui_kit::*;
 
+use super::super::dashboard::HELM_RELEASES_KIND;
 use super::super::focus::{cycle_focus_within, release_unfocused_input};
 use super::super::keep_watching;
 use super::super::palette::{CommandPalette, Mode, SwitcherScope};
 use super::super::registry::{
     ActionError, ActivateSelectedCluster, Bind, GoBack, GoForward, OpenObject, SelectCluster,
-    SelectNextCluster, SelectPreviousCluster, TogglePickedCluster, ToggleResourceSwitcher,
-    ToggleSelectedClusterInChoice,
+    SelectNextCluster, SelectPreviousCluster, ShowHelmReleases, TogglePickedCluster,
+    ToggleResourceSwitcher, ToggleSelectedClusterInChoice,
 };
 use super::super::switcher_model::{Index, Member, Object};
 use super::Workspace;
@@ -636,6 +637,23 @@ impl Workspace {
         if action.name.trim().is_empty() {
             return Err(ActionError::rejected::<OpenObject>("empty object name"));
         }
+        if action.kind == HELM_RELEASES_KIND {
+            // A Helm release opens its cluster's Helm releases tab, which is no resource list:
+            // only the kind lookup is skipped, never the check of the cluster and server the
+            // row was listed on.
+            let Some(cluster) = action.cluster.as_deref() else {
+                return Err(ActionError::rejected::<OpenObject>(
+                    "a Helm release names its cluster",
+                ));
+            };
+            if self.sets.is_open() {
+                return match self.check_set_member(cluster, action.server.as_deref(), cx) {
+                    Some(why) => Err(ActionError::rejected::<OpenObject>(why)),
+                    None => Ok(()),
+                };
+            }
+            return self.check_listed_on::<OpenObject>(Some(cluster), action.server.as_deref(), cx);
+        }
         if self.sets.is_open() && action.cluster.is_some() {
             // A row of a set's screen names its member and the server it was read on.
             return match self.check_set_object(action, cx) {
@@ -667,6 +685,12 @@ impl Workspace {
     ) {
         if let Err(e) = self.check_open_object(action, cx) {
             tracing::warn!("{e}");
+            return;
+        }
+        if action.kind == HELM_RELEASES_KIND
+            && let Some(cluster) = action.cluster.clone()
+        {
+            self.show_helm_releases(&ShowHelmReleases { cluster }, window, cx);
             return;
         }
         if self.sets.is_open() && action.cluster.is_some() {

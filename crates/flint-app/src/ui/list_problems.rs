@@ -167,9 +167,12 @@ impl ProblemListKind {
     }
 }
 
-/// The object a problem is about, and the list kind it appears in.
-fn subject(subject: &ProblemSubject) -> (ProblemListKind, Option<&str>, &str, Option<&str>) {
-    match subject {
+/// The object a problem is about, and the list kind it appears in. A Helm release appears in no
+/// resource list.
+fn subject(
+    subject: &ProblemSubject,
+) -> Option<(ProblemListKind, Option<&str>, &str, Option<&str>)> {
+    let found: (ProblemListKind, Option<&str>, &str, Option<&str>) = match subject {
         ProblemSubject::Container {
             namespace,
             pod,
@@ -222,7 +225,9 @@ fn subject(subject: &ProblemSubject) -> (ProblemListKind, Option<&str>, &str, Op
             &subject.name,
             subject.uid.as_deref(),
         ),
-    }
+        ProblemSubject::HelmRelease { .. } => return None,
+    };
+    Some(found)
 }
 
 /// The problem objects of one kind on one cluster, and which objects the feed judged.
@@ -299,7 +304,9 @@ impl ClusterProblems {
             if settling.contains(&problem.id) {
                 continue;
             }
-            let (kind, namespace, name, uid) = subject(&problem.id.subject);
+            let Some((kind, namespace, name, uid)) = subject(&problem.id.subject) else {
+                continue;
+            };
             found[kind as usize].insert(namespace, name, uid);
         }
         for subject in snapshot.grouped_external_secrets.iter() {

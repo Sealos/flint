@@ -18,8 +18,8 @@ use crate::alerts::AlertKey;
 use crate::dashboard::{ProblemCategory, ProblemSnapshot, ProblemSummariser};
 use crate::external_secrets::{EsKind, health::needs_target_check};
 use crate::problems::{
-    Classifier, Problem, ProblemKind, ProblemWaits, ReplicaSetIndex, ReplicaSetRead, Scaler,
-    ScalerHistory, ScalingIssue,
+    Classifier, HelmIssue, Problem, ProblemKind, ProblemWaits, ReplicaSetIndex, ReplicaSetRead,
+    Scaler, ScalerHistory, ScalingIssue,
 };
 use crate::rollout::rollouts_of;
 
@@ -137,6 +137,9 @@ fn evaluate(
     let targets_unchecked = !unverified_targets.is_empty();
     let (found, grouped_external_secrets) = classifier.external_secrets(&external_secrets);
     problems.extend(found);
+    if let Some(records) = stores.helm_records() {
+        problems.extend(classifier.helm_releases(&records));
+    }
 
     let kinds = stores.checks();
     let current = |kind: WatchedKind| kinds[kind as usize].1 == KindCheck::Current;
@@ -283,6 +286,11 @@ fn unchecked_categories(
                 && current(WatchedKind::StatefulSets)
                 && current(WatchedKind::DaemonSets),
         ),
+        // A release may be kept in either driver's objects.
+        (
+            ProblemCategory::HelmReleases,
+            current(WatchedKind::HelmSecrets) && current(WatchedKind::HelmConfigMaps),
+        ),
     ];
     unchecked.extend(read.into_iter().filter(|(_, ok)| !ok).map(|(c, _)| c));
     // Karpenter's NodePools and NodeClaims share a count, which is unknown if either is.
@@ -319,18 +327,26 @@ fn scaler_known(
 /// problem they show a moment later.
 fn partial_kinds(kinds: &[(WatchedKind, KindCheck)]) -> Vec<ProblemKind> {
     let check = |kind: WatchedKind| &kinds[kind as usize].1;
-    let hpas_unreadable = matches!(
-        check(WatchedKind::HorizontalPodAutoscalers),
-        KindCheck::Failed(_) | KindCheck::TooLarge
-    );
-    if hpas_unreadable && *check(WatchedKind::ScaledObjects) == KindCheck::Current {
-        vec![
+    let unreadable = |kind| matches!(check(kind), KindCheck::Failed(_) | KindCheck::TooLarge);
+    let mut partial = Vec::new();
+    if unreadable(WatchedKind::HorizontalPodAutoscalers)
+        && *check(WatchedKind::ScaledObjects) == KindCheck::Current
+    {
+        partial.extend([
             ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale),
             ProblemKind::Scaling(Scaler::Keda, ScalingIssue::AtMaximum),
-        ]
-    } else {
-        Vec::new()
+        ]);
     }
+    // Releases kept in Secrets are judged without the ConfigMaps (`Stores::helm_records`).
+    if unreadable(WatchedKind::HelmConfigMaps)
+        && *check(WatchedKind::HelmSecrets) == KindCheck::Current
+    {
+        partial.extend([
+            ProblemKind::HelmRelease(HelmIssue::Failed),
+            ProblemKind::HelmRelease(HelmIssue::StuckPending),
+        ]);
+    }
+    partial
 }
 
 fn availability(kinds: &[(WatchedKind, KindCheck)]) -> Availability {
@@ -400,6 +416,8 @@ mod tests {
         stores.cluster_external_secrets.check = KindCheck::Current;
         stores.secret_stores.check = KindCheck::Current;
         stores.cluster_secret_stores.check = KindCheck::Current;
+        stores.helm_secrets.check = KindCheck::Current;
+        stores.helm_config_maps.check = KindCheck::Current;
         stores
     }
 
@@ -701,6 +719,43 @@ mod tests {
         let snapshot = pass_at(&stores, 5);
         assert!(snapshot.partial.is_empty());
         assert!(snapshot.unchecked.is_empty(), "{:?}", snapshot.unchecked);
+    }
+
+    // A release kept in Secrets is judged while the ConfigMaps cannot be read, but the count
+    // stays unknown and a release kept only in ConfigMaps is not taken as healthy.
+    #[test]
+    fn a_failed_release_is_found_while_helm_config_maps_cannot_be_read() {
+        let record: super::super::objects::HelmSecret = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "sh.helm.release.v1.web.v2", "namespace": "apps",
+                         "labels": {"owner": "helm", "name": "web", "version": "2",
+                                    "status": "failed"}},
+        }))
+        .unwrap();
+        let helm = [
+            ProblemKind::HelmRelease(HelmIssue::Failed),
+            ProblemKind::HelmRelease(HelmIssue::StuckPending),
+        ];
+        let mut stores = all_current();
+        stores.helm_secrets.replace(vec![(record, ())]);
+        stores
+            .helm_config_maps
+            .invalidate(failure(FailureCause::Forbidden));
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.counts.get(ProblemCategory::HelmReleases), None);
+        assert!(helm.iter().all(|kind| snapshot.unchecked.contains(kind)));
+        assert_eq!(snapshot.partial, helm);
+        let found: Vec<ProblemKind> = snapshot.problems.iter().map(Problem::kind).collect();
+        assert_eq!(found, [helm[0]]);
+
+        // Without the Secrets, nothing is judged from the ConfigMaps alone.
+        stores.helm_config_maps.check = KindCheck::Current;
+        stores
+            .helm_secrets
+            .invalidate(failure(FailureCause::Forbidden));
+        let snapshot = pass(&stores);
+        assert!(snapshot.problems.is_empty());
+        assert!(snapshot.partial.is_empty());
+        assert!(helm.iter().all(|kind| snapshot.unchecked.contains(kind)));
     }
 
     #[test]
@@ -1009,7 +1064,9 @@ mod tests {
         stores.external_secrets.invalidate(login.clone());
         stores.cluster_external_secrets.invalidate(login.clone());
         stores.secret_stores.invalidate(login.clone());
-        stores.cluster_secret_stores.invalidate(login);
+        stores.cluster_secret_stores.invalidate(login.clone());
+        stores.helm_secrets.invalidate(login.clone());
+        stores.helm_config_maps.invalidate(login);
         let snapshot = pass(&stores);
         let Availability::CannotBeChecked(Some(first)) = &snapshot.availability else {
             panic!("{:?}", snapshot.availability);

@@ -84,8 +84,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::external_secrets::EsKind;
 use crate::problems::{
-    ExternalSecretsIssue, Problem, ProblemId, ProblemKind, ProblemOwner, ProblemSeverity,
-    ProblemSubject, Scaler, ScalingIssue,
+    ExternalSecretsIssue, HelmIssue, Problem, ProblemId, ProblemKind, ProblemOwner,
+    ProblemSeverity, ProblemSubject, Scaler, ScalingIssue,
 };
 
 /// How long a group must stay absent before it resolves and can raise again.
@@ -171,6 +171,8 @@ pub enum AlertSubject {
         namespace: Option<String>,
         name: String,
     },
+    /// A Helm release.
+    HelmRelease { namespace: String, name: String },
 }
 
 impl AlertSubject {
@@ -184,6 +186,7 @@ impl AlertSubject {
             }
             Self::Pod { namespace, name }
             | Self::Job { namespace, name }
+            | Self::HelmRelease { namespace, name }
             | Self::Scaler {
                 namespace, name, ..
             } => namespace.len() <= MAX_NAME_BYTES && name.len() <= MAX_NAME_BYTES,
@@ -215,6 +218,10 @@ fn key_of(problem: &Problem) -> AlertKey {
             kind: subject.kind,
             namespace: subject.namespace.clone(),
             name: subject.name.clone(),
+        },
+        (ProblemSubject::HelmRelease { namespace, name }, _) => AlertSubject::HelmRelease {
+            namespace: namespace.clone(),
+            name: name.clone(),
         },
         // Each NodeClaim is one node: many stuck at once are one NodePool's trouble.
         (
@@ -292,7 +299,8 @@ fn key_of(problem: &Problem) -> AlertKey {
 
 /// The kind an alert is keyed by. A ScaledObject's two issues are one alert: its own failure and
 /// its HPA's limit can take turns while the object stays in trouble, and a switch is not news.
-/// A NodePool's are too, for the same reason. Both kinds are always checked together, so the one
+/// A NodePool's are too, for the same reason, and so are a Helm release's: one stuck pending
+/// that then fails is the same trouble. Both kinds are always checked together, so the one
 /// standing for them is unchecked with them.
 fn alert_kind(kind: ProblemKind) -> ProblemKind {
     match kind {
@@ -305,6 +313,7 @@ fn alert_kind(kind: ProblemKind) -> ProblemKind {
                 ExternalSecretsIssue::SyncFailed,
             )
         }
+        ProblemKind::HelmRelease(_) => ProblemKind::HelmRelease(HelmIssue::Failed),
         other => other,
     }
 }
@@ -470,6 +479,8 @@ fn resolved_text(kind: ProblemKind) -> &'static str {
         ProblemKind::WorkloadShort => "Missing replicas no longer reported",
         ProblemKind::PodPending => "Pod no longer reported as stuck Pending",
         ProblemKind::ExternalSecrets(..) => "External Secrets problem no longer reported",
+        // Keyed by one kind for both of its issues: see `alert_kind`.
+        ProblemKind::HelmRelease(_) => "Helm release no longer reported as failed or stuck",
         // Keyed by one kind for both of its issues: see `alert_kind`.
         ProblemKind::Scaling(Scaler::Keda, _) => {
             "ScaledObject no longer reported as unable to scale or at its maximum"

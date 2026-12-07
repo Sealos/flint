@@ -328,7 +328,7 @@ Two modes, set globally with an optional per-cluster override ([ADR-0008](./adr/
 - **On view:** Flint watches a kind only while a list or detail view for it is open. Uses less memory on very large
   clusters, but a list may need a moment to load when you open it. Problem detection still runs (#715): the
   telemetry feed runs while the cluster is connected as the selected cluster or an open set member, overview open or
-  not. It has per-kind caps for fifteen kinds, including KEDA's ScaledObjects, Karpenter's NodePools and NodeClaims,
+  not. It has per-kind caps for seventeen kinds, including Helm's release Secrets and ConfigMaps (metadata only), KEDA's ScaledObjects, Karpenter's NodePools and NodeClaims,
   and the four External Secrets kinds only where served. It follows that connection and never makes one: a member whose
   sign-in runs a program has a feed in the background only with keep-watching consent.
 

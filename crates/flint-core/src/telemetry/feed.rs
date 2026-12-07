@@ -71,6 +71,8 @@ impl Backoff {
 enum ListEnd {
     Expired,
     TooLarge,
+    /// Whole objects came where only metadata was asked for.
+    WholeObjects,
     Failed(CheckFailure),
 }
 
@@ -83,6 +85,8 @@ enum WatchEnd {
     /// Its resource version is too old: list again.
     Expired,
     TooLarge,
+    /// Whole objects came where only metadata was asked for.
+    WholeObjects,
     Failed(CheckFailure),
 }
 
@@ -166,6 +170,12 @@ impl KindFeed {
                     tokio::time::sleep(max).await;
                     continue;
                 }
+                // A server that ignores the ask would send them again on every retry.
+                Err(ListEnd::WholeObjects) => {
+                    self.invalidate::<K>(KindCheck::Failed(whole_objects()));
+                    tokio::time::sleep(NOT_SERVED_RECHECK).await;
+                    continue;
+                }
                 Err(ListEnd::Failed(failure)) => {
                     // A kind the cluster does not serve stays so for long: an add-on not installed.
                     let wait = match failure.cause {
@@ -190,6 +200,11 @@ impl KindFeed {
                     WatchEnd::TooLarge => {
                         self.invalidate::<K>(KindCheck::TooLarge);
                         tokio::time::sleep(max).await;
+                        break;
+                    }
+                    WatchEnd::WholeObjects => {
+                        self.invalidate::<K>(KindCheck::Failed(whole_objects()));
+                        tokio::time::sleep(NOT_SERVED_RECHECK).await;
                         break;
                     }
                     WatchEnd::Failed(failure) => {
@@ -272,12 +287,18 @@ impl KindFeed {
         })?;
         let mut items = Vec::new();
         let mut params = ListParams::default().limit(PAGE_SIZE);
+        if let Some(labels) = K::LABELS {
+            params = params.labels(labels);
+        }
         loop {
             let listing = self.requests.run(api.list(&params));
             let page = tokio::time::timeout(self.timing.list_timeout, listing)
                 .await
                 .map_err(|_| ListEnd::Failed(timed_out()))?
                 .map_err(|err| self.list_end::<K>(&err))?;
+            if page.items.iter().any(Tracked::whole) {
+                return Err(ListEnd::WholeObjects);
+            }
             for mut item in page.items {
                 let extra = item.trim();
                 items.push((item, extra));
@@ -322,7 +343,10 @@ impl KindFeed {
     /// One watch from `version`, applying its events and moving `version` along.
     async fn watch<K: Tracked>(&self, api: &Api<K>, version: &mut String) -> WatchEnd {
         // Asks for bookmarks by default, which keep `version` fresh on a quiet kind.
-        let params = WatchParams::default().timeout(self.timing.watch_timeout_secs);
+        let mut params = WatchParams::default().timeout(self.timing.watch_timeout_secs);
+        if let Some(labels) = K::LABELS {
+            params = params.labels(labels);
+        }
         // Only the wait for response headers: a healthy watch may then stay quiet for long.
         let opening = self.requests.run(api.watch(&params, version));
         let stream = match tokio::time::timeout(self.timing.list_timeout, opening).await {
@@ -355,6 +379,13 @@ impl KindFeed {
             };
             progressed = true;
             match event {
+                WatchEvent::Added(item)
+                | WatchEvent::Modified(item)
+                | WatchEvent::Deleted(item)
+                    if item.whole() =>
+                {
+                    return WatchEnd::WholeObjects;
+                }
                 WatchEvent::Added(item) | WatchEvent::Modified(item) => {
                     advance(version, item.meta().resource_version.as_deref());
                     let mut item = item;
@@ -474,6 +505,15 @@ fn not_served() -> CheckFailure {
     CheckFailure {
         cause: FailureCause::NotServed,
         detail: SafeErrorText::reduced("the cluster does not serve it"),
+    }
+}
+
+fn whole_objects() -> CheckFailure {
+    CheckFailure {
+        cause: FailureCause::Failed,
+        detail: SafeErrorText::reduced(
+            "the cluster sent whole objects where only metadata was asked for",
+        ),
     }
 }
 

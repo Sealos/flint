@@ -1,7 +1,7 @@
 //! A cluster's problems and node metrics, kept current with no view open (#448, #20), in either
 //! watch mode (#715). It follows only a connection the cluster already has.
 //!
-//! [`Telemetry`] runs typed watches of the fifteen kinds in [`WatchedKind`], classifies them with
+//! [`Telemetry`] runs typed watches of the seventeen kinds in [`WatchedKind`], classifies them with
 //! [`Classifier`](crate::problems::Classifier), counts them with
 //! [`ProblemSummariser`], and polls node metrics into a [`TrendStore`]. Each change is published
 //! as a [`TelemetrySnapshot`].
@@ -10,11 +10,13 @@
 //!
 //! A feed starts only from a gated connection and uses only its read client, so it cannot write,
 //! and it can only follow a connection the manager was allowed to make: a paused context has
-//! none to give. It lists and watches the fifteen kinds, reads node metrics, asks once for the
+//! none to give. It lists and watches the seventeen kinds, reads node metrics, asks once for the
 //! server version and asks discovery about add-on kinds, nothing else. ScaledObjects come from
 //! KEDA and NodePools and NodeClaims from Karpenter, add-ons: before listing one of them it asks
 //! discovery whether the cluster serves it, and where it does not it is known to have none,
-//! never listed, and asked about again only every ten minutes.
+//! never listed, and asked about again only every ten minutes. Helm's release Secrets and
+//! ConfigMaps are listed and watched as metadata only, by Helm's own label, so the feed never
+//! receives a release's contents or another Secret.
 //! The owner of a connection stops the feed when it pauses or drops that connection.
 //!
 //! # Missing data is never zero
@@ -133,11 +135,15 @@ pub enum WatchedKind {
     ClusterExternalSecrets,
     SecretStores,
     ClusterSecretStores,
+    /// Helm's release Secrets, as metadata only.
+    HelmSecrets,
+    /// The release ConfigMaps of Helm's ConfigMap driver, as metadata only.
+    HelmConfigMaps,
 }
 
 impl WatchedKind {
     /// Every watched kind.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::Pods,
         Self::Nodes,
         Self::Jobs,
@@ -153,6 +159,8 @@ impl WatchedKind {
         Self::ClusterExternalSecrets,
         Self::SecretStores,
         Self::ClusterSecretStores,
+        Self::HelmSecrets,
+        Self::HelmConfigMaps,
     ];
 
     pub const fn of_external_secrets(kind: crate::external_secrets::EsKind) -> Self {
@@ -543,7 +551,12 @@ impl Telemetry {
                 .run::<external_secrets::WatchedClusterExternalSecret>(),
         );
         tasks.spawn(kind.clone().run::<external_secrets::WatchedSecretStore>());
-        tasks.spawn(kind.run::<external_secrets::WatchedClusterSecretStore>());
+        tasks.spawn(
+            kind.clone()
+                .run::<external_secrets::WatchedClusterSecretStore>(),
+        );
+        tasks.spawn(kind.clone().run::<objects::HelmSecret>());
+        tasks.spawn(kind.run::<objects::HelmConfigMap>());
         tasks.spawn(external_secrets::check_targets(
             client.clone(),
             requests.clone(),

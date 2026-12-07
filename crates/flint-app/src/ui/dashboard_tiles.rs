@@ -167,7 +167,7 @@ fn problem_tile(
                 .text_color(theme.muted_foreground)
                 .child(tile.label),
         )
-        .when(!tile.opens_list(), |el| {
+        .when(tile.count.is_none(), |el| {
             el.child(
                 div()
                     .text_xs()

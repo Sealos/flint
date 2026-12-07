@@ -90,7 +90,9 @@ Flint is in early development.
   the records Helm keeps in the cluster (Secrets, or ConfigMaps with Helm's ConfigMap driver) over the cluster's own
   connection. No `helm` is needed. Reading them needs `list` and `get` on Secrets (and on ConfigMaps for that
   driver); where either can be read only in some namespaces, or in none, the list says it is a limited view. A
-  failed release shows Helm's stored failure reason, with credential-like values masked.
+  failed release shows Helm's stored failure reason, with credential-like values masked. On a watched cluster, a
+  release whose latest revision failed, or that stays pending past the Pending threshold, is a problem and alerts;
+  watching reads only the labels of Helm's records, never their contents.
 - Connections through an HTTP CONNECT or SOCKS5 proxy: a kubeconfig cluster's `proxy-url`, the `[proxy]` setting or
   `HTTPS_PROXY` can be `http://`, `socks5://` or `socks5h://`, with TLS to the API server itself. Settings > Network applies a proxy at once, without a restart: Flint reconnects every cluster
   through it, and running port forwards reconnect on the same local ports (one that can't ends and says why).

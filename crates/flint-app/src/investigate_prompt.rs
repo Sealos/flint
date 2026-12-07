@@ -42,6 +42,9 @@ impl DisabledReason {
     }
 }
 
+/// The kind field of a Helm release, which is no Kubernetes kind.
+const HELM_RELEASE: &str = "Helm release";
+
 /// The object an alert is about, as typed fields.
 struct Target<'a> {
     namespace: Option<&'a str>,
@@ -97,13 +100,21 @@ impl<'a> Target<'a> {
                 kind: scaler.kind(),
                 name,
             },
+            // Not a Kubernetes kind: `render` says where Helm keeps a release.
+            AlertSubject::HelmRelease { namespace, name } => Self {
+                namespace: Some(namespace),
+                group: "",
+                kind: HELM_RELEASE,
+                name,
+            },
         }
     }
 
     fn is_quotable(&self) -> bool {
         self.namespace.is_none_or(is_identifier)
             && (self.group.is_empty() || is_identifier(self.group))
-            && is_identifier(self.kind)
+            // Flint's own label for a Helm release, never read from the cluster.
+            && (self.kind == HELM_RELEASE || is_identifier(self.kind))
             && is_identifier(self.name)
     }
 }
@@ -217,6 +228,13 @@ fn render(alert: &Alert, target: &Target<'_>) -> String {
     }
     fields.push_str(&format!("kind: \"{}\"\n", target.kind));
     fields.push_str(&format!("name: \"{}\"\n", target.name));
+    if target.kind == HELM_RELEASE {
+        fields.push_str(
+            "\nA Helm release is not a Kubernetes object. Helm keeps each revision in a Secret \
+             (or a ConfigMap) of the namespace above labelled owner=helm, with the release name \
+             in its name label; read those labels, or use helm status and helm history.\n",
+        );
+    }
     format!(
         "Investigate this Flint alert. Only read from the cluster (for example with kubectl get, \
          describe and logs); do not change anything in it. The cluster value below is a \
@@ -374,6 +392,29 @@ mod tests {
         assert!(prompt.lines().any(|l| l == "kind: \"Node\""), "{prompt}");
         assert!(!prompt.contains("namespace:"), "{prompt}");
         assert!(!prompt.contains("api_group:"), "{prompt}");
+    }
+
+    #[test]
+    fn a_helm_release_alert_says_where_helm_keeps_it() {
+        let mut alert = alert_on(
+            "prod",
+            AlertSubject::HelmRelease {
+                namespace: "shop".into(),
+                name: "api".into(),
+            },
+        );
+        alert.key.kind = ProblemKind::HelmRelease(flint_core::problems::HelmIssue::Failed);
+        let prompt = ready(&alert);
+        for line in [
+            "namespace: \"shop\"",
+            "kind: \"Helm release\"",
+            "name: \"api\"",
+        ] {
+            assert!(prompt.lines().any(|l| l == line), "missing {line}");
+        }
+        assert!(!prompt.contains("api_group:"), "{prompt}");
+        assert!(prompt.contains("labelled owner=helm"), "{prompt}");
+        assert!(prompt.contains("helm history"), "{prompt}");
     }
 
     #[test]

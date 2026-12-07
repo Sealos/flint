@@ -249,7 +249,7 @@ async fn up_131_one_refresh_sends_only_the_force_sync_annotation() {
     let asked: Vec<_> = server
         .requests()
         .into_iter()
-        .filter(|r| r.is_about(&secrets))
+        .filter(|r| r.is_about(&secrets) && !r.is_problem_feed_helm_read())
         .collect();
     assert!(asked.is_empty(), "no Secret was asked for: {asked:?}");
 }

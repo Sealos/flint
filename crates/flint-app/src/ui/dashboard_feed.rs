@@ -752,6 +752,8 @@ pub(in crate::ui) fn lists_of(
                     subject.uid.as_deref(),
                 );
             }
+            // Helm releases are no resource list: their rows open the Helm releases tab.
+            ProblemSubject::HelmRelease { .. } => {}
         }
     }
     let short = short_lists(

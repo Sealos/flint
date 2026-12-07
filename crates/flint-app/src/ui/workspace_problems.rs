@@ -11,6 +11,7 @@ use flint_core::telemetry::TelemetrySnapshot;
 use gpui_kit::*;
 
 use super::super::alert_center::{AlertObject, AlertOverview, Alerts, Followed, Following};
+use super::super::dashboard::HELM_RELEASES_KIND;
 use super::super::list::problems::{ClusterProblems, nav_badges};
 use super::super::registry::OpenObject;
 use super::Workspace;
@@ -322,6 +323,14 @@ impl Workspace {
                 .is_some_and(|epoch| epoch != model.navigation_epoch)
         {
             return Followed::Over;
+        }
+        if following.object.kind == HELM_RELEASES_KIND {
+            // Opening it shows the cluster's Helm releases tab, which needs no discovery.
+            return if self.home.opening_problem.is_some() {
+                Followed::Waiting(None)
+            } else {
+                Followed::Over
+            };
         }
         let Some(entry) = self.nav_entry(&following.object.kind, cx) else {
             // The discovery is not in yet, or does not serve the kind: a click that could not
