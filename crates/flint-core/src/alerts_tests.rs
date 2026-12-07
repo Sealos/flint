@@ -2081,3 +2081,54 @@ fn overflow_is_reported_while_part_of_a_kind_is_deferred() {
     let again = rendered(&mut engine, 13, &first);
     assert!(!again.iter().any(|e| e.contains("untracked=")), "{again:?}");
 }
+
+/// A large cluster during a mass incident: 10,000 ExternalSecrets whose targets cannot be
+/// verified, 10,000 crash-looping pods over 2,000 Deployments, 2,000 short StatefulSets inside
+/// their hold-down, and pods of unknown owner in 500 namespaces. Every lookup a pass makes is
+/// constant time, so it stays linear in what the cluster holds.
+#[test]
+fn a_pass_over_ten_thousand_unverified_external_secrets_and_problems_is_linear() {
+    const SECRETS: usize = 10_000;
+    const CRASHES: usize = 10_000;
+    const STATEFUL_SETS: usize = 2_000;
+    const NAMESPACES: usize = 500;
+    const PASSES: i64 = 5;
+    // Far above what the passes take, so a loaded CI runner cannot fail it, but well below the
+    // tens of seconds a pass quadratic in the unverified targets takes in a debug build.
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    let unverified: Vec<AlertKey> = (0..SECRETS)
+        .map(|i| target_missing(&format!("es-{i}")).1)
+        .collect();
+    let mut problems: Vec<Problem> = (0..CRASHES)
+        .map(|i| crash(&format!("web-{}", i % 2_000), &format!("p-{i}")))
+        .collect();
+    problems.extend((0..STATEFUL_SETS).map(|i| {
+        shortfall(
+            WorkloadKind::StatefulSet,
+            &format!("db-{i}"),
+            &format!("uid-db-{i}"),
+        )
+    }));
+    problems.extend((0..NAMESPACES).map(|i| {
+        let mut problem = crash("unknown", &format!("orphan-{i}"));
+        if let ProblemSubject::Container { namespace, .. } = &mut problem.id.subject {
+            *namespace = format!("ns-{i}");
+        }
+        problem.owner_known = false;
+        problem
+    }));
+
+    let mut engine = AlertEngine::new(config());
+    let started = std::time::Instant::now();
+    for minute in 0..PASSES {
+        observe_unverified(&mut engine, minute, &problems, &unverified);
+    }
+    let elapsed = started.elapsed();
+    eprintln!(
+        "{PASSES} passes over {SECRETS} unverified targets and {} problems: {elapsed:?}",
+        problems.len()
+    );
+    assert!(elapsed < LIMIT, "took {elapsed:?}");
+    assert!(!engine.open(&cluster()).is_empty());
+}
