@@ -1045,7 +1045,10 @@ impl AlertEngine {
         self.fleet.roll(now, &config);
 
         let mut events = Vec::new();
-        let (problems, unverified) = (pass.problems, pass.unverified);
+        let problems = pass.problems;
+        // Built once, so each lookup below is constant time: a cluster can hold thousands of
+        // targets that cannot be verified.
+        let unverified: HashSet<&AlertKey> = pass.unverified.iter().collect();
         let coverage = Coverage::of(cluster, pass, &state.baselined);
         let unchecked = coverage.unchecked.as_slice();
         // A pass that verified no kind says nothing about the cluster being readable. One that
@@ -1067,7 +1070,7 @@ impl AlertEngine {
             state,
             &mut seen,
             &coverage,
-            unverified,
+            &unverified,
             now,
             config.cooldown,
         );
@@ -1127,7 +1130,7 @@ impl AlertEngine {
         }
 
         state.baseline_pending.extend(
-            unverified
+            pass.unverified
                 .iter()
                 .filter(|key| first_checked.contains(&key.kind))
                 .cloned(),
@@ -1202,6 +1205,8 @@ struct Coverage<'a> {
     /// The kinds and namespaces with a problem of unknown owner, which may be any workload's
     /// there.
     unknown_owners: HashSet<(ProblemKind, &'a str)>,
+    /// The alert kinds in [`Self::unknown_owners`].
+    unknown_owner_kinds: HashSet<ProblemKind>,
 }
 
 impl<'a> Coverage<'a> {
@@ -1232,10 +1237,12 @@ impl<'a> Coverage<'a> {
                 _ => unchecked.push(kind),
             }
         }
+        let unknown_owner_kinds = unknown_owners.iter().map(|(kind, _)| *kind).collect();
         Self {
             unchecked,
             partial,
             unknown_owners,
+            unknown_owner_kinds,
         }
     }
 
@@ -1255,7 +1262,7 @@ impl<'a> Coverage<'a> {
     /// Whether `kind` was judged only in part.
     fn partly(&self, kind: ProblemKind) -> bool {
         let kind = alert_kind(kind);
-        self.partial.contains(&kind) || self.unknown_owners.iter().any(|(k, _)| *k == kind)
+        self.partial.contains(&kind) || self.unknown_owner_kinds.contains(&kind)
     }
 }
 
@@ -1289,7 +1296,14 @@ fn update_hold_downs<'a>(
             continue;
         };
         present.insert(&problem.id);
-        let first = *state.first_seen.entry(problem.id.clone()).or_insert(now);
+        // Only a problem seen for the first time is copied.
+        let first = match state.first_seen.get(&problem.id) {
+            Some(first) => *first,
+            None => {
+                state.first_seen.insert(problem.id.clone(), now);
+                now
+            }
+        };
         if now.duration_since(first) >= hold_down {
             continue;
         }
@@ -1352,7 +1366,7 @@ fn update_tracked(
     state: &mut ClusterState,
     seen: &mut HashMap<AlertKey, Seen>,
     coverage: &Coverage<'_>,
-    unverified: &[AlertKey],
+    unverified: &HashSet<&AlertKey>,
     now: Timestamp,
     cooldown: SignedDuration,
 ) -> Vec<(AlertKey, Tracked)> {
