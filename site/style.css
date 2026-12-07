@@ -240,7 +240,7 @@ h3 { margin: 0 0 6px; font-size: 16px; }
 }
 .roadmap li.done::before { background: var(--accent); border-color: var(--accent); }
 .roadmap li.next::before { border-color: var(--accent); }
-.roadmap b { flex: 0 0 48px; font: 600 14px/1.7 var(--mono); color: var(--text); }
+.roadmap b { flex: 0 0 96px; font: 600 14px/1.7 var(--mono); color: var(--text); }
 .roadmap li.done span::after { content: " · done"; color: var(--accent-ink); font-size: 13px; }
 .roadmap li.next span::after { content: " · next"; color: var(--accent-ink); font-size: 13px; }
 
