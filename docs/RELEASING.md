@@ -136,7 +136,7 @@ is selected.
 - [ ] **The command-line binary works.** `/Applications/Flint.app/Contents/MacOS/flint --version` prints
   `flint X.Y.Z`.
 - [ ] Clean up: delete `/Applications/Flint.app`, `~/Library/Application Support/Flint/` (written by the launch from
-  Finder), `$scratch`, and the VM or user account if it was made for this. Do the next section first if you run it.
+  Finder), `$scratch`, and the VM or user account if it was made for this. Do sections 3 and 4 first if you run them.
 
 Record on the release PR: macOS version and chip for each run, the first-launch path used, and any warning text that
 differed from the README. If the steps no longer match what macOS shows, fix the README's
@@ -164,8 +164,8 @@ a notification, which needs the signed `Flint.app`. Check both by hand on the cl
   keep a reachable test cluster watching. macOS asks once whether Flint may send notifications. Allow it, and
   Settings > Alerts shows permission granted.
 - [ ] **Send test notification** in Settings > Alerts shows a notification, and Settings reports it delivered.
-- [ ] Give the watched cluster a new problem (for example a pod that crash-loops). One notification names the cluster,
-  and clicking it opens that cluster and no other.
+- [ ] Select another cluster, then give the watched cluster a new problem (for example a pod that crash-loops). One
+  notification names the watched cluster, and clicking it switches Flint to that cluster and no other.
 - [ ] Turn Flint off in System Settings > Notifications and send a test notification again. Settings > Alerts says the
   system refused it, and does not claim it was delivered.
 

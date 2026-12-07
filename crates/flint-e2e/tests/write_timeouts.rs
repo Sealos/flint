@@ -22,12 +22,15 @@ use core_support::{Core, EDITED, deployments, editable, write_target};
 /// How long one request of a write may take, written out: comparing with the core's own constant
 /// would pass at any value.
 const LIMIT: Duration = Duration::from_secs(30);
+/// How far from [`LIMIT`] giving up may land: the timer starts as the request is sent, a moment
+/// before the server holds it, and a loaded machine schedules late.
+const SLACK: Duration = Duration::from_secs(3);
 const NODE: &str = "worker-1";
 const DEPLOYMENT_PATH: &str = "/apis/apps/v1/namespaces/demo/deployments/edit-me";
 
 /// Runs `review` with the first write `narrow` picks out held on the server, never answered.
-/// Returns what the run reported, once it has checked the run gave up at [`LIMIT`] and not
-/// before.
+/// Returns what the run reported, once it has checked the run gave up at [`LIMIT`] after the
+/// write was held, within [`SLACK`].
 async fn run_unanswered(
     core: &Core,
     server: &FakeApiServer,
@@ -36,16 +39,23 @@ async fn run_unanswered(
 ) -> Result<WriteOutcome, WriteError> {
     let (fault, hold) = Fault::hold();
     server.inject(narrow(fault).times(1));
-    let started = Instant::now();
-    let result = tokio::time::timeout(LIMIT * 2, core.handle.run_write(review.into_intent()))
+    let handle = core.handle.clone();
+    let mut run = tokio::spawn(async move { handle.run_write(review.into_intent()).await });
+    tokio::select! {
+        () = hold.reached() => {}
+        ended = &mut run => panic!("the run ended before its write: {ended:?}"),
+    }
+    // Timed from when the server holds the write: the reads before it are not part of the limit.
+    let held = Instant::now();
+    let result = tokio::time::timeout(LIMIT * 2, &mut run)
         .await
-        .expect("the write is bounded by its timeout");
-    let took = started.elapsed();
-    assert!(took >= LIMIT, "gave up after {took:?}, before the limit");
-    // The write was held, not refused before it: the timeout is the one reported.
-    tokio::time::timeout(Duration::from_millis(1), hold.reached())
-        .await
-        .expect("the write reached the server");
+        .expect("the write is bounded by its timeout")
+        .unwrap();
+    let took = held.elapsed();
+    assert!(
+        took >= LIMIT - SLACK && took <= LIMIT + SLACK,
+        "gave up {took:?} after the write was held, not at {LIMIT:?}"
+    );
     drop(hold);
     result
 }
