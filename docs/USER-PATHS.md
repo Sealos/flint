@@ -870,13 +870,18 @@ Deferred until cluster sets are scheduled (#199).
 - **Given** desktop notifications on (they need `Flint.app`): never chosen, they are on as soon as a cluster is kept watching and Settings > Alerts reads "On (because clusters are watched)"; an explicit On reads "On", and an explicit Off is always respected and reads "Off". The first time they turn on this way, Flint asks the system for permission, and if the system refuses, Settings > Alerts says so instead of claiming alerts work. For all clusters or one.
 - **When** a watched cluster, selected or not, gets a new problem.
 - **Then** one notification names the cluster, and opening the alert opens that cluster and no other.
-- **Snooze for 1, 4 or 24 hours** in the Alerts menu removes that entry from the badge for that long. It stays in the inbox and new problems still notify. **Unsnooze** on a snoozed entry brings it back at once. Both act on that entry alone, never on another cluster's alert.
+- The Alerts menu's inbox says how many alerts are new of how many, then lists one entry per cluster, named with
+  what is new on it (`prod: 2 critical, 1 warning (7 alerts)`), the clusters with critical alerts first. A
+  cluster's submenu shows its newest open alerts under Critical, Warning and "Resolved and other", and **All N
+  alerts** lists every one, acknowledged ones included. Each alert is a submenu of labelled actions: **Open**,
+  **Acknowledge**, **Snooze 1 h**, **Snooze 4 h**, **Snooze 24 h** (or **Unsnooze**) and **Investigate with agent**.
+- **Snooze 1 h, 4 h or 24 h** in the Alerts menu removes that entry from the badge for that long. It stays in the inbox and new problems still notify. **Unsnooze** on a snoozed entry brings it back at once. Both act on that entry alone, never on another cluster's alert.
 - The inbox is kept across restarts, incidents of clusters with alerts off included: up to 20 for each cluster and 100 in
-  the menu. An entry from an earlier run says when it was raised, keeps its acknowledgement and snooze, and shows once
-  its context points at the API server it was raised on; opening it goes to that context only while it still does. A
+  all. Each entry says when it was raised. One from an earlier run says so too, keeps its acknowledgement and
+  snooze, and shows once its context points at the API server it was raised on; opening it goes to that context only while it still does. A
   history file that cannot be read starts the inbox empty and never stops Flint from starting.
 - **Send test notification** in Settings > Alerts (or the command palette, which opens that page) works even with desktop alerts off, and never asks the system for permission: only turning notifications on does. Settings shows the system's answer beside the test button and reports delivery for real alerts separately. The last permission answer and the last real delivery stay shown after alerts are turned off; a refusal is shown once. Clicking a test notification does not bring Flint forward.
-- Tests: e2e (`flint-e2e/tests/app/notifications.rs`).
+- Tests: e2e (`flint-e2e/tests/app/notifications.rs`), ui (`ui/alert_inbox_tests.rs`).
 
 ### UP-159 Keep watching with no window open
 - **Given** at least one cluster kept watching (UP-123), background sign-in included.
