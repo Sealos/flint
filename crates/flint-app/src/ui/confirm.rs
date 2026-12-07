@@ -1890,6 +1890,7 @@ mod tests {
         let window = window(cx);
         let mark = |cluster: &str, tag, protection| ClusterMark {
             cluster: cluster.into(),
+            shown: cluster.into(),
             tag,
             protection,
             writes_paused: false,

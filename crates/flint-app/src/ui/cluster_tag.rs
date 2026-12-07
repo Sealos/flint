@@ -59,7 +59,10 @@ pub fn tag_strip(tag: ClusterTag, theme: &Theme) -> impl IntoElement {
 /// Flint may change it now. For display only: the core's gate decides, whatever this says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterMark {
+    /// The context.
     pub cluster: String,
+    /// The cluster as the plan and the sidebar name it ([`flint_core::display::ClusterNames::exact`]).
+    pub shown: String,
     pub tag: Option<ClusterTag>,
     pub protection: Protection,
     /// The core refuses writes on the cluster's definition until it can confirm it.
@@ -72,6 +75,7 @@ impl ClusterMark {
         match model.clusters.iter().find(|c| c.info.name == cluster) {
             Some(summary) => Self {
                 cluster: cluster.to_owned(),
+                shown: model.names().exact(cluster),
                 tag: model.cluster_tag(summary),
                 protection: model.protection(summary),
                 writes_paused: model.writes_paused(summary),
@@ -84,6 +88,7 @@ impl ClusterMark {
     pub fn unknown(cluster: &str) -> Self {
         Self {
             cluster: cluster.to_owned(),
+            shown: flint_core::display::single_line(cluster),
             tag: None,
             protection: Protection::Protected,
             writes_paused: false,
@@ -125,12 +130,23 @@ impl ClusterMark {
             Protection::Unlocked => "unlocked until Flint quits",
             Protection::Trusted => "trusted",
         };
-        format!(
-            "{}: {tag}, {access}",
-            flint_core::display::single_line(&self.cluster)
-        )
+        format!("{}: {tag}, {access}", self.shown)
+    }
+
+    /// The mark's tooltip: its label, and the whole context when the name on show is another.
+    fn tooltip_text(&self) -> String {
+        let context = flint_core::display::single_line(&self.cluster);
+        if self.shown == context {
+            self.label()
+        } else {
+            format!("{}. Context: {context}", self.label())
+        }
     }
 }
+
+/// The most characters of a name a mark shows. Cut in the middle, so both ends stay: two
+/// contexts that share a prefix still read apart.
+const MARK_NAME_CHARS: usize = 32;
 
 /// The marks of the clusters a write confirmation is about, one each, wrapping as they need.
 /// Each names its cluster: a fleet dialog may name it nowhere else.
@@ -147,14 +163,19 @@ pub fn marks_row(marks: &[ClusterMark], theme: &Theme) -> impl IntoElement + use
             marks
                 .iter()
                 .enumerate()
-                .map(|(i, mark)| mark_chip(i, mark, theme)),
+                .map(|(i, mark)| mark_chip(("confirm-cluster-mark", i).into(), mark, true, theme)),
         )
         .test_support()
 }
 
-/// One cluster's mark. A long name is cut to fit, never the tag or the access after it; the
-/// label keeps it whole.
-fn mark_chip(i: usize, mark: &ClusterMark, theme: &Theme) -> impl IntoElement {
+/// One cluster's mark, `named` unless a row beside it names the cluster. A long name is cut in
+/// the middle, never the tag or the access after it; the label and tooltip keep it whole.
+pub(in crate::ui) fn mark_chip(
+    id: ElementId,
+    mark: &ClusterMark,
+    named: bool,
+    theme: &Theme,
+) -> impl IntoElement + use<> {
     let access_color = match mark.protection {
         _ if mark.writes_paused => theme.foreground,
         Protection::Protected => theme.foreground,
@@ -162,21 +183,30 @@ fn mark_chip(i: usize, mark: &ClusterMark, theme: &Theme) -> impl IntoElement {
         Protection::Local | Protection::Trusted => theme.muted_foreground,
     };
     h_flex()
-        .id(("confirm-cluster-mark", i))
+        .id(id)
         .min_w_0()
         .max_w_full()
         .gap_1()
         .items_center()
         .role(Role::Label)
         .aria_label(mark.label())
-        .child(
-            div()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(flint_core::display::single_line(&mark.cluster)),
-        )
+        .tooltip({
+            let tip = SharedString::from(mark.tooltip_text());
+            move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+        })
+        .when(named, |el| {
+            el.child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(flint_core::display::middle_truncate(
+                        &mark.shown,
+                        MARK_NAME_CHARS,
+                    )),
+            )
+        })
         .when_some(mark.tag, |el, tag| {
             el.child(
                 div()
@@ -348,6 +378,7 @@ mod tests {
 
         let mark = |tag, protection, writes_paused| ClusterMark {
             cluster: "prod".into(),
+            shown: "prod".into(),
             tag,
             protection,
             writes_paused,
@@ -377,6 +408,16 @@ mod tests {
         for (mark, label) in cases {
             assert_eq!(mark.label(), label);
         }
+        // A custom name is what the mark shows; its tooltip still says the context.
+        let named = ClusterMark {
+            shown: "Production".into(),
+            ..mark(None, Protection::Trusted, false)
+        };
+        assert_eq!(named.label(), "Production: no colour tag, trusted");
+        assert_eq!(
+            named.tooltip_text(),
+            "Production: no colour tag, trusted. Context: prod"
+        );
         // A context Flint no longer knows is shown as the gate treats it: protected.
         assert_eq!(
             ClusterMark::unknown("gone").label(),
@@ -401,11 +442,12 @@ mod tests {
             let theme = cx.theme().clone();
             let mark = ClusterMark {
                 cluster: "prod".into(),
+                shown: "prod".into(),
                 tag: Some(ClusterTag::Red),
                 protection: Protection::Protected,
                 writes_paused: false,
             };
-            let node = node_of(mark_chip(0, &mark, &theme)).expect("a node");
+            let node = node_of(mark_chip("mark".into(), &mark, true, &theme)).expect("a node");
             assert_eq!(node.role(), Role::Label);
             assert_eq!(
                 node.label(),
