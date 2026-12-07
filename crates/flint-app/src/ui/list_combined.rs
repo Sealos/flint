@@ -432,8 +432,23 @@ impl CombinedResourceList {
         self.selected_gone = false;
         if self.selected.take().is_some() {
             self.selection_before = Some(before);
+            self.selection_moved(cx);
             cx.emit(CombinedListEvent::Selected(None));
             cx.notify();
+        }
+    }
+
+    /// The old-revision filter keeps the selected row: once the selection moves, an old
+    /// revision it kept is hidden again.
+    fn selection_moved(&mut self, cx: &mut Context<Self>) {
+        let hides_old = !self.show_old_revisions
+            && self
+                .latest
+                .kind
+                .as_ref()
+                .is_some_and(|kind| kind.as_str() == list_model::OLD_REVISION_KIND);
+        if hides_old {
+            self.recompute(cx);
         }
     }
 
@@ -994,6 +1009,7 @@ impl CombinedResourceList {
             self.selection_before = Some(before);
             self.selected = Some(id.clone());
             self.selected_gone = false;
+            self.selection_moved(cx);
             cx.emit(CombinedListEvent::Selected(Some(id)));
         }
         cx.notify();
@@ -1643,7 +1659,7 @@ impl CombinedResourceList {
 
     /// Whether the toolbar offers to show or hide old revisions: on a ReplicaSets list, with some
     /// hidden or shown at the user's ask.
-    fn has_old_revisions_toggle(&self) -> bool {
+    pub(in super::super) fn has_old_revisions_toggle(&self) -> bool {
         self.shown
             .kind
             .as_ref()

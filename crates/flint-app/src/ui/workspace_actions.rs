@@ -525,6 +525,12 @@ impl Workspace {
                     .as_ref()
                     .is_some_and(|list| list.read(cx).has_problem_filter())
             })
+            .when::<super::super::list::combined::ToggleCombinedOldRevisions>(|ws, cx| {
+                ws.sets
+                    .running
+                    .as_ref()
+                    .is_some_and(|run| run.list.read(cx).has_old_revisions_toggle())
+            })
             .when::<super::super::list::combined::ToggleCombinedProblems>(|ws, cx| {
                 ws.sets
                     .running
@@ -580,7 +586,7 @@ impl Workspace {
             .add::<OpenContainerLogs>(
                 |ws, cx| {
                     ws.sessions_open_here(cx)
-                        && detail(ws, cx).is_some_and(|d| !d.log_containers().is_empty())
+                        && detail(ws, cx).is_some_and(|d| !d.container_log_choices().is_empty())
                 },
                 |ws, a, cx| match detail(ws, cx) {
                     Some(d) => d
@@ -1063,7 +1069,7 @@ impl Workspace {
             }
             ArgKind::Container => choices(
                 detail(self, cx)
-                    .map(|d| d.log_containers())
+                    .map(|d| d.container_log_choices())
                     .unwrap_or_default()
                     .iter()
                     .map(|c| Choice {
