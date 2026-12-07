@@ -200,6 +200,9 @@ pub struct NavPanel {
     set: Option<SetKinds>,
     error: Option<String>,
     collapsed: HashMap<ClusterId, Collapsed>,
+    /// Per cluster, those it has shared a set with: a set keeps every member's sections under
+    /// one of their names.
+    set_peers: HashMap<ClusterId, BTreeSet<ClusterId>>,
     states: HashMap<KindId, SyncState>,
     kinds_in_use: UseTracker,
     /// While a set is open: what each member's watches say, by member.
@@ -258,6 +261,7 @@ impl NavPanel {
             set: None,
             error: None,
             collapsed: HashMap::new(),
+            set_peers: HashMap::new(),
             states: HashMap::new(),
             kinds_in_use: UseTracker::default(),
             member_use: HashMap::new(),
@@ -337,38 +341,53 @@ impl NavPanel {
             .retain(|cluster, _| listed(cluster) || shown.as_ref() == Some(cluster));
         self.expanded_more
             .retain(|cluster, _| listed(cluster) || shown.as_ref() == Some(cluster));
+        self.set_peers.retain(|cluster, peers| {
+            peers.retain(|peer| listed(peer));
+            listed(cluster) || shown.as_ref() == Some(cluster)
+        });
     }
 
-    /// Forgets the toggles of sections that are gone (a CRD group uninstalled), going by what
-    /// is `known` of every listed cluster. A cluster's toggles are pruned only once its own
-    /// discovery arrived whole: nothing goes while it is loading, failed or partial. A section
-    /// another cluster still serves, or could not vouch for, stays, since a set keeps every
-    /// member's sections under one name; for the same reason nothing goes while a set is open.
-    pub(in crate::ui) fn retain_sections(&mut self, known: &HashMap<&str, &Discovered>) {
+    /// Forgets the toggles of sections that are gone (a CRD group uninstalled). A cluster's
+    /// toggles are pruned only once its discovery arrived whole: nothing goes while it is
+    /// loading, failed or partial. A cluster that shared a set may hold another member's
+    /// sections, so its peers are asked too: a section one of them serves, or could not vouch
+    /// for, stays, and nothing goes while a peer has no discovery or a set is open.
+    pub(in crate::ui) fn retain_sections<'a>(
+        &mut self,
+        discovered: impl Fn(&str) -> Option<&'a Discovered>,
+    ) {
         if self.set.is_some() {
             return;
         }
-        // An API group's section is titled by the group's name.
-        let may_serve = |found: &Discovered, title: &str| {
-            found.discovery.as_ref().is_some_and(|d| {
-                d.navigation.sections.iter().any(|s| s.title == title)
-                    || d.incomplete_groups.iter().any(|group| group == title)
-            })
-        };
         for (cluster, collapsed) in &mut self.collapsed {
-            let Some(own) = known.get(cluster.as_str()) else {
+            let Some(own) = discovered(cluster) else {
                 continue;
             };
-            let whole = own.error.is_none()
-                && own
-                    .discovery
-                    .as_ref()
-                    .is_some_and(|d| d.incomplete_groups.is_empty());
-            if whole {
-                collapsed.0.retain(|title, _| {
-                    may_serve(own, title) || known.values().any(|other| may_serve(other, title))
-                });
+            let Some(found) = &own.discovery else {
+                continue;
+            };
+            if own.error.is_some() || !found.incomplete_groups.is_empty() {
+                continue;
             }
+            let peers: Option<Vec<_>> = self
+                .set_peers
+                .get(cluster)
+                .into_iter()
+                .flatten()
+                .map(|peer| discovered(peer)?.discovery.as_ref())
+                .collect();
+            let Some(peers) = peers else {
+                continue;
+            };
+            // An API group's section is titled by the group's name.
+            collapsed.0.retain(|title, _| {
+                std::iter::once(found)
+                    .chain(peers.iter().copied())
+                    .any(|d| {
+                        d.navigation.sections.iter().any(|s| s.title == *title)
+                            || d.incomplete_groups.contains(title)
+                    })
+            });
         }
     }
 
@@ -422,6 +441,12 @@ impl NavPanel {
             }
             (Some(members), Some(set)) if set.built_from(&members) => {}
             (Some(members), _) => {
+                let names: BTreeSet<ClusterId> =
+                    members.iter().map(|m| m.cluster.clone()).collect();
+                for name in &names {
+                    let peers = self.set_peers.entry(name.clone()).or_default();
+                    peers.extend(names.iter().cloned());
+                }
                 let first = self.set.is_none();
                 self.set = Some(SetKinds::new(members));
                 if first {

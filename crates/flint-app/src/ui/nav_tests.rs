@@ -549,9 +549,60 @@ async fn stale_section_prefs_go_with_their_api_group(cx: &mut TestAppContext) {
     assert_eq!(collapsed(cx, &t, "Network"), Some(false));
 }
 
-// A set keeps its members' sections under one name, so a section another cluster serves stays.
+/// Opens a set of `kind-alpha` and `kind-beta` in the navigation, and closes it again.
+fn share_a_set(cx: &mut TestAppContext, t: &TestWorkspace) {
+    use crate::ui::set_kinds::MemberKinds;
+    let member = |name: &str| MemberKinds {
+        cluster: name.into(),
+        shown: name.into(),
+        discovery: Some(Arc::new(discovery(standard_sections()))),
+        complete: true,
+        signed_out: false,
+        invalid: false,
+    };
+    nav(cx, t).update(cx, |nav, cx| {
+        nav.set_cluster_set(
+            Some(vec![member("kind-alpha"), member("kind-beta")]),
+            None,
+            cx,
+        );
+        nav.set_cluster_set(None, None, cx);
+    });
+}
+
+// A set keeps its members' sections under one name, so a section a peer may serve stays: also
+// while the peer has no discovery (its connection started over) or could not tell.
 #[gpui_kit::test]
-async fn a_section_another_cluster_serves_is_remembered(cx: &mut TestAppContext) {
+async fn a_set_peers_sections_are_remembered(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    toggled_sections(cx, &t).await;
+    share_a_set(cx, &t);
+    let both = ["Network", "example.com"];
+
+    discover(cx, &t, "kind-alpha", Some(without_widgets()), None);
+    assert_eq!(sections_of_alpha(cx, &t), both, "no discovery of the peer");
+    discover(
+        cx,
+        &t,
+        "kind-beta",
+        Some(discovery(standard_sections())),
+        None,
+    );
+    assert_eq!(sections_of_alpha(cx, &t), both, "the peer serves it");
+    discover(cx, &t, "kind-beta", None, Some("discovery failed"));
+    assert_eq!(sections_of_alpha(cx, &t), both, "the peer failed");
+    let mut partial = without_widgets();
+    partial.incomplete_groups = vec!["example.com".into()];
+    discover(cx, &t, "kind-beta", Some(partial), None);
+    assert_eq!(sections_of_alpha(cx, &t), both, "the peer could not tell");
+    discover(cx, &t, "kind-beta", Some(without_widgets()), None);
+    assert_eq!(sections_of_alpha(cx, &t), ["Network"]);
+}
+
+// Clusters that never shared a set keep their toggles apart.
+#[gpui_kit::test]
+async fn another_clusters_sections_do_not_keep_a_toggle(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     toggled_sections(cx, &t).await;
@@ -562,18 +613,7 @@ async fn a_section_another_cluster_serves_is_remembered(cx: &mut TestAppContext)
         Some(discovery(standard_sections())),
         None,
     );
-
     discover(cx, &t, "kind-alpha", Some(without_widgets()), None);
-    assert_eq!(sections_of_alpha(cx, &t), ["Network", "example.com"]);
-    let mut partial = without_widgets();
-    partial.incomplete_groups = vec!["example.com".into()];
-    discover(cx, &t, "kind-beta", Some(partial), None);
-    assert_eq!(
-        sections_of_alpha(cx, &t),
-        ["Network", "example.com"],
-        "the other cluster could not tell"
-    );
-    discover(cx, &t, "kind-beta", Some(without_widgets()), None);
     assert_eq!(sections_of_alpha(cx, &t), ["Network"]);
 }
 

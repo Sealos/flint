@@ -12,10 +12,9 @@
 //! [`SCROLLBACK_BYTES`] (32 MiB) of cells. A line's cost grows with the width, so a terminal wider
 //! than about 139 columns keeps fewer lines (about 5,600 at 250 columns). Resizing applies the
 //! limit of the new width (after wrapped lines have joined, when widening), and lines dropped by
-//! it do not come back. Resized rows are rebuilt to their width, on leaving the alternate screen
-//! if the resize happened there. The budget counts the cells in use, so the memory held can be
-//! somewhat more: some cells allocate besides (combining marks, hyperlinks), and the grid may
-//! keep up to 1,000 spare rows.
+//! it do not come back. Resized rows are rebuilt to their width, behind the alternate screen too.
+//! The budget counts the cells in use, so the memory held can be somewhat more: some cells
+//! allocate besides (combining marks, hyperlinks), and the grid may keep up to 1,000 spare rows.
 //!
 //! Colors are left as the terminal reports them ([`Color`]): named and indexed colors are mapped
 //! to the theme by the front end, except where the remote program redefined them (OSC 4), which
@@ -24,7 +23,7 @@
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener};
-use alacritty_terminal::grid::{Dimensions, Row, Scroll};
+use alacritty_terminal::grid::{Dimensions, Grid, Row, Scroll};
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Cell as GridCell;
@@ -53,6 +52,19 @@ fn config(cols: u16) -> Config {
         // A remote program must not read the user's clipboard, nor fill it unasked.
         osc52: Osc52::Disabled,
         ..Config::default()
+    }
+}
+
+/// Rebuilds every row of `grid` to its width: a resize grows a row's buffer by doubling it and
+/// keeps it whole when narrowing, which could hold twice the scrollback budget.
+fn compact(grid: &mut Grid<GridCell>) {
+    // The spare rows, which cannot be reached to rebuild them.
+    grid.truncate();
+    for line in -(grid.history_size() as i32)..grid.screen_lines() as i32 {
+        let row = &mut grid[Line(line)];
+        let cells = row[..].to_vec();
+        let occupied = cells.len();
+        *row = Row::from_vec(cells, occupied);
     }
 }
 
@@ -469,8 +481,6 @@ pub struct TerminalModel {
     size: TerminalSize,
     title: Option<String>,
     bells: u64,
-    /// The width changed and [`Self::compact_rows`] has not run since.
-    compact_due: bool,
 }
 
 impl TerminalModel {
@@ -485,7 +495,6 @@ impl TerminalModel {
             size,
             title: None,
             bells: 0,
-            compact_due: false,
         }
     }
 
@@ -505,7 +514,6 @@ impl TerminalModel {
         let parser = &mut self.parser;
         self.osc_limiter
             .filter(bytes, |run| parser.advance(&mut term, run));
-        self.compact_rows();
         self.take_events()
     }
 
@@ -523,7 +531,6 @@ impl TerminalModel {
             return Vec::new();
         }
         self.parser.stop_sync(&mut MarkLimitedTerm(&mut self.term));
-        self.compact_rows();
         self.take_events()
     }
 
@@ -549,7 +556,7 @@ impl TerminalModel {
         let size = size.normalized();
         if size != self.size {
             let (old, new) = (history_limit(self.size.cols), history_limit(size.cols));
-            self.compact_due |= size.cols != self.size.cols;
+            let width_changed = size.cols != self.size.cols;
             self.size = size;
             // A narrower grid needs the room before it is rewrapped, for the lines that adds. A
             // wider one joins lines first, so only what still does not fit is dropped.
@@ -560,7 +567,9 @@ impl TerminalModel {
             if new < old {
                 self.apply_history_limit();
             }
-            self.compact_rows();
+            if width_changed {
+                self.compact_history();
+            }
         }
     }
 
@@ -571,23 +580,19 @@ impl TerminalModel {
         self.take_events();
     }
 
-    /// Rebuilds the rows after a width change: the grid grows a row's buffer by doubling it and
-    /// keeps it whole when narrowing, which could hold twice the scrollback budget. Waits while
-    /// the alternate screen is shown, when the history is out of reach.
-    fn compact_rows(&mut self) {
-        if !self.compact_due || self.term.mode().contains(TermMode::ALT_SCREEN) {
+    /// [`compact`]s the primary screen, which holds the history.
+    fn compact_history(&mut self) {
+        if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            compact(self.term.grid_mut());
             return;
         }
-        self.compact_due = false;
-        let grid = self.term.grid_mut();
-        // The spare rows, which are out of reach too.
-        grid.truncate();
-        for line in -(grid.history_size() as i32)..grid.screen_lines() as i32 {
-            let row = &mut grid[Line(line)];
-            let cells = row[..].to_vec();
-            let occupied = cells.len();
-            *row = Row::from_vec(cells, occupied);
-        }
+        // The terminal hands out the primary screen only by switching to it, and switching back
+        // clears the alternate one, which is therefore put back whole.
+        let alternate = self.term.grid().clone();
+        self.term.swap_alt();
+        compact(self.term.grid_mut());
+        self.term.swap_alt();
+        *self.term.grid_mut() = alternate;
     }
 
     /// How many lines the view is scrolled up into the history.
@@ -805,7 +810,12 @@ mod tests {
         term.advance(b"one\r\ntwo\r\nthree\r\nfour");
         term.resize(TerminalSize::new(100, 3));
         term.advance(b"\x1b[?1049h");
+        term.advance(b"\x1b[Hpager\r\nrow");
         term.resize(TerminalSize::new(60, 3));
+        // The alternate screen is as the program left it, cursor and all.
+        term.advance(b"!");
+        assert_eq!(term.snapshot().text(), "pager\nrow!\n");
+        assert!(term.mode().contains(TermMode::ALT_SCREEN));
         term.advance(b"\x1b[?1049l");
         term.advance(b"\r\nfive");
         assert_eq!(term.snapshot().text(), "three\nfour\nfive");
