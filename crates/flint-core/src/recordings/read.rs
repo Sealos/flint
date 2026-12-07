@@ -535,22 +535,35 @@ mod tests {
     #[test]
     fn a_reader_reads_an_older_store_and_refuses_a_newer_one() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(dir.path(), Retention::default()).unwrap();
-        let id = running(&mut store);
-        drop(store);
         let path = dir.path().join(super::super::DATABASE_FILE);
-        let set = |version: i64| {
-            let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "user_version", version).unwrap();
-        };
-        set(1);
+        {
+            // As a version-1 build made it: no owner column.
+            let mut conn = Connection::open(&path).unwrap();
+            schema::ensure_up_to(&mut conn, 1).unwrap();
+            assert!(conn.prepare("SELECT owner FROM recordings").is_err());
+            conn.execute_batch(
+                "INSERT INTO clusters (id, identity, context, enabled)
+                     VALUES (1, zeroblob(32), 'dev', 1);
+                 INSERT INTO recordings (cluster_id, namespace, target_kind, target, started_ms)
+                     VALUES (1, 'shop', 'pod', 'p', 5);",
+            )
+            .unwrap();
+        }
         let reader = Reader::open(dir.path()).unwrap().expect("a store");
         let Answer::List(listed) = reader.query(Query::List).unwrap() else {
             panic!("the recordings");
         };
-        assert_eq!(listed[0].id, id);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].target, RecordingTarget::Pod { name: "p".into() });
+        assert_eq!(
+            (listed[0].context.as_str(), listed[0].started_ms),
+            ("dev", 5)
+        );
         drop(reader);
-        set(schema::VERSION + 1);
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", schema::VERSION + 1)
+            .unwrap();
+        drop(conn);
         assert!(matches!(
             Reader::open(dir.path()),
             Err(RecordingError::UnknownSchema(_))

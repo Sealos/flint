@@ -102,6 +102,12 @@ pub(super) fn ensure(conn: &mut Connection) -> Result<(), RecordingError> {
     migrate(conn, MIGRATIONS)
 }
 
+/// A database as a build of schema `version` left it: its first `version` steps only.
+#[cfg(test)]
+pub(super) fn ensure_up_to(conn: &mut Connection, version: usize) -> Result<(), RecordingError> {
+    migrate(conn, &MIGRATIONS[..version])
+}
+
 fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<(), RecordingError> {
     let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;

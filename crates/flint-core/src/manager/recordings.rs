@@ -28,7 +28,7 @@ use crate::keep_watching::KeepWatching;
 use crate::keyfile::{DigestKey, load_or_make_key};
 use crate::logs::{
     self, KubeLogSource, KubePodSource, LineSource, LogError, LogOptions, LogSince, LogSubject,
-    LogTarget, PodSet, SessionConfig, WorkloadKind, WorkloadTarget,
+    LogTarget, PodSet, SessionConfig, SessionRead, WorkloadKind, WorkloadTarget,
 };
 use crate::recheck::{ContextPin, Pinned};
 use crate::recordings::capture::{self, Capture, Clients, Logs, Unavailable, Watched};
@@ -744,42 +744,39 @@ async fn containers_of(client: Client, target: &LogTarget) -> Result<Vec<String>
 }
 
 /// What a recording reads.
-struct Reading {
+pub(super) struct Reading {
     /// Logs written since then, as far as the cluster still keeps them.
-    since: Timestamp,
+    pub since: Timestamp,
     /// Most pods read, with their events and usage.
-    max_pods: usize,
+    pub max_pods: usize,
     /// Containers whose previous, failed instance's logs are read once as well.
-    previous: Vec<Culprit>,
+    pub previous: Vec<Culprit>,
 }
 
-/// The log feeds of a recording of `subject`: one for a workload or selector, one per container
-/// for a pod, and one per previous instance `reading` asks for, read once.
-fn feeds(
+/// One log feed a recording opens.
+#[derive(Debug)]
+pub(super) struct FeedPlan {
+    pub subject: LogSubject,
+    pub read: SessionRead,
+    /// The stream of lines without one of their own (a single container's).
+    pub untagged: LineSource,
+    /// For a failed instance's log: the pod and container, whose read failing is marked.
+    pub earlier: Option<(String, String)>,
+}
+
+/// The feeds of a recording of `subject` as `reading` says: one for a workload or selector, one
+/// per container of a pod, all from `reading.since` on and following; and one per culprit,
+/// reading its failed (previous) instance once, pinned to the pod's uid when known so a pod
+/// replaced under the same name is refused rather than read.
+pub(super) fn feed_plans(
     subject: &LogSubject,
     containers: &[String],
-    clients: &Clients,
-    routes: &watch::Receiver<u64>,
     reading: &Reading,
-) -> Vec<Logs> {
-    let (since, max_pods) = (reading.since, reading.max_pods);
-    let lookup: logs::ClientLookup = {
-        let clients = clients.clone();
-        Arc::new(move || {
-            clients()
-                .map(|client| {
-                    client.map_err(|reason| match reason {
-                        Unavailable::Ended => LogError::cluster("the recorded cluster changed"),
-                        _ => LogError::retry("the recorded cluster is not connected"),
-                    })
-                })
-                .boxed()
-        })
-    };
+) -> Vec<FeedPlan> {
     let read = LogOptions {
         follow: true,
         tail_lines: None,
-        since: Some(LogSince::Time(since)),
+        since: Some(LogSince::Time(reading.since)),
         previous: false,
     };
     // The instance that crashed or was killed has usually restarted by now: what led up to it
@@ -793,52 +790,90 @@ fn feeds(
         LogSubject::Pod(target) => target.namespace.clone(),
         LogSubject::Workload(target) => target.namespace.clone(),
     };
-    let previous = reading.previous.iter().map(|culprit| {
-        let target = LogTarget {
-            namespace: namespace.clone(),
-            pod: culprit.pod.clone(),
-            container: Some(culprit.container.clone()),
-        };
-        let untagged = LineSource::new(&culprit.pod, &culprit.container);
-        (target.into(), earlier.clone(), untagged)
-    });
-    let subjects: Vec<(LogSubject, LogOptions, LineSource)> = match subject {
+    let mut plans: Vec<FeedPlan> = match subject {
         LogSubject::Pod(target) => containers
             .iter()
-            .map(|container| {
-                let target = LogTarget {
+            .map(|container| FeedPlan {
+                subject: LogTarget {
                     container: Some(container.clone()),
                     ..target.clone()
-                };
-                let untagged = LineSource::new(&target.pod, container);
-                (target.into(), read.clone(), untagged)
+                }
+                .into(),
+                read: read.clone().into(),
+                untagged: LineSource::new(&target.pod, container),
+                earlier: None,
             })
-            .chain(previous)
             .collect(),
-        LogSubject::Workload(_) => {
-            std::iter::once((subject.clone(), read.clone(), LineSource::new("", "")))
-                .chain(previous)
-                .collect()
-        }
+        LogSubject::Workload(_) => vec![FeedPlan {
+            subject: subject.clone(),
+            read: read.clone().into(),
+            untagged: LineSource::new("", ""),
+            earlier: None,
+        }],
     };
-    let bytes = (BUFFER_BYTES / subjects.len().max(1)).max(1024 * 1024);
+    plans.extend(reading.previous.iter().map(|culprit| {
+        let read = SessionRead::from(earlier.clone());
+        if let Some(uid) = &culprit.pod_uid {
+            let _ = read.pod_pin.set(Some(uid.clone()));
+        }
+        FeedPlan {
+            subject: LogTarget {
+                namespace: namespace.clone(),
+                pod: culprit.pod.clone(),
+                container: Some(culprit.container.clone()),
+            }
+            .into(),
+            read,
+            untagged: LineSource::new(&culprit.pod, &culprit.container),
+            earlier: Some((culprit.pod.clone(), culprit.container.clone())),
+        }
+    }));
+    plans
+}
+
+/// The log feeds of a recording of `subject`, as [`feed_plans`] lays them out.
+fn feeds(
+    subject: &LogSubject,
+    containers: &[String],
+    clients: &Clients,
+    routes: &watch::Receiver<u64>,
+    reading: &Reading,
+) -> Vec<Logs> {
+    let lookup: logs::ClientLookup = {
+        let clients = clients.clone();
+        Arc::new(move || {
+            clients()
+                .map(|client| {
+                    client.map_err(|reason| match reason {
+                        Unavailable::Ended => LogError::cluster("the recorded cluster changed"),
+                        _ => LogError::retry("the recorded cluster is not connected"),
+                    })
+                })
+                .boxed()
+        })
+    };
+    let plans = feed_plans(subject, containers, reading);
+    let bytes = (BUFFER_BYTES / plans.len().max(1)).max(1024 * 1024);
     let config = SessionConfig {
-        max_pods,
+        max_pods: reading.max_pods,
         ..SessionConfig::new(BUFFER_LINES, bytes)
     };
-    subjects
+    plans
         .into_iter()
-        .map(|(subject, options, untagged)| {
+        .map(|plan| {
             let feed = logs::feed(
-                subject,
-                options.into(),
+                plan.subject,
+                plan.read,
                 &config,
                 Arc::new(KubeLogSource::new(lookup.clone())),
                 Arc::new(KubePodSource::new(lookup.clone())),
                 routes.clone(),
                 tokio::sync::mpsc::unbounded_channel().1,
             );
-            Logs::new(feed, &config, untagged)
+            match plan.earlier {
+                Some(read) => Logs::earlier(feed, &config, read),
+                None => Logs::new(feed, &config, plan.untagged),
+            }
         })
         .collect()
 }

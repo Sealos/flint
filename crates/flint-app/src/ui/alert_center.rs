@@ -2514,10 +2514,18 @@ pub(in crate::ui) fn install_full(
         // does `alert_switch` refuse it with `NO_WINDOW` (#1099).
         super::background::show_window(cx);
         // A recording started on trouble: its notification opens that recording, not an alert.
+        // Never silently: what keeps it from opening is said as an alert that can't open is.
         if let Some(id) = response.tag.strip_prefix(RECORDING_TAG_PREFIX) {
-            if let Ok(id) = id.parse::<i64>() {
-                cx.defer(move |cx| open_recording(flint_core::recordings::RecordingId(id), cx));
-            }
+            let id = id.parse::<i64>().map(flint_core::recordings::RecordingId);
+            let center = center.clone();
+            cx.defer(move |cx| {
+                let opened = id
+                    .map_err(|_| RECORDING_NOT_NAMED)
+                    .and_then(|id| open_recording(id, cx));
+                if let Err(why) = opened {
+                    center.update(cx, |center, cx| center.refuse(why.to_owned(), cx));
+                }
+            });
             return;
         }
         if response.tag != super::background::NOTICE_TAG {
@@ -2529,8 +2537,11 @@ pub(in crate::ui) fn install_full(
 /// Opens recording `id` on the Recordings screen of the first window holding a workspace. Sent to
 /// the workspace itself, not as an action: the window may not be active yet, having just been
 /// brought up, and focus may be in a dialog such as Settings, where no Recordings action is
-/// bound. A dialog left open stays open over it.
-fn open_recording(id: flint_core::recordings::RecordingId, cx: &mut App) {
+/// bound. A dialog left open stays open over it. With no such window, says why.
+fn open_recording(
+    id: flint_core::recordings::RecordingId,
+    cx: &mut App,
+) -> Result<(), &'static str> {
     for handle in cx.windows() {
         let opened = handle.update(cx, |_, window, cx| {
             let workspace = super::closing::workspace(window, cx)?;
@@ -2538,10 +2549,18 @@ fn open_recording(id: flint_core::recordings::RecordingId, cx: &mut App) {
             Some(())
         });
         if matches!(opened, Ok(Some(()))) {
-            return;
+            return Ok(());
         }
     }
+    Err(RECORDING_NO_WINDOW)
 }
+
+/// Why a "Recording started" notification opened nothing: no window could show it.
+pub(in crate::ui) const RECORDING_NO_WINDOW: &str = "The recording was not opened: no Flint \
+    window was open to show it. It is listed under Recordings.";
+/// Why a "Recording started" notification opened nothing: it named no recording.
+pub(in crate::ui) const RECORDING_NOT_NAMED: &str = "The recording was not opened: the \
+    notification did not name one. It is listed under Recordings.";
 
 /// The inbox entry of `alert`'s cluster: the context while it still holds the identity that raised
 /// the alert, checked as Open checks it, else that identity apart.

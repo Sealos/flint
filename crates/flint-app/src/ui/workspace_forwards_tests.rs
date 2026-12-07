@@ -2004,3 +2004,50 @@ async fn a_notification_click_with_no_window_to_ask_in_is_refused(cx: &mut TestA
         Some(crate::ui::workspace::forwards::NO_WINDOW)
     );
 }
+
+// covers UP-111: a "Recording started" notification clicked with no window that holds a
+// workspace, or naming no recording, says why it opened nothing.
+#[gpui_kit::test]
+async fn a_recording_notification_that_cant_open_says_why(cx: &mut TestAppContext) {
+    use crate::ui::alert_center::{RECORDING_NO_WINDOW, RECORDING_NOT_NAMED, install_with};
+    use crate::ui::background;
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let model = t.model.clone();
+    cx.update(|cx| install_with(&model, Arc::new(Silent), cx));
+    let error = |cx: &mut TestAppContext| t.model.read_with(cx, |m, _| m.last_error.clone());
+
+    click_notification(
+        cx,
+        &format!("{}x", crate::notifications::RECORDING_TAG_PREFIX),
+    );
+    assert_eq!(error(cx).as_deref(), Some(RECORDING_NOT_NAMED));
+
+    let model = t.model.clone();
+    cx.update(|cx| {
+        background::install(
+            model,
+            Arc::new(Silent),
+            |cx| {
+                cx.open_window(gpui_kit::WindowOptions::default(), |_, cx| {
+                    cx.new(|_| Blank)
+                })
+                .unwrap();
+            },
+            true,
+            cx,
+        );
+    });
+    for window in cx.windows() {
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    }
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+    click_notification(
+        cx,
+        &format!("{}42", crate::notifications::RECORDING_TAG_PREFIX),
+    );
+    assert_eq!(cx.windows().len(), 1, "a window opens first");
+    assert_eq!(error(cx).as_deref(), Some(RECORDING_NO_WINDOW));
+}

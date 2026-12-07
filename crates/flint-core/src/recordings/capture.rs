@@ -19,7 +19,8 @@ use super::{
     RecordingId, SampleRow, Submitted,
 };
 use crate::logs::{
-    Feed, LineId, LineSource, LogLines, PodSetStatus, RESUME_GAP_NOTICE, SessionConfig, Tap,
+    Feed, LineId, LineSource, LogLines, LogState, PodSetStatus, RESUME_GAP_NOTICE, SessionConfig,
+    Tap,
 };
 use crate::metrics::{MetricsError, PodMetrics, fetch_pod_metrics};
 
@@ -99,6 +100,9 @@ pub(crate) struct Logs {
     tap: Tap,
     streams: Streams,
     ended: bool,
+    /// For a read of a failed instance's log, the pod and container read: when the read fails,
+    /// the timeline says those logs are missing.
+    earlier: Option<(String, String)>,
 }
 
 impl Logs {
@@ -110,9 +114,49 @@ impl Logs {
             tap: Tap::new(config),
             streams: Streams::new(untagged),
             ended: false,
+            earlier: None,
         }
     }
+
+    /// [`Self::new`], for a one-time read of `pod`'s `container`'s failed instance: if it can't
+    /// be read, the recording gets a marker saying so.
+    pub(crate) fn earlier(
+        feed: Box<dyn Feed>,
+        config: &SessionConfig,
+        (pod, container): (String, String),
+    ) -> Self {
+        Logs {
+            earlier: Some((pod.clone(), container.clone())),
+            ..Logs::new(feed, config, LineSource::new(&pod, &container))
+        }
+    }
+
+    /// The marker for a failed instance's log that could not be read, once its read ended.
+    fn missing(&self, at_ms: i64) -> Option<EventRow> {
+        let (pod, container) = self.earlier.as_ref()?;
+        let why = match self.tap.state() {
+            LogState::Ended {
+                error: Some(error), ..
+            } => error.clone(),
+            LogState::PodReplaced { .. } => "the pod was replaced".to_owned(),
+            _ => return None,
+        };
+        Some(EventRow {
+            at_ms,
+            kind: EventKind::Warning,
+            reason: EARLIER_LOGS_MISSING.to_owned(),
+            object_kind: "Pod".to_owned(),
+            object_name: pod.clone(),
+            message: format!(
+                "The logs of container {container}'s instance that failed could not be read: {why}"
+            ),
+            count: 1,
+        })
+    }
 }
+
+/// The reason of the marker a recording gets when a failed instance's log could not be read.
+pub(crate) const EARLIER_LOGS_MISSING: &str = "FailedLogsMissing";
 
 /// Lines taken and not yet submitted, with what they weigh.
 #[derive(Default)]
@@ -160,6 +204,8 @@ pub(crate) async fn run(
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     }
     let mut selector_known = false;
+    // Markers of failed instances' logs that could not be read, until the store takes rows.
+    let mut markers: Vec<EventRow> = Vec::new();
     tokio::pin!(stop);
     loop {
         // Stop and the timers come before the logs, so a busy feed never holds a check back.
@@ -182,6 +228,7 @@ pub(crate) async fn run(
                         // Held lines go only once the store takes rows again.
                         if gap.is_none() {
                             batch.lines = held.take();
+                            batch.events.append(&mut markers);
                         }
                         capture.submit(batch);
                     }
@@ -226,7 +273,15 @@ pub(crate) async fn run(
                             check.reset_immediately();
                         }
                     }
+                    let was_ended = log.ended;
                     log.ended = log.tap.state().has_ended();
+                    if log.ended && !was_ended {
+                        markers.extend(log.missing(now_ms()));
+                    }
+                    if gap.is_none() && !markers.is_empty() {
+                        let events = std::mem::take(&mut markers);
+                        capture.submit(Batch { events, ..Batch::default() });
+                    }
                 }
             }
         }

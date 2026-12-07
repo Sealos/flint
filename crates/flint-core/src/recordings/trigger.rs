@@ -75,6 +75,8 @@ pub(crate) enum Followed {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Culprit {
     pub pod: String,
+    /// The pod's uid when the problem had it: a pod replaced under the same name is not read.
+    pub pod_uid: Option<String>,
     pub container: String,
 }
 
@@ -192,13 +194,20 @@ pub(crate) fn troubles_of(
                 }
             }
             Some(trouble) if starts_recording(problem.kind()) => {
-                if let ProblemSubject::Container { pod, container, .. } = &problem.id.subject {
+                if let ProblemSubject::Container {
+                    pod,
+                    pod_uid,
+                    container,
+                    ..
+                } = &problem.id.subject
+                {
                     troubles
                         .culprits
                         .entry(trouble.clone())
                         .or_default()
                         .insert(Culprit {
                             pod: pod.clone(),
+                            pod_uid: pod_uid.clone(),
                             container: container.clone(),
                         });
                 }
@@ -723,6 +732,7 @@ mod tests {
         assert_eq!(decisions.len(), 3);
         let culprit = |pod: &str| Culprit {
             pod: pod.into(),
+            pod_uid: None,
             container: "app".into(),
         };
         assert!(decisions.contains(&Decision::Start {
