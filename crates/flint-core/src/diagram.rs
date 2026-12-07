@@ -18,10 +18,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::problems::{StatusHealth, status_health};
+use crate::problems::{StatusHealth, ready_count, status_health};
 use crate::replicas::{Health, ReplicaFacts};
 use crate::store::{KindSnapshot, RefusalCause, SyncState};
-use crate::table::{Cell, Row};
+use crate::table::{Cell, ColumnRole, Row};
 
 /// A group with more pods than this carries a count instead of every pod.
 pub const POD_GROUP_LIMIT: usize = 50;
@@ -112,8 +112,28 @@ pub enum NodeStatus {
     Unknown,
 }
 
+/// Where a kind's status is read from in its rows.
+#[derive(Debug, Clone, Copy, Default)]
+struct StatusColumns {
+    status: Option<usize>,
+    /// A `ready/total` column, such as a pod's Ready.
+    ready: Option<usize>,
+}
+
+impl StatusColumns {
+    fn of(snapshot: &KindSnapshot) -> Self {
+        StatusColumns {
+            status: snapshot.columns.iter().position(|c| c.is_status()),
+            ready: snapshot
+                .columns
+                .iter()
+                .position(|c| c.role == ColumnRole::Value && c.name.eq_ignore_ascii_case("Ready")),
+        }
+    }
+}
+
 impl NodeStatus {
-    fn of_row(row: &Row, status_column: Option<usize>) -> Self {
+    fn of_row(row: &Row, columns: StatusColumns) -> Self {
         if let Some(facts) = replica_facts(row) {
             return match facts.health() {
                 Health::Red => NodeStatus::Problem,
@@ -122,15 +142,24 @@ impl NodeStatus {
                 Health::Grey => NodeStatus::Idle,
             };
         }
-        match status_column.and_then(|at| row.cells.get(at)) {
-            Some(Cell::Text(text)) => match status_health(text) {
-                StatusHealth::Problem => NodeStatus::Problem,
-                StatusHealth::Waiting => NodeStatus::Waiting,
-                StatusHealth::Healthy => NodeStatus::Healthy,
-                StatusHealth::Finished => NodeStatus::Finished,
-                StatusHealth::Unrecognized => NodeStatus::Unknown,
-            },
-            _ => NodeStatus::Unknown,
+        let text = |at: Option<usize>| match at.and_then(|at| row.cells.get(at)) {
+            Some(Cell::Text(text)) => Some(&**text),
+            _ => None,
+        };
+        let status = match text(columns.status).map(status_health) {
+            Some(StatusHealth::Problem) => NodeStatus::Problem,
+            Some(StatusHealth::Waiting) => NodeStatus::Waiting,
+            Some(StatusHealth::Healthy) => NodeStatus::Healthy,
+            Some(StatusHealth::Finished) => NodeStatus::Finished,
+            Some(StatusHealth::Unrecognized) | None => NodeStatus::Unknown,
+        };
+        // A Running pod with containers not ready is waiting, as the list's Ready cell shows.
+        let short = text(columns.ready)
+            .and_then(ready_count)
+            .is_some_and(|(ready, total)| ready < total);
+        match status {
+            NodeStatus::Healthy | NodeStatus::Unknown if short => NodeStatus::Waiting,
+            other => other,
         }
     }
 }
@@ -147,7 +176,7 @@ fn replica_facts(row: &Row) -> Option<&ReplicaFacts> {
 pub enum LeftOutReason {
     /// The user may not list it in this namespace.
     Denied,
-    /// The cluster does not serve it.
+    /// The cluster does not serve it, or the namespace was not found.
     Unavailable,
     /// Its list is not loaded yet, or nothing watches it.
     NotLoaded,
@@ -254,9 +283,9 @@ pub fn build<'a>(
             left_out.push(LeftOut { kind, reason });
             continue;
         }
-        let status_column = snapshot.columns.iter().position(|c| c.is_status());
+        let columns = StatusColumns::of(snapshot);
         for row in &snapshot.rows[snapshot.namespace_range(namespace)] {
-            objects.push((kind, row, NodeStatus::of_row(row, status_column)));
+            objects.push((kind, row, NodeStatus::of_row(row, columns)));
         }
     }
 
@@ -267,7 +296,6 @@ pub fn build<'a>(
         .map(|(at, (kind, row, _))| ((*kind, &*row.uid), at))
         .collect();
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); objects.len()];
-    // Newest ReplicaSet or Job first, so a rollout shows the new revision on top; pods by name.
     let mut roots = Vec::new();
     for (at, (kind, row, _)) in objects.iter().enumerate() {
         let parent = row.controller_owner.as_ref().and_then(|owner| {
@@ -282,6 +310,7 @@ pub fn build<'a>(
             None => roots.push(at),
         }
     }
+    // Newest ReplicaSet or Job first, so a rollout shows the new revision on top; pods by name.
     for owned in &mut children {
         owned.sort_by(|&a, &b| {
             let (ka, ra, _) = objects[a];
@@ -319,25 +348,32 @@ pub fn build<'a>(
 
 /// Why `snapshot`'s rows cannot be shown for `namespace`, if they cannot.
 fn left_out_reason(snapshot: &KindSnapshot, namespace: &str) -> Option<LeftOutReason> {
-    // A namespace-limited list goes by the namespace's own lane: its overall state can be
-    // loading while this namespace is current.
+    let refused = |cause: Option<RefusalCause>| match cause {
+        Some(RefusalCause::NotFound) => LeftOutReason::Unavailable,
+        _ => LeftOutReason::Denied,
+    };
+    // A namespace-limited list goes by the namespace itself: the list's overall state can be
+    // loading while this namespace is current, and rows held from before an outage stand in
+    // for a lane still on its first list.
     if let Some(limit) = &snapshot.limited_to {
         if limit.denied.iter().any(|n| n == namespace) {
-            return Some(LeftOutReason::Denied);
+            let cause = match &snapshot.state {
+                SyncState::Failed { cause, .. } | SyncState::RetryingRefusal { cause, .. } => {
+                    *cause
+                }
+                _ => None,
+            };
+            return Some(refused(cause));
         }
-        return match limit.revision_of(namespace) {
-            Some(revision) if revision != 0 => None,
-            _ => Some(LeftOutReason::NotLoaded),
-        };
+        let has_rows = !snapshot.namespace_range(namespace).is_empty();
+        // No rows and not current: the lane has not listed yet, or its rows were left out for
+        // columns that differ.
+        return (!has_rows && !limit.is_current(namespace)).then_some(LeftOutReason::NotLoaded);
     }
     match &snapshot.state {
         SyncState::Idle | SyncState::Loading => Some(LeftOutReason::NotLoaded),
         SyncState::Unavailable => Some(LeftOutReason::Unavailable),
-        SyncState::Failed {
-            cause: Some(RefusalCause::NotFound),
-            ..
-        } => Some(LeftOutReason::Unavailable),
-        SyncState::Failed { .. } => Some(LeftOutReason::Denied),
+        SyncState::Failed { cause, .. } => Some(refused(*cause)),
         // A first list being retried has no rows yet; a later reconnect keeps the last ones.
         SyncState::Reconnecting { .. } | SyncState::RetryingRefusal { .. }
             if snapshot.revision == 0 =>

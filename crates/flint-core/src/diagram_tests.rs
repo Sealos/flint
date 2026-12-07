@@ -741,6 +741,172 @@ fn a_first_list_being_retried_is_not_loaded_but_a_reconnect_keeps_rows() {
 }
 
 #[test]
+fn held_rows_of_a_lane_on_its_first_list_are_shown() {
+    // Rows from before an outage, held while this namespace's lane lists again.
+    let mut held = replica_sets(vec![row(
+        "web-1",
+        Some(("apps", "Deployment", "uid-web")),
+        replicas(ReplicaKind::ReplicaSet, 1, 1),
+    )]);
+    held.state = SyncState::Reconnecting { error: None };
+    held.limited_to = Some(Arc::new(NamespaceLimit {
+        listed: vec![NS.into()],
+        revisions: vec![0],
+        current: vec![false],
+        ..Default::default()
+    }));
+    let snapshots = all(vec![
+        deployments(vec![row(
+            "web",
+            None,
+            replicas(ReplicaKind::Deployment, 1, 1),
+        )]),
+        held,
+    ]);
+    let diagram = build(NS, &snapshots);
+    assert_eq!(outline(&diagram), ["Deployment web", "  ReplicaSet web-1"]);
+    assert!(diagram.left_out.is_empty());
+}
+
+#[test]
+fn a_lane_left_out_for_other_columns_is_noted() {
+    // The lane listed (revision 7) but its rows were not merged: its columns differ.
+    let mut lagging = replica_sets(vec![]);
+    lagging.limited_to = Some(Arc::new(NamespaceLimit {
+        listed: vec![NS.into()],
+        revisions: vec![7],
+        current: vec![false],
+        ..Default::default()
+    }));
+    // A current lane with no rows is a namespace with none.
+    let mut empty = jobs(vec![]);
+    empty.limited_to = Some(Arc::new(NamespaceLimit {
+        listed: vec![NS.into()],
+        revisions: vec![3],
+        current: vec![true],
+        ..Default::default()
+    }));
+    let diagram = build(NS, &all(vec![lagging, empty]));
+    assert_eq!(
+        diagram.left_out,
+        [LeftOut {
+            kind: DiagramKind::ReplicaSet,
+            reason: LeftOutReason::NotLoaded,
+        }]
+    );
+}
+
+#[test]
+fn a_namespace_not_found_is_not_blamed_on_permissions() {
+    let mut missing = jobs(vec![]);
+    missing.state = SyncState::Failed {
+        error: "not found".into(),
+        cause: Some(RefusalCause::NotFound),
+    };
+    missing.limited_to = Some(Arc::new(NamespaceLimit {
+        denied: vec![NS.into()],
+        ..Default::default()
+    }));
+    let diagram = build(NS, &all(vec![missing]));
+    assert_eq!(
+        diagram.left_out,
+        [LeftOut {
+            kind: DiagramKind::Job,
+            reason: LeftOutReason::Unavailable,
+        }]
+    );
+}
+
+/// Pods with a Ready column before Status, as the pods Table prints them.
+fn pods_with_ready(rows: &[(&str, &str, &str)], owner: Option<(&str, &str, &str)>) -> KindSnapshot {
+    let rows = rows
+        .iter()
+        .map(|&(name, ready, status)| {
+            let base = row(name, owner, text(status));
+            Arc::new(Row {
+                cells: vec![Cell::Name, Cell::Namespace, text(ready), text(status)].into(),
+                ..(*base).clone()
+            })
+        })
+        .collect();
+    let mut snapshot = pods(rows);
+    snapshot.columns = vec![
+        column("Name", ColumnRole::Name),
+        column("Namespace", ColumnRole::Namespace),
+        column("Ready", ColumnRole::Value),
+        column("Status", ColumnRole::Value),
+    ]
+    .into();
+    snapshot
+}
+
+#[test]
+fn a_running_pod_with_containers_not_ready_is_waiting() {
+    let owner = Some(("apps", "ReplicaSet", "uid-web-1"));
+    let snapshots = all(vec![
+        replica_sets(vec![row(
+            "web-1",
+            None,
+            replicas(ReplicaKind::ReplicaSet, 1, 3),
+        )]),
+        pods_with_ready(
+            &[
+                ("web-1-a", "1/1", "Running"),
+                ("web-1-b", "0/1", "Running"),
+                ("web-1-c", "0/1", "Completed"),
+            ],
+            owner,
+        ),
+    ]);
+    let diagram = build(NS, &snapshots);
+    let statuses: Vec<NodeStatus> = object(&diagram.roots[0])
+        .children
+        .iter()
+        .map(|pod| object(pod).status)
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            NodeStatus::Healthy,
+            NodeStatus::Waiting,
+            NodeStatus::Finished
+        ]
+    );
+
+    // Counted as waiting in a large group too.
+    let mut many: Vec<(String, &str, &str)> = (0..POD_GROUP_LIMIT)
+        .map(|i| (format!("web-1-{i:03}"), "1/1", "Running"))
+        .collect();
+    many.push(("web-1-zzz".into(), "0/2", "Running"));
+    let many: Vec<(&str, &str, &str)> = many.iter().map(|(n, r, s)| (n.as_str(), *r, *s)).collect();
+    let snapshots = all(vec![
+        replica_sets(vec![row(
+            "web-1",
+            None,
+            replicas(ReplicaKind::ReplicaSet, 50, 51),
+        )]),
+        pods_with_ready(&many, owner),
+    ]);
+    let diagram = build(NS, &snapshots);
+    assert_eq!(
+        object(&diagram.roots[0]).children,
+        [Node::Pods(PodCount {
+            total: POD_GROUP_LIMIT + 1,
+            problem: 0,
+            waiting: 1,
+        })]
+    );
+}
+
+#[test]
+fn ready_counts_are_read_from_ready_columns() {
+    assert_eq!(ready_count("1/2"), Some((1, 2)));
+    assert_eq!(ready_count(" 3/3 "), Some((3, 3)));
+    assert_eq!(ready_count("True"), None);
+    assert_eq!(ready_count("1/x"), None);
+}
+
+#[test]
 fn snapshots_of_other_kinds_are_ignored() {
     let snapshots = all(vec![snapshot(
         "services",
