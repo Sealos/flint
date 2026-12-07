@@ -39,6 +39,7 @@ fn event(uid: &str, kind: &str, name: &str, reason: &str) -> serde_json::Value {
 /// Reads the recording until `done` holds. On a timeout, says what the recording held.
 async fn until(
     core: &Core,
+    server: &FakeApiServer,
     id: RecordingId,
     what: &str,
     done: impl Fn(&Contents) -> bool,
@@ -61,14 +62,21 @@ async fn until(
     .await;
     found.unwrap_or_else(|_| {
         panic!(
-            "timed out waiting for {what}; lines {:?}, events {:?}, samples {:?}, gaps {:?}",
+            "timed out waiting for {what}; lines {:?}, events {:?}, samples {:?}, gaps {:?}; \
+             {} open log streams; log requests {:?}",
             texts(&last),
             last.events
                 .iter()
                 .map(|e| (&e.object_kind, &e.object_name))
                 .collect::<Vec<_>>(),
             last.samples,
-            last.gaps
+            last.gaps,
+            server.open_log_streams(),
+            server
+                .log_requests()
+                .iter()
+                .map(|r| format!("{}?{} -> {:?}", r.path, r.query, r.status))
+                .collect::<Vec<_>>()
         )
     })
 }
@@ -106,7 +114,7 @@ async fn a_recording_keeps_a_workloads_logs_events_and_usage() {
     );
     server.append_log(&ContainerLog::new("demo", B), "hello from b\n");
 
-    let contents = until(&core, id, "lines, events and samples", |c| {
+    let contents = until(&core, &server, id, "lines, events and samples", |c| {
         let lines = texts(c);
         lines.contains(&format!("{A}/nginx hello from a"))
             && lines.contains(&format!("{B}/nginx hello from b"))
@@ -202,7 +210,7 @@ async fn a_recording_of_a_pod_keeps_every_container() {
         "two\n",
     );
 
-    until(&core, id, "both containers' lines", |c| {
+    until(&core, &server, id, "both containers' lines", |c| {
         let lines = texts(c);
         lines.contains(&"multi/app one".to_owned())
             && lines.contains(&"multi/sidecar two".to_owned())
