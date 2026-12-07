@@ -279,6 +279,8 @@ pub(super) async fn list_metadata(
             .list_metadata(&params)
             .map_err(|_| HelmError::NotRead)?;
         let body = match deadline {
+            // Past it, nothing more is asked.
+            Some(deadline) if Instant::now() >= deadline => return listed(items, false, true),
             Some(deadline) => {
                 match tokio::time::timeout_at(deadline, fetch(client, request)).await {
                     Ok(body) => body?,

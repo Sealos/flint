@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
 use crate::read::{is_dns1123_label, is_dns1123_subdomain};
@@ -416,14 +417,18 @@ struct Listing {
 }
 
 /// Every release's storage objects, Secrets and ConfigMaps alike. Each driver is listed across
-/// the cluster, or namespace by namespace where that is refused, apart from the other. What is
+/// the cluster, or namespace by namespace where that is refused, apart from the other and at the
+/// same time, so one that does not answer takes none of the other's time. What is
 /// not answered by `deadline` is left out and said ([`Listing::timed_out`]). Fails only when no
 /// Secrets can be read anywhere and no release was found in ConfigMaps, or on a failure other
 /// than a refusal or the deadline.
 async fn listing(client: &kube::Client, deadline: Instant) -> Result<Listing, HelmError> {
-    let mut namespaces = None;
-    let secrets = scan(client, Driver::Secrets, &mut namespaces, deadline).await?;
-    let config_maps = scan(client, Driver::ConfigMaps, &mut namespaces, deadline).await?;
+    let namespaces = OnceCell::new();
+    let (secrets, config_maps) = futures::future::try_join(
+        scan(client, Driver::Secrets, &namespaces, deadline),
+        scan(client, Driver::ConfigMaps, &namespaces, deadline),
+    )
+    .await?;
     if let Err(error) = secrets.readable
         && config_maps.listing.stored.is_empty()
     {
@@ -445,11 +450,11 @@ struct Scan {
 }
 
 /// `driver`'s objects across the cluster, or namespace by namespace when that is refused.
-/// `namespaces` keeps the namespaces to try once listed, for the next driver.
+/// `namespaces` keeps the namespaces to try once listed, for both drivers.
 async fn scan(
     client: &kube::Client,
     driver: Driver,
-    namespaces: &mut Option<(Vec<String>, usize)>,
+    namespaces: &OnceCell<(Vec<String>, usize)>,
     deadline: Instant,
 ) -> Result<Scan, HelmError> {
     match storage::list_stored(client, driver, None, None, Some(deadline)).await {
@@ -463,11 +468,10 @@ async fn scan(
             readable: Ok(()),
         }),
         Err(error) if error == driver.forbidden() => {
-            if namespaces.is_none() {
-                *namespaces = Some(namespaces_to_try(client, deadline).await);
-            }
-            let (names, untried) = namespaces.as_ref().map_or((&[][..], 0), |(n, u)| (n, *u));
-            Ok(namespace_by_namespace(client, driver, names, untried, deadline).await)
+            let (names, untried) = namespaces
+                .get_or_init(|| namespaces_to_try(client, deadline))
+                .await;
+            Ok(namespace_by_namespace(client, driver, names, *untried, deadline).await)
         }
         Err(error) => Err(error),
     }
@@ -509,15 +513,17 @@ async fn namespace_by_namespace(
     untried: usize,
     deadline: Instant,
 ) -> Scan {
-    let results = futures::stream::iter(namespaces.to_vec())
+    // Unordered, so one that does not answer holds back no other; sorted again below.
+    let mut results = futures::stream::iter(namespaces.to_vec())
         .map(|namespace| async move {
             let read =
                 storage::list_stored(client, driver, Some(&namespace), None, Some(deadline)).await;
             (namespace, read)
         })
-        .buffered(CONCURRENT_LISTS)
+        .buffer_unordered(CONCURRENT_LISTS)
         .collect::<Vec<_>>()
         .await;
+    results.sort_by(|a, b| a.0.cmp(&b.0));
     let mut listing = Listing::default();
     let mut read = Vec::new();
     let mut unread = untried;

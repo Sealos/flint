@@ -442,13 +442,17 @@ impl HelmView {
             .map(|(name, namespace)| (name.to_owned(), namespace.to_owned()));
         self.refreshing = false;
         let kept = matches!(self.releases, Load::Ready(_));
-        // A whole list already on screen is not given up for part of one: that read failed.
-        let whole =
-            matches!(&self.releases, Load::Ready(shown) if !shown.is_empty()) && !self.timed_out;
+        // A list read in time is not given up for a shorter part of one: that read failed.
+        let shown = match &self.releases {
+            Load::Ready(releases) if !self.timed_out => releases.len(),
+            _ => 0,
+        };
         match result {
             Ok(HelmOutput::Releases {
-                timed_out: true, ..
-            }) if whole => self.read_error = Some(HelmError::TimedOut),
+                ref releases,
+                timed_out: true,
+                ..
+            }) if releases.len() < shown => self.read_error = Some(HelmError::TimedOut),
             Ok(HelmOutput::Releases {
                 releases,
                 truncated,
@@ -1369,8 +1373,8 @@ mod tests {
         assert!(cleared);
     }
 
-    // A read that ran out of time shows its rows and says they are not all; a whole list on
-    // screen is kept instead, and a later whole one clears the note.
+    // A read that ran out of time shows its rows and says they are not all; a longer list read
+    // in time is kept instead, and a later whole one clears the note.
     #[gpui_kit::test]
     async fn the_view_says_when_the_list_ran_out_of_time(cx: &mut gpui_kit::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -1417,6 +1421,14 @@ mod tests {
             text.ends_with(&format!("Could not read: {}", HelmError::TimedOut)),
             "{text}"
         );
+
+        // Part of a list that holds more than what is shown replaces it.
+        view.update(cx, |view, cx| {
+            view.list_loaded(Ok(list(&["api", "db", "web"], true)), cx)
+        });
+        let (rows, note) = view.read_with(cx, |view, _| (view.row_labels(), view.limited.clone()));
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(note.as_deref(), Some(TIMED_OUT_NOTE));
     }
 
     // A history that leaves revisions out says so after its last row.

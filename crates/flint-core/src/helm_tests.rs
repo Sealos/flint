@@ -728,3 +728,47 @@ async fn a_slow_namespace_is_not_called_unreadable() {
         (vec!["web".to_owned()], true, Vec::new())
     );
 }
+
+// Secrets that never answer take none of the ConfigMaps' time.
+#[tokio::test(start_paused = true)]
+async fn a_silent_driver_does_not_hide_the_other() {
+    let client =
+        client(|path, _| (path == "/api/v1/configmaps").then(|| (200, page("web", "apps", None))));
+    assert_eq!(
+        listed(&client).await,
+        (vec!["web".to_owned()], true, Vec::new())
+    );
+}
+
+// A namespace that never answers holds back none of those after it, however many.
+#[tokio::test(start_paused = true)]
+async fn a_silent_namespace_does_not_hold_back_the_rest() {
+    let client = client(|path, _| {
+        if path == "/api/v1/secrets" {
+            return Some((403, json!({})));
+        }
+        if path == "/api/v1/configmaps" {
+            return Some((
+                200,
+                json!({"kind": "PartialObjectMetadataList", "items": []}),
+            ));
+        }
+        if path == "/api/v1/namespaces" {
+            let items: Vec<_> = (0..20)
+                .map(|n| json!({"metadata": {"name": format!("n{n:02}")}}))
+                .collect();
+            return Some((
+                200,
+                json!({"kind": "PartialObjectMetadataList", "items": items}),
+            ));
+        }
+        let namespace = path.split('/').nth(4)?;
+        (namespace != "n00").then(|| {
+            let release = format!("r-{namespace}");
+            (200, page(&release, namespace, None))
+        })
+    });
+    let (rows, timed_out, _) = listed(&client).await;
+    assert!(timed_out);
+    assert_eq!(rows.len(), 19, "{rows:?}");
+}
