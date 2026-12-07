@@ -14,6 +14,7 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::cluster_tag::{ClusterMark, marks_row};
 use super::write_binding::ConnectionGuard;
 
 /// What a confirmation says.
@@ -306,6 +307,8 @@ fn open_dialog(
     let gate_focus = gate.as_ref().map(|_| cx.focus_handle());
     let closed = guards.closed.clone();
     let cancelled = guards.cancelled.clone();
+    // What it shows of the clusters it would change, read on every frame. Display only.
+    let marked = guards.connection.clone();
     let live = LiveDialog::open(window, guards, cx);
     window.open_alert_dialog(cx, move |alert, window, cx| {
         let on_ok = on_ok.clone();
@@ -314,6 +317,8 @@ fn open_dialog(
         let gate = gate.clone();
         let (live_ok, live_cancel) = (live.clone(), live.clone());
         let gated = gate.as_ref().map(|gate| gate(cx));
+        let marks: Vec<ClusterMark> = marked.as_ref().map(|g| g.marks(cx)).unwrap_or_default();
+        let marks = (!marks.is_empty()).then(|| marks_row(&marks, cx.theme()).into_any_element());
         // A long text scrolls, so it cannot push the buttons or its last lines out of the dialog.
         let viewport = window.viewport_size().height;
         let text_height = if pinned > 0 {
@@ -347,9 +352,14 @@ fn open_dialog(
                 div()
                     .id(dialog.id)
                     .aria_label(dialog.text.clone())
-                    // First, so that nothing can push it out of the dialog.
-                    .when(pinned > 0, |this| {
-                        this.child(pinned_target(fitted.clone(), target_height.clone()))
+                    // First, so that nothing can push it out of the dialog. The clusters' marks
+                    // lead the pinned lines, measured with them.
+                    .map(|this| match (pinned > 0, marks) {
+                        (true, marks) => {
+                            this.child(pinned_target(marks, fitted.clone(), target_height.clone()))
+                        }
+                        (false, Some(marks)) => this.child(marks),
+                        (false, None) => this,
                     })
                     // Only the text scrolls: controls under it stay in place and clickable.
                     .when(!body.is_empty(), |this| {
@@ -911,9 +921,13 @@ fn modal(
     alert.centered()
 }
 
-/// The lines that stay on show, each on one line, measured so the text under them takes only the
-/// height left.
-fn pinned_target(fitted: Rc<RefCell<FittedTarget>>, height: Rc<Cell<Pixels>>) -> impl IntoElement {
+/// The lines that stay on show, each on one line, under the marks of the clusters they name,
+/// measured so the text under them takes only the height left.
+fn pinned_target(
+    marks: Option<AnyElement>,
+    fitted: Rc<RefCell<FittedTarget>>,
+    height: Rc<Cell<Pixels>>,
+) -> impl IntoElement {
     let lines = fitted.borrow().lines.clone();
     div()
         .id("confirm-target")
@@ -921,6 +935,7 @@ fn pinned_target(fitted: Rc<RefCell<FittedTarget>>, height: Rc<Cell<Pixels>>) ->
         .flex_none()
         .w_full()
         .mb_2()
+        .children(marks)
         .children(lines.into_iter().enumerate().map(|(i, line)| {
             div()
                 .id(("confirm-target-line", i))
@@ -1858,6 +1873,97 @@ mod tests {
             assert_eq!(shown_title(cx, window), None, "{answer}");
             assert_eq!(runs.get(), 0, "{answer}");
         }
+    }
+
+    // #1072: a write confirmation shows each cluster it would change with its colour tag and
+    // protection, named for assistive technology, and reads them again as it is drawn.
+    #[gpui_kit::test]
+    async fn a_write_confirmation_marks_its_clusters(cx: &mut TestAppContext) {
+        use flint_core::protection::Protection;
+        use flint_core::settings::ClusterTag;
+        use gpui_kit::test::TestWindowExt as _;
+
+        use super::open_pinned_guarded;
+        use crate::ui::cluster_tag::ClusterMark;
+        use crate::ui::write_binding::ConnectionGuard;
+
+        let window = window(cx);
+        let mark = |cluster: &str, tag, protection| ClusterMark {
+            cluster: cluster.into(),
+            shown: cluster.into(),
+            tag,
+            protection,
+            writes_paused: false,
+        };
+        let one = ConnectionGuard::always().showing(vec![mark(
+            "prod",
+            Some(ClusterTag::Red),
+            Protection::Unlocked,
+        )]);
+        let two = ConnectionGuard::all(vec![
+            ConnectionGuard::always().showing(vec![mark(
+                "eu",
+                Some(ClusterTag::Yellow),
+                Protection::Trusted,
+            )]),
+            ConnectionGuard::always().showing(vec![mark("us", None, Protection::Protected)]),
+        ]);
+        let cases = [
+            (
+                one,
+                vec!["prod: colour tag Red, unlocked until Flint quits"],
+            ),
+            (
+                two,
+                vec![
+                    "eu: colour tag Yellow, trusted",
+                    "us: no colour tag, protected: read-only",
+                ],
+            ),
+        ];
+        for (guard, labels) in cases {
+            let mut dialog = text("Marked");
+            dialog.text = "Context: prod\nObject: Deployment web".into();
+            cx.update_window(window, |_, window, cx| {
+                open_pinned_guarded(window, cx, dialog, 2, None, guard, |_, _| true)
+            })
+            .unwrap();
+            assert_eq!(shown_title(cx, window).as_deref(), Some("Marked"));
+            let shown: Vec<String> = cx
+                .update_window(window, |_, window, _| {
+                    (0..labels.len())
+                        .map(|i| {
+                            window
+                                .find(("confirm-cluster-mark", i))
+                                .label()
+                                .expect("a mark is named")
+                                .to_owned()
+                        })
+                        .collect()
+                })
+                .unwrap();
+            assert_eq!(shown, labels);
+            let more = cx
+                .update_window(window, |_, window, _| {
+                    window
+                        .try_find(("confirm-cluster-mark", labels.len()))
+                        .is_some()
+                })
+                .unwrap();
+            assert!(!more);
+            cx.update_window(window, |_, window, cx| super::close_newest(window, cx))
+                .unwrap();
+            assert_eq!(shown_title(cx, window), None);
+        }
+        // A dialog with no clusters to change shows no marks.
+        open_text(cx, window, "Plain");
+        assert_eq!(shown_title(cx, window).as_deref(), Some("Plain"));
+        let marks = cx
+            .update_window(window, |_, window, _| {
+                window.try_find("confirm-cluster-marks").is_some()
+            })
+            .unwrap();
+        assert!(!marks);
     }
 
     // A stale click on a dialog already answered leaves the dialog under it open.
