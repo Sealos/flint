@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Writes one CycloneDX SBOM, with a checksum, per released binary, from Cargo.lock.
+# Writes one CycloneDX SBOM, with a checksum, per released binary, from Cargo.lock. Which ones is
+# listed in packaging/release-assets.txt.
 #
 #   scripts/generate-sbom.sh <tag> <output-dir>
 #
@@ -34,8 +35,9 @@ trap 'rm -rf "$work"; rm -f crates/*/"$generated.json"' EXIT
 shipped=$work/shipped.txt
 filtered=$work/filtered.json
 
-# asset-name package target
-while read -r name package target; do
+while read -r asset package target; do
+  case "$asset" in *.cdx.json) ;; *) continue ;; esac
+  name=flint-$tag-${asset%.cdx.json}
   rm -f crates/*/"$generated.json"
   cargo cyclonedx \
     --manifest-path Cargo.toml \
@@ -84,12 +86,7 @@ while read -r name package target; do
   mv "$filtered" "$out/$name.cdx.json"
   rm -f "$file"
   (cd "$out" && sha256sum "$name.cdx.json" > "$name.cdx.json.sha256")
-done <<EOF
-flint-$tag-macos-aarch64 flint-app aarch64-apple-darwin
-flint-$tag-macos-x86_64 flint-app x86_64-apple-darwin
-flint-$tag-linux-x86_64 flint-app x86_64-unknown-linux-gnu
-flint-$tag-linux-aarch64 flint-app aarch64-unknown-linux-gnu
-EOF
+done < packaging/release-assets.txt
 rm -f crates/*/"$generated.json"
 
 if [ "$(git hash-object Cargo.lock)" != "$lock_before" ]; then

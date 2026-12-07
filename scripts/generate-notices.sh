@@ -4,8 +4,8 @@
 #   scripts/generate-notices.sh <output-file>
 #
 # Needs cargo and python3 (3.11 or newer) on PATH, and no network beyond cargo's registry.
-# Covers the Rust crates linked into any released binary, on the same package and target pairs as
-# scripts/generate-sbom.sh. scripts/notices.py checks each crate and writes the file; it exits 1,
+# Covers the Rust crates linked into any released binary, on the package and target pairs that
+# packaging/release-assets.txt lists for scripts/generate-sbom.sh. scripts/notices.py checks each crate and writes the file; it exits 1,
 # writing nothing, when a crate's license or notice text cannot be accounted for.
 #
 # packaging/notices/overrides.tsv holds texts for crates whose package has none, and
@@ -26,16 +26,11 @@ export LC_ALL=C
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# package target
-while read -r package target; do
+while read -r asset package target; do
+  case "$asset" in *.cdx.json) ;; *) continue ;; esac
   cargo tree --locked -p "$package" --target "$target" -e normal,no-proc-macro --prefix none --format '{p}' |
     awk '{ print $1 "@" substr($2, 2) }' >>"$work/linked.txt"
-done <<EOF
-flint-app aarch64-apple-darwin
-flint-app x86_64-apple-darwin
-flint-app x86_64-unknown-linux-gnu
-flint-app aarch64-unknown-linux-gnu
-EOF
+done <packaging/release-assets.txt
 [ -s "$work/linked.txt" ] || { echo "error: cargo tree listed no crates" >&2; exit 1; }
 
 cargo metadata --locked --format-version 1 >"$work/metadata.json"

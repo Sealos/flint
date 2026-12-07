@@ -335,8 +335,8 @@ jobs:
   # Build provenance attestations for every release asset (binaries, SBOMs and their checksums),
   # signed with this run's OIDC identity and stored by GitHub. A job of its own, ahead of `upload`:
   # a failure here stops the release before anything is attached or published. It runs no project
-  # code, and the files it attests are the run artifacts `upload` attaches. Its `files` output is
-  # the one asset list both jobs use.
+  # code, and the files it attests are the run artifacts `upload` attaches. Its `files` output,
+  # built from packaging/release-assets.txt, is the asset list `upload` and `publish` use.
   attest:
     needs: [release-please, release-commit, build-macos, build-linux, sbom]
     if: needs.release-please.outputs.release_created == 'true'
@@ -351,6 +351,13 @@ jobs:
     env:
       TAG: ${{ needs.release-please.outputs.tag_name }}
     steps:
+      # Only the asset list, read as data. Ahead of the download: checkout cleans the workspace.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: packaging/release-assets.txt
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
@@ -362,20 +369,15 @@ jobs:
         working-directory: dist
         run: |
           files=()
-          for file in \
-            "flint-${TAG}-macos-universal.tar.gz" \
-            "flint-${TAG}-macos-universal.dmg" \
-            "flint-${TAG}-linux-x86_64.AppImage" \
-            "flint-${TAG}-linux-aarch64.AppImage" \
-            "flint-${TAG}-macos-aarch64.cdx.json" \
-            "flint-${TAG}-macos-x86_64.cdx.json" \
-            "flint-${TAG}-linux-x86_64.cdx.json" \
-            "flint-${TAG}-linux-aarch64.cdx.json"; do
+          while read -r name _; do
+            case "$name" in '' | '#'*) continue ;; esac
+            file="flint-${TAG}-${name}"
             for want in "$file" "$file.sha256"; do
               [ -s "$want" ] || { echo "::error::build artifacts are missing $want"; exit 1; }
               files+=("$want")
             done
-          done
+          done < ../packaging/release-assets.txt
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::the release asset list is empty"; exit 1; }
           {
             echo 'files<<RELEASE_ASSETS'
             printf '%s\n' "${files[@]}"
@@ -423,7 +425,7 @@ jobs:
   # Runs once, after every binary is on the draft. A release is published only when complete,
   # as a full release; it becomes Latest unless a newer release already is.
   publish:
-    needs: [release-please, upload]
+    needs: [release-please, attest, upload]
     if: needs.release-please.outputs.release_created == 'true'
     runs-on: ubuntu-latest
     # Reads the draft (drafts are visible only with write access) and publishes it.
@@ -431,6 +433,7 @@ jobs:
       contents: write
     env:
       TAG: ${{ needs.release-please.outputs.tag_name }}
+      ASSETS: ${{ needs.attest.outputs.files }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
@@ -438,23 +441,18 @@ jobs:
       # would pass a zero-size or half-uploaded (--clobber re-run) file.
       - name: Check the draft has every binary, intact
         run: |
+          [ -n "$ASSETS" ] || { echo "::error::attest returned no asset list"; exit 1; }
+          mapfile -t files <<< "$ASSETS"
           mkdir -p assets && cd assets
-          for file in \
-            "flint-${TAG}-macos-universal.tar.gz" \
-            "flint-${TAG}-macos-universal.dmg" \
-            "flint-${TAG}-linux-x86_64.AppImage" \
-            "flint-${TAG}-linux-aarch64.AppImage" \
-            "flint-${TAG}-macos-aarch64.cdx.json" \
-            "flint-${TAG}-macos-x86_64.cdx.json" \
-            "flint-${TAG}-linux-x86_64.cdx.json" \
-            "flint-${TAG}-linux-aarch64.cdx.json"; do
-            for want in "$file" "$file.sha256"; do
-              gh release download "$TAG" --pattern "$want" --clobber ||
-                { echo "::error::release $TAG is missing $want"; exit 1; }
-              [ -s "$want" ] || { echo "::error::release $TAG has an empty $want"; exit 1; }
-            done
-            sha256sum -c "$file.sha256" ||
-              { echo "::error::$file does not match $file.sha256"; exit 1; }
+          for want in "${files[@]}"; do
+            gh release download "$TAG" --pattern "$want" --clobber ||
+              { echo "::error::release $TAG is missing $want"; exit 1; }
+            [ -s "$want" ] || { echo "::error::release $TAG has an empty $want"; exit 1; }
+          done
+          for sum in "${files[@]}"; do
+            case "$sum" in *.sha256) ;; *) continue ;; esac
+            sha256sum -c "$sum" ||
+              { echo "::error::${sum%.sha256} does not match $sum"; exit 1; }
           done
       # Latest only moves forward: retrying an older draft after a newer release has shipped must
       # not send /releases/latest back to the older build.
