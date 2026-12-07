@@ -3,8 +3,9 @@
 //! Each read reports its own state. A read that fails replaces what it held, so a list that can no
 //! longer be read is never shown as if it were current.
 //!
-//! Each poll runs only while someone reads it ([`super::demand`]): it reads at once when the first
-//! reader comes, and when the last one goes it stops and forgets what it read, so a later reader
+//! Each poll runs only while someone reads it ([`super::demand`]). Reads stay one interval apart:
+//! a first reader gets a read at once unless the last one is under an interval old. If nobody
+//! reads it when an interval ends, the poll stops and forgets what it read, so a later reader
 //! waits for a fresh read rather than seeing old values as current.
 
 use std::collections::BTreeMap;
@@ -17,7 +18,7 @@ use kube::api::{Api, ListParams};
 use serde::de::DeserializeOwned;
 use tokio::sync::{Semaphore, watch};
 
-use super::demand::{SideDemand, SideNeed, unwanted, wanted};
+use super::demand::{SideDemand, SideNeed, wanted};
 use super::feed::{PAGE_SIZE, failure_of, timed_out};
 use super::objects::MAX_OBJECTS_PER_KIND;
 use super::usage::{Bounded, read_pods};
@@ -175,16 +176,18 @@ impl SideFeed {
         }
     }
 
-    /// Sleeps `every`, or until nobody wants `need`; then what `slot` held is forgotten.
+    /// Sleeps `every`, so reads stay that far apart however often readers come and go. If nobody
+    /// wants `need` by then, what `slot` held is forgotten: a reader that only moved from one view
+    /// to the next keeps its values.
     async fn rest<T: Default + PartialEq>(
         &mut self,
         need: SideNeed,
         every: std::time::Duration,
         slot: fn(&mut SideReads) -> &mut T,
     ) {
-        tokio::select! {
-            () = tokio::time::sleep(every) => {}
-            () = unwanted(&mut self.demand, need) => publish(&self.reads, slot, T::default()),
+        tokio::time::sleep(every).await;
+        if !self.demand.borrow().wants(need) {
+            publish(&self.reads, slot, T::default());
         }
     }
 
@@ -315,10 +318,11 @@ mod tests {
     }
 
     /// A feed on a server that answers every list with one empty page, counting the requests, and
-    /// polling every few milliseconds while `demands` wants it.
+    /// polling every `every` while `demands` wants it.
     #[allow(clippy::disallowed_methods)] // No cluster and no credentials: a stub transport.
     fn counted_feed(
         demands: &super::super::SideDemands,
+        every: Duration,
     ) -> (SideFeed, watch::Receiver<SideReads>, Arc<AtomicUsize>) {
         let sent = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&sent);
@@ -341,7 +345,7 @@ mod tests {
             requests: RequestGate::default(),
             target: Target::default(),
             timing: TelemetryTiming {
-                lists_every: Duration::from_millis(5),
+                lists_every: every,
                 ..TelemetryTiming::default()
             },
             reads,
@@ -353,7 +357,7 @@ mod tests {
     #[tokio::test]
     async fn events_are_polled_only_while_someone_reads_them() {
         let demands = super::super::SideDemands::default();
-        let (feed, mut seen, sent) = counted_feed(&demands);
+        let (feed, mut seen, sent) = counted_feed(&demands, Duration::from_millis(5));
         let poll = tokio::spawn(feed.run_warning_events());
         let _usage_only = demands.want("a", SideNeed::PodUsage);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -378,11 +382,34 @@ mod tests {
         .await
         .expect("the last read is forgotten once nobody reads it")
         .unwrap();
-        // A read already under way when the reader left may still land; none starts after it.
-        tokio::time::sleep(Duration::from_millis(20)).await;
         let stopped_at = sent.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(sent.load(Ordering::SeqCst), stopped_at, "polling stopped");
+        poll.abort();
+    }
+
+    #[tokio::test]
+    async fn a_reader_moving_between_views_keeps_the_values_and_the_pace() {
+        let demands = super::super::SideDemands::default();
+        let (feed, mut seen, sent) = counted_feed(&demands, Duration::from_secs(60));
+        let poll = tokio::spawn(feed.run_warning_events());
+        let first = demands.want("a", SideNeed::EventsAndClaims);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            seen.wait_for(|reads| reads.warning_events.current().is_some()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(first);
+        let _next = demands.want("a", SideNeed::EventsAndClaims);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(seen.borrow().warning_events.current().is_some(), "kept");
+        assert_eq!(
+            sent.load(Ordering::SeqCst),
+            1,
+            "no read before the interval ends"
+        );
         poll.abort();
     }
 

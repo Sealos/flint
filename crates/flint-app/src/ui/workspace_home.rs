@@ -11,6 +11,7 @@
 use std::rc::Rc;
 
 use flint_core::keep_watching::KeepWatching;
+use flint_core::telemetry::SideNeed;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Selectable as _, Sizable as _, Theme};
@@ -78,6 +79,8 @@ pub(in crate::ui) struct HomePage {
     pub(in crate::ui) sign_in_error: Option<String>,
     _read: Option<Task<()>>,
     _watch: Vec<Task<()>>,
+    /// Keeps the cards' clusters' Warning events and claims polled while the cards show.
+    counts: flint_core::telemetry::SideInterests,
     /// The problem click being opened and the activations it asked for, reached through
     /// `Deref` as fields of this page.
     activation: ProblemActivation,
@@ -320,6 +323,7 @@ impl Workspace {
         }
         if !self.home_shown(cx) {
             self.home.current = false;
+            self.home.counts.clear();
             return;
         }
         if self.home.reading {
@@ -329,6 +333,11 @@ impl Workspace {
         let watched = self.home_plan(cx).watched;
         let seen = Timestamp::now();
         let model = self.model.read(cx);
+        self.home.counts.hold(
+            model.core(),
+            SideNeed::EventsAndClaims,
+            watched.iter().map(|(cluster, _)| cluster.as_str()),
+        );
         for (cluster, _) in &watched {
             if model
                 .core()

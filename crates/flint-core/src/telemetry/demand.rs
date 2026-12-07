@@ -30,6 +30,7 @@ pub(crate) struct SideDemand {
 
 impl SideDemand {
     /// Every read wanted, for a feed with nobody to ask, such as one a test starts directly.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) const EVERYTHING: Self = Self {
         events_and_claims: 1,
         pod_usage: 1,
@@ -61,13 +62,6 @@ impl SideDemand {
 /// Waits until `need` is wanted. A channel whose sender is gone keeps its last value for good.
 pub(crate) async fn wanted(demand: &mut watch::Receiver<SideDemand>, need: SideNeed) {
     if demand.wait_for(|d| d.wants(need)).await.is_err() {
-        std::future::pending::<()>().await;
-    }
-}
-
-/// Waits until nobody wants `need` any more.
-pub(crate) async fn unwanted(demand: &mut watch::Receiver<SideDemand>, need: SideNeed) {
-    if demand.wait_for(|d| !d.wants(need)).await.is_err() {
         std::future::pending::<()>().await;
     }
 }
@@ -141,6 +135,39 @@ impl Drop for SideInterest {
     }
 }
 
+/// One interest per cluster for a view that shows several, such as the home screen's cards.
+#[derive(Debug, Default)]
+pub struct SideInterests(BTreeMap<ClusterId, SideInterest>);
+
+impl SideInterests {
+    /// Holds `need` on exactly `clusters` through `core`, keeping those already held.
+    pub fn hold<'a>(
+        &mut self,
+        core: &crate::handle::CoreHandle,
+        need: SideNeed,
+        clusters: impl IntoIterator<Item = &'a str>,
+    ) {
+        self.hold_with(|cluster| core.want_side_reads(cluster, need), clusters);
+    }
+
+    fn hold_with<'a>(
+        &mut self,
+        want: impl Fn(&str) -> SideInterest,
+        clusters: impl IntoIterator<Item = &'a str>,
+    ) {
+        let mut held = std::mem::take(&mut self.0);
+        for cluster in clusters {
+            let interest = held.remove(cluster).unwrap_or_else(|| want(cluster));
+            self.0.insert(cluster.to_owned(), interest);
+        }
+    }
+
+    /// Lets every cluster go.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -183,21 +210,34 @@ mod tests {
         assert_eq!(demands.len(), 1, "b went once nothing followed it");
     }
 
+    #[test]
+    fn interests_follow_the_clusters_shown() {
+        let demands = SideDemands::default();
+        let (a, b) = (demands.follow("a"), demands.follow("b"));
+        let mut interests = SideInterests::default();
+        let want = |cluster: &str| demands.want(cluster, SideNeed::EventsAndClaims);
+        interests.hold_with(want, ["a", "b"]);
+        interests.hold_with(want, ["b"]);
+        assert!(!a.borrow().wants(SideNeed::EventsAndClaims));
+        assert_eq!(b.borrow().events_and_claims, 1, "kept, not taken twice");
+        interests.clear();
+        assert!(!b.borrow().wants(SideNeed::EventsAndClaims));
+    }
+
     #[tokio::test]
-    async fn waits_follow_the_count_and_a_closed_channel_keeps_its_value() {
+    async fn a_wait_follows_the_count_and_a_closed_channel_keeps_its_value() {
         let demands = SideDemands::default();
         let mut demand = demands.follow("a");
-        let interest = demands.want("a", SideNeed::PodUsage);
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(20),
+            wanted(&mut demand, SideNeed::PodUsage),
+        )
+        .await;
+        assert!(waiting.is_err(), "nobody reads it yet");
+        let _interest = demands.want("a", SideNeed::PodUsage);
         tokio::time::timeout(
             Duration::from_secs(1),
             wanted(&mut demand, SideNeed::PodUsage),
-        )
-        .await
-        .unwrap();
-        drop(interest);
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            unwanted(&mut demand, SideNeed::PodUsage),
         )
         .await
         .unwrap();
@@ -205,11 +245,13 @@ mod tests {
         let (sender, mut everything) = watch::channel(SideDemand::EVERYTHING);
         drop(sender);
         wanted(&mut everything, SideNeed::EventsAndClaims).await;
+        let (sender, mut nothing) = watch::channel(SideDemand::default());
+        drop(sender);
         let never = tokio::time::timeout(
             Duration::from_millis(20),
-            unwanted(&mut everything, SideNeed::EventsAndClaims),
+            wanted(&mut nothing, SideNeed::EventsAndClaims),
         )
         .await;
-        assert!(never.is_err(), "a closed channel never stops being wanted");
+        assert!(never.is_err(), "a closed channel nobody wants never wakes");
     }
 }

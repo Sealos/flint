@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use flint_core::Settings;
-use flint_core::telemetry::{Availability, SideNeed, SideRead, UsageRead};
+use flint_core::telemetry::{Availability, SideNeed};
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Gvr, RequestRecord};
 
 #[allow(dead_code)]
@@ -107,23 +107,7 @@ async fn a_feed_nobody_reads_sends_no_side_polls_until_a_reader_comes() {
     let usage = core.handle.want_side_reads(CONTEXT, SideNeed::PodUsage);
     server.wait_for_request(WAIT, is_pod_usage).await.unwrap();
 
-    // Once both close, what they read is forgotten and nothing more is sent.
+    // Stopping and forgetting after the last reader goes waits out a 30 s list interval here;
+    // `telemetry/side.rs` tests it with a short one.
     drop((dashboard, usage));
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let reads = core.handle.telemetry(CONTEXT).expect("feed").reads;
-            if reads.warning_events == SideRead::Waiting
-                && reads.pending_claims == SideRead::Waiting
-                && reads.pod_usage == UsageRead::Waiting
-            {
-                return;
-            }
-            assert!(updates.changed().await, "the core stopped");
-        }
-    })
-    .await
-    .expect("the reads are dropped once nobody reads them");
-    let closed = side_polls(&server);
-    tokio::time::sleep(QUIET).await;
-    assert_eq!(side_polls(&server), closed, "no poll after the last reader");
 }
