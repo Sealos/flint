@@ -592,6 +592,8 @@ async fn a_set_peers_sections_are_remembered(cx: &mut TestAppContext) {
     assert_eq!(sections_of_alpha(cx, &t), both, "the peer serves it");
     discover(cx, &t, "kind-beta", None, Some("discovery failed"));
     assert_eq!(sections_of_alpha(cx, &t), both, "the peer failed");
+    discover(cx, &t, "kind-beta", Some(without_widgets()), Some("stale"));
+    assert_eq!(sections_of_alpha(cx, &t), both, "the peer's refresh failed");
     let mut partial = without_widgets();
     partial.incomplete_groups = vec!["example.com".into()];
     discover(cx, &t, "kind-beta", Some(partial), None);

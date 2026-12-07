@@ -575,9 +575,14 @@ impl TerminalModel {
 
     fn apply_history_limit(&mut self) {
         self.term.set_options(config(self.size.cols));
-        // That queues the title again. An ended session parses nothing more, so nothing else
-        // would take it.
-        self.take_events();
+        // That queues the terminal's title again, which is dropped, not applied: a reset clears
+        // that title without saying so, while the one shown stays. Nothing else is queued, since
+        // parsing takes its own events as it goes.
+        self.events
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// [`compact`]s the primary screen, which holds the history.
@@ -587,7 +592,8 @@ impl TerminalModel {
             return;
         }
         // The terminal hands out the primary screen only by switching to it, and switching back
-        // clears the alternate one, which is therefore put back whole.
+        // clears the alternate one, which is therefore put back whole. It also saves the primary
+        // cursor, as entering the alternate screen did, now at its rewrapped position.
         let alternate = self.term.grid().clone();
         self.term.swap_alt();
         compact(self.term.grid_mut());
@@ -833,6 +839,27 @@ mod tests {
         term.resize(TerminalSize::new(500, 24));
         term.advance(b"\x1b[?1049l");
         assert_eq!(term.snapshot().history_lines, history_limit(500));
+    }
+
+    // Restoring the cursor after leaving finds it where the rewrapped text put it.
+    #[test]
+    fn the_saved_cursor_follows_a_resize_behind_the_alternate_screen() {
+        let mut term = model(8, 4);
+        term.advance(b"abcdefghijkl");
+        term.advance(b"\x1b[?1049h");
+        term.resize(TerminalSize::new(16, 4));
+        term.advance(b"\x1b[?1049l");
+        let left_at = term.snapshot().cursor;
+        term.advance(b"\x1b[4;1H\x1b8");
+        assert_eq!(term.snapshot().cursor, left_at);
+    }
+
+    #[test]
+    fn a_resize_after_a_reset_keeps_the_title_shown() {
+        let mut term = model(80, 24);
+        term.advance(b"\x1b]0;shell\x07\x1bc");
+        term.resize(TerminalSize::new(500, 24));
+        assert_eq!(term.snapshot().title.as_deref(), Some("shell"));
     }
 
     // Changing the limit makes the terminal repeat its title; it stays as it was, and the

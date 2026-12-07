@@ -351,7 +351,8 @@ impl NavPanel {
     /// toggles are pruned only once its discovery arrived whole: nothing goes while it is
     /// loading, failed or partial. A cluster that shared a set may hold another member's
     /// sections, so its peers are asked too: a section one of them serves, or could not vouch
-    /// for, stays, and nothing goes while a peer has no discovery or a set is open.
+    /// for, stays, and nothing goes while a peer's discovery is missing or failed, or a set is
+    /// open.
     pub(in crate::ui) fn retain_sections<'a>(
         &mut self,
         discovered: impl Fn(&str) -> Option<&'a Discovered>,
@@ -374,7 +375,11 @@ impl NavPanel {
                 .get(cluster)
                 .into_iter()
                 .flatten()
-                .map(|peer| discovered(peer)?.discovery.as_ref())
+                .map(|peer| {
+                    // A failed refresh keeps the discovery from before it.
+                    let found = discovered(peer).filter(|found| found.error.is_none())?;
+                    found.discovery.as_ref()
+                })
                 .collect();
             let Some(peers) = peers else {
                 continue;
