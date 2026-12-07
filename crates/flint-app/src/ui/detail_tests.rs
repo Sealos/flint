@@ -1072,6 +1072,18 @@ async fn a_workload_logs_one_container_of_every_pod(cx: &mut TestAppContext) {
         pane.read_with(cx, |view, _| view.workload_log_containers().len()),
         3
     );
+    // The picker's entry passes the registry's guard, as a click dispatches it.
+    t.dispatch(
+        cx,
+        "detail::OpenContainerLogs",
+        json!({"container": "proxy", "previous": false}),
+    )
+    .expect("a template container is a choice");
+
+    // A deleted workload's pane opens no logs: a replacement may have its name.
+    pane.update(cx, |view, cx| view.mark_gone(cx));
+    let gone = plan(cx, None, false).unwrap_err();
+    assert!(gone.contains("was deleted"), "{gone}");
 }
 
 // covers #1154: a workload's pane follows the use of its pods, so its Usage rings can show.

@@ -827,6 +827,11 @@ async fn a_selected_revision_that_becomes_old_stays_listed(cx: &mut TestAppConte
         list.read_with(cx, |list, _| list.selected().map(|id| id.uid.to_string())),
         Some("uid-web-a".to_owned())
     );
+
+    // Once the selection leaves it, it is hidden again.
+    list.update(cx, |list, cx| list.clear_selection(cx));
+    assert_eq!(state(cx, &list).rows.len(), 1);
+    assert_eq!(list.read_with(cx, |list, _| list.old_revisions_hidden), 1);
 }
 
 #[gpui_kit::test]

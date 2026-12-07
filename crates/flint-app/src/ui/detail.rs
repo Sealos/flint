@@ -1045,15 +1045,22 @@ impl DetailView {
                         .into_any_element(),
                 );
             }
+            // Merged logs read the app containers and native sidecars; an init container only
+            // when named.
+            let all = if containers.iter().any(|c| c.init) {
+                "All but init containers"
+            } else {
+                "All containers"
+            };
             return Some(
                 with_dropdown_chevron(button)
                     .tooltip(format!(
-                        "Choose a container ({keys} opens every container of every pod)"
+                        "Choose a container ({keys} opens {} of every pod)",
+                        all.to_lowercase()
                     ))
                     .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-                        const ALL: &str = "All containers";
                         menu_record::record(cx, "detail-logs", || {
-                            std::iter::once(menu_record::Entry::new(ALL.to_owned(), true))
+                            std::iter::once(menu_record::Entry::new(all.to_owned(), true))
                                 .chain(containers.iter().map(|c| {
                                     menu_record::Entry::new(
                                         container_label(&c.name, c.init, false),
@@ -1064,7 +1071,7 @@ impl DetailView {
                         });
                         let mut menu = fit_picker(menu, window, cx).label("Container");
                         menu = menu.item(
-                            picker_item(ALL.to_owned(), Some(Box::new(OpenLogs)))
+                            picker_item(all.to_owned(), Some(Box::new(OpenLogs)))
                                 .on_click(registry::on_click(OpenLogs)),
                         );
                         for c in &containers {

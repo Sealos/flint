@@ -815,6 +815,14 @@ impl DetailView {
         }
     }
 
+    /// The containers [`OpenContainerLogs`] can name: the pod's, or the workload's template's.
+    pub(in crate::ui) fn container_log_choices(&self) -> &[super::super::object::PodContainer] {
+        match self.subject {
+            Subject::Workload(_) => self.workload_log_containers(),
+            _ => self.log_containers(),
+        }
+    }
+
     /// The fetched pod's containers; empty for other kinds or before the fetch.
     fn fetched_containers(&self) -> &[super::super::object::PodContainer] {
         match &self.fetch {
@@ -839,6 +847,13 @@ impl DetailView {
         }
         let cluster = self.object.cluster.clone();
         let namespace = self.object.namespace.clone().unwrap_or_default();
+        // Logs go by name, which a replacement pod or workload may already have.
+        if self.gone && self.subject != Subject::Other {
+            return Err(ActionError::rejected::<A>(format!(
+                "{} was deleted",
+                self.object.name
+            )));
+        }
         match self.subject {
             Subject::Workload(kind) => {
                 if previous {
@@ -888,13 +903,6 @@ impl DetailView {
                 ));
             }
             Subject::Pod => {}
-        }
-        // Logs go by pod name, which a replacement pod may already have.
-        if self.gone {
-            return Err(ActionError::rejected::<A>(format!(
-                "{} was deleted",
-                self.object.name
-            )));
         }
         match &self.fetch {
             Fetch::Loading if container.is_none() => return Ok(Plan::Wait),
