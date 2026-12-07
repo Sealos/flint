@@ -414,7 +414,9 @@ impl Workspace {
             .take()
             .expect("checked above")
             .object;
-        if let Err(error) = self.check_open_object(&object, cx) {
+        // An open set is left below, so the cluster's own rules decide, not what the set says of
+        // its member.
+        if let Err(error) = self.check_open_object_alone(&object, cx) {
             self.refuse(error.for_person(), cx);
             return true;
         }
@@ -449,7 +451,7 @@ impl Workspace {
                     return;
                 }
                 let pending = ws.home.opening_problem.take().expect("checked above");
-                match ws.check_open_object(&pending.object, cx) {
+                match ws.check_open_object_alone(&pending.object, cx) {
                     Err(error) => ws.refuse(error.for_person(), cx),
                     // The kind arrived without a change that said so: open it now.
                     Ok(()) => {
