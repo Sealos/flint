@@ -25,6 +25,7 @@ use serde_json::value::RawValue;
 
 use super::{HelmError, MAX_RELEASE_NAME, ReleaseRef};
 use crate::api_error::{ApiError, ApiErrorKind, classify_transport};
+use crate::paging::null_as_default;
 use crate::read::{is_dns1123_label, is_dns1123_subdomain};
 
 /// The label every Helm storage object carries.
@@ -99,16 +100,6 @@ pub(super) struct Stored {
     pub(super) version: u64,
     /// The `status` label, which Helm keeps equal to the record's.
     pub(super) status: String,
-}
-
-/// `T`'s default when the field is `null`, as the API server writes an empty list's items and
-/// other unset fields of Go structs.
-fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + Default,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Deserialize, Default)]
