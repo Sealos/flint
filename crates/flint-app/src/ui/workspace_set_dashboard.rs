@@ -11,7 +11,7 @@ use std::sync::Arc;
 use flint_core::KindId;
 use flint_core::combined::CombinedObjects;
 use flint_core::dashboard::ProblemCategory;
-use flint_core::telemetry::Availability;
+use flint_core::telemetry::{Availability, SideNeed};
 use gpui_kit::*;
 use jiff::Timestamp;
 
@@ -310,6 +310,17 @@ impl Workspace {
         let Some(view) = self.set_dashboard() else {
             return;
         };
+        if let Some(run) = &self.sets.running {
+            let core = self.model.read(cx).core().clone();
+            let members: Vec<_> = run.members.iter().map(|m| m.context().to_owned()).collect();
+            view.update(cx, |view, _| {
+                view.counts.hold(
+                    &core,
+                    SideNeed::EventsAndClaims,
+                    members.iter().map(String::as_str),
+                );
+            });
+        }
         if view.read(cx).reading {
             view.update(cx, |view, _| view.dirty = true);
             return;

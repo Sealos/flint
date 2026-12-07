@@ -76,7 +76,7 @@ pub(crate) use board::TelemetryBoard;
 pub use board::{ClusterTelemetry, FeedDiscovery, TelemetryUpdates};
 pub use capacity::{Allocatable, ClusterCapacity, Inventory, NodeCapacity, Reserved};
 pub(crate) use demand::{SideDemand, SideDemands};
-pub use demand::{SideInterest, SideNeed};
+pub use demand::{SideInterest, SideInterests, SideNeed};
 use feed::KindFeed;
 pub(crate) use feed::NamespaceProblemLane;
 pub use kept_discovery::KeptCoverage;
