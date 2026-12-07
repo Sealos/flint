@@ -347,8 +347,7 @@ async fn show_alerts_is_disabled_without_an_alerts_button(cx: &mut TestAppContex
     let dir = tempfile::tempdir().unwrap();
     let t = alerts_workspace(cx, dir.path()).await;
     let before = installed_states(cx);
-    t.dispatch(cx, "workspace::ToggleDock", Value::Null)
-        .unwrap();
+    t.dispatch(cx, "dock::ToggleDock", Value::Null).unwrap();
     t.dispatch(cx, "workspace::MaximizeDock", Value::Null)
         .unwrap();
     cx.run_until_parked();
