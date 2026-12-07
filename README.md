@@ -12,15 +12,15 @@ Flint is open source (Apache-2.0), written in Rust with [GPUI](https://www.gpui.
 
 Flint is for people who run several Kubernetes clusters, such as platform and on-call engineers, and want to see
 trouble across all of them without switching contexts one at a time. Where single-cluster browsers (Lens, Freelens,
-Headlamp, k9s) show the cluster you are looking at, Flint keeps every cluster you choose watched, ranks them by
-health and alerts on new problems, then lets you act on one cluster or across a set.
+Headlamp, k9s) show the cluster you are looking at, Flint keeps the clusters you choose watched (up to 32), ranks
+them by health and alerts on new problems, then lets you act on one cluster or across a set.
 
 ## Getting started
 
 1. Install Flint from the [latest release](#install-from-a-release). The Mac app is not notarized yet, so macOS asks
    you to allow it on first launch after a browser download; the install steps say how.
 2. Open Flint. It reads your kubeconfig the way `kubectl` does, lists your contexts in the sidebar and connects to
-   nothing until you select one.
+   nothing until you select one, except clusters you keep watching, which reconnect in the background at launch.
 3. On a cluster's row menu, choose **Keep Watching Cluster…**. The cluster is then watched in the background: it
    gets a card on the home screen and alerts on new problems while you work elsewhere.
 
@@ -28,7 +28,8 @@ health and alerts on new problems, then lets you act on one cluster or across a 
 but edits, deletes, resource actions and shells are disabled until you allow writes. Click the lock button next to
 the cluster in the sidebar and choose **Unlock for This Session…** (until Flint quits) or **Trust This Cluster…**
 (saved in settings), or run **Unlock Cluster…** from the command palette (⇧⌘P). Both ask first and name the server.
-**Lock Again** takes it back. Known local clusters (kind, minikube, Docker Desktop, OrbStack on this machine) are
+**Lock Again** ends a session unlock, and **Stop Trusting** in the same menu (or **Stop Trusting Cluster…**)
+ends trust. Known local clusters (kind, minikube, Docker Desktop, OrbStack on this machine) are
 writable from the start.
 
 ## Many clusters, one window
@@ -42,9 +43,9 @@ writable from the start.
   latest alert, worst first. Every other cluster has a row with Open and Keep Watching. The home screen connects
   nothing.
 - **Get alerts.** A new problem on a watched cluster posts a desktop notification that names the cluster; clicking it
-  opens that cluster. Notifications are on once a cluster is kept watching, unless you turned them off, and need
-  `Flint.app`. **Set Cluster Alerts…** overrides that for one cluster. The header's Alerts inbox lists every
-  incident, even with notifications off, to acknowledge one by one or all at once. **Investigate with agent** on an
+  opens that cluster. Notifications are on once a cluster is kept watching, unless you turned them off. On macOS they
+  need `Flint.app`; on Linux they go through `notify-send`, and clicking one does not reopen the window. **Set Cluster Alerts…** overrides that for one cluster. The header's Alerts inbox keeps recent
+  incidents, even with notifications off, to acknowledge one by one or all at once. **Investigate with agent** on an
   alert copies a prompt describing it, for the AI agent of your choice.
 - **Open clusters together.** Choose two to five clusters in the sidebar and **Open Together** for one combined list
   with a Cluster column (or one section per cluster), problems first when you sort by status.
@@ -52,7 +53,8 @@ writable from the start.
   counts and usage, the unhealthiest first. A member whose context now points at another server is left out.
 - **Act across a set.** **Rollout Restart Across Set…**, **Scale Across Set…**, **Apply YAML Across Set…** and
   **Delete Across Set…** dry-run every member, show one confirmation listing each member's change, then write one
-  member at a time, wait for each rollout and stop at the first failure. Protected members are left out; nothing
+  member at a time and stop at the first failure. Restart, scale and Apply YAML wait for each member's rollout before
+  the next; Delete does not wait. Protected members are left out; nothing
   here unlocks a cluster.
 
 ## What else it does
@@ -63,10 +65,10 @@ columns, a namespace and text filter, and a detail view with metadata, condition
 (⌘[ ⌘]) retrace your steps. Argo CD and Flux managed rows carry a marker.
 
 **Problems and usage.** **Toggle Problems Only** in pod, workload, node, HPA, KEDA, Karpenter and External Secrets
-lists shows the rows with problems. A pod Pending past the threshold (5 minutes by default), a failed Helm release, a
-stalled rollout or a broken secret store counts as a problem. With metrics-server, lists show CPU and memory as bars
-against the row's request and limit, the detail pane shows rings, and overviews show sparklines over 1 to 24 hours of
-history kept in memory.
+lists shows the rows with problems. A pod Pending past the threshold (5 minutes by default), a stalled rollout or a
+broken secret store counts as a problem, and on `master` (next release) so does a failed or stuck Helm release. With
+metrics-server, lists show CPU and memory as bars against the row's request and limit, the detail pane shows rings,
+and overviews show sparklines over 1 to 24 hours of history kept in memory.
 
 **Logs and shells.** A bottom dock with pod and workload logs (follow, search, regex, timestamps, previous logs, a
 time range, Matching Lines Only and Errors Only filters, save to a file) and interactive shells into containers.
@@ -78,8 +80,9 @@ Deployment (back to the previous revision, with a diff), and for a CronJob **Sus
 forbids are disabled and name the missing permission; the API server still decides every request.
 
 **Connect.** **Forward Port** on a pod or service, listening on `127.0.0.1` only, and **Show Port Forwards** to
-manage them. **Show Helm Releases…** reads releases from Helm's own records in the cluster, no `helm` needed,
-read-only. Clusters behind an HTTP CONNECT or SOCKS5 proxy connect through it (a kubeconfig `proxy-url`, the
+manage them. **Show Helm Releases…** reads releases, with history, masked values and manifest, read-only (on
+`master`, straight from Helm's records in the cluster with no `helm` needed). Clusters behind an HTTP CONNECT or SOCKS5
+proxy connect through it (a kubeconfig `proxy-url`, the
 `[proxy]` setting or `HTTPS_PROXY`). **Disconnect Cluster…** ends what you opened on a cluster (views, shells, log
 follows, port forwards, edits). A cluster saved as kept watching stays watched in the background after a disconnect;
 **Stop Watching** is the way to stop that.

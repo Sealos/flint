@@ -92,13 +92,13 @@
           <h2>Who it is for</h2>
           <p>Platform and on-call engineers who look after several Kubernetes clusters and want to see trouble
             across all of them, without switching contexts one at a time. Where single-cluster browsers show the
-            cluster in front of you, Flint keeps every cluster you choose watched, ranks them by health and alerts on
+            cluster in front of you, Flint keeps the clusters you choose watched (up to 32), ranks them by health and alerts on
             new problems.</p>
         </div>
         <ul class="ticks">
           <li><b>Keep Watching</b> a cluster from its row menu: it gets a card on the home screen and alerts while you work elsewhere.</li>
-          <li><b>Closing the window</b> leaves Flint running in the background, still watching. Quit stops it.</li>
-          <li><b>Your kubeconfig, untouched.</b> Flint reads it the way <code>kubectl</code> does, never writes to it, and connects to nothing until you pick a cluster.</li>
+          <li><b>Closing the last window</b> while a cluster is kept watching leaves Flint running in the background, still watching. Quit stops it.</li>
+          <li><b>Your kubeconfig, untouched.</b> Flint reads it the way <code>kubectl</code> does, never writes to it, and connects to nothing until you pick a cluster, except clusters kept watching, which reconnect at launch.</li>
         </ul>
       </div>
     </section>
@@ -114,9 +114,9 @@
         </article>
         <article class="card">
           <h3>Alerts you can work through</h3>
-          <p>A new problem on a watched cluster posts a desktop notification naming the cluster; click it to open
-            the failing object. Alerts are on once a cluster is kept watching (they need Flint.app). The Alerts inbox
-            keeps every incident, to acknowledge or snooze, and <b>Investigate with agent</b> copies a prompt about an
+          <p>A new problem on a watched cluster posts a desktop notification naming the cluster; on macOS, click it to
+            open that cluster. Alerts are on once a cluster is kept watching (on macOS they need Flint.app). The
+            Alerts inbox keeps recent incidents, to acknowledge or snooze, and <b>Investigate with agent</b> copies a prompt about an
             alert for the AI agent of your choice.</p>
         </article>
         <article class="card">
@@ -127,13 +127,14 @@
         <article class="card">
           <h3>Fleet actions</h3>
           <p>Restart, scale, apply YAML or delete across a set: a dry run per cluster, one confirmation, then one
-            cluster at a time, waiting for each rollout and stopping at the first failure. Protected clusters are left
+            cluster at a time, stopping at the first failure. Restart, scale and apply wait for each rollout; delete
+            does not wait. Protected clusters are left
             out.</p>
         </article>
         <article class="card">
           <h3>Problems, not noise</h3>
-          <p>Crash loops, pods Pending past a threshold (five minutes by default), stalled rollouts, failed Helm
-            releases, autoscalers at their limits and broken External Secrets stores count as problems. Toggle
+          <p>Crash loops, pods Pending past a threshold (five minutes by default), stalled rollouts,
+            autoscalers at their limits and broken External Secrets stores count as problems. Toggle
             Problems Only shows just those rows.</p>
         </article>
         <article class="card">
@@ -173,7 +174,8 @@
           <h3>Read-only until you say so</h3>
           <p>Every cluster not on your machine opens read-only: edits, deletes, actions and shells are off. Click the
             lock button by the cluster and choose Unlock for This Session or Trust This Cluster, or run Unlock
-            Cluster from the command palette. Each asks first and names the server.</p>
+            Cluster from the command palette. Each asks first and names the server; Lock Again and Stop Trusting
+            undo them.</p>
         </article>
         <article class="card">
           <h3>Careful changes</h3>
@@ -190,8 +192,8 @@
         </article>
         <article class="card">
           <h3>Port-forward, Helm and proxies</h3>
-          <p>Forward Port opens a local port to a pod or service. Show Helm Releases reads releases from Helm's own
-            records, no <code>helm</code> needed. Clusters behind an HTTP or SOCKS5 proxy connect through it.</p>
+          <p>Forward Port opens a local port to a pod or service. Show Helm Releases reads releases, read-only (v0.10 needs <code>helm</code> installed, and background
+            sign-in on an exec-plugin cluster; the next release reads Helm's records directly). Clusters behind an HTTP or SOCKS5 proxy connect through it.</p>
         </article>
         <article class="card">
           <h3>Keyboard first</h3>
