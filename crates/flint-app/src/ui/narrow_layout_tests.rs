@@ -1134,8 +1134,15 @@ async fn the_list_beside_the_detail_does_not_scroll_sideways(cx: &mut TestAppCon
     draw(cx, &t);
     draw(cx, &t);
     let all = drawn_columns(cx, &t);
-    t.click(cx, "row-uid-podinfo-frontend-7b9c8d5f4-abcde");
+    // By action: the middle of a row wider than its pane is not on screen to click.
+    t.dispatch(
+        cx,
+        "resource_list::SelectRow",
+        serde_json::json!({"namespace": "demo", "name": "podinfo-frontend-7b9c8d5f4-abcde"}),
+    )
+    .unwrap();
     draw(cx, &t);
+    assert!(t.detail(cx).is_some(), "the detail is open");
 
     for width in [1400., 1100., 960., 900.] {
         resize(cx, &t, width, 700.);
