@@ -62,8 +62,8 @@ use super::workspace::forwards::{self, AlertSwitch};
 use super::{menu_fit, pending_threshold, registry};
 use crate::notifications::investigate_prompt::{InvestigatePrompt, event_prompt};
 use crate::notifications::{
-    ACCEPTED_TEXT, DeliveryError, Notification, NotificationSender, clean, distinct_labels,
-    platform_sender,
+    ACCEPTED_TEXT, DeliveryError, Notification, NotificationSender, RECORDING_TAG_PREFIX, clean,
+    distinct_labels, platform_sender,
 };
 
 /// How many past alerts the app keeps to open from, at most [`MAX_PER_CLUSTER`] of one cluster.
@@ -1267,6 +1267,9 @@ pub struct AlertCenter {
     awaiting_permission: bool,
     /// What arose meanwhile, oldest first and at most [`MAX_HELD`].
     held: VecDeque<Notification>,
+    /// The number of the newest automatic recording start announced, or seen before this center
+    /// was made ([`ClustersModel::auto_recordings`]).
+    announced: u64,
     note: Option<&'static str>,
     /// Where the inbox is saved. `None` keeps it for this run only.
     history: Option<IncidentStore>,
@@ -1458,7 +1461,9 @@ impl AlertCenter {
                 cx.notify();
             }
             this.sync_enabled(cx);
+            this.announce_recordings(cx);
         });
+        let announced = (model.read(cx).auto_recordings.back()).map_or(0, |(number, _)| *number);
         let mut updates = model.read(cx).core().telemetry_updates();
         let on_change = cx.spawn(async move |this, cx| {
             while updates.changed().await {
@@ -1499,6 +1504,7 @@ impl AlertCenter {
             session: Arc::new(AtomicU64::new(0)),
             awaiting_permission: false,
             held: VecDeque::new(),
+            announced,
             note: None,
             history,
             saved,
@@ -1718,6 +1724,46 @@ impl AlertCenter {
             }
             self.delivery = Some(Delivery::AwaitingPermission);
             cx.notify();
+            return;
+        }
+        self.submit(notifications, cx);
+    }
+
+    /// Announces each recording started by itself on trouble since the last call, once, as an
+    /// alert is sent: only while alerts are on for its cluster, and held while the OS is asked
+    /// for permission. With alerts off for its cluster nothing is sent, as for a muted alert;
+    /// the recording itself is kept and listed in Recordings, which is its record.
+    fn announce_recordings(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let fresh: Vec<_> = (model.auto_recordings.iter())
+            .filter(|(number, _)| *number > self.announced)
+            .collect();
+        let Some((newest, _)) = fresh.last() else {
+            return;
+        };
+        self.announced = *newest;
+        let names = model.names();
+        let watching = model.any_kept_watching();
+        let notifications: Vec<Notification> = fresh
+            .iter()
+            .filter_map(|(_, started)| {
+                let summary = (model.clusters.iter()).find(|c| c.info.name == started.cluster)?;
+                let server = summary.info.server.as_deref();
+                let on = model
+                    .settings
+                    .alerts_on_while(&started.cluster, server, watching);
+                (on && self.enabled).then(|| {
+                    Notification::recording_started(started, &names.with_real(&started.cluster))
+                })
+            })
+            .collect();
+        if notifications.is_empty() {
+            return;
+        }
+        if self.awaiting_permission {
+            for notification in notifications {
+                self.hold(notification);
+            }
             return;
         }
         self.submit(notifications, cx);
@@ -2459,6 +2505,11 @@ pub(in crate::ui) fn install_full(
         // forward (a new window has none). Only when no window holding a workspace came up
         // does `alert_switch` refuse it with `NO_WINDOW` (#1099).
         super::background::show_window(cx);
+        // A recording started on trouble: its notification opens Recordings, not an alert.
+        if response.tag.starts_with(RECORDING_TAG_PREFIX) {
+            cx.dispatch_action(&registry::ShowRecordings);
+            return;
+        }
         if response.tag != super::background::NOTICE_TAG {
             center.update(cx, |center, cx| center.open(&response.tag, cx));
         }

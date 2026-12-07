@@ -33,6 +33,10 @@ const MAX_SCANNED_CHARS: usize = 4096;
 /// Shown in place of a name with nothing printable left.
 const UNNAMED: &str = "(unnamed)";
 
+/// What the tag of a notification about a recording starts with: a click on it opens
+/// Recordings, never an alert.
+pub const RECORDING_TAG_PREFIX: &str = "flint-recording-";
+
 /// A platform-neutral desktop notification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notification {
@@ -90,6 +94,27 @@ impl Notification {
             body,
             cluster: Arc::clone(cluster),
             tag: String::new(),
+        }
+    }
+
+    /// The notification that a recording started by itself on trouble (ADR-0018), for the
+    /// cluster `cluster_label` calls, as [`Self::from_event`] names it.
+    pub fn recording_started(started: &flint_core::AutoRecording, cluster_label: &str) -> Self {
+        let target = match &started.target {
+            flint_core::recordings::RecordingTarget::Workload { kind, name } => {
+                format!("{}/{}", clean(kind), clean(name))
+            }
+            flint_core::recordings::RecordingTarget::Pod { name } => clean(name),
+            flint_core::recordings::RecordingTarget::Selector { selector } => clean(selector),
+        };
+        Self {
+            title: format!("Recording started: {}", clean(cluster_label)),
+            body: format!(
+                "Recording trouble on {}/{target}: logs, events and usage",
+                clean(&started.namespace)
+            ),
+            cluster: Arc::from(started.cluster.as_str()),
+            tag: format!("{RECORDING_TAG_PREFIX}{}", started.id.0),
         }
     }
 
@@ -393,6 +418,31 @@ mod tests {
         let notification = Notification::from_event(&event, "prod");
         assert_eq!(notification.title, "Critical alert: prod");
         assert_eq!(notification.body, "Container keeps crashing: default/api-0");
+        assert_eq!(&*notification.cluster, "prod");
+    }
+
+    // covers UP-111
+    #[test]
+    fn a_recording_started_names_its_cluster_and_workload_cleaned() {
+        let started = flint_core::AutoRecording {
+            cluster: "prod".into(),
+            namespace: "shop".into(),
+            target: flint_core::recordings::RecordingTarget::Workload {
+                kind: "Deployment".into(),
+                name: "api<b>\u{202e}".into(),
+            },
+            id: flint_core::recordings::RecordingId(42),
+        };
+        let notification = Notification::recording_started(&started, "prod");
+        assert_eq!(notification.title, "Recording started: prod");
+        assert!(
+            notification
+                .body
+                .starts_with("Recording trouble on shop/Deployment/api")
+        );
+        assert_safe(&notification.body);
+        assert!(!notification.body.contains('<'));
+        assert_eq!(notification.tag, "flint-recording-42");
         assert_eq!(&*notification.cluster, "prod");
     }
 

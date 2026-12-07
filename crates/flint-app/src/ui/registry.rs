@@ -53,6 +53,7 @@ use super::list::combined::{
     ToggleCombinedProblems, ToggleCombinedWide, ToggleGroupByCluster,
 };
 pub use super::pending_threshold::SetPendingThreshold;
+pub use super::settings_auto_record::EditClusterAutoRecord;
 pub use super::settings_keep_watching::EditClusterKeepWatching;
 pub use super::settings_logs_paths::{
     AddKubeconfigPath, ChooseKubeconfigPaths, CopyKubeconfigPath, EditLogBufferLines,
@@ -2577,6 +2578,10 @@ const EDIT_CLUSTER_KEEP_WATCHING: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
     arg("enabled", "true or false", ArgKind::Bool),
 ];
+const EDIT_CLUSTER_AUTO_RECORD: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg("enabled", "true or false", ArgKind::Bool),
+];
 const RESET_CLUSTER_OVERRIDES: &[Arg] =
     &[arg("cluster", "kubeconfig context name", ArgKind::Cluster)];
 const ADD_CLUSTER_OVERRIDE: &[Arg] = &[Arg {
@@ -3255,6 +3260,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Keep one cluster watched in the background, or stop, in the Settings draft. A \
              cluster whose sign-in runs a command also needs its background sign-in switch.",
             EDIT_CLUSTER_KEEP_WATCHING,
+        )
+        .of(C::Flint, S::Settings),
+        Spec::with_args::<EditClusterAutoRecord>(
+            "Edit Cluster Record Trouble…",
+            "Record one cluster's crash loops, out-of-memory kills and failed Jobs by itself, or \
+             stop, in the Settings draft. It records while the cluster is kept watching.",
+            EDIT_CLUSTER_AUTO_RECORD,
         )
         .of(C::Flint, S::Settings),
         Spec::with_args::<ResetClusterOverrides>(

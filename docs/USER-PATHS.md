@@ -1465,8 +1465,12 @@ Deferred until cluster sets are scheduled (#199).
 ### UP-111 Catch trouble I wasn't watching
 - **When** automatic recording is on for a cluster and a pod starts crash-looping.
 - **Then** a recording of its workload starts by itself (at most 10 pods), I get a notification, and it stops 30 minutes
-  after the workload is healthy. On clusters where it is off, nothing records.
-- Tests: unit (triggers, caps, auto-stop), e2e.
+  after the workload is healthy. On clusters where it is off, nothing records. It is turned on per cluster in Settings'
+  Cluster overrides (Record trouble), records only while the cluster is kept watching, on the connection it is watched
+  on, and ends when that connection's definition changes or it is turned off. At most 4 such recordings run at once.
+  The notification follows the cluster's alert choice; with alerts off, the recording is still made and listed.
+- Tests: unit (`recordings/trigger.rs`, `logs/workload.rs` pod cap, `recordings/capture_tests.rs`, `settings.rs`
+  round trip, `notifications.rs`), e2e (planned).
 
 ### UP-112 Replay what happened
 - **When** I open Recordings (the sidebar's entry under Home, or Show Recordings in the palette), pick a recording from

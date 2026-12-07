@@ -4,7 +4,8 @@
 //! metric, empty for the built-in default. **Cluster overrides** is a table of the clusters whose
 //! thresholds, desktop alerts or watch mode differ from the global ones, or that are kept
 //! watched, one row per context, with a Reset per row and Add override to give another cluster
-//! a row. Its Keep watching column is [`super::settings_keep_watching`].
+//! a row. Its Keep watching column is [`super::settings_keep_watching`], its Record trouble
+//! column [`super::settings_auto_record`].
 //!
 //! Every edit goes into the Settings draft as the core's own write
 //! ([`flint_core::settings::SettingsWrite`]). A number typed out of its metric's range, or not a
@@ -33,6 +34,7 @@ use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
 use super::registry;
+use super::settings_auto_record;
 use super::settings_draft::Field;
 use super::settings_keep_watching::{self as keep_watching, KeepWatchingColumn, KeepWatchingDraft};
 use super::settings_view::{SettingsPage, Stop, group, ring};
@@ -373,6 +375,28 @@ impl OverrideRow {
             .any(|server| !self.known || self.watch_server.as_deref() == Some(server))
     }
 
+    /// Whether `shown` records its trouble by itself, at the server it points to now (proxy
+    /// included): an entry saved for another server records nothing, so it shows Off. A context
+    /// gone from the kubeconfig shows any entry it has, so it can be turned off.
+    pub fn auto_record(&self, shown: &Settings) -> bool {
+        if self.known {
+            return shown.auto_record(&self.context, self.watch_server.as_deref());
+        }
+        self.auto_record_entries(shown).next().is_some()
+    }
+
+    /// The servers `shown` records its trouble at.
+    fn auto_record_entries<'a>(
+        &'a self,
+        shown: &'a Settings,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        shown
+            .auto_record_clusters
+            .iter()
+            .filter(|entry| entry.context == self.context)
+            .map(|entry| entry.server.as_str())
+    }
+
     /// The servers `shown` keeps it watched at.
     fn watch_entries<'a>(&'a self, shown: &'a Settings) -> impl Iterator<Item = &'a str> + 'a {
         shown
@@ -393,6 +417,7 @@ impl OverrideRow {
             || self.watch(shown) != WatchChoice::Default
             // Saved for another server too: the row shows it Off, and can turn it on again.
             || self.watch_entries(shown).next().is_some()
+            || self.auto_record_entries(shown).next().is_some()
     }
 }
 
@@ -411,6 +436,12 @@ pub fn override_rows(
         .chain(shown.cluster_alerts.iter().map(|e| e.context.as_str()))
         .chain(shown.cluster_watch_mode.keys().map(String::as_str))
         .chain(shown.watched_clusters.iter().map(|e| e.context.as_str()))
+        .chain(
+            shown
+                .auto_record_clusters
+                .iter()
+                .map(|e| e.context.as_str()),
+        )
         .chain(added.iter().map(String::as_str))
         .collect();
     contexts.sort_unstable();
@@ -467,6 +498,8 @@ pub enum ThresholdStop {
     Alerts(usize),
     Watch(usize),
     Keep(usize),
+    /// A row's Record trouble.
+    Record(usize),
     /// The background sign-in switch under a row, drawn once Keep watching is turned on for a
     /// cluster whose sign-in runs a command.
     SignIn(usize),
@@ -483,6 +516,7 @@ impl ThresholdStop {
             | Self::Alerts(row)
             | Self::Watch(row)
             | Self::Keep(row)
+            | Self::Record(row)
             | Self::SignIn(row)
             | Self::Reset(row) => Some(row),
             Self::Global(_) | Self::Add | Self::Pick(_) => None,
@@ -496,6 +530,7 @@ impl ThresholdStop {
             Self::Alerts(_) => Self::Alerts(row),
             Self::Watch(_) => Self::Watch(row),
             Self::Keep(_) => Self::Keep(row),
+            Self::Record(_) => Self::Record(row),
             Self::SignIn(_) => Self::SignIn(row),
             Self::Reset(_) => Self::Reset(row),
             other => other,
@@ -510,6 +545,7 @@ impl ThresholdStop {
             Self::Alerts(row) => format!("settings-override-{row}-alerts").into(),
             Self::Watch(row) => format!("settings-override-{row}-watch").into(),
             Self::Keep(row) => format!("settings-override-{row}-keep-watching").into(),
+            Self::Record(row) => format!("settings-override-{row}-record-trouble").into(),
             Self::SignIn(row) => format!("settings-override-{row}-sign-in").into(),
             Self::Reset(row) => format!("settings-override-{row}-reset").into(),
             Self::Add => "settings-override-add".into(),
@@ -541,6 +577,7 @@ pub fn override_stops(layout: &OverridesLayout) -> Vec<ThresholdStop> {
             ThresholdStop::Alerts(row),
             ThresholdStop::Watch(row),
             ThresholdStop::Keep(row),
+            ThresholdStop::Record(row),
         ]);
         if layout.sign_in.contains(&row) {
             stops.push(ThresholdStop::SignIn(row));
@@ -660,6 +697,7 @@ pub fn scroll_index(stop: ThresholdStop, rows: usize) -> usize {
         | ThresholdStop::Alerts(row)
         | ThresholdStop::Watch(row)
         | ThresholdStop::Keep(row)
+        | ThresholdStop::Record(row)
         | ThresholdStop::SignIn(row)
         | ThresholdStop::Reset(row) => 1 + row,
         ThresholdStop::Add => 1 + rows,
@@ -685,9 +723,9 @@ pub fn render_overrides(
     let mut heading = group(
         "Cluster overrides",
         "Clusters whose warning thresholds, desktop alerts or watch mode differ from the global \
-         settings, or that are kept watched. An empty threshold shows the global value and \
-         follows it. Thresholds and alerts are bound to the server the context points to now. \
-         Reset leaves Keep watching as it is.",
+         settings, or that are kept watched or record trouble. An empty threshold shows the \
+         global value and follows it. Thresholds and alerts are bound to the server the context \
+         points to now. Reset leaves Keep watching and Record trouble as they are.",
         edited,
         theme,
     )
@@ -821,6 +859,7 @@ fn override_row(
     }
     let alerts = row.alerts(shown);
     let watch = row.watch(shown);
+    let kept_watching = row.keep_watching(shown);
     let alerts_stop = ThresholdStop::Alerts(index);
     let watch_stop = ThresholdStop::Watch(index);
     let reset_stop = ThresholdStop::Reset(index);
@@ -872,12 +911,17 @@ fn override_row(
         ))
         .child(labelled(
             "Keep watching",
-            keep_watching::cell(
+            keep_watching::cell(page, index, row, kept_watching, column, CHOICE_WIDTH, theme),
+            theme,
+        ))
+        .child(labelled(
+            settings_auto_record::HEADING,
+            settings_auto_record::cell(
                 page,
                 index,
                 row,
-                row.keep_watching(shown),
-                column,
+                row.auto_record(shown),
+                kept_watching,
                 CHOICE_WIDTH,
                 theme,
             ),
@@ -958,6 +1002,7 @@ fn row_edited(page: &SettingsPage, row: &OverrideRow) -> bool {
     let draft = &page.draft;
     if draft.is_edited(&Field::ClusterWatchMode(row.context.clone()))
         || draft.is_edited(&Field::KeepWatching(row.context.clone()))
+        || draft.is_edited(&Field::AutoRecord(row.context.clone()))
     {
         return true;
     }
@@ -974,7 +1019,10 @@ fn row_edited(page: &SettingsPage, row: &OverrideRow) -> bool {
 pub fn holds(field: &Field, overrides: bool) -> bool {
     match field {
         Field::Threshold { cluster, .. } => cluster.is_some() == overrides,
-        Field::ClusterAlerts(_) | Field::ClusterWatchMode(_) | Field::KeepWatching(_) => overrides,
+        Field::ClusterAlerts(_)
+        | Field::ClusterWatchMode(_)
+        | Field::KeepWatching(_)
+        | Field::AutoRecord(_) => overrides,
         _ => false,
     }
 }
@@ -1299,8 +1347,8 @@ mod unit_tests {
             candidates: Some(3),
             sign_in: Vec::new(),
         });
-        // A cell per metric, then Alerts, Watch, Keep and Reset.
-        const PER_ROW: usize = ThresholdMetric::ALL.len() + 4;
+        // A cell per metric, then Alerts, Watch, Keep, Record and Reset.
+        const PER_ROW: usize = ThresholdMetric::ALL.len() + 5;
         assert_eq!(stops.len(), 2 * PER_ROW + 1 + 3);
         assert_eq!(
             stops[0],

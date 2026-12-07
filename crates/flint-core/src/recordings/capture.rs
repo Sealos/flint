@@ -89,6 +89,8 @@ pub(crate) struct Capture {
     pub recorder: Arc<Recorder>,
     pub clients: Clients,
     pub every: Duration,
+    /// Most pods whose events and usage are kept: those whose logs are read first.
+    pub max_pods: usize,
 }
 
 /// One log feed of a recording, and what was taken from it.
@@ -441,14 +443,11 @@ impl Capture {
         )
         .await
         {
-            Ok((list, _)) => {
-                let mut pods = Pods::default();
-                for meta in list.into_iter().map(|p| p.metadata) {
-                    pods.names.extend(meta.name);
-                    pods.uids.extend(meta.uid);
-                }
-                Ok(pods)
-            }
+            Ok((list, _)) => Ok(capped(
+                list.into_iter().map(|p| p.metadata),
+                &known.streamed,
+                self.max_pods,
+            )),
             Err(error) => {
                 signed_out(&error)?;
                 tracing::debug!(error = %crate::cluster::error_chain(&error), "pods not read");
@@ -460,6 +459,27 @@ impl Capture {
             }
         }
     }
+}
+
+/// At most `max` of the pods `listed`: those `streamed` first, then the rest by name.
+fn capped(
+    listed: impl Iterator<Item = k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta>,
+    streamed: &HashSet<String>,
+    max: usize,
+) -> Pods {
+    let mut listed: Vec<_> = listed.filter(|meta| meta.name.is_some()).collect();
+    listed.sort_by_key(|meta| {
+        (
+            !streamed.contains(meta.name.as_deref().unwrap_or("")),
+            meta.name.clone(),
+        )
+    });
+    let mut pods = Pods::default();
+    for meta in listed.into_iter().take(max) {
+        pods.names.extend(meta.name);
+        pods.uids.extend(meta.uid);
+    }
+    pods
 }
 
 /// Every page of a list, up to [`LIST_PAGES`] of [`LIST_LIMIT`] items, and whether that was all.

@@ -381,6 +381,7 @@ async fn capture(dir: &std::path::Path, answer: &Arc<Mutex<Result<(), Unavailabl
         recorder,
         clients: clients(answer),
         every: Duration::from_millis(20),
+        max_pods: usize::MAX,
     }
 }
 
@@ -683,4 +684,24 @@ fn remembered_events_stay_bounded() {
         seen.events(&list, &watched, &Pods::default(), false, 0);
         assert!(seen.remembered() <= MAX_SEEN_EVENTS);
     }
+}
+
+// covers UP-111: an automatic recording keeps the events and usage of at most its pod cap, the
+// pods whose logs it reads first.
+#[test]
+fn events_and_usage_follow_at_most_the_pod_cap() {
+    let meta = |name: &str| k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+        name: Some(name.into()),
+        uid: Some(format!("uid-{name}")),
+        ..Default::default()
+    };
+    let listed = ["a", "b", "c", "d"].map(meta);
+    let streamed = std::collections::HashSet::from(["d".to_owned()]);
+    let pods = super::capped(listed.clone().into_iter(), &streamed, 2);
+    let mut names: Vec<_> = pods.names.into_iter().collect();
+    names.sort();
+    assert_eq!(names, ["a", "d"]);
+    assert!(pods.uids.contains("uid-d") && !pods.uids.contains("uid-b"));
+    let all = super::capped(listed.into_iter(), &streamed, usize::MAX);
+    assert_eq!(all.names.len(), 4);
 }

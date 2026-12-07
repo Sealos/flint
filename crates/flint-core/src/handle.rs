@@ -918,6 +918,9 @@ pub struct ClustersSnapshot {
 #[derive(Debug, Clone)]
 pub enum Event {
     ClustersChanged(Arc<ClustersSnapshot>),
+    /// A recording started by itself on a cluster in trouble (ADR-0018): announced once, through
+    /// the alert center.
+    RecordingStarted(Arc<AutoRecording>),
     /// Each cluster's keep-watching toggle, when any of them changed.
     KeepWatchingChanged(
         Arc<std::collections::BTreeMap<ClusterId, crate::keep_watching::KeepWatchView>>,
@@ -960,6 +963,15 @@ pub enum Event {
     },
     /// A problem worth showing that is not tied to one cluster's connection.
     Error(String),
+}
+
+/// A recording automatic recording started ([`Event::RecordingStarted`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoRecording {
+    pub cluster: ClusterId,
+    pub namespace: String,
+    pub target: crate::recordings::RecordingTarget,
+    pub id: crate::recordings::RecordingId,
 }
 
 /// What [`CoreHandle::store_for_tests`] returns: keep it while the test reads the stores.

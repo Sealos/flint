@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::FutureExt as _;
 use k8s_openapi::api::core::v1::Pod;
@@ -32,6 +32,9 @@ use crate::logs::{
 };
 use crate::recheck::{ContextPin, Pinned};
 use crate::recordings::capture::{self, Capture, Clients, Logs, Unavailable, Watched};
+use crate::recordings::trigger::{
+    self, AutoRecorder, Decision, Eligibility, MAX_AUTO_PODS, Trouble, troubles_of,
+};
 use crate::recordings::{
     Answer, ConnectionIdentity, Contents, IdentityMaterial, Query, Reader, Recorder, RecordingId,
     RecordingTarget, Retention,
@@ -52,6 +55,11 @@ pub(crate) const MAX_RECORDINGS: usize = 8;
 const START_TRIES: usize = 3;
 /// How long quitting waits for the recordings to end and the store to close.
 pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// How often automatic recording looks at the clusters that opted in.
+pub(super) const AUTO_RECORD_EVERY: Duration = Duration::from_secs(15);
+
+/// What a start answers: the recording, and whether this start made it.
+type StartReply = oneshot::Sender<Result<(RecordingId, bool), String>>;
 
 /// A running capture, or one ending.
 pub(super) struct Entry {
@@ -85,6 +93,10 @@ pub(crate) struct RecordingsShared {
 pub(super) struct Recordings {
     shared: RecordingsShared,
     tasks: Vec<JoinHandle<()>>,
+    /// Automatic recording on trouble ([`trigger`]).
+    auto: AutoRecorder,
+    /// Whether automatic recording has anything to look at: the ticker waits while it has not.
+    auto_wanted: Option<watch::Sender<bool>>,
 }
 
 impl RecordingsShared {
@@ -205,6 +217,26 @@ impl ClusterManager {
         target: RecordingTarget,
         reply: oneshot::Sender<Result<RecordingId, String>>,
     ) {
+        let (started, answer) = oneshot::channel();
+        self.begin_recording(cluster, namespace, target, usize::MAX, started);
+        tokio::spawn(async move {
+            let answer = answer
+                .await
+                .unwrap_or_else(|_| Err("the recording ended".into()));
+            let _ = reply.send(answer.map(|(id, _)| id));
+        });
+    }
+
+    /// [`Self::start_recording`], reading at most `max_pods` pods, answering whether this start
+    /// made the recording or found it running.
+    fn begin_recording(
+        &mut self,
+        cluster: String,
+        namespace: String,
+        target: RecordingTarget,
+        max_pods: usize,
+        reply: StartReply,
+    ) {
         if let Err(error) = check_target(&namespace, &target) {
             let _ = reply.send(Err(error));
             return;
@@ -273,7 +305,7 @@ impl ClusterManager {
             let (opened, id, stopped, ended) = match opening.start().await {
                 Ok(Started::New(opened, id, stopped, ended)) => (opened, id, stopped, ended),
                 Ok(Started::Running(id)) => {
-                    let _ = reply.send(Ok(id));
+                    let _ = reply.send(Ok((id, false)));
                     return;
                 }
                 Err(error) => {
@@ -281,9 +313,9 @@ impl ClusterManager {
                     return;
                 }
             };
-            let _ = reply.send(Ok(id));
+            let _ = reply.send(Ok((id, true)));
             let clients = asking.clients(opened.keys, opened.identity.clone());
-            let logs = feeds(&subject, &containers, &clients, &routes);
+            let logs = feeds(&subject, &containers, &clients, &routes, max_pods);
             let capture = Capture {
                 id,
                 identity: opened.identity,
@@ -292,6 +324,7 @@ impl ClusterManager {
                 recorder: opened.recorder,
                 clients,
                 every: capture::SAMPLE_EVERY,
+                max_pods,
             };
             shared.run(id, capture, logs, stopped, ended).await;
         });
@@ -356,6 +389,155 @@ impl ClusterManager {
         tokio::spawn(async move {
             let _ = reply.send(shared.query(config_dir, query).await);
         });
+    }
+
+    /// Starts the ticker that asks for [`Self::sync_auto_recordings`] every
+    /// [`AUTO_RECORD_EVERY`] while automatic recording has anything to look at.
+    pub(super) fn start_auto_ticker(&mut self) {
+        let (wanted_tx, mut wanted) = watch::channel(false);
+        self.recordings.auto_wanted = Some(wanted_tx);
+        let internal = self.internal_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                if wanted.wait_for(|on| *on).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(AUTO_RECORD_EVERY).await;
+                if internal.send(Internal::AutoRecordTick).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Tells the ticker whether a cluster opted in or an automatic recording is tracked.
+    pub(super) fn sync_auto_ticker(&self) {
+        let wanted =
+            !self.settings.auto_record_clusters.is_empty() || !self.recordings.auto.is_idle();
+        if let Some(sender) = &self.recordings.auto_wanted {
+            sender.send_if_modified(|on| std::mem::replace(on, wanted) != wanted);
+        }
+    }
+
+    /// One pass of automatic recording over every cluster that opted in or has a recording
+    /// tracked: starts and stops what [`AutoRecorder`] decides. Reads only.
+    pub(super) fn sync_auto_recordings(&mut self) {
+        let now = Instant::now();
+        let mut clusters: Vec<String> = self.recordings.auto.clusters();
+        for entry in &self.settings.auto_record_clusters {
+            if !clusters.contains(&entry.context) {
+                clusters.push(entry.context.clone());
+            }
+        }
+        let mut decisions = Vec::new();
+        for cluster in clusters {
+            let eligibility = self.auto_eligibility(&cluster);
+            let troubles = self.auto_troubles(&cluster);
+            let running = self.recordings.shared.running();
+            let alive = |id: RecordingId| running.get(&id).is_some_and(|e| e.stop.is_some());
+            decisions.extend(self.recordings.auto.observe(
+                &cluster,
+                eligibility,
+                troubles.as_ref(),
+                alive,
+                now,
+            ));
+        }
+        for decision in decisions {
+            match decision {
+                Decision::Start { cluster, trouble } => self.start_auto(cluster, trouble),
+                Decision::Stop { id, .. } => {
+                    let (reply, _) = oneshot::channel();
+                    self.stop_recording(id, reply);
+                }
+            }
+        }
+    }
+
+    /// Whether `cluster`'s trouble may be recorded now: opted in at the exact server it is
+    /// reached at (proxy included), and kept watching. A pause or a wait for a sign-in holds.
+    fn auto_eligibility(&self, cluster: &str) -> Eligibility {
+        let Some(slot) = self.cluster(cluster) else {
+            return Eligibility::Off;
+        };
+        let grant = slot.info.grant_server();
+        if !self.settings.auto_record(cluster, grant.as_deref()) {
+            return Eligibility::Off;
+        }
+        match (self.keep_status(cluster), slot.fingerprint) {
+            (KeepWatching::Watching, Some(definition)) => Eligibility::Recording { definition },
+            (KeepWatching::Watching | KeepWatching::Paused | KeepWatching::SignInNeeded, _) => {
+                Eligibility::Hold
+            }
+            (KeepWatching::Off | KeepWatching::NeedsConfirming, _) => Eligibility::Off,
+        }
+    }
+
+    /// The workloads in trouble on `cluster` by its feed now, if its feed is of the slot as it
+    /// is, still runs and could read the cluster.
+    fn auto_troubles(&self, cluster: &str) -> Option<trigger::Troubles> {
+        let slot = self.cluster(cluster)?;
+        let feed = self
+            .telemetry
+            .get(cluster)
+            .filter(|feed| !feed.stopped && feed.generation == slot.generation)?;
+        let snapshot = &feed.snapshot;
+        match snapshot.availability {
+            crate::telemetry::Availability::Checked | crate::telemetry::Availability::Partial => {
+                Some(troubles_of(&snapshot.problems, &snapshot.unchecked))
+            }
+            _ => None,
+        }
+    }
+
+    /// Starts recording `trouble` on `cluster`, at most [`MAX_AUTO_PODS`] pods, and reports
+    /// back as [`Internal::AutoRecordingStarted`].
+    fn start_auto(&mut self, cluster: String, trouble: Trouble) {
+        let (reply, answer) = oneshot::channel();
+        let internal = self.internal_tx.clone();
+        let (namespace, target) = (trouble.namespace.clone(), trouble.target());
+        self.begin_recording(cluster.clone(), namespace, target, MAX_AUTO_PODS, reply);
+        tokio::spawn(async move {
+            let result = answer
+                .await
+                .unwrap_or_else(|_| Err("the recording ended".into()));
+            let _ = internal.send(Internal::AutoRecordingStarted {
+                cluster,
+                trouble,
+                result,
+            });
+        });
+    }
+
+    /// The answer to an automatic start: a new recording is announced, once.
+    pub(super) fn auto_recording_started(
+        &mut self,
+        cluster: String,
+        trouble: Trouble,
+        result: Result<(RecordingId, bool), String>,
+    ) {
+        if let Err(error) = &result {
+            tracing::info!(%error, "an automatic recording did not start");
+        }
+        let new = match &result {
+            Ok((id, true)) => Some(*id),
+            _ => None,
+        };
+        self.recordings
+            .auto
+            .started(&cluster, &trouble, result, Instant::now());
+        if let Some(id) = new
+            && self.recordings.auto.owns(&cluster, id)
+        {
+            self.emit(crate::handle::Event::RecordingStarted(Arc::new(
+                crate::handle::AutoRecording {
+                    cluster,
+                    namespace: trouble.namespace.clone(),
+                    target: trouble.target(),
+                    id,
+                },
+            )));
+        }
     }
 
     /// The client a recording of `cluster`, pinned to `pin`, reads with now, and what its
@@ -516,6 +698,7 @@ fn feeds(
     containers: &[String],
     clients: &Clients,
     routes: &watch::Receiver<u64>,
+    max_pods: usize,
 ) -> Vec<Logs> {
     let lookup: logs::ClientLookup = {
         let clients = clients.clone();
@@ -551,7 +734,10 @@ fn feeds(
         LogSubject::Workload(_) => vec![(subject.clone(), LineSource::new("", ""))],
     };
     let bytes = (BUFFER_BYTES / subjects.len().max(1)).max(1024 * 1024);
-    let config = SessionConfig::new(BUFFER_LINES, bytes);
+    let config = SessionConfig {
+        max_pods,
+        ..SessionConfig::new(BUFFER_LINES, bytes)
+    };
     subjects
         .into_iter()
         .map(|(subject, untagged)| {

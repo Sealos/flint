@@ -320,6 +320,7 @@ async fn closing_ends_running_recordings_first() {
         recorder: recorder.clone(),
         clients: Arc::new(|| Box::pin(async { Err(Unavailable::Disconnected) })),
         every: Duration::from_millis(20),
+        max_pods: usize::MAX,
     };
     let running = shared.clone();
     tokio::spawn(async move { running.run(id, capture, Vec::new(), stopped, ended).await });

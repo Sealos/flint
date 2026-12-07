@@ -847,3 +847,105 @@ async fn reset_of_a_repointed_context_drops_its_hidden_edits(cx: &mut TestAppCon
     let s = state(cx, &t).settings;
     assert!(!s.dirty, "nothing is left to save: {s:?}");
 }
+
+/// What Record trouble pins `context` to: its grant server, as the kubeconfig gives it now.
+fn grant_server(cx: &mut TestAppContext, t: &TestWorkspace, context: &str) -> String {
+    t.model.read_with(cx, |model, _| {
+        model
+            .clusters
+            .iter()
+            .find(|c| c.info.name == context)
+            .and_then(|c| c.info.grant_server())
+            .unwrap()
+    })
+}
+
+fn auto_record_edit(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    context: &str,
+) -> Option<flint_core::settings::SettingsWrite> {
+    t.workspace
+        .read_with(cx, |ws, _| ws.settings_auto_record_edit(context))
+}
+
+// covers #110: Record trouble turned on waits in the draft pinned to the context's grant server,
+// shows On, and Save writes it; turned off, the draft holds no server and Save removes it.
+#[gpui_kit::test]
+async fn record_trouble_is_edited_in_the_draft_and_saved(cx: &mut TestAppContext) {
+    use flint_core::settings::SettingsWrite;
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_section(cx, dir.path(), "cluster_overrides").await;
+    let server = grant_server(cx, &t, "kind-alpha");
+    edit(
+        cx,
+        &t,
+        "settings::EditClusterAutoRecord",
+        json!({ "cluster": "kind-alpha", "enabled": true }),
+    );
+    assert_eq!(
+        auto_record_edit(cx, &t, "kind-alpha"),
+        Some(SettingsWrite::AutoRecord {
+            context: "kind-alpha".into(),
+            server: Some(server.clone()),
+        })
+    );
+    assert_eq!(
+        state(cx, &t).settings.edited,
+        ["auto_record_clusters.kind-alpha"]
+    );
+    assert_eq!(
+        t.label(cx, "settings-override-0-record-trouble").as_deref(),
+        Some("Record trouble kind-alpha: On")
+    );
+    assert!(t.settings_toml().is_empty(), "nothing written before Save");
+    t.click(cx, "settings-save");
+    let saved = server.clone();
+    wait_for_file(cx, &t, move |s| s.auto_record("kind-alpha", Some(&saved))).await;
+    // The saved state shows, with nothing left in the draft.
+    assert_eq!(auto_record_edit(cx, &t, "kind-alpha"), None);
+    assert_eq!(
+        t.label(cx, "settings-override-0-record-trouble").as_deref(),
+        Some("Record trouble kind-alpha: On")
+    );
+
+    // Its control turns it off.
+    t.click(cx, "settings-override-0-record-trouble");
+    assert_eq!(
+        auto_record_edit(cx, &t, "kind-alpha"),
+        Some(SettingsWrite::AutoRecord {
+            context: "kind-alpha".into(),
+            server: None,
+        })
+    );
+    assert_eq!(
+        t.label(cx, "settings-override-0-record-trouble").as_deref(),
+        Some("Record trouble kind-alpha: Off")
+    );
+    t.click(cx, "settings-save");
+    wait_for_file(cx, &t, |s| s.auto_record_clusters.is_empty()).await;
+}
+
+// covers #110: turning Record trouble on is refused for a context not in the kubeconfig;
+// turning it off always can.
+#[gpui_kit::test]
+async fn record_trouble_needs_a_cluster_in_the_kubeconfig(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_section(cx, dir.path(), "cluster_overrides").await;
+    let refused = t.dispatch(
+        cx,
+        "settings::EditClusterAutoRecord",
+        json!({ "cluster": "nowhere", "enabled": true }),
+    );
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(auto_record_edit(cx, &t, "nowhere"), None);
+    assert!(
+        t.dispatch(
+            cx,
+            "settings::EditClusterAutoRecord",
+            json!({ "cluster": "nowhere", "enabled": false }),
+        )
+        .is_ok()
+    );
+    assert!(!state(cx, &t).settings.dirty);
+}

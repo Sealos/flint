@@ -9,7 +9,7 @@ pub(super) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// Each schema change, in order. Version `n` is the database after the first `n`. Only ever
 /// append: a database already at some version has had every step up to it.
-const MIGRATIONS: &[&str] = &[TABLES];
+const MIGRATIONS: &[&str] = &[TABLES, OWNERS];
 
 /// The tables holding a recording's rows, each with `id`, `recording_id`, `at_ms` and `bytes`.
 pub(super) const ROW_TABLES: [&str; 3] = ["log_lines", "events", "metric_samples"];
@@ -87,6 +87,10 @@ CREATE TABLE gaps (
 CREATE UNIQUE INDEX gaps_open ON gaps (recording_id) WHERE to_ms IS NULL;
 CREATE INDEX gaps_by_time ON gaps (recording_id, from_ms);
 ";
+
+/// Which writer runs a recording: the token of the store that started it. Empty on rows from
+/// before owners, which no writer runs.
+const OWNERS: &str = "ALTER TABLE recordings ADD COLUMN owner TEXT NOT NULL DEFAULT '';";
 
 /// Brings a database up to the newest version, each step in a transaction of its own with its version,
 /// so a step that fails leaves the database at the version before it. A database of a newer
