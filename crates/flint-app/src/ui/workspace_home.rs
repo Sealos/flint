@@ -39,6 +39,10 @@ use super::super::registry::{
 use super::Workspace;
 use super::forwards::{Confirmed, ForwardMove, SWITCH_QUESTION};
 
+#[cfg(test)]
+#[path = "workspace_home_problems_tests.rs"]
+mod problems_tests;
+
 /// How long a click waits for a discovery that vouches for its kind, after one that could not.
 pub(super) const PARTIAL_DISCOVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
