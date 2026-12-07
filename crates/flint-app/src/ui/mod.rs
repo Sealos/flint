@@ -113,6 +113,7 @@ mod view_state;
 mod workspace;
 mod write_binding;
 mod write_confirm;
+mod write_follow;
 mod yaml_diff;
 
 use std::cell::Cell;

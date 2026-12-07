@@ -214,6 +214,10 @@ pub enum RolloutWait {
     Finished,
     /// The rollout cannot finish automatically, or the controller gave up.
     Failed(String),
+    /// The change reached the spec, but the controller holds its pods back: a paused Deployment,
+    /// or a StatefulSet or DaemonSet updated `OnDelete`. Its pods keep the old template until
+    /// someone resumes it or deletes them.
+    Held(String),
 }
 
 /// Where `object`'s rollout stands, if `kind` has rollouts: Deployments, StatefulSets and
@@ -229,6 +233,9 @@ pub fn rollout_wait(kind: &KindId, object: &Value) -> Option<RolloutWait> {
 pub(crate) struct Written {
     /// A rollout restart, which a workload updated `OnDelete` never carries out by itself.
     pub(crate) restart: bool,
+    /// The write changed the pod template (a restart does too): its pods must be replaced, which
+    /// a paused Deployment or a workload updated `OnDelete` does not do by itself.
+    pub(crate) template: bool,
     /// When the write was sent. A `ProgressDeadlineExceeded` condition dated before it is about
     /// an earlier change, which the controller keeps through a scale or a pause.
     pub(crate) at: Timestamp,
@@ -247,35 +254,64 @@ fn judge(kind: &KindId, object: &Value, written: Option<Written>) -> Option<Roll
     if !crate::action_kinds::restarts(kind) {
         return None;
     }
-    let restart = written.is_some_and(|w| w.restart);
+    let held = Held::of(written);
     match kind.plural() {
         "deployments" => deployment_wait(
             &serde_json::from_value(object.clone()).ok()?,
             written.map(|w| w.at),
-            restart,
+            held,
         ),
-        "statefulsets" => stateful_set_wait(&serde_json::from_value(object.clone()).ok()?, restart),
-        "daemonsets" => daemon_set_wait(&serde_json::from_value(object.clone()).ok()?, restart),
+        "statefulsets" => stateful_set_wait(&serde_json::from_value(object.clone()).ok()?, held),
+        "daemonsets" => daemon_set_wait(&serde_json::from_value(object.clone()).ok()?, held),
         _ => None,
     }
 }
 
 const NOT_SEEN: &str = "the controller has not seen the change yet";
+
+/// What a wait knows of the write that a controller may hold back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// The write changed no pod template: only counts are waited for.
+    Counts,
+    /// A rollout restart.
+    Restart,
+    /// Another change of the pod template.
+    Template,
+}
+
+impl Held {
+    fn of(written: Option<Written>) -> Self {
+        match written {
+            Some(w) if w.restart => Self::Restart,
+            Some(w) if w.template => Self::Template,
+            _ => Self::Counts,
+        }
+    }
+
+    fn template(self) -> bool {
+        self != Self::Counts
+    }
+}
 /// Why a restart of a workload updated `OnDelete` does not roll out. A fleet preview refuses it
 /// first; this is for a strategy changed after that.
 pub(crate) const ON_DELETE_RESTART: &str = "OnDelete pods change only when deleted";
 /// Why a restart of a Deployment paused since its review does not roll out.
 pub(crate) const PAUSED_RESTART: &str =
     "the Deployment was paused after the restart: its pods change only once it is resumed";
+/// Why another change of a paused Deployment's pod template does not roll out.
+pub(crate) const PAUSED_TEMPLATE: &str =
+    "the Deployment is paused: its pods change only once it is resumed";
 
 /// Judged only once the controller has seen the latest spec: a failure or a success it reports
 /// before that is about an earlier change. With `since`, a deadline condition dated before it
 /// is too. A paused Deployment neither rolls out nor checks its deadline, so only its replica
-/// counts are waited for, except after a `restart`: its old pods would pass for restarted ones.
+/// counts are waited for, except after a change of its pod template (a restart too): its old
+/// pods would pass for new ones, so the change is held.
 fn deployment_wait(
     deployment: &Deployment,
     since: Option<Timestamp>,
-    restart: bool,
+    held: Held,
 ) -> Option<RolloutWait> {
     let Some(status) = deployment.status.as_ref() else {
         return Some(RolloutWait::Waiting(NOT_SEEN.to_owned()));
@@ -296,8 +332,10 @@ fn deployment_wait(
         let message = reading.progressing.and_then(|c| c.message.clone());
         RolloutWait::Failed(message.unwrap_or_else(|| "progress deadline exceeded".to_owned()))
     } else if deployment.spec.paused == Some(true) {
-        if restart {
-            RolloutWait::Failed(PAUSED_RESTART.to_owned())
+        if held == Held::Restart {
+            RolloutWait::Held(PAUSED_RESTART.to_owned())
+        } else if held.template() {
+            RolloutWait::Held(PAUSED_TEMPLATE.to_owned())
         } else if available >= desired && total <= desired {
             RolloutWait::Finished
         } else {
@@ -341,12 +379,12 @@ fn on_delete(strategy: Option<&str>) -> bool {
     strategy == Some("OnDelete")
 }
 
-fn stateful_set_wait(set: &StatefulSet, restart: bool) -> Option<RolloutWait> {
+fn stateful_set_wait(set: &StatefulSet, held: Held) -> Option<RolloutWait> {
     let spec = &set.spec;
     let strategy = spec.update_strategy.as_ref();
     let on_delete = on_delete(strategy.and_then(|s| s.type_.as_deref()));
-    if restart && on_delete {
-        return Some(RolloutWait::Failed(ON_DELETE_RESTART.to_owned()));
+    if held.template() && on_delete {
+        return Some(RolloutWait::Held(ON_DELETE_RESTART.to_owned()));
     }
     let Some(status) = set.status.as_ref() else {
         return Some(RolloutWait::Waiting(NOT_SEEN.to_owned()));
@@ -387,11 +425,11 @@ fn stateful_set_wait(set: &StatefulSet, restart: bool) -> Option<RolloutWait> {
     })
 }
 
-fn daemon_set_wait(set: &DaemonSet, restart: bool) -> Option<RolloutWait> {
+fn daemon_set_wait(set: &DaemonSet, held: Held) -> Option<RolloutWait> {
     let strategy = set.spec.update_strategy.as_ref();
     let on_delete = on_delete(strategy.and_then(|s| s.type_.as_deref()));
-    if restart && on_delete {
-        return Some(RolloutWait::Failed(ON_DELETE_RESTART.to_owned()));
+    if held.template() && on_delete {
+        return Some(RolloutWait::Held(ON_DELETE_RESTART.to_owned()));
     }
     let Some(status) = set.status.as_ref() else {
         return Some(RolloutWait::Waiting(NOT_SEEN.to_owned()));

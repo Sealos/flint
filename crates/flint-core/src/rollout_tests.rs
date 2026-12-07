@@ -219,7 +219,7 @@ fn a_restart_of_a_deployment_paused_since_fails_its_wait() {
     let paused = serde_json::to_value(paused).unwrap();
     assert_eq!(
         restart_wait("deployments", &paused),
-        Some(RolloutWait::Failed(PAUSED_RESTART.to_owned()))
+        Some(RolloutWait::Held(PAUSED_RESTART.to_owned()))
     );
     assert_eq!(wait_of("deployments", paused), Some(RolloutWait::Finished));
 }
@@ -228,6 +228,7 @@ fn a_restart_of_a_deployment_paused_since_fails_its_wait() {
 fn restart_wait(plural: &str, object: &Value) -> Option<RolloutWait> {
     let written = Written {
         restart: true,
+        template: true,
         at: now(),
     };
     rollout_wait_after(&KindId::new("apps", plural), object, written)
@@ -282,6 +283,7 @@ fn a_deployment_past_its_progress_deadline_fails_the_wait() {
 fn wait_after(object: &Deployment, minutes_ago: i64) -> Option<RolloutWait> {
     let written = Written {
         restart: false,
+        template: false,
         at: now() - SignedDuration::from_mins(minutes_ago),
     };
     let object = serde_json::to_value(object).unwrap();
@@ -376,7 +378,7 @@ fn a_stateful_set_wait_follows_ready_replicas_revisions_and_partition() {
     );
     assert_eq!(
         restart_wait("statefulsets", &ready),
-        Some(RolloutWait::Failed(ON_DELETE_RESTART.to_owned()))
+        Some(RolloutWait::Held(ON_DELETE_RESTART.to_owned()))
     );
     let starting = json!({"observedGeneration": 2, "replicas": 3, "readyReplicas": 1});
     assert!(matches!(
@@ -456,7 +458,7 @@ fn a_daemon_set_wait_follows_updated_and_available_pods() {
     on_delete["spec"]["updateStrategy"] = json!({"type": "OnDelete"});
     assert_eq!(
         restart_wait("daemonsets", &on_delete),
-        Some(RolloutWait::Failed(ON_DELETE_RESTART.to_owned()))
+        Some(RolloutWait::Held(ON_DELETE_RESTART.to_owned()))
     );
     assert_eq!(
         wait_of("daemonsets", on_delete),
@@ -469,4 +471,62 @@ fn a_kind_without_rollouts_has_no_wait() {
     let config = json!({"metadata": {"name": "c"}, "data": {}});
     assert_eq!(rollout_wait(&KindId::new("", "configmaps"), &config), None);
     assert_eq!(wait_of("replicasets", config), None);
+}
+
+/// [`rollout_wait_after`] a write that changed the pod template, not a restart.
+fn template_wait(plural: &str, object: &Value) -> Option<RolloutWait> {
+    let written = Written {
+        restart: false,
+        template: true,
+        at: now(),
+    };
+    rollout_wait_after(&KindId::new("apps", plural), object, written)
+}
+
+// covers #1073: a new pod template on a paused Deployment, or on a StatefulSet or DaemonSet
+// updated OnDelete, is held: its pods keep the old template, so it is never finished, while a
+// change of counts alone is still waited for as before.
+#[test]
+fn a_template_change_a_controller_holds_back_is_not_finished() {
+    let paused = deployment(
+        json!({"replicas": 3, "updatedReplicas": 3, "availableReplicas": 3}),
+        json!({"paused": true}),
+    );
+    let paused = serde_json::to_value(paused).unwrap();
+    assert_eq!(
+        template_wait("deployments", &paused),
+        Some(RolloutWait::Held(PAUSED_TEMPLATE.to_owned()))
+    );
+    let counts = Written {
+        restart: false,
+        template: false,
+        at: now(),
+    };
+    let deployments = KindId::new("apps", "deployments");
+    assert_eq!(
+        rollout_wait_after(&deployments, &paused, counts),
+        Some(RolloutWait::Finished)
+    );
+    let ready_set = json!({
+        "metadata": {"name": "db", "generation": 2},
+        "spec": {"replicas": 1, "selector": {}, "serviceName": "db", "template": {},
+                 "updateStrategy": {"type": "OnDelete"}},
+        "status": {"observedGeneration": 2, "replicas": 1, "readyReplicas": 1,
+                   "availableReplicas": 1, "currentRevision": "r1", "updateRevision": "r2"},
+    });
+    assert_eq!(
+        template_wait("statefulsets", &ready_set),
+        Some(RolloutWait::Held(ON_DELETE_RESTART.to_owned()))
+    );
+    let agent = json!({
+        "metadata": {"name": "agent", "generation": 2},
+        "spec": {"selector": {}, "template": {}, "updateStrategy": {"type": "OnDelete"}},
+        "status": {"observedGeneration": 2, "desiredNumberScheduled": 1,
+                   "currentNumberScheduled": 1, "numberMisscheduled": 0, "numberReady": 1,
+                   "numberAvailable": 1},
+    });
+    assert_eq!(
+        template_wait("daemonsets", &agent),
+        Some(RolloutWait::Held(ON_DELETE_RESTART.to_owned()))
+    );
 }

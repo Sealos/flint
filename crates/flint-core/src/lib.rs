@@ -61,6 +61,7 @@ pub mod recordings;
 pub mod redact;
 pub mod replicas;
 pub mod rollout;
+pub mod rollout_follow;
 pub mod secret_edit;
 pub mod settings;
 pub mod store;
