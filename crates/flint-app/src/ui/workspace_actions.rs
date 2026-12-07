@@ -83,7 +83,7 @@ use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
     NamespacePickerPrevious, OpenNamespaceFilter, PauseAutoscaler, ProtectNode, RestartObject,
     ResumeAutoscaler, ResumeCronJob, ScaleObject, ShowDrainReport, StopFollowingRollouts,
-    SuspendCronJob, TriggerCronJob, UncordonNode, UnprotectNode,
+    SuspendCronJob, TriggerCronJob, UncordonNode, UndoRollout, UnprotectNode,
 };
 use super::super::registry::{
     ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
@@ -287,6 +287,9 @@ impl Workspace {
         })
         .bind::<TriggerCronJob>(|this, _, window, cx| {
             resource_actions::request(this, ResourceAction::TriggerCronJob, window, cx)
+        })
+        .bind::<UndoRollout>(|this, _, window, cx| {
+            resource_actions::request(this, ResourceAction::UndoRollout, window, cx)
         })
         .bind::<ShowDrainReport>(|this, _, window, cx| {
             let names = this.cluster_names(cx);
@@ -672,6 +675,9 @@ impl Workspace {
             })
             .when::<TriggerCronJob>(|ws, cx| {
                 resource_actions::available(ws, ResourceAction::TriggerCronJob, cx).is_ok()
+            })
+            .when::<UndoRollout>(|ws, cx| {
+                resource_actions::available(ws, ResourceAction::UndoRollout, cx).is_ok()
             })
             .when::<RestartAcrossSet>(|ws, cx| {
                 fleet_view::available(ws, FleetChoice::RolloutRestart, cx).is_ok()

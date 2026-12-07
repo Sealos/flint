@@ -19,7 +19,7 @@
 //! To add an action: a [`WriteProposal`] variant, a [`WriteAction`] variant, and an arm in
 //! `prepare` and in `execute`. Each request goes through `RequestGate::client`. The resource
 //! actions (delete, scale, restart, cordon, drain, an autoscaler's pause, a CronJob's
-//! suspension or trigger) are in `write_actions`.
+//! suspension or trigger, a Deployment's rollout undo) are in `write_actions`.
 
 use std::future::Future;
 use std::time::Duration;
@@ -43,6 +43,7 @@ use crate::protection::WriteRefusal;
 use crate::read::{self, KindId, KindInfo};
 use crate::recheck::ContextPin;
 use crate::redact;
+use crate::rollout_undo::UndoPlan;
 use crate::secret_edit;
 use crate::write_actions;
 pub use crate::write_actions::{
@@ -130,6 +131,8 @@ pub enum WriteProposal {
     Suspend(SuspendChange),
     /// Create a Job from a CronJob's template now ([`crate::cronjob_trigger`]).
     TriggerNow,
+    /// Put back a Deployment's pod template of its previous revision ([`crate::rollout_undo`]).
+    UndoRollout,
 }
 
 /// A reviewed change, ready to run.
@@ -259,6 +262,12 @@ pub enum ResourceChange {
         suspended: bool,
         active_jobs: usize,
         concurrency_policy: String,
+    },
+    /// Put back the pod template of a Deployment's previous revision, read from its ReplicaSets
+    /// at review: another pod template, revision or pause by then is a conflict, and the write
+    /// tests the `resourceVersion` of the run's own read.
+    UndoRollout {
+        plan: UndoPlan,
     },
 }
 
@@ -778,6 +787,7 @@ impl CoreHandle {
                 &action.reviewed,
             )
             .await
+            .map(|_| ())
         });
         async move { task.await.unwrap_or(Err(WriteRefusal::Stopped.into())) }
     }
@@ -1079,7 +1089,20 @@ async fn prepare(
                 }
                 _ => None,
             };
-            let change = write_actions::review(kind, live, proposal, scale.as_ref())?;
+            // An undo reads the Deployment's ReplicaSets for its previous revision.
+            let replica_sets = match proposal {
+                WriteProposal::UndoRollout => {
+                    Some(write_actions::replica_sets_of(gate, kind, target, live).await?)
+                }
+                _ => None,
+            };
+            let mut change = write_actions::review(
+                kind,
+                live,
+                proposal,
+                scale.as_ref(),
+                replica_sets.as_deref(),
+            )?;
             let reviewed =
                 write_actions::reviewed(gate, kind, &target.name, live, &change, scale).await?;
             // The server checks a pause, a node's protection, a refresh, a CronJob's suspension or
@@ -1092,8 +1115,14 @@ async fn prepare(
                     | ResourceChange::RefreshExternalSecret { .. }
                     | ResourceChange::Suspend { .. }
                     | ResourceChange::TriggerNow { .. }
+                    | ResourceChange::UndoRollout { .. }
             ) {
-                write_actions::dry_run(gate, kind, target, &change, &reviewed).await?;
+                let answer = write_actions::dry_run(gate, kind, target, &change, &reviewed).await?;
+                // An undo is held to the template the server stored in its dry run, admission
+                // and defaults applied: the write must store that one.
+                if let ResourceChange::UndoRollout { plan } = &mut change {
+                    plan.dry_run_stored(answer.as_ref());
+                }
             }
             return Ok(WriteAction::Resource(ReviewedAction {
                 bound: target.clone(),

@@ -362,7 +362,10 @@ actions!(
         ResumeCronJob,
         /// Create a Job from the selected CronJob's template now, after a review of the exact Job
         /// and a confirmation.
-        TriggerCronJob
+        TriggerCronJob,
+        /// Put back the selected Deployment's previous revision, after a review of the pod
+        /// template's diff and a confirmation.
+        UndoRollout
     ]
 );
 actions!(
@@ -4160,6 +4163,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Restart Selected Workload",
             "Restart the pods of the selected Deployment, DaemonSet or StatefulSet, after a \
              confirmation.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<UndoRollout>(
+            "Undo Selected Deployment's Rollout",
+            "Put back the pod template of the selected Deployment's previous revision, after a \
+             confirmation that shows the template's diff.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<CordonNode>(

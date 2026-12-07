@@ -26,8 +26,8 @@ use super::registry::{
     ShowAllNamespaces, ShowDrainReport, ShowFleetRun, ShowHelmReleases, ShowOverview,
     ShowPortForwards, ShowYaml, StopFleetRun, SuspendCronJob, ToggleClusterPicking,
     ToggleClusterSidebar, ToggleDock, ToggleKeepWatching, ToggleNavigation,
-    ToggleSelectedClusterInChoice, TriggerCronJob, UncordonNode, UnlockCluster, UnprotectNode,
-    UseDefaultWatchMode, WatchAllKinds, WatchClusterSet, WatchOpenViewsOnly,
+    ToggleSelectedClusterInChoice, TriggerCronJob, UncordonNode, UndoRollout, UnlockCluster,
+    UnprotectNode, UseDefaultWatchMode, WatchAllKinds, WatchClusterSet, WatchOpenViewsOnly,
 };
 
 /// What the menus are built from, besides the actions' enabled state.
@@ -265,6 +265,7 @@ pub(super) fn resource_menu(enabled: Enabled) -> Menu {
         MenuItem::separator(),
         item(ScaleObject, enabled),
         item(RestartObject, enabled),
+        item(UndoRollout, enabled),
         item(DeleteObject, enabled),
         MenuItem::separator(),
         item(CordonNode, enabled),

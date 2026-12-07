@@ -62,6 +62,7 @@ pub mod redact;
 pub mod replicas;
 pub mod rollout;
 pub mod rollout_follow;
+pub mod rollout_undo;
 pub mod secret_edit;
 pub mod settings;
 pub mod store;

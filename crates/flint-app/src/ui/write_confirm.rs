@@ -13,6 +13,7 @@ use flint_core::cronjob_trigger::JobManifest;
 use flint_core::display::{ClusterNames, single_line};
 use flint_core::external_secrets::refresh::FORCE_SYNC;
 use flint_core::karpenter_protect::{DO_NOT_DISRUPT, ProtectChange, Protection};
+use flint_core::rollout_undo::UndoPlan;
 use flint_core::write::{
     DrainProgress, ResourceChange, Stored, WorkloadStop, WriteAction, WriteError, WriteOutcome,
     WriteReview, WriteTarget, WriteWarning,
@@ -98,6 +99,8 @@ fn change_wording(change: &ResourceChange) -> Wording {
         },
         // A create, which stops nothing and changes no object: Enter confirms, as for Suspend.
         ResourceChange::TriggerNow { .. } => ("Start a Job from", "Create Job", false),
+        // It replaces every pod with an older template: Enter cancels, as for a delete.
+        ResourceChange::UndoRollout { .. } => ("Undo the rollout of", "Undo Rollout", true),
         _ => return CAREFUL,
     };
     let at_replicas = match change {
@@ -184,8 +187,40 @@ pub(in crate::ui) fn change_lines(change: &ResourceChange) -> Vec<String> {
             active_jobs,
             concurrency_policy,
         } => trigger_lines(job, *suspended, *active_jobs, concurrency_policy),
+        ResourceChange::UndoRollout { plan } => undo_lines(plan),
         _ => Vec::new(),
     }
+}
+
+/// What undoing a Deployment's rollout does, as its review read it: the revision it goes back
+/// to and where that is kept, that only the pod template changes, then the template's whole
+/// diff, current against that revision, so what is confirmed is all of what is written.
+fn undo_lines(plan: &UndoPlan) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "Goes back from revision {} to revision {}: the pod template kept in ReplicaSet {}.",
+            plan.from_revision(),
+            plan.to_revision(),
+            single_line(plan.replica_set())
+        ),
+        "Replaces its pods with that template, following its update strategy. The Deployment \
+         counts it as a new revision."
+            .to_owned(),
+        "Only the pod template changes: replicas, strategy and the rest of the spec stay."
+            .to_owned(),
+        String::new(),
+        format!(
+            "The pod template, revision {} against revision {}:",
+            plan.from_revision(),
+            plan.to_revision()
+        ),
+    ];
+    lines.extend(super::yaml_diff::hunk_lines(
+        plan.before(),
+        plan.after(),
+        usize::MAX,
+    ));
+    lines
 }
 
 /// What triggering a CronJob does, as its live object said at review: the Job it creates, shown
@@ -789,6 +824,10 @@ fn change_done(change: &ResourceChange, name: &str) -> String {
         ResourceChange::TriggerNow { job, .. } => {
             format!("Created Job {} from {name}.", single_line(job.name()))
         }
+        ResourceChange::UndoRollout { plan } => format!(
+            "Put back revision {} of {name}: its pods are being replaced.",
+            plan.to_revision()
+        ),
         _ => format!("Changed {name}."),
     }
 }
@@ -1584,6 +1623,67 @@ mod tests {
         let (text, warning) = stored_text(name, &altered, change_done(&suspend, name));
         assert!(warning);
         assert!(!text.contains("Suspended"), "{text}");
+    }
+
+    // covers UP-163: Undo Rollout names the revision it goes back to and the ReplicaSet it is kept
+    // in, shows the pod template's whole diff, current against that revision, is cancelled by
+    // Enter, and says what it put back once done.
+    #[test]
+    fn a_rollout_undo_shows_the_template_diff_and_enter_cancels() {
+        use flint_core::rollout_undo::{self, REVISION};
+        use serde_json::json;
+
+        use super::change_done;
+        let template = |image: &str| {
+            json!({"metadata": {"labels": {"app": "web"}},
+                   "spec": {"containers": [{"name": "web", "image": image}]}})
+        };
+        let live = json!({
+            "metadata": {"name": "web", "namespace": "demo", "uid": "dep",
+                         "annotations": {REVISION: "3"}},
+            "spec": {"template": template("web:3")},
+        });
+        let replica_set = json!({
+            "metadata": {"name": "web-7d9f", "annotations": {REVISION: "2"},
+                         "ownerReferences": [{"uid": "dep", "controller": true}]},
+            "spec": {"template": template("web:2")},
+        });
+        let current = json!({
+            "metadata": {"name": "web-5c8b", "annotations": {REVISION: "3"},
+                         "ownerReferences": [{"uid": "dep", "controller": true}]},
+            "spec": {"template": template("web:3")},
+        });
+        let plan = rollout_undo::plan(&live, &[replica_set, current]).unwrap();
+        let undo = ResourceChange::UndoRollout { plan };
+        let wording = change_wording(&undo);
+        assert_eq!((wording.ok, wording.deliberate), ("Undo Rollout", true));
+        let text = dialog_text_saying(&target(), wording, &[], &change_lines(&undo), "prod");
+        assert_eq!(text.title, "Undo the rollout of web on prod?");
+        assert!(text.default_cancel, "Enter cancels an undo");
+        let lines = change_lines(&undo);
+        assert_eq!(
+            lines[..5],
+            [
+                "Goes back from revision 3 to revision 2: the pod template kept in ReplicaSet \
+                 web-7d9f.",
+                "Replaces its pods with that template, following its update strategy. The \
+                 Deployment counts it as a new revision.",
+                "Only the pod template changes: replicas, strategy and the rest of the spec stay.",
+                "",
+                "The pod template, revision 3 against revision 2:",
+            ]
+        );
+        let diff = |sign: char, image: &str| {
+            lines
+                .iter()
+                .any(|line| line.starts_with(sign) && line.contains(&format!("image: {image}")))
+        };
+        assert!(diff('-', "web:3") && diff('+', "web:2"), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with("@@")), "{lines:?}");
+        assert_eq!(
+            change_done(&undo, "web"),
+            "Put back revision 2 of web: its pods are being replaced."
+        );
     }
 
     // covers UP-161: Trigger Now shows the exact Job it creates, says what the live CronJob said

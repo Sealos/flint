@@ -16,7 +16,9 @@
 //! annotations (or of a CronJob's `spec.suspend`) has no test of its own, so it is bound to that
 //! version, and even a status update between the read and the write is a conflict. A trigger
 //! changes no object it read: it creates one Job, bound to the CronJob's template as reviewed
-//! ([`cronjob_trigger::binding`]), and a name taken by then is a conflict. Nothing here retries.
+//! ([`cronjob_trigger::binding`]), and a name taken by then is a conflict. A Deployment's rollout
+//! undo is bound to its pod template, revision and pause as reviewed
+//! ([`rollout_undo::binding`]) and to the version of the run's own read. Nothing here retries.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -44,6 +46,7 @@ use crate::karpenter_protect::{self, ProtectChange};
 use crate::protection::WriteRefusal;
 use crate::read::{KindId, KindInfo};
 use crate::redact;
+use crate::rollout_undo::{self, UndoPlan};
 use crate::write::{
     RequestGate, ResourceChange, Stored, WriteError, WriteOutcome, WriteProposal, WriteTarget,
     read_live,
@@ -108,12 +111,14 @@ fn is_node(kind: &ApiResource) -> bool {
 }
 
 /// What `proposal` does to the live object, if its kind has that action. A scale reads its count
-/// at `scale`, the paths [`current_scale_paths`] read for it.
+/// at `scale`, the paths [`current_scale_paths`] read for it; an undo reads its previous
+/// revision from `replica_sets`, those [`replica_sets_of`] read.
 pub(crate) fn review(
     kind: &KindInfo,
     live: &Value,
     proposal: WriteProposal,
     scale: Option<&ScalePaths>,
+    replica_sets: Option<&[Value]>,
 ) -> Result<ResourceChange, WriteError> {
     let resource = &kind.resource;
     let refuse = |action: &str| {
@@ -245,6 +250,15 @@ pub(crate) fn review(
                 concurrency_policy: cronjob_trigger::concurrency_policy(live),
             })
         }
+        WriteProposal::UndoRollout if !rollout_undo::is_deployments(&kind.id()) => {
+            refuse("rolled back")
+        }
+        WriteProposal::UndoRollout => {
+            let replica_sets = replica_sets
+                .ok_or_else(|| WriteError::Failed("its ReplicaSets were not read".to_owned()))?;
+            let plan = rollout_undo::plan(live, replica_sets).map_err(WriteError::Rejected)?;
+            Ok(ResourceChange::UndoRollout { plan })
+        }
         _ => refuse("changed this way"),
     }
 }
@@ -345,6 +359,53 @@ pub(crate) async fn apply_scale_paths(
     Ok(read.unwrap_or_default())
 }
 
+/// The `apps/v1` ReplicaSets resource, which a Deployment's revisions are kept in.
+fn replica_sets_resource() -> ApiResource {
+    ApiResource {
+        group: "apps".to_owned(),
+        version: "v1".to_owned(),
+        api_version: "apps/v1".to_owned(),
+        kind: "ReplicaSet".to_owned(),
+        plural: "replicasets".to_owned(),
+    }
+}
+
+/// The ReplicaSets of the Deployment `live`'s namespace, narrowed by its `matchLabels`
+/// ([`rollout_undo::selector`]), read through the gate for an undo's review. [`rollout_undo::plan`]
+/// keeps only those it controls.
+pub(crate) async fn replica_sets_of(
+    gate: &mut impl ActionGate,
+    kind: &KindInfo,
+    target: &WriteTarget,
+    live: &Value,
+) -> Result<Vec<Value>, WriteError> {
+    if !rollout_undo::is_deployments(&kind.id()) {
+        return Err(WriteError::Rejected(format!(
+            "{} cannot be rolled back",
+            kind.plural()
+        )));
+    }
+    let namespace = target
+        .namespace
+        .as_deref()
+        .ok_or_else(|| WriteError::Failed("the Deployment has no namespace".to_owned()))?;
+    let mut params = ListParams::default();
+    if let Some(selector) = rollout_undo::selector(live) {
+        params = params.labels(&selector);
+    }
+    let client = gate.client().await?;
+    let api = Api::<DynamicObject>::namespaced_with(client, namespace, &replica_sets_resource());
+    let listed = timed(api.list(&params)).await?;
+    listed
+        .items
+        .iter()
+        .map(|replica_set| {
+            serde_json::to_value(replica_set)
+                .map_err(|e| WriteError::Failed(format!("cannot read a ReplicaSet: {e}")))
+        })
+        .collect()
+}
+
 /// A live object's `spec`. Never printed: it can hold environment values.
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct ReviewedSpec(Option<Value>);
@@ -389,6 +450,7 @@ pub(crate) async fn reviewed(
             ResourceChange::RefreshExternalSecret { .. } => Some(refresh::binding(live)),
             ResourceChange::Suspend { .. } => Some(cronjob_suspend::binding(live)),
             ResourceChange::TriggerNow { .. } => Some(cronjob_trigger::binding(live)),
+            ResourceChange::UndoRollout { .. } => Some(rollout_undo::binding(live)),
             _ => None,
         },
     })
@@ -493,8 +555,10 @@ async fn recheck(
             return Err(WriteError::Conflict);
         }
     }
-    // A delete sends the version too, so a change after this read is a 409, not a deletion.
-    let held = (reviewed.hold_spec || deletes)
+    // A delete sends the version too, so a change after this read is a 409, not a deletion; an
+    // undo replaces the whole pod template, so it is bound to this read as well.
+    let undoes = matches!(change, ResourceChange::UndoRollout { .. });
+    let held = (reviewed.hold_spec || deletes || undoes)
         .then(|| Held::of(&live))
         .transpose()?;
     Ok(Rechecked { live, held })
@@ -533,6 +597,9 @@ fn binding_moved(
         }
         ResourceChange::TriggerNow { .. } => {
             reviewed.bound.as_ref() != Some(&cronjob_trigger::binding(live))
+        }
+        ResourceChange::UndoRollout { .. } => {
+            reviewed.bound.as_ref() != Some(&rollout_undo::binding(live))
         }
         _ => false,
     }
@@ -577,14 +644,15 @@ fn action_object(kind: &KindInfo, target: &WriteTarget) -> Result<ActionObject, 
 }
 
 /// Asks the server to validate a reviewed action without storing it, once the live object still
-/// matches its review. Only the actions with a server dry run here are accepted.
+/// matches its review. Only the actions with a server dry run here are accepted. An undo returns
+/// the Deployment the server answered, as it would store it.
 pub(crate) async fn dry_run(
     gate: &mut impl ActionGate,
     kind: &KindInfo,
     target: &WriteTarget,
     change: &ResourceChange,
     reviewed: &Reviewed,
-) -> Result<(), WriteError> {
+) -> Result<Option<Value>, WriteError> {
     let object = action_object(kind, target)?;
     let checked = recheck(gate, kind, target, change, reviewed).await?;
     let mode = PatchMode {
@@ -615,13 +683,16 @@ pub(crate) async fn dry_run(
         ResourceChange::TriggerNow { job, .. } => {
             send_trigger(gate, kind, &object, job, true).await?;
         }
+        ResourceChange::UndoRollout { plan } => {
+            return Ok(Some(send_undo(gate, kind, &object, plan, mode).await?));
+        }
         _ => {
             return Err(WriteError::Rejected(
                 "this action has no server dry run".to_owned(),
             ));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Runs a reviewed action on `target`, once the live object still matches its review. A drain
@@ -695,6 +766,14 @@ pub(crate) async fn run(
         ResourceChange::TriggerNow { job, .. } => {
             let answer = send_trigger(gate, kind, &object, job, false).await?;
             return Ok(trigger_outcome(job, &answer));
+        }
+        ResourceChange::UndoRollout { plan } => {
+            let answer = send_undo(gate, kind, &object, plan, mode).await?;
+            stored = kept_stored(
+                rollout_undo::kept(plan, &answer),
+                "the cluster did not keep the pod template sent".to_owned(),
+                &answer,
+            );
         }
         ResourceChange::Cordon => set_cordoned(gate, &object, true).await?,
         ResourceChange::Uncordon => set_cordoned(gate, &object, false).await?,
@@ -1388,6 +1467,38 @@ fn trigger_outcome(job: &JobManifest, answer: &Value) -> WriteOutcome {
     }
 }
 
+/// Puts back the pod template an undo was reviewed to ([`rollout_undo::patch`]): one JSON Patch
+/// that tests the Deployment's uid and the `resourceVersion` of the recheck's read, then replaces
+/// `spec.template` whole. A change after that read fails the test: a conflict, never overwritten.
+async fn send_undo(
+    gate: &mut impl ActionGate,
+    kind: &KindInfo,
+    object: &ActionObject,
+    plan: &UndoPlan,
+    mode: PatchMode<'_>,
+) -> Result<Value, ActionError> {
+    if kind.resource != object.resource || !rollout_undo::is_deployments(&kind.id()) {
+        return Err(ActionError::Unsupported(format!(
+            "{} cannot be rolled back",
+            object.resource.plural
+        )));
+    }
+    let Some(held) = mode.held else {
+        return Err(ActionError::Conflict(
+            "the object read has no resourceVersion to bind the change to".to_owned(),
+        ));
+    };
+    let patch = rollout_undo::patch(&object.uid, &held.resource_version, plan);
+    send_patch(
+        gate,
+        object,
+        None,
+        move || PatchBody::Json(patch),
+        mode.dry_run,
+    )
+    .await
+}
+
 /// Sends `patch`, a JSON Merge Patch already bound to the object's uid, bound also to the
 /// `resourceVersion` of `live`, the recheck's read: an object changed after that read is a 409,
 /// a conflict and a new review, never overwritten. `live` without a version is a conflict.
@@ -2043,7 +2154,7 @@ mod tests {
         live: &Value,
         proposal: WriteProposal,
     ) -> Result<ResourceChange, WriteError> {
-        super::review(kind, live, proposal, kind.scale_paths().as_ref())
+        super::review(kind, live, proposal, kind.scale_paths().as_ref(), None)
     }
 
     /// A request the fake API server saw.
@@ -3519,6 +3630,55 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(log.lock().unwrap().len(), 1, "not retried");
+    }
+
+    // covers UP-163: an undo whose JSON Patch test fails (the API server's 422) or that the
+    // server refuses as a conflict (409) is said as the Deployment changed since the review, sent
+    // once and never retried.
+    #[tokio::test]
+    async fn a_failed_undo_precondition_says_the_deployment_changed() {
+        let template = |image: &str| {
+            json!({"metadata": {"labels": {"app": "web"}},
+                   "spec": {"containers": [{"name": "web", "image": image}]}})
+        };
+        let revision = |n: &str| json!({ rollout_undo::REVISION: n });
+        let live = json!({
+            "metadata": {"name": "web", "uid": "uid-web", "annotations": revision("3")},
+            "spec": {"template": template("web:3")},
+        });
+        let replica_set = |n: &str, image: &str| {
+            json!({"metadata": {"name": format!("web-{n}"), "annotations": revision(n),
+                                "ownerReferences": [{"uid": "uid-web", "controller": true}]},
+                   "spec": {"template": template(image)}})
+        };
+        let sets = [replica_set("2", "web:2"), replica_set("3", "web:3")];
+        let plan = rollout_undo::plan(&live, &sets).unwrap();
+        let kind = kind_info(resource("apps", "v1", "Deployment", "deployments"));
+        let held = Held {
+            resource_version: "42".to_owned(),
+        };
+        let mode = PatchMode {
+            dry_run: false,
+            held: Some(&held),
+        };
+        let bare = json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "code": 422,
+                          "reason": "Invalid", "message": GENERIC_INVALID, "details": {}});
+        for (code, answer) in [(422, bare), (409, status(409, "Conflict"))] {
+            let (client, log) = fake(Arc::new(move |_| (code, answer.clone())));
+            let mut gated = writes(client, open());
+            let result = send_undo(&mut gated, &kind, &deployment(), &plan, mode).await;
+            let Err(error) = result else {
+                panic!("{code}: refused");
+            };
+            assert!(
+                matches!(error, ActionError::Conflict(_)),
+                "{code}: {error:?}"
+            );
+            let said = WriteError::from(error);
+            assert_eq!(said, WriteError::Conflict, "{code}");
+            assert!(said.to_string().contains("changed since"), "{said}");
+            assert_eq!(log.lock().unwrap().len(), 1, "{code}: not retried");
+        }
     }
 
     // covers UP-53: only workloads with replicas can be scaled, and nothing is sent otherwise.
