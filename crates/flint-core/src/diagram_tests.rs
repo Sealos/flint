@@ -123,7 +123,7 @@ fn all(given: Vec<KindSnapshot>) -> Vec<KindSnapshot> {
 fn object(node: &Node) -> &ObjectNode {
     match node {
         Node::Object(object) => object,
-        Node::Pods(count) => panic!("expected an object, found {count:?}"),
+        other => panic!("expected an object, found {other:?}"),
     }
 }
 
@@ -139,6 +139,7 @@ fn outline(diagram: &Diagram) -> Vec<String> {
                 }
             }
             Node::Pods(count) => out.push(format!("{pad}{} pods", count.total)),
+            Node::More(more) => out.push(format!("{pad}{} more", more.trees)),
         }
     }
     let mut out = Vec::new();
@@ -373,6 +374,27 @@ fn empty_replica_sets_and_finished_jobs_start_collapsed() {
 }
 
 #[test]
+fn a_replica_set_whose_pods_cannot_be_seen_stays_open() {
+    let mut denied = pods(vec![]);
+    denied.state = SyncState::Failed {
+        error: "forbidden".into(),
+        cause: Some(RefusalCause::Denied),
+    };
+    let snapshots = all(vec![
+        replica_sets(vec![row(
+            "web-1",
+            None,
+            replicas(ReplicaKind::ReplicaSet, 2, 2),
+        )]),
+        denied,
+    ]);
+    let diagram = build(NS, &snapshots);
+    let web = object(&diagram.roots[0]);
+    assert!(web.children.is_empty());
+    assert!(!web.collapsed);
+}
+
+#[test]
 fn a_job_status_of_complete_reads_as_finished() {
     assert_eq!(status_health("Complete"), StatusHealth::Finished);
 }
@@ -453,21 +475,23 @@ fn past_the_node_limit_the_rest_is_one_summary_node() {
     assert_eq!(
         diagram.more,
         Some(Summary {
-            top_level: 3,
+            trees: 3,
             objects: 15,
         })
     );
 }
 
 #[test]
-fn the_first_tree_is_kept_even_past_the_limit() {
+fn the_first_tree_is_kept_and_its_children_past_the_limit_are_summarized() {
     let mut sets = Vec::new();
     let mut pod_rows = Vec::new();
     for i in 0..12 {
         let rs = format!("web-{i:02}");
-        sets.push(row(
+        sets.push(row_in(
+            NS,
             &rs,
             Some(("apps", "Deployment", "uid-web")),
+            1_000 - i,
             replicas(ReplicaKind::ReplicaSet, 50, 50),
         ));
         let uid = format!("uid-{rs}");
@@ -488,15 +512,52 @@ fn the_first_tree_is_kept_even_past_the_limit() {
         pods([pod_rows, vec![pod("zz-bare", None)]].concat()),
     ]);
     let diagram = build(NS, &snapshots);
-    assert_eq!(diagram.roots.len(), 1);
-    assert_eq!(diagram.node_count(), 1 + 12 * (1 + POD_GROUP_LIMIT));
+    // Nine ReplicaSets of 51 nodes fit in 499; the last three become one summary.
+    let web = object(&diagram.roots[0]);
+    assert_eq!(web.children.len(), 10);
+    assert_eq!(&*object(&web.children[0]).row.name, "web-00");
     assert_eq!(
-        diagram.more,
-        Some(Summary {
-            top_level: 1,
-            objects: 1,
+        web.children[9],
+        Node::More(Summary {
+            trees: 3,
+            objects: 3 * (1 + POD_GROUP_LIMIT),
         })
     );
+    // The bare pod still fits in what is left.
+    assert_eq!(diagram.roots.len(), 2);
+    assert!(diagram.more.is_none());
+    assert!(diagram.node_count() <= NODE_LIMIT);
+}
+
+#[test]
+fn a_cron_job_with_a_thousand_jobs_stays_bounded() {
+    let jobs_rows: Vec<Arc<Row>> = (0..1_000)
+        .map(|i| {
+            row_in(
+                NS,
+                &format!("backup-{i:04}"),
+                Some(("batch", "CronJob", "uid-backup")),
+                i,
+                text("Complete"),
+            )
+        })
+        .collect();
+    let snapshots = all(vec![
+        cron_jobs(vec![row("backup", None, text("False"))]),
+        jobs(jobs_rows),
+    ]);
+    let diagram = build(NS, &snapshots);
+    let backup = object(&diagram.roots[0]);
+    assert_eq!(backup.children.len(), NODE_LIMIT);
+    assert_eq!(&*object(&backup.children[0]).row.name, "backup-0999");
+    assert_eq!(
+        backup.children[NODE_LIMIT - 1],
+        Node::More(Summary {
+            trees: 1_000 - (NODE_LIMIT - 1),
+            objects: 1_000 - (NODE_LIMIT - 1),
+        })
+    );
+    assert_eq!(diagram.node_count(), NODE_LIMIT + 1);
 }
 
 #[test]
@@ -626,6 +687,56 @@ fn kinds_that_cannot_be_listed_are_left_out_with_a_note() {
                 reason: LeftOutReason::Denied,
             },
         ]
+    );
+}
+
+#[test]
+fn a_limited_list_goes_by_the_namespace_lane() {
+    // The list as a whole is still loading another namespace; this one is current.
+    let mut current = deployments(vec![row(
+        "web",
+        None,
+        replicas(ReplicaKind::Deployment, 1, 1),
+    )]);
+    current.state = SyncState::Loading;
+    current.limited_to = Some(Arc::new(NamespaceLimit {
+        listed: vec!["other".into(), NS.into()],
+        revisions: vec![0, 7],
+        ..Default::default()
+    }));
+    // Listed, but its lane has no rows yet.
+    let mut pending = stateful_sets(vec![]);
+    pending.limited_to = Some(Arc::new(NamespaceLimit {
+        listed: vec![NS.into()],
+        revisions: vec![0],
+        ..Default::default()
+    }));
+    let diagram = build(NS, &all(vec![current, pending]));
+    assert_eq!(outline(&diagram), ["Deployment web"]);
+    assert_eq!(
+        diagram.left_out,
+        [LeftOut {
+            kind: DiagramKind::StatefulSet,
+            reason: LeftOutReason::NotLoaded,
+        }]
+    );
+}
+
+#[test]
+fn a_first_list_being_retried_is_not_loaded_but_a_reconnect_keeps_rows() {
+    let mut first = deployments(vec![]);
+    first.state = SyncState::Reconnecting { error: None };
+    let mut later = pods(vec![pod("bare", None)]);
+    later.state = SyncState::Reconnecting { error: None };
+    later.revision = 3;
+    let diagram = build(NS, &all(vec![first, later]));
+    assert_eq!(outline(&diagram), ["Pod bare"]);
+    assert_eq!(
+        diagram.left_out,
+        [LeftOut {
+            kind: DiagramKind::Deployment,
+            reason: LeftOutReason::NotLoaded,
+        }]
     );
 }
 

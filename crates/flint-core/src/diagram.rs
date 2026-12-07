@@ -8,7 +8,7 @@
 //!
 //! The tree stays small enough to draw: empty ReplicaSets and finished Jobs start collapsed, a
 //! group of more than [`POD_GROUP_LIMIT`] pods carries a count instead of its pods, and past
-//! [`NODE_LIMIT`] nodes the remaining top-level objects become one summary node. Status comes
+//! [`NODE_LIMIT`] nodes the rest becomes one summary node. Status comes
 //! from the list code's own health rules ([`ReplicaFacts::health`] and [`status_health`]).
 //!
 //! [`build`] makes no API requests: it is a pure function over snapshots.
@@ -26,10 +26,9 @@ use crate::table::{Cell, Row};
 /// A group with more pods than this carries a count instead of every pod.
 pub const POD_GROUP_LIMIT: usize = 50;
 
-/// The most nodes a diagram holds before the remaining top-level objects become one summary
-/// node. Whole top-level trees are kept or summarized, never cut in half; the first one is
-/// always kept. With pod groups capped, a Deployment with its ten kept ReplicaSets stays near
-/// 520 nodes, so the first tree can pass the limit by about that much.
+/// About the most nodes a diagram holds. Past it, the remaining top-level trees become one
+/// summary ([`Diagram::more`]); whole trees are kept or summarized. The first tree is always
+/// kept, and inside it the children that no longer fit become one [`Node::More`].
 pub const NODE_LIMIT: usize = 500;
 
 /// The kinds the diagram draws, in the order top-level objects are listed.
@@ -181,11 +180,11 @@ pub struct PodCount {
     pub waiting: usize,
 }
 
-/// What stands for the top-level objects past the node limit.
+/// What stands for the trees past the node limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Summary {
-    /// Top-level objects left out.
-    pub top_level: usize,
+    /// Objects whose trees are left out.
+    pub trees: usize,
     /// Objects left out, their descendants included.
     pub objects: usize,
 }
@@ -194,6 +193,8 @@ pub struct Summary {
 pub enum Node {
     Object(ObjectNode),
     Pods(PodCount),
+    /// The rest of a group's children, past the node limit.
+    More(Summary),
 }
 
 impl Node {
@@ -201,15 +202,7 @@ impl Node {
     fn size(&self) -> usize {
         match self {
             Node::Object(object) => 1 + object.children.iter().map(Node::size).sum::<usize>(),
-            Node::Pods(_) => 1,
-        }
-    }
-
-    /// The objects this node stands for, its descendants included.
-    fn objects(&self) -> usize {
-        match self {
-            Node::Object(object) => 1 + object.children.iter().map(Node::objects).sum::<usize>(),
-            Node::Pods(count) => count.total,
+            Node::Pods(_) | Node::More(_) => 1,
         }
     }
 }
@@ -220,7 +213,7 @@ pub struct Diagram {
     pub namespace: String,
     /// Top-level objects, by kind ([`DiagramKind::ALL`] order) and then name.
     pub roots: Vec<Node>,
-    /// Set when the node limit left top-level objects out.
+    /// Set when the node limit left top-level trees out.
     pub more: Option<Summary>,
     /// Kinds missing from the diagram, in [`DiagramKind::ALL`] order.
     pub left_out: Vec<LeftOut>,
@@ -274,6 +267,7 @@ pub fn build<'a>(
         .map(|(at, (kind, row, _))| ((*kind, &*row.uid), at))
         .collect();
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); objects.len()];
+    // Newest ReplicaSet or Job first, so a rollout shows the new revision on top; pods by name.
     let mut roots = Vec::new();
     for (at, (kind, row, _)) in objects.iter().enumerate() {
         let parent = row.controller_owner.as_ref().and_then(|owner| {
@@ -288,30 +282,31 @@ pub fn build<'a>(
             None => roots.push(at),
         }
     }
+    for owned in &mut children {
+        owned.sort_by(|&a, &b| {
+            let (ka, ra, _) = objects[a];
+            let (kb, rb, _) = objects[b];
+            ka.cmp(&kb)
+                .then_with(|| match ka {
+                    DiagramKind::ReplicaSet | DiagramKind::Job => rb.created.cmp(&ra.created),
+                    _ => std::cmp::Ordering::Equal,
+                })
+                .then_with(|| ra.name.cmp(&rb.name))
+        });
+    }
+    let forest = Forest { objects, children };
 
-    let mut nodes: Vec<Node> = roots
-        .iter()
-        .map(|&at| node(at, &objects, &children))
-        .collect();
-
-    // Past the node limit, the remaining top-level trees become one summary node.
+    // Past the node limit, the remaining top-level trees become one summary. Sizes come from the
+    // index, so trees left out are never built.
+    let mut nodes = Vec::new();
     let mut more = None;
-    let mut used = 0;
-    let mut keep = nodes.len();
-    for (at, node) in nodes.iter().enumerate() {
-        let size = node.size();
-        if at > 0 && used + size > NODE_LIMIT {
-            keep = at;
+    let mut budget = NODE_LIMIT;
+    for (i, &root) in roots.iter().enumerate() {
+        if i > 0 && forest.size(root) > budget {
+            more = Some(forest.summary(&roots[i..]));
             break;
         }
-        used += size;
-    }
-    if keep < nodes.len() {
-        let rest = nodes.split_off(keep);
-        more = Some(Summary {
-            top_level: rest.len(),
-            objects: rest.iter().map(Node::objects).sum(),
-        });
+        nodes.push(forest.node(root, &mut budget));
     }
 
     Diagram {
@@ -324,86 +319,129 @@ pub fn build<'a>(
 
 /// Why `snapshot`'s rows cannot be shown for `namespace`, if they cannot.
 fn left_out_reason(snapshot: &KindSnapshot, namespace: &str) -> Option<LeftOutReason> {
-    match &snapshot.state {
-        SyncState::Idle | SyncState::Loading => return Some(LeftOutReason::NotLoaded),
-        SyncState::Unavailable => return Some(LeftOutReason::Unavailable),
-        SyncState::Failed {
-            cause: Some(RefusalCause::NotFound),
-            ..
-        } => return Some(LeftOutReason::Unavailable),
-        SyncState::Failed { .. } => return Some(LeftOutReason::Denied),
-        SyncState::Synced | SyncState::Reconnecting { .. } | SyncState::RetryingRefusal { .. } => {}
-    }
+    // A namespace-limited list goes by the namespace's own lane: its overall state can be
+    // loading while this namespace is current.
     if let Some(limit) = &snapshot.limited_to {
         if limit.denied.iter().any(|n| n == namespace) {
             return Some(LeftOutReason::Denied);
         }
-        if !limit.listed.iter().any(|n| n == namespace) {
-            return Some(LeftOutReason::NotLoaded);
+        return match limit.revision_of(namespace) {
+            Some(revision) if revision != 0 => None,
+            _ => Some(LeftOutReason::NotLoaded),
+        };
+    }
+    match &snapshot.state {
+        SyncState::Idle | SyncState::Loading => Some(LeftOutReason::NotLoaded),
+        SyncState::Unavailable => Some(LeftOutReason::Unavailable),
+        SyncState::Failed {
+            cause: Some(RefusalCause::NotFound),
+            ..
+        } => Some(LeftOutReason::Unavailable),
+        SyncState::Failed { .. } => Some(LeftOutReason::Denied),
+        // A first list being retried has no rows yet; a later reconnect keeps the last ones.
+        SyncState::Reconnecting { .. } | SyncState::RetryingRefusal { .. }
+            if snapshot.revision == 0 =>
+        {
+            Some(LeftOutReason::NotLoaded)
+        }
+        SyncState::Synced | SyncState::Reconnecting { .. } | SyncState::RetryingRefusal { .. } => {
+            None
         }
     }
-    None
 }
 
-/// The node of `objects[at]` and everything it owns.
-fn node(
-    at: usize,
-    objects: &[(DiagramKind, &Arc<Row>, NodeStatus)],
-    children: &[Vec<usize>],
-) -> Node {
-    let (kind, row, status) = objects[at];
-    let mut owned: Vec<usize> = children[at].clone();
-    // Newest ReplicaSet or Job first, so a rollout shows the new revision on top; pods by name.
-    owned.sort_by(|&a, &b| {
-        let (ka, ra, _) = objects[a];
-        let (kb, rb, _) = objects[b];
-        ka.cmp(&kb)
-            .then_with(|| match ka {
-                DiagramKind::ReplicaSet | DiagramKind::Job => rb.created.cmp(&ra.created),
-                _ => std::cmp::Ordering::Equal,
-            })
-            .then_with(|| ra.name.cmp(&rb.name))
-    });
-    let pods = owned
-        .iter()
-        .filter(|&&child| objects[child].0 == DiagramKind::Pod)
-        .count();
-    let children: Vec<Node> = if pods > POD_GROUP_LIMIT {
+/// The namespace's objects and what each one owns, sorted for drawing.
+struct Forest<'a> {
+    objects: Vec<(DiagramKind, &'a Arc<Row>, NodeStatus)>,
+    children: Vec<Vec<usize>>,
+}
+
+impl Forest<'_> {
+    /// Whether `at` owns more pods than are drawn one by one.
+    fn groups_pods(&self, at: usize) -> bool {
+        self.children[at]
+            .iter()
+            .filter(|&&child| self.objects[child].0 == DiagramKind::Pod)
+            .count()
+            > POD_GROUP_LIMIT
+    }
+
+    /// The nodes the tree of `at` takes when drawn whole.
+    fn size(&self, at: usize) -> usize {
+        let grouped = self.groups_pods(at);
+        let drawn: usize = self.children[at]
+            .iter()
+            .filter(|&&child| !grouped || self.objects[child].0 != DiagramKind::Pod)
+            .map(|&child| self.size(child))
+            .sum();
+        1 + drawn + usize::from(grouped)
+    }
+
+    /// The objects in the tree of `at`.
+    fn objects(&self, at: usize) -> usize {
+        1 + self.children[at]
+            .iter()
+            .map(|&child| self.objects(child))
+            .sum::<usize>()
+    }
+
+    fn summary(&self, trees: &[usize]) -> Summary {
+        Summary {
+            trees: trees.len(),
+            objects: trees.iter().map(|&at| self.objects(at)).sum(),
+        }
+    }
+
+    /// The node of `at` and what it owns, within `budget` nodes. Children that no longer fit
+    /// become one [`Node::More`]; the node itself and a pod count are always drawn.
+    fn node(&self, at: usize, budget: &mut usize) -> Node {
+        let (kind, row, status) = self.objects[at];
+        *budget = budget.saturating_sub(1);
+        let grouped = self.groups_pods(at);
         let mut count = PodCount::default();
-        let mut rest = Vec::new();
-        for &child in &owned {
-            let (child_kind, _, child_status) = objects[child];
-            if child_kind != DiagramKind::Pod {
-                rest.push(node(child, objects, children));
-                continue;
-            }
-            count.total += 1;
-            match child_status {
-                NodeStatus::Problem => count.problem += 1,
-                NodeStatus::Waiting => count.waiting += 1,
-                _ => {}
+        let mut drawn = Vec::new();
+        let mut left: Vec<usize> = Vec::new();
+        for &child in &self.children[at] {
+            let (child_kind, _, child_status) = self.objects[child];
+            if grouped && child_kind == DiagramKind::Pod {
+                count.total += 1;
+                match child_status {
+                    NodeStatus::Problem => count.problem += 1,
+                    NodeStatus::Waiting => count.waiting += 1,
+                    _ => {}
+                }
+            } else if left.is_empty() && self.size(child) <= *budget {
+                drawn.push(self.node(child, budget));
+            } else {
+                left.push(child);
             }
         }
-        rest.push(Node::Pods(count));
-        rest
-    } else {
-        owned
-            .iter()
-            .map(|&child| node(child, objects, children))
-            .collect()
-    };
-    let collapsed = match kind {
-        DiagramKind::ReplicaSet => children.is_empty(),
-        DiagramKind::Job => status == NodeStatus::Finished,
-        _ => false,
-    };
-    Node::Object(ObjectNode {
-        kind,
-        row: Arc::clone(row),
-        status,
-        collapsed,
-        children,
-    })
+        if !left.is_empty() {
+            drawn.push(Node::More(self.summary(&left)));
+            *budget = budget.saturating_sub(1);
+        }
+        if grouped {
+            drawn.push(Node::Pods(count));
+            *budget = budget.saturating_sub(1);
+        }
+        let collapsed = match kind {
+            // Scaled to zero, not merely showing no pods (pods denied, or not created yet).
+            DiagramKind::ReplicaSet => {
+                drawn.is_empty()
+                    && replica_facts(row)
+                        .is_some_and(|facts| facts.desired == 0 && facts.current == 0)
+            }
+            DiagramKind::Job => status == NodeStatus::Finished,
+            _ => false,
+        };
+        Node::Object(ObjectNode {
+            kind,
+            row: Arc::clone(row),
+            status,
+            collapsed,
+            children: drawn,
+        })
+    }
 }
 
 #[cfg(test)]
