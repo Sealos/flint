@@ -26,6 +26,7 @@ fn acts(cluster: &str, change: &str) -> PlanLine {
         cluster: cluster.to_owned(),
         shown: cluster.to_owned(),
         verdict: Verdict::Acts {
+            blast: Vec::new(),
             change: vec![change.to_owned()],
             warnings: Vec::new(),
             diff: Vec::new(),
@@ -125,7 +126,7 @@ fn one_member_is_named_in_the_singular() {
 fn with_no_member_to_act_on_there_is_nothing_to_confirm() {
     let lines = [left_out("prod", "locked"), left_out("dev", "not connected")];
     let (dialog, pinned) = plan_dialog(&FleetAction::RolloutRestart, &object(), &lines);
-    assert_eq!(dialog.title, "Nothing to run for web");
+    assert_eq!(dialog.title, "Nothing to restart for web");
     assert_eq!(dialog.ok, "Close");
     assert!(dialog.cancel.is_empty());
     assert_eq!(pinned, 0);
@@ -405,6 +406,7 @@ fn the_plan_shows_each_members_diff() {
         cluster: "dev".to_owned(),
         shown: "dev".to_owned(),
         verdict: Verdict::Acts {
+            blast: Vec::new(),
             change: vec!["Changes it: 1 line added, 1 line removed.".to_owned()],
             warnings: Vec::new(),
             diff: vec![
@@ -743,6 +745,7 @@ fn the_plan_cuts_a_large_diff_and_keeps_it_reachable() {
         cluster: "a".to_owned(),
         shown: "a".to_owned(),
         verdict: Verdict::Acts {
+            blast: Vec::new(),
             change: vec!["Changes it: 5000 lines added, 0 lines removed.".to_owned()],
             warnings: Vec::new(),
             diff: diff.clone(),
@@ -770,4 +773,66 @@ fn the_plan_cuts_a_large_diff_and_keeps_it_reachable() {
         [("a".to_owned(), "a".to_owned(), diff)],
         "only the cut member, with its whole diff"
     );
+}
+
+// covers #1153: a fleet delete's target list and plan say, under each member, what it takes
+// with it there, as a delete of one object says it, and which counts could not be read.
+#[test]
+fn a_fleet_delete_says_what_each_member_takes_with_it() {
+    let with_blast = |cluster: &str, blast: &[&str]| {
+        let mut line = acts(cluster, "Deletes it. This cannot be undone.");
+        if let Verdict::Acts { blast: lines, .. } = &mut line.verdict {
+            *lines = blast.iter().map(|b| (*b).to_owned()).collect();
+        }
+        line
+    };
+    let lines = [
+        with_blast("a", &["Deletes everything in it, now: 7 Pods."]),
+        with_blast(
+            "b",
+            &[
+                "Deletes everything in it, now: 2 Pods.",
+                "Could not count ConfigMaps (forbidden): what it holds is not fully known.",
+            ],
+        ),
+    ];
+    let (text, _) = plan_dialog(&FleetAction::Delete, &object(), &lines);
+    let plan: Vec<&str> = text.text.lines().collect();
+    let a = plan.iter().position(|l| l.starts_with("a: ")).unwrap();
+    let b = plan.iter().position(|l| l.starts_with("b: ")).unwrap();
+    assert_eq!(plan[a + 1], "  Deletes everything in it, now: 7 Pods.");
+    assert_eq!(plan[b + 1], "  Deletes everything in it, now: 2 Pods.");
+    assert!(
+        plan[b + 2].contains("Could not count ConfigMaps"),
+        "{}",
+        plan[b + 2]
+    );
+    let rows = target_rows(&lines);
+    assert!(rows[0].says.ends_with("now: 7 Pods."), "{}", rows[0].says);
+    assert!(
+        rows[1].says.contains("Could not count ConfigMaps"),
+        "{}",
+        rows[1].says
+    );
+}
+
+// covers #1152: with nothing to run, the dialog says the action asked for, never another's.
+#[test]
+fn nothing_to_run_says_the_action_asked_for() {
+    let lines = [left_out("prod", "not connected")];
+    for (choice, title) in [
+        (FleetChoice::RolloutRestart, "Nothing to restart for web"),
+        (FleetChoice::Scale, "Nothing to scale for web"),
+        (FleetChoice::ApplyYaml, "Nothing to apply for web"),
+        (FleetChoice::Delete, "Nothing to delete for web"),
+    ] {
+        let dialog = nothing_to_run(choice, &object(), &lines);
+        assert_eq!(dialog.title, title);
+        assert!(
+            dialog.text.contains("prod: left out: not connected"),
+            "{}",
+            dialog.text
+        );
+        assert_eq!(dialog.ok, "Close");
+    }
 }

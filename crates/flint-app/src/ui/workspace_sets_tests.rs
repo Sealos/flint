@@ -2767,7 +2767,7 @@ async fn a_fleet_action_leaves_protected_members_out(cx: &mut TestAppContext) {
     let row = open_beta_row(cx, dir.path()).await;
     let t = &row.t;
     let plan = offer_fleet_restart(cx, t).await;
-    assert_eq!(plan.title, "Nothing to run for web");
+    assert_eq!(plan.title, "Nothing to restart for web");
     assert!(plan.cancel.is_empty());
     assert!(plan.text.contains("kind-beta: left out: "), "{}", plan.text);
     t.click(cx, "ok");
@@ -3592,14 +3592,31 @@ async fn home_with_problem(
     dir: &std::path::Path,
     connected: &[&'static str],
 ) -> HomeProblem {
+    home_with_problem_also_on(cx, dir, connected, &[]).await
+}
+
+/// [`home_with_problem`], with the problem also on each of `others`: contexts kept watching at
+/// servers that never answer, never connected, so nothing can be sent there.
+async fn home_with_problem_also_on(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    connected: &[&'static str],
+    others: &'static [&'static str],
+) -> HomeProblem {
     let (alpha_api, beta_api) = (LocalApi::start(&[]), LocalApi::start(&[]));
+    let unanswered = |cluster: &str| format!("https://{cluster}.invalid:6443");
     let hold_alpha = Arc::new(AtomicBool::new(false));
     let (alpha_url, alpha_writes) = counting_proxy_holding(&alpha_api.url, hold_alpha.clone());
     let (beta_url, beta_writes) = counting_proxy(&beta_api.url);
     let urls = (alpha_url.clone(), beta_url.clone());
     let t = open_workspace_with(cx, dir, move |dir, _| {
         let path = dir.join("kubeconfig");
-        let contexts = [("kind-alpha", &*urls.0), ("kind-beta", &*urls.1)];
+        let other_urls: Vec<(&str, String)> = others
+            .iter()
+            .map(|cluster| (*cluster, unanswered(cluster)))
+            .collect();
+        let mut contexts = vec![("kind-alpha", &*urls.0), ("kind-beta", &*urls.1)];
+        contexts.extend(other_urls.iter().map(|(c, u)| (*c, u.as_str())));
         std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
         vec![path]
     })
@@ -3624,6 +3641,7 @@ async fn home_with_problem(
     }
     let views = ["kind-alpha", "kind-beta"]
         .into_iter()
+        .chain(others.iter().copied())
         .map(|cluster| {
             let view = flint_core::keep_watching::KeepWatchView {
                 status: flint_core::keep_watching::KeepWatching::Watching,
@@ -3647,10 +3665,11 @@ async fn home_with_problem(
         cx.notify();
     });
     t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
-    let cards = vec![
+    let mut cards = vec![
         home_card("kind-alpha", &alpha_url),
         home_card("kind-beta", &beta_url),
     ];
+    cards.extend(others.iter().map(|c| home_card(c, &unanswered(c))));
     t.workspace
         .update(cx, |ws, cx| ws.show_home_cards_for_test(cards, cx));
     cx.run_until_parked();
@@ -3739,6 +3758,132 @@ async fn home_leaves_a_cluster_that_is_not_connected_out(cx: &mut TestAppContext
         .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2);
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 0, "sent nothing");
+}
+
+// covers #1152, UP-103: with none of its clusters connected (each only watched in the
+// background), Home's fleet actions are disabled, saying why and how to connect one. A Scale
+// dispatched anyway has nothing to run, says so in Scale's words, and sends nothing.
+#[gpui_kit::test]
+async fn home_disables_fleet_actions_when_no_cluster_can_be_changed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_with_problem(cx, dir.path(), &[]).await;
+    let t = &home.t;
+    for scale in [false, true] {
+        let why = t
+            .workspace
+            .read_with(cx, |ws, cx| ws.home_fleet_for_test(scale, cx))
+            .unwrap_err();
+        assert!(
+            why.starts_with("none of these clusters can be changed now")
+                && why.contains(
+                    "kind-alpha is only watched in the background: select it once to connect it"
+                )
+                && why.contains("kind-beta is only watched in the background"),
+            "{why}"
+        );
+    }
+    let args = json!({
+        "action": "scale", "kind": "deployments", "namespace": "demo", "name": "web",
+        "clusters": ["kind-alpha", "kind-beta"],
+    });
+    t.dispatch(cx, "workspace::FleetFromHomeProblem", args)
+        .unwrap();
+    let plan = wait_for_plan(cx, t).await;
+    // A Scale click says scale in every dialog it opens.
+    assert_eq!(plan.title, "Nothing to scale for web");
+    assert!(
+        plan.text
+            .contains("kind-beta: left out: kind-beta is not connected"),
+        "{}",
+        plan.text
+    );
+    t.click(cx, "ok");
+    cx.run_until_parked();
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 0);
+}
+
+// covers #1152, UP-103: with the problem on more clusters than a run takes, the click asks which
+// of them to act on first, the ones that can be changed chosen and the others saying why not;
+// more than five or fewer than two can't go on. The ones chosen then get the usual review, plan
+// and run, and nothing reaches the others.
+#[gpui_kit::test]
+async fn home_asks_which_clusters_when_more_than_a_run_takes(cx: &mut TestAppContext) {
+    const OTHERS: &[&str] = &["kind-c", "kind-d", "kind-e", "kind-f"];
+    let dir = tempfile::tempdir().unwrap();
+    let home =
+        home_with_problem_also_on(cx, dir.path(), &["kind-alpha", "kind-beta"], OTHERS).await;
+    let t = &home.t;
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    let label = t.label(cx, HOME_RESTART).unwrap_or_default();
+    assert!(
+        label.starts_with("Restart on Up to 5 of 6 Clusters…"),
+        "{label}"
+    );
+    let drawn = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.home_fleet_for_test(false, cx))
+        .expect("offered");
+    assert_eq!(drawn.clusters.len(), 6);
+    cx.update_window(t.window, |_, window, cx| {
+        crate::ui::registry::perform(&drawn, window, cx)
+    })
+    .unwrap()
+    .unwrap();
+    wait_for_dialog(cx, t, "Restart web: choose up to 5 clusters").await;
+    assert_eq!(
+        home.alpha_writes.load(Ordering::SeqCst),
+        0,
+        "nothing reviewed yet"
+    );
+    let says = t
+        .label(cx, ("fleet-target-says", 2usize))
+        .unwrap_or_default();
+    assert!(
+        says.contains("kind-c is only watched in the background"),
+        "{says}"
+    );
+    let checked =
+        |cx: &mut TestAppContext, i: usize| t.find(cx, ("fleet-target", i)).unwrap().checked();
+    assert_eq!(checked(cx, 0), Some(true));
+    assert_eq!(checked(cx, 1), Some(true));
+    assert_eq!(checked(cx, 2), Some(false));
+    // Leaving beta out leaves too few to go on.
+    t.click(cx, ("fleet-target", 1usize));
+    cx.run_until_parked();
+    assert_eq!(
+        t.label(cx, "confirm-footer-note").as_deref(),
+        Some("Choose at least 2 clusters.")
+    );
+    t.click(cx, "ok");
+    cx.run_until_parked();
+    let shown = cx
+        .update_window(t.window, |_, window, cx| confirm::shown(window, cx))
+        .unwrap()
+        .map(|d| d.title);
+    assert_eq!(
+        shown.as_deref(),
+        Some("Restart web: choose up to 5 clusters")
+    );
+    // One that can't be changed can't be chosen.
+    t.click(cx, ("fleet-target", 2usize));
+    cx.run_until_parked();
+    assert_eq!(checked(cx, 2), Some(false));
+    t.click(cx, ("fleet-target", 1usize));
+    cx.run_until_parked();
+    t.click(cx, "ok");
+    let plan = wait_for_dialog(cx, t, "Restart web on 2 of 2 clusters?").await;
+    assert!(
+        plan.text.contains("Runs on: kind-alpha, kind-beta"),
+        "{}",
+        plan.text
+    );
+    t.click(cx, "ok");
+    t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
+        .await;
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2);
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2);
 }
 
 /// The server `cluster` names now.
@@ -3877,7 +4022,11 @@ async fn continue_from_home_refuses_a_cluster_whose_connection_was_replaced(
     t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
         .unwrap();
     let plan = wait_for_plan(cx, t).await;
-    assert!(plan.title.starts_with("Nothing to run"), "{}", plan.title);
+    assert!(
+        plan.title.starts_with("Nothing to restart"),
+        "{}",
+        plan.title
+    );
     assert!(
         plan.text.contains("kind-beta changed since Home showed it"),
         "{}",

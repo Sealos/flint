@@ -31,6 +31,7 @@ impl SetDashboardModel {
                     state: state_name(card),
                     note: card.note(),
                     level: level_name(card.level),
+                    tone: card.tone().name(),
                     counts: card
                         .tiles
                         .iter()

@@ -62,8 +62,8 @@ use super::confirm::{self, ConfirmState, DialogText};
 use super::detail::protected_reason;
 use super::fleet_plan::{
     FleetChoice, Outcome, PlanLine, ResultLine, TargetRow, current, cut_diffs, ended, ended_badly,
-    outcome_text, plan_dialog, plan_lines, record, remaining, result_lines, run_dialog,
-    running_write, stop_took_effect, strip_text, summary, target_rows, targets_dialog,
+    nothing_to_run, outcome_text, plan_dialog, plan_lines, record, remaining, result_lines,
+    run_dialog, running_write, stop_took_effect, strip_text, summary, target_rows, targets_dialog,
     targets_state,
 };
 use super::notice::notice_with;
@@ -325,7 +325,7 @@ pub(in crate::ui) fn request(
         let names = ws.cluster_names(cx);
         let lines = plan_lines(&planned.order, &planned.refused, None, |c| names.exact(c));
         // Says only why: there is nothing to confirm.
-        let (text, _) = plan_dialog(&FleetAction::RolloutRestart, &object, &lines);
+        let text = nothing_to_run(choice, &object, &lines);
         confirm::open(window, cx, text, |_, _| {});
         return;
     }

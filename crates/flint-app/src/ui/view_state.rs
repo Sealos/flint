@@ -455,6 +455,8 @@ pub struct SetCardState {
     pub note: Option<String>,
     /// `healthy`, `warning` or `unknown`, from the member's counts, CPU and memory.
     pub level: &'static str,
+    /// `critical`, `warning` or `plain`: how its border is drawn, as Home's saved-set cards are.
+    pub tone: &'static str,
     /// One per problem category, as the card's counts show them.
     pub counts: Vec<SetCountState>,
 }

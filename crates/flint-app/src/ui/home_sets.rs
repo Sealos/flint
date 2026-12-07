@@ -12,12 +12,15 @@ use std::cmp::Reverse;
 use flint_core::cluster_sets::ClusterSet;
 use flint_core::problems::ProblemSeverity;
 use flint_core::settings::ClusterPin;
+use flint_core::thresholds::ThresholdLevel;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::dashboard::cluster_card::{CARD_WIDTH, ClusterCard, WORRY_CRITICAL, WORRY_UNKNOWN};
+use super::dashboard::cluster_card::{
+    CARD_WIDTH, CardTone, ClusterCard, WORRY_CRITICAL, WORRY_UNKNOWN,
+};
 use super::registry::{self, OpenClusterSet};
 
 /// One saved set as Home shows it.
@@ -116,13 +119,7 @@ pub(super) fn render(sets: &[HomeSet], theme: &Theme) -> impl IntoElement {
                 .p_2()
                 .rounded(theme.radius)
                 .border_1()
-                .border_color(if set.worry == WORRY_CRITICAL {
-                    theme.danger
-                } else if set.worry > WORRY_UNKNOWN {
-                    theme.warning
-                } else {
-                    theme.border
-                })
+                .border_color(CardTone::of(set.worry, ThresholdLevel::Healthy).border(theme))
                 .child(
                     Button::new(SharedString::from(format!("home-open-set-{name}")))
                         .xsmall()

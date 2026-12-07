@@ -9,7 +9,8 @@
 //! would anywhere else; no client is kept. A read that fails, is refused by RBAC or takes too
 //! long is kept as a [`Gap`]: it never reads as "nothing affected", and never fails the review.
 //! All of them together, asking the gate included, take at most [`BUDGET`]. Only
-//! `CoreHandle::review_write_with_blast` makes them; fleet reviews do not.
+//! `CoreHandle::review_write_with_blast` makes them: for one object's confirmation, and for each
+//! member of a fleet delete (#1153).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
