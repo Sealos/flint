@@ -12,6 +12,27 @@ use serde_json::Value;
 
 use crate::support::{Exists, connect, until};
 
+/// Whether `id` is drawn, in view or below the fold of the overview.
+fn drawn(app: &App, id: &str) -> bool {
+    match app.bounds(id) {
+        Ok(_) => true,
+        Err(error) => error.message.contains("drawn out of view"),
+    }
+}
+
+/// Waits for `id` to be drawn, scrolls the overview to it as a person would on a short screen
+/// (the usage tiles sit below the problems), and waits for it to stop moving.
+fn scroll_to(app: &App, id: &str) -> Result<()> {
+    until(
+        &format!("{id} to be drawn"),
+        || drawn(app, id),
+        |seen| *seen,
+    )?;
+    app.scroll_into_view("dashboard", id)?;
+    app.wait_for_stable_bounds(id)?;
+    Ok(())
+}
+
 // covers UP-66: the CPU and memory tiles show the node's reading, follow it when it changes,
 // and CPU alone warns once the reading crosses the threshold.
 #[test]
@@ -30,8 +51,8 @@ fn up_66_usage_tiles_show_a_reading_per_threshold() -> Result<()> {
     assert_eq!(low["cpu_level"], "healthy", "{low}");
     assert_eq!(low["memory_level"], "healthy", "{low}");
     // The tiles are drawn with their readings.
-    app.wait_for_stable_bounds("dashboard-cpu")?;
-    app.wait_for_stable_bounds("dashboard-memory")?;
+    scroll_to(&app, "dashboard-cpu")?;
+    scroll_to(&app, "dashboard-memory")?;
 
     fake.set_metrics(&node, "1900m", "1Gi");
     let state = app.wait_for_within(
@@ -59,20 +80,15 @@ fn up_66_without_metrics_server_the_tiles_say_how_to_install_it() -> Result<()> 
     let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
     connect(&app, &cluster.context)?;
     // The hint is drawn, with either the command to run or the note about renaming first.
-    until(
-        "the install hint to be drawn",
-        || app.bounds("dashboard-metrics-hint").is_ok(),
-        |drawn| *drawn,
-    )?;
-    app.wait_for_stable_bounds("dashboard-metrics-hint")?;
+    scroll_to(&app, "dashboard-metrics-hint")?;
     assert!(
         app.bounds("dashboard-install-command").is_ok()
             || app.bounds("dashboard-install-rename").is_ok(),
         "the hint shows neither an install command nor the rename note"
     );
-    // Not the usage tiles, and not still waiting for them.
-    assert!(app.bounds("dashboard-cpu").is_err());
-    assert!(app.bounds("dashboard-metrics-waiting").is_err());
+    // Not the usage tiles, and not still waiting for them, anywhere in the overview.
+    assert!(!drawn(&app, "dashboard-cpu"));
+    assert!(!drawn(&app, "dashboard-metrics-waiting"));
     let state = app.state()?;
     assert_eq!(state["dashboard"]["cpu_level"], Value::Null);
     assert_eq!(state["dashboard"]["cpu_reading"], Value::Null);
