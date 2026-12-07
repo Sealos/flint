@@ -72,6 +72,10 @@ mod palette_model;
 mod pending_threshold;
 mod port_forward_view;
 mod quit_flush;
+mod recordings;
+mod recordings_model;
+#[cfg(test)]
+mod recordings_tests;
 mod registry;
 mod resource_actions;
 mod row_menu;

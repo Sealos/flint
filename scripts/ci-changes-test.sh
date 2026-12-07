@@ -21,6 +21,7 @@ expect "rust appimage macos deps notices" crates/flint-e2e/Cargo.toml
 expect "rust appimage macos deps notices" Cargo.lock
 expect "deps notices" deny.toml
 expect "notices" packaging/notices/overrides.tsv packaging/notices/embedded.tsv
+expect "notices" packaging/release-assets.txt
 expect "notices scripts" scripts/notices.py scripts/generate-notices.sh
 expect "rust appimage macos workflows" .github/actions/gpui-linux-deps/action.yml
 expect "appimage scripts" scripts/package-appimage.sh

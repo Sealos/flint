@@ -208,6 +208,8 @@ pub(super) enum Pane {
     Overview,
     List,
     Detail,
+    /// The Recordings screen, which stands in place of the main area's other panes.
+    Recordings,
     Dock,
 }
 
@@ -353,6 +355,13 @@ impl Workspace {
         if !self.panes.navigation_collapsed && self.nav_shown(cx) {
             panes.push((Pane::Navigation, self.nav.read(cx).focus_handle().clone()));
         }
+        if let Some(recordings) = self.recordings_focus(cx).filter(|_| !self.dock_maximized) {
+            panes.push((Pane::Recordings, recordings));
+            if let Some(dock) = self.dock.read(cx).shown_tab_focus(cx) {
+                panes.push((Pane::Dock, dock));
+            }
+            return panes;
+        }
         let home = self.home_shown(cx) && !self.dock_maximized;
         if home {
             panes.push((Pane::Home, self.home_focus.clone()));
@@ -431,6 +440,10 @@ impl Workspace {
         }
         if self.settings_page.open {
             window.focus(&self.settings_page.focus, cx);
+            return;
+        }
+        if let Some(recordings) = self.recordings_focus(cx) {
+            window.focus(&recordings, cx);
             return;
         }
         if self.home.open {
