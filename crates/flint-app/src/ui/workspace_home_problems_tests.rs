@@ -7,8 +7,53 @@ use gpui_kit::test::TestAppContextExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::json;
 
+use super::{ProblemActivation, Reselect};
+use crate::ui::clusters::PickedCluster;
 use crate::ui::registry::{OpenCrossClusterProblem, OpenObject};
 use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace};
+
+fn picked() -> PickedCluster {
+    PickedCluster {
+        name: "kind-alpha".into(),
+        pin: flint_core::handle::ReadPin {
+            definition: 7,
+            server: Some("https://alpha.invalid".into()),
+        },
+        generation: 3,
+        at: 0,
+    }
+}
+
+#[test]
+fn a_pick_is_asked_again_only_while_an_activation_is_out() {
+    let mut state = ProblemActivation::default();
+    state.activating(&picked());
+    assert!(state.reselect.is_none());
+    state.activations_out = 1;
+    state.activating(&picked());
+    let Reselect {
+        cluster,
+        pin,
+        generation,
+    } = state.reselect.expect("asked for again");
+    assert_eq!((cluster.as_str(), generation), ("kind-alpha", 3));
+    assert_eq!(pin, picked().pin);
+}
+
+#[test]
+fn navigating_forgets_the_pick_and_keeps_counting_activations() {
+    let mut state = ProblemActivation {
+        activations_out: 2,
+        adopt: true,
+        ..Default::default()
+    };
+    state.activating(&picked());
+    state.navigated();
+    assert_eq!(state.epoch, 1);
+    assert!(state.reselect.is_none() && state.opening_problem.is_none() && !state.adopt);
+    // The answers are still to come.
+    assert_eq!(state.activations_out, 2);
+}
 
 /// Home showing one card for `kind-alpha`, on its own server, with `demo/web` short there.
 async fn home_with_a_row(cx: &mut TestAppContext, dir: &std::path::Path) -> TestWorkspace {
@@ -126,11 +171,9 @@ async fn a_row_opens_only_while_the_dashboard_shows_it_for_its_server(cx: &mut T
             let error = ws
                 .check_cross_cluster_problem(refused, cx)
                 .expect_err("refused");
-            assert!(
-                error
-                    .for_person()
-                    .contains("this problem is no longer on the dashboard"),
-                "{error:?}"
+            assert_eq!(
+                error.for_person(),
+                "This problem is no longer on the dashboard."
             );
         }
     });
