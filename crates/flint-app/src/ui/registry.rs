@@ -339,6 +339,8 @@ actions!(
         DrainNode,
         /// Open the report of the latest drain that ended.
         ShowDrainReport,
+        /// Stop following the rollouts of recent changes. Nothing is sent to the cluster.
+        StopFollowingRollouts,
         /// Stop the selected autoscaler scaling, after a review and a confirmation.
         PauseAutoscaler,
         /// Ask for a replica count to hold the selected autoscaler's workload at, then review
@@ -4187,6 +4189,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ShowDrainReport>(
             "Show Drain Report",
             "Open what the latest drain did, also when it stopped early.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<StopFollowingRollouts>(
+            "Stop Following Rollouts",
+            "Stop following the rollouts of recent changes. Nothing is sent to the cluster.",
         )
         .of(C::Detail, S::Workspace),
         Spec::unit::<PauseAutoscaler>(

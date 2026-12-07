@@ -364,6 +364,9 @@ pub struct ReviewedEdit {
     /// ([`reviewed_metadata`]): the write's must be the same. Keys the apply does not touch are
     /// not compared. None for a Secret.
     reviewed_metadata: Option<Vec<KeptKey>>,
+    /// What it changes of the object's `spec`, live against the dry run: what a rollout after it
+    /// waits for.
+    spec_change: SpecChange,
     before: String,
     after: String,
 }
@@ -379,6 +382,12 @@ impl ReviewedEdit {
     /// reviewed object, not from the YAML typed, so defaults and admission are counted.
     pub fn stops_workload(&self) -> WorkloadStop {
         self.stops
+    }
+
+    /// What it changes of the object's `spec`, as its server dry run stored it against the live
+    /// object reviewed.
+    pub fn spec_change(&self) -> SpecChange {
+        self.spec_change
     }
 
     /// The live object as YAML, without `managedFields`, Secret values hidden, and with `status`
@@ -975,6 +984,7 @@ async fn prepare_create(
         after: render(&shown_value(&result, false))?,
         reviewed_spec: reviewed_spec(&body, &result),
         reviewed_metadata: Some(reviewed_metadata(&body, None, &result)),
+        spec_change: SpecChange::Template,
         body,
         secret: false,
         creates: true,
@@ -1150,10 +1160,34 @@ async fn prepare(
             reviewed_spec(&body, &result)
         },
         reviewed_metadata: (!secret).then(|| reviewed_metadata(&body, Some(live), &result)),
+        spec_change: spec_change(live, &result),
         body,
         secret,
         creates: false,
     }))
+}
+
+/// What an apply changes of an object's `spec`, as its review found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecChange {
+    /// Nothing: only metadata, or nothing at all.
+    Nothing,
+    /// Something outside the pod template, such as the replica count.
+    Counts,
+    /// The pod template, or a whole new object.
+    Template,
+}
+
+/// What `reviewed`, an apply's dry run, changes of `live`'s `spec`.
+pub(crate) fn spec_change(live: &Value, reviewed: &Value) -> SpecChange {
+    let (before, after) = (live.get("spec"), reviewed.get("spec"));
+    if before == after {
+        SpecChange::Nothing
+    } else if before.and_then(|s| s.get("template")) != after.and_then(|s| s.get("template")) {
+        SpecChange::Template
+    } else {
+        SpecChange::Counts
+    }
 }
 
 /// Whether an apply stops every pod of a workload, as its review found.

@@ -1155,7 +1155,10 @@ pub(in crate::ui) fn drain_strips(
     theme: &Theme,
     cx: &App,
 ) -> Vec<AnyElement> {
-    let mut strips: Vec<AnyElement> = write_confirm::done_strip(theme, cx).into_iter().collect();
+    let mut strips: Vec<AnyElement> = super::write_follow::follow_strip(theme, cx)
+        .into_iter()
+        .chain(write_confirm::done_strip(theme, cx))
+        .collect();
     let Some(writes) = cx.try_global::<RunningWrites>() else {
         return strips;
     };

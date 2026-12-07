@@ -21,7 +21,7 @@
 //! ([`FleetPreview::is_ready`]).
 //!
 //! After a member's write to a kind with rollouts (Deployments, StatefulSets, DaemonSets), the
-//! run waits for that rollout ([`crate::rollout::rollout_wait`]) before the next member. The wait
+//! run waits for that rollout ([`crate::rollout_follow`]) before the next member. The wait
 //! is tied to the generation the cluster showed for the write, so a spec changed again at any
 //! point after the write, before the first read too, is superseded; a write whose generation the
 //! cluster did not show, or whose change the cluster altered, does not pass. A rollout that fails
@@ -34,16 +34,14 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-
-use serde_json::Value;
 
 use crate::ClusterId;
 use crate::api_path::validate_names;
 use crate::handle::{AdmittedMember, ConnectionIdentity, CoreHandle};
 use crate::read::KindId;
-use crate::rollout::{RolloutWait, Written, rollout_wait_after};
+pub use crate::rollout_follow::{ROLLOUT_TIMEOUT, RolloutFailure, WaitCancel as FleetCancel};
+use crate::rollout_follow::{RolloutEnd, RolloutFollow};
 use crate::write::{
     ResourceChange, ReviewedEdit, Stored, WriteAction, WriteError, WriteIntent, WriteProposal,
     WriteTarget, WriteWarning,
@@ -346,24 +344,6 @@ impl FleetPreview {
     }
 }
 
-/// Stops a run before its next cluster. Clones share the same flag.
-#[derive(Debug, Clone, Default)]
-pub struct FleetCancel(Arc<AtomicBool>);
-
-impl FleetCancel {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
 /// Why a cluster was not tried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -379,35 +359,6 @@ pub enum FleetSkip {
     /// This acting member's connection is no longer the one the preview reviewed on, so the
     /// run stopped before this cluster's turn. Checked against the core before every turn.
     ConnectionChanged(ClusterId),
-}
-
-/// Why a member whose write was accepted failed while its rollout was awaited.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum RolloutFailure {
-    /// The rollout cannot finish automatically, or the controller gave up.
-    #[error("the rollout failed: {0}")]
-    Failed(String),
-    #[error("the rollout did not finish within {}", wait_text(*.0))]
-    TimedOut(Duration),
-    /// The object could not be read again: refused by the gate, gone, replaced or unanswered.
-    /// The write itself was accepted.
-    #[error("the change was made, but its rollout could not be checked: {0}")]
-    Unread(WriteError),
-    /// The object's spec changed again (by a controller, GitOps or someone else) before the
-    /// rollout of this change finished, so this change's rollout can no longer be judged.
-    #[error("the object was changed again before this change finished rolling out")]
-    Superseded,
-}
-
-fn wait_text(timeout: Duration) -> String {
-    let seconds = timeout.as_secs();
-    if seconds >= 60 && seconds.is_multiple_of(60) {
-        let minutes = seconds / 60;
-        format!("{minutes} minute{}", if minutes == 1 { "" } else { "s" })
-    } else {
-        format!("{} s", timeout.as_secs_f32())
-    }
 }
 
 /// How one cluster of a run ended, or, for [`FleetStatus::WaitingForRollout`], where it stands.
@@ -531,8 +482,6 @@ impl CoreHandle {
         let blocked = !preview.unresolved().is_empty();
         let waits = preview.action != FleetAction::Delete
             && crate::action_kinds::restarts(&preview.object.kind);
-        let restart = preview.action == FleetAction::RolloutRestart;
-        let kind = preview.object.kind.clone();
         let timeout = preview.rollout_timeout;
         // Every member the run acts on, with the connection it was reviewed on.
         let held: Vec<(ClusterId, Option<ConnectionIdentity>)> = preview
@@ -556,18 +505,15 @@ impl CoreHandle {
         drive(steps, cancel, check, on_result, move |(member, review)| {
             let core = core.clone();
             let cancel = waiting.clone();
-            let kind = kind.clone();
             async move {
                 let reviewed = review?;
                 let bound = core.bound_to(member);
                 let intent = reviewed.intent;
                 // Stamped before the write: a disconnect asked for from here on ends the wait.
-                let disconnects = bound.disconnects_of(&intent.target.cluster);
-                let written = Written {
-                    restart,
-                    at: k8s_openapi::jiff::Timestamp::now(),
-                };
-                let outcome = bound.run_write(intent.clone()).await?;
+                // The connection is checked before each turn, so the gate's checks suffice here.
+                let follow = RolloutFollow::stamp(bound.clone(), &intent, None, cancel)
+                    .with_timeout(timeout);
+                let outcome = bound.run_write(intent).await?;
                 // Whatever the kind: a change the cluster stored otherwise is not the reviewed one.
                 if let Stored::Altered(why) = &outcome.stored {
                     return Ok(Turn::Ended(FleetStatus::Altered(why.clone())));
@@ -575,18 +521,19 @@ impl CoreHandle {
                 if !waits {
                     return Ok(Turn::Ended(FleetStatus::Done));
                 }
-                let wait = Rollout {
-                    core: bound,
-                    uid: outcome.uid.or_else(|| intent.target.uid.clone()),
-                    stored: outcome.stored,
-                    intent,
-                    kind,
-                    written,
-                    disconnects,
-                    cancel,
-                    timeout,
-                };
-                Ok(Turn::Waits(wait.awaited()))
+                let wait = follow.follow(&outcome, |_| {});
+                Ok(Turn::Waits(async move {
+                    match wait.await {
+                        RolloutEnd::NoRollout => FleetStatus::Done,
+                        RolloutEnd::RolledOut => FleetStatus::RolledOut,
+                        RolloutEnd::Failed(failure) => FleetStatus::RolloutFailed(failure),
+                        // Not rolled out: as before, a failure that stops the run.
+                        RolloutEnd::Held(why) => {
+                            FleetStatus::RolloutFailed(RolloutFailure::Failed(why))
+                        }
+                        RolloutEnd::Stopped => FleetStatus::RolloutNotAwaited,
+                    }
+                }))
             }
         })
     }
@@ -615,142 +562,6 @@ where
     }
     // Every item answered, each once.
     answers.into_iter().flatten().collect()
-}
-
-/// How long a run waits for one member's rollout unless its plan says otherwise: a Deployment's
-/// default progress deadline, after which its controller reports the rollout failed.
-pub const ROLLOUT_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// How often a waiting run reads the object again, at most.
-const ROLLOUT_POLL: Duration = Duration::from_secs(2);
-
-/// How often a waiting run looks for a cancel between reads.
-const CANCEL_TICK: Duration = Duration::from_millis(100);
-
-/// One member's rollout, awaited after its write.
-struct Rollout {
-    /// Bound to the member.
-    core: CoreHandle,
-    /// The write, whose gate every read goes through.
-    intent: WriteIntent,
-    /// The object the write changed, and the generation it changed it to, as the write
-    /// answered: a read of any other is not this change rolling out.
-    uid: Option<String>,
-    stored: Stored,
-    kind: KindId,
-    written: Written,
-    /// [`CoreHandle::disconnects_of`] the member before the write.
-    disconnects: u64,
-    cancel: FleetCancel,
-    timeout: Duration,
-}
-
-impl Rollout {
-    /// Reads the object until its rollout finishes, fails, times out, or the run is cancelled.
-    /// Sends nothing but reads, on the core's runtime.
-    async fn awaited(self) -> FleetStatus {
-        let core = self.core.clone();
-        let ended = core.on_runtime(self.run()).await;
-        ended.unwrap_or(FleetStatus::RolloutFailed(RolloutFailure::Unread(
-            crate::WriteRefusal::Stopped.into(),
-        )))
-    }
-
-    async fn run(self) -> FleetStatus {
-        use tokio::time::Instant;
-        let failed = FleetStatus::RolloutFailed;
-        let deadline = Instant::now() + self.timeout;
-        let poll = ROLLOUT_POLL.min(self.timeout / 4).max(CANCEL_TICK);
-        // A cancel during the write's own reads wins over what they found.
-        if self.cancel.is_cancelled() {
-            return FleetStatus::RolloutNotAwaited;
-        }
-        // A scale's generation comes from the first read, which is this wait's: bounded by its
-        // deadline and ended by a cancel.
-        let (uid, mut known) = match (&self.stored, self.uid.as_deref()) {
-            (Stored::Unread(_), Some(uid)) => (uid, None),
-            (stored, uid) => match written(uid, stored) {
-                Ok((uid, generation)) => (uid, Some(generation)),
-                Err(failure) => return failed(failure),
-            },
-        };
-        loop {
-            if self.cancel.is_cancelled() {
-                return FleetStatus::RolloutNotAwaited;
-            }
-            if Instant::now() >= deadline {
-                return failed(RolloutFailure::TimedOut(self.timeout));
-            }
-            let read = self.core.read_written(&self.intent, self.disconnects);
-            // A cancel does not wait for a slow read: the write is done, the read only checks.
-            let read = tokio::select! {
-                read = tokio::time::timeout_at(deadline, read) => read,
-                () = self.cancelled() => return FleetStatus::RolloutNotAwaited,
-            };
-            // A cancel while that read was answered wins over what it found, an error too.
-            if self.cancel.is_cancelled() {
-                return FleetStatus::RolloutNotAwaited;
-            }
-            let object = match read {
-                Err(_) => return failed(RolloutFailure::TimedOut(self.timeout)),
-                Ok(Err(error)) => return failed(RolloutFailure::Unread(error)),
-                Ok(Ok(object)) => object,
-            };
-            // The object written, not one made since under its name.
-            if object.pointer("/metadata/uid").and_then(Value::as_str) != Some(uid) {
-                return failed(RolloutFailure::Unread(WriteError::Replaced));
-            }
-            let generation = match (known, &self.stored) {
-                (Some(generation), _) => generation,
-                (None, Stored::Unread(scale)) => match written(Some(uid), &scale.stored(&object)) {
-                    Ok((_, generation)) => *known.insert(generation),
-                    Err(failure) => return failed(failure),
-                },
-                (None, stored) => match written(Some(uid), stored) {
-                    Ok((_, generation)) => *known.insert(generation),
-                    Err(failure) => return failed(failure),
-                },
-            };
-            // This change's spec, not one written since, from the first read on.
-            let live = object
-                .pointer("/metadata/generation")
-                .and_then(Value::as_i64);
-            if live != Some(generation) {
-                return failed(RolloutFailure::Superseded);
-            }
-            match rollout_wait_after(&self.kind, &object, self.written) {
-                None => return FleetStatus::Done,
-                Some(RolloutWait::Finished) => return FleetStatus::RolledOut,
-                Some(RolloutWait::Failed(why)) => return failed(RolloutFailure::Failed(why)),
-                Some(RolloutWait::Waiting(_)) => {}
-            }
-            let next = (Instant::now() + poll).min(deadline);
-            tokio::select! {
-                () = tokio::time::sleep_until(next) => {}
-                () = self.cancelled() => {}
-            }
-        }
-    }
-
-    /// Ends once the run is cancelled.
-    async fn cancelled(&self) {
-        while !self.cancel.is_cancelled() {
-            tokio::time::sleep(CANCEL_TICK).await;
-        }
-    }
-}
-
-/// The object a member's write changed and the generation it changed it to, which its wait is
-/// tied to. Not knowing either fails the wait: a change made between the write and the first
-/// read would pass for this one.
-fn written<'a>(uid: Option<&'a str>, stored: &Stored) -> Result<(&'a str, i64), RolloutFailure> {
-    let failed = |why: &str| Err(RolloutFailure::Unread(WriteError::Failed(why.to_owned())));
-    match (uid, stored) {
-        (_, Stored::Altered(why)) => failed(why),
-        (_, Stored::Superseded) => Err(RolloutFailure::Superseded),
-        (Some(uid), Stored::Generation(generation)) => Ok((uid, *generation)),
-        _ => failed("the cluster did not show which version of the object the change made"),
-    }
 }
 
 /// The review and server dry run of `action` on one member, on a handle bound to it.

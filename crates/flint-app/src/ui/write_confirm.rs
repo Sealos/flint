@@ -5,7 +5,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use flint_core::CoreHandle;
 use flint_core::autoscaler_hold::{
     HPA_HELD, HoldChange, HoldState, KEDA_PAUSED, KEDA_PAUSED_REPLICAS, ReplicaRange, SavedHold,
 };
@@ -19,6 +18,7 @@ use flint_core::write::{
     DrainProgress, ResourceChange, Stored, WorkloadStop, WriteAction, WriteError, WriteOutcome,
     WriteReview, WriteTarget, WriteWarning,
 };
+use flint_core::{ConnectionIdentity, CoreHandle};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Theme;
 use gpui_kit::*;
@@ -26,8 +26,10 @@ use gpui_kit::*;
 use super::blast_text;
 use super::confirm::{self, DialogText, ObjectGuard};
 use super::notice::notice;
+use super::resource_actions::WriteKey;
 use super::resource_actions::{hold_state_text, range_text};
 use super::write_binding::ConnectionGuard;
+use super::write_follow;
 
 /// How a confirmation words its action, and whether only its button may confirm it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -643,7 +645,11 @@ pub(in crate::ui) fn open_noted(
         .collect();
     let text = dialog_text_saying(review.target(), worded, review.warnings(), &saying, &shown);
     let pinned = target_lines(review.target()).len();
-    let confirmed = confirmation(core, review, begin, on_progress, on_done);
+    let following = Following {
+        connection: guard.opened_on(),
+        window: Some(window.window_handle()),
+    };
+    let confirmed = confirmation(core, review, following, begin, on_progress, on_done);
     let on_ok = move |_: &mut Window, cx: &mut App| {
         confirmed(cx);
         true
@@ -656,12 +662,25 @@ pub(in crate::ui) fn open_noted(
     }
 }
 
+/// What following a confirmed write's rollout is tied to.
+#[derive(Clone, Default)]
+pub(in crate::ui) struct Following {
+    /// The connection the confirmation was opened on: following stops once the core holds
+    /// another.
+    pub(in crate::ui) connection: Option<ConnectionIdentity>,
+    /// The window the confirmation was in: following stops once it closes.
+    pub(in crate::ui) window: Option<AnyWindowHandle>,
+}
+
 /// What confirming `review` does. A confirmation runs once, whatever `begin` or the write answers:
 /// a dialog's handler can outlive the click that closed it, so this does not count on the dialog
-/// being gone. Asking again takes a new review.
+/// being gone. Asking again takes a new review. After a write that rolls out (a scale, a restart
+/// or an applied manifest of a workload), the done notice follows its rollout until it is done,
+/// stuck or failed, by reads only ([`flint_core::rollout_follow`]), as `following` allows.
 pub(in crate::ui) fn confirmation(
     core: CoreHandle,
     review: WriteReview,
+    following: Following,
     begin: impl Fn(&mut App) -> bool + 'static,
     on_progress: impl Fn(DrainProgress, &mut App) + 'static,
     on_done: impl Fn(Result<WriteOutcome, WriteError>, &mut App) + 'static,
@@ -675,27 +694,57 @@ pub(in crate::ui) fn confirmation(
         }
         let (target, action) = (review.target().clone(), review.action().clone());
         let (tell, told) = async_channel::unbounded();
-        let run = core.run_write_telling(review.clone().into_intent(), Some(tell));
+        let intent = review.clone().into_intent();
+        // A newer write of the object: an older follow of it would only see this change.
+        write_follow::stop_object(&WriteKey::of(&target), cx);
+        // Stamped right before the write: a disconnect asked for from here on ends the follow.
+        let follow = core.rollout_follow(&intent, following.connection.clone());
+        let run = core.run_write_telling(intent, Some(tell));
         let (on_progress, on_done) = (on_progress.clone(), on_done.clone());
+        let window = following.window;
         cx.spawn(async move |cx| {
             // The write holds the sender until it ends, so no progress comes after its result.
             while let Ok(progress) = told.recv().await {
                 cx.update(|cx| on_progress(progress, cx));
             }
             let result = run.await;
-            cx.update(|cx| {
-                if let Ok(outcome) = &result {
-                    say_done(&target, &action, outcome, cx);
+            // Its window closed while it ran: its caller still hears the result, but nothing is
+            // shown and nothing is followed.
+            let open = window.is_none_or(|window| cx.update_window(window, |_, _, _| ()).is_ok());
+            // Only a change stored as reviewed: an altered one is not the change to follow.
+            let follow = match &result {
+                Ok(outcome)
+                    if open
+                        && outcome.drain.is_none()
+                        && !matches!(outcome.stored, Stored::Altered(_)) =>
+                {
+                    follow.map(|follow| (follow, outcome.clone()))
                 }
-                on_done(result, cx)
+                _ => None,
+            };
+            let followed = cx.update(|cx| {
+                let followed = match &result {
+                    Ok(outcome) if open => {
+                        say_done(&target, &action, outcome, follow.is_some(), cx)
+                    }
+                    _ => None,
+                };
+                on_done(result, cx);
+                followed
             });
+            if let (Some((follow, outcome)), Some(followed)) = (follow, followed) {
+                write_follow::follow_rollout(cx, follow, outcome, followed, window).await;
+            }
         })
         .detach();
     }
 }
 
 /// How long the notice of a write that went through stays shown.
-const DONE_SHOWN: std::time::Duration = std::time::Duration::from_secs(6);
+pub(in crate::ui) const DONE_SHOWN: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// How long a notice of a rollout that failed, got stuck or could not be followed stays shown.
+pub(in crate::ui) const FAILED_SHOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What a write that went through says: feedback only, nothing it did depends on it. A write
 /// the cluster stored otherwise than sent ([`Stored::Altered`]) does not claim it was done: it
@@ -783,59 +832,105 @@ fn change_done(change: &ResourceChange, name: &str) -> String {
     }
 }
 
+/// How a done notice is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::ui) enum Tone {
+    /// The write, or its rollout, went through.
+    #[default]
+    Done,
+    /// Its rollout is no longer followed, for a reason that is no warning (the cluster was
+    /// locked or disconnected).
+    Stopped,
+    /// The cluster stored the write otherwise than sent, or its rollout got stuck or could not
+    /// be followed to the end.
+    Warning,
+    /// Its rollout failed.
+    Failed,
+}
+
 /// The notice of the latest write that went through, in every window, until it has been shown
-/// for [`DONE_SHOWN`] or a newer one replaces it.
+/// for [`DONE_SHOWN`] or a newer one replaces it. While its rollout is followed it stays.
 #[derive(Default)]
 struct DoneNotice {
     text: Option<String>,
-    /// The cluster stored the write otherwise than sent: shown as a warning.
-    altered: bool,
+    tone: Tone,
     /// Which notice this is: an older one's timer must not clear a newer one.
     generation: u64,
 }
 
 impl Global for DoneNotice {}
 
-/// Shows what a write that went through did. A drain's report has its own strip.
-fn say_done(target: &WriteTarget, action: &WriteAction, outcome: &WriteOutcome, cx: &mut App) {
+/// Shows what a write that went through did. A drain's report has its own strip. With
+/// `following`, its rollout is followed instead, on a line of the following strip
+/// ([`write_follow`]), which says the rest once the rollout ends.
+fn say_done(
+    target: &WriteTarget,
+    action: &WriteAction,
+    outcome: &WriteOutcome,
+    following: bool,
+    cx: &mut App,
+) -> Option<write_follow::Followed> {
     if outcome.drain.is_some() {
-        return;
+        return None;
     }
-    let (text, altered) = done_text(target, action, &outcome.stored);
+    let (done, altered) = done_text(target, action, &outcome.stored);
+    if following && !altered {
+        return Some(write_follow::start(WriteKey::of(target), done, cx));
+    }
+    let tone = if altered { Tone::Warning } else { Tone::Done };
+    show(done, tone, Some(DONE_SHOWN), cx);
+    None
+}
+
+/// Takes down the notice `generation`, if no newer one replaced it.
+fn take_down(generation: u64, cx: &mut App) {
+    let current = cx.update_default_global::<DoneNotice, _>(|notice, _| {
+        let current = notice.generation == generation;
+        if current {
+            notice.text = None;
+        }
+        current
+    });
+    if current {
+        cx.refresh_windows();
+    }
+}
+
+/// Shows `text` as the done notice, replacing any, for `shown_for` or until replaced.
+pub(in crate::ui) fn show(
+    text: String,
+    tone: Tone,
+    shown_for: Option<std::time::Duration>,
+    cx: &mut App,
+) -> u64 {
     let generation = cx.update_default_global::<DoneNotice, _>(|notice, _| {
         notice.generation += 1;
         notice.text = Some(text);
-        notice.altered = altered;
+        notice.tone = tone;
         notice.generation
     });
     cx.refresh_windows();
-    let timer = cx.background_executor().timer(DONE_SHOWN);
-    cx.spawn(async move |cx| {
-        timer.await;
-        cx.update(|cx| {
-            let current = cx.update_default_global::<DoneNotice, _>(|notice, _| {
-                let current = notice.generation == generation;
-                if current {
-                    notice.text = None;
-                }
-                current
-            });
-            if current {
-                cx.refresh_windows();
-            }
-        });
-    })
-    .detach();
+    if let Some(shown_for) = shown_for {
+        let timer = cx.background_executor().timer(shown_for);
+        cx.spawn(async move |cx| {
+            timer.await;
+            cx.update(|cx| take_down(generation, cx));
+        })
+        .detach();
+    }
+    generation
 }
 
-/// The notice for the strips over the dock: what the latest write that went through did.
+/// The notice for the strips over the dock: what the latest write that went through did, or how
+/// its rollout ended.
 pub(in crate::ui) fn done_strip(theme: &Theme, cx: &App) -> Option<AnyElement> {
     let done = cx.try_global::<DoneNotice>()?;
     let text = done.text.clone()?;
-    let color = if done.altered {
-        theme.warning
-    } else {
-        theme.success
+    let color = match done.tone {
+        Tone::Done => theme.success,
+        Tone::Stopped => theme.info,
+        Tone::Warning => theme.warning,
+        Tone::Failed => theme.danger,
     };
     Some(
         notice("write-done", text.clone(), color)
