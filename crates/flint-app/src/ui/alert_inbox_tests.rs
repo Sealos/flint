@@ -3,6 +3,9 @@ use flint_core::problems::{ProblemKind, ProblemSeverity};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
+use flint_core::handle::ReadPin;
+
+use super::super::AlertOrigin;
 use super::{Group, Level, Row, SHOWN_OPEN, Source, group, heading, raised_label};
 
 fn raised(kind: ProblemKind) -> AlertEvent {
@@ -30,19 +33,29 @@ fn row(tag: &str, level: Level) -> Row {
     }
 }
 
-fn on(context: &str, server: &str) -> Source {
-    Source::Cluster {
+fn on(context: &str) -> Source {
+    Source::Cluster(context.into())
+}
+
+/// An identity of `context` it no longer has, told apart by `definition`.
+fn changed(context: &str, definition: u64) -> Source {
+    Source::Changed {
         context: context.into(),
-        server: Some(server.to_owned()),
+        origin: AlertOrigin {
+            pin: ReadPin {
+                definition,
+                server: Some("https://a.example".to_owned()),
+            },
+            generation: 1,
+        },
     }
 }
 
 fn label(source: &Source) -> String {
     match source {
         Source::Fleet => "fleet".to_owned(),
-        Source::Cluster { context, server } => {
-            format!("{context}@{}", server.as_deref().unwrap_or("-"))
-        }
+        Source::Cluster(context) => context.to_string(),
+        Source::Changed { context, .. } => format!("{context} (changed)"),
     }
 }
 
@@ -90,25 +103,28 @@ fn alerts_group_by_cluster_most_urgent_first_then_newest() {
     // Newest first: c's warning, a's recovery, b's critical, a's warning.
     let groups = group(
         [
-            (on("c", "s1"), row("c1", Level::Warning)),
-            (on("a", "s1"), row("a1", Level::Other)),
-            (on("b", "s1"), row("b1", Level::Critical)),
-            (on("a", "s1"), row("a2", Level::Warning)),
+            (on("c"), row("c1", Level::Warning)),
+            (on("a"), row("a1", Level::Other)),
+            (on("b"), row("b1", Level::Critical)),
+            (on("a"), row("a2", Level::Warning)),
         ],
         label,
     );
     let order: Vec<Vec<&str>> = groups.iter().map(tags).collect();
     assert_eq!(order, [vec!["b1"], vec!["c1"], vec!["a1", "a2"]]);
-    assert_eq!(groups[0].label, "b@s1");
+    assert_eq!(groups[0].label, "b");
 }
 
 #[test]
-fn another_server_and_several_clusters_get_entries_of_their_own() {
+fn a_changed_identity_and_several_clusters_get_entries_of_their_own() {
+    // Newest first. a went A, then B, then A again: its first A alerts are not its current ones.
     let groups = group(
         [
-            (on("a", "new"), row("now", Level::Warning)),
+            (on("a"), row("now", Level::Warning)),
             (Source::Fleet, row("fleet", Level::Critical)),
-            (on("a", "old"), row("before", Level::Critical)),
+            (changed("a", 2), row("on-b", Level::Critical)),
+            (changed("a", 1), row("first-a", Level::Critical)),
+            (changed("b", 1), row("b-old", Level::Other)),
         ],
         label,
     );
@@ -118,11 +134,25 @@ fn another_server_and_several_clusters_get_entries_of_their_own() {
         entries,
         [
             ("fleet", vec!["fleet"]),
-            ("a@old", vec!["before"]),
-            ("a@new", vec!["now"]),
+            ("a (changed) #1", vec!["on-b"]),
+            ("a (changed) #2", vec!["first-a"]),
+            ("a", vec!["now"]),
+            ("b (changed)", vec!["b-old"]),
         ],
-        "the critical alerts count against neither of a's server's entries"
+        "the critical alerts count against none of a's current entry"
     );
+}
+
+#[test]
+fn a_long_cluster_name_is_cut_in_its_middle_and_keeps_its_counts() {
+    let group = Group {
+        label: format!("{} (changed) #2", "x".repeat(80)),
+        rows: vec![row("c", Level::Critical)],
+    };
+    let title = group.title(50);
+    assert!(title.chars().count() <= 50, "{title}");
+    assert!(title.ends_with("#2: 1 critical (1 alert)"), "{title}");
+    assert!(title.contains('…'), "{title}");
 }
 
 #[test]
@@ -142,13 +172,16 @@ fn a_cluster_entry_counts_what_is_new_and_all_it_holds() {
             acknowledged,
         ],
     };
-    assert_eq!(group.title(), "prod: 2 critical, 1 warning (6 alerts)");
+    assert_eq!(
+        group.title(usize::MAX),
+        "prod: 2 critical, 1 warning (6 alerts)"
+    );
 
     let quiet = Group {
         label: "dev".to_owned(),
         rows: vec![row("r", Level::Other)],
     };
-    assert_eq!(quiet.title(), "dev: nothing new (1 alert)");
+    assert_eq!(quiet.title(usize::MAX), "dev: nothing new (1 alert)");
     assert_eq!(heading(3, 40), "Alerts: 3 new of 40");
 }
 

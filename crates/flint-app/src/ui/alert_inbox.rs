@@ -2,8 +2,9 @@
 //! is new on it, then its alerts by severity, each a submenu of labelled actions.
 //!
 //! - **Short.** The menu itself lists one entry per cluster, never one per alert. A summary of
-//!   several clusters, and a context's alerts from before it was re-pointed, get entries of their
-//!   own, so they count against no cluster as it is now.
+//!   several clusters, and a context's alerts from an identity it no longer has (as Open checks
+//!   it), get entries of their own, so they count against no cluster as it is now. Entries are
+//!   cut to leave room for their arrow; an alert's submenu starts with its whole text.
 //! - **Readable.** An action names only what it does ("Open", "Snooze 1 h"): the alert it acts
 //!   on names the submenu it is in, which is what a screen reader announces on entering it.
 //! - **Nothing hidden.** A cluster's submenu shows its newest open alerts. When it holds more, or
@@ -13,16 +14,20 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use flint_core::alerts::AlertEvent;
+use flint_core::display::middle_truncate;
 use flint_core::problems::ProblemSeverity;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
 use jiff::Timestamp;
 
 use super::{
-    AcknowledgeAlert, InvestigateAlert, OpenAlert, RecentAlert, SNOOZE_HOURS, SnoozeAlert,
-    UnsnoozeAlert, earlier_run_label, menu_row,
+    AcknowledgeAlert, AlertOrigin, InvestigateAlert, OpenAlert, RecentAlert, SNOOZE_HOURS,
+    SnoozeAlert, UnsnoozeAlert, earlier_run_label, menu_row,
 };
 use crate::ui::{menu_fit, registry};
+
+/// The least of a cluster's name its entry shows.
+const MIN_NAME_CHARS: usize = 8;
 
 /// How many open alerts a cluster's submenu shows before "All N alerts".
 pub(super) const SHOWN_OPEN: usize = 8;
@@ -171,8 +176,10 @@ impl Group {
             .unwrap_or(Level::Other)
     }
 
-    /// The cluster's entry: its name, what is new, and how many alerts it holds in all.
-    pub(super) fn title(&self) -> String {
+    /// The cluster's entry: its name, what is new, and how many alerts it holds in all, in at
+    /// most `most` characters. Only the name is shortened, in its middle: its end tells apart the
+    /// entries of one context.
+    pub(super) fn title(&self, most: usize) -> String {
         let counts: Vec<String> = [(Level::Critical, "critical"), (Level::Warning, "warning")]
             .into_iter()
             .filter_map(|(level, word)| {
@@ -191,7 +198,11 @@ impl Group {
         } else {
             format!("{all} alerts")
         };
-        format!("{}: {new} ({all})", self.label)
+        let rest = format!(": {new} ({all})");
+        let room = most
+            .saturating_sub(rest.chars().count())
+            .max(MIN_NAME_CHARS);
+        format!("{}{rest}", middle_truncate(&self.label, room))
     }
 
     /// What its submenu lists first: the newest open alerts, at most [`SHOWN_OPEN`].
@@ -212,11 +223,14 @@ impl Group {
 /// Where an alert came from, which decides the entry it is listed under.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Source {
-    /// One context, on the API server it had when the alert was raised. A context re-pointed
-    /// since keeps the old server's alerts under an entry of their own.
-    Cluster {
+    /// A context whose identity is still the one that raised the alert, as Open checks it
+    /// ([`AlertOrigin::holds`]).
+    Cluster(Arc<str>),
+    /// A context changed since: another definition or server, or another slot. Its alerts are
+    /// listed apart, one entry per identity they were raised on, and Open refuses them.
+    Changed {
         context: Arc<str>,
-        server: Option<String>,
+        origin: AlertOrigin,
     },
     /// A summary of several clusters: counted once, under none of them.
     Fleet,
@@ -247,6 +261,23 @@ pub(super) fn group(
             }
         }
     }
+    // A context changed more than once has one entry per identity: number them, newest first.
+    let changed: Vec<Option<Arc<str>>> = (groups.iter())
+        .map(|(source, _)| match source {
+            Source::Changed { context, .. } => Some(Arc::clone(context)),
+            _ => None,
+        })
+        .collect();
+    for (ix, (_, group)) in groups.iter_mut().enumerate() {
+        let Some(context) = &changed[ix] else {
+            continue;
+        };
+        let same = |c: &Option<Arc<str>>| c.as_ref() == Some(context);
+        if changed.iter().filter(|c| same(c)).count() > 1 {
+            let n = changed[..=ix].iter().filter(|c| same(c)).count();
+            group.label = format!("{} #{n}", group.label);
+        }
+    }
     let mut groups: Vec<Group> = groups.into_iter().map(|(_, g)| g).collect();
     // Stable: clusters of the same urgency keep the order of their newest alert.
     groups.sort_by_key(Group::urgency);
@@ -266,9 +297,10 @@ pub(super) fn add_groups(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
+    let most = menu_fit::submenu_chars(window);
     for group in groups {
         let group = Rc::new(group);
-        menu = menu.submenu(group.title(), window, cx, move |sub, window, cx| {
+        menu = menu.submenu(group.title(most), window, cx, move |sub, window, cx| {
             cluster_menu(menu_fit::fit_menu(sub, window), &group, window, cx)
         });
     }
@@ -317,7 +349,8 @@ fn add_by_level<'a>(
             menu = menu.label(row.level.heading());
         }
         let row = row.clone();
-        menu = menu.submenu(row.label(), window, cx, move |sub, window, _| {
+        let label = menu_fit::shorten(&row.label(), menu_fit::submenu_chars(window));
+        menu = menu.submenu(label, window, cx, move |sub, window, _| {
             alert_menu(menu_fit::fit_menu(sub, window), &row)
         });
     }
@@ -327,7 +360,16 @@ fn add_by_level<'a>(
 /// What can be done with one alert, each entry saying only what it does.
 pub(super) fn alert_menu(mut menu: PopupMenu, row: &Row) -> PopupMenu {
     let tag = row.tag.clone();
-    menu = menu.label(row.when.clone());
+    // The whole alert, which its entry may show cut short, then when it was raised.
+    let text = SharedString::from(row.text.clone());
+    menu = menu
+        .item(
+            PopupMenuItem::element(move |window, _| {
+                menu_fit::wrapped_label(text.clone()).max_w(menu_fit::note_width(window))
+            })
+            .disabled(true),
+        )
+        .label(row.when.clone());
     if let Some(unsent) = &row.unsent {
         menu = menu.label(unsent.clone());
     }

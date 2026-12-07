@@ -2132,26 +2132,15 @@ impl AlertCenter {
             let row = inbox::Row::of(alert, investigate, now, &zone);
             let source = match &alert.event {
                 AlertEvent::FleetSummary(_) => inbox::Source::Fleet,
-                _ => inbox::Source::Cluster {
-                    context: Arc::clone(&alert.notification.cluster),
-                    server: alert.origin.pin.server.clone(),
-                },
+                _ => source_of(alert, &model.clusters),
             };
             (source, row)
         });
         inbox::group(rows, |source| match source {
             inbox::Source::Fleet => inbox::FLEET_LABEL.to_owned(),
-            inbox::Source::Cluster { context, server } => {
-                let label = names.exact(context);
-                let now_on = (model.clusters.iter())
-                    .find(|c| *c.info.name == **context)
-                    .map(|c| c.info.server.as_ref());
-                match now_on {
-                    Some(current) if current != server.as_ref() => {
-                        format!("{label} (previous server)")
-                    }
-                    _ => label,
-                }
+            inbox::Source::Cluster(context) => names.exact(context),
+            inbox::Source::Changed { context, .. } => {
+                format!("{} (changed since raised)", names.exact(context))
             }
         })
     }
@@ -2482,6 +2471,22 @@ pub(in crate::ui) fn install_full(
             center.update(cx, |center, cx| center.open(&response.tag, cx));
         }
     });
+}
+
+/// The inbox entry of `alert`'s cluster: the context while it still holds the identity that raised
+/// the alert, checked as Open checks it, else that identity apart.
+fn source_of(alert: &RecentAlert, clusters: &[ClusterSummary]) -> inbox::Source {
+    let context = &alert.notification.cluster;
+    let origin = alert.origin_now(clusters);
+    let now = clusters.iter().find(|c| *c.info.name == **context);
+    if now.is_some_and(|summary| origin.holds(summary)) {
+        inbox::Source::Cluster(Arc::clone(context))
+    } else {
+        inbox::Source::Changed {
+            context: Arc::clone(context),
+            origin,
+        }
+    }
 }
 
 /// The prompt for `recent`, or why Investigate is unavailable, with `names` built by the caller.
