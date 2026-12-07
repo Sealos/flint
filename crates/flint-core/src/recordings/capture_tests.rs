@@ -520,12 +520,16 @@ async fn a_burst_of_long_lines_is_stored_in_parts() {
         ..Batch::default()
     });
 
-    let (id, recorder) = (capture.id, capture.recorder.clone());
-    let stored = eventually("every line", async || {
-        let c = contents(&recorder, id).await;
-        (c.lines.len() == 512).then_some(c)
-    })
-    .await;
+    capture
+        .recorder
+        .shutdown()
+        .await
+        .expect("every queued row was saved");
+    let store = Store::open(dir.path(), Retention::default()).unwrap();
+    let stored = store
+        .contents(capture.id, i64::MIN, i64::MAX, 1000)
+        .unwrap();
+    assert_eq!(stored.lines.len(), 512);
     assert!(stored.lines.iter().all(|l| l.text.len() == text.len()));
 }
 
