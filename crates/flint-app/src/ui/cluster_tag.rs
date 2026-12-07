@@ -127,11 +127,11 @@ impl ClusterMark {
 }
 
 /// The marks of the clusters a write confirmation is about, one each, wrapping as they need.
-/// The cluster is named only when there are several: one cluster is named on the line under.
+/// Each names its cluster: a fleet dialog may name it nowhere else.
 pub fn marks_row(marks: &[ClusterMark], theme: &Theme) -> impl IntoElement + use<> {
-    let named = marks.len() > 1;
     h_flex()
         .id("confirm-cluster-marks")
+        .w_full()
         .flex_wrap()
         .gap_x_3()
         .gap_y_1()
@@ -141,12 +141,14 @@ pub fn marks_row(marks: &[ClusterMark], theme: &Theme) -> impl IntoElement + use
             marks
                 .iter()
                 .enumerate()
-                .map(|(i, mark)| mark_chip(i, mark, named, theme)),
+                .map(|(i, mark)| mark_chip(i, mark, theme)),
         )
         .test_support()
 }
 
-fn mark_chip(i: usize, mark: &ClusterMark, named: bool, theme: &Theme) -> impl IntoElement {
+/// One cluster's mark. A long name is cut to fit, never the tag or the access after it; the
+/// label keeps it whole.
+fn mark_chip(i: usize, mark: &ClusterMark, theme: &Theme) -> impl IntoElement {
     let access_color = match mark.protection {
         _ if mark.writes_paused => theme.foreground,
         Protection::Protected => theme.foreground,
@@ -155,17 +157,20 @@ fn mark_chip(i: usize, mark: &ClusterMark, named: bool, theme: &Theme) -> impl I
     };
     h_flex()
         .id(("confirm-cluster-mark", i))
-        .flex_none()
+        .min_w_0()
+        .max_w_full()
         .gap_1()
         .items_center()
+        .role(Role::Label)
         .aria_label(mark.label())
-        .when(named, |el| {
-            el.child(
-                div()
-                    .whitespace_nowrap()
-                    .child(flint_core::display::single_line(&mark.cluster)),
-            )
-        })
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(flint_core::display::single_line(&mark.cluster)),
+        )
         .when_some(mark.tag, |el, tag| {
             el.child(
                 div()
@@ -176,6 +181,7 @@ fn mark_chip(i: usize, mark: &ClusterMark, named: bool, theme: &Theme) -> impl I
             )
             .child(
                 div()
+                    .flex_none()
                     .whitespace_nowrap()
                     .text_color(theme.muted_foreground)
                     .child(tag.label()),
@@ -189,6 +195,7 @@ fn mark_chip(i: usize, mark: &ClusterMark, named: bool, theme: &Theme) -> impl I
         )
         .child(
             div()
+                .flex_none()
                 .whitespace_nowrap()
                 .text_color(access_color)
                 .child(mark.access_text()),
@@ -374,6 +381,31 @@ mod tests {
             ClusterMark::unknown("a\nb").label(),
             ClusterMark::unknown("a\nb").label().replace('\n', " ")
         );
+    }
+
+    // #1072: a confirmation's mark is a named node, not only test metadata.
+    #[gpui_kit::test]
+    fn a_cluster_mark_is_an_accessibility_node(cx: &mut TestAppContext) {
+        use flint_core::protection::Protection;
+
+        use super::{ClusterMark, mark_chip};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let theme = cx.theme().clone();
+            let mark = ClusterMark {
+                cluster: "prod".into(),
+                tag: Some(ClusterTag::Red),
+                protection: Protection::Protected,
+                writes_paused: false,
+            };
+            let node = node_of(mark_chip(0, &mark, &theme)).expect("a node");
+            assert_eq!(node.role(), Role::Label);
+            assert_eq!(
+                node.label(),
+                Some("prod: colour tag Red, protected: read-only")
+            );
+        });
     }
 
     // covers UP-83: the dot and the strip are named nodes, not only test metadata.

@@ -119,6 +119,21 @@ impl ConnectionGuard {
         (self.holds)(cx)
     }
 
+    /// This guard, marking only `clusters` of those it is about: a fleet plan's members that will
+    /// be written. Whether it holds is unchanged.
+    pub(in crate::ui) fn marking_only(self, clusters: Vec<String>) -> Self {
+        let marks = self.marks.clone();
+        Self {
+            marks: Rc::new(move |cx| {
+                marks(cx)
+                    .into_iter()
+                    .filter(|mark| clusters.contains(&mark.cluster))
+                    .collect()
+            }),
+            ..self
+        }
+    }
+
     /// Each cluster this guard is about, as a confirmation shows it now: its colour tag and
     /// whether it is protected. Display only.
     pub(in crate::ui) fn marks(&self, cx: &App) -> Vec<ClusterMark> {

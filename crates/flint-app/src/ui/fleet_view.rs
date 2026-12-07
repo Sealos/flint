@@ -766,6 +766,13 @@ fn confirm_plan(
         confirm::open(window, cx, text, |_, _| {});
         return;
     }
+    // Marks only the members the plan writes, as its `Runs on:` line names them.
+    let acting = lines
+        .iter()
+        .filter(|line| line.acts())
+        .map(|line| line.cluster.clone())
+        .collect();
+    let guard = guard.marking_only(acting);
     // A diff the plan cuts stays reachable whole, from a button under the plan.
     let cut = cut_diffs(&lines);
     let content = (!cut.is_empty()).then(|| cx.new(|cx| FleetDiffs::new(cut, cx)).into());
