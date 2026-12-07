@@ -2507,7 +2507,7 @@ async fn the_center_saves_each_change_and_lists_it_in_the_next_run(cx: &mut Test
 }
 
 #[test]
-fn a_context_removed_while_its_incidents_wait_takes_them_from_the_history() {
+fn a_context_removed_while_its_incidents_wait_keeps_them_unless_its_server_matched() {
     let prod = connected(PROD);
     let mut before = tracker();
     raised(&mut before, &prod, "n1");
@@ -2518,13 +2518,73 @@ fn a_context_removed_while_its_incidents_wait_takes_them_from_the_history() {
     tracker.observe(std::slice::from_ref(&other), at(700));
     assert_eq!(tracker.incidents(), before.incidents());
 
-    // Listed on another server, then removed.
+    // Listed on another server, then removed: a same-named context elsewhere may still be the
+    // one that raised them.
     let mut repointed = connected(PROD);
     repointed.info.server = Some("https://elsewhere.example".into());
     tracker.observe(&[input(&repointed, Reading::NotWatched)], at(800));
     assert_eq!(tracker.incidents(), before.incidents());
-    tracker.observe(&[other], at(900));
+    tracker.observe(std::slice::from_ref(&other), at(900));
+    assert_eq!(tracker.incidents(), before.incidents());
+
+    // Listed on its own server, re-pointed, then removed: what went was not its definition.
+    tracker.observe(&[input(&prod, Reading::NotWatched)], at(1000));
+    assert_eq!(tracker.recent().count(), 1);
+    tracker.observe(&[input(&repointed, Reading::NotWatched)], at(1100));
+    tracker.observe(std::slice::from_ref(&other), at(1200));
+    assert_eq!(tracker.incidents(), before.incidents());
+
+    // Listed on its own server, then removed.
+    tracker.observe(&[input(&prod, Reading::NotWatched)], at(1300));
+    tracker.observe(&[other], at(1400));
     assert_eq!(tracker.incidents(), Vec::new());
+}
+
+#[test]
+fn removing_a_context_keeps_the_incidents_of_a_same_named_one_on_another_server() {
+    // Two processes, each with a context of the same name on its own server, share the history.
+    let dir = tempfile::tempdir().unwrap();
+    let ours = connected(PROD);
+    let mut theirs = connected(PROD);
+    theirs.info.server = Some("https://elsewhere.example".into());
+    let mut a = AlertTracker::new("a".to_owned());
+    let mut b = AlertTracker::new("b".to_owned());
+    raised(&mut a, &ours, "n1");
+    raised(&mut b, &theirs, "n1");
+    IncidentStore::new(dir.path())
+        .save(1, a.incidents())
+        .unwrap();
+    IncidentStore::new(dir.path())
+        .save(1, b.incidents())
+        .unwrap();
+    let store = IncidentStore::new(dir.path());
+    let saved = store.load();
+    assert_eq!(saved.len(), 2);
+
+    // A new run of the first process lists its own and keeps the other's waiting.
+    let mut next = AlertTracker::new("a2".to_owned());
+    next.restore(saved);
+    next.observe(&[input(&ours, Reading::NotWatched)], at(700));
+    assert_eq!(next.recent().count(), 1);
+
+    // Its context goes: only its own incident goes with it, on disk too.
+    next.observe(&[input(&connected("other"), Reading::NotWatched)], at(800));
+    assert_eq!(next.incidents(), b.incidents());
+    store.save(1, next.incidents()).unwrap();
+    assert_eq!(
+        flint_core::incident_history::load(dir.path()),
+        b.incidents()
+    );
+
+    // The other process still finds its incident in its next run.
+    let mut later = AlertTracker::new("b2".to_owned());
+    later.restore(IncidentStore::new(dir.path()).load());
+    later.observe(&[input(&theirs, Reading::NotWatched)], at(900));
+    assert_eq!(later.recent().count(), 1);
+    assert_eq!(
+        later.recent().next().unwrap().origin.pin.server,
+        theirs.info.server
+    );
 }
 
 #[test]

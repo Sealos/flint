@@ -626,9 +626,10 @@ pub struct AlertTracker {
     recent: VecDeque<RecentAlert>,
     /// Incidents of earlier runs whose context has not shown their server yet, oldest first.
     waiting: Vec<Incident>,
-    /// Contexts of waiting incidents that kubeconfig has listed in this run: one of these that
-    /// goes was removed, where one never listed may only belong to another kubeconfig.
-    listed: HashSet<Arc<str>>,
+    /// The server each context of an earlier run's incident had when kubeconfig last listed it
+    /// in this run. Another process or kubeconfig can hold a context of the same name on another
+    /// server, so a context that goes takes only the incidents of the server it had here.
+    listed: HashMap<Arc<str>, Option<String>>,
     /// Unique to this process, so a notification left from an earlier run matches nothing.
     run: String,
     next: u64,
@@ -645,7 +646,7 @@ impl AlertTracker {
             checked: BTreeSet::new(),
             recent: VecDeque::new(),
             waiting: Vec::new(),
-            listed: HashSet::new(),
+            listed: HashMap::new(),
             run,
             next: 0,
         }
@@ -670,14 +671,42 @@ impl AlertTracker {
     }
 
     /// Drops the alerts of contexts that left kubeconfig, whether or not they were still tracked,
-    /// listed or waiting. Returns whether any went.
-    fn purge_removed(&mut self, present: impl Fn(&str) -> bool) -> bool {
+    /// listed or waiting. `present` gives the server of each context kubeconfig lists now.
+    ///
+    /// An incident of an earlier run goes only if the context that left had its server, compared
+    /// exactly, when this run last listed it: a context of the same name may belong to another
+    /// process or kubeconfig and point elsewhere. One whose server is not known to match stays.
+    /// Returns whether any went.
+    fn purge_removed<'a>(&mut self, present: impl Fn(&str) -> Option<Option<&'a str>>) -> bool {
         let before = self.recent.len() + self.waiting.len();
-        self.recent.retain(|r| present(&r.notification.cluster));
         let listed = &self.listed;
+        let removed_on = |cluster: &str, server: Option<&str>| {
+            present(cluster).is_none()
+                && listed
+                    .get(cluster)
+                    .is_some_and(|last| last.as_deref() == server)
+        };
+        self.recent.retain(|r| {
+            let cluster = &r.notification.cluster;
+            if r.earlier_run {
+                !removed_on(cluster, r.origin.pin.server.as_deref())
+            } else {
+                // Raised in this run, on this run's context.
+                present(cluster).is_some()
+            }
+        });
         self.waiting
-            .retain(|i| present(&i.cluster) || !listed.contains(&i.cluster));
-        self.listed.retain(|cluster| present(cluster));
+            .retain(|i| !removed_on(&i.cluster, Some(i.server.as_str())));
+        let mut listed = HashMap::new();
+        let clusters = (self.recent.iter().filter(|r| r.earlier_run))
+            .map(|r| &r.notification.cluster)
+            .chain(self.waiting.iter().map(|i| &i.cluster));
+        for cluster in clusters {
+            if let Some(server) = present(cluster) {
+                listed.insert(Arc::clone(cluster), server.map(str::to_owned));
+            }
+        }
+        self.listed = listed;
         self.recent.len() + self.waiting.len() != before
     }
 
@@ -730,7 +759,10 @@ impl AlertTracker {
         }
         self.quiet
             .retain(|known| inputs.iter().any(|input| input.cluster == *known));
-        self.purge_removed(|cluster| inputs.iter().any(|i| &*i.cluster == cluster));
+        self.purge_removed(|cluster| {
+            let input = inputs.iter().find(|i| &*i.cluster == cluster)?;
+            Some(input.origin.pin.server.as_deref())
+        });
         self.resume(now, |cluster| {
             let input = inputs.iter().find(|i| &*i.cluster == cluster)?;
             Some(input.origin.clone())
@@ -1000,8 +1032,9 @@ impl AlertTracker {
         let mut resumed = false;
         for incident in std::mem::take(&mut self.waiting) {
             let context = present(&incident.cluster);
-            if context.is_some() {
-                self.listed.insert(Arc::clone(&incident.cluster));
+            if let Some(context) = &context {
+                self.listed
+                    .insert(Arc::clone(&incident.cluster), context.pin.server.clone());
             }
             let origin = context
                 .filter(|origin| origin.pin.server.as_deref() == Some(incident.server.as_str()));
@@ -1398,9 +1431,10 @@ impl AlertCenter {
         let observe = cx.observe(&model, |this, model, cx| {
             // At once, and with alerts off too: no pass may come to clear a removed context.
             let clusters = &model.read(cx).clusters;
-            let purged = this
-                .tracker
-                .purge_removed(|id| clusters.iter().any(|c| c.info.name == id));
+            let purged = this.tracker.purge_removed(|id| {
+                let summary = clusters.iter().find(|c| c.info.name == id)?;
+                Some(summary.info.server.as_deref())
+            });
             // Nothing is sent for a context that left kubeconfig.
             this.held
                 .retain(|n| clusters.iter().any(|c| *c.info.name == *n.cluster));
