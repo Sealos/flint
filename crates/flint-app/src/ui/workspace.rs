@@ -4259,10 +4259,19 @@ fn sidebar_error(
 /// the path after them, which the card has no room for (its heading names the file, and its
 /// tooltip keeps the whole text). Other errors are shown as they are.
 fn without_settings_path(summary: &str) -> &str {
-    let parse_error = summary.starts_with("invalid TOML") || summary.starts_with("unknown field");
-    match summary.split_once(" in ") {
-        Some((cause, _)) if parse_error => cause,
-        _ => summary,
+    // The path starts at the first " in " after the cause; an unknown field's name comes before
+    // that, and may itself be "in".
+    let after_cause = if let Some(rest) = summary.strip_prefix("unknown field ") {
+        rest.find(' ').map(|end| &rest[end..])
+    } else {
+        summary.strip_prefix("invalid TOML")
+    };
+    let Some(after_cause) = after_cause else {
+        return summary;
+    };
+    match after_cause.find(" in ") {
+        Some(at) => &summary[..summary.len() - after_cause.len() + at],
+        None => summary,
     }
 }
 
@@ -4372,13 +4381,10 @@ fn searched_path_row(
     // A path that is not UTF-8 cannot be put on the clipboard as it is: no other path is copied
     // in its place.
     let copyable = path.to_str().map(str::to_owned);
-    let button = Button::new(SharedString::from(format!(
-        "copy-searched-path-{}",
-        path.display()
-    )))
-    .xsmall()
-    .ghost()
-    .label(if copied { "Copied" } else { "Copy Path" });
+    let button = Button::new(copy_path_button_id(path))
+        .xsmall()
+        .ghost()
+        .label(if copied { "Copied" } else { "Copy Path" });
     v_flex()
         .pl_2()
         .gap_0p5()
@@ -4407,6 +4413,16 @@ fn searched_path_row(
                 .into_any_element(),
         })
         .into_any_element()
+}
+
+/// The id of a searched file's Copy Path button. Two paths that are not UTF-8 can read the same
+/// when displayed, so theirs is built from the escaped bytes.
+fn copy_path_button_id(path: &std::path::Path) -> SharedString {
+    match path.to_str() {
+        Some(path) => format!("copy-searched-path-{path}"),
+        None => format!("copy-searched-bytes-{:?}", path.as_os_str()),
+    }
+    .into()
 }
 
 /// How the sidebar names a searched file: the path, and "(not found)" when it does not exist.
@@ -5063,12 +5079,22 @@ mod view_tests;
 mod tests {
     use super::{
         HANDLE_GUTTER, Layout, LockEntry, MIN_LIST_WIDTH, ServerMove, access_mode_short_text,
-        control_name, layout, lock_label, lock_menu, mode_name, namespace_summary,
-        no_contexts_text, repointed_text, watch_mode_label, window_strip_shown,
+        control_name, copy_path_button_id, layout, lock_label, lock_menu, mode_name,
+        namespace_summary, no_contexts_text, repointed_text, watch_mode_label, window_strip_shown,
         without_settings_path,
     };
     use flint_core::settings::{PaneWidths, TrustState};
     use flint_core::{Protection, WatchMode};
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_that_display_alike_have_their_own_copy_buttons() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = |bytes| std::path::Path::new(std::ffi::OsStr::from_bytes(bytes));
+        let (first, second) = (path(b"/tmp/\xff"), path(b"/tmp/\xfe"));
+        assert_eq!(first.display().to_string(), second.display().to_string());
+        assert_ne!(copy_path_button_id(first), copy_path_button_id(second));
+    }
 
     // covers UP-12: the card keeps the cause, line and column and leaves the path out.
     #[test]
@@ -5082,6 +5108,12 @@ mod tests {
                 "unknown field namespace at line 1, column 1 in /tmp/settings.toml",
                 "unknown field namespace at line 1, column 1",
             ),
+            (
+                "unknown field in at line 2, column 1 in /tmp/settings.toml",
+                "unknown field in at line 2, column 1",
+            ),
+            ("unknown field in in /tmp/settings.toml", "unknown field in"),
+            ("invalid TOML in /tmp/settings.toml", "invalid TOML"),
             (
                 "could not read /tmp/settings.toml: stored in a bad place",
                 "could not read /tmp/settings.toml: stored in a bad place",

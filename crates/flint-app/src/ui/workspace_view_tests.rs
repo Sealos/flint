@@ -241,7 +241,12 @@ async fn a_long_searched_path_wraps_inside_the_sidebar(cx: &mut TestAppContext) 
 #[gpui_kit::test]
 async fn no_contexts_explains_where_flint_looked(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let (window, workspace, _model) = open_empty_workspace(cx, dir.path()).await;
+    let (window, workspace, model) = open_empty_workspace(cx, dir.path()).await;
+    // A fixed value, so the test does not depend on the environment it runs in.
+    model.update(cx, |model, cx| {
+        model.kubeconfig_env = Some("/home/me/kube/one-cluster.yaml:".repeat(4).into());
+        cx.notify();
+    });
     cx.run_until_parked();
     let main = cx
         .update_window(window, |_, window, cx| {
@@ -249,9 +254,14 @@ async fn no_contexts_explains_where_flint_looked(cx: &mut TestAppContext) {
             assert!(window.try_find("main-no-contexts").is_some());
             assert!(window.try_find("kubeconfig-open-settings").is_some());
             let env = window.find("kubeconfig-env").bounds();
+            let side = window.find("kubeconfig-empty").bounds();
             assert!(
-                f32::from(env.size.height) < 24.,
-                "KUBECONFIG wraps: {env:?}"
+                f32::from(env.size.height) > 24.,
+                "KUBECONFIG is on one line: {env:?}"
+            );
+            assert!(
+                env.right() <= side.right() + px(1.),
+                "KUBECONFIG overflows its column: {env:?} in {side:?}"
             );
             workspace
                 .update(cx, |ws, cx| ws.view_state(window, cx))
