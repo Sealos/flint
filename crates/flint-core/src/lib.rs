@@ -24,6 +24,7 @@ mod credential;
 pub mod cronjob_suspend;
 pub mod cronjob_trigger;
 pub mod dashboard;
+pub mod diagram;
 pub mod discovery;
 pub mod display;
 pub mod env_path;
