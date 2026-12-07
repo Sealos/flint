@@ -104,11 +104,16 @@ impl OldRevisions {
     }
 
     pub fn hidden_text(&self) -> Option<String> {
-        match self.hidden_in_scope {
-            0 => None,
-            1 => Some("1 old revision hidden".to_owned()),
-            n => Some(format!("{n} old revisions hidden")),
-        }
+        old_revisions_text(self.hidden_in_scope)
+    }
+}
+
+/// "3 old revisions hidden", or `None` with none hidden.
+pub fn old_revisions_text(hidden: usize) -> Option<String> {
+    match hidden {
+        0 => None,
+        1 => Some("1 old revision hidden".to_owned()),
+        n => Some(format!("{n} old revisions hidden")),
     }
 }
 
