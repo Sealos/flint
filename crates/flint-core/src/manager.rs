@@ -1097,7 +1097,7 @@ impl ClusterManager {
             } => self.start_recording(cluster, namespace, target, reply),
             Request::StopRecording { id, reply } => self.stop_recording(id, reply),
             Request::ReadRecording { id, range, reply } => self.read_recording(id, range, reply),
-            Request::ListRecordings { reply } => self.list_recordings(reply),
+            Request::QueryRecordings { query, reply } => self.query_recordings(query, reply),
             Request::CloseLogs { id } => {
                 self.disconnects.forget_logs(id);
                 if let Some(task) = self.log_sessions.remove(&id) {

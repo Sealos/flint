@@ -235,25 +235,51 @@ async fn a_recording_of_an_earlier_run_can_be_read() {
     );
 }
 
+async fn list(manager: &ClusterManager) -> Vec<crate::recordings::RecordingSummary> {
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    manager.query_recordings(crate::recordings::Query::List, reply);
+    match answer.await.unwrap().unwrap() {
+        crate::recordings::Answer::List(listed) => listed,
+        other => panic!("not a list: {other:?}"),
+    }
+}
+
 // The list reads an earlier run's store; with no store it is empty and makes none.
 #[tokio::test]
 async fn the_list_reads_the_store_and_makes_none() {
     let plugin = token_plugin();
     let empty = tempfile::tempdir().unwrap();
     let manager = set_manager(&plugin, empty.path().to_owned(), "other");
-    let (reply, answer) = tokio::sync::oneshot::channel();
-    manager.list_recordings(reply);
-    assert_eq!(answer.await.unwrap().unwrap(), Vec::new());
+    assert_eq!(list(&manager).await, Vec::new());
     assert!(!empty.path().join("recordings.sqlite").exists());
 
     let config = tempfile::tempdir().unwrap();
     let id = recorded_earlier(config.path()).await;
     let manager = set_manager(&plugin, config.path().to_owned(), "other");
-    let (reply, answer) = tokio::sync::oneshot::channel();
-    manager.list_recordings(reply);
-    let listed = answer.await.unwrap().unwrap();
+    let listed = list(&manager).await;
     assert_eq!(listed.len(), 1);
     assert_eq!((listed[0].id, listed[0].context.as_str()), (id, "dev"));
+}
+
+// Another Flint process sharing the config directory keeps recording while this one lists and
+// reads: browsing never opens the store for writing, so it never ends that recording.
+#[tokio::test]
+async fn browsing_leaves_another_process_recording_running() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut other = crate::recordings::Store::open(config.path(), Retention::default()).unwrap();
+    let identity = ConnectionIdentity::for_tests(1);
+    other.set_enabled(&identity, "dev", true, 0).unwrap();
+    let target = RecordingTarget::Pod { name: "p".into() };
+    let id = other.start(&identity, "demo", &target, 0).unwrap();
+
+    let manager = set_manager(&plugin, config.path().to_owned(), "other");
+    assert_eq!(list(&manager).await[0].ended_ms, None);
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    manager.read_recording(id, (i64::MIN, i64::MAX, 10), reply);
+    assert!(answer.await.unwrap().is_ok());
+
+    assert_eq!(other.info(id).unwrap().ended_ms, None);
 }
 
 // Quitting ends every running recording, and waits for its end to be stored, before the store

@@ -30,8 +30,7 @@ use gpui_kit::*;
 
 use super::list::problems::ProblemBadge;
 use super::registry::{
-    self, OpenClusterOverview, OpenExternalSecrets, OpenView, RetryConnection, ShowRecordings,
-    ToggleNavSection,
+    self, OpenClusterOverview, OpenExternalSecrets, OpenView, RetryConnection, ToggleNavSection,
 };
 use super::set_kinds::{MemberKinds, SetKinds};
 use super::theme::status_dot;
@@ -217,8 +216,6 @@ pub struct NavPanel {
     external_secrets: bool,
     /// The External Secrets screen is open in the main area.
     external_secrets_open: bool,
-    /// The Recordings screen is open in the main area.
-    recordings_open: bool,
     /// While a set is open: some member serves the operator's kinds, so the navigation has the
     /// entry for the set's screen.
     set_external_secrets: bool,
@@ -271,7 +268,6 @@ impl NavPanel {
             overview: false,
             external_secrets: false,
             external_secrets_open: false,
-            recordings_open: false,
             set_external_secrets: false,
             scroll: ScrollHandle::new(),
             scroll_to_selected: false,
@@ -696,20 +692,6 @@ impl NavPanel {
         cx.notify();
     }
 
-    /// Marks the Recordings screen as open or closed in the main area.
-    pub fn set_recordings_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if self.recordings_open != open {
-            self.recordings_open = open;
-            cx.notify();
-        }
-    }
-
-    /// Whether the Recordings entry is marked as open.
-    #[cfg(test)]
-    pub fn recordings_open(&self) -> bool {
-        self.recordings_open
-    }
-
     /// Whether the navigation has the External Secrets entry: the active cluster serves the
     /// operator's kinds, or, with a set open, some member does.
     pub fn has_external_secrets(&self) -> bool {
@@ -833,8 +815,6 @@ impl NavPanel {
     /// The overview's row. The arrows move over sections and kinds; from the keyboard, the
     /// overview opens through the command palette.
     fn render_overview(&self, theme: &Theme) -> impl IntoElement {
-        // Under the Recordings screen the overview is not what the main area shows.
-        let open = self.overview && !self.recordings_open;
         h_flex()
             .id("nav-overview")
             .role(gpui_kit::accesskit::Role::Button)
@@ -846,46 +826,17 @@ impl NavPanel {
             .text_sm()
             .cursor_pointer()
             .relative()
-            .when(open, |el| {
+            .when(self.overview, |el| {
                 el.bg(theme.list_active).child(super::theme::selection_edge(
                     theme.list_active_border,
                     px(4.),
                 ))
             })
-            .when(!open, |el| el.hover(|el| el.bg(theme.list_hover)))
+            .when(!self.overview, |el| el.hover(|el| el.bg(theme.list_hover)))
             .border_1()
             .border_color(super::theme::cursor_ring(theme, false))
             .on_click(registry::on_click(OpenClusterOverview))
             .child("Overview")
-            .test_support()
-    }
-
-    /// The Recordings entry, under the overview: every cluster's recordings, read from this
-    /// computer. Like the overview's, the keys reach it through the command palette.
-    fn render_recordings_entry(&self, theme: &Theme) -> impl IntoElement {
-        let open = self.recordings_open;
-        h_flex()
-            .id("nav-recordings")
-            .role(gpui_kit::accesskit::Role::Button)
-            .aria_label(super::recordings::TITLE)
-            .flex_none()
-            .px_2()
-            .h(px(ROW_HEIGHT))
-            .rounded(theme.radius)
-            .text_sm()
-            .cursor_pointer()
-            .relative()
-            .when(open, |el| {
-                el.bg(theme.list_active).child(super::theme::selection_edge(
-                    theme.list_active_border,
-                    px(4.),
-                ))
-            })
-            .when(!open, |el| el.hover(|el| el.bg(theme.list_hover)))
-            .border_1()
-            .border_color(super::theme::cursor_ring(theme, false))
-            .on_click(registry::on_click(ShowRecordings))
-            .child(super::recordings::TITLE)
             .test_support()
     }
 
@@ -1263,7 +1214,6 @@ impl Render for NavPanel {
                 let mut in_empty_groups = false;
                 if self.cluster.is_some() {
                     rows.push(self.render_overview(&theme).into_any_element());
-                    rows.push(self.render_recordings_entry(&theme).into_any_element());
                 }
                 for row in self.tree_rows(cluster, sections) {
                     let ring = cursor.as_ref().is_some_and(|c| *c == row.nav_row());

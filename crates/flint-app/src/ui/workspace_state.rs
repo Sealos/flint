@@ -124,6 +124,7 @@ impl Workspace {
             Some(_) => Main::Connecting,
         };
         let main = if covered { self.home_state(cx) } else { main };
+        let main = self.recordings_state(cx).unwrap_or(main);
         let header = active_cluster.filter(|_| !covered).map(|cluster| {
             let name = &cluster.info.name;
             let filter = self.ui_state.namespace_filter(name).to_vec();

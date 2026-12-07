@@ -1,19 +1,25 @@
-//! Hosts the Recordings screen (ADR-0018, UP-112) in the main area: Show Recordings and Open
-//! Recording open it over whatever the main area showed, with or without an active cluster, and
-//! going anywhere else (a cluster, a kind, Home, an alert) closes it. The screen reads only the
-//! local store.
+//! Hosts the Recordings screen (ADR-0018, UP-112) in the main area. Show Recordings and Open
+//! Recording close what the main area showed first (the list, the detail, the overview,
+//! External Secrets, an open set), asking about an unapplied edit or an unsaved set as any
+//! other move away does, so nothing of a cluster stays reachable behind the screen. The screen
+//! closes once the main area shows something else: another cluster, a kind, an overview, Home
+//! or a set. It reads only the local store.
 
 // module-tests: recordings_tests.rs
 
 use flint_core::recordings::RecordingId;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Selectable as _, Sizable as _, Theme};
 use gpui_kit::*;
 
 use super::super::focus::release_unfocused_input;
-use super::super::recordings::RecordingsView;
+use super::super::recordings::{RecordingsView, TITLE};
 use super::super::registry::{
-    ActivateRecordingItem, BackToRecordings, Bind, CloseRecordings, Forward, Guards, OnView,
+    self, ActivateRecordingItem, BackToRecordings, Bind, CloseRecordings, Forward, Guards, OnView,
     OpenRecording, RefreshRecordings, SelectNextRecordingItem, SelectPreviousRecordingItem,
-    ShowRecordingEvent, ShowRecordings,
+    ShowEarlierInRecording, ShowLaterInRecording, ShowRecordingEvent, ShowRecordings,
+    ZoomInRecording, ZoomOutRecording,
 };
 use super::Workspace;
 
@@ -36,6 +42,10 @@ impl Workspace {
             .when::<SelectPreviousRecordingItem>(open)
             .when::<ActivateRecordingItem>(open)
             .when::<ShowRecordingEvent>(timeline)
+            .when::<ZoomInRecording>(timeline)
+            .when::<ZoomOutRecording>(timeline)
+            .when::<ShowEarlierInRecording>(timeline)
+            .when::<ShowLaterInRecording>(timeline)
     }
 
     /// The workspace's own Recordings actions: opening and closing the screen.
@@ -46,7 +56,9 @@ impl Workspace {
             })
             .bind::<CloseRecordings>(|ws, _, window, cx| {
                 ws.close_recordings(cx);
-                window.focus(&ws.focus, cx);
+                // Back to the active cluster's overview, as after connecting.
+                ws.open_default_overview(window, cx);
+                ws.recover_focus(window, cx);
             })
     }
 
@@ -61,17 +73,34 @@ impl Workspace {
         RecordingsView::bind_actions(Forward::new(element, self.recordings.as_ref())).into_element()
     }
 
-    /// Shows the screen, and opens recording `open` on it when given.
+    /// Shows the screen, and opens recording `open` on it when given. What the main area showed
+    /// closes first, once an unapplied edit or an unsaved set is let go.
     pub(in crate::ui) fn show_recordings(
         &mut self,
         open: Option<RecordingId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.recordings.is_none() {
+            if self.asks_before_leaving(window, cx, move |ws, window, cx| {
+                ws.show_recordings(open, window, cx)
+            }) {
+                return;
+            }
+            if self.asks_before_leaving_set(window, cx, move |ws, window, cx| {
+                ws.show_recordings(open, window, cx)
+            }) {
+                return;
+            }
+        }
         // Even over Home: it comes to the front, and a click still opening a problem elsewhere
         // no longer does.
         self.navigated(cx);
         self.leave_home();
+        // Nothing of a cluster stays open behind the screen: no list or detail whose writes and
+        // sessions the keys could still reach, no overview or External Secrets reading on.
+        self.close_list(cx);
+        self.recordings_over = self.cluster.clone();
         let view = match &self.recordings {
             Some(view) => view.clone(),
             None => {
@@ -81,30 +110,89 @@ impl Workspace {
                 view
             }
         };
-        if let Some(id) = open {
-            view.update(cx, |view, cx| view.open(id, cx));
+        match open {
+            Some(id) => view.update(cx, |view, cx| view.open(id, cx)),
+            // The entry, or Show Recordings, from a timeline: back to the list.
+            None => {
+                view.update(cx, |view, cx| view.back(cx));
+            }
         }
         let focus = view.read(cx).focus_handle();
         window.focus(&focus, cx);
         release_unfocused_input(window, cx);
-        self.nav
-            .update(cx, |nav, cx| nav.set_recordings_open(true, cx));
         cx.notify();
     }
 
     /// Closes the screen, when it is open, dropping its reads.
     pub(in crate::ui) fn close_recordings(&mut self, cx: &mut Context<Self>) {
+        self.recordings_over = None;
         if self.recordings.take().is_some() {
-            self.nav
-                .update(cx, |nav, cx| nav.set_recordings_open(false, cx));
             cx.notify();
         }
+    }
+
+    /// Closes the screen once the main area moved on: another cluster is active, or a list,
+    /// a detail, an overview, External Secrets, Home or a set opened. A move that went nowhere
+    /// (Go Back with no history, a refused switch) leaves it open. Called as the workspace
+    /// draws.
+    pub(super) fn recordings_follow_main(&mut self, cx: &mut Context<Self>) {
+        if self.recordings.is_none() {
+            return;
+        }
+        let moved = self.cluster != self.recordings_over
+            || self.home.open
+            || self.sets.is_open()
+            || self.list.is_some()
+            || self.detail.is_some()
+            || self.dashboard.is_some()
+            || self.external_secrets.is_some();
+        if moved {
+            self.close_recordings(cx);
+        }
+    }
+
+    /// The open screen's focus, for the Tab order.
+    pub(super) fn recordings_focus(&self, cx: &App) -> Option<FocusHandle> {
+        Some(self.recordings.as_ref()?.read(cx).focus_handle())
     }
 
     /// The open screen.
     #[cfg(test)]
     pub(in crate::ui) fn recordings_view(&self) -> Option<Entity<RecordingsView>> {
         self.recordings.clone()
+    }
+
+    /// The open recording, for the view state.
+    #[cfg(any(test, feature = "automation"))]
+    pub(super) fn recordings_state(&self, cx: &App) -> Option<super::super::view_state::Main> {
+        let view = self.recordings.as_ref()?.read(cx);
+        Some(super::super::view_state::Main::Recordings {
+            recording: view.opened_id().map(|id| id.0),
+        })
+    }
+
+    /// The sidebar's Recordings entry, under Home: there with or without a cluster, its
+    /// discovery or a set.
+    pub(super) fn render_recordings_entry(&self, theme: &Theme) -> impl IntoElement {
+        div()
+            .id("recordings-entry")
+            .flex_none()
+            .w_full()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.sidebar_border)
+            .child(
+                Button::new("open-recordings")
+                    .xsmall()
+                    .ghost()
+                    .w_full()
+                    .label(TITLE)
+                    .selected(self.recordings.is_some())
+                    .tooltip("Workload recordings kept on this computer, for every cluster.")
+                    .on_click(registry::on_click(ShowRecordings)),
+            )
+            .test_support()
     }
 
     /// The screen, drawn over the main area while it is open.

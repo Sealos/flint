@@ -718,6 +718,11 @@ pub enum Main {
     AwaitingConfirmation,
     /// A resource list, and maybe the detail pane.
     List,
+    /// The Recordings screen, over everything else in the main area.
+    Recordings {
+        /// The recording open as a timeline, if any.
+        recording: Option<i64>,
+    },
 }
 
 /// One saved cluster set on the home screen.

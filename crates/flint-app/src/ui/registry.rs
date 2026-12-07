@@ -589,6 +589,14 @@ actions!(
         SelectPreviousRecordingItem,
         /// Open the recording the keys are on, or move the logs to their event.
         ActivateRecordingItem,
+        /// Show half as long a stretch of the open timeline, around its moment.
+        ZoomInRecording,
+        /// Show twice as long a stretch of the open timeline, up to the whole recording.
+        ZoomOutRecording,
+        /// Move the open timeline's stretch earlier.
+        ShowEarlierInRecording,
+        /// Move the open timeline's stretch later.
+        ShowLaterInRecording,
     ]
 );
 
@@ -3555,6 +3563,30 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .keys(&["enter"], Some(RECORDINGS_PLAIN)),
         Spec::unit::<CloseRecordings>("Close Recordings", "Close the Recordings screen.")
             .of(C::View, S::Recordings),
+        Spec::unit::<ZoomInRecording>(
+            "Zoom In on Recording",
+            "Show half as long a stretch of the open timeline, around the moment the logs show.",
+        )
+        .of(C::View, S::Recordings)
+        .keys(&["="], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<ZoomOutRecording>(
+            "Zoom Out of Recording",
+            "Show twice as long a stretch of the open timeline, up to the whole recording.",
+        )
+        .of(C::View, S::Recordings)
+        .keys(&["-"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<ShowEarlierInRecording>(
+            "Show Earlier in Recording",
+            "Move the open timeline's stretch back by half its length.",
+        )
+        .of(C::View, S::Recordings)
+        .keys(&["left"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<ShowLaterInRecording>(
+            "Show Later in Recording",
+            "Move the open timeline's stretch on by half its length.",
+        )
+        .of(C::View, S::Recordings)
+        .keys(&["right"], Some(RECORDINGS_PLAIN)),
         Spec::with_args::<UnlockCluster>(
             "Unlock Cluster…",
             "Let Flint change a protected cluster and open shells in it until Flint quits, after \

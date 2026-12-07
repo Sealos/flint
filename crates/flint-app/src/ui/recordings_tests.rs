@@ -2,15 +2,15 @@
 //! its keys, that it reads no cluster, and that closing it releases what it made.
 
 use flint_core::recordings::{
-    Contents, EventKind, MAX_READ_ROWS, RecordingId, RecordingSummary, RecordingTarget, SampleRow,
-    StoredEvent, StoredLine,
+    Contents, EventKind, MAX_READ_ROWS, RecordingId, RecordingSummary, RecordingTarget,
+    StoredEvent, StoredLine, UsageSlot,
 };
 use gpui_kit::test::TestAppContextExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use serde_json::json;
 
-use super::recordings::{Load, RecordingsView};
-use super::recordings_model::{LinesRead, TimeAxis};
+use super::recordings::{Load, RecordingsView, Stretch};
+use super::recordings_model::{LinesRead, TimeAxis, Timeline};
 use super::registry::Scope;
 use super::registry::tests::assert_binds_scope;
 use super::support_tests::{TestWorkspace, WAIT, open_workspace};
@@ -62,23 +62,32 @@ fn event(at_ms: i64, reason: &str) -> StoredEvent {
     }
 }
 
-/// One minute of a recording: an event at 10 s and an OOMKill at 40 s, lines every 5 s, and
-/// samples every 15 s.
+/// One minute of a recording: an event at 10 s and an OOMKill at 40 s, and lines every 5 s.
 fn minute() -> Contents {
     Contents {
         lines: (0..12)
             .map(|i| line(i * 5_000, &format!("line {i}")))
             .collect(),
         events: vec![event(10_000, "BackOff"), event(40_000, "OOMKilled")],
-        samples: (0..4)
-            .map(|i| SampleRow {
-                at_ms: i * 15_000,
-                pod: "web-1".into(),
-                cpu_millicores: 100 * (i + 1),
-                memory_bytes: 1_000_000 * (i + 1),
-            })
-            .collect(),
+        samples: Vec::new(),
         gaps: Vec::new(),
+    }
+}
+
+/// The minute read whole, with its usage summed per 15-second slot, as the core answers.
+fn stretch(contents: Contents) -> Stretch {
+    let usage: Vec<UsageSlot> = (0..4)
+        .map(|i| UsageSlot {
+            slot: i,
+            cpu_millicores: 100 * (i + 1),
+            memory_bytes: 1_000_000 * (i + 1),
+        })
+        .collect();
+    Stretch {
+        span: axis(),
+        view: None,
+        lines: LinesRead::first(0, 60_001, contents.lines.clone()),
+        timeline: Timeline::new(axis(), contents, &usage),
     }
 }
 
@@ -127,7 +136,7 @@ fn open_minute(cx: &mut TestAppContext, t: &TestWorkspace, view: &Entity<Recordi
     t.dispatch(cx, "recordings::OpenRecording", json!({"id": 1}))
         .unwrap();
     view.update(cx, |view, cx| {
-        view.set_contents(RecordingId(1), axis(), Ok(minute()), cx)
+        view.set_stretch(RecordingId(1), Ok(stretch(minute())), cx)
     });
     cx.run_until_parked();
 }
@@ -186,7 +195,7 @@ async fn clicking_an_event_moves_the_logs_to_its_moment(cx: &mut TestAppContext)
         Some(RecordingId(1))
     );
     view.update(cx, |view, cx| {
-        view.set_contents(RecordingId(1), axis(), Ok(minute()), cx)
+        view.set_stretch(RecordingId(1), Ok(stretch(minute())), cx)
     });
     cx.run_until_parked();
     assert_eq!(
@@ -213,6 +222,15 @@ async fn clicking_an_event_moves_the_logs_to_its_moment(cx: &mut TestAppContext)
             .unwrap()
             .contains("OOMKilled")
     );
+    // Read again with an earlier event in front, the keys stay on the OOMKill.
+    let mut again = minute();
+    again.events.insert(0, event(1_000, "Scheduled"));
+    view.update(cx, |view, cx| {
+        view.set_stretch(RecordingId(1), Ok(stretch(again)), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.event_cursor()), Some(2));
+    assert_eq!(view.read_with(cx, |v, _| v.moment_line()), Some(8));
 }
 
 #[gpui_kit::test]
@@ -228,7 +246,7 @@ async fn an_event_past_the_lines_read_reads_the_logs_from_its_moment(cx: &mut Te
         .map(|i| line(i * 39_000 / MAX_READ_ROWS as i64, "early"))
         .collect();
     view.update(cx, |view, cx| {
-        view.set_contents(RecordingId(1), axis(), Ok(contents), cx)
+        view.set_stretch(RecordingId(1), Ok(stretch(contents)), cx)
     });
     cx.run_until_parked();
     t.dispatch(cx, "recordings::ShowRecordingEvent", json!({"index": 1}))
@@ -237,17 +255,17 @@ async fn an_event_past_the_lines_read_reads_the_logs_from_its_moment(cx: &mut Te
     let shown = view.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| !shown.read(cx).lines_loading())
         .await;
-    // The core reads of the minute before the moment and the lines from it arrive here instead.
+    // The core reads of the lines leading up to the moment and from it on arrive here instead.
     view.update(cx, |view, cx| {
         view.set_lines(
             RecordingId(1),
             Ok(LinesRead::around(
                 40_000,
-                -20_000,
+                0,
                 vec![line(30_000, "before")],
-                false,
+                2,
                 vec![line(40_000, "killed")],
-                false,
+                2,
                 60_001,
             )),
             cx,
@@ -286,7 +304,7 @@ async fn the_keys_move_through_the_list_and_the_events(cx: &mut TestAppContext) 
         Some(RecordingId(1))
     );
     view.update(cx, |view, cx| {
-        view.set_contents(RecordingId(1), axis(), Ok(minute()), cx)
+        view.set_stretch(RecordingId(1), Ok(stretch(minute())), cx)
     });
     cx.run_until_parked();
     t.press(cx, "tab");
@@ -315,15 +333,100 @@ async fn the_screen_reads_no_cluster_and_closes_on_leaving(cx: &mut TestAppConte
         .unwrap();
     assert!(!t.server_was_contacted());
     assert!(t.model.read_with(cx, |m, _| m.active.is_none()));
-    let nav_open = t
-        .workspace
-        .read_with(cx, |ws, cx| ws.nav_view().read(cx).recordings_open());
-    assert!(nav_open);
     t.dispatch(cx, "workspace::OpenHome", json!({})).unwrap();
     assert!(
         t.workspace
             .read_with(cx, |ws, _| ws.recordings_view())
             .is_none()
+    );
+}
+
+#[gpui_kit::test]
+async fn the_sidebar_entry_opens_the_screen_with_no_cluster(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    assert!(t.model.read_with(cx, |m, _| m.active.is_none()));
+    t.click(cx, "open-recordings");
+    cx.run_until_parked();
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, _| ws.recordings_view())
+            .is_some()
+    );
+    assert!(!t.server_was_contacted());
+}
+
+#[gpui_kit::test]
+async fn the_cluster_behind_the_screen_closes_and_the_screen_waits_for_a_real_move(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "web", 0)]).await;
+    assert!(t.list(cx).is_some());
+    t.dispatch(cx, "recordings::ShowRecordings", json!({}))
+        .unwrap();
+    cx.run_until_parked();
+    // No list or detail stays behind the screen, so none of their writes or sessions can run.
+    assert!(t.list(cx).is_none());
+    assert!(t.detail(cx).is_none());
+    let available = t.available(cx);
+    for write in [
+        "workspace::DeleteObject",
+        "workspace::ScaleObject",
+        "workspace::RestartObject",
+        "detail::OpenShell",
+        "detail::ForwardPort",
+        "detail::EditYaml",
+        "detail::OpenLogs",
+        "resource_list::FocusFilter",
+    ] {
+        assert!(!available.contains(&write), "{write} in {available:?}");
+    }
+    assert!(
+        available
+            .iter()
+            .all(|name| !name.starts_with("resource_list::"))
+    );
+    // Going forward with nowhere to go leaves the screen open.
+    let _ = t.dispatch(cx, "workspace::GoForward", json!({}));
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, _| ws.recordings_view())
+            .is_some()
+    );
+    // A kind opened from the navigation shows, and the screen gives way to it.
+    t.dispatch(cx, "workspace::OpenView", json!({ "kind": "pods" }))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(t.list(cx).is_some());
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, _| ws.recordings_view())
+            .is_none()
+    );
+}
+
+#[gpui_kit::test]
+async fn zooming_and_moving_reach_every_stretch_of_a_recording(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+    open_minute(cx, &t, &view);
+    let stretch = |from_ms, to_ms| Some(TimeAxis { from_ms, to_ms });
+    t.press(cx, "=");
+    assert_eq!(view.read_with(cx, |v, _| v.view()), stretch(15_000, 45_000));
+    t.press(cx, "right");
+    assert_eq!(view.read_with(cx, |v, _| v.view()), stretch(30_000, 60_000));
+    t.dispatch(cx, "recordings::ShowEarlierInRecording", json!({}))
+        .unwrap();
+    assert_eq!(view.read_with(cx, |v, _| v.view()), stretch(15_000, 45_000));
+    // Out again to the whole recording.
+    t.press(cx, "-");
+    assert_eq!(view.read_with(cx, |v, _| v.view()), None);
+    assert_eq!(
+        t.label(cx, "recording-stretch-text").as_deref(),
+        Some("Showing the whole recording")
     );
 }
 
@@ -346,7 +449,7 @@ async fn a_closed_recordings_screen_releases_what_it_made(cx: &mut TestAppContex
     t.dispatch(cx, "recordings::OpenRecording", json!({"id": 3}))
         .unwrap();
     view.update(cx, |view, cx| {
-        view.set_contents(RecordingId(3), axis(), Ok(minute()), cx)
+        view.set_stretch(RecordingId(3), Ok(stretch(minute())), cx)
     });
     cx.run_until_parked();
     let weak = view.downgrade();

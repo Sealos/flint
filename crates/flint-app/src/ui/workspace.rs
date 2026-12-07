@@ -319,6 +319,8 @@ pub struct Workspace {
     external_secrets: Option<Entity<ExternalSecretsView>>,
     /// The Recordings screen, over the main area while it is open.
     recordings: Option<Entity<RecordingsView>>,
+    /// The active cluster when the Recordings screen opened: another one closes it.
+    recordings_over: Option<ClusterId>,
     /// The sidebar's choice of clusters, saved sets and the running set's combined list.
     sets: sets::ClusterSets,
     /// The Settings view and its draft, which outlives leaving it.
@@ -455,7 +457,6 @@ impl Workspace {
         // Enter on a kind in the navigation opens it, as a click on it does.
         let on_nav = cx.subscribe_in(&nav, window, |this, _, event, window, cx| match event {
             NavEvent::Open(kind) => {
-                this.close_recordings(cx);
                 let open = OpenView {
                     kind: kind.to_string(),
                     ..Default::default()
@@ -600,6 +601,7 @@ impl Workspace {
             dashboard: None,
             external_secrets: None,
             recordings: None,
+            recordings_over: None,
             sets: cluster_sets,
             settings_page: super::settings_view::SettingsPage::new(cx),
             home: Default::default(),
@@ -1522,10 +1524,12 @@ impl Workspace {
             }
             return;
         };
+        // Nothing opens by itself behind the Recordings screen: it would close it.
         if self.list.is_some()
             || self.dashboard.is_some()
             || self.external_secrets.is_some()
             || self.sets.is_open()
+            || self.recordings.is_some()
         {
             return;
         }
@@ -1727,6 +1731,10 @@ impl Workspace {
     /// Opens a connected cluster on its overview when nothing else was asked for. A paused
     /// cluster stays as it is, so no feed starts, and a set being admitted is not cancelled.
     fn open_default_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Not behind the Recordings screen, which it would close.
+        if self.recordings.is_some() {
+            return;
+        }
         let model = self.model.read(cx);
         let ready = model.active_cluster().is_some_and(|cluster| {
             matches!(cluster.state, ConnectionState::Connected(_))
@@ -2356,6 +2364,7 @@ impl Workspace {
                 )
             })
             .child(self.render_home_entry(theme, cx))
+            .child(self.render_recordings_entry(theme))
             .child(list)
             .children(self.render_show_navigation(false, theme, cx))
             .child(self.render_sets_panel(open_members.as_ref().map(Vec::len), theme, cx))
@@ -4756,6 +4765,7 @@ impl Render for Workspace {
         self.close_finished_held_edit(window, cx);
         self.settings_follow_dialog(window, cx);
         self.home_follow_main(window, cx);
+        self.recordings_follow_main(cx);
         self.follow_set_focus(window);
         self.external_secrets_follow_main(cx);
         self.follow_threshold_rows(cx);
@@ -4794,36 +4804,6 @@ impl Render for Workspace {
             .map(|el| self.register_set_actions(el, cx))
             .map(|el| self.register_settings_actions(el, cx))
             .map(|el| self.register_recordings_actions(el, cx))
-            // Going anywhere else closes the Recordings screen.
-            .capture_action(cx.listener(|this, _: &SelectCluster, _, cx| this.close_recordings(cx)))
-            .capture_action(cx.listener(|this, _: &OpenView, _, cx| this.close_recordings(cx)))
-            .capture_action(cx.listener(|this, _: &OpenObject, _, cx| this.close_recordings(cx)))
-            .capture_action(
-                cx.listener(|this, _: &OpenClusterOverview, _, cx| this.close_recordings(cx)),
-            )
-            .capture_action(
-                cx.listener(|this, _: &OpenExternalSecrets, _, cx| this.close_recordings(cx)),
-            )
-            .capture_action(
-                cx.listener(|this, _: &registry::OpenHome, _, cx| this.close_recordings(cx)),
-            )
-            .capture_action(
-                cx.listener(|this, _: &registry::OpenAlert, _, cx| this.close_recordings(cx)),
-            )
-            .capture_action(
-                cx.listener(|this, _: &registry::OpenClusterSet, _, cx| this.close_recordings(cx)),
-            )
-            .capture_action(
-                cx.listener(|this, _: &registry::OpenPickedClusters, _, cx| {
-                    this.close_recordings(cx)
-                }),
-            )
-            .capture_action(
-                cx.listener(|this, _: &registry::GoBack, _, cx| this.close_recordings(cx)),
-            )
-            .capture_action(
-                cx.listener(|this, _: &registry::GoForward, _, cx| this.close_recordings(cx)),
-            )
             // Captured, as the list reports no change for the row already selected: asking for
             // a row or object shows the detail, and asking for the filter shows the list. A
             // right-click selects its row without leaving it: the row hosts the context menu.

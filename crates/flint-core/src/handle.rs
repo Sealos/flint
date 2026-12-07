@@ -559,9 +559,10 @@ pub(crate) enum Request {
         range: (i64, i64, usize),
         reply: oneshot::Sender<Result<crate::recordings::Contents, String>>,
     },
-    /// List the recordings ([`crate::CoreHandle::list_recordings`]).
-    ListRecordings {
-        reply: oneshot::Sender<Result<Vec<crate::recordings::RecordingSummary>, String>>,
+    /// Ask the recordings store ([`crate::CoreHandle::query_recordings`]), reading only.
+    QueryRecordings {
+        query: crate::recordings::Query,
+        reply: oneshot::Sender<Result<crate::recordings::Answer, String>>,
     },
     /// The cluster's client, if it is connected. For sessions, which run on their own tasks.
     Client {
@@ -2029,19 +2030,35 @@ impl CoreHandle {
         async move { sent && answer.await.unwrap_or(false) }
     }
 
-    /// Every recording, newest first, read from `recordings.sqlite` only: no cluster is asked.
-    /// Empty while no recording was ever made.
-    pub fn list_recordings(
+    /// Asks `recordings.sqlite` `query`, reading only: no cluster is asked, and a store another
+    /// Flint writes is read without changing it. A store never made has no recordings.
+    pub fn query_recordings(
         &self,
-    ) -> impl Future<Output = Result<Vec<crate::recordings::RecordingSummary>, String>> + Send + 'static
-    {
+        query: crate::recordings::Query,
+    ) -> impl Future<Output = Result<crate::recordings::Answer, String>> + Send + 'static {
         let (reply, answer) = oneshot::channel();
-        let sent = self.requests.push(Request::ListRecordings { reply });
+        let sent = self
+            .requests
+            .push(Request::QueryRecordings { query, reply });
         async move {
             sent.map_err(|_| "the core is not running".to_owned())?;
             answer
                 .await
                 .map_err(|_| "the core stopped before answering".to_owned())?
+        }
+    }
+
+    /// Every recording, newest first ([`Self::query_recordings`]).
+    pub fn list_recordings(
+        &self,
+    ) -> impl Future<Output = Result<Vec<crate::recordings::RecordingSummary>, String>> + Send + 'static
+    {
+        let answer = self.query_recordings(crate::recordings::Query::List);
+        async move {
+            match answer.await? {
+                crate::recordings::Answer::List(listed) => Ok(listed),
+                _ => Err("the store answered another question".to_owned()),
+            }
         }
     }
 

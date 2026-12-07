@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use flint_core::recordings::{
     Contents, EventKind, Gap, GapReason, MAX_READ_ROWS, RecordingSummary, RecordingTarget,
-    SampleRow, StoredEvent, StoredLine,
+    StoredEvent, StoredLine, UsageSlot,
 };
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -15,11 +15,8 @@ use jiff::tz::TimeZone;
 pub const SAMPLE_STEP_MS: i64 = 15_000;
 /// Most slots a track holds: a longer recording widens each slot instead.
 pub const MAX_SLOTS: usize = 2_000;
-/// How far before a moment a read of the logs starts, so that the lines leading up to it show.
-pub const LEAD_MS: i64 = 60_000;
-/// How far before its start a timeline reads: the first events a recording stores keep the
-/// time Kubernetes gave them, which can be up to an hour earlier.
-pub const LOOKBACK_MS: i64 = 60 * 60 * 1000;
+/// The shortest stretch the timeline zooms in to.
+pub const MIN_SPAN_MS: i64 = 10_000;
 /// Most gaps the timeline names one by one.
 pub const MAX_GAP_NOTES: usize = 3;
 
@@ -139,19 +136,48 @@ impl TimeAxis {
         }
     }
 
-    /// The axis widened back to the earliest of `contents`, read from before the start.
-    pub fn reaching(self, contents: &Contents) -> Self {
-        let earliest = [
-            contents.events.first().map(|e| e.at_ms),
-            contents.lines.first().map(|l| l.at_ms),
-            contents.samples.first().map(|s| s.at_ms),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
+    /// The run widened to everything stored, `bounds` being the first and last time: the first
+    /// events a recording stores keep the time Kubernetes gave them, before its start.
+    pub fn spanning(self, bounds: Option<(i64, i64)>) -> Self {
+        match bounds {
+            Some((first, last)) => TimeAxis {
+                from_ms: self.from_ms.min(first),
+                to_ms: self.to_ms.max(last + 1),
+            },
+            None => self,
+        }
+    }
+
+    pub fn span_ms(&self) -> i64 {
+        self.to_ms - self.from_ms
+    }
+
+    /// Whether `at_ms` falls on the axis, its ends included.
+    pub fn contains(&self, at_ms: i64) -> bool {
+        (self.from_ms..=self.to_ms).contains(&at_ms)
+    }
+
+    /// The stretch `factor` times as long (a half zooms in, two out), around `center_ms`, kept
+    /// inside `within` and no shorter than [`MIN_SPAN_MS`].
+    pub fn zoomed(self, factor: f64, center_ms: i64, within: TimeAxis) -> Self {
+        let span = ((self.span_ms() as f64 * factor) as i64)
+            .max(MIN_SPAN_MS)
+            .min(within.span_ms());
+        Self::inside(center_ms - span / 2, span, within)
+    }
+
+    /// The stretch moved by half its length, earlier for a negative `by` and later for a
+    /// positive one, kept inside `within`.
+    pub fn panned(self, by: i64, within: TimeAxis) -> Self {
+        let span = self.span_ms().min(within.span_ms());
+        Self::inside(self.from_ms + by.signum() * (span / 2), span, within)
+    }
+
+    fn inside(from_ms: i64, span: i64, within: TimeAxis) -> Self {
+        let from_ms = from_ms.clamp(within.from_ms, within.to_ms - span);
         TimeAxis {
-            from_ms: earliest.map_or(self.from_ms, |at| at.min(self.from_ms)),
-            ..self
+            from_ms,
+            to_ms: from_ms + span,
         }
     }
 
@@ -181,37 +207,22 @@ impl TimeAxis {
 }
 
 /// The pods' summed CPU (in nanocores) and memory (in bytes) in each slot of `axis`, `None`
-/// where no pod was sampled. A pod sampled twice in one slot counts with its higher sample.
-pub fn usage_slots(samples: &[SampleRow], axis: TimeAxis) -> (Vec<Option<u64>>, Vec<Option<u64>>) {
-    let slots = axis.slots();
-    let slot_ms = axis.slot_ms();
-    let mut per_pod: Vec<BTreeMap<&str, (u64, u64)>> = vec![BTreeMap::new(); slots];
-    for sample in samples {
-        if sample.at_ms < axis.from_ms || sample.at_ms > axis.to_ms {
+/// where no pod was sampled, from the store's sums per slot.
+pub fn usage_slots(usage: &[UsageSlot], axis: TimeAxis) -> (Vec<Option<u64>>, Vec<Option<u64>>) {
+    let mut cpu = vec![None; axis.slots()];
+    let mut memory = vec![None; axis.slots()];
+    for slot in usage {
+        let Some(at) = usize::try_from(slot.slot).ok().filter(|at| *at < cpu.len()) else {
             continue;
-        }
-        let slot = (((sample.at_ms - axis.from_ms) / slot_ms) as usize).min(slots - 1);
-        let cpu = u64::try_from(sample.cpu_millicores)
-            .unwrap_or(0)
-            .saturating_mul(1_000_000);
-        let memory = u64::try_from(sample.memory_bytes).unwrap_or(0);
-        let entry = per_pod[slot].entry(sample.pod.as_str()).or_default();
-        entry.0 = entry.0.max(cpu);
-        entry.1 = entry.1.max(memory);
+        };
+        cpu[at] = Some(
+            u64::try_from(slot.cpu_millicores)
+                .unwrap_or(0)
+                .saturating_mul(1_000_000),
+        );
+        memory[at] = Some(u64::try_from(slot.memory_bytes).unwrap_or(0));
     }
-    per_pod
-        .into_iter()
-        .map(|pods| {
-            if pods.is_empty() {
-                (None, None)
-            } else {
-                let (cpu, memory) = pods.values().fold((0u64, 0u64), |(c, m), (pc, pm)| {
-                    (c.saturating_add(*pc), m.saturating_add(*pm))
-                });
-                (Some(cpu), Some(memory))
-            }
-        })
-        .unzip()
+    (cpu, memory)
 }
 
 /// Most bars a track draws: wider slots are merged into one bar, keeping their highest value.
@@ -248,16 +259,35 @@ pub fn line_at(lines: &[StoredLine], at_ms: i64) -> Option<usize> {
     )
 }
 
-/// Log lines read from `from_ms` up to `to_ms`; a read cut at the row limit is `full`.
+/// Log lines read from `from_ms` up to `to_ms`. A read cut at the row limit after its last
+/// line is `full`; one cut before its first line (the newest lines of a live recording, the
+/// lines leading up to a moment) starts at that line instead and is `cut_before`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinesRead {
     pub from_ms: i64,
     pub to_ms: i64,
     pub lines: Vec<StoredLine>,
     pub full: bool,
+    pub cut_before: bool,
 }
 
 impl LinesRead {
+    /// The first lines from `from_ms` up to `to_ms`.
+    pub fn first(from_ms: i64, to_ms: i64, lines: Vec<StoredLine>) -> Self {
+        LinesRead {
+            from_ms,
+            to_ms,
+            full: is_full(lines.len()),
+            lines,
+            cut_before: false,
+        }
+    }
+
+    /// The newest lines from `from_ms` up to `to_ms`.
+    pub fn newest(from_ms: i64, to_ms: i64, lines: Vec<StoredLine>) -> Self {
+        Self::around(to_ms, from_ms, lines, MAX_READ_ROWS, Vec::new(), 1, to_ms)
+    }
+
     /// Whether the read holds the moment `at_ms`: a read cut at the row limit holds only up to
     /// its last line.
     pub fn holds(&self, at_ms: i64) -> bool {
@@ -266,29 +296,33 @@ impl LinesRead {
             && (!self.full || self.lines.last().is_some_and(|last| at_ms <= last.at_ms))
     }
 
-    /// The lines around a moment: those leading up to it, read from `lead_from_ms`, then those
-    /// from it on, read up to `to_ms`. Leading lines cut at the row limit would leave a hole
-    /// before the moment, so they are left out.
+    /// The lines around a moment: the newest up to `lead_limit` leading up to it, read from
+    /// `lead_from_ms`, then up to `after_limit` from it on, read up to `to_ms`. Leading lines cut
+    /// at their limit start the read at their first line, with nothing missing after it.
     pub fn around(
         at_ms: i64,
         lead_from_ms: i64,
         lead: Vec<StoredLine>,
-        lead_full: bool,
+        lead_limit: usize,
         after: Vec<StoredLine>,
-        after_full: bool,
+        after_limit: usize,
         to_ms: i64,
     ) -> Self {
-        let (from_ms, mut lines) = if lead_full {
-            (at_ms, Vec::new())
-        } else {
-            (lead_from_ms, lead)
+        let cut_before = lead.len() >= lead_limit;
+        // Lines stored in the same millisecond as the first one kept may have been left out.
+        let from_ms = match lead.first() {
+            Some(first) if cut_before => (first.at_ms + 1).min(at_ms),
+            _ => lead_from_ms,
         };
+        let full = after.len() >= after_limit;
+        let mut lines = lead;
         lines.extend(after);
         LinesRead {
             from_ms,
             to_ms,
             lines,
-            full: after_full,
+            full,
+            cut_before,
         }
     }
 }
@@ -344,7 +378,7 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
-/// A recording's timeline as read from the store.
+/// The stretch of a recording's timeline on screen, as read from the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Timeline {
     pub axis: TimeAxis,
@@ -352,16 +386,16 @@ pub struct Timeline {
     pub gaps: Vec<Gap>,
     pub cpu: Vec<Option<u64>>,
     pub memory: Vec<Option<u64>>,
-    /// The events or samples reached the row limit: the tracks end early.
-    pub tracks_cut: bool,
+    /// The stretch holds more events than one read: zooming in shows the rest.
+    pub events_cut: bool,
 }
 
 impl Timeline {
-    pub fn new(axis: TimeAxis, contents: Contents) -> Self {
-        let (cpu, memory) = usage_slots(&contents.samples, axis);
+    pub fn new(axis: TimeAxis, contents: Contents, usage: &[UsageSlot]) -> Self {
+        let (cpu, memory) = usage_slots(usage, axis);
         Timeline {
             axis,
-            tracks_cut: is_full(contents.events.len()) || is_full(contents.samples.len()),
+            events_cut: is_full(contents.events.len()),
             events: contents.events,
             gaps: contents.gaps,
             cpu,
@@ -404,10 +438,9 @@ mod tests {
         }
     }
 
-    fn sample(at_ms: i64, pod: &str, cpu: i64, memory: i64) -> SampleRow {
-        SampleRow {
-            at_ms,
-            pod: pod.into(),
+    fn slot(slot: i64, cpu: i64, memory: i64) -> UsageSlot {
+        UsageSlot {
+            slot,
             cpu_millicores: cpu,
             memory_bytes: memory,
         }
@@ -490,20 +523,18 @@ mod tests {
     }
 
     #[test]
-    fn usage_sums_pods_per_slot_and_keeps_gaps() {
+    fn usage_fills_the_slots_read_and_keeps_gaps() {
         let axis = TimeAxis {
             from_ms: 0,
             to_ms: 45_000,
         };
+        // Slots past the axis, or before it, are left out.
         let (cpu, memory) = usage_slots(
             &[
-                sample(0, "a", 100, 10),
-                sample(1_000, "b", 50, 20),
-                // The same pod twice in a slot counts once, with its higher sample.
-                sample(2_000, "a", 120, 5),
-                sample(31_000, "a", 10, 1),
-                // Outside the axis.
-                sample(90_000, "a", 999, 999),
+                slot(0, 170, 30),
+                slot(2, 10, 1),
+                slot(9, 1, 1),
+                slot(-1, 1, 1),
             ],
             axis,
         );
@@ -541,6 +572,7 @@ mod tests {
             to_ms,
             lines: vec![line(10), line(20)],
             full,
+            cut_before: false,
         };
         assert!(read(false, 100).holds(99));
         // A live recording's later lines are not in an earlier read.
@@ -551,41 +583,49 @@ mod tests {
     }
 
     #[test]
-    fn lines_around_a_moment_skip_a_cut_lead() {
-        let whole = LinesRead::around(50, 0, vec![line(40)], false, vec![line(50)], false, 99);
+    fn lines_around_a_moment_keep_the_newest_leading_ones() {
+        let whole = LinesRead::around(50, 0, vec![line(40)], 2, vec![line(50)], 2, 99);
         assert_eq!((whole.from_ms, whole.lines.len()), (0, 2));
+        assert!(!whole.cut_before && !whole.full);
         assert!(whole.holds(10));
-        let cut = LinesRead::around(50, 0, vec![line(1)], true, vec![line(50)], true, 99);
-        assert_eq!((cut.from_ms, cut.lines.len(), cut.full), (50, 1, true));
-        assert_eq!(line_at(&cut.lines, 50), Some(0));
+        // Cut leading lines still lead up to the moment: the read starts after their first.
+        let cut = LinesRead::around(50, 0, vec![line(30), line(40)], 2, vec![line(50)], 1, 99);
+        assert_eq!((cut.from_ms, cut.lines.len()), (31, 3));
+        assert!(cut.cut_before && cut.full);
+        assert_eq!(line_at(&cut.lines, 50), Some(2));
+        assert!(cut.holds(40) && !cut.holds(30));
+        let newest = LinesRead::newest(0, 99, vec![line(98)]);
+        assert_eq!((newest.from_ms, newest.to_ms, newest.full), (0, 99, false));
     }
 
     #[test]
-    fn the_axis_reaches_back_to_events_from_before_the_start() {
-        let axis = TimeAxis {
+    fn the_axis_spans_everything_stored_and_zooms_inside_it() {
+        let run = TimeAxis {
             from_ms: 1_000,
             to_ms: 2_000,
         };
-        let contents = Contents {
-            events: vec![StoredEvent {
-                at_ms: 400,
-                kind: EventKind::Warning,
-                reason: "OOMKilled".into(),
-                object_kind: "Pod".into(),
-                object_name: "p".into(),
-                message: String::new(),
-                count: 1,
-            }],
-            ..Contents::default()
-        };
-        assert_eq!(axis.reaching(&contents).from_ms, 400);
-        assert_eq!(axis.reaching(&Contents::default()), axis);
+        // An event stored before the start, a line after the end.
+        let span = run.spanning(Some((400, 2_500)));
+        assert_eq!((span.from_ms, span.to_ms), (400, 2_501));
+        assert_eq!(run.spanning(None), run);
         let minute = TimeAxis {
             from_ms: 0,
             to_ms: 60_000,
         };
         // Five 15-second slots over a minute: they reach 75 s.
         assert_eq!(minute.slots_cover(), 1.25);
+        let hour = TimeAxis {
+            from_ms: 0,
+            to_ms: 3_600_000,
+        };
+        let zoomed = hour.zoomed(0.5, 100_000, hour);
+        assert_eq!((zoomed.from_ms, zoomed.to_ms), (0, 1_800_000));
+        let later = zoomed.panned(1, hour);
+        assert_eq!((later.from_ms, later.to_ms), (900_000, 2_700_000));
+        assert_eq!(later.panned(1, hour).panned(1, hour).to_ms, 3_600_000);
+        assert_eq!(later.zoomed(8., 0, hour), hour);
+        assert_eq!(hour.zoomed(0., 50_000, hour).span_ms(), MIN_SPAN_MS);
+        assert!(hour.contains(3_600_000) && !hour.contains(-1));
     }
 
     #[test]
