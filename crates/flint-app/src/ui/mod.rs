@@ -471,7 +471,7 @@ fn edit_menu() -> Menu {
     ])
 }
 
-/// View: the palette, navigation history, appearance and pane controls.
+/// View: the palette, navigation history, alerts, appearance and pane controls.
 fn view_menu(
     appearance: Appearance,
     panes: app_menus::PaneMenu,
@@ -492,6 +492,7 @@ fn view_menu(
         ),
         MenuItem::action(registry::label::<GoBack>(), GoBack),
         MenuItem::action(registry::label::<GoForward>(), GoForward),
+        app_menus::item(alert_center::ShowAlerts, enabled),
         MenuItem::separator(),
         MenuItem::submenu(appearance_menu(appearance)),
         MenuItem::separator(),

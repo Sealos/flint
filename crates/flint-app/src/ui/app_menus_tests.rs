@@ -1,8 +1,9 @@
 //! The File, Cluster and Resource menus (#781): their items, and when each is enabled.
 
 use flint_core::Appearance;
-use gpui_kit::{Action, Menu, MenuItem};
+use gpui_kit::{Action, Menu, MenuItem, TestAppContext};
 
+use super::alert_center::{self, ShowAlerts};
 use super::all_menus;
 use super::app_menus::{MenuInputs, cluster_menu, file_menu, resource_menu};
 use super::registry::{
@@ -10,6 +11,7 @@ use super::registry::{
     OpenClusterOverview, OpenLogs, OpenShell, RestartObject, RetryConnection, SaveLogs,
     SaveMatchingLines, SaveSelectedLines, ScaleObject, ToggleKeepWatching, WatchAllKinds,
 };
+use super::support_tests::open_workspace;
 
 fn inputs(cluster: Option<&str>, clusters: &[&str]) -> MenuInputs {
     MenuInputs {
@@ -248,4 +250,34 @@ fn the_standard_menu_items_are_present() {
             .iter()
             .any(|i| matches!(i, MenuItem::SystemMenu(m) if m.name == "Services"))
     );
+}
+
+#[gpui_kit::test]
+async fn the_view_menu_shows_alerts(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    cx.update(|cx| alert_center::install(&t.model, cx));
+    t.dispatch(cx, "workspace::OpenHome", serde_json::Value::Null)
+        .unwrap();
+    assert_ne!(t.find(cx, "alerts-menu").unwrap().focused(), Some(true));
+
+    // The bar as installed, with each item's real enabled state.
+    let (menus, _) = cx.update(|cx| super::app_menus::build_with(&inputs(None, &[]), cx));
+    let view = menus.into_iter().find(|m| m.name == "View").unwrap();
+    let action = view
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            MenuItem::Action { name, action, .. } if name == registry::label::<ShowAlerts>() => {
+                Some(action)
+            }
+            _ => None,
+        })
+        .expect("View holds Show Alerts");
+    assert!(action.as_any().is::<ShowAlerts>());
+
+    // What choosing the item does.
+    cx.update(|cx| cx.dispatch_action(&*action));
+    cx.run_until_parked();
+    assert_eq!(t.find(cx, "alerts-menu").unwrap().focused(), Some(true));
 }
