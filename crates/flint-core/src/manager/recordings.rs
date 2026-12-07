@@ -218,7 +218,8 @@ impl ClusterManager {
         reply: oneshot::Sender<Result<RecordingId, String>>,
     ) {
         let (started, answer) = oneshot::channel();
-        self.begin_recording(cluster, namespace, target, usize::MAX, started);
+        let now = Timestamp::now();
+        self.begin_recording(cluster, namespace, target, (now, usize::MAX), started);
         tokio::spawn(async move {
             let answer = answer
                 .await
@@ -227,14 +228,14 @@ impl ClusterManager {
         });
     }
 
-    /// [`Self::start_recording`], reading at most `max_pods` pods, answering whether this start
-    /// made the recording or found it running.
+    /// [`Self::start_recording`], reading logs written since `since` and at most `max_pods`
+    /// pods, answering whether this start made the recording or found it running.
     fn begin_recording(
         &mut self,
         cluster: String,
         namespace: String,
         target: RecordingTarget,
-        max_pods: usize,
+        (since, max_pods): (Timestamp, usize),
         reply: StartReply,
     ) {
         if let Err(error) = check_target(&namespace, &target) {
@@ -315,7 +316,7 @@ impl ClusterManager {
             };
             let _ = reply.send(Ok((id, true)));
             let clients = asking.clients(opened.keys, opened.identity.clone());
-            let logs = feeds(&subject, &containers, &clients, &routes, max_pods);
+            let logs = feeds(&subject, &containers, &clients, &routes, (since, max_pods));
             let capture = Capture {
                 id,
                 identity: opened.identity,
@@ -458,7 +459,12 @@ impl ClusterManager {
     /// reached at (proxy included), and kept watching. A pause or a wait for a sign-in holds.
     fn auto_eligibility(&self, cluster: &str) -> Eligibility {
         let Some(slot) = self.cluster(cluster) else {
-            return Eligibility::Off;
+            // Missing from a load that could not read every file says nothing about it.
+            return if self.contexts.removed(cluster) {
+                Eligibility::Off
+            } else {
+                Eligibility::Hold
+            };
         };
         let grant = slot.info.grant_server();
         if !self.settings.auto_record(cluster, grant.as_deref()) {
@@ -496,7 +502,12 @@ impl ClusterManager {
         let (reply, answer) = oneshot::channel();
         let internal = self.internal_tx.clone();
         let (namespace, target) = (trouble.namespace.clone(), trouble.target());
-        self.begin_recording(cluster.clone(), namespace, target, MAX_AUTO_PODS, reply);
+        // What the cluster still keeps of the lead-up: a failed Job has stopped writing.
+        let since = Timestamp::now()
+            .checked_sub(trigger::BACKFILL)
+            .unwrap_or_else(|_| Timestamp::now());
+        let limits = (since, MAX_AUTO_PODS);
+        self.begin_recording(cluster.clone(), namespace, target, limits, reply);
         tokio::spawn(async move {
             let result = answer
                 .await
@@ -523,21 +534,44 @@ impl ClusterManager {
             Ok((id, true)) => Some(*id),
             _ => None,
         };
+        // Turned off or no longer watched while it started: the trigger forgets the cluster now,
+        // rather than at the next pass, so the new recording is not kept. A pause only holds.
+        if matches!(self.auto_eligibility(&cluster), Eligibility::Off) {
+            let none = |_: RecordingId| false;
+            let stops = (self.recordings.auto).observe(
+                &cluster,
+                Eligibility::Off,
+                None,
+                none,
+                Instant::now(),
+            );
+            for stop in stops {
+                if let Decision::Stop { id, .. } = stop {
+                    let (reply, _) = oneshot::channel();
+                    self.stop_recording(id, reply);
+                }
+            }
+        }
         self.recordings
             .auto
             .started(&cluster, &trouble, result, Instant::now());
-        if let Some(id) = new
-            && self.recordings.auto.owns(&cluster, id)
-        {
-            self.emit(crate::handle::Event::RecordingStarted(Arc::new(
-                crate::handle::AutoRecording {
-                    cluster,
-                    namespace: trouble.namespace.clone(),
-                    target: trouble.target(),
-                    id,
-                },
-            )));
+        let Some(id) = new else {
+            return;
+        };
+        if !self.recordings.auto.owns(&cluster, id) {
+            // Turned off, or no longer watched, while it started: it is not to run.
+            let (reply, _) = oneshot::channel();
+            self.stop_recording(id, reply);
+            return;
         }
+        self.emit(crate::handle::Event::RecordingStarted(Arc::new(
+            crate::handle::AutoRecording {
+                cluster,
+                namespace: trouble.namespace.clone(),
+                target: trouble.target(),
+                id,
+            },
+        )));
     }
 
     /// The client a recording of `cluster`, pinned to `pin`, reads with now, and what its
@@ -698,7 +732,7 @@ fn feeds(
     containers: &[String],
     clients: &Clients,
     routes: &watch::Receiver<u64>,
-    max_pods: usize,
+    (since, max_pods): (Timestamp, usize),
 ) -> Vec<Logs> {
     let lookup: logs::ClientLookup = {
         let clients = clients.clone();
@@ -716,7 +750,7 @@ fn feeds(
     let read = LogOptions {
         follow: true,
         tail_lines: None,
-        since: Some(LogSince::Time(Timestamp::now())),
+        since: Some(LogSince::Time(since)),
         previous: false,
     };
     let subjects: Vec<(LogSubject, LineSource)> = match subject {
