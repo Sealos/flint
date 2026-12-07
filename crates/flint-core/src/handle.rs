@@ -2264,6 +2264,28 @@ impl CoreHandle {
         pin: &HelmPin,
         query: HelmQuery,
     ) -> impl Future<Output = Result<HelmOutput, HelmError>> + Send + 'static {
+        self.helm_read_limited(cluster, pin, query, crate::helm::READ_TIMEOUT)
+    }
+
+    /// [`Self::helm_read`] with `limit` in place of its time limit, so a test can run out of it.
+    #[cfg(feature = "test-support")]
+    pub fn helm_read_within(
+        &self,
+        cluster: &str,
+        pin: &HelmPin,
+        query: HelmQuery,
+        limit: Duration,
+    ) -> impl Future<Output = Result<HelmOutput, HelmError>> + Send + 'static {
+        self.helm_read_limited(cluster, pin, query, limit)
+    }
+
+    fn helm_read_limited(
+        &self,
+        cluster: &str,
+        pin: &HelmPin,
+        query: HelmQuery,
+        limit: Duration,
+    ) -> impl Future<Output = Result<HelmOutput, HelmError>> + Send + 'static {
         let client = self.helm_client(cluster, pin.clone());
         let after = self.clone();
         let cluster = cluster.to_owned();
@@ -2271,7 +2293,7 @@ impl CoreHandle {
         let run = spawn_aborting(&self.runtime, async move {
             let client = client.await?;
             let output = tokio::select! {
-                output = crate::helm::run(&client, &query) => output?,
+                output = crate::helm::run(&client, &query, limit) => output?,
                 refused = after.helm_refused(&cluster, &pin) => return Err(refused),
             };
             after.helm_client(&cluster, pin).await?;

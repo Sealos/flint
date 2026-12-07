@@ -7,8 +7,10 @@
 //! during and after each read ([`crate::handle::CoreHandle::helm_read`]).
 //!
 //! Records are read and decoded in-process with bounded memory (`storage`). List requests ask
-//! for metadata only, so they never carry a Secret's data; a record is then fetched by name once
-//! its labels say it is one, a few at a time. What is shown is masked as
+//! for metadata only, so they never carry a Secret's data. The list of releases is made from
+//! that metadata alone; a record is fetched by name once its labels say it is one, and only when
+//! its release is opened, a few at a time for a history. A list that runs out of time shows the
+//! releases found by then and says it is incomplete. What is shown is masked as
 //! before: values and the manifest's secrets (`mask`), and a failure reason held to the rules
 //! for a server's error text. Errors are Flint's own words and never quote the server.
 //!
@@ -22,6 +24,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use tokio::sync::OnceCell;
+use tokio::time::Instant;
 
 use crate::read::{is_dns1123_label, is_dns1123_subdomain};
 use crate::recheck::ContextPin;
@@ -37,15 +41,15 @@ use storage::{Full, Stored, Summary, chart_label};
 pub(crate) use storage::{OWNER_SELECTOR, release_labels};
 
 /// How long one query may take, all of its requests together.
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often a running query checks that its connection still holds.
 pub(crate) const RECHECK_EVERY: Duration = Duration::from_millis(250);
 /// The most releases listed, and revisions of one release.
 pub const MAX_ROWS: usize = 1000;
 /// Helm's longest release name.
 const MAX_RELEASE_NAME: usize = 53;
-/// Records fetched at once for a list or a history. Each may hold up to
-/// [`storage::RESPONSE_CAP`] while it is read, so this bounds the memory a list takes.
+/// Records fetched at once for a history. Each may hold up to [`storage::RESPONSE_CAP`] while
+/// it is read, so this bounds the memory a history takes.
 const CONCURRENT_RECORDS: usize = 4;
 /// Namespaces listed at once when a list is read namespace by namespace. Their answers are
 /// metadata pages, far smaller than records.
@@ -152,15 +156,14 @@ pub enum HelmQuery {
     Manifest(ReleaseRef),
 }
 
-/// A release in the list: its newest revision.
+/// A release in the list: its newest revision, as its record's labels say it. Its chart and
+/// times are in the record, which only the release's own panes read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelmRelease {
     pub name: String,
     pub namespace: String,
     pub revision: u64,
-    pub updated: String,
     pub status: String,
-    pub chart: String,
 }
 
 /// One revision of a release.
@@ -251,9 +254,12 @@ impl LimitedView {
 pub enum HelmOutput {
     Releases {
         releases: Arc<[HelmRelease]>,
-        /// The list is incomplete: there may be more than [`MAX_ROWS`] releases, or more
-        /// storage objects than Flint reads, so a row may not be its release's newest.
+        /// The list is incomplete: there may be more than [`MAX_ROWS`] releases, more
+        /// storage objects than Flint reads, or the read ran out of time, so a row may not be
+        /// its release's newest.
         truncated: bool,
+        /// The list is incomplete because the cluster did not answer all of it in time.
+        timed_out: bool,
         /// What could be read only in some namespaces, or in none, one entry per driver.
         limited: Vec<LimitedView>,
     },
@@ -268,16 +274,25 @@ pub enum HelmOutput {
     Text(Arc<str>),
 }
 
-/// Runs `query` with `client`, the cluster's read client, within [`READ_TIMEOUT`].
-pub(crate) async fn run(client: &kube::Client, query: &HelmQuery) -> Result<HelmOutput, HelmError> {
-    tokio::time::timeout(READ_TIMEOUT, read(client, query))
+/// Runs `query` with `client`, the cluster's read client, within `limit`. A list that runs out
+/// of time gives the releases it found by then; any other query fails.
+pub(crate) async fn run(
+    client: &kube::Client,
+    query: &HelmQuery,
+    limit: Duration,
+) -> Result<HelmOutput, HelmError> {
+    if matches!(query, HelmQuery::List) {
+        return list(client, Instant::now() + limit).await;
+    }
+    tokio::time::timeout(limit, read(client, query))
         .await
         .map_err(|_| HelmError::TimedOut)?
 }
 
 async fn read(client: &kube::Client, query: &HelmQuery) -> Result<HelmOutput, HelmError> {
     match query {
-        HelmQuery::List => list(client).await,
+        // [`run`] lists, with a deadline.
+        HelmQuery::List => Err(HelmError::BadOutput),
         HelmQuery::History(release) => history(client, release).await,
         HelmQuery::Details(release) | HelmQuery::Values(release) | HelmQuery::Manifest(release) => {
             let latest = storage::latest(client, release).await?;
@@ -338,8 +353,8 @@ fn details(release: &ReleaseRef, full: Full, hidden: &HiddenValues) -> HelmDetai
     }
 }
 
-/// Every revision `client` can list, newest first, with each one's summary when its record can
-/// be read. A record that can't be read still shows what its labels say.
+/// Each of `stored`, in order, with its summary when its record can be read. A record that
+/// can't be read still shows what its labels say.
 async fn summaries(client: &kube::Client, stored: Vec<Stored>) -> Vec<(Stored, Option<Summary>)> {
     futures::stream::iter(stored)
         .map(|stored| async move {
@@ -397,17 +412,23 @@ async fn history(client: &kube::Client, release: &ReleaseRef) -> Result<HelmOutp
 struct Listing {
     stored: Vec<Stored>,
     truncated: bool,
+    timed_out: bool,
     limited: Vec<LimitedView>,
 }
 
 /// Every release's storage objects, Secrets and ConfigMaps alike. Each driver is listed across
-/// the cluster, or namespace by namespace where that is refused, apart from the other. Fails
-/// only when no Secrets can be read anywhere and no release was found in ConfigMaps, or on a
-/// failure other than a refusal.
-async fn listing(client: &kube::Client) -> Result<Listing, HelmError> {
-    let mut namespaces = None;
-    let secrets = scan(client, Driver::Secrets, &mut namespaces).await?;
-    let config_maps = scan(client, Driver::ConfigMaps, &mut namespaces).await?;
+/// the cluster, or namespace by namespace where that is refused, apart from the other and at the
+/// same time, so one that does not answer takes none of the other's time. What is
+/// not answered by `deadline` is left out and said ([`Listing::timed_out`]). Fails only when no
+/// Secrets can be read anywhere and no release was found in ConfigMaps, or on a failure other
+/// than a refusal or the deadline.
+async fn listing(client: &kube::Client, deadline: Instant) -> Result<Listing, HelmError> {
+    let namespaces = OnceCell::new();
+    let (secrets, config_maps) = futures::future::try_join(
+        scan(client, Driver::Secrets, &namespaces, deadline),
+        scan(client, Driver::ConfigMaps, &namespaces, deadline),
+    )
+    .await?;
     if let Err(error) = secrets.readable
         && config_maps.listing.stored.is_empty()
     {
@@ -416,6 +437,7 @@ async fn listing(client: &kube::Client) -> Result<Listing, HelmError> {
     let mut listing = secrets.listing;
     listing.stored.extend(config_maps.listing.stored);
     listing.truncated |= config_maps.listing.truncated;
+    listing.timed_out |= config_maps.listing.timed_out;
     listing.limited.extend(config_maps.listing.limited);
     Ok(listing)
 }
@@ -428,27 +450,28 @@ struct Scan {
 }
 
 /// `driver`'s objects across the cluster, or namespace by namespace when that is refused.
-/// `namespaces` keeps the namespaces to try once listed, for the next driver.
+/// `namespaces` keeps the namespaces to try once listed, for both drivers.
 async fn scan(
     client: &kube::Client,
     driver: Driver,
-    namespaces: &mut Option<(Vec<String>, usize)>,
+    namespaces: &OnceCell<(Vec<String>, usize)>,
+    deadline: Instant,
 ) -> Result<Scan, HelmError> {
-    match storage::list_stored(client, driver, None, None).await {
-        Ok((stored, truncated)) => Ok(Scan {
+    match storage::list_stored(client, driver, None, None, Some(deadline)).await {
+        Ok(listed) => Ok(Scan {
             listing: Listing {
-                stored,
-                truncated,
+                stored: listed.items,
+                truncated: listed.more,
+                timed_out: listed.timed_out,
                 limited: Vec::new(),
             },
             readable: Ok(()),
         }),
         Err(error) if error == driver.forbidden() => {
-            if namespaces.is_none() {
-                *namespaces = Some(namespaces_to_try(client).await);
-            }
-            let (names, untried) = namespaces.as_ref().map_or((&[][..], 0), |(n, u)| (n, *u));
-            Ok(namespace_by_namespace(client, driver, names, untried).await)
+            let (names, untried) = namespaces
+                .get_or_init(|| namespaces_to_try(client, deadline))
+                .await;
+            Ok(namespace_by_namespace(client, driver, names, *untried, deadline).await)
         }
         Err(error) => Err(error),
     }
@@ -456,16 +479,18 @@ async fn scan(
 
 /// The namespaces the cluster lists, or only the context's own when it lists none, to
 /// [`storage::MAX_NAMESPACES`]. Also how many were left out.
-async fn namespaces_to_try(client: &kube::Client) -> (Vec<String>, usize) {
+async fn namespaces_to_try(client: &kube::Client, deadline: Instant) -> (Vec<String>, usize) {
     let mut namespaces = match storage::list_metadata(
         client,
         "/api/v1/namespaces",
         None,
         storage::MAX_NAMESPACES + 1,
+        Some(deadline),
     )
     .await
     {
-        Ok((items, _)) if !items.is_empty() => items
+        Ok(listed) if !listed.items.is_empty() => listed
+            .items
             .into_iter()
             .map(|meta| meta.name)
             .filter(|name| is_dns1123_label(name))
@@ -479,30 +504,41 @@ async fn namespaces_to_try(client: &kube::Client) -> (Vec<String>, usize) {
 }
 
 /// `driver`'s objects in each of `namespaces`, with a [`LimitedView`] saying which could be
-/// read; `untried` namespaces were left out.
+/// read; `untried` namespaces were left out. One that runs out of time gives no
+/// [`LimitedView`], which says what credentials may read: not answering says nothing of that.
 async fn namespace_by_namespace(
     client: &kube::Client,
     driver: Driver,
     namespaces: &[String],
     untried: usize,
+    deadline: Instant,
 ) -> Scan {
-    let results = futures::stream::iter(namespaces.to_vec())
+    // Unordered, so one that does not answer holds back no other; sorted again below.
+    let mut results = futures::stream::iter(namespaces.to_vec())
         .map(|namespace| async move {
-            let read = storage::list_stored(client, driver, Some(&namespace), None).await;
+            let read =
+                storage::list_stored(client, driver, Some(&namespace), None, Some(deadline)).await;
             (namespace, read)
         })
-        .buffered(CONCURRENT_LISTS)
+        .buffer_unordered(CONCURRENT_LISTS)
         .collect::<Vec<_>>()
         .await;
+    results.sort_by(|a, b| a.0.cmp(&b.0));
     let mut listing = Listing::default();
     let mut read = Vec::new();
     let mut unread = untried;
     let mut failure = None;
     for (namespace, result) in results {
         match result {
-            Ok((stored, truncated)) => {
-                listing.stored.extend(stored);
-                listing.truncated |= truncated;
+            Ok(listed) => {
+                listing.timed_out |= listed.timed_out;
+                if listed.timed_out && listed.items.is_empty() {
+                    unread += 1;
+                    failure.get_or_insert(HelmError::TimedOut);
+                    continue;
+                }
+                listing.stored.extend(listed.items);
+                listing.truncated |= listed.more;
                 read.push(namespace);
             }
             Err(error) => {
@@ -518,11 +554,13 @@ async fn namespace_by_namespace(
     } else {
         Ok(())
     };
-    listing.limited.push(LimitedView {
-        driver,
-        read,
-        unread,
-    });
+    if !listing.timed_out {
+        listing.limited.push(LimitedView {
+            driver,
+            read,
+            unread,
+        });
+    }
     Scan { listing, readable }
 }
 
@@ -551,21 +589,21 @@ fn newest(stored: Vec<Stored>) -> Vec<Stored> {
     newest
 }
 
-async fn list(client: &kube::Client) -> Result<HelmOutput, HelmError> {
-    let listing = listing(client).await?;
+/// The releases, from their records' metadata alone: no record is fetched, so the list's work
+/// does not grow with their size. Cut short by `deadline`, it gives what it found and says so,
+/// and fails rather than show none.
+async fn list(client: &kube::Client, deadline: Instant) -> Result<HelmOutput, HelmError> {
+    let listing = listing(client, deadline).await?;
     let mut newest = newest(listing.stored);
-    let truncated = listing.truncated || newest.len() > MAX_ROWS;
+    if listing.timed_out && newest.is_empty() {
+        return Err(HelmError::TimedOut);
+    }
+    let truncated = listing.truncated || listing.timed_out || newest.len() > MAX_ROWS;
     newest.truncate(MAX_ROWS);
-    let releases = summaries(client, newest)
-        .await
+    let releases = newest
         .into_iter()
-        .map(|(stored, summary)| HelmRelease {
-            status: row_status(&stored, summary.as_ref()),
-            updated: summary
-                .as_ref()
-                .map(|s| s.info.last_deployed.clone())
-                .unwrap_or_default(),
-            chart: chart_label(summary.as_ref().and_then(|s| s.chart.as_ref())),
+        .map(|stored| HelmRelease {
+            status: stored.status,
             revision: stored.version,
             name: stored.release,
             namespace: stored.namespace,
@@ -574,6 +612,7 @@ async fn list(client: &kube::Client) -> Result<HelmOutput, HelmError> {
     Ok(HelmOutput::Releases {
         releases: releases.into(),
         truncated,
+        timed_out: listing.timed_out,
         limited: listing.limited,
     })
 }

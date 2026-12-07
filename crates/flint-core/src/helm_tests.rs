@@ -644,3 +644,131 @@ fn request_errors_are_classified_without_the_servers_words() {
         assert!(!classified.to_string().contains("q9-quoted"));
     }
 }
+
+/// A metadata list naming one deployed release in `namespace`, with a next page or none.
+fn page(release: &str, namespace: &str, next: Option<&str>) -> serde_json::Value {
+    json!({
+        "kind": "PartialObjectMetadataList",
+        "metadata": {"continue": next},
+        "items": [{"metadata": {
+            "name": format!("sh.helm.release.v1.{release}.v1"),
+            "namespace": namespace,
+            "labels": {"owner": "helm", "name": release, "version": "1", "status": "deployed"},
+        }}],
+    })
+}
+
+/// A client answering each request with what `answer` says of its path and query: a status and
+/// body, or never.
+fn client(
+    answer: impl Fn(&str, &str) -> Option<(u16, serde_json::Value)> + Clone + Send + 'static,
+) -> kube::Client {
+    let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+        let uri = request.uri();
+        let answered = answer(uri.path(), uri.query().unwrap_or_default());
+        async move {
+            let Some((status, body)) = answered else {
+                return std::future::pending().await;
+            };
+            let body = kube::client::Body::from(body.to_string().into_bytes());
+            Ok::<_, std::convert::Infallible>(
+                http::Response::builder().status(status).body(body).unwrap(),
+            )
+        }
+    });
+    #[allow(clippy::disallowed_methods)] // a stub transport, no cluster
+    kube::Client::new(service, "default")
+}
+
+/// The rows, whether the list ran out of time, and its limited views, of a list read from
+/// `client`.
+async fn listed(client: &kube::Client) -> (Vec<String>, bool, Vec<LimitedView>) {
+    let HelmOutput::Releases {
+        releases,
+        timed_out,
+        limited,
+        ..
+    } = run(client, &HelmQuery::List, READ_TIMEOUT).await.unwrap()
+    else {
+        panic!("a list");
+    };
+    let rows = releases.iter().map(|r| r.name.clone()).collect();
+    (rows, timed_out, limited)
+}
+
+// The pages a list had answered when its time ran out are shown.
+#[tokio::test(start_paused = true)]
+async fn the_pages_read_before_the_time_ran_out_are_listed() {
+    let client = client(|path, query| {
+        (path == "/api/v1/secrets" && !query.contains("continue="))
+            .then(|| (200, page("web", "apps", Some("more"))))
+    });
+    assert_eq!(
+        listed(&client).await,
+        (vec!["web".to_owned()], true, Vec::new())
+    );
+}
+
+// Namespace by namespace, those answered in time are shown, and no note says the others may not
+// be read: they were never refused.
+#[tokio::test(start_paused = true)]
+async fn a_slow_namespace_is_not_called_unreadable() {
+    let client = client(|path, _| match path {
+        "/api/v1/secrets" => Some((403, json!({}))),
+        "/api/v1/namespaces" => Some((
+            200,
+            json!({"kind": "PartialObjectMetadataList",
+                   "items": [{"metadata": {"name": "apps"}}, {"metadata": {"name": "slow"}}]}),
+        )),
+        "/api/v1/namespaces/apps/secrets" => Some((200, page("web", "apps", None))),
+        _ => None,
+    });
+    assert_eq!(
+        listed(&client).await,
+        (vec!["web".to_owned()], true, Vec::new())
+    );
+}
+
+// Secrets that never answer take none of the ConfigMaps' time.
+#[tokio::test(start_paused = true)]
+async fn a_silent_driver_does_not_hide_the_other() {
+    let client =
+        client(|path, _| (path == "/api/v1/configmaps").then(|| (200, page("web", "apps", None))));
+    assert_eq!(
+        listed(&client).await,
+        (vec!["web".to_owned()], true, Vec::new())
+    );
+}
+
+// A namespace that never answers holds back none of those after it, however many.
+#[tokio::test(start_paused = true)]
+async fn a_silent_namespace_does_not_hold_back_the_rest() {
+    let client = client(|path, _| {
+        if path == "/api/v1/secrets" {
+            return Some((403, json!({})));
+        }
+        if path == "/api/v1/configmaps" {
+            return Some((
+                200,
+                json!({"kind": "PartialObjectMetadataList", "items": []}),
+            ));
+        }
+        if path == "/api/v1/namespaces" {
+            let items: Vec<_> = (0..20)
+                .map(|n| json!({"metadata": {"name": format!("n{n:02}")}}))
+                .collect();
+            return Some((
+                200,
+                json!({"kind": "PartialObjectMetadataList", "items": items}),
+            ));
+        }
+        let namespace = path.split('/').nth(4)?;
+        (namespace != "n00").then(|| {
+            let release = format!("r-{namespace}");
+            (200, page(&release, namespace, None))
+        })
+    });
+    let (rows, timed_out, _) = listed(&client).await;
+    assert!(timed_out);
+    assert_eq!(rows.len(), 19, "{rows:?}");
+}

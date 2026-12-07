@@ -18,13 +18,16 @@ decodes itself. The list, a release's details, history, values and manifest need
 
 - List requests ask for metadata only (`as=PartialObjectMetadataList`, label `owner=helm`), so the list request
   never carries a Secret's data; an answer that is not a metadata list is refused unread. A record is fetched by
-  name only once its labels and name say it is one. The list view then fetches each listed release's newest
-  record, and a history each revision's, to show its chart and time: a row keeps only its status, time and chart
-  name and version.
+  name only once its labels and name say it is one. The list of releases is made from that metadata alone: name,
+  namespace, newest revision and its status. A record is fetched only when its release is opened, and a history
+  fetches each revision's to show its chart and time: a history row keeps only its status, time and chart name and
+  version (#1158).
+- A list that is not all answered within the read's time limit shows the releases found by then and says it is
+  incomplete; with none found it says the cluster did not answer in time.
 - Sizes are bounded: an error answer's body is never read, a response is read to 8 MiB, a record's JSON to 32 MiB
   as it decompresses, and the JSON is parsed as it streams, keeping only the fields shown. A chart's templates and
-  files never sit in memory, and a compression bomb stops at the cap. Records are fetched four at a time, so a list
-  holds at most about 32 MiB of answers at once. A release's user-supplied values stay text until shown, and are
+  files never sit in memory, and a compression bomb stops at the cap. Records are fetched four at a time, so a
+  history holds at most about 32 MiB of answers at once. A release's user-supplied values stay text until shown, and are
   parsed only from 4 MiB or less holding at most 100,000 values.
 - A release kept in both drivers is read from its Secrets, in the list and in its panes. Each driver that can't be
   listed across the cluster is read namespace by namespace on its own, and the list says, per driver, what it
