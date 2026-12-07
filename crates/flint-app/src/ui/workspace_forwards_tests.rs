@@ -1915,6 +1915,10 @@ async fn a_recording_notification_click_opens_it_behind_settings(cx: &mut TestAp
 }
 
 async fn click_recording_notification(cx: &mut TestAppContext, t: &TestWorkspace, settings: bool) {
+    let model = t.model.clone();
+    cx.update(|cx| {
+        crate::ui::alert_center::install_with(&model, std::sync::Arc::new(Silent), cx);
+    });
     if settings {
         t.dispatch(cx, "flint::OpenSettings", Value::Null).unwrap();
         cx.run_until_parked();
