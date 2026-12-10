@@ -2036,7 +2036,7 @@ dependencies = [
  "flint-e2e",
  "gpui-kit",
  "image",
- "jiff 0.2.46",
+ "jiff 1.1.0",
  "k8s-openapi",
  "kube",
  "libc",
@@ -2068,7 +2068,7 @@ dependencies = [
  "hyper",
  "hyper-timeout",
  "hyper-util",
- "jiff 0.2.46",
+ "jiff 1.1.0",
  "k8s-openapi",
  "kube",
  "libc",
@@ -4266,7 +4266,6 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
- "windows-link 0.2.1",
 ]
 
 [[package]]
