@@ -46,7 +46,7 @@ similar = "3.2.1"
 # Already in the tree through kube; names the request type kube's raw request API takes.
 http = "1.6.0"
 # kube 5.1 parses kubeconfig with serde-saphyr; reuse the same YAML implementation for output.
-serde-saphyr = "=2.2.0"
+serde-saphyr = "=3.0.0"
 # Already in the tree through GPUI; writes automation screenshots as PNG (test builds only).
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 
