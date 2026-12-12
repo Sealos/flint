@@ -846,8 +846,18 @@ async fn object_alone(
         .get_mut("metadata")
         .and_then(|m| m.as_object_mut())
         .and_then(|m| m.remove("managedFields"));
-    if value.get("apiVersion").is_none() {
+    if value
+        .get("apiVersion")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(str::is_empty)
+    {
         value["apiVersion"] = kind.api_version().into();
+    }
+    if value
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(str::is_empty)
+    {
         value["kind"] = kind.kind().into();
     }
     let yaml = serde_saphyr::to_string(&value)
@@ -999,10 +1009,18 @@ pub async fn pod_logs(client: &Client, query: &LogQuery) -> Result<String, Clust
         .await
         .map_err(ClusterError::kube)?;
     let mut bytes = Vec::new();
-    stream
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|e| ClusterError::Kube(format!("reading logs failed: {e}")))?;
+    if let Some(limit) = query.limit_bytes.filter(|&n| n > 0) {
+        stream
+            .take(limit as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| ClusterError::Kube(format!("reading logs failed: {e}")))?;
+    } else {
+        stream
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| ClusterError::Kube(format!("reading logs failed: {e}")))?;
+    }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 

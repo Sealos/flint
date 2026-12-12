@@ -977,17 +977,22 @@ async fn prepare_create(
     let result = serde_json::to_value(&result)
         .map_err(|e| WriteError::Failed(format!("cannot read the dry run: {e}")))?;
     let result = with_type_of(result, &body);
+    let secret = redact::is_secret_object(&body);
     Ok(WriteAction::ApplyYaml(ReviewedEdit {
         bound: target.clone(),
         pin: gate.reviewed_pin()?,
         credential: gate.reviewed_credential()?,
         before: String::new(),
         after: render(&shown_value(&result, false))?,
-        reviewed_spec: reviewed_spec(&body, &result),
-        reviewed_metadata: Some(reviewed_metadata(&body, None, &result)),
+        reviewed_spec: if secret {
+            None
+        } else {
+            reviewed_spec(&body, &result)
+        },
+        reviewed_metadata: (!secret).then(|| reviewed_metadata(&body, None, &result)),
         spec_change: SpecChange::Template,
         body,
-        secret: false,
+        secret,
         creates: true,
         // Created, it stops what runs only as a KEDA hold at 0 over a running target.
         stops: stops_workload(&kind.id(), None, None, &result),
