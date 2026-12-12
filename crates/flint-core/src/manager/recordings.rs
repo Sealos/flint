@@ -455,8 +455,9 @@ impl ClusterManager {
                 Decision::Start {
                     cluster,
                     trouble,
+                    token,
                     culprits,
-                } => self.start_auto(cluster, trouble, culprits),
+                } => self.start_auto(cluster, trouble, token, culprits),
                 Decision::Stop { id, .. } => {
                     let (reply, _) = oneshot::channel();
                     self.stop_recording(id, reply);
@@ -512,7 +513,13 @@ impl ClusterManager {
 
     /// Starts recording `trouble` on `cluster`, at most [`MAX_AUTO_PODS`] pods and the failed
     /// instances of `culprits`, and reports back as [`Internal::AutoRecordingStarted`].
-    fn start_auto(&mut self, cluster: String, trouble: Trouble, culprits: Vec<Culprit>) {
+    fn start_auto(
+        &mut self,
+        cluster: String,
+        trouble: Trouble,
+        token: u64,
+        culprits: Vec<Culprit>,
+    ) {
         let (reply, answer) = oneshot::channel();
         let internal = self.internal_tx.clone();
         let (namespace, target) = (trouble.namespace.clone(), trouble.target());
@@ -533,6 +540,7 @@ impl ClusterManager {
             let _ = internal.send(Internal::AutoRecordingStarted {
                 cluster,
                 trouble,
+                token,
                 result,
             });
         });
@@ -543,6 +551,7 @@ impl ClusterManager {
         &mut self,
         cluster: String,
         trouble: Trouble,
+        token: u64,
         result: Result<(RecordingId, bool), String>,
     ) {
         if let Err(error) = &result {
@@ -572,7 +581,7 @@ impl ClusterManager {
         }
         self.recordings
             .auto
-            .started(&cluster, &trouble, result, Instant::now());
+            .started(&cluster, &trouble, token, result, Instant::now());
         let Some(id) = new else {
             return;
         };

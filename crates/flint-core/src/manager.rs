@@ -515,6 +515,7 @@ enum Internal {
     AutoRecordingStarted {
         cluster: ClusterId,
         trouble: crate::recordings::trigger::Trouble,
+        token: u64,
         result: Result<(crate::recordings::RecordingId, bool), String>,
     },
     /// A recording's client ([`ClusterManager::recording_client`]).
@@ -2235,8 +2236,9 @@ impl ClusterManager {
             Internal::AutoRecordingStarted {
                 cluster,
                 trouble,
+                token,
                 result,
-            } => self.auto_recording_started(cluster, trouble, result),
+            } => self.auto_recording_started(cluster, trouble, token, result),
             Internal::CrdsChanged {
                 cluster,
                 generation,
