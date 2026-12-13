@@ -20,6 +20,7 @@ fn card(cluster: &str, state: CardState, failing: Option<u32>) -> SetCard {
         }
     };
     SetCard {
+        definition: 0,
         cluster: cluster.to_owned(),
         shown: cluster.to_owned(),
         tag: None,

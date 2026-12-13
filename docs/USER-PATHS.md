@@ -1471,11 +1471,14 @@ Deferred until cluster sets are scheduled (#199).
   across restarts, and it survives quitting and relaunching Flint. Record is on a Deployment's, StatefulSet's,
   DaemonSet's, Job's or Pod's row menu, its detail pane and Home's problem rows, and Record Selected Object is in
   the palette; once recorded, the row menu and the pane offer Stop Recording instead. A start is bound to the
-  row's cluster as it was read, and refused once that cluster points elsewhere; it records through the cluster's
-  existing connection, reading only. "Recording Deployment web in demo" shows for a moment after it starts.
-- Tests: unit (store, retention, `manager/recordings_tests.rs` star and delete, `ui/recordings_tests.rs`), ui
-  (`row_actions_tests.rs` menus), e2e (fake API server with pod churn; app `tests/app/recordings.rs`: the row menu,
-  the detail pane, the palette and Home), cluster.
+  row's cluster as it was read (a cluster set's row, to the server it was admitted on), and refused, by the app
+  and again by the core, once that cluster points elsewhere; Stop Recording on such a row stops nothing. A Home row
+  grouping several pods under a Job or ReplicaSet records that owner. It records through the cluster's existing
+  connection, reading only. "Recording Deployment web in demo" shows for a moment after it starts.
+- Tests: unit (store, retention, `manager/recordings_tests.rs` star, delete and a moved start,
+  `ui/recordings_tests.rs`, `cross_cluster_problems_tests.rs` grouped owners), ui (`row_actions_tests.rs` menus,
+  `workspace_sets_tests.rs` a moved set row), e2e (fake API server with pod churn and a repoint before the screen
+  hears; app `tests/app/recordings.rs`: the row menu, the detail pane, the palette and Home), cluster.
 
 ### UP-111 Catch trouble I wasn't watching
 - **When** automatic recording is on for a cluster and a pod starts crash-looping.

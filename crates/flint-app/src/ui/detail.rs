@@ -1034,6 +1034,15 @@ impl DetailView {
         }
     }
 
+    /// Why Record is not offered now: the object was deleted (a recording by name would follow
+    /// whatever takes the name next), or the cluster can't run sessions.
+    fn record_refused(&self) -> Option<String> {
+        if self.gone {
+            return Some("It was deleted: a recording would follow whatever takes its name".into());
+        }
+        self.sessions_blocked.clone()
+    }
+
     /// For pods and workloads: Record, or Stop Recording once it is recorded (ADR-0018). Reads
     /// only, so a protected cluster can be recorded; one that is not connected cannot.
     fn render_record_button(&self) -> Option<AnyElement> {
@@ -1045,7 +1054,7 @@ impl DetailView {
                 .on_click(registry::on_click(StopSelectedRecording))
                 .into_any_element(),
             RecordButton::Starting => button.label("Starting…").disabled(true).into_any_element(),
-            RecordButton::Record => match &self.sessions_blocked {
+            RecordButton::Record => match self.record_refused() {
                 Some(why) => button
                     .label("Record")
                     .disabled(true)

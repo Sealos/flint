@@ -630,7 +630,11 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
             .and_then(|at| ws.running_recording(at))
             .map(|id| StopRecordingById { id: id.0 });
         let can = match (&stop, state) {
-            (Some(_), _) => Ok(()),
+            // A row read before its context moved stops nothing on the new server.
+            (Some(_), _) => match moved() {
+                Some(why) => Err(first_line(&why, MAX_REASON)),
+                None => Ok(()),
+            },
             (None, Some(RecordButton::Starting)) => Err("starting…".to_owned()),
             (None, _) => match blocked.clone().or_else(moved) {
                 Some(why) => Err(first_line(&why, MAX_REASON)),

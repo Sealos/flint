@@ -288,6 +288,8 @@ pub enum RecordingError {
     NotAFile,
     #[error("another Flint is recording this target")]
     RecordedElsewhere,
+    #[error("it is still recording: stop it before deleting it")]
+    StillRecording,
     #[error("the recordings write-ahead log is full")]
     LogFull,
     #[error("recordings database error: {0}")]
@@ -823,6 +825,22 @@ impl Store {
 
     /// Deletes a recording and its rows.
     pub fn delete(&mut self, id: RecordingId) -> Result<(), RecordingError> {
+        self.ensure_wal_room()?;
+        // A recording still running, here or in another Flint, keeps its rows: only one whose
+        // writer is gone (and is ended on the next open) may go.
+        let running: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT owner FROM recordings WHERE id = ?1 AND ended_ms IS NULL",
+                [id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(owner) = running
+            && (owner == self.owner.token || owner_alive(&self.owners_dir, &owner)?)
+        {
+            return Err(RecordingError::StillRecording);
+        }
         // In chunks: one cascade over a large recording would not fit the write-ahead log.
         for table in ROW_TABLES {
             loop {

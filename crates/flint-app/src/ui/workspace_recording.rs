@@ -39,10 +39,12 @@ pub(in crate::ui) enum RecordButton {
     Stop,
 }
 
-/// Where a recording is: its cluster, namespace and what it follows.
+/// Where a recording is: its cluster, the server it reads from, its namespace and what it
+/// follows. A context re-pointed at another server is somewhere else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::ui) struct RecordedAt {
     pub cluster: String,
+    pub server: String,
     pub namespace: String,
     pub target: RecordingTarget,
 }
@@ -52,17 +54,21 @@ impl RecordedAt {
     pub(in crate::ui) fn new(a: &RecordObject) -> Option<Self> {
         Some(Self {
             cluster: a.cluster.clone(),
+            server: a.server.clone(),
             namespace: a.namespace.clone(),
             target: target_of(&a.kind, &a.name)?,
         })
     }
 
-    fn of(summary: &RecordingSummary) -> Self {
-        Self {
+    /// Where running recording `summary` is; `None` without the server it reads from, which
+    /// then matches no row.
+    fn of(summary: &RecordingSummary) -> Option<Self> {
+        Some(Self {
             cluster: summary.context.clone(),
+            server: summary.server.clone()?,
             namespace: summary.namespace.clone(),
             target: summary.target.clone(),
-        }
+        })
     }
 
     /// "Deployment web in demo".
@@ -123,9 +129,12 @@ pub(in crate::ui) fn recorded_kind(subject: Subject) -> Option<&'static str> {
 impl Workspace {
     pub(super) fn bind_recording_actions<B: Bind<Self>>(bind: B) -> B {
         bind.bind::<RecordObject>(|ws, a, _, cx| ws.record_object(a, cx))
-            .bind::<RecordSelected>(|ws, _, _, cx| match ws.selected_record(cx) {
-                Some(a) => ws.record_object(&a, cx),
-                None => ws.refuse("the detail pane shows no workload or pod".into(), cx),
+            .bind::<RecordSelected>(|ws, _, _, cx| match ws.selected_record_refused(cx) {
+                Some(why) => ws.refuse(why.into(), cx),
+                None => match ws.selected_record(cx) {
+                    Some(a) => ws.record_object(&a, cx),
+                    None => ws.refuse("the detail pane shows no workload or pod".into(), cx),
+                },
             })
             .bind::<StopRecordingById>(|ws, a, _, cx| ws.stop_recording(RecordingId(a.id), cx))
             .bind::<StopSelectedRecording>(|ws, _, _, cx| match ws.selected_running(cx) {
@@ -138,7 +147,7 @@ impl Workspace {
         guards
             .add::<RecordObject>(|_, _| true, |ws, a, cx| ws.check_record(a, cx).map(drop))
             .when::<RecordSelected>(|ws, cx| {
-                ws.recordings.is_none()
+                ws.selected_record_refused(cx).is_none()
                     && ws
                         .selected_record(cx)
                         .is_some_and(|a| ws.check_record(&a, cx).is_ok())
@@ -193,48 +202,61 @@ impl Workspace {
         // through its kept connection while another cluster is open.
         Ok(RecordedAt {
             cluster: a.cluster.clone(),
+            server: a.server.clone(),
             namespace: a.namespace.clone(),
             target,
         })
     }
 
-    /// Record for the workload or pod the detail pane shows, on the connection its cluster is
-    /// on now.
+    /// Why Record Selected Object can't record the pane's object, though it shows one: another
+    /// screen covers it, so it is not what the person is looking at, or it was deleted, so a
+    /// recording by name would follow whatever takes the name next.
+    fn selected_record_refused(&self, cx: &App) -> Option<&'static str> {
+        if self.recordings.is_some() || self.home_shown(cx) {
+            return Some("another screen covers the detail pane");
+        }
+        self.detail
+            .as_ref()
+            .filter(|detail| detail.read(cx).is_gone())
+            .map(|_| "it was deleted")
+    }
+
+    /// Record for the workload or pod the detail pane shows, bound to the server it was read
+    /// from: a cluster set's row keeps the server it was admitted on, any other the one its
+    /// cluster is on now. The definition is bound only while the cluster is still on that
+    /// server; on another the start is refused anyway.
     pub(in crate::ui) fn selected_record(&self, cx: &App) -> Option<RecordObject> {
         let detail = self.detail.as_ref()?.read(cx);
         let kind = recorded_kind(detail.subject())?;
-        Some(self.record_action(detail.object(), kind, cx))
-    }
-
-    /// Record for `object`, of Kubernetes kind `kind`, bound to its cluster's connection now.
-    pub(in crate::ui) fn record_action(
-        &self,
-        object: &ObjectRef,
-        kind: &str,
-        cx: &App,
-    ) -> RecordObject {
+        let object = detail.object();
         let pin = self
             .cluster_summary(&object.cluster, cx)
             .map(|summary| summary.read_pin());
-        RecordObject {
+        let now = pin.as_ref().and_then(|p| p.server.clone());
+        let server = detail.row_server().map(str::to_owned).or(now.clone());
+        let definition = match (&pin, server == now) {
+            (Some(pin), true) => pin.definition,
+            _ => 0,
+        };
+        Some(RecordObject {
             cluster: object.cluster.clone(),
-            server: pin
-                .as_ref()
-                .and_then(|p| p.server.clone())
-                .unwrap_or_default(),
-            definition: pin.map_or(0, |p| p.definition),
+            server: server.unwrap_or_default(),
+            definition,
             kind: kind.to_owned(),
             namespace: object.namespace.clone().unwrap_or_default(),
             name: object.name.clone(),
-        }
+        })
     }
 
-    /// The running recording of `at`, if the workspace knows of one.
+    /// The running recording of `at`, if the workspace knows of one: same cluster, namespace
+    /// and target, read from the same server.
     pub(in crate::ui) fn running_recording(&self, at: &RecordedAt) -> Option<RecordingId> {
         self.recording_actions
             .running
             .iter()
-            .find(|summary| summary.ended_ms.is_none() && RecordedAt::of(summary) == *at)
+            .find(|summary| {
+                summary.ended_ms.is_none() && RecordedAt::of(summary).as_ref() == Some(at)
+            })
             .map(|summary| summary.id)
     }
 
@@ -247,13 +269,7 @@ impl Workspace {
 
     /// Where the detail pane's object would be recorded, if it can be.
     fn detail_recorded_at(&self, cx: &App) -> Option<RecordedAt> {
-        let detail = self.detail.as_ref()?.read(cx);
-        let object = detail.object();
-        Some(RecordedAt {
-            cluster: object.cluster.clone(),
-            namespace: object.namespace.clone().unwrap_or_default(),
-            target: target_of(recorded_kind(detail.subject())?, &object.name)?,
-        })
+        RecordedAt::new(&self.selected_record(cx)?)
     }
 
     /// What Record offers for `at`: Record, a start on its way, or Stop Recording.
@@ -304,7 +320,14 @@ impl Workspace {
             return;
         }
         let core = self.model.read(cx).core().clone();
-        let started = core.start_recording(&at.cluster, &at.namespace, at.target.clone());
+        let definition = (a.definition != 0).then_some(a.definition);
+        let started = core.start_recording(
+            &at.cluster,
+            &at.server,
+            definition,
+            &at.namespace,
+            at.target.clone(),
+        );
         self.recording_actions.starting.push(at.clone());
         self.tell_detail_recording(cx);
         let task = cx.spawn(async move |this, cx| {
@@ -329,9 +352,24 @@ impl Workspace {
         let stopped = core.stop_recording(id);
         let task = cx.spawn(async move |this, cx| {
             let stopped = stopped.await;
+            // Not running here: say whether it ended or another Flint on this computer runs it.
+            let elsewhere = match stopped {
+                true => false,
+                false => core
+                    .list_recordings()
+                    .await
+                    .ok()
+                    .and_then(|all| all.into_iter().find(|s| s.id == id))
+                    .is_some_and(|s| s.ended_ms.is_none()),
+            };
             let _ = this.update(cx, |ws, cx| {
-                if !stopped {
-                    ws.refuse("The recording had already ended".into(), cx);
+                match (stopped, elsewhere) {
+                    (true, _) => {}
+                    (false, true) => ws.refuse(
+                        "The recording runs in another Flint window or app: stop it there".into(),
+                        cx,
+                    ),
+                    (false, false) => ws.refuse("The recording had already ended".into(), cx),
                 }
                 ws.refresh_running_recordings(cx);
                 if let Some(view) = ws.recordings.clone() {

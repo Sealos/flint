@@ -166,6 +166,8 @@ pub struct ClusterRead {
     pub blocked: Option<String>,
     pub telemetry: Option<ClusterTelemetry>,
     pub server: String,
+    /// The definition of its context on `server` as read, 0 when unknown.
+    pub definition: u64,
     pub thresholds: Thresholds,
 }
 
@@ -192,6 +194,8 @@ pub struct ClusterCard {
     /// Its problems were judged in full: none of its kinds or alerts went unchecked or unverified.
     pub complete: bool,
     pub server: String,
+    /// The definition of its context on `server` as read, 0 when unknown.
+    pub definition: u64,
 }
 
 impl ClusterCard {
@@ -390,6 +394,7 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
                 }
             }),
         server: member.server,
+        definition: member.definition,
         cluster: member.cluster,
         shown: member.shown,
         tag: member.tag,

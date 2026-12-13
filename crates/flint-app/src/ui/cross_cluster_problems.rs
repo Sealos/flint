@@ -134,6 +134,15 @@ fn workload_kind(group: &str, kind: &str) -> Option<WorkloadKind> {
     }
 }
 
+/// An owner Record follows that no fleet action acts on: a Job or a ReplicaSet.
+fn recorded_owner_kind(group: &str, kind: &str) -> Option<&'static str> {
+    match (group, kind) {
+        ("batch", "Job") => Some("Job"),
+        ("apps", "ReplicaSet") => Some("ReplicaSet"),
+        _ => None,
+    }
+}
+
 /// A workload with a problem row on several clusters, and each of those clusters as the list
 /// shows it, in the list's order.
 #[derive(Clone, Debug, PartialEq)]
@@ -180,7 +189,11 @@ struct Row {
 impl Row {
     fn new(row: problem_list::ProblemRow, card: &ClusterCard) -> Self {
         let workload = ProblemWorkload::of(&row);
-        let record = record_of(&row, workload.as_ref().map(|(w, _)| w), &card.server);
+        let record = record_of(
+            &row,
+            workload.as_ref().map(|(w, _)| w),
+            (&card.server, card.definition),
+        );
         let scope = OpenScope {
             cluster: row.cluster,
             server: (!card.server.is_empty()).then(|| card.server.clone()),
@@ -247,23 +260,36 @@ impl Row {
     }
 }
 
-/// Record for what `row` is about: the workload it names, else a pod or Job it is about alone.
-/// Bound to `server`, the server the row's card was read from.
+/// Record for what `row` is about: the workload it names; else, for a row grouping several
+/// problems under a Job or ReplicaSet, that owner; else a pod or Job it is about alone. Bound to
+/// `server` and `definition`, what the row's card was read from: a card read before its
+/// definition was known (0) records nothing.
 fn record_of(
     row: &problem_list::ProblemRow,
     workload: Option<&ProblemWorkload>,
-    server: &str,
+    (server, definition): (&str, u64),
 ) -> Option<RecordObject> {
+    if definition == 0 {
+        return None;
+    }
     let (_, shown, namespace, name) = subject_parts(&row.subject);
-    let (kind, namespace, name) = match workload {
-        Some(w) => (w.kind_name(), w.namespace.as_str(), w.name.as_str()),
-        None if row.count <= 1 && matches!(shown, "Pod" | "Job") => (shown, namespace, name),
-        None => return None,
+    let grouped_under = row
+        .owner
+        .as_ref()
+        .filter(|_| row.count > 1)
+        .and_then(|owner| Some((recorded_owner_kind(&owner.group, &owner.kind)?, &owner.name)));
+    let (kind, namespace, name) = match (workload, grouped_under) {
+        (Some(w), _) => (w.kind_name(), w.namespace.as_str(), w.name.as_str()),
+        (None, Some((kind, owner))) => (kind, namespace, owner.as_str()),
+        (None, None) if row.count <= 1 && matches!(shown, "Pod" | "Job") => {
+            (shown, namespace, name)
+        }
+        (None, None) => return None,
     };
     (!server.is_empty() && !namespace.is_empty() && !name.is_empty()).then(|| RecordObject {
         cluster: row.cluster.clone(),
         server: server.to_owned(),
-        definition: 0,
+        definition,
         kind: kind.to_owned(),
         namespace: namespace.to_owned(),
         name: name.to_owned(),

@@ -194,9 +194,34 @@ async fn starting_a_blank_selector_is_refused() {
     let target = RecordingTarget::Selector {
         selector: "".into(),
     };
-    manager.start_recording("dev".into(), "demo".into(), target, reply);
+    let server = manager.cluster("dev").unwrap().info.server.clone().unwrap();
+    manager.start_recording("dev".into(), (&server, None), "demo".into(), target, reply);
 
     assert!(answer.await.unwrap().is_err());
+    assert!(!config.path().join("recordings.sqlite").exists());
+}
+
+// A start for a server or definition the context no longer has is refused and records nothing:
+// the caller read its target from another cluster.
+#[tokio::test]
+async fn a_start_for_another_server_or_definition_is_refused() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    select_and_land(&mut manager, "dev").await;
+    let server = manager.cluster("dev").unwrap().info.server.clone().unwrap();
+    let definition = manager.contexts.shown("dev", Some(&server)).definition;
+    let pod = || RecordingTarget::Pod { name: "p".into() };
+
+    for read in [
+        ("https://elsewhere.invalid", None),
+        (server.as_str(), Some(definition.wrapping_add(1))),
+    ] {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        manager.start_recording("dev".into(), read, "demo".into(), pod(), reply);
+        let refused = answer.await.unwrap().unwrap_err();
+        assert!(refused.contains("changed"), "{refused}");
+    }
     assert!(!config.path().join("recordings.sqlite").exists());
 }
 
@@ -299,6 +324,7 @@ async fn a_running_recording_is_not_deleted() {
         recordings::Entry {
             stop: Some(stop),
             ended: ended_rx,
+            server: "https://dev".into(),
         },
     );
 
@@ -359,6 +385,7 @@ async fn closing_ends_running_recordings_first() {
         recordings::Entry {
             stop: Some(stop),
             ended: ended_rx,
+            server: "https://dev".into(),
         },
     );
     let capture = Capture {
@@ -391,14 +418,14 @@ fn recordings_past_the_cap_are_refused() {
     let shared = RecordingsShared::default();
     let mut kept = Vec::new();
     for n in 0..recordings::MAX_RECORDINGS {
-        match shared.claim(RecordingId(n as i64 + 1)) {
+        match shared.claim(RecordingId(n as i64 + 1), "s") {
             recordings::Claim::New(stopped, ended) => kept.push((stopped, ended)),
             _ => panic!("room for recording {n}"),
         }
     }
 
-    let past = shared.claim(RecordingId(100));
-    let again = shared.claim(RecordingId(1));
+    let past = shared.claim(RecordingId(100), "s");
+    let again = shared.claim(RecordingId(1), "s");
 
     assert!(matches!(past, recordings::Claim::Full));
     assert!(matches!(again, recordings::Claim::Running));

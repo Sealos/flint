@@ -22,6 +22,7 @@ fn server(cluster: &str) -> String {
 fn card_of(cluster: &str, state: CardState, kinds: &[ProblemKind]) -> ClusterCard {
     let mut card = card(
         ClusterRead {
+            definition: 0,
             cluster: cluster.to_owned(),
             shown: cluster.to_owned(),
             tag: None,

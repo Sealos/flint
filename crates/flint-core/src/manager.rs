@@ -1102,10 +1102,12 @@ impl ClusterManager {
             }
             Request::StartRecording {
                 cluster,
+                server,
+                definition,
                 namespace,
                 target,
                 reply,
-            } => self.start_recording(cluster, namespace, target, reply),
+            } => self.start_recording(cluster, (&server, definition), namespace, target, reply),
             Request::StopRecording { id, reply } => self.stop_recording(id, reply),
             Request::StarRecording { id, starred, reply } => {
                 self.star_recording(id, starred, reply)

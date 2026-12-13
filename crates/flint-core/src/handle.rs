@@ -543,6 +543,10 @@ pub(crate) enum Request {
     /// Start recording a target ([`crate::CoreHandle::start_recording`]).
     StartRecording {
         cluster: ClusterId,
+        /// The server the caller read `target` from: another server refuses the start.
+        server: String,
+        /// The definition the caller read `target` under, when it knows it.
+        definition: Option<u64>,
         namespace: String,
         target: crate::recordings::RecordingTarget,
         reply: oneshot::Sender<Result<crate::recordings::RecordingId, String>>,
@@ -2018,16 +2022,21 @@ impl CoreHandle {
     /// pods' events and its pods' usage, kept in `recordings.sqlite` until retention removes them.
     /// Recording reads only, through the cluster's existing connection, and is turned on for
     /// that exact connection. Answers with the recording, the running one if `target` is
-    /// recorded already.
+    /// recorded already. `server` (and `definition`, when given) is what the caller read
+    /// `target` from: a context that has moved since is refused, never recorded on its new server.
     pub fn start_recording(
         &self,
         cluster: &str,
+        server: &str,
+        definition: Option<u64>,
         namespace: &str,
         target: crate::recordings::RecordingTarget,
     ) -> impl Future<Output = Result<crate::recordings::RecordingId, String>> + Send + 'static {
         let (reply, answer) = oneshot::channel();
         let sent = self.requests.push(Request::StartRecording {
             cluster: cluster.to_owned(),
+            server: server.to_owned(),
+            definition,
             namespace: namespace.to_owned(),
             target,
             reply,

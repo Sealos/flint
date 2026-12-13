@@ -67,6 +67,8 @@ pub(super) struct Entry {
     pub(super) stop: Option<oneshot::Sender<()>>,
     /// Set once the capture has ended: whether the store recorded the end.
     pub(super) ended: watch::Receiver<Option<bool>>,
+    /// The server the capture reads from, for [`crate::recordings::RecordingSummary::server`].
+    pub(super) server: String,
 }
 
 /// What [`RecordingsShared::claim`] found.
@@ -122,10 +124,11 @@ impl RecordingsShared {
     /// in the same file. A store never made stays unmade.
     pub(super) async fn query(&self, config_dir: PathBuf, query: Query) -> Result<Answer, String> {
         if let Some(recorder) = self.recorder.get() {
-            return match recorder.call(move |s| s.query(query)).await {
+            let answer = match recorder.call(move |s| s.query(query)).await {
                 Ok(answer) => answer.map_err(|e| e.to_string()),
                 Err(error) => Err(error.to_string()),
             };
+            return answer.map(|answer| self.with_servers(answer));
         }
         tokio::task::spawn_blocking(move || match Reader::open(&config_dir)? {
             Some(reader) => reader.query(query),
@@ -134,6 +137,17 @@ impl RecordingsShared {
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
+    }
+
+    /// `answer`, with the server each listed recording running here reads from.
+    fn with_servers(&self, mut answer: Answer) -> Answer {
+        if let Answer::List(listed) = &mut answer {
+            let running = self.running();
+            for summary in listed.iter_mut().filter(|s| s.ended_ms.is_none()) {
+                summary.server = running.get(&summary.id).map(|e| e.server.clone());
+            }
+        }
+        answer
     }
 
     /// Runs `capture` as recording `id`, whose entry is in the running map, and removes the entry
@@ -155,7 +169,7 @@ impl RecordingsShared {
     }
 
     /// Takes recording `id`'s place in the running map, if it has none and there is room.
-    pub(super) fn claim(&self, id: RecordingId) -> Claim {
+    pub(super) fn claim(&self, id: RecordingId, server: &str) -> Claim {
         let mut running = self.running();
         match running.get(&id) {
             Some(entry) if entry.stop.is_some() => Claim::Running,
@@ -169,6 +183,7 @@ impl RecordingsShared {
                     Entry {
                         stop: Some(stop),
                         ended: ended_rx,
+                        server: server.to_owned(),
                     },
                 );
                 Claim::New(stopped, ended)
@@ -213,10 +228,15 @@ impl ClusterManager {
     pub(super) fn start_recording(
         &mut self,
         cluster: String,
+        (server, definition): (&str, Option<u64>),
         namespace: String,
         target: RecordingTarget,
         reply: oneshot::Sender<Result<RecordingId, String>>,
     ) {
+        if let Some(why) = self.recording_read_changed(&cluster, server, definition) {
+            let _ = reply.send(Err(why));
+            return;
+        }
         let (started, answer) = oneshot::channel();
         let now = Timestamp::now();
         let reading = Reading {
@@ -231,6 +251,23 @@ impl ClusterManager {
                 .unwrap_or_else(|_| Err("the recording ended".into()));
             let _ = reply.send(answer.map(|(id, _)| id));
         });
+    }
+
+    /// Why `cluster` is no longer on `server` (or `definition`, when given), the identity the
+    /// caller read its target from, if so: a start on a context that moved records nothing.
+    fn recording_read_changed(
+        &self,
+        cluster: &str,
+        server: &str,
+        definition: Option<u64>,
+    ) -> Option<String> {
+        let Some(slot) = self.cluster(cluster) else {
+            return Some(format!("cluster \"{cluster}\" no longer exists"));
+        };
+        let now = slot.info.server.as_deref();
+        let same = now == Some(server)
+            && definition.is_none_or(|d| self.contexts.shown(cluster, now).definition == d);
+        (!same).then(|| format!("\"{cluster}\" changed since this was read. Try again."))
     }
 
     /// [`Self::start_recording`], reading as `reading` says, answering whether this start made
@@ -286,6 +323,10 @@ impl ClusterManager {
             retention: self.settings.recording_retention(),
             material,
             context: cluster.clone(),
+            server: self
+                .cluster(&cluster)
+                .and_then(|slot| slot.info.server.clone())
+                .unwrap_or_default(),
             namespace: namespace.clone(),
             target,
         };
@@ -946,6 +987,8 @@ struct Opening {
     retention: Retention,
     material: IdentityMaterial,
     context: String,
+    /// The server the connection reads from.
+    server: String,
     namespace: String,
     target: RecordingTarget,
 }
@@ -1002,7 +1045,7 @@ impl Opening {
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
-            let mut ending = match self.shared.claim(id) {
+            let mut ending = match self.shared.claim(id, &self.server) {
                 Claim::Running => return Ok(Started::Running(id)),
                 Claim::Ending(ending) => ending,
                 Claim::Full => {

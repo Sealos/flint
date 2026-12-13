@@ -37,6 +37,7 @@ fn summary(
         starred: false,
         paused: false,
         bytes: 0,
+        server: None,
     }
 }
 

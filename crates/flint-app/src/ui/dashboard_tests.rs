@@ -615,6 +615,7 @@ fn the_fleet_card_and_overview_use_the_same_current_sample_and_cluster_threshold
         };
         let card = cluster_card::card(
             cluster_card::ClusterRead {
+                definition: 0,
                 cluster: CLUSTER.into(),
                 shown: CLUSTER.into(),
                 tag: None,
@@ -1762,6 +1763,7 @@ fn a_card_tile_names_only_the_reason() {
     ] {
         let mut card = cluster_card::card(
             cluster_card::ClusterRead {
+                definition: 0,
                 cluster: CLUSTER.into(),
                 shown: CLUSTER.into(),
                 tag: None,
