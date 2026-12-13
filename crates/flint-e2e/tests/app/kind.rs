@@ -190,8 +190,8 @@ fn first_web_pod(app: &App) -> Result<String> {
         .expect("a web pod in demo"))
 }
 
-// covers UP-71, UP-72: the Helm tab lists the fixtures' `podinfo` release as deployed with its
-// chart, and selects it.
+// covers UP-71, UP-72: the Helm tab lists the fixtures' `podinfo` release as deployed, and its
+// details show its chart.
 #[test]
 #[ignore = "app e2e on kind: needs macOS with a GUI session and the dev cluster (see docs/TESTING.md)"]
 fn up_71_72_helm_tab_on_kind() -> Result<()> {
@@ -216,7 +216,6 @@ fn up_71_72_helm_tab_on_kind() -> Result<()> {
     .expect("rows");
     let podinfo = rows.iter().find(|l| l.starts_with("podinfo")).unwrap();
     assert!(podinfo.contains("deployed"), "{rows:?}");
-    assert!(podinfo.contains("podinfo-"), "{rows:?}");
     app.dispatch(
         "workspace::SelectHelmRelease",
         json!({"namespace": "demo", "name": "podinfo"}),
@@ -233,6 +232,10 @@ fn up_71_72_helm_tab_on_kind() -> Result<()> {
     )?
     .expect("lines");
     assert!(lines.iter().any(|l| l.contains("deployed")), "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("Chart: podinfo-")),
+        "{lines:?}"
+    );
     app.screenshot_themes("up71-helm-on-kind")?;
     Ok(())
 }

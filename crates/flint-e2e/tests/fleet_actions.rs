@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use flint_core::blast_radius::{BlastRadius, Count, Gap};
 use flint_core::fleet::{
     FleetAction, FleetCancel, FleetManifest, FleetObject, FleetPlan, FleetPreview, FleetReport,
     FleetResult, FleetSkip, FleetStatus, RolloutFailure,
@@ -1172,6 +1173,52 @@ async fn a_delete_is_dry_run_per_cluster_then_deletes_each() {
     for server in &fleet.servers {
         assert!(server.object(&deployments(), Some("demo"), NAME).is_none());
         assert_eq!(real_writes(server), 1, "sent once");
+    }
+}
+
+// covers #1153: a fleet delete says what it takes with it on each member, read live there as a
+// delete of one object reads it; a count a member refuses is said as not read, for that member
+// only. The preview writes nothing beyond its dry runs, and a restart reads no such counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fleet_delete_counts_what_each_member_takes_with_it() {
+    let fleet = Fleet::start(&[]).await;
+    fleet.server("b").inject(
+        Fault::forbidden()
+            .on(&Gvr::core("configmaps"))
+            .verb(Verb::List),
+    );
+    let namespace = FleetObject {
+        kind: KindId::namespaces(),
+        namespace: None,
+        name: "demo".to_owned(),
+    };
+    let plan = FleetPlan::new(FleetAction::Delete, namespace, fleet.members.clone()).unwrap();
+    let preview = fleet.core.handle.preview_fleet(plan).await;
+    for entry in preview.entries() {
+        assert_eq!(entry.refusal(), None, "{}", entry.cluster());
+        let BlastRadius::Namespace(held) = entry.blast() else {
+            panic!("{}: {:?}", entry.cluster(), entry.blast());
+        };
+        let count = |kind: &str| held.iter().find(|h| h.kind == kind).unwrap().count.clone();
+        assert!(
+            matches!(count("Pods"), Ok(Count { n, .. }) if n > 0),
+            "{}: {:?}",
+            entry.cluster(),
+            count("Pods")
+        );
+        let configmaps = count("ConfigMaps");
+        match entry.cluster() {
+            "b" => assert_eq!(configmaps, Err(Gap::Forbidden)),
+            cluster => assert!(configmaps.is_ok(), "{cluster}: {configmaps:?}"),
+        }
+    }
+    for server in &fleet.servers {
+        assert!(server.writes().iter().all(|w| w.is_dry_run()));
+    }
+
+    let restart = fleet.preview(FleetAction::RolloutRestart).await;
+    for entry in restart.entries() {
+        assert_eq!(entry.blast(), &BlastRadius::None, "{}", entry.cluster());
     }
 }
 
