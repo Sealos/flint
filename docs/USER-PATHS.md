@@ -1469,10 +1469,10 @@ Deferred until cluster sets are scheduled (#199).
 - **When** I choose Record on a Deployment, close its log tab and keep working, and its pods restart and get replaced.
 - **Then** the recording keeps every pod's logs, the workload's events and its pods' CPU and memory, with no gaps
   across restarts, and it survives quitting and relaunching Flint. Record is on a Deployment's, StatefulSet's,
-  DaemonSet's, Job's or Pod's row menu, its detail pane and Home's problem rows, and Record Selected Workload is in the
-  palette; once recorded, the row menu and the pane offer Stop Recording instead. A start is bound to the row's
-  cluster as it was read, and refused once that cluster points elsewhere; it records through the cluster's existing
-  connection, reading only. "Recording Deployment web in demo" shows for a moment after it starts.
+  DaemonSet's, Job's or Pod's row menu, its detail pane and Home's problem rows, and Record Selected Object is in
+  the palette; once recorded, the row menu and the pane offer Stop Recording instead. A start is bound to the
+  row's cluster as it was read, and refused once that cluster points elsewhere; it records through the cluster's
+  existing connection, reading only. "Recording Deployment web in demo" shows for a moment after it starts.
 - Tests: unit (store, retention, `manager/recordings_tests.rs` star and delete, `ui/recordings_tests.rs`), ui
   (`row_actions_tests.rs` menus), e2e (fake API server with pod churn; app `tests/app/recordings.rs`: the row menu,
   the detail pane, the palette and Home), cluster.

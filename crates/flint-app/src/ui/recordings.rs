@@ -425,6 +425,7 @@ impl RecordingsView {
             return;
         };
         self.cursor = Some(id);
+        self.failed = None;
         self.opened = Some(Opened {
             summary,
             span: None,
@@ -449,6 +450,7 @@ impl RecordingsView {
         if self.opened.take().is_none() {
             return false;
         }
+        self.failed = None;
         self.reread = false;
         if let Some(row) = self.cursor.and_then(|id| self.row_of(id)) {
             self.list_scroll

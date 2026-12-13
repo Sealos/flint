@@ -97,7 +97,7 @@ fn up_110_record_a_workload_from_its_row_menu() -> Result<()> {
     Ok(())
 }
 
-// covers UP-110: the detail pane's Record, and Record Selected Workload in the palette, record
+// covers UP-110: the detail pane's Record, and Record Selected Object in the palette, record
 // a pod; the pane then offers Stop Recording, which ends it.
 #[test]
 #[ignore = "app e2e: needs a GUI session (see docs/TESTING.md)"]
@@ -110,7 +110,7 @@ fn up_110_record_a_pod_from_the_detail_pane_and_the_palette() -> Result<()> {
     let pod = row_names(&state).into_iter().next().context("a pod")?;
     show(&app, &pod)?;
 
-    // The palette's Record Selected Workload.
+    // The palette's Record Selected Object.
     app.wait_for("/detail/record", Equals("record".into()))?;
     app.dispatch("recordings::RecordSelected", Value::Null)?;
     app.wait_for("/detail/record", Equals("stop".into()))?;

@@ -3601,7 +3601,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::View, S::Recordings)
         .hidden(),
         Spec::unit::<RecordSelected>(
-            "Record Selected Workload",
+            "Record Selected Object",
             "Start recording the workload or pod the detail pane shows: its logs, events and \
              usage, kept on this computer while Flint runs. Reads only.",
         )
@@ -3628,7 +3628,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::View, S::Workspace)
         .hidden(),
         Spec::unit::<StarSelectedRecording>(
-            "Star or Unstar Recording",
+            "Toggle Recording Star",
             "Star the selected recording, so retention keeps it until it is deleted, or unstar \
              it.",
         )

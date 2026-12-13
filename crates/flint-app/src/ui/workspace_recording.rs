@@ -178,8 +178,12 @@ impl Workspace {
                 "no kubeconfig context named {shown}"
             )));
         };
-        let moved = summary.info.server.as_deref() != Some(a.server.as_str())
-            || (a.definition != 0 && summary.definition != a.definition);
+        let Some(server) = summary.info.server.as_deref() else {
+            return Err(ActionError::rejected::<RecordObject>(format!(
+                "{shown} has no server to record from"
+            )));
+        };
+        let moved = server != a.server || (a.definition != 0 && summary.definition != a.definition);
         if moved {
             return Err(ActionError::rejected::<RecordObject>(format!(
                 "{shown} has changed since this row was read"

@@ -682,6 +682,8 @@ impl Row {
                 .xsmall()
                 .ghost()
                 .label("Record")
+                // Down and Up move between the rows, not onto their buttons.
+                .tab_stop(false)
                 .tooltip("Keep its logs, events and usage on this computer while Flint runs")
                 .on_click(registry::on_click_in(focus.clone(), record))
         });
