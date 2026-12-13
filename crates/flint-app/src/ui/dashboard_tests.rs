@@ -207,7 +207,7 @@ fn full_model() -> DashboardModel {
 #[test]
 fn the_automation_state_lists_the_feed_rows() {
     let model = full_model();
-    let state = model.view_state();
+    let state = model.view_state(HistoryRange::default());
     assert!(state.warnings_available);
     assert_eq!(state.warnings_total, 2);
     let row = &state.warnings[0];
@@ -219,7 +219,11 @@ fn the_automation_state_lists_the_feed_rows() {
     );
     assert!(!row.opens);
     assert!(row.id.starts_with("dashboard-warning-"));
-    assert!(!unavailable_model().view_state().warnings_available);
+    assert!(
+        !unavailable_model()
+            .view_state(HistoryRange::default())
+            .warnings_available
+    );
 }
 
 #[test]
@@ -530,6 +534,24 @@ fn the_selected_range_draws_only_the_newest_kept_slots() {
 }
 
 #[test]
+fn the_automation_state_exposes_the_selected_chart_samples() {
+    let store = trends(&[(500, 128), (900, 256), (1300, 512)]);
+    let model = build(&checked(), &store, None, None);
+    let state = model.view_state(HistoryRange::FifteenMinutes);
+    let slots = HistoryRange::FifteenMinutes.steps();
+    assert_eq!(state.cpu_samples.len(), slots);
+    assert_eq!(state.memory_samples.len(), slots);
+    assert_eq!(
+        &state.cpu_samples[slots - 4..],
+        &[None, Some(500), Some(900), Some(1300)]
+    );
+    assert_eq!(
+        &state.memory_samples[slots - 4..],
+        &[None, Some(128), Some(256), Some(512)]
+    );
+}
+
+#[test]
 fn history_notes_explain_retention_or_partial_collection() {
     let hour = STEPS_PER_HOUR;
     assert_eq!(
@@ -615,6 +637,7 @@ fn the_fleet_card_and_overview_use_the_same_current_sample_and_cluster_threshold
         };
         let card = cluster_card::card(
             cluster_card::ClusterRead {
+                definition: 0,
                 cluster: CLUSTER.into(),
                 shown: CLUSTER.into(),
                 tag: None,
@@ -794,12 +817,16 @@ fn a_failed_poll_keeps_the_history_without_a_current_value() {
 
 #[test]
 fn missing_metrics_server_is_its_own_state() {
+    let model = no_metrics_model();
     assert_eq!(
-        no_metrics_model().metrics,
+        model.metrics,
         MetricsPanel::NotInstalled {
             install_command: install_command(CLUSTER)
         }
     );
+    let state = model.view_state(HistoryRange::default());
+    assert!(state.cpu_samples.is_empty());
+    assert!(state.memory_samples.is_empty());
 }
 
 #[test]
@@ -1310,7 +1337,7 @@ fn a_readable_activity_source_keeps_its_rows_and_explains_the_other_source() {
     )]);
     let store = TrendStore::new();
     let model = build(&snapshot, &store, None, None);
-    let state = model.view_state();
+    let state = model.view_state(HistoryRange::default());
     assert!(state.warnings_available);
     assert_eq!(state.warnings_total, 1);
     assert_eq!(state.warnings[0].object, "Deployment shop/web");
@@ -1340,7 +1367,7 @@ fn a_readable_activity_source_keeps_its_rows_and_explains_the_other_source() {
         snapshot.availability = availability;
         snapshot.kinds[WatchedKind::Deployments as usize].1 = deployments;
         let model = build(&snapshot, &store, Some(&events), None);
-        let state = model.view_state();
+        let state = model.view_state(HistoryRange::default());
         assert_eq!(state.warnings_total, 1);
         assert_eq!(state.warnings[0].object, "Pod shop/web-0");
         assert_eq!(state.warnings_notice.as_deref(), Some(notice));
@@ -1762,6 +1789,7 @@ fn a_card_tile_names_only_the_reason() {
     ] {
         let mut card = cluster_card::card(
             cluster_card::ClusterRead {
+                definition: 0,
                 cluster: CLUSTER.into(),
                 shown: CLUSTER.into(),
                 tag: None,

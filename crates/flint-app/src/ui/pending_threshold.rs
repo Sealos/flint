@@ -101,7 +101,9 @@ pub(super) fn submenu(
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let title = choices.title();
-    menu.submenu(title, window, cx, move |sub, _, _| {
+    let parent = menu.focus_handle(cx).downgrade();
+    menu.submenu(title, window, cx, move |sub, _, cx| {
+        super::alert_center::register_leaf_submenu(&sub, parent.clone(), cx);
         let mut sub = sub.label("All clusters");
         for seconds in PRESETS {
             sub = sub.item(

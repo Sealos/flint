@@ -52,14 +52,15 @@ use super::menu_fit::{
 use super::object::PodContainer;
 use super::registry::{
     self, CompareObject, CopyRowName, ForwardPort, OpenCompare, OpenContainerLogs,
-    OpenContainerShell, OpenJobLogs, OpenLogs, OpenPreviousLogs, OpenShell, ShowPods,
-    UnlockCluster,
+    OpenContainerShell, OpenJobLogs, OpenLogs, OpenPreviousLogs, OpenShell, RecordObject, ShowPods,
+    StopRecordingById, UnlockCluster,
 };
 use super::resource_actions::{self, ResourceAction, has_sessions};
 use super::row_menu_cursor::{CursorEntry, MenuCursor};
 #[cfg(any(test, feature = "automation"))]
 use super::view_state::{MenuEntryState, SubmenuEntryState};
 use super::workspace::Workspace;
+use super::workspace::recording::{RecordButton, RecordedAt, recorded_kind};
 
 /// The names of gpui-component's menu actions for the arrow keys (its action types are private).
 const SELECT_DOWN: &str = "ui::SelectDown";
@@ -391,6 +392,8 @@ pub struct RowActions {
     pub forward_protected: bool,
     /// Show Pods, on a workload.
     pub show_pods: Option<ShowPodsEntry>,
+    /// Record, or Stop Recording once it is recorded, on a workload or pod (ADR-0018).
+    pub record: Option<RecordEntry>,
     /// Logs of a CronJob's latest Job, on a CronJob.
     pub cron_logs: Option<CronLogsEntry>,
     /// Copy Name: the row's own name.
@@ -403,6 +406,32 @@ pub struct RowActions {
 pub struct ShowPodsEntry {
     pub action: ShowPods,
     pub can: Availability,
+}
+
+/// The Record entry of a workload's or pod's menu: Record the exact object on the connection the
+/// menu was opened on, or Stop Recording when it is recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordEntry {
+    pub record: RecordObject,
+    /// The running recording Stop Recording ends, when the object is recorded.
+    pub stop: Option<StopRecordingById>,
+    pub can: Availability,
+}
+
+impl RecordEntry {
+    fn label(&self) -> &'static str {
+        match self.stop {
+            Some(_) => "Stop Recording",
+            None => "Record",
+        }
+    }
+
+    fn action(&self) -> Box<dyn Action> {
+        match &self.stop {
+            Some(stop) => Box::new(stop.clone()),
+            None => Box::new(self.record.clone()),
+        }
+    }
 }
 
 /// The Logs entry of a CronJob's menu: the logs of its latest Job's pods. The Job the menu was
@@ -585,6 +614,39 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
             name: object.name.clone(),
         },
     });
+    let record = recorded_kind(subject).map(|kind| {
+        let record = RecordObject {
+            cluster: object.cluster.clone(),
+            server: server.clone(),
+            definition,
+            kind: kind.to_owned(),
+            namespace: namespace.clone(),
+            name: object.name.clone(),
+        };
+        let at = RecordedAt::new(&record);
+        let state = at.as_ref().map(|at| ws.record_state(at));
+        let stop = at
+            .as_ref()
+            .and_then(|at| ws.running_recording(at))
+            .map(|id| StopRecordingById { id: id.0 });
+        let can = match (&stop, state) {
+            // A row read before its context moved stops nothing on the new server.
+            (Some(_), _) => match moved() {
+                Some(why) => Err(first_line(&why, MAX_REASON)),
+                None => Ok(()),
+            },
+            (None, Some(RecordButton::Starting)) => Err("starting…".to_owned()),
+            (None, _) if detail.is_gone() => Err("it was deleted".to_owned()),
+            (None, _) => match blocked.clone().or_else(moved) {
+                Some(why) => Err(first_line(&why, MAX_REASON)),
+                None => ws
+                    .check_record(&record, cx)
+                    .map(drop)
+                    .map_err(|e| first_line(&reason(&e), MAX_REASON)),
+            },
+        };
+        RecordEntry { record, stop, can }
+    });
     let cron_logs = pin.as_ref().map_or_else(
         || detail.is_cronjob().then(|| Err(String::new())),
         |pin| detail.cron_logs(pin),
@@ -620,6 +682,7 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
         shell: gate(detail.shell_check::<OpenShell>(None, None)),
         shell_protected: blocked.is_none() && detail.shell_protected(),
         show_pods,
+        record,
         cron_logs,
         copy_name,
         forward: forwards.then(|| gate(detail.forward_check::<ForwardPort>())),
@@ -703,6 +766,12 @@ pub fn row_menu(workspace: WeakEntity<Workspace>) -> RowMenu {
         let Some(opened) = OpenedOn::now(ws.read(cx), cx) else {
             return menu;
         };
+        // Whether the row is recorded, for Record or Stop Recording.
+        // Deferred: the workspace may be the one drawing the menu now.
+        let refresh = ws.downgrade();
+        cx.defer(move |cx| {
+            let _ = refresh.update(cx, |ws, cx| ws.refresh_running_recordings(cx));
+        });
         // The pod a workload's shell opens in, for the Shell entry; a CronJob's latest Job.
         detail.update(cx, |detail, cx| {
             detail.ensure_pods_listed(cx);
@@ -838,6 +907,16 @@ fn fill(
             "Show Pods".into(),
             Box::new(pods.action.clone()),
             &pods.can,
+            says_why,
+            &workspace,
+        );
+    }
+    if let Some(record) = &a.record {
+        menu = entry(
+            menu,
+            record.label().into(),
+            record.action(),
+            &record.can,
             says_why,
             &workspace,
         );
@@ -1258,6 +1337,18 @@ pub(in crate::ui) fn refusal(
         };
         return show_pods_refused(why.as_deref().unwrap_or("it cannot run now"));
     }
+    if action.as_any().is::<RecordObject>() {
+        let why = match error {
+            registry::ActionError::NotAvailable(_) => {
+                row_actions(ws, cx).and_then(|a| a.record?.can.err())
+            }
+            other => Some(reason(other)),
+        };
+        return format!(
+            "Can't record: {}.",
+            why.as_deref().unwrap_or("it cannot run now")
+        );
+    }
     if action.as_any().is::<OpenJobLogs>() {
         let why = match error {
             registry::ActionError::NotAvailable(_) => {
@@ -1395,6 +1486,9 @@ fn listed(a: &RowActions) -> Vec<Listed> {
     if let Some(pods) = &a.show_pods {
         entries.push(entry("Show Pods".to_owned(), &pods.can));
     }
+    if let Some(record) = &a.record {
+        entries.push(entry(record.label().to_owned(), &record.can));
+    }
     if let Some(can) = forward_in_menu(a) {
         entries.push(entry(registry::label::<ForwardPort>().to_owned(), &can));
     }
@@ -1501,6 +1595,7 @@ pub(in crate::ui) mod tests {
             forward: None,
             forward_protected: false,
             show_pods: None,
+            record: None,
             cron_logs: None,
             copy_name: super::CopyRowName { name: "app".into() },
         }

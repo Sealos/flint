@@ -16,6 +16,7 @@ use std::sync::Arc;
 use flint_core::alerts::AlertEvent;
 use flint_core::display::middle_truncate;
 use flint_core::problems::ProblemSeverity;
+use gpui_kit::base::actions::{Confirm, SelectLeft, SelectRight};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
 use jiff::Timestamp;
@@ -289,6 +290,158 @@ pub(super) fn heading(new: usize, all: usize) -> String {
     format!("Alerts: {new} new of {all}")
 }
 
+/// Which level of the Alerts menu a registered [`PopupMenu`] is, which decides how Left and Right
+/// Arrow behave on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuKind {
+    /// The top-level Alerts menu: no parent, mixes regular items with submenus.
+    Root,
+    /// A cluster or "All N alerts" submenu: every clickable item is a submenu.
+    Branch,
+    /// An alert's action menu (or Pending Pods): has no submenus.
+    Leaf,
+}
+
+struct RegisteredMenu {
+    focus: WeakFocusHandle,
+    parent: Option<WeakFocusHandle>,
+    kind: MenuKind,
+}
+
+/// The open Alerts menus whose Left/Right Arrow navigation is kept consistent across opposite-side
+/// submenu layouts (each handle dies with its menu).
+#[derive(Default)]
+struct InboxMenus(Vec<RegisteredMenu>);
+
+impl Global for InboxMenus {}
+
+/// Registers `menu` so Right Arrow enters and Left Arrow leaves every level of the Alerts menu
+/// whichever side each submenu opens on.
+///
+/// In `gpui-component` 0.12, `PopupMenu::select_left` and `select_right` choose enter vs. leave
+/// from the menu's own `submenu_anchor` and its parent's side independently. When the root menu
+/// is anchored top right, a cluster submenu opens to the left while an alert submenu opens to the
+/// right; Right Arrow in the cluster submenu then focuses the alert actions and at once hands
+/// focus back to the root menu (`parent_side().is_right()`).
+fn register_menu(
+    menu: &PopupMenu,
+    parent: Option<WeakFocusHandle>,
+    kind: MenuKind,
+    cx: &mut Context<PopupMenu>,
+) {
+    if !cx.has_global::<InboxMenus>() {
+        cx.set_global(InboxMenus::default());
+        cx.intercept_keystrokes(handle_arrow).detach();
+    }
+    let focus = menu.focus_handle(cx).downgrade();
+    let menus = cx.global_mut::<InboxMenus>();
+    menus.0.retain(|m| m.focus.upgrade().is_some());
+    menus.0.push(RegisteredMenu {
+        focus,
+        parent,
+        kind,
+    });
+}
+
+/// Registers a leaf submenu of the Alerts menu (such as Pending Pods) so Left Arrow leaves it and
+/// Right Arrow stays in it, whichever side it opened on.
+pub(super) fn register_leaf_submenu(
+    menu: &PopupMenu,
+    parent: WeakFocusHandle,
+    cx: &mut Context<PopupMenu>,
+) {
+    register_menu(menu, Some(parent), MenuKind::Leaf, cx);
+}
+
+fn handle_arrow(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
+    let key = &event.keystroke;
+    if !matches!(key.key.as_str(), "left" | "right") || key.modifiers.modified() {
+        return;
+    }
+    let found = {
+        if !cx.has_global::<InboxMenus>() {
+            return;
+        }
+        let menus = cx.global_mut::<InboxMenus>();
+        menus.0.retain(|m| m.focus.upgrade().is_some());
+        menus.0.iter().find_map(|m| {
+            let focus = m.focus.upgrade()?;
+            focus.is_focused(window).then(|| {
+                (
+                    focus,
+                    m.parent.as_ref().and_then(WeakFocusHandle::upgrade),
+                    m.kind,
+                )
+            })
+        })
+    };
+    let Some((focus, parent, kind)) = found else {
+        return;
+    };
+
+    let enter = key.key == "right";
+    match (kind, enter) {
+        (MenuKind::Root, true) => {
+            // Try both sides so entering a submenu works whether it opened right or left,
+            // without ever activating a regular item in the root menu.
+            focus.dispatch_action(&SelectRight, window, cx);
+            if focus.is_focused(window) {
+                focus.dispatch_action(&SelectLeft, window, cx);
+            }
+        }
+        (MenuKind::Root, false) | (MenuKind::Leaf, true) => {}
+        (MenuKind::Branch, true) => {
+            // Every clickable entry in a branch menu is a submenu, and Confirm enters it
+            // unconditionally without consulting `submenu_anchor` or `parent_side`.
+            focus.dispatch_action(&Confirm { secondary: false }, window, cx);
+        }
+        (MenuKind::Branch, false) => {
+            focus.dispatch_action(&SelectLeft, window, cx);
+            if parent.as_ref().is_some_and(|p| !p.is_focused(window)) {
+                let stayed_here = focus.is_focused(window);
+                focus.dispatch_action(&SelectRight, window, cx);
+                if stayed_here {
+                    // Opposite-side branch: `SelectRight` focused the open child before returning
+                    // to `parent`, leaving the child's first item selected. Clear any rendered
+                    // leaf child and keep focus on `parent`.
+                    let leaf_children: Vec<FocusHandle> = cx
+                        .try_global::<InboxMenus>()
+                        .map(|menus| {
+                            menus
+                                .0
+                                .iter()
+                                .filter(|m| m.kind == MenuKind::Leaf)
+                                .filter(|m| {
+                                    m.parent
+                                        .as_ref()
+                                        .and_then(WeakFocusHandle::upgrade)
+                                        .is_some_and(|p| p == focus)
+                                })
+                                .filter_map(|m| m.focus.upgrade())
+                                .filter(|h| h.is_rendered(window))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for child in leaf_children {
+                        child.dispatch_action(&SelectLeft, window, cx);
+                    }
+                    if let Some(parent) = &parent {
+                        parent.focus(window, cx);
+                    }
+                }
+            }
+        }
+        (MenuKind::Leaf, false) => {
+            focus.dispatch_action(&SelectLeft, window, cx);
+            if focus.is_focused(window) {
+                focus.dispatch_action(&SelectRight, window, cx);
+            }
+        }
+    }
+    // Stop after dispatching actions: dispatching an action resets GPUI's propagation flag.
+    cx.stop_propagation();
+}
+
 /// Adds a submenu per cluster in `groups` to `menu`. Every submenu stays inside the window, as
 /// the menu does, and scrolls when it is taller.
 pub(super) fn add_groups(
@@ -297,11 +450,16 @@ pub(super) fn add_groups(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
+    register_menu(&menu, None, MenuKind::Root, cx);
+    let root = menu.focus_handle(cx).downgrade();
     let most = menu_fit::submenu_chars(window);
     for group in groups {
         let group = Rc::new(group);
+        let root = root.clone();
         menu = menu.submenu(group.title(most), window, cx, move |sub, window, cx| {
-            cluster_menu(menu_fit::fit_menu(sub, window), &group, window, cx)
+            let sub = menu_fit::fit_menu(sub, window);
+            register_menu(&sub, Some(root.clone()), MenuKind::Branch, cx);
+            cluster_menu(sub, &group, window, cx)
         });
     }
     menu
@@ -314,11 +472,12 @@ fn cluster_menu(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
+    let cluster = menu.focus_handle(cx).downgrade();
     let shown = group.shown();
     if shown.is_empty() {
         menu = menu.label("Nothing open");
     }
-    menu = add_by_level(menu, shown.into_iter(), window, cx);
+    menu = add_by_level(menu, &cluster, shown.into_iter(), window, cx);
     if group.has_more() {
         let all = Rc::clone(group);
         menu = menu.separator().submenu(
@@ -326,7 +485,10 @@ fn cluster_menu(
             window,
             cx,
             move |sub, window, cx| {
-                add_by_level(menu_fit::fit_menu(sub, window), all.rows.iter(), window, cx)
+                let sub = menu_fit::fit_menu(sub, window);
+                let all_focus = sub.focus_handle(cx).downgrade();
+                register_menu(&sub, Some(cluster.clone()), MenuKind::Branch, cx);
+                add_by_level(sub, &all_focus, all.rows.iter(), window, cx)
             },
         );
     }
@@ -336,6 +498,7 @@ fn cluster_menu(
 /// Adds `rows`, under a heading per level, most urgent first and newest first within a level.
 fn add_by_level<'a>(
     mut menu: PopupMenu,
+    parent: &WeakFocusHandle,
     rows: impl Iterator<Item = &'a Row>,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
@@ -349,9 +512,12 @@ fn add_by_level<'a>(
             menu = menu.label(row.level.heading());
         }
         let row = row.clone();
+        let parent = parent.clone();
         let label = menu_fit::shorten(&row.label(), menu_fit::submenu_chars(window));
-        menu = menu.submenu(label, window, cx, move |sub, window, _| {
-            alert_menu(menu_fit::fit_menu(sub, window), &row)
+        menu = menu.submenu(label, window, cx, move |sub, window, cx| {
+            let sub = alert_menu(menu_fit::fit_menu(sub, window), &row);
+            register_menu(&sub, Some(parent.clone()), MenuKind::Leaf, cx);
+            sub
         });
     }
     menu

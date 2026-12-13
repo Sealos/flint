@@ -543,6 +543,10 @@ pub(crate) enum Request {
     /// Start recording a target ([`crate::CoreHandle::start_recording`]).
     StartRecording {
         cluster: ClusterId,
+        /// The server the caller read `target` from: another server refuses the start.
+        server: String,
+        /// The definition the caller read `target` under, when it knows it.
+        definition: Option<u64>,
         namespace: String,
         target: crate::recordings::RecordingTarget,
         reply: oneshot::Sender<Result<crate::recordings::RecordingId, String>>,
@@ -551,6 +555,17 @@ pub(crate) enum Request {
     StopRecording {
         id: crate::recordings::RecordingId,
         reply: oneshot::Sender<bool>,
+    },
+    /// Star or unstar a recording ([`crate::CoreHandle::star_recording`]).
+    StarRecording {
+        id: crate::recordings::RecordingId,
+        starred: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Delete a recording that is not running ([`crate::CoreHandle::delete_recording`]).
+    DeleteRecording {
+        id: crate::recordings::RecordingId,
+        reply: oneshot::Sender<Result<(), String>>,
     },
     /// Read a recording back ([`crate::CoreHandle::read_recording`]): from, to, and the most
     /// rows of each kind.
@@ -1237,6 +1252,17 @@ impl CoreHandle {
         self.telemetry.updates()
     }
 
+    /// Has `cluster`'s feed poll `need` while the result lives: Warning events and claims, or pod
+    /// usage, which a feed reads only while someone does. A feed that starts later polls it too.
+    /// Starts no feed and connects nothing. Never blocks.
+    pub fn want_side_reads(
+        &self,
+        cluster: &str,
+        need: crate::telemetry::SideNeed,
+    ) -> crate::telemetry::SideInterest {
+        self.telemetry.want_side_reads(cluster, need)
+    }
+
     /// Opens a live list of `kind` on `cluster`. While the subscription lives, the kind is
     /// watched whenever the cluster is active, in both watch modes. The first
     /// [`Subscription::changed`] resolves at once, or, for a kind watched with nobody reading it,
@@ -1322,9 +1348,10 @@ impl CoreHandle {
 
     /// Marks the overview of the slot `generation` of `cluster` as showing until the result is
     /// dropped. The cluster's feed runs whether or not one is showing, in either watch mode
-    /// (#715). Reads only. A handle bound to a member starts nothing. Never blocks. The core
-    /// compares the generation as it registers, so a context re-pointed meanwhile registers
-    /// nothing, and [`OverviewInterest::telemetry`] never reads the feed of a later slot.
+    /// (#715). Once the core accepts the generation, and until the slot is replaced, the feed
+    /// also polls the cluster's Warning events and claims on the connection it already has. Reads
+    /// only. A handle bound to a member starts nothing. Never blocks. The core compares the generation as it registers, so a context re-pointed
+    /// meanwhile registers nothing, and [`OverviewInterest::telemetry`] never reads the feed of a later slot.
     pub fn open_overview_on(&self, cluster: &str, generation: u64) -> OverviewInterest {
         let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
         let (live, seen) = watch::channel(false);
@@ -2007,16 +2034,21 @@ impl CoreHandle {
     /// pods' events and its pods' usage, kept in `recordings.sqlite` until retention removes them.
     /// Recording reads only, through the cluster's existing connection, and is turned on for
     /// that exact connection. Answers with the recording, the running one if `target` is
-    /// recorded already.
+    /// recorded already. `server` (and `definition`, when given) is what the caller read
+    /// `target` from: a context that has moved since is refused, never recorded on its new server.
     pub fn start_recording(
         &self,
         cluster: &str,
+        server: &str,
+        definition: Option<u64>,
         namespace: &str,
         target: crate::recordings::RecordingTarget,
     ) -> impl Future<Output = Result<crate::recordings::RecordingId, String>> + Send + 'static {
         let (reply, answer) = oneshot::channel();
         let sent = self.requests.push(Request::StartRecording {
             cluster: cluster.to_owned(),
+            server: server.to_owned(),
+            definition,
             namespace: namespace.to_owned(),
             target,
             reply,
@@ -2040,6 +2072,41 @@ impl CoreHandle {
             .push(Request::StopRecording { id, reply })
             .is_ok();
         async move { sent && answer.await.unwrap_or(false) }
+    }
+
+    /// Stars recording `id`, so retention keeps it until it is deleted, or unstars it. Touches
+    /// only the local store, never a cluster.
+    pub fn star_recording(
+        &self,
+        id: crate::recordings::RecordingId,
+        starred: bool,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let (reply, answer) = oneshot::channel();
+        let sent = self
+            .requests
+            .push(Request::StarRecording { id, starred, reply });
+        async move {
+            sent.map_err(|_| "the core is not running".to_owned())?;
+            answer
+                .await
+                .map_err(|_| "the core stopped before answering".to_owned())?
+        }
+    }
+
+    /// Deletes recording `id` and everything it holds from the local store. Refused while it
+    /// is running: stop it first. Touches only the local store, never a cluster.
+    pub fn delete_recording(
+        &self,
+        id: crate::recordings::RecordingId,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let (reply, answer) = oneshot::channel();
+        let sent = self.requests.push(Request::DeleteRecording { id, reply });
+        async move {
+            sent.map_err(|_| "the core is not running".to_owned())?;
+            answer
+                .await
+                .map_err(|_| "the core stopped before answering".to_owned())?
+        }
     }
 
     /// Asks `recordings.sqlite` `query`, reading only: no cluster is asked, and a store another
@@ -2264,6 +2331,28 @@ impl CoreHandle {
         pin: &HelmPin,
         query: HelmQuery,
     ) -> impl Future<Output = Result<HelmOutput, HelmError>> + Send + 'static {
+        self.helm_read_limited(cluster, pin, query, crate::helm::READ_TIMEOUT)
+    }
+
+    /// [`Self::helm_read`] with `limit` in place of its time limit, so a test can run out of it.
+    #[cfg(feature = "test-support")]
+    pub fn helm_read_within(
+        &self,
+        cluster: &str,
+        pin: &HelmPin,
+        query: HelmQuery,
+        limit: Duration,
+    ) -> impl Future<Output = Result<HelmOutput, HelmError>> + Send + 'static {
+        self.helm_read_limited(cluster, pin, query, limit)
+    }
+
+    fn helm_read_limited(
+        &self,
+        cluster: &str,
+        pin: &HelmPin,
+        query: HelmQuery,
+        limit: Duration,
+    ) -> impl Future<Output = Result<HelmOutput, HelmError>> + Send + 'static {
         let client = self.helm_client(cluster, pin.clone());
         let after = self.clone();
         let cluster = cluster.to_owned();
@@ -2271,7 +2360,7 @@ impl CoreHandle {
         let run = spawn_aborting(&self.runtime, async move {
             let client = client.await?;
             let output = tokio::select! {
-                output = crate::helm::run(&client, &query) => output?,
+                output = crate::helm::run(&client, &query, limit) => output?,
                 refused = after.helm_refused(&cluster, &pin) => return Err(refused),
             };
             after.helm_client(&cluster, pin).await?;

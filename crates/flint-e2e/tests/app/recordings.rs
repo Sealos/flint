@@ -1,0 +1,193 @@
+//! Recordings (ADR-0018) in the app: Record and Stop Recording on a workload or pod, from its
+//! row's menu, the detail pane, the palette and a Home problem row (UP-110), and Stop, Star and
+//! Delete on the Recordings screen (UP-112). Against the fake API server: recording reads only.
+
+use anyhow::{Context as _, Result};
+use flint_e2e::app::{App, AppOptions};
+use flint_e2e::backend::TestCluster;
+use flint_e2e::fake_api::{FakePod, Options};
+use serde_json::{Value, json};
+
+use crate::support::*;
+
+/// Shows the row `name` of the open list in the detail pane, once fetched.
+fn show(app: &App, name: &str) -> Result<()> {
+    app.wait_for("/list/rows", Any(json!({ "name": name })))?;
+    app.select_row(Some("demo"), name)?;
+    app.wait_for("/detail/name", Equals(name.into()))?;
+    app.wait_for("/detail/fetch", Equals("loaded".into()))?;
+    Ok(())
+}
+
+/// The id of the list's row `name`.
+fn row_id(app: &App, name: &str) -> Result<String> {
+    let state = app.state()?;
+    state["list"]["rows"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["name"] == name))
+        .and_then(|r| r["id"].as_str())
+        .map(str::to_owned)
+        .with_context(|| format!("no row {name}"))
+}
+
+/// Opens the Recordings screen and waits until it lists `target` on the cluster.
+fn listed(app: &App, target: &str, more: Value) -> Result<Value> {
+    app.dispatch("recordings::ShowRecordings", Value::Null)?;
+    let mut entry = json!({ "target": target });
+    if let (Some(entry), Some(more)) = (entry.as_object_mut(), more.as_object()) {
+        entry.extend(more.clone());
+    }
+    Ok(app.wait_for("/main/listed", Any(entry))?)
+}
+
+/// The id of the recording of `target` the screen lists.
+fn recording_id(state: &Value, target: &str) -> Result<i64> {
+    state["main"]["listed"]
+        .as_array()
+        .and_then(|listed| listed.iter().find(|r| r["target"] == target))
+        .and_then(|r| r["id"].as_i64())
+        .with_context(|| format!("no recording of {target}"))
+}
+
+// covers UP-110, UP-112: Record on a Deployment row's menu starts a recording, which the menu
+// then offers to stop; Stop Recording ends it, and the Recordings screen lists it ended. There,
+// Star keeps it and Delete removes it after asking.
+#[test]
+#[ignore = "app e2e: needs a GUI session (see docs/TESTING.md)"]
+fn up_110_record_a_workload_from_its_row_menu() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    connect(&app, &cluster.context)?;
+    app.dispatch("workspace::SetNamespaces", json!({"namespaces": ["demo"]}))?;
+    open_live(&app, "deployments.apps", 1)?;
+    show(&app, "web")?;
+    app.wait_for("/detail/record", Equals("record".into()))?;
+
+    app.right_click(&row_id(&app, "web")?)?;
+    choose_menu_entry(&app, "Record")?;
+    app.wait_for(
+        "/banners",
+        Any(json!({"id": "recording-note", "text": "Recording Deployment web in demo"})),
+    )?;
+    app.wait_for("/detail/record", Equals("stop".into()))?;
+    app.screenshot("up110-recording")?;
+
+    app.right_click(&row_id(&app, "web")?)?;
+    choose_menu_entry(&app, "Stop Recording")?;
+    app.wait_for("/detail/record", Equals("record".into()))?;
+
+    let state = listed(
+        &app,
+        "Deployment web",
+        json!({"context": cluster.context, "namespace": "demo", "running": false}),
+    )?;
+    let id = recording_id(&state, "Deployment web")?;
+    app.dispatch("recordings::OpenRecording", json!({ "id": id }))?;
+    app.wait_for("/main/selected", Equals(id.into()))?;
+    app.dispatch("recordings::StarSelectedRecording", Value::Null)?;
+    app.wait_for("/main/listed", Any(json!({"id": id, "starred": true})))?;
+    app.screenshot("up112-recording-starred")?;
+
+    app.click("recording-delete")?;
+    app.wait_for("/dialog/title", Exists(true))?;
+    app.dispatch("ui::Confirm", Value::Null)?;
+    app.wait_for("/main/listed", Equals(json!([])))?;
+    app.wait_for("/main/recording", Equals(Value::Null))?;
+    app.quit()?;
+    Ok(())
+}
+
+// covers UP-110: the detail pane's Record, and Record Selected Object in the palette, record
+// a pod; the pane then offers Stop Recording, which ends it.
+#[test]
+#[ignore = "app e2e: needs a GUI session (see docs/TESTING.md)"]
+fn up_110_record_a_pod_from_the_detail_pane_and_the_palette() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    connect(&app, &cluster.context)?;
+    app.dispatch("workspace::SetNamespaces", json!({"namespaces": ["demo"]}))?;
+    let state = open_live(&app, "pods", 1)?;
+    let pod = row_names(&state).into_iter().next().context("a pod")?;
+    show(&app, &pod)?;
+
+    // The palette's Record Selected Object.
+    app.wait_for("/detail/record", Equals("record".into()))?;
+    app.dispatch("recordings::RecordSelected", Value::Null)?;
+    app.wait_for("/detail/record", Equals("stop".into()))?;
+    // The pane's Stop Recording.
+    app.click("detail-record")?;
+    app.wait_for("/detail/record", Equals("record".into()))?;
+    // The pane's Record.
+    app.click("detail-record")?;
+    app.wait_for("/detail/record", Equals("stop".into()))?;
+
+    let target = format!("Pod {pod}");
+    let state = listed(&app, &target, json!({"running": true}))?;
+    let id = recording_id(&state, &target)?;
+    // Stop on the Recordings screen.
+    app.dispatch("recordings::OpenRecording", json!({ "id": id }))?;
+    app.wait_for("/main/selected", Equals(id.into()))?;
+    app.click("recording-stop")?;
+    app.wait_for("/main/listed", Any(json!({"id": id, "running": false})))?;
+    app.quit()?;
+    Ok(())
+}
+
+// covers UP-110: a crash-looping pod on Home, on a cluster kept watching but not open, offers
+// Record, which records it through the kept connection.
+#[test]
+#[ignore = "app e2e: needs a GUI session (see docs/TESTING.md)"]
+fn up_110_record_a_problem_from_home() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let settings = format!(
+        "[[watched_clusters]]\ncontext = \"{}\"\nserver = \"{}\"\n",
+        cluster.context,
+        fake.url()
+    );
+    let app = App::launch(
+        AppOptions::new(&cluster.kubeconfig)
+            .settings(&settings)
+            .kept_watching(&cluster.context),
+    )?;
+    connect(&app, &cluster.context)?;
+    app.dispatch(
+        "workspace::DisconnectCluster",
+        json!({"cluster": cluster.context}),
+    )?;
+    app.wait_for("/active_cluster", Equals(Value::Null))?;
+    app.dispatch("workspace::OpenHome", Value::Null)?;
+    app.wait_for(
+        "/main/watched",
+        Any(json!({"cluster": cluster.context, "status": "watching"})),
+    )?;
+    fake.add_pod(
+        FakePod::new("demo", "crashing", &["app"])
+            .restarted("app")
+            .restarted("app")
+            .restarted("app")
+            .restarted("app")
+            .waiting("app", "CrashLoopBackOff"),
+    );
+    let state = app.wait_for(
+        "/main/problems/rows",
+        Any(json!({"object": "Pod demo/crashing (app)", "recordable": true})),
+    )?;
+    let row = state["main"]["problems"]["rows"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["object"] == "Pod demo/crashing (app)")
+        })
+        .and_then(|row| row["id"].as_str())
+        .context("the problem's row")?
+        .to_owned();
+    app.click(&format!("{row}-record"))?;
+    app.wait_for(
+        "/banners",
+        Any(json!({"id": "recording-note", "text": "Recording Pod crashing in demo"})),
+    )?;
+    listed(&app, "Pod crashing", json!({"running": true}))?;
+    app.quit()?;
+    Ok(())
+}

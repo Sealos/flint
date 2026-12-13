@@ -5,7 +5,7 @@ use flint_core::recordings::{
     Contents, EventKind, MAX_READ_ROWS, RecordingId, RecordingSummary, RecordingTarget,
     StoredEvent, StoredLine, UsageSlot,
 };
-use gpui_kit::test::TestAppContextExt as _;
+use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use serde_json::json;
 
@@ -37,6 +37,7 @@ fn summary(
         starred: false,
         paused: false,
         bytes: 0,
+        server: None,
     }
 }
 
@@ -472,4 +473,139 @@ async fn a_closed_recordings_screen_releases_what_it_made(cx: &mut TestAppContex
     weak.assert_released();
     workspace.assert_released();
     cx.update(|cx| cx.assert_no_new_leaks(&snapshot));
+}
+
+// covers UP-110: workloads and pods are recorded as their kind; other kinds cannot be.
+#[test]
+fn workloads_and_pods_record_as_their_kind() {
+    use super::detail::Subject;
+    use super::workspace::recording::{recorded_kind, target_of};
+
+    assert_eq!(
+        target_of("Deployment", "web"),
+        Some(RecordingTarget::Workload {
+            kind: "Deployment".into(),
+            name: "web".into()
+        })
+    );
+    assert_eq!(
+        target_of("Pod", "web-1"),
+        Some(RecordingTarget::Pod {
+            name: "web-1".into()
+        })
+    );
+    for kind in ["StatefulSet", "DaemonSet", "Job"] {
+        assert!(target_of(kind, "x").is_some(), "{kind}");
+    }
+    assert_eq!(target_of("ConfigMap", "x"), None);
+    assert_eq!(target_of("deployments", "x"), None, "a kind, not a plural");
+    assert_eq!(recorded_kind(Subject::Pod), Some("Pod"));
+    assert_eq!(recorded_kind(Subject::Other), None);
+}
+
+// covers UP-112: a running recording offers Stop and cannot be deleted; an ended one offers
+// Delete, which asks first; Enter keeps it, and confirming deletes it from the store.
+#[gpui_kit::test]
+async fn deleting_a_recording_asks_first_and_a_running_one_is_stopped_first(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+
+    view.update(cx, |view, cx| view.open(RecordingId(3), cx));
+    cx.run_until_parked();
+    assert!(t.find(cx, "recording-stop").is_some(), "it runs");
+    assert!(
+        t.dispatch(cx, "recordings::DeleteSelectedRecording", json!({}))
+            .is_err(),
+        "a running recording is stopped before it is deleted"
+    );
+    assert!(
+        t.dispatch(cx, "recordings::StopSelectedRecording", json!({}))
+            .is_ok()
+    );
+
+    view.update(cx, |view, cx| view.open(RecordingId(1), cx));
+    cx.run_until_parked();
+    assert!(t.find(cx, "recording-stop").is_none(), "it has ended");
+    assert_eq!(t.label(cx, "recording-star").as_deref(), Some("Star"));
+    let shown = |cx: &mut TestAppContext| {
+        cx.update_window(t.window, |_, window, cx| super::confirm::shown(window, cx))
+            .unwrap()
+    };
+    t.dispatch(cx, "recordings::DeleteSelectedRecording", json!({}))
+        .unwrap();
+    let dialog = shown(cx).expect("Delete asks first");
+    assert_eq!(dialog.title, "Delete the recording of Deployment web?");
+    assert_eq!(
+        dialog.text,
+        "Its logs, events and usage in shop on prod are removed from this computer. This can't \
+         be undone."
+    );
+    assert_eq!(
+        (dialog.ok.as_str(), dialog.default_cancel),
+        ("Delete", true)
+    );
+    t.press(cx, "enter");
+    assert!(shown(cx).is_none(), "Enter cancels");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.opened_id()),
+        Some(RecordingId(1))
+    );
+
+    t.dispatch(cx, "recordings::DeleteSelectedRecording", json!({}))
+        .unwrap();
+    t.dispatch(cx, "ui::Confirm", json!(null)).unwrap();
+    let screen = view.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let view = screen.read(cx);
+        view.opened_id().is_none()
+            && matches!(view.recordings(), Load::Ready(listed) if listed.is_empty())
+    })
+    .await;
+    assert!(t.find(cx, "recordings-failed").is_none());
+}
+
+// covers UP-112: Star asks the store, and a failure says why instead of passing unseen.
+#[gpui_kit::test]
+async fn a_failed_star_says_why(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+    view.update(cx, |view, cx| view.open(RecordingId(1), cx));
+    cx.run_until_parked();
+
+    // The store holds no recording 1: starring it fails.
+    t.dispatch(cx, "recordings::StarSelectedRecording", json!({}))
+        .unwrap();
+    let window = t.window;
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("recordings-failed").is_some()
+    })
+    .await;
+    let why = t.label(cx, "recordings-failed").unwrap();
+    assert!(
+        why.starts_with("The recording could not be starred"),
+        "{why}"
+    );
+}
+
+// covers UP-110: the empty screen says how to record, and offers Home's problems and the
+// automatic recording settings.
+#[gpui_kit::test]
+async fn the_empty_screen_says_how_to_record(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let _view = open_screen(cx, &t).await;
+    let text = t.label(cx, "recordings-empty").unwrap();
+    assert!(text.contains("choose Record"), "{text}");
+    assert!(t.find(cx, "recordings-empty-settings").is_some());
+    t.click(cx, "recordings-empty-home");
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, _| ws.recordings_view())
+            .is_none(),
+        "Home replaces the screen"
+    );
 }

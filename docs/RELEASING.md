@@ -136,7 +136,7 @@ is selected.
 - [ ] **The command-line binary works.** `/Applications/Flint.app/Contents/MacOS/flint --version` prints
   `flint X.Y.Z`.
 - [ ] Clean up: delete `/Applications/Flint.app`, `~/Library/Application Support/Flint/` (written by the launch from
-  Finder), `$scratch`, and the VM or user account if it was made for this. Do the next section first if you run it.
+  Finder), `$scratch`, and the VM or user account if it was made for this. Do sections 3 and 4 first if you run them.
 
 Record on the release PR: macOS version and chip for each run, the first-launch path used, and any warning text that
 differed from the README. If the steps no longer match what macOS shows, fix the README's
@@ -155,7 +155,21 @@ use for testing is at hand, and always when a release changes how Flint reads `P
   use `~/.kube/config`.
 - [ ] Open Flint from Finder or the Dock, select the cluster, and check that it connects.
 
-## 4. README and website
+## 4. Desktop notifications (UP-124)
+
+The tests stand in for macOS: they check what Flint decides and reports, never that macOS asks for permission or shows
+a notification, which needs the signed `Flint.app`. Check both by hand on the clean Mac after section 2.
+
+- [ ] Before Flint was ever allowed to notify (a clean Mac, or its entry removed in System Settings > Notifications),
+  keep a reachable test cluster watching. macOS asks once whether Flint may send notifications. Allow it, and
+  Settings > Alerts shows permission granted.
+- [ ] **Send test notification** in Settings > Alerts shows a notification, and Settings reports it delivered.
+- [ ] Select another cluster, then give the watched cluster a new problem (for example a pod that crash-loops). One
+  notification names the watched cluster, and clicking it switches Flint to that cluster and no other.
+- [ ] Turn Flint off in System Settings > Notifications and send a test notification again. Settings > Alerts says the
+  system refused it, and does not claim it was delivered.
+
+## 5. README and website
 
 - [ ] Compare the published release and its `CHANGELOG.md` entry with the [README overview](../README.md#what-else-it-does) and
   the [website roadmap](https://flintkube.dev/#roadmap) in [`site/index.html`](../site/index.html). Move shipped
@@ -164,6 +178,6 @@ use for testing is at hand, and always when a release changes how Flint reads `P
   Check that the site's install instructions match the published packages without naming a version and that the
   download link points to `/releases/latest`.
 
-## 5. After the checks
+## 6. After the checks
 
 The reviews and the refactor pass that follow every release are listed under [Releases](../README.md#releases).

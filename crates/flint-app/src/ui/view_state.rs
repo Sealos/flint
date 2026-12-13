@@ -150,6 +150,10 @@ pub(super) fn level_name(level: ThresholdLevel) -> &'static str {
 pub struct DashboardState {
     /// Retention or collection notes read from the drawn CPU and memory tiles.
     pub history_notes: Vec<String>,
+    /// Samples in the selected chart range, oldest first, with null for a missing poll.
+    /// CPU is in nanocores and memory in bytes. Both arrays are empty without usage tiles.
+    pub cpu_samples: Vec<Option<u64>>,
+    pub memory_samples: Vec<Option<u64>>,
     /// The visible CPU and memory tiles' threshold levels, when drawn.
     pub cpu_level: Option<&'static str>,
     pub memory_level: Option<&'static str>,
@@ -440,6 +444,8 @@ pub struct CrossClusterProblemState {
     pub reason: Option<&'static str>,
     pub age: String,
     pub count: usize,
+    /// The row offers Record.
+    pub recordable: bool,
 }
 
 /// One member's card.
@@ -455,6 +461,8 @@ pub struct SetCardState {
     pub note: Option<String>,
     /// `healthy`, `warning` or `unknown`, from the member's counts, CPU and memory.
     pub level: &'static str,
+    /// `critical`, `warning` or `plain`: how its border is drawn, as Home's saved-set cards are.
+    pub tone: &'static str,
     /// One per problem category, as the card's counts show them.
     pub counts: Vec<SetCountState>,
 }
@@ -722,7 +730,23 @@ pub enum Main {
     Recordings {
         /// The recording open as a timeline, if any.
         recording: Option<i64>,
+        /// The recordings listed, newest first, once read.
+        listed: Vec<RecordingState>,
+        /// The recording the screen's actions act on.
+        selected: Option<i64>,
     },
+}
+
+/// One recording on the Recordings screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecordingState {
+    pub id: i64,
+    pub context: String,
+    pub namespace: String,
+    /// "Deployment web", "Pod web-1".
+    pub target: String,
+    pub running: bool,
+    pub starred: bool,
 }
 
 /// One saved cluster set on the home screen.
@@ -924,6 +948,9 @@ pub struct DetailState {
     /// For pods and workloads: Logs, Previous Logs and Shell, and whether each can run now
     /// (what the row menu shows, disabled entries with their reason).
     pub actions: Vec<ActionAvailability>,
+    /// What the Record button offers (`record`, `starting` or `stop`); null for an object that
+    /// cannot be recorded.
+    pub record: Option<&'static str>,
     /// The YAML edit's step (`editing`, `reviewing`, `reviewed`, `applying`, `conflict`), or
     /// null with no edit under way. Never its text.
     pub edit: Option<&'static str>,

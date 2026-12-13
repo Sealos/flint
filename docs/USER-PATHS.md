@@ -804,7 +804,9 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 - **Then** under a totals strip, the ranked problem list comes first, then a card per member with its colour tag,
   problem counts and usage sparklines, ranked by worst severity and then number of problems. Home lists the saved
   sets, ranked the same way by what its cards of the members kept watching show; a member without such a card counts
-  as not fully checked, never as healthy, and a set's name opens it. Clicking a count opens the combined list filtered to it. The set bar shows each member's
+  as not fully checked, never as healthy, and a set's name opens it. Every card, a member's in the set dashboard, a
+  cluster's on Home and a saved set's on Home, has a red border for a critical problem and an amber one for a warning
+  (or a CPU or memory threshold reached). Clicking a count opens the combined list filtered to it. The set bar shows each member's
   watch state, and for a watched member its background sign-in and alert state ("watching · alerts on"); a member
   that changed since the set opened shows that instead. Watch Set saves Keep Watching (UP-123) on for every member
   it can, each with its own entry and at the exact definition and route the set opened it on: a member whose
@@ -1426,8 +1428,13 @@ Deferred until cluster sets are scheduled (#199).
   only to the chosen ones. Protected, paused and disconnected members are left out as above. The run goes one member
   at a time; a failed write, or a rollout that fails or times out, stops the whole run. Apply YAML waits for each
   member's rollout before the next; delete does not wait. The confirmation shows the first 40 lines of each member's
-  dry-run diff and says how many more there are; View Full Diff opens that member's whole diff.
-- Tests: unit, e2e (`flint-e2e/tests/fleet_actions.rs`), ui (`workspace_sets_tests.rs`).
+  dry-run diff and says how many more there are; View Full Diff opens that member's whole diff. A delete's target
+  list and confirmation say, under each member, what it takes with it there (what a Namespace holds, the custom
+  resources of a definition, a claim's volume), read live from that member as a delete on one cluster reads it, and
+  which counts could not be read there and why. The target list and the confirmation hold only while the members
+  they would still write keep their connections: a member left out after its dry run, or unchecked, may reconnect
+  without closing them.
+- Tests: unit (`fleet_tests.rs`), e2e (`flint-e2e/tests/fleet_actions.rs`), ui (`workspace_sets_tests.rs`).
 
 ### UP-102 Keep a fleet run going and read its report later
 - **When** I close a fleet run's results while it is still going.
@@ -1445,31 +1452,47 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: unit (`fleet_tests.rs`, `closing_tests.rs`, core `fleet_tests.rs`), ui (`workspace_sets_tests.rs`).
 
 ### UP-103 Start a fleet action from Home's problem list
-- **When** Home's problem list shows a problem of the same Deployment, StatefulSet or DaemonSet on two to five
+- **When** Home's problem list shows a problem of the same Deployment, StatefulSet or DaemonSet on two or more
   clusters kept watching, and I choose Restart on N Clusters… or Scale on N Clusters… under "Same workload on
   several clusters".
 - **Then** the same review, server dry run, plan, confirmation and run as UP-100 follow, on those clusters, without
   opening a cluster set and without connecting anything: a cluster that is not connected (selected earlier in this
   session), is paused, protected, or no longer on the exact connection Home drew it on (the same URL under a
   changed definition or a replaced connection included, even before the window has caught up) is left out with why
-  and sent nothing. Each cluster is judged by its own checks, never by what an open cluster set says of its row.
-  Where a cluster's row showed the workload's uid, its review is bound to it: the same name deleted and created
-  again there is refused. The click is refused, and nothing is reviewed, if Home no longer shows that problem on
-  exactly those clusters, each on the connection and uid Home showed it with. Consent covers that one run; a failed
-  write or rollout stops it, and the run stops before its next cluster once any acting cluster's connection changes
-  (UP-102). Continue with the Remaining N plans the clusters not tried as they were admitted from Home, held to the
-  same connections and uids: one whose connection changed or was replaced since, even back at the same server, is
-  left out with why. While a fleet run goes in the window, Home's fleet actions are disabled, saying why.
-- Tests: unit (`cross_cluster_problems_tests.rs`, `fleet_home.rs`), ui (`workspace_sets_tests.rs`), e2e
-  (`flint-e2e/tests/fleet_actions.rs`).
+  and sent nothing. A cluster only watched in the background is not connected: its watching connection only reads,
+  so selecting it once connects it for writes. When none of the clusters can be changed, both buttons are disabled
+  and say why for each, and how to connect one. With the problem on more than five clusters, the button reads
+  Restart on Up to 5 of N Clusters… and first lists them all: those that can be changed are chosen up to five, the
+  others (a cluster still connecting included) say why not and can't be chosen, and it goes on only with two to
+  five chosen; the list scrolls when it is long. Each cluster is judged by
+  its own checks, never by what an open cluster set says of its row. Where a cluster's row showed the workload's
+  uid, its review is bound to it: the same name deleted and created again there is refused. The click is refused,
+  and nothing is reviewed, if Home no longer shows that problem on each of the clusters it acts on, each on the
+  connection and uid Home showed it with. Every dialog a Scale opens says scale, and a Restart's says restart.
+  Consent covers that one run; a failed write or rollout stops it, and the run stops before its next cluster once
+  any acting cluster's connection changes (UP-102). Continue with the Remaining N plans the clusters not tried as
+  they were admitted from Home, held to the same connections and uids: one whose connection changed or was replaced
+  since, even back at the same server, is left out with why. While a fleet run goes in the window, Home's fleet
+  actions are disabled, saying why.
+- Tests: unit (`cross_cluster_problems_tests.rs`, `fleet_home.rs`, `fleet_tests.rs`), ui (`workspace_sets_tests.rs`),
+  e2e (`flint-e2e/tests/fleet_actions.rs`).
 
 ## M8: Recordings (after 1.0)
 
 ### UP-110 Record a workload
 - **When** I choose Record on a Deployment, close its log tab and keep working, and its pods restart and get replaced.
 - **Then** the recording keeps every pod's logs, the workload's events and its pods' CPU and memory, with no gaps
-  across restarts, and it survives quitting and relaunching Flint.
-- Tests: unit (store, retention), e2e (fake API server with pod churn), cluster.
+  across restarts, and it survives quitting and relaunching Flint. Record is on a Deployment's, StatefulSet's,
+  DaemonSet's, Job's or Pod's row menu, its detail pane and Home's problem rows, and Record Selected Object is in
+  the palette; once recorded, the row menu and the pane offer Stop Recording instead. A start is bound to the
+  row's cluster as it was read (a cluster set's row, to the server it was admitted on), and refused, by the app
+  and again by the core, once that cluster points elsewhere; Stop Recording on such a row stops nothing. A Home row
+  grouping several pods under a Job or ReplicaSet records that owner. It records through the cluster's existing
+  connection, reading only. "Recording Deployment web in demo" shows for a moment after it starts.
+- Tests: unit (store, retention, `manager/recordings_tests.rs` star, delete and a moved start,
+  `ui/recordings_tests.rs`, `cross_cluster_problems_tests.rs` grouped owners), ui (`row_actions_tests.rs` menus,
+  `workspace_sets_tests.rs` a moved set row), e2e (fake API server with pod churn and a repoint before the screen
+  hears; app `tests/app/recordings.rs`: the row menu, the detail pane, the palette and Home), cluster.
 
 ### UP-111 Catch trouble I wasn't watching
 - **When** automatic recording is on for a cluster and a pod starts crash-looping.
@@ -1491,7 +1514,10 @@ Deferred until cluster sets are scheduled (#199).
   and the up and down arrows move through recordings and events, Return opens or jumps, and Esc goes back.
   Everything is read from this computer's store, so it works with every cluster offline, and browsing leaves another
   Flint's running recordings alone. Opening Recordings closes the cluster's list, detail and overview behind it
-  (asking first about an unapplied edit or an unsaved set); it gives way once another view opens.
+  (asking first about an unapplied edit or an unsaved set); it gives way once another view opens. The selected
+  recording (the one open, or the one the keys are on) has Stop while it runs, Star or Unstar, and Delete, which asks
+  first (Enter cancels) and is refused while it runs. With no recording yet, the screen says how to record one and
+  offers Home's problems and the automatic recording settings.
 - Tests: unit (`recordings_model`, `recordings/read.rs`, `manager/recordings_tests.rs`), ui
   (`ui/recordings_tests.rs`, leaks too), e2e (planned: open a seeded recording and click an event).
 

@@ -112,6 +112,7 @@ async fn home_with_a_row(cx: &mut TestAppContext, dir: &std::path::Path) -> Test
         vec![crate::ui::home::HomeRead {
             last_read: None,
             read: crate::ui::dashboard::cluster_card::ClusterRead {
+                definition: 0,
                 cluster: "kind-alpha".into(),
                 shown: "kind-alpha".into(),
                 tag: None,

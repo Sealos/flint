@@ -826,7 +826,7 @@ fn render_fleet(
                 )
                 .child(fleet_button(
                     format!("home-fleet-restart-{key}"),
-                    format!("Restart on {count} Clusters…"),
+                    HomeFleet::label("Restart", count),
                     &text,
                     &entry.restart,
                     focus,
@@ -834,7 +834,7 @@ fn render_fleet(
                 .when_some(entry.scale.as_ref(), |el, scale| {
                     el.child(fleet_button(
                         format!("home-fleet-scale-{key}"),
-                        format!("Scale on {count} Clusters…"),
+                        HomeFleet::label("Scale", count),
                         &text,
                         scale,
                         focus,
@@ -1208,6 +1208,7 @@ mod tests {
 
     fn read(cluster: &str, blocked: Option<String>) -> ClusterRead {
         ClusterRead {
+            definition: 0,
             cluster: cluster.to_owned(),
             shown: cluster.to_owned(),
             tag: None,

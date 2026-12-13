@@ -9,8 +9,8 @@ use jiff::Timestamp;
 use tokio::sync::watch;
 
 use super::{
-    Availability, CheckFailure, FailureCause, KeptCoverage, KeptDiscovery, RequestGate, SideReads,
-    Telemetry, TelemetrySnapshot,
+    Availability, CheckFailure, FailureCause, KeptCoverage, KeptDiscovery, RequestGate, SideDemand,
+    SideDemands, SideInterest, SideNeed, SideReads, Telemetry, TelemetrySnapshot,
 };
 use crate::cluster::{ClusterId, SafeErrorText};
 use crate::metrics_trend::TrendStore;
@@ -166,6 +166,8 @@ pub(crate) struct TelemetryBoard {
     version: watch::Sender<u64>,
     /// Shared by every feed of this core whose credential is a token file.
     token_file_requests: RequestGate,
+    /// Who reads each cluster's side reads, whether or not its feed runs.
+    demands: SideDemands,
 }
 
 impl Default for TelemetryBoard {
@@ -174,11 +176,22 @@ impl Default for TelemetryBoard {
             feeds: Arc::default(),
             version: watch::channel(0).0,
             token_file_requests: RequestGate::token_file_limit(),
+            demands: SideDemands::default(),
         }
     }
 }
 
 impl TelemetryBoard {
+    /// What a feed of `cluster` starts its side polls by.
+    pub(crate) fn side_demand(&self, cluster: &str) -> watch::Receiver<SideDemand> {
+        self.demands.follow(cluster)
+    }
+
+    /// Has `cluster`'s feed, now and later ones, poll `need` until the interest is dropped.
+    pub(crate) fn want_side_reads(&self, cluster: &str, need: SideNeed) -> SideInterest {
+        self.demands.want(cluster, need)
+    }
+
     /// The gate for a feed, by whether its client rereads a token file.
     pub(crate) fn request_gate(&self, reads_token_file: bool) -> RequestGate {
         if reads_token_file {

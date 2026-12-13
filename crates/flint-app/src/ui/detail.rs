@@ -38,11 +38,12 @@ use super::object::{
 };
 use super::registry::{
     self, ApplyYamlEdit, BackToYamlEdit, CancelYamlEdit, Close, EditYaml, OpenContainerLogs,
-    OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, Refresh, ReloadYamlEdit,
-    ReviewYamlEdit, ShowOverview, ShowYaml, ToggleAnnotations, ToggleLabels, ToggleManagedFields,
-    ToggleSecretValue, UnlockCluster,
+    OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, RecordSelected, Refresh,
+    ReloadYamlEdit, ReviewYamlEdit, ShowOverview, ShowYaml, StopSelectedRecording,
+    ToggleAnnotations, ToggleLabels, ToggleManagedFields, ToggleSecretValue, UnlockCluster,
 };
 use super::terminal_model::ShellRequest;
+use super::workspace::recording::RecordButton;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailTab {
@@ -229,6 +230,9 @@ pub struct DetailView {
     /// Why no session can open on the object's cluster (it is not connected), as the workspace
     /// says it (`Workspace::sessions_blocked`): Logs and Shell are disabled, saying so.
     sessions_blocked: Option<String>,
+    /// What the Record button offers, as the workspace says it; `None` for an object that
+    /// cannot be recorded.
+    record_button: Option<RecordButton>,
     /// The object's cluster is protected (ADR-0015), as the workspace says it: Shell is
     /// disabled, saying so, with Unlock beside it. Logs and browsing are not affected.
     protected: bool,
@@ -320,7 +324,12 @@ impl DetailView {
             Some(subject) => {
                 let (core, cluster) = (core.clone(), object.cluster.clone());
                 let mut updates = core.telemetry_updates();
+                // The feed polls pod usage only while something shows it.
+                let interest = subject
+                    .need()
+                    .map(|need| core.want_side_reads(&cluster, need));
                 cx.spawn(async move |this, cx| {
+                    let _interest = interest;
                     let mut last: Option<UsageSource> = None;
                     while updates.changed().await {
                         let telemetry = core.telemetry(&cluster);
@@ -382,6 +391,7 @@ impl DetailView {
             current_wanted: false,
             pending: None,
             sessions_blocked: None,
+            record_button: None,
             protected: false,
             cluster_label,
             row_cluster: None,
@@ -420,6 +430,18 @@ impl DetailView {
     ) {
         if self.sessions_blocked != why {
             self.sessions_blocked = why;
+            cx.notify();
+        }
+    }
+
+    /// Says what the Record button offers for the object (ADR-0018).
+    pub(in crate::ui) fn set_record_button(
+        &mut self,
+        button: Option<RecordButton>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.record_button != button {
+            self.record_button = button;
             cx.notify();
         }
     }
@@ -919,6 +941,7 @@ impl DetailView {
                     .when(self.fetching, |el| el.child(Spinner::new().xsmall()))
                     .children(self.render_logs_button())
                     .children(self.render_shell_button())
+                    .children(self.render_record_button())
                     .child(
                         Button::new("detail-refresh")
                             .accessibility_label("Fetch again")
@@ -1141,6 +1164,44 @@ impl DetailView {
                     .into_any_element(),
             ),
         }
+    }
+
+    /// Why Record is not offered now: the object was deleted (a recording by name would follow
+    /// whatever takes the name next), or the cluster can't run sessions.
+    fn record_refused(&self) -> Option<String> {
+        if self.gone {
+            return Some("It was deleted: a recording would follow whatever takes its name".into());
+        }
+        self.sessions_blocked.clone()
+    }
+
+    /// For pods and workloads: Record, or Stop Recording once it is recorded (ADR-0018). Reads
+    /// only, so a protected cluster can be recorded; one that is not connected cannot.
+    fn render_record_button(&self) -> Option<AnyElement> {
+        let button = Button::new("detail-record").xsmall().ghost();
+        Some(match self.record_button? {
+            RecordButton::Stop => button
+                .label("Stop Recording")
+                .tooltip("End this recording. What was recorded stays in Recordings.")
+                .on_click(registry::on_click(StopSelectedRecording))
+                .into_any_element(),
+            RecordButton::Starting => button.label("Starting…").disabled(true).into_any_element(),
+            RecordButton::Record => match self.record_refused() {
+                Some(why) => button
+                    .label("Record")
+                    .disabled(true)
+                    .tooltip(why.clone())
+                    .into_any_element(),
+                None => button
+                    .label("Record")
+                    .tooltip(
+                        "Keep this object's logs, events and usage on this computer while Flint \
+                         runs",
+                    )
+                    .on_click(registry::on_click(RecordSelected))
+                    .into_any_element(),
+            },
+        })
     }
 
     /// For pods and workloads: Shell (in a workload's first ready pod), with a container picker
