@@ -181,6 +181,11 @@ impl Workspace {
                 "give the namespace and the name",
             ));
         }
+        if self.detail_shows_gone(a, cx) {
+            return Err(ActionError::rejected::<RecordObject>(
+                "it was deleted: a recording would follow whatever takes its name",
+            ));
+        }
         let shown = self.cluster_names(cx).exact(&a.cluster);
         let Some(summary) = self.cluster_summary(&a.cluster, cx) else {
             return Err(ActionError::rejected::<RecordObject>(format!(
@@ -198,6 +203,11 @@ impl Workspace {
                 "{shown} has changed since this row was read"
             )));
         }
+        if a.definition == 0 {
+            return Err(ActionError::rejected::<RecordObject>(format!(
+                "{shown} is not on the connection this was read on"
+            )));
+        }
         // Whether it is connected is the core's to say: a cluster kept watching records
         // through its kept connection while another cluster is open.
         Ok(RecordedAt {
@@ -208,11 +218,29 @@ impl Workspace {
         })
     }
 
+    /// Whether the detail pane shows what `a` names, marked deleted.
+    fn detail_shows_gone(&self, a: &RecordObject, cx: &App) -> bool {
+        self.detail.as_ref().is_some_and(|detail| {
+            let detail = detail.read(cx);
+            let object = detail.object();
+            detail.is_gone()
+                && object.cluster == a.cluster
+                && object.namespace.as_deref().unwrap_or_default() == a.namespace
+                && object.name == a.name
+        })
+    }
+
+    /// Whether the detail pane is what the person sees: no other screen covers it and the dock
+    /// is not maximized over it.
+    fn detail_visible(&self, cx: &App) -> bool {
+        self.recordings.is_none() && !self.home_shown(cx) && !self.dock_maximized
+    }
+
     /// Why Record Selected Object can't record the pane's object, though it shows one: another
     /// screen covers it, so it is not what the person is looking at, or it was deleted, so a
     /// recording by name would follow whatever takes the name next.
     fn selected_record_refused(&self, cx: &App) -> Option<&'static str> {
-        if self.recordings.is_some() || self.home_shown(cx) {
+        if !self.detail_visible(cx) {
             return Some("another screen covers the detail pane");
         }
         self.detail
@@ -229,15 +257,17 @@ impl Workspace {
         let detail = self.detail.as_ref()?.read(cx);
         let kind = recorded_kind(detail.subject())?;
         let object = detail.object();
-        let pin = self
-            .cluster_summary(&object.cluster, cx)
-            .map(|summary| summary.read_pin());
-        let now = pin.as_ref().and_then(|p| p.server.clone());
-        let server = detail.row_server().map(str::to_owned).or(now.clone());
-        let definition = match (&pin, server == now) {
-            (Some(pin), true) => pin.definition,
-            _ => 0,
-        };
+        // The binding a row's actions use: a set member's only while it is on the server and
+        // endpoint it was admitted on, the open cluster's only for the slot it was opened on.
+        let pin = self.row_pin(&object.cluster, cx);
+        let now = pin.as_ref().and_then(|p| p.server.clone()).or_else(|| {
+            self.cluster_summary(&object.cluster, cx)
+                .and_then(|summary| summary.info.server.clone())
+        });
+        let server = detail.row_server().map(str::to_owned).or(now);
+        let definition = pin
+            .filter(|pin| pin.server.is_some() && pin.server == server)
+            .map_or(0, |pin| pin.definition);
         Some(RecordObject {
             cluster: object.cluster.clone(),
             server: server.unwrap_or_default(),
@@ -298,6 +328,9 @@ impl Workspace {
                 .filter(|summary| summary.ended_ms.is_none())
                 .map(|summary| summary.id);
         }
+        if !self.detail_visible(cx) {
+            return None;
+        }
         self.running_recording(&self.detail_recorded_at(cx)?)
     }
 
@@ -340,6 +373,9 @@ impl Workspace {
                     Err(why) => ws.refuse(format!("Can't record {}: {why}", at.label()), cx),
                 }
                 ws.refresh_running_recordings(cx);
+                if let Some(view) = ws.recordings.clone() {
+                    view.update(cx, |view, cx| view.refresh(cx));
+                }
             });
         });
         self.keep_call(task);

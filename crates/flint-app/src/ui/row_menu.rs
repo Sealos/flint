@@ -636,6 +636,7 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
                 None => Ok(()),
             },
             (None, Some(RecordButton::Starting)) => Err("starting…".to_owned()),
+            (None, _) if detail.is_gone() => Err("it was deleted".to_owned()),
             (None, _) => match blocked.clone().or_else(moved) {
                 Some(why) => Err(first_line(&why, MAX_REASON)),
                 None => ws

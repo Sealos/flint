@@ -599,6 +599,13 @@ impl Store {
         Ok(store)
     }
 
+    /// Ends the recordings a writer that is gone left running, as opening does: one a Flint
+    /// that crashed or was force-quit left open can then be deleted. Another Flint's live ones
+    /// go on.
+    pub fn end_abandoned(&mut self) -> Result<(), RecordingError> {
+        self.end_running(now_ms())
+    }
+
     /// Ends what a writer that is gone left running. Its streams are gone, and so is what was
     /// known about them, so a stream must not continue the same recording mid-block. Recordings
     /// of writers still open, in this process or another, go on.

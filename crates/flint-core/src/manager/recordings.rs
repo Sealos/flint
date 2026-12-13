@@ -386,7 +386,17 @@ impl ClusterManager {
         let ended = {
             let mut running = self.recordings.shared.running();
             let Some(entry) = running.get_mut(&id) else {
-                let _ = reply.send(false);
+                // Not running here: a row a Flint that is gone left open is ended now, so it
+                // lists as ended and can be deleted. Another Flint's live one goes on.
+                let shared = self.recordings.shared.clone();
+                let config_dir = self.config.config_dir.clone();
+                let retention = self.settings.recording_retention();
+                tokio::spawn(async move {
+                    if let Ok(recorder) = shared.recorder(config_dir, retention).await {
+                        let _ = recorder.call(|store| store.end_abandoned()).await;
+                    }
+                    let _ = reply.send(false);
+                });
                 return;
             };
             if let Some(stop) = entry.stop.take() {

@@ -1298,3 +1298,18 @@ fn another_flints_running_recording_is_not_deleted() {
     first.stop(id, 1).unwrap();
     second.delete(id).unwrap();
 }
+
+// A recording a Flint that is gone left open is ended on request, and can then be deleted.
+#[test]
+fn a_recording_left_by_a_gone_flint_is_ended_then_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut second = open(dir.path());
+    let id = {
+        let mut first = open(dir.path());
+        running(&mut first, "a")
+    };
+
+    second.end_abandoned().unwrap();
+    assert!(second.info(id).unwrap().ended_ms.is_some());
+    second.delete(id).unwrap();
+}
