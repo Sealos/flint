@@ -315,7 +315,12 @@ impl DetailView {
             Some(subject) => {
                 let (core, cluster) = (core.clone(), object.cluster.clone());
                 let mut updates = core.telemetry_updates();
+                // The feed polls pod usage only while something shows it.
+                let interest = subject
+                    .need()
+                    .map(|need| core.want_side_reads(&cluster, need));
                 cx.spawn(async move |this, cx| {
+                    let _interest = interest;
                     let mut last: Option<UsageSource> = None;
                     while updates.changed().await {
                         let telemetry = core.telemetry(&cluster);

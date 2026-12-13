@@ -1237,6 +1237,17 @@ impl CoreHandle {
         self.telemetry.updates()
     }
 
+    /// Has `cluster`'s feed poll `need` while the result lives: Warning events and claims, or pod
+    /// usage, which a feed reads only while someone does. A feed that starts later polls it too.
+    /// Starts no feed and connects nothing. Never blocks.
+    pub fn want_side_reads(
+        &self,
+        cluster: &str,
+        need: crate::telemetry::SideNeed,
+    ) -> crate::telemetry::SideInterest {
+        self.telemetry.want_side_reads(cluster, need)
+    }
+
     /// Opens a live list of `kind` on `cluster`. While the subscription lives, the kind is
     /// watched whenever the cluster is active, in both watch modes. The first
     /// [`Subscription::changed`] resolves at once, or, for a kind watched with nobody reading it,
@@ -1322,9 +1333,10 @@ impl CoreHandle {
 
     /// Marks the overview of the slot `generation` of `cluster` as showing until the result is
     /// dropped. The cluster's feed runs whether or not one is showing, in either watch mode
-    /// (#715). Reads only. A handle bound to a member starts nothing. Never blocks. The core
-    /// compares the generation as it registers, so a context re-pointed meanwhile registers
-    /// nothing, and [`OverviewInterest::telemetry`] never reads the feed of a later slot.
+    /// (#715). Once the core accepts the generation, and until the slot is replaced, the feed
+    /// also polls the cluster's Warning events and claims on the connection it already has. Reads
+    /// only. A handle bound to a member starts nothing. Never blocks. The core compares the generation as it registers, so a context re-pointed
+    /// meanwhile registers nothing, and [`OverviewInterest::telemetry`] never reads the feed of a later slot.
     pub fn open_overview_on(&self, cluster: &str, generation: u64) -> OverviewInterest {
         let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
         let (live, seen) = watch::channel(false);

@@ -1390,6 +1390,7 @@ impl ClusterManager {
                     self.telemetry_timing,
                     requests,
                     waits,
+                    self.telemetry.side_demand(id),
                 );
                 // A slot gone by now has no generation a summary could match.
                 let generation = kept.generation.unwrap_or(u64::MAX);
