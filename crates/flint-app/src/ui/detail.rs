@@ -1593,10 +1593,8 @@ impl DetailView {
                 v_flex()
                     .gap_1()
                     .children(o.conditions.iter().enumerate().map(|(i, c)| {
-                        let color = self.status_color(
-                            condition_color(&c.type_, &c.status, theme),
-                            theme,
-                        );
+                        let color =
+                            self.status_color(condition_color(&c.type_, &c.status, theme), theme);
                         let age = timestamp_age(&c.last_transition, now);
                         v_flex()
                             .id(("condition", i))
@@ -2231,9 +2229,7 @@ fn condition_color(condition_type: &str, status: &str, theme: &Theme) -> Hsla {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        container_label, is_negative_condition, picker_hint, shell_label, timestamp_age,
-    };
+    use super::{container_label, is_negative_condition, picker_hint, shell_label, timestamp_age};
 
     #[test]
     fn negative_polarity_conditions_are_recognized() {
@@ -2246,7 +2242,10 @@ mod tests {
             "Failed",
             "Degraded",
         ] {
-            assert!(is_negative_condition(ty), "{ty} should be negative polarity");
+            assert!(
+                is_negative_condition(ty),
+                "{ty} should be negative polarity"
+            );
         }
         for ty in ["Ready", "Available", "Initialized", "ContainersReady"] {
             assert!(
