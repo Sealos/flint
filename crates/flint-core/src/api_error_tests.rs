@@ -185,6 +185,9 @@ async fn tls_failures_say_why() {
         .unwrap()
         .signed_by(&key, &ca)
         .unwrap();
+    // Deprecated since rustls 0.23.48 for lacking post-quantum key exchange, with no ring
+    // replacement; a loopback test server needs none.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

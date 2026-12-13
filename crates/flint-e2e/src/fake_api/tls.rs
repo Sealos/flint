@@ -46,7 +46,7 @@ pub fn generate() -> Result<Tls> {
     let key = KeyPair::generate()?;
     let cert = params.signed_by(&key, &ca)?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_provider();
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("TLS versions")?
@@ -66,6 +66,15 @@ pub fn generate() -> Result<Tls> {
     })
 }
 
+/// rustls' ring provider. rustls 0.23.48 deprecates it for lacking post-quantum key exchange
+/// and offers no ring replacement: the suggested one is aws-lc-rs, a second crypto backend this
+/// test-only server does not need. The fake API only talks to Flint on loopback, so the
+/// classical key exchange is fine here.
+#[allow(deprecated)]
+fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,7 +84,7 @@ mod tests {
     async fn handshake(tls: &Tls, name: ServerName<'static>) -> std::io::Result<String> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(tls.ca_der.clone()).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = ring_provider();
         let client = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
