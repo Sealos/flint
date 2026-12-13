@@ -1440,6 +1440,10 @@ impl Store {
     /// the full file refused.
     fn free_for(&mut self, bytes: u64) -> Result<(), RecordingError> {
         self.start_eviction()?;
+        // A pass near its end must still free what this write needs.
+        if self.evict_left > 0 {
+            self.evict_left = self.evict_left.max(bytes);
+        }
         let steps = bytes.div_ceil(self.evict_step_bytes()).max(1);
         for _ in 0..steps {
             if !self.evict_step()? {

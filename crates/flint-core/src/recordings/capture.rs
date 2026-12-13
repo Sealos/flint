@@ -442,9 +442,14 @@ impl Capture {
             .call(move |s| s.append(id, &identity, batch))
             .await
         {
-            Ok(Ok(_)) => {
+            // Rows the database could not take are not stored, though the append answered.
+            Ok(Ok(appended)) if appended.unsaved == 0 => {
                 *seen = next;
                 true
+            }
+            Ok(Ok(_)) => {
+                tracing::debug!("a recording's events and usage were not all stored");
+                false
             }
             Ok(Err(error)) => {
                 tracing::debug!(%error, "a recording's events and usage were not stored");
