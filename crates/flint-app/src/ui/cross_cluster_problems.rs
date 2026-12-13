@@ -18,7 +18,9 @@ use gpui_kit::*;
 use jiff::{SignedDuration, Timestamp};
 
 use super::super::focus::AfterMove;
-use super::super::registry::{self, OpenCrossClusterProblem, OpenObject, ToggleHomeProblems};
+use super::super::registry::{
+    self, OpenCrossClusterProblem, OpenObject, RecordObject, ToggleHomeProblems,
+};
 use super::FeedId;
 use super::cleaned;
 use super::cluster_card::{CardState, ClusterCard};
@@ -89,12 +91,16 @@ impl ProblemWorkload {
 
     /// "Deployment demo/web".
     pub fn label(&self) -> String {
-        let kind = match self.kind {
+        object_label(self.kind_name(), &self.namespace, &self.name)
+    }
+
+    /// Its Kubernetes kind: "Deployment".
+    pub fn kind_name(&self) -> &'static str {
+        match self.kind {
             WorkloadKind::Deployment => "Deployment",
             WorkloadKind::StatefulSet => "StatefulSet",
             WorkloadKind::DaemonSet => "DaemonSet",
-        };
-        object_label(kind, &self.namespace, &self.name)
+        }
     }
 }
 
@@ -128,6 +134,15 @@ fn workload_kind(group: &str, kind: &str) -> Option<WorkloadKind> {
     }
 }
 
+/// An owner Record follows that no fleet action acts on: a Job or a ReplicaSet.
+fn recorded_owner_kind(group: &str, kind: &str) -> Option<&'static str> {
+    match (group, kind) {
+        ("batch", "Job") => Some("Job"),
+        ("apps", "ReplicaSet") => Some("ReplicaSet"),
+        _ => None,
+    }
+}
+
 /// A workload with a problem row on several clusters, and each of those clusters as the list
 /// shows it, in the list's order.
 #[derive(Clone, Debug, PartialEq)]
@@ -151,6 +166,8 @@ pub(in crate::ui) struct WorkloadOn {
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
     open: OpenObject,
+    /// Record for the workload or pod the row names, on the server its card was read from.
+    record: Option<RecordObject>,
     /// The workload it names, if any, and its uid when the row says it.
     workload: Option<(ProblemWorkload, Option<String>)>,
     feed: Option<FeedId>,
@@ -172,6 +189,11 @@ struct Row {
 impl Row {
     fn new(row: problem_list::ProblemRow, card: &ClusterCard) -> Self {
         let workload = ProblemWorkload::of(&row);
+        let record = record_of(
+            &row,
+            workload.as_ref().map(|(w, _)| w),
+            (&card.server, card.definition),
+        );
         let scope = OpenScope {
             cluster: row.cluster,
             server: (!card.server.is_empty()).then(|| card.server.clone()),
@@ -200,6 +222,7 @@ impl Row {
             cluster: cleaned(&card.shown),
             object,
             open,
+            record,
             workload,
             kind: row.kind,
             container: match (&row.subject, grouped) {
@@ -235,6 +258,42 @@ impl Row {
         }
         text
     }
+}
+
+/// Record for what `row` is about: the workload it names; else, for a row grouping several
+/// problems under a Job or ReplicaSet, that owner; else a pod or Job it is about alone. Bound to
+/// `server` and `definition`, what the row's card was read from: a card read before its
+/// definition was known (0) records nothing.
+fn record_of(
+    row: &problem_list::ProblemRow,
+    workload: Option<&ProblemWorkload>,
+    (server, definition): (&str, u64),
+) -> Option<RecordObject> {
+    if definition == 0 {
+        return None;
+    }
+    let (_, shown, namespace, name) = subject_parts(&row.subject);
+    let grouped_under = row
+        .owner
+        .as_ref()
+        .filter(|_| row.count > 1)
+        .and_then(|owner| Some((recorded_owner_kind(&owner.group, &owner.kind)?, &owner.name)));
+    let (kind, namespace, name) = match (workload, grouped_under) {
+        (Some(w), _) => (w.kind_name(), w.namespace.as_str(), w.name.as_str()),
+        (None, Some((kind, owner))) => (kind, namespace, owner.as_str()),
+        (None, None) if row.count <= 1 && matches!(shown, "Pod" | "Job") => {
+            (shown, namespace, name)
+        }
+        (None, None) => return None,
+    };
+    (!server.is_empty() && !namespace.is_empty() && !name.is_empty()).then(|| RecordObject {
+        cluster: row.cluster.clone(),
+        server: server.to_owned(),
+        definition,
+        kind: kind.to_owned(),
+        namespace: namespace.to_owned(),
+        name: name.to_owned(),
+    })
 }
 
 /// [`CrossClusterProblems::workload_groups`] of `rows`, in one pass: each workload and each of
@@ -643,11 +702,25 @@ impl Row {
                     feed: self.feed.clone(),
                 },
             ));
-        div()
+        let record = self.record.clone().map(|record| {
+            Button::new(format!("{id}-record"))
+                .accessibility_label(format!("Record {} on {}", self.object, self.cluster))
+                .xsmall()
+                .ghost()
+                .label("Record")
+                // Down and Up move between the rows, not onto their buttons.
+                .tab_stop(false)
+                .tooltip("Keep its logs, events and usage on this computer while Flint runs")
+                .on_click(registry::on_click_in(focus.clone(), record))
+        });
+        h_flex()
             .id(format!("{id}-row"))
             .w_full()
+            .min_w_0()
+            .gap_1()
             .anchor_scroll(Some(anchor))
-            .child(button)
+            .child(div().flex_1().min_w_0().child(button))
+            .children(record)
     }
 }
 
@@ -672,6 +745,7 @@ impl CrossClusterProblems {
                     reason: row.reason,
                     age: row.age.clone(),
                     count: row.count,
+                    recordable: row.record.is_some(),
                 })
                 .collect(),
             total: self.total,

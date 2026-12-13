@@ -73,6 +73,11 @@ impl DetailView {
             banners,
             // Filled in by the workspace, which knows the cluster's state.
             actions: Vec::new(),
+            record: self.record_button.map(|button| match button {
+                super::super::workspace::recording::RecordButton::Record => "record",
+                super::super::workspace::recording::RecordButton::Starting => "starting",
+                super::super::workspace::recording::RecordButton::Stop => "stop",
+            }),
             edit: self.edit.as_ref().map(|edit| edit.phase.name()),
             edit_error: self
                 .edit

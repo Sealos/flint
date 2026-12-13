@@ -404,6 +404,8 @@ pub struct Workspace {
     /// the timer that takes the mark away.
     pub(super) copied_path: Option<PathBuf>,
     pub(super) _copied_path: Task<()>,
+    /// Record and Stop Recording: the recordings running, and the starts on their way.
+    pub(super) recording_actions: recording::RecordingActions,
     /// The name last copied from a row's menu, shown as "Copied" for a moment.
     pub(super) copied_name: Option<String>,
     pub(super) _copied_name: Task<()>,
@@ -642,6 +644,7 @@ impl Workspace {
             _action_error: Task::ready(()),
             copied_path: None,
             _copied_path: Task::ready(()),
+            recording_actions: Default::default(),
             copied_name: None,
             _copied_name: Task::ready(()),
             _show_pods: Task::ready(()),
@@ -1174,6 +1177,7 @@ impl Workspace {
     /// Tells the detail pane whether sessions can open on its object's cluster, so its Logs and
     /// Shell are disabled, saying why, while the cluster is not connected.
     pub(super) fn tell_detail_sessions_blocked(&mut self, cx: &mut Context<Self>) {
+        self.tell_detail_recording(cx);
         let Some(detail) = self.detail.clone() else {
             return;
         };
@@ -4923,6 +4927,9 @@ impl Render for Workspace {
                     .when_some(self.copied_name.clone(), |el, name| {
                         el.child(copied_strip(&name, theme))
                     })
+                    .when_some(self.recording_note().map(str::to_owned), |el, note| {
+                        el.child(recording_strip(note, theme))
+                    })
                     .when(self.dock.read(cx).is_visible(), |el| {
                         el.child(self.render_dock(window_height, main_under_traffic_lights, theme))
                     }),
@@ -4962,6 +4969,11 @@ fn copied_strip(name: &str, theme: &Theme) -> impl IntoElement {
         theme,
     )
     .test_support()
+}
+
+/// That a recording started: a strip like [`copied_strip`].
+fn recording_strip(note: String, theme: &Theme) -> impl IntoElement {
+    status_strip("recording-note", IconName::Check, theme.info, note, theme).test_support()
 }
 
 /// Why a Logs or Shell did not open: a row of its own between the main area and the dock, so
@@ -5064,6 +5076,9 @@ mod settings_network;
 
 #[path = "workspace_row_actions.rs"]
 mod row_actions;
+
+#[path = "workspace_recording.rs"]
+pub(in crate::ui) mod recording;
 
 #[path = "workspace_sets.rs"]
 mod sets;

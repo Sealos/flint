@@ -565,6 +565,33 @@ pub struct OpenRecording {
     pub id: i64,
 }
 
+/// Start recording one workload or pod (ADR-0018): its logs, its and its pods' events and its
+/// pods' usage, kept on this computer while Flint runs. Reads only. A row's menu, the detail
+/// pane and a Home problem row open it, bound to the row's cluster as that cluster's `server`
+/// (and, from a list row, its confirmed `definition`) was then; refused once the cluster is on
+/// another.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RecordObject {
+    pub cluster: String,
+    pub server: String,
+    /// 0 when the row does not know it (a Home problem row): the server alone is compared.
+    pub definition: u64,
+    /// The Kubernetes kind: `Pod`, or a workload kind such as `Deployment`.
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+}
+
+/// End one running recording; what was recorded stays.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct StopRecordingById {
+    pub id: i64,
+}
+
 /// Move the open timeline's logs to the moment of one of its events, as clicking it does.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = recordings, no_json)]
@@ -598,6 +625,15 @@ actions!(
         ShowEarlierInRecording,
         /// Move the open timeline's stretch later.
         ShowLaterInRecording,
+        /// Start recording the workload or pod the detail pane shows.
+        RecordSelected,
+        /// End the selected recording, or the recording of the workload or pod the detail pane
+        /// shows.
+        StopSelectedRecording,
+        /// Star the selected recording, so retention keeps it, or unstar it.
+        StarSelectedRecording,
+        /// Delete the selected recording and everything it holds, after asking.
+        DeleteSelectedRecording,
     ]
 );
 
@@ -2812,6 +2848,26 @@ const ROW: &[Arg] = &[
     arg("name", "object name", ArgKind::Text),
 ];
 const RECORDING: &[Arg] = &[arg("id", "the recording's number", ArgKind::Number)];
+const RECORD_OBJECT: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "server",
+        "the API server the row was read from",
+        ArgKind::Text,
+    ),
+    arg(
+        "definition",
+        "the cluster's confirmed definition when the row was read, or 0",
+        ArgKind::Number,
+    ),
+    arg(
+        "kind",
+        "Pod, or a workload kind such as Deployment",
+        ArgKind::Text,
+    ),
+    arg("namespace", "namespace name", ArgKind::Namespace),
+    arg("name", "the workload's or pod's name", ArgKind::Text),
+];
 const RECORDING_EVENT: &[Arg] = &[arg(
     "index",
     "the event's place on the timeline, from 0",
@@ -3544,6 +3600,45 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Recordings)
         .hidden(),
+        Spec::unit::<RecordSelected>(
+            "Record Selected Object",
+            "Start recording the workload or pod the detail pane shows: its logs, events and \
+             usage, kept on this computer while Flint runs. Reads only.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::with_args::<RecordObject>(
+            "Record…",
+            "Start recording one workload or pod: its logs, events and usage, kept on this \
+             computer while Flint runs. Reads only.",
+            RECORD_OBJECT,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::unit::<StopSelectedRecording>(
+            "Stop Recording",
+            "End the selected recording, or the recording of the workload or pod the detail \
+             pane shows. What was recorded stays.",
+        )
+        .of(C::View, S::Workspace),
+        Spec::with_args::<StopRecordingById>(
+            "Stop Recording…",
+            "End one running recording. What was recorded stays.",
+            RECORDING,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::unit::<StarSelectedRecording>(
+            "Toggle Recording Star",
+            "Star the selected recording, so retention keeps it until it is deleted, or unstar \
+             it.",
+        )
+        .of(C::View, S::Recordings),
+        Spec::unit::<DeleteSelectedRecording>(
+            "Delete Recording",
+            "Delete the selected recording and everything it holds from this computer, after \
+             asking.",
+        )
+        .of(C::View, S::Recordings),
         Spec::unit::<RefreshRecordings>(
             "Refresh Recordings",
             "Read the recordings, or the open timeline, from the store again.",

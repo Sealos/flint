@@ -18,7 +18,7 @@ use crate::cluster;
 use crate::connection::policy::Role;
 use crate::credential::CredentialSource;
 use crate::handle::ConnectionState;
-use crate::telemetry::Telemetry;
+use crate::telemetry::{SideInterest, SideNeed, Telemetry};
 
 /// A running feed and the connection attempt it follows.
 pub(super) struct SlotFeed {
@@ -33,6 +33,8 @@ pub(super) struct OpenOverview {
     generation: u64,
     /// Tells a bound overview whether it may read this slot's feed.
     live: Option<watch::Sender<bool>>,
+    /// Keeps the slot's Warning events and claims polled while the overview holds this slot.
+    _counts: SideInterest,
 }
 
 impl ClusterManager {
@@ -49,10 +51,14 @@ impl ClusterManager {
             .is_some_and(|slot| slot.generation == generation)
         {
             live.send_replace(true);
+            let counts = self
+                .telemetry
+                .want_side_reads(&cluster, SideNeed::EventsAndClaims);
             let overview = OpenOverview {
                 cluster,
                 generation,
                 live: Some(live),
+                _counts: counts,
             };
             self.overviews.insert(id, overview);
         }
@@ -265,6 +271,7 @@ impl ClusterManager {
             timing,
             requests,
             waits,
+            self.telemetry.side_demand(id),
         );
         self.telemetry
             .publish(id, generation, pin, &mut feed, trends);

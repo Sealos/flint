@@ -50,6 +50,7 @@ fn card_with(cluster: &str, state: CardState, failing: Option<u32>, feed: &str) 
         }
     };
     SetCard {
+        definition: 0,
         cluster: cluster.to_owned(),
         shown: cluster.to_owned(),
         tag: None,
@@ -126,6 +127,51 @@ fn cards_rank_by_worst_severity_before_the_count() {
     assert_eq!(order(&model), ["c-critical", "a-warnings", "b-one-warning"]);
 }
 
+// covers #1167: a card with a critical problem is drawn as Home's saved-set card draws one.
+#[test]
+fn a_card_with_a_critical_problem_is_drawn_critical_as_a_saved_set_card_is() {
+    use super::super::cluster_card::{CardTone, WORRY_CRITICAL, WORRY_WARNING};
+    let mut critical = card_with("c", CardState::Live, Some(1), "c");
+    critical.problems = Some(Arc::from([Problem {
+        id: ProblemId {
+            cluster: "c".into(),
+            kind: ProblemKind::CrashLoop,
+            subject: ProblemSubject::Pod {
+                namespace: "demo".into(),
+                name: "web".into(),
+                uid: None,
+            },
+        },
+        owner: None,
+        owner_known: true,
+        affected: 0,
+        reason: None,
+        since: None,
+    }]));
+    let healthy = card_with("h", CardState::Live, Some(0), "h");
+    let mut hot = card_with("m", CardState::Live, Some(0), "m");
+    hot.level = ThresholdLevel::Warning;
+    assert_eq!(critical.tone(), CardTone::Critical);
+    assert_eq!(healthy.tone(), CardTone::Plain);
+    assert_eq!(hot.tone(), CardTone::Warning);
+    // The saved-set card's tone, from its members' worst worry alone.
+    assert_eq!(
+        CardTone::of(WORRY_CRITICAL, ThresholdLevel::Healthy),
+        critical.tone()
+    );
+    assert_eq!(
+        CardTone::of(WORRY_WARNING, ThresholdLevel::Healthy),
+        CardTone::Warning
+    );
+    let state = assemble(vec![critical, healthy]).view_state();
+    let tones: Vec<_> = state
+        .cards
+        .iter()
+        .map(|c| (c.cluster.as_str(), c.tone))
+        .collect();
+    assert_eq!(tones, [("c", "critical"), ("h", "plain")]);
+}
+
 #[test]
 fn equal_cards_keep_a_stable_order_by_name() {
     let model = assemble(vec![
@@ -176,6 +222,7 @@ fn a_total_of_several_short_kinds_opens_no_single_list() {
     let short = |cluster: &str, kind: &'static str| {
         let count = |category| Some(u32::from(category == ProblemCategory::ShortWorkloads));
         SetCard {
+            definition: 0,
             short_kinds: vec![kind],
             tiles: tiles(count),
             counts: ProblemCounts::from_fn(count),
@@ -191,6 +238,7 @@ fn a_total_of_several_short_kinds_opens_no_single_list() {
 #[test]
 fn a_blocked_member_shows_no_values_even_with_a_feed_on_the_board() {
     let member = MemberRead {
+        definition: 0,
         cluster: "a".into(),
         shown: "a".into(),
         tag: None,
@@ -210,6 +258,7 @@ fn a_blocked_member_shows_no_values_even_with_a_feed_on_the_board() {
 #[test]
 fn a_member_without_a_feed_is_waiting_for_it() {
     let member = MemberRead {
+        definition: 0,
         cluster: "a".into(),
         shown: "a".into(),
         tag: None,
@@ -257,6 +306,7 @@ fn member_with_metrics(
         );
     }
     MemberRead {
+        definition: 0,
         cluster: cluster.into(),
         shown: cluster.into(),
         tag: None,
@@ -839,6 +889,7 @@ fn a_total_link_names_the_kind_its_counted_members_show() {
         let counts =
             move |category| Some(u32::from(category == ProblemCategory::ShortWorkloads) * count);
         SetCard {
+            definition: 0,
             short_kinds: vec![kind],
             tiles: tiles(counts),
             counts: ProblemCounts::from_fn(counts),
@@ -1123,6 +1174,7 @@ fn up_141_set_totals_keep_unknown_members_and_prefer_a_store_link() {
             affected: if kind == EsKind::ExternalSecret { 0 } else { 2 },
         });
         SetCard {
+            definition: 0,
             tiles: tiles(counts),
             counts: ProblemCounts::from_fn(counts),
             problems: Some(problem.into_iter().collect()),

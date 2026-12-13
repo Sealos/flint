@@ -1481,6 +1481,7 @@ mod tests {
             let mut reader = BufReader::new(first.try_clone().unwrap());
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "first\n");
             line.clear();
             // End of file: the client closed this connection.
             assert_eq!(reader.read_line(&mut line).unwrap(), 0);
@@ -1488,6 +1489,9 @@ mod tests {
             let (second, _) = listener.accept().unwrap();
             assert_eq!(read_request(&second), "second\n");
             (&second).write_all(b"answer\n").unwrap();
+            // On macOS, setting the client's read timeout after the peer closes can fail
+            // with EINVAL even with the whole answer buffered. Keep this peer until EOF.
+            assert!(read_request(&second).is_empty());
         });
         let error = exchange_by(&path, "first", Duration::from_millis(50)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);

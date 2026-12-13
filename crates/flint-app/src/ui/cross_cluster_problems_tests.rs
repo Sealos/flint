@@ -56,6 +56,7 @@ fn card(cluster: &str, problems: Vec<Problem>, settling: Vec<ProblemId>) -> Clus
     }
     cluster_card::card(
         ClusterRead {
+            definition: 7,
             cluster: cluster.into(),
             shown: cluster.into(),
             tag: None,
@@ -316,6 +317,7 @@ fn a_cluster_stays_covered_when_its_last_problem_clears() {
         }
         cluster_card::card(
             ClusterRead {
+                definition: 0,
                 cluster: "east".into(),
                 shown: "east".into(),
                 tag: None,
@@ -582,4 +584,57 @@ fn grouping_a_long_problem_list_is_linear_and_built_once() {
     assert!(std::ptr::eq(groups, again), "not worked out again");
     let took = started.elapsed();
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+// covers UP-110: a row grouping several pods under a Job or a bare ReplicaSet records that owner,
+// bound to the server its card was read from.
+#[test]
+fn a_row_grouped_under_a_job_or_replica_set_records_the_owner() {
+    let owned = |cluster: &str, pod: &str, group: &str, kind: &str, name: &str| Problem {
+        owner: Some(ProblemOwner {
+            group: group.into(),
+            kind: kind.into(),
+            name: name.into(),
+        }),
+        ..crash(cluster, pod, 100, None)
+    };
+    let jobs = card(
+        "jobs",
+        vec![
+            owned("jobs", "nightly-a", "batch", "Job", "nightly"),
+            owned("jobs", "nightly-b", "batch", "Job", "nightly"),
+            owned("jobs", "rs-a", "apps", "ReplicaSet", "bare-rs"),
+            owned("jobs", "rs-b", "apps", "ReplicaSet", "bare-rs"),
+        ],
+        vec![],
+    );
+    let list = CrossClusterProblems::build([("jobs", Some(&jobs))], at(180));
+
+    let mut recorded: Vec<(&str, &str, &str)> = list
+        .rows
+        .iter()
+        .filter_map(|row| row.record.as_ref())
+        .map(|r| {
+            assert_eq!(r.definition, 7, "the card's definition");
+            (r.kind.as_str(), r.name.as_str(), r.server.as_str())
+        })
+        .collect();
+    recorded.sort_unstable();
+    assert_eq!(
+        recorded,
+        [
+            ("Job", "nightly", "https://jobs"),
+            ("ReplicaSet", "bare-rs", "https://jobs"),
+        ]
+    );
+}
+
+// A card read before its context's definition was known offers no Record: it could not be
+// bound to the connection it was read on.
+#[test]
+fn a_card_of_an_unknown_definition_records_nothing() {
+    let mut west = card("west", vec![crash("west", "solo", 60, None)], vec![]);
+    west.definition = 0;
+    let list = CrossClusterProblems::build([("west", Some(&west))], at(180));
+    assert!(list.rows.iter().all(|row| row.record.is_none()));
 }

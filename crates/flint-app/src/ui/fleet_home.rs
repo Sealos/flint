@@ -28,7 +28,7 @@ use super::super::dashboard::FeedId;
 use super::super::dashboard::cross_cluster::{
     ProblemWorkload, WorkloadGroup, WorkloadOn, workload_of_plural,
 };
-use super::super::fleet_plan::{FleetChoice, plan_dialog, plan_lines};
+use super::super::fleet_plan::{FleetChoice, TargetRow, nothing_to_run, plan_lines};
 use super::super::registry::FleetFromHomeProblem;
 use super::super::workspace::Workspace;
 use super::{Origin, Planned, ask_replicas, plan_from, refusal, start_preview};
@@ -66,6 +66,15 @@ pub(in crate::ui) struct HomeFleet {
 }
 
 impl HomeFleet {
+    /// A button's label: "Restart on 3 Clusters…", or, past what a run takes, "Restart on Up to 5
+    /// of 8 Clusters…", which asks which first.
+    pub fn label(verb: &str, count: usize) -> String {
+        match chooses_first(count) {
+            true => format!("{verb} on Up to {MAX_CLUSTER_SET_MEMBERS} of {count} Clusters…"),
+            false => format!("{verb} on {count} Clusters…"),
+        }
+    }
+
     /// "Deployment demo/web on a, b and c".
     pub fn text(&self) -> String {
         format!("{} on {}", self.workload.label(), listed(&self.shown))
@@ -97,13 +106,69 @@ fn word_of(choice: FleetChoice) -> &'static str {
     }
 }
 
-/// Why a run on `count` clusters can't start, if it can't: as many as a cluster set holds.
+/// Why a run on `count` clusters can't start, if it can't: too few for a fleet action. More than
+/// a cluster set holds is not refused: the click asks which of them to act on first.
 fn size_refusal(count: usize) -> Option<String> {
-    (!(MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS).contains(&count)).then(|| {
-        format!(
-            "a fleet action runs on {MIN_CLUSTER_SET_MEMBERS} to {MAX_CLUSTER_SET_MEMBERS} \
-             clusters, and Home shows this problem on {count}"
-        )
+    (count < MIN_CLUSTER_SET_MEMBERS)
+        .then(|| format!("a fleet action runs on at least {MIN_CLUSTER_SET_MEMBERS} clusters"))
+}
+
+/// Whether a click on `count` clusters first asks which of them to act on: more than a run
+/// takes.
+fn chooses_first(count: usize) -> bool {
+    count > MAX_CLUSTER_SET_MEMBERS
+}
+
+/// Why `cluster` can't be changed from Home now, if it can't, by its own cluster's checks: what
+/// the plan would leave it out for, or that it is still connecting and has no write connection
+/// yet. A cluster only watched in the background says how to connect it.
+fn cluster_blocked(
+    ws: &Workspace,
+    names: &ClusterNames,
+    cluster: &str,
+    cx: &App,
+) -> Option<String> {
+    let shown = names.exact(cluster);
+    let state = ws
+        .cluster_summary(cluster, cx)
+        .map(|summary| &summary.state);
+    ws.cluster_sessions_blocked(cluster, cx)
+        .map(|why| match state {
+            // Its watching connection is read-only: a write needs the cluster's own.
+            Some(flint_core::ConnectionState::Disconnected) => format!(
+                "{shown} is only watched in the background: select it once to connect it, \
+                 then act from Home"
+            ),
+            _ => why,
+        })
+        .or_else(|| {
+            // A review waits for the write client the connection brings.
+            matches!(state, Some(flint_core::ConnectionState::Connecting))
+                .then(|| format!("{shown} is still connecting"))
+        })
+        .or_else(|| ws.writes_paused_why(cluster, cx))
+        .or_else(|| {
+            ws.is_protected(cluster, cx)
+                .then(|| super::protected_reason(&shown))
+        })
+}
+
+/// How many clusters' reasons a disabled button names before it only counts the rest.
+const REASONS_NAMED: usize = 3;
+
+/// Why a Home fleet action on `clusters` would have nothing to run on, if it would: none of them
+/// can be changed now. `blocked` gives each cluster's reason. Names the first few reasons.
+fn none_can_act(clusters: &[String], blocked: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let reasons: Vec<String> = clusters
+        .iter()
+        .filter_map(|cluster| blocked(cluster))
+        .collect();
+    (reasons.len() == clusters.len()).then(|| {
+        let mut named = reasons[..reasons.len().min(REASONS_NAMED)].join("; ");
+        if let Some(more) = reasons.len().checked_sub(REASONS_NAMED).filter(|n| *n > 0) {
+            named.push_str(&format!("; and {more} more"));
+        }
+        format!("none of these clusters can be changed now: {named}")
     })
 }
 
@@ -112,10 +177,23 @@ pub(in crate::ui) fn offers(ws: &Workspace, groups: &[WorkloadGroup], cx: &App) 
     let names = ws.cluster_names(cx);
     let running = (super::running(ws, cx) > 0)
         .then(|| "a fleet run is still going in this window".to_owned());
+    // Each cluster's own checks, once for this render, whatever number of groups it is in.
+    let mut blocked: std::collections::HashMap<&str, Option<String>> = Default::default();
+    for on in groups.iter().flat_map(|group| &group.on) {
+        blocked
+            .entry(on.cluster.as_str())
+            .or_insert_with(|| cluster_blocked(ws, &names, &on.cluster, cx));
+    }
     groups
         .iter()
         .map(|group| {
-            let why = running.clone().or_else(|| size_refusal(group.on.len()));
+            let clusters: Vec<String> = group.on.iter().map(|on| on.cluster.clone()).collect();
+            let why = running
+                .clone()
+                .or_else(|| size_refusal(clusters.len()))
+                .or_else(|| {
+                    none_can_act(&clusters, |cluster| blocked.get(cluster).cloned().flatten())
+                });
             let drawn: Vec<DrawnTarget> = group
                 .on
                 .iter()
@@ -134,7 +212,7 @@ pub(in crate::ui) fn offers(ws: &Workspace, groups: &[WorkloadGroup], cx: &App) 
                     kind: group.workload.plural().to_owned(),
                     namespace: group.workload.namespace.clone(),
                     name: group.workload.name.clone(),
-                    clusters: group.on.iter().map(|on| on.cluster.clone()).collect(),
+                    clusters: clusters.clone(),
                     drawn: drawn.clone(),
                 };
                 match &why {
@@ -163,9 +241,10 @@ struct Checked {
     drawn: Vec<DrawnTarget>,
 }
 
-/// Why Home can't start `action` now, or what it is for: Home must show the workload's problem
-/// on exactly its clusters, each on the server its row was read from and, for a click, from the
-/// feed and on the connection Home drew it with.
+/// Why Home can't start `action` now, or what it is for: Home must still show the workload's
+/// problem on each of its clusters, each on the server its row was read from and, for a click,
+/// from the feed and on the connection Home drew it with. They may be some of the clusters Home
+/// shows it on (those chosen), never one it does not.
 fn check(ws: &Workspace, action: &FleetFromHomeProblem, cx: &App) -> Result<Checked, String> {
     let choice = choice_of(&action.action).ok_or("Home offers only restart and scale")?;
     if !ws.home_shown(cx) {
@@ -203,8 +282,10 @@ fn check(ws: &Workspace, action: &FleetFromHomeProblem, cx: &App) -> Result<Chec
     unique.sort_unstable();
     unique.dedup();
     if unique.len() != action.clusters.len()
-        || on.len() != action.clusters.len()
-        || !on.iter().all(|on| action.clusters.contains(&on.cluster))
+        || !action
+            .clusters
+            .iter()
+            .all(|cluster| on.iter().any(|on| on.cluster == *cluster))
     {
         return Err(changed());
     }
@@ -284,6 +365,10 @@ pub(in crate::ui) fn request(
             return;
         }
     };
+    if chooses_first(action.clusters.len()) {
+        choose_clusters(ws, action, checked, window, cx);
+        return;
+    }
     // Held to what Home shows now, whether or not the click carried what it drew.
     let held = FleetFromHomeProblem {
         drawn: checked.drawn,
@@ -304,6 +389,129 @@ pub(in crate::ui) fn request(
         });
     });
     ws.set_write_review(task);
+}
+
+/// Asks which of `action`'s clusters to act on, when there are more than a run takes: each with
+/// why it can't be changed, if it can't, the first ones that can chosen. Nothing is reviewed
+/// here: Continue starts `action` again on those chosen, with every check of a click.
+fn choose_clusters(
+    ws: &mut Workspace,
+    action: &FleetFromHomeProblem,
+    checked: Checked,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let names = ws.cluster_names(cx);
+    let mut left = MAX_CLUSTER_SET_MEMBERS;
+    let rows: Vec<TargetRow> = action
+        .clusters
+        .iter()
+        .map(|cluster| {
+            let blocked = cluster_blocked(ws, &names, cluster, cx);
+            let chosen = blocked.is_none() && left > 0;
+            if chosen {
+                left -= 1;
+            }
+            TargetRow {
+                cluster: cluster.clone(),
+                shown: names.exact(cluster),
+                choosable: blocked.is_none(),
+                says: blocked.map_or_else(String::new, |why| format!("can't: {why}")),
+                chosen,
+            }
+        })
+        .collect();
+    // Closes once any that can be chosen is no longer on the connection Home drew it on.
+    let guards: Vec<_> = rows
+        .iter()
+        .filter(|row| row.choosable)
+        .filter_map(|row| ws.connection_guard(&row.cluster, cx))
+        .collect();
+    let guard = super::ConnectionGuard::all(guards);
+    let marks = guard.clone();
+    let guard = guard.marking_only(Vec::new());
+    let targets = cx.new(|cx| super::FleetTargets::new(rows, None, marks, cx));
+    let text = choose_dialog(checked.choice, &checked.object, action.clusters.len());
+    let read = targets.clone();
+    let state = move |cx: &App| {
+        let (note, blocked) = chosen_state(&read.read(cx).rows);
+        super::ConfirmState { note, blocked }
+    };
+    let content = targets.clone().into();
+    let this = cx.weak_entity();
+    let action = action.clone();
+    let drawn = checked.drawn;
+    let on_ok = move |window: &mut Window, cx: &mut App| {
+        let rows = &targets.read(cx).rows;
+        if chosen_state(rows).1 {
+            return false;
+        }
+        let chosen: Vec<String> = rows
+            .iter()
+            .filter(|row| row.chosen)
+            .map(|row| row.cluster.clone())
+            .collect();
+        // Held to what was checked as the list opened, a dispatch's uids included.
+        let only = FleetFromHomeProblem {
+            drawn: drawn
+                .iter()
+                .filter(|d| chosen.contains(&d.cluster))
+                .cloned()
+                .collect(),
+            clusters: chosen,
+            ..action.clone()
+        };
+        let this = this.clone();
+        // Once this list has closed: the next step is a dialog of its own.
+        window.defer(cx, move |window, cx| {
+            let _ = this.update(cx, |ws, cx| request(ws, &only, window, cx));
+        });
+        true
+    };
+    confirm::open_gated_guarded(window, cx, text, content, guard, state, on_ok);
+}
+
+/// The list that asks which clusters a Home fleet action acts on, in the words of the action.
+fn choose_dialog(choice: FleetChoice, object: &FleetObject, count: usize) -> confirm::DialogText {
+    let name = confirm::title_name(&flint_core::display::single_line(&object.name));
+    let verb = match choice {
+        FleetChoice::Scale => "Scale",
+        _ => "Restart",
+    };
+    confirm::DialogText {
+        title: format!("{verb} {name}: choose up to {MAX_CLUSTER_SET_MEMBERS} clusters"),
+        text: format!(
+            "Home shows this problem on {count} clusters, and a fleet action runs on \
+             {MIN_CLUSTER_SET_MEMBERS} to {MAX_CLUSTER_SET_MEMBERS} at a time. Choose the ones \
+             to {}. Nothing changes yet: the next step reviews and dry-runs it on each one \
+             chosen, and shows the plan to confirm.\n\n{}",
+            choice.verb(),
+            super::object_lines(object).join("\n")
+        ),
+        ok: "Continue".to_owned(),
+        cancel: "Cancel".to_owned(),
+        id: "fleet-choose-description",
+        default_cancel: false,
+    }
+}
+
+/// What the cluster list says beside its buttons, and whether it can't go on yet: a run takes
+/// [`MIN_CLUSTER_SET_MEMBERS`] to [`MAX_CLUSTER_SET_MEMBERS`] clusters.
+fn chosen_state(rows: &[TargetRow]) -> (String, bool) {
+    let chosen = rows.iter().filter(|r| r.chosen).count();
+    if chosen < MIN_CLUSTER_SET_MEMBERS {
+        return (
+            format!("Choose at least {MIN_CLUSTER_SET_MEMBERS} clusters."),
+            true,
+        );
+    }
+    if chosen > MAX_CLUSTER_SET_MEMBERS {
+        return (
+            format!("Choose at most {MAX_CLUSTER_SET_MEMBERS} clusters."),
+            true,
+        );
+    }
+    (format!("{chosen} of {} chosen.", rows.len()), false)
 }
 
 /// Plans `action` on the clusters the core admitted, once Home still shows what it showed.
@@ -363,8 +571,8 @@ fn admitted_then(
     }
     if planned.acting.is_empty() {
         let lines = plan_lines(&planned.order, &planned.refused, None, |c| names.exact(c));
-        // Says only why: there is nothing to confirm.
-        let (text, _) = plan_dialog(&FleetAction::RolloutRestart, &checked.object, &lines);
+        // Says only why, in the words of the action clicked: there is nothing to confirm.
+        let text = nothing_to_run(checked.choice, &checked.object, &lines);
         confirm::open(window, cx, text, |_, _| {});
         return;
     }
@@ -447,8 +655,9 @@ fn too_few(left_out: &[LeftOutMember], names: &ClusterNames) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{choice_of, listed, size_refusal};
+    use super::{choice_of, chooses_first, chosen_state, listed, size_refusal};
     use crate::ui::fleet_plan::FleetChoice;
+    use crate::ui::fleet_plan::TargetRow;
 
     #[test]
     fn the_clusters_read_as_a_list() {
@@ -466,7 +675,36 @@ mod tests {
         assert!(size_refusal(1).is_some());
         assert!(size_refusal(2).is_none());
         assert!(size_refusal(5).is_none());
-        let six = size_refusal(6).unwrap();
-        assert!(six.contains("2 to 5") && six.contains("on 6"), "{six}");
+        // More than a run takes is not refused: the click asks which of them first.
+        assert!(size_refusal(6).is_none());
+        assert!(!chooses_first(5));
+        assert!(chooses_first(6));
+        assert!(chooses_first(32));
+    }
+
+    // covers #1152: the list of clusters asks for 2 to 5 of them before anything is reviewed.
+    #[test]
+    fn the_cluster_list_takes_two_to_five() {
+        let rows = |chosen: usize| -> Vec<TargetRow> {
+            (0..8)
+                .map(|i| TargetRow {
+                    cluster: format!("c{i}"),
+                    shown: format!("c{i}"),
+                    says: String::new(),
+                    choosable: true,
+                    chosen: i < chosen,
+                })
+                .collect()
+        };
+        assert_eq!(
+            chosen_state(&rows(1)),
+            ("Choose at least 2 clusters.".to_owned(), true)
+        );
+        assert_eq!(chosen_state(&rows(2)), ("2 of 8 chosen.".to_owned(), false));
+        assert_eq!(chosen_state(&rows(5)), ("5 of 8 chosen.".to_owned(), false));
+        assert_eq!(
+            chosen_state(&rows(6)),
+            ("Choose at most 5 clusters.".to_owned(), true)
+        );
     }
 }

@@ -103,7 +103,7 @@ async fn a_recording_keeps_a_workloads_logs_events_and_usage() {
 
     let id = core
         .handle
-        .start_recording(CONTEXT, "demo", web())
+        .start_recording(CONTEXT, &server.url(), None, "demo", web())
         .await
         .expect("recording starts");
     server.wait_for_log_streams(2, WAIT).await.unwrap();
@@ -155,7 +155,10 @@ async fn a_recording_keeps_a_workloads_logs_events_and_usage() {
     assert!(contents.gaps.is_empty());
 
     // Recording the same workload again is the same recording.
-    let again = core.handle.start_recording(CONTEXT, "demo", web()).await;
+    let again = core
+        .handle
+        .start_recording(CONTEXT, &server.url(), None, "demo", web())
+        .await;
     assert_eq!(again, Ok(id));
 
     assert!(core.handle.stop_recording(id).await, "it was running");
@@ -178,7 +181,10 @@ async fn an_unknown_workload_kind_is_not_recorded() {
         name: "nightly".into(),
     };
 
-    let refused = core.handle.start_recording(CONTEXT, "demo", target).await;
+    let refused = core
+        .handle
+        .start_recording(CONTEXT, &server.url(), None, "demo", target)
+        .await;
 
     assert!(refused.is_err());
     let file = core.dir.path().join("config").join("recordings.sqlite");
@@ -197,7 +203,7 @@ async fn a_recording_of_a_pod_keeps_every_container() {
 
     let id = core
         .handle
-        .start_recording(CONTEXT, "demo", target)
+        .start_recording(CONTEXT, &server.url(), None, "demo", target)
         .await
         .expect("recording starts");
     server.wait_for_log_streams(2, WAIT).await.unwrap();
@@ -229,9 +235,37 @@ async fn a_blank_selector_is_not_recorded() {
         selector: " ".into(),
     };
 
-    let refused = core.handle.start_recording(CONTEXT, "demo", target).await;
+    let refused = core
+        .handle
+        .start_recording(CONTEXT, &server.url(), None, "demo", target)
+        .await;
 
     assert!(refused.is_err());
+    let file = core.dir.path().join("config").join("recordings.sqlite");
+    assert!(!file.exists(), "nothing is created for a refused recording");
+}
+
+// covers UP-110: a Record read from a context's old server is refused once the core has moved the
+// context to another server, even before the screen has heard: nothing is recorded on either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_read_before_a_repoint_is_refused() {
+    let first = FakeApiServer::start().await.unwrap();
+    let second = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&first, Some("demo"), Default::default()).await;
+
+    second
+        .write_kubeconfig(&core.dir.path().join("kubeconfig"), Some("demo"))
+        .unwrap();
+    core.handle.reload_kubeconfig().await.unwrap();
+    let refused = core
+        .handle
+        .start_recording(CONTEXT, &first.url(), None, "demo", web())
+        .await;
+
+    let why = refused.expect_err("a start read on the old server is refused");
+    assert!(why.contains("changed"), "{why}");
+    assert_eq!(first.open_log_streams(), 0);
+    assert_eq!(second.open_log_streams(), 0);
     let file = core.dir.path().join("config").join("recordings.sqlite");
     assert!(!file.exists(), "nothing is created for a refused recording");
 }
