@@ -1180,3 +1180,97 @@ async fn up_and_down_scroll_home_to_the_focused_control(cx: &mut TestAppContext)
         assert_eq!(seen.len(), IDS.len(), "{key} reached {seen:?}");
     }
 }
+
+// #1157: a card that needs confirming shows no counts, so Home has nothing polled for it, even
+// while the cluster's own foreground feed runs. Against the fake API server: `b` is selected,
+// but its Keep Watching was turned on for another server, so its card waits for confirmation.
+#[gpui_kit::test]
+async fn a_card_needing_confirmation_has_no_counts_polled(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+
+    use flint_core::settings::SETTINGS_FILE;
+    use flint_core::telemetry::{Availability, SideRead};
+    use flint_e2e::fake_api::{FakeApiServer, Gvr, Options, RequestRecord, write_kubeconfigs};
+
+    fn counts_polled(server: &FakeApiServer) -> usize {
+        let is_poll = |r: &RequestRecord| {
+            (r.is_about(&Gvr::core("events"))
+                && r.parsed_query().field_selector.as_deref() == Some("type=Warning"))
+                || r.path == Gvr::core("persistentvolumeclaims").collection_path(None)
+        };
+        server.requests().iter().filter(|r| is_poll(r)).count()
+    }
+
+    let b = FakeApiServer::start_blocking(Options::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let t = crate::ui::support_tests::open_workspace_with(cx, dir.path(), |dir, _| {
+        let path = dir.join("kubeconfig");
+        write_kubeconfigs(&path, &[(&b, "b", Some("demo"))]).unwrap();
+        let settings = "[[watched_clusters]]\ncontext = \"b\"\n\
+                        server = \"https://moved.example:6443\"\n";
+        std::fs::write(dir.join(SETTINGS_FILE), settings).unwrap();
+        vec![path]
+    })
+    .await;
+    let until = |cx: &mut TestAppContext,
+                 what: &str,
+                 limit: Duration,
+                 check: &dyn Fn(&TestAppContext) -> bool| {
+        let deadline = Instant::now() + limit;
+        loop {
+            cx.run_until_parked();
+            if check(cx) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out on {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    dispatch(cx, &t, "workspace::SelectCluster", json!({"cluster": "b"}));
+    let model = t.model.clone();
+    until(cx, "b's feed", WAIT, &|cx| {
+        model.read_with(cx, |model, _| {
+            model
+                .core()
+                .telemetry("b")
+                .is_some_and(|feed| feed.snapshot.availability == Availability::Checked)
+        })
+    });
+    // Away from the cluster's overview, which reads its counts while it shows, to a list that
+    // reads none, and then Home over it.
+    dispatch(cx, &t, "workspace::OpenView", json!({"kind": "nodes"}));
+    dispatch(cx, &t, "workspace::OpenHome", json!(null));
+    render(cx, &t);
+    let Main::Home { watched, .. } = state(cx, &t).main else {
+        panic!("not the home screen");
+    };
+    assert_eq!(
+        watched
+            .iter()
+            .map(|card| (card.cluster.as_str(), card.status))
+            .collect::<Vec<_>>(),
+        [("b", "sign-in needed")]
+    );
+    // What an earlier reader had read is forgotten at the end of its interval, only if nobody
+    // reads it now: Home must not.
+    until(cx, "b's counts forgotten", Duration::from_secs(60), &|cx| {
+        model.read_with(cx, |model, _| {
+            model
+                .core()
+                .telemetry("b")
+                .is_some_and(|feed| feed.reads.warning_events == SideRead::Waiting)
+        })
+    });
+    let before = counts_polled(&b);
+    let quiet = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < quiet {
+        render(cx, &t);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(matches!(state(cx, &t).main, Main::Home { .. }));
+    assert_eq!(
+        counts_polled(&b),
+        before,
+        "no Warning events or claims read for a card that needs confirming"
+    );
+}

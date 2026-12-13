@@ -11,7 +11,7 @@ use std::sync::Arc;
 use flint_core::KindId;
 use flint_core::combined::CombinedObjects;
 use flint_core::dashboard::ProblemCategory;
-use flint_core::telemetry::Availability;
+use flint_core::telemetry::{Availability, SideNeed};
 use gpui_kit::*;
 use jiff::Timestamp;
 
@@ -150,6 +150,7 @@ impl Workspace {
         window.focus(&focus, cx);
         release_unfocused_input(window, cx);
         self.nav.update(cx, |nav, cx| nav.set_overview(true, cx));
+        self.hold_set_usage(cx);
         self.refresh_set_dashboard(cx);
         cx.notify();
     }
@@ -174,6 +175,7 @@ impl Workspace {
             return;
         }
         let (kind, focus) = (run.kind.clone(), run.list.read(cx).focus_handle().clone());
+        self.hold_set_usage(cx);
         self.navigated(cx);
         self.nav
             .update(cx, |nav, cx| nav.set_selected(Some(kind), cx));
@@ -318,6 +320,22 @@ impl Workspace {
         let Some(view) = self.set_dashboard() else {
             return;
         };
+        // Only a member whose card may show its counts asks for them: one refused, moved or
+        // without its admitted feed has nothing polled for it.
+        let readable: Vec<String> = self
+            .member_reads(cx)
+            .into_iter()
+            .filter(|read| read.blocked.is_none() && read.telemetry.is_some())
+            .map(|read| read.cluster)
+            .collect();
+        let core = self.model.read(cx).core().clone();
+        view.update(cx, |view, _| {
+            view.counts.hold(
+                &core,
+                SideNeed::EventsAndClaims,
+                readable.iter().map(String::as_str),
+            );
+        });
         if view.read(cx).reading {
             view.update(cx, |view, _| view.dirty = true);
             return;

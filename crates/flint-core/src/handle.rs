@@ -1252,6 +1252,17 @@ impl CoreHandle {
         self.telemetry.updates()
     }
 
+    /// Has `cluster`'s feed poll `need` while the result lives: Warning events and claims, or pod
+    /// usage, which a feed reads only while someone does. A feed that starts later polls it too.
+    /// Starts no feed and connects nothing. Never blocks.
+    pub fn want_side_reads(
+        &self,
+        cluster: &str,
+        need: crate::telemetry::SideNeed,
+    ) -> crate::telemetry::SideInterest {
+        self.telemetry.want_side_reads(cluster, need)
+    }
+
     /// Opens a live list of `kind` on `cluster`. While the subscription lives, the kind is
     /// watched whenever the cluster is active, in both watch modes. The first
     /// [`Subscription::changed`] resolves at once, or, for a kind watched with nobody reading it,
@@ -1337,9 +1348,10 @@ impl CoreHandle {
 
     /// Marks the overview of the slot `generation` of `cluster` as showing until the result is
     /// dropped. The cluster's feed runs whether or not one is showing, in either watch mode
-    /// (#715). Reads only. A handle bound to a member starts nothing. Never blocks. The core
-    /// compares the generation as it registers, so a context re-pointed meanwhile registers
-    /// nothing, and [`OverviewInterest::telemetry`] never reads the feed of a later slot.
+    /// (#715). Once the core accepts the generation, and until the slot is replaced, the feed
+    /// also polls the cluster's Warning events and claims on the connection it already has. Reads
+    /// only. A handle bound to a member starts nothing. Never blocks. The core compares the generation as it registers, so a context re-pointed
+    /// meanwhile registers nothing, and [`OverviewInterest::telemetry`] never reads the feed of a later slot.
     pub fn open_overview_on(&self, cluster: &str, generation: u64) -> OverviewInterest {
         let id = self.next_subscription.fetch_add(1, Ordering::Relaxed);
         let (live, seen) = watch::channel(false);
@@ -2319,6 +2331,28 @@ impl CoreHandle {
         pin: &HelmPin,
         query: HelmQuery,
     ) -> impl Future<Output = Result<HelmOutput, HelmError>> + Send + 'static {
+        self.helm_read_limited(cluster, pin, query, crate::helm::READ_TIMEOUT)
+    }
+
+    /// [`Self::helm_read`] with `limit` in place of its time limit, so a test can run out of it.
+    #[cfg(feature = "test-support")]
+    pub fn helm_read_within(
+        &self,
+        cluster: &str,
+        pin: &HelmPin,
+        query: HelmQuery,
+        limit: Duration,
+    ) -> impl Future<Output = Result<HelmOutput, HelmError>> + Send + 'static {
+        self.helm_read_limited(cluster, pin, query, limit)
+    }
+
+    fn helm_read_limited(
+        &self,
+        cluster: &str,
+        pin: &HelmPin,
+        query: HelmQuery,
+        limit: Duration,
+    ) -> impl Future<Output = Result<HelmOutput, HelmError>> + Send + 'static {
         let client = self.helm_client(cluster, pin.clone());
         let after = self.clone();
         let cluster = cluster.to_owned();
@@ -2326,7 +2360,7 @@ impl CoreHandle {
         let run = spawn_aborting(&self.runtime, async move {
             let client = client.await?;
             let output = tokio::select! {
-                output = crate::helm::run(&client, &query) => output?,
+                output = crate::helm::run(&client, &query, limit) => output?,
                 refused = after.helm_refused(&cluster, &pin) => return Err(refused),
             };
             after.helm_client(&cluster, pin).await?;

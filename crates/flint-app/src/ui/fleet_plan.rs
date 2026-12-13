@@ -13,6 +13,7 @@ use flint_core::fleet::{
 use flint_core::write::{ResourceChange, ReviewedEdit, WorkloadStop, WriteTarget};
 use gpui_kit::Action;
 
+use super::blast_text;
 use super::confirm::{self, DialogText};
 use super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::resource_actions::{ResourceAction, RunningWrite, error_text};
@@ -45,6 +46,16 @@ impl FleetChoice {
         match self.resource_action() {
             Some(action) => action.cant(),
             None => "Can't apply YAML across the set",
+        }
+    }
+
+    /// Its verb in a sentence: "restart", "scale", "apply", "delete".
+    pub(in crate::ui) fn verb(self) -> &'static str {
+        match self {
+            FleetChoice::RolloutRestart => "restart",
+            FleetChoice::Scale => "scale",
+            FleetChoice::ApplyYaml => "apply",
+            FleetChoice::Delete => "delete",
         }
     }
 
@@ -150,6 +161,9 @@ pub(in crate::ui) enum Verdict {
     Acts {
         change: Vec<String>,
         warnings: Vec<String>,
+        /// What a delete takes with it on this member, read live by its review, as a delete of
+        /// one object says it: counts that could not be read say so.
+        blast: Vec<String>,
         /// An apply's dry-run diff on this member.
         diff: Vec<String>,
         /// An apply reviewed to stop every pod of a workload on this member, or perhaps to.
@@ -203,6 +217,7 @@ pub(in crate::ui) fn plan_lines(
                         };
                         Verdict::Acts {
                             change,
+                            blast: blast_text::lines(entry.blast()),
                             diff: entry.edit().map(edit_diff).unwrap_or_default(),
                             stops_workload: entry
                                 .edit()
@@ -322,6 +337,7 @@ pub(in crate::ui) fn plan_dialog(
             Verdict::Acts {
                 change,
                 warnings,
+                blast,
                 diff,
                 ..
             } => {
@@ -330,6 +346,7 @@ pub(in crate::ui) fn plan_dialog(
                         .trim_end()
                         .to_owned(),
                 );
+                text.extend(blast.iter().map(|b| format!("  {b}")));
                 text.extend(warnings.iter().map(|w| format!("  {w}")));
                 text.extend(diff.iter().take(DIFF_SHOWN).map(|d| format!("    {d}")));
                 if let Some(more) = diff_cut(diff) {
@@ -343,18 +360,7 @@ pub(in crate::ui) fn plan_dialog(
         }
     }
     if acting.is_empty() {
-        let dialog = DialogText {
-            title: format!("Nothing to run for {name}"),
-            text: format!(
-                "None of these clusters can be changed now.\n\n{}",
-                text[2..].join("\n")
-            ),
-            ok: "Close".to_owned(),
-            cancel: String::new(),
-            id: "fleet-plan-description",
-            default_cancel: false,
-        };
-        return (dialog, 0);
+        return (nothing_to_run(FleetChoice::from(action), object, lines), 0);
     }
     text.push(String::new());
     let pinned = pinned_lines(object, &acting);
@@ -386,6 +392,34 @@ pub(in crate::ui) fn plan_dialog(
             }),
     };
     (dialog, count)
+}
+
+/// What a fleet action says when none of `lines` can act: only why, in the words of the action
+/// asked for (a Scale says scale), and Close. Nothing to confirm.
+pub(in crate::ui) fn nothing_to_run(
+    choice: FleetChoice,
+    object: &FleetObject,
+    lines: &[PlanLine],
+) -> DialogText {
+    let name = confirm::title_name(&single_line(&object.name));
+    let why: Vec<String> = lines
+        .iter()
+        .map(|line| match &line.verdict {
+            Verdict::Refused(why) => format!("{}: left out: {why}", line.shown),
+            Verdict::Acts { .. } => format!("{}: left out", line.shown),
+        })
+        .collect();
+    DialogText {
+        title: format!("Nothing to {} for {name}", choice.verb()),
+        text: format!(
+            "None of these clusters can be changed now.\n\n{}",
+            why.join("\n")
+        ),
+        ok: "Close".to_owned(),
+        cancel: String::new(),
+        id: "fleet-plan-description",
+        default_cancel: false,
+    }
 }
 
 /// The step before an apply's or a delete's plan: each member with what its dry run said, to
@@ -427,7 +461,10 @@ pub(in crate::ui) fn target_rows(lines: &[PlanLine]) -> Vec<TargetRow> {
         .iter()
         .map(|line| {
             let (says, choosable) = match &line.verdict {
-                Verdict::Acts { change, .. } => (change.join(" "), true),
+                Verdict::Acts { change, blast, .. } => {
+                    let says = change.iter().chain(blast).cloned();
+                    (says.collect::<Vec<_>>().join(" "), true)
+                }
                 Verdict::Refused(why) => (format!("left out: {why}"), false),
             };
             TargetRow {
