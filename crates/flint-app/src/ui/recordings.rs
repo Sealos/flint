@@ -324,6 +324,29 @@ impl RecordingsView {
             .is_some_and(|o| matches!(o.lines, Load::Loading))
     }
 
+    /// Whether the open recording's logs, as last drawn, are scrolled to their end: `None` when
+    /// they are not drawn or all fit.
+    #[cfg(test)]
+    pub fn logs_drawn_at_end(&self) -> Option<bool> {
+        self.opened.as_ref()?.log_scroll.is_scrolled_to_end()
+    }
+
+    /// How far down the open recording's logs are scrolled, as last drawn.
+    #[cfg(test)]
+    pub fn logs_offset(&self) -> Option<f32> {
+        let opened = self.opened.as_ref()?;
+        let offset = opened.log_scroll.0.borrow().base_handle.offset().y;
+        Some(-f32::from(offset))
+    }
+
+    /// Scrolls the open recording's logs to line `ix`, as a reader would.
+    #[cfg(test)]
+    pub fn scroll_logs_to(&self, ix: usize) {
+        if let Some(opened) = &self.opened {
+            opened.log_scroll.scroll_to_item(ix, ScrollStrategy::Top);
+        }
+    }
+
     /// The line the logs were moved to.
     #[cfg(test)]
     pub fn moment_line(&self) -> Option<usize> {
@@ -542,15 +565,15 @@ impl RecordingsView {
                 // A moment asked for while this was read keeps its own read of lines.
                 if opened.lines_task.is_none() {
                     let lines = stretch.lines;
-                    let newest = lines.cut_before && opened.moment.is_none();
+                    // A live recording opens on its newest lines, and keeps up with them while
+                    // the logs are at their end: not once scrolled up, or moved to a moment.
+                    let follows = opened.summary.ended_ms.is_none()
+                        && opened.moment.is_none()
+                        && (first || opened.logs_at_end());
                     let last = lines.lines.len().checked_sub(1);
                     opened.lines = Load::Ready(Arc::new(lines));
                     opened.place_moment(cx);
-                    // A live recording opens on its newest lines.
-                    if first
-                        && newest
-                        && let Some(last) = last
-                    {
+                    if follows && let Some(last) = last {
                         opened
                             .log_scroll
                             .scroll_to_item(last, ScrollStrategy::Bottom);
@@ -1308,6 +1331,19 @@ impl Opened {
     }
 
     /// Finds the moment's line in the lines read, and scrolls to it.
+    /// Whether the logs show their last line: scrolled to the end, or on the way there, or all
+    /// in view.
+    fn logs_at_end(&self) -> bool {
+        let to_bottom = self
+            .log_scroll
+            .0
+            .borrow()
+            .deferred_scroll_to_item
+            .as_ref()
+            .is_some_and(|to| to.strategy == ScrollStrategy::Bottom);
+        to_bottom || self.log_scroll.is_scrolled_to_end().unwrap_or(true)
+    }
+
     fn place_moment(&mut self, cx: &mut Context<RecordingsView>) {
         let (Some(at_ms), Load::Ready(read)) = (self.moment, &self.lines) else {
             return;
