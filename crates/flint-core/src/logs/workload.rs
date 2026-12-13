@@ -20,7 +20,8 @@
 //! Timestamps are always requested, so each line also shows when it was written.
 //!
 //! **Limits.** At most [`SessionConfig::max_streams`] streams read at once; further containers
-//! wait in a queue (first come, first served) and start as others end. Without a `tail_lines`,
+//! wait in a queue (first come, first served) and start as others end. So do the containers of
+//! pods beyond [`SessionConfig::max_pods`], until a pod read so far is gone. Without a `tail_lines`,
 //! the buffer's line limit is shared out between the containers found when the session starts.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -357,6 +358,11 @@ impl WorkloadFeed {
     fn listed(&mut self) {
         let mut listed = self.listing.take().unwrap_or_default();
         listed.sort_by(|a, b| a.name.cmp(&b.name));
+        if self.config.max_pods < usize::MAX {
+            // Under a pod cap, pods with a restarted container, such as one crash looping or
+            // killed out of memory, are read first: they are what the recording is for.
+            listed.sort_by_key(|p| !p.containers.iter().any(|c| c.has_previous));
+        }
         let names: HashSet<&str> = listed.iter().map(|p| p.name.as_str()).collect();
         let gone: Vec<String> = self
             .known
@@ -446,7 +452,7 @@ impl WorkloadFeed {
         if self.queue.contains(&key) {
             return;
         }
-        if self.live() >= self.config.max_streams {
+        if self.live() >= self.config.max_streams || !self.pod_fits(&key) {
             self.queue.push_back(key);
             self.status_dirty = true;
             return;
@@ -494,13 +500,30 @@ impl WorkloadFeed {
         self.streams.retain(|e| {
             !e.stream.is_done() || known.get(&e.key.pod).is_some_and(|p| p.uid == e.key.uid)
         });
+        // First come, first served, among those whose pod may be read.
+        let mut waiting = std::mem::take(&mut self.queue);
         while self.live() < self.config.max_streams {
-            let Some(key) = self.queue.pop_front() else {
+            let Some(at) = waiting.iter().position(|key| self.pod_fits(key)) else {
                 break;
             };
+            let key = waiting.remove(at).expect("found in the queue");
             self.admit(key);
         }
+        // What could not start keeps its place, ahead of anything queued meanwhile.
+        waiting.append(&mut self.queue);
+        self.queue = waiting;
         self.status_dirty = true;
+    }
+
+    /// Whether `key`'s pod may be read: it is read already, or fewer than
+    /// [`SessionConfig::max_pods`] pods are.
+    fn pod_fits(&self, key: &Key) -> bool {
+        let read: HashSet<(&str, &str)> = self
+            .streams
+            .iter()
+            .map(|e| (e.key.pod.as_str(), e.key.uid.as_str()))
+            .collect();
+        read.contains(&(key.pod.as_str(), key.uid.as_str())) || read.len() < self.config.max_pods
     }
 
     /// A session that does not follow ends once every stream did.
@@ -896,6 +919,7 @@ mod tests {
                 max: Duration::from_secs(4),
             },
             max_streams,
+            max_pods: usize::MAX,
         }
     }
 
@@ -1107,6 +1131,58 @@ mod tests {
         let s = run.until(|s| pods_of(s).capped == 0).await;
         assert!(labels(&pods_of(&s)).contains(&"web-c/app"));
         assert_eq!(pods_of(&s).ended(), 1);
+    }
+
+    // covers UP-111: an automatic recording reads at most its pod cap; a pod beyond it waits
+    // until one read so far is gone, whatever room the stream cap leaves.
+    #[tokio::test(start_paused = true)]
+    async fn pods_beyond_the_pod_cap_wait_their_turn() {
+        let config = SessionConfig {
+            max_pods: 2,
+            ..config(1000, 32)
+        };
+        let mut run = start_with(target(deployment(), None), LogOptions::default(), config);
+        run.list(vec![
+            pod("web-a", "a", &[("app", true), ("proxy", true)]),
+            pod("web-b", "b", &[("app", true)]),
+            pod("web-c", "c", &[("app", true)]),
+        ]);
+        let s = run.until(|s| pods_of(s).capped == 1).await;
+        let status = pods_of(&s);
+        assert_eq!(status.pods, 3);
+        assert_eq!(labels(&status), ["web-a/app", "web-a/proxy", "web-b/app"]);
+
+        run.opened("web-b/app").await;
+        run.event(PodEvent::Delete(pod("web-b", "b", &[("app", true)])));
+        run.logs.close("web-b/app");
+        let s = run.until(|s| pods_of(s).capped == 0).await;
+        assert!(labels(&pods_of(&s)).contains(&"web-c/app"));
+    }
+
+    // covers UP-111: under a pod cap, a pod whose container restarted is read before healthy
+    // pods that sort ahead of it by name.
+    #[tokio::test(start_paused = true)]
+    async fn under_the_pod_cap_restarted_pods_are_read_first() {
+        let config = SessionConfig {
+            max_pods: 2,
+            ..config(1000, 32)
+        };
+        let mut run = start_with(target(deployment(), None), LogOptions::default(), config);
+        let mut crashing = pod("web-c", "c", &[("app", true)]);
+        crashing.containers[0].has_previous = true;
+        run.list(vec![
+            pod("web-a", "a", &[("app", true)]),
+            pod("web-b", "b", &[("app", true)]),
+            crashing,
+        ]);
+        let s = run.until(|s| pods_of(s).capped == 1).await;
+        let status = pods_of(&s);
+        let read = labels(&status);
+        assert!(
+            read.contains(&"web-c/app") && read.contains(&"web-a/app"),
+            "{read:?}"
+        );
+        assert!(!read.contains(&"web-b/app"), "{read:?}");
     }
 
     // covers UP-45

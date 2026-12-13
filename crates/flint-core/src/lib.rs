@@ -90,10 +90,10 @@ pub use exec::{
     ExecFailure, ExecFailureKind, ExecRequest, ExecSession, ExecSnapshot, ExecState, ExecUpdates,
 };
 pub use handle::{
-    ClusterSummary, ClustersSnapshot, Command, ConnectionIdentity, ConnectionProgress,
-    ConnectionState, CoreConfig, CoreHandle, Event, ForwardReconnect, LogSession, LogUpdates,
-    OverviewInterest, PROXY_REPORT_AFTER, ProxyApplied, ProxyReconnectReport, ReloadError,
-    SignInWait, SlotBinding, Subscription, WatchTiming,
+    AutoRecording, ClusterSummary, ClustersSnapshot, Command, ConnectionIdentity,
+    ConnectionProgress, ConnectionState, CoreConfig, CoreHandle, Event, ForwardReconnect,
+    LogSession, LogUpdates, OverviewInterest, PROXY_REPORT_AFTER, ProxyApplied,
+    ProxyReconnectReport, ReloadError, SignInWait, SlotBinding, Subscription, WatchTiming,
 };
 pub use kind_use::{KindUse, ObjectCount, UseTracker};
 pub use logs::{
