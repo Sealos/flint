@@ -1334,8 +1334,10 @@ fn eviction_frees_its_pass_in_bounded_steps_oldest_first() {
         assert!(steps < 100, "the pass does not end");
     }
     assert!(steps >= 2, "a pass of {pass} bytes ran in {steps} step");
-    assert!(before - recorded_bytes(&store, id) >= pass);
-    assert!(store.used_bytes().unwrap() < used);
+    // It ends once the file is back under 90% of its budget, or it freed its whole pass.
+    let after = store.used_bytes().unwrap();
+    assert!(after <= file_budget / 10 * 9 || before - recorded_bytes(&store, id) >= pass);
+    assert!(after < used);
     // The oldest lines went, and every newer one is still there.
     let (oldest, newest, rows): (i64, i64, i64) = store
         .connection()
@@ -1400,4 +1402,61 @@ fn eviction_takes_the_oldest_rows_across_tables_and_gaps() {
     );
     let kept = count(&store, "log_lines", id) + count(&store, "events", id);
     assert_eq!(kept, 40 - lines_from.min(events_from));
+}
+
+// A write the full file refused gets whole pages, however many tiny old recordings come first
+// in the eviction order: freeing their rows frees no page.
+#[test]
+fn a_full_write_frees_whole_pages_past_tiny_old_recordings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), budgeted(8 * 1024 * 1024)).unwrap();
+    for n in 0..20 {
+        let tiny = running(&mut store, &format!("tiny-{n}"));
+        store
+            .append(tiny, &identity(), lines(vec![line(n, "tiny")]))
+            .unwrap();
+    }
+    let big = running(&mut store, "big");
+    let text = "b".repeat(1000);
+    for at in 0..40 {
+        let rows = (0..50).map(|n| line(100 + at * 50 + n, &text)).collect();
+        store.append(big, &identity(), lines(rows)).unwrap();
+    }
+    let page: i64 = store
+        .connection()
+        .pragma_query_value(None, "page_size", |r| r.get(0))
+        .unwrap();
+    let want = 4 * page as u64;
+    let before = store.used_bytes().unwrap();
+    store.free_for(want).unwrap();
+    assert!(before - store.used_bytes().unwrap() >= want);
+}
+
+// A pass evicts only what was there when it started: rows stored while it runs are kept, and it
+// ends when nothing older is left to evict.
+#[test]
+fn an_eviction_pass_never_takes_rows_stored_after_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = 8 * 1024 * 1024;
+    let mut store = Store::open(dir.path(), budgeted(budget)).unwrap();
+    let small = running(&mut store, "small");
+    store
+        .append(small, &identity(), lines(vec![line(1, "old")]))
+        .unwrap();
+    // Starred data takes the file past 90% of its budget; it is never evicted.
+    let starred = running(&mut store, "starred");
+    store.set_starred(starred, true).unwrap();
+    fill_near(&mut store, starred, budget - budget / 8);
+    store.start_eviction().unwrap();
+    assert!(store.evicting());
+    restart_stream();
+    let new: Vec<_> = (0..5).map(|n| line(10_000 + n, "new")).collect();
+    store.append(small, &identity(), lines(new)).unwrap();
+    let mut steps = 0;
+    while store.evicting() {
+        store.evict_step().unwrap();
+        steps += 1;
+        assert!(steps < 100, "the pass does not end");
+    }
+    assert_eq!(stored_lines(&store, small), ["new"; 5]);
 }

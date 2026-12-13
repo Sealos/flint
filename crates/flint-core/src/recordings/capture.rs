@@ -19,8 +19,8 @@ use super::{
     RecordingId, SampleRow, Submitted,
 };
 use crate::logs::{
-    Feed, LineId, LineSource, LogLines, LogState, PodSetStatus, RESUME_GAP_NOTICE, SessionConfig,
-    Tap,
+    Feed, LineId, LineSource, LogLines, LogState, PodPin, PodSetStatus, RESUME_GAP_NOTICE,
+    SessionConfig, Tap,
 };
 use crate::metrics::{MetricsError, PodMetrics, fetch_pod_metrics};
 
@@ -95,6 +95,9 @@ pub(crate) struct Capture {
     pub every: Duration,
     /// Most pods whose events and usage are kept: those whose logs are read first.
     pub max_pods: usize,
+    /// For a single pod, the uid its log feeds and its events and usage are all bound to:
+    /// whichever finds the pod first sets it.
+    pub pod_pin: PodPin,
 }
 
 /// One log feed of a recording, and what was taken from it.
@@ -199,9 +202,6 @@ pub(crate) async fn run(
     stop: impl Future<Output = ()>,
 ) -> bool {
     let mut seen = Seen::default();
-    // A single pod's uid, once its first check found it: a new pod under the same name is not
-    // the recording's.
-    let mut bound: Option<String> = None;
     let mut gap: Option<GapReason> = None;
     let mut held = Held::default();
     let mut check = tokio::time::interval(capture.every);
@@ -227,7 +227,7 @@ pub(crate) async fn run(
                     () = &mut stop => break,
                     sampled = tokio::time::timeout(
                         READ_TIMEOUT,
-                        capture.sample(known, &mut next, &mut bound),
+                        capture.sample(known, &mut next),
                     ) => sampled,
                 };
                 match sampled {
@@ -407,7 +407,7 @@ impl Known {
 
 /// The pods a check found: by name, with each one's uid where it was listed.
 #[derive(Default)]
-pub(super) struct Pods {
+pub(crate) struct Pods {
     pub names: HashSet<String>,
     pub uids: HashSet<String>,
 }
@@ -439,7 +439,7 @@ impl Capture {
         let (id, identity) = (self.id, self.identity.clone());
         match self
             .recorder
-            .call(move |s| s.append(id, &identity, batch))
+            .call(move |s| s.append_whole(id, &identity, batch))
             .await
         {
             // Rows the database could not take are not stored, though the append answered.
@@ -511,15 +511,10 @@ impl Capture {
     /// One check: the recording's events and its pods' usage not recorded yet. A refused
     /// credential is [`Unavailable::SignInNeeded`]; any other failure leaves that part out until
     /// the next check.
-    async fn sample(
-        &self,
-        known: Known,
-        seen: &mut Seen,
-        bound: &mut Option<String>,
-    ) -> Result<Batch, Unavailable> {
+    async fn sample(&self, known: Known, seen: &mut Seen) -> Result<Batch, Unavailable> {
         let client = (self.clients)().await?;
         let mut batch = Batch::default();
-        let pods = self.pods(&client, known, bound).await?;
+        let pods = self.pods(&client, known).await?;
         let now = now_ms();
         let api = Api::<Event>::namespaced(client.clone(), &self.namespace);
         match pages(
@@ -547,13 +542,8 @@ impl Capture {
         Ok(batch)
     }
 
-    /// The recording's pods now. A single pod is `bound` to the uid it first had.
-    async fn pods(
-        &self,
-        client: &kube::Client,
-        known: Known,
-        bound: &mut Option<String>,
-    ) -> Result<Pods, Unavailable> {
+    /// The recording's pods now. A single pod is bound to the uid of [`Capture::pod_pin`].
+    async fn pods(&self, client: &kube::Client, known: Known) -> Result<Pods, Unavailable> {
         let selector = match &self.watched {
             Watched::Pod(name) => {
                 let api = Api::<Pod>::namespaced(client.clone(), &self.namespace);
@@ -565,7 +555,7 @@ impl Capture {
                         None
                     }
                 };
-                return Ok(single_pod(name, bound, found));
+                return Ok(single_pod(name, &self.pod_pin, found));
             }
             Watched::Selector(selector) => Some(selector.clone()),
             Watched::Workload { .. } => known.selector,
@@ -603,30 +593,21 @@ impl Capture {
 }
 
 /// The recording's pod `name`, `found` with this uid now, or not read (`None`). The first uid
-/// found binds the recording: once its pod is gone, a new pod of the same name is not the
-/// recording's, and neither are its events or usage.
-pub(super) fn single_pod(
-    name: &str,
-    bound: &mut Option<String>,
-    found: Option<Option<String>>,
-) -> Pods {
-    if bound.is_none()
-        && let Some(Some(uid)) = &found
-    {
-        *bound = Some(uid.clone());
+/// found, here or by the pod's log feeds, binds the recording through `pin`: from then on only
+/// the pod with that uid is the recording's. A new pod of the same name is not, and neither are
+/// its events or usage; nor is the pod under that name when it could not be read.
+pub(crate) fn single_pod(name: &str, pin: &PodPin, found: Option<Option<String>>) -> Pods {
+    if let Some(Some(uid)) = &found {
+        let _ = pin.set(Some(uid.clone()));
     }
-    let Some(uid) = bound.clone() else {
+    let Some(Some(uid)) = pin.get().cloned() else {
         // Not bound yet: by name, as the pod's events say.
         return Pods {
             names: HashSet::from([name.to_owned()]),
             uids: HashSet::new(),
         };
     };
-    // The pod under the name now is the recording's, or it could not be read: its usage counts.
-    let ours = match &found {
-        Some(now) => now.as_ref() == Some(&uid),
-        None => true,
-    };
+    let ours = matches!(&found, Some(Some(now)) if *now == uid);
     Pods {
         names: if ours {
             HashSet::from([name.to_owned()])

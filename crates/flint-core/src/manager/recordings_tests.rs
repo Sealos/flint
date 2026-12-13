@@ -321,6 +321,7 @@ async fn closing_ends_running_recordings_first() {
         clients: Arc::new(|| Box::pin(async { Err(Unavailable::Disconnected) })),
         every: Duration::from_millis(20),
         max_pods: usize::MAX,
+        pod_pin: Default::default(),
     };
     let running = shared.clone();
     tokio::spawn(async move { running.run(id, capture, Vec::new(), stopped, ended).await });
@@ -438,7 +439,8 @@ fn feeds_read_the_backfill_and_each_failed_instance_once() {
             },
         ],
     };
-    let plans = super::recordings::feed_plans(&subject, &[], &reading);
+    let plans =
+        super::recordings::feed_plans(&subject, &[], &reading, &crate::logs::PodPin::default());
     assert_eq!(plans.len(), 3);
 
     let workload = &plans[0];
@@ -468,4 +470,36 @@ fn feeds_read_the_backfill_and_each_failed_instance_once() {
 
     // Without a uid, nothing is pinned ahead: the read pins the pod it finds first.
     assert_eq!(plans[2].read.pod_pin.get(), None);
+}
+
+// A single pod's container feeds share one pin with its events and usage: they all follow the
+// uid whichever of them found the pod first, so a pod replaced under the same name between two
+// lookups is never mixed in.
+#[test]
+fn a_pods_feeds_share_the_recordings_uid_pin() {
+    use crate::logs::{LogSubject, LogTarget};
+    let subject = LogSubject::Pod(LogTarget {
+        namespace: "shop".into(),
+        pod: "db-0".into(),
+        container: None,
+    });
+    let reading = super::recordings::Reading {
+        since: jiff::Timestamp::from_second(1_700_000_000).unwrap(),
+        max_pods: 10,
+        previous: Vec::new(),
+    };
+    let pin = crate::logs::PodPin::default();
+    let containers = ["app".to_owned(), "sidecar".to_owned()];
+    let plans = super::recordings::feed_plans(&subject, &containers, &reading, &pin);
+    assert_eq!(plans.len(), 2);
+    for plan in &plans {
+        assert!(
+            Arc::ptr_eq(&plan.read.pod_pin, &pin),
+            "one pin for every container"
+        );
+    }
+    // The telemetry finds the pod first: the feeds read that pod and no other.
+    let pods = crate::recordings::capture::single_pod("db-0", &pin, Some(Some("uid-a".into())));
+    assert_eq!(pods.uids.len(), 1);
+    assert_eq!(plans[1].read.pod_pin.get(), Some(&Some("uid-a".to_owned())));
 }
