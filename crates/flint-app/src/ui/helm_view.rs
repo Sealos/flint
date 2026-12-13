@@ -262,8 +262,6 @@ pub struct HelmView {
     /// What the list shown leaves out: that its read ran out of time ([`TIMED_OUT_NOTE`]), or
     /// that only some namespaces could be read ([`flint_core::helm::LimitedView::note`]).
     limited: Option<String>,
-    /// The list shown is one its read ran out of time for.
-    timed_out: bool,
     focus: FocusHandle,
     releases: Load<Arc<[HelmRelease]>>,
     /// When `releases` was last read successfully.
@@ -303,7 +301,6 @@ impl HelmView {
             pin: None,
             _pinning,
             limited: None,
-            timed_out: false,
             focus: cx.focus_handle(),
             releases: Load::Loading,
             read_at: None,
@@ -442,9 +439,10 @@ impl HelmView {
             .map(|(name, namespace)| (name.to_owned(), namespace.to_owned()));
         self.refreshing = false;
         let kept = matches!(self.releases, Load::Ready(_));
-        // A list read in time is not given up for a shorter part of one: that read failed.
+        // A list is not given up for a shorter part of one, whether or not it was part of one
+        // itself: that read failed.
         let shown = match &self.releases {
-            Load::Ready(releases) if !self.timed_out => releases.len(),
+            Load::Ready(releases) => releases.len(),
             _ => 0,
         };
         match result {
@@ -465,7 +463,6 @@ impl HelmView {
                     .chain(limited.iter().map(|limited| limited.note()))
                     .collect();
                 self.limited = (!notes.is_empty()).then(|| notes.join(" "));
-                self.timed_out = timed_out;
                 self.read_at = Some(jiff::Timestamp::now());
                 self.read_error = None;
                 self.selected = keep_selection(
@@ -1429,6 +1426,21 @@ mod tests {
         let (rows, note) = view.read_with(cx, |view, _| (view.row_labels(), view.limited.clone()));
         assert_eq!(rows.len(), 3, "{rows:?}");
         assert_eq!(note.as_deref(), Some(TIMED_OUT_NOTE));
+
+        // So is a longer part of one, by a shorter part of another, and so is its selection.
+        view.update(cx, |view, cx| view.select(2, cx));
+        view.update(cx, |view, cx| {
+            view.list_loaded(Ok(list(&["api"], true)), cx)
+        });
+        let (rows, selected, text) = view.read_with(cx, |view, _| {
+            (view.row_labels(), view.selected, view.status_text())
+        });
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(selected, Some(2));
+        assert!(
+            text.ends_with(&format!("Could not read: {}", HelmError::TimedOut)),
+            "{text}"
+        );
     }
 
     // A history that leaves revisions out says so after its last row.

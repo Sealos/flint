@@ -772,3 +772,22 @@ async fn a_silent_namespace_does_not_hold_back_the_rest() {
     assert!(timed_out);
     assert_eq!(rows.len(), 19, "{rows:?}");
 }
+
+// Secrets refused everywhere and ConfigMaps that never answer: the cluster did not answer in
+// time, which a retry may mend; it is not that credentials may not read.
+#[tokio::test(start_paused = true)]
+async fn a_silent_driver_beside_refused_secrets_is_a_timeout() {
+    let client = client(|path, _| match path {
+        "/api/v1/secrets" | "/api/v1/namespaces/apps/secrets" => Some((403, json!({}))),
+        "/api/v1/namespaces" => Some((
+            200,
+            json!({"kind": "PartialObjectMetadataList",
+                   "items": [{"metadata": {"name": "apps"}}]}),
+        )),
+        _ => None,
+    });
+    assert_eq!(
+        run(&client, &HelmQuery::List, READ_TIMEOUT).await,
+        Err(HelmError::TimedOut)
+    );
+}

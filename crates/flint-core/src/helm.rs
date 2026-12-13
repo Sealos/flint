@@ -429,8 +429,10 @@ async fn listing(client: &kube::Client, deadline: Instant) -> Result<Listing, He
         scan(client, Driver::ConfigMaps, &namespaces, deadline),
     )
     .await?;
+    // A ConfigMap list that did not answer may hold releases: that is a timeout, not a refusal.
     if let Err(error) = secrets.readable
         && config_maps.listing.stored.is_empty()
+        && !config_maps.listing.timed_out
     {
         return Err(error);
     }
