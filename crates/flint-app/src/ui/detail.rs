@@ -34,8 +34,7 @@ use super::menu_fit::{fit_picker, picker_item};
 use super::menu_record;
 use super::notice::{clamped, notice, notice_detail, notice_with};
 use super::object::{
-    self, ConditionHealth, ContainerFacts, ContainerHealth, MASK, Overview, PodContainer,
-    SecretValue,
+    self, ContainerFacts, ContainerHealth, MASK, Overview, PodContainer, SecretValue,
 };
 use super::registry::{
     self, ApplyYamlEdit, BackToYamlEdit, CancelYamlEdit, Close, EditYaml, OpenContainerLogs,
@@ -646,8 +645,6 @@ impl DetailView {
             && !(self.gone && self.freshness.state().is_current())
     }
 
-    /// `color`, or the muted colour while the copy shown may be out of date: a status from
-    /// before an outage must not read as the object's status now.
     /// One container of a Pod: its state, readiness, restarts and image, and how its previous
     /// instance ended.
     fn render_container(&self, i: usize, c: &ContainerFacts, theme: &Theme) -> AnyElement {
@@ -724,6 +721,8 @@ impl DetailView {
             .into_any_element()
     }
 
+    /// `color`, or the muted colour while the copy shown may be out of date: a status from
+    /// before an outage must not read as the object's status now.
     fn status_color(&self, color: Hsla, theme: &Theme) -> Hsla {
         if self.freshness.is_stale() {
             theme.muted_foreground

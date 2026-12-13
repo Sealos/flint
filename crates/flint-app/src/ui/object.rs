@@ -178,39 +178,6 @@ pub struct Condition {
     pub last_transition: String,
 }
 
-/// Whether a condition's status is good, bad or unknown to say.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConditionHealth {
-    Good,
-    Bad,
-    Unknown,
-}
-
-impl Condition {
-    /// Whether the condition, as it stands, is good. Most conditions are good when `True`
-    /// (Ready, Available); those named for a fault (MemoryPressure, NetworkUnavailable,
-    /// ReplicaFailure, Failed) are good when `False`. Any other status is unknown.
-    pub fn health(&self) -> ConditionHealth {
-        let holds = match self.status.as_str() {
-            "True" => true,
-            "False" => false,
-            _ => return ConditionHealth::Unknown,
-        };
-        if holds == !names_a_fault(&self.type_) {
-            ConditionHealth::Good
-        } else {
-            ConditionHealth::Bad
-        }
-    }
-}
-
-/// A condition type that, when `True`, reports a fault rather than a healthy state.
-fn names_a_fault(type_: &str) -> bool {
-    const SUFFIXES: [&str; 4] = ["Pressure", "Unavailable", "Failure", "Failed"];
-    const NAMES: [&str; 3] = ["Stalled", "Degraded", "DisruptionTarget"];
-    SUFFIXES.iter().any(|suffix| type_.ends_with(suffix)) || NAMES.contains(&type_)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretData {
     pub type_: String,
@@ -962,46 +929,6 @@ mod tests {
         assert!(decode_base64("Y").is_none());
         assert!(decode_base64("YQ===").is_none());
         assert!(decode_base64("a b").is_none());
-    }
-
-    fn condition(type_: &str, status: &str) -> Condition {
-        Condition {
-            type_: type_.to_owned(),
-            status: status.to_owned(),
-            reason: String::new(),
-            message: String::new(),
-            last_transition: String::new(),
-        }
-    }
-
-    #[test]
-    fn a_condition_named_for_a_fault_is_good_when_false() {
-        use ConditionHealth::{Bad, Good, Unknown};
-        let cases = [
-            ("Ready", "True", Good),
-            ("Ready", "False", Bad),
-            ("MemoryPressure", "False", Good),
-            ("MemoryPressure", "True", Bad),
-            ("DiskPressure", "True", Bad),
-            ("PIDPressure", "False", Good),
-            ("NetworkUnavailable", "False", Good),
-            ("NetworkUnavailable", "True", Bad),
-            ("Available", "True", Good),
-            ("Progressing", "True", Good),
-            ("ReplicaFailure", "True", Bad),
-            ("Failed", "True", Bad),
-            ("Complete", "True", Good),
-            ("DisruptionTarget", "True", Bad),
-            ("Ready", "Unknown", Unknown),
-            ("MemoryPressure", "Unknown", Unknown),
-        ];
-        for (type_, status, health) in cases {
-            assert_eq!(
-                condition(type_, status).health(),
-                health,
-                "{type_}={status}"
-            );
-        }
     }
 
     #[test]
