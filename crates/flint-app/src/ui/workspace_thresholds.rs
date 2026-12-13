@@ -16,6 +16,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 use super::super::registry::{ActionError, Bind, Guards};
+use super::super::settings_auto_record::{self, EditClusterAutoRecord};
 use super::super::settings_draft::{Change, Field};
 use super::super::settings_keep_watching::{self as keep_watching, EditClusterKeepWatching};
 use super::super::settings_thresholds::{
@@ -101,6 +102,15 @@ impl Workspace {
                     .and_then(|()| ws.keep_watching_on(&action.cluster, cx).map(drop))
                     .map_err(ActionError::rejected::<EditClusterKeepWatching>)
             })
+            .add::<EditClusterAutoRecord>(editable, |ws, action, cx| {
+                // Turning it off always can, also for a context gone from the kubeconfig.
+                if !action.enabled {
+                    return Ok(());
+                }
+                ws.auto_record_server(&action.cluster, cx)
+                    .map(drop)
+                    .map_err(ActionError::rejected::<EditClusterAutoRecord>)
+            })
             .add::<ResetClusterOverrides>(editable, |ws, action, cx| {
                 let has_row = ws
                     .override_rows(cx)
@@ -147,6 +157,9 @@ impl Workspace {
         })
         .bind::<EditClusterKeepWatching>(|ws, action, _, cx| {
             ws.edit_cluster_keep_watching(&action.cluster, action.enabled, cx)
+        })
+        .bind::<EditClusterAutoRecord>(|ws, action, _, cx| {
+            ws.edit_cluster_auto_record(&action.cluster, action.enabled, cx)
         })
         .bind::<ResetClusterOverrides>(|ws, action, window, cx| {
             ws.reset_cluster_overrides(&action.cluster, window, cx)
@@ -482,6 +495,38 @@ impl Workspace {
         self.edit_settings(change, cx);
     }
 
+    /// What turning Record trouble on for `context` pins it to: the server the kubeconfig gives
+    /// it now, with its proxy. Refused for a context not in the kubeconfig or without a server.
+    fn auto_record_server(&self, context: &str, cx: &App) -> Result<String, String> {
+        self.settings_clusters(cx)
+            .into_iter()
+            .find(|c| c.context == context && c.server.is_some())
+            .and_then(|c| c.watch_server)
+            .ok_or_else(|| {
+                format!("\"{context}\" is not a cluster in your kubeconfig with a server")
+            })
+    }
+
+    /// Turns recording `context`'s trouble by itself on or off in the draft.
+    fn edit_cluster_auto_record(&mut self, context: &str, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings_page.saving.is_some() {
+            return;
+        }
+        let server = if enabled {
+            if self.row_of(context, cx).is_none() {
+                return;
+            }
+            match self.auto_record_server(context, cx) {
+                Ok(server) => Some(server),
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
+        self.keep_row(context);
+        self.edit_settings(settings_auto_record::change(context, server), cx);
+    }
+
     /// For the background sign-in switch of a Cluster overrides row alone: asks the core for an
     /// offer for `context` at the definition `shown` the switch showed, sealed over that
     /// definition and the program it runs now, and holds it approved once it comes; or drops it
@@ -800,6 +845,12 @@ impl Workspace {
                     self.edit_cluster_keep_watching(&row.context, !on, cx);
                 }
             }
+            ThresholdStop::Record(index) => {
+                if let Some(row) = row(index) {
+                    let on = row.auto_record(&shown);
+                    self.edit_cluster_auto_record(&row.context, !on, cx);
+                }
+            }
             ThresholdStop::SignIn(index) => {
                 // Consent comes from the switch alone: with focus on it, Enter and Space are not
                 // bound (see `SETTINGS_ACTIVATE_KEYS`) and reach it directly. Without, this
@@ -1034,6 +1085,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.ask_settings_offer(context, shown, cx);
+    }
+
+    /// The draft's Record trouble edit of `context`, if any.
+    #[cfg(test)]
+    pub(in crate::ui) fn settings_auto_record_edit(&self, context: &str) -> Option<Change> {
+        self.settings_page
+            .draft
+            .edit_of(&Field::AutoRecord(context.to_owned()))
+            .cloned()
     }
 
     /// Why `context`'s row says its Keep watching stays off, if it does.

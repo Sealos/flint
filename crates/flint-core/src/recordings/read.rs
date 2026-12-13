@@ -131,7 +131,9 @@ impl Reader {
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => Ok(None),
-            v if v == schema::VERSION => Ok(Some(Reader { conn })),
+            // An older version reads the same: later steps add only what writers keep, and the
+            // first writer to open it brings it up to date.
+            v if (1..=schema::VERSION).contains(&v) => Ok(Some(Reader { conn })),
             v => Err(RecordingError::UnknownSchema(v)),
         }
     }
@@ -526,6 +528,46 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    // A store an earlier build wrote, not opened by a writer since, is still read; a newer one
+    // is not.
+    #[test]
+    fn a_reader_reads_an_older_store_and_refuses_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::super::DATABASE_FILE);
+        {
+            // As a version-1 build made it: no owner column.
+            let mut conn = Connection::open(&path).unwrap();
+            schema::ensure_up_to(&mut conn, 1).unwrap();
+            assert!(conn.prepare("SELECT owner FROM recordings").is_err());
+            conn.execute_batch(
+                "INSERT INTO clusters (id, identity, context, enabled)
+                     VALUES (1, zeroblob(32), 'dev', 1);
+                 INSERT INTO recordings (cluster_id, namespace, target_kind, target, started_ms)
+                     VALUES (1, 'shop', 'pod', 'p', 5);",
+            )
+            .unwrap();
+        }
+        let reader = Reader::open(dir.path()).unwrap().expect("a store");
+        let Answer::List(listed) = reader.query(Query::List).unwrap() else {
+            panic!("the recordings");
+        };
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].target, RecordingTarget::Pod { name: "p".into() });
+        assert_eq!(
+            (listed[0].context.as_str(), listed[0].started_ms),
+            ("dev", 5)
+        );
+        drop(reader);
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", schema::VERSION + 1)
+            .unwrap();
+        drop(conn);
+        assert!(matches!(
+            Reader::open(dir.path()),
+            Err(RecordingError::UnknownSchema(_))
+        ));
     }
 
     // A second process reads the store without ending what the first one records.

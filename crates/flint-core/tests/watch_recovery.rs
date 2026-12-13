@@ -13,15 +13,19 @@
 
 use std::path::PathBuf;
 use std::process::Command as Process;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use flint_core::handle::{Command, ConnectionState, CoreConfig, CoreHandle, Event};
-use flint_core::{KindId, KindSnapshot, Settings, Subscription, SyncState, cluster, kubeconfig};
+use flint_core::{KindId, Settings, SyncState, cluster, kubeconfig};
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace};
 use kube::Client;
 use kube::api::{Api, DeleteParams, PostParams};
 use serde_json::json;
+
+#[allow(dead_code, reason = "uses only a few of the shared helpers")]
+mod support;
+
+use support::{create_namespace, test_kubeconfig, until_within as until};
 
 const NAMESPACE: &str = "m1fix-recovery";
 /// How long the lists may take to be live again after the API server is back.
@@ -42,25 +46,6 @@ impl Drop for Restart {
     fn drop(&mut self) {
         let _ = Process::new("docker").args(["start", &self.0]).status();
     }
-}
-
-async fn until(
-    sub: &mut Subscription,
-    within: Duration,
-    what: &str,
-    pred: impl Fn(&KindSnapshot) -> bool,
-) -> Arc<KindSnapshot> {
-    tokio::time::timeout(within, async {
-        loop {
-            let snap = sub.latest();
-            if pred(&snap) {
-                return snap;
-            }
-            assert!(sub.changed().await, "core stopped");
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{what} not reached: {:?}", sub.peek().state))
 }
 
 /// A client that waits for the API server to answer again.
@@ -117,21 +102,13 @@ async fn lists_recover_after_the_api_server_restarts() {
         );
         return;
     }
-    let path = PathBuf::from(
-        std::env::var("FLINT_TEST_KUBECONFIG").expect("FLINT_TEST_KUBECONFIG must be set"),
-    );
+    let path = test_kubeconfig();
     let container = std::env::var("FLINT_TEST_CONTROL_PLANE")
         .unwrap_or_else(|_| "flint-dev-control-plane".to_owned());
     let kube = admin(&path, Duration::from_secs(10)).await;
     let namespaces: Api<Namespace> = Api::all(kube.clone());
     remove_namespace(&namespaces, Duration::from_secs(60)).await;
-    namespaces
-        .create(
-            &PostParams::default(),
-            &serde_json::from_value(json!({"metadata": {"name": NAMESPACE}})).unwrap(),
-        )
-        .await
-        .unwrap();
+    create_namespace(&kube, NAMESPACE).await;
 
     let dir = tempfile::tempdir().unwrap();
     let core = CoreHandle::start(CoreConfig {
