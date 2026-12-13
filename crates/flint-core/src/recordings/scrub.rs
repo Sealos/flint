@@ -446,18 +446,9 @@ mod tests {
     #[test]
     fn a_credential_key_on_the_closing_cookie_bracket_redacts_the_next_line() {
         let s = source();
-        assert_eq!(
-            pass(&s, r#""Cookie": ["#).as_deref(),
-            Some(r#""Cookie": ["#)
-        );
-        assert_eq!(
-            pass(&s, r#"  "session=abc""#).as_deref(),
-            Some(COOKIE_MARKER)
-        );
-        assert_eq!(
-            pass(&s, r#"], "token":"#).as_deref(),
-            Some(r#"], "token":"#)
-        );
+        assert_eq!(pass(&s, r#""Cookie": ["#).as_deref(), Some(r#""Cookie": ["#));
+        assert_eq!(pass(&s, r#"  "session=abc""#).as_deref(), Some(COOKIE_MARKER));
+        assert_eq!(pass(&s, r#"], "token":"#).as_deref(), Some(r#"], "token":"#));
         assert_eq!(
             pass(&s, "super-secret-value").as_deref(),
             Some(VALUE_MARKER)
