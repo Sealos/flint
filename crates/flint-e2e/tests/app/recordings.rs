@@ -140,7 +140,16 @@ fn up_110_record_a_pod_from_the_detail_pane_and_the_palette() -> Result<()> {
 fn up_110_record_a_problem_from_home() -> Result<()> {
     let cluster = TestCluster::fake(Options::default())?;
     let fake = cluster.fake_server().expect("a fake server");
-    let app = App::launch(AppOptions::new(&cluster.kubeconfig).kept_watching(&cluster.context))?;
+    let settings = format!(
+        "[[watched_clusters]]\ncontext = \"{}\"\nserver = \"{}\"\n",
+        cluster.context,
+        fake.url()
+    );
+    let app = App::launch(
+        AppOptions::new(&cluster.kubeconfig)
+            .settings(&settings)
+            .kept_watching(&cluster.context),
+    )?;
     connect(&app, &cluster.context)?;
     app.dispatch(
         "workspace::DisconnectCluster",
