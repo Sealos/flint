@@ -1873,6 +1873,20 @@ fn up_85_one_critical_member_ranks_over_one_with_more_warnings() -> Result<()> {
         },
     )?;
     app.screenshot("up85-severity-before-count")?;
+    // covers #1167: b's critical problem draws its card as a saved set's card draws one; a's
+    // warnings draw it as a warning.
+    let state = app.state()?;
+    let tones: Vec<_> = dashboard(&state)["cards"]
+        .as_array()
+        .context("the cards")?
+        .iter()
+        .map(|card| (card["cluster"].clone(), card["tone"].clone()))
+        .collect();
+    assert_eq!(
+        tones,
+        [(json!(B), json!("critical")), (json!(A), json!("warning"))],
+        "{tones:?}"
+    );
 
     app.quit()?;
     drain_after_quit();
