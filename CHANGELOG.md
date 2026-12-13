@@ -1,5 +1,59 @@
 # Changelog
 
+## [0.11.0](https://github.com/Sealos/flint/compare/v0.10.0...v0.11.0) (2026-12-13)
+
+
+### Features
+
+* **app:** add Show Alerts to the View menu ([#1135](https://github.com/Sealos/flint/issues/1135)) ([e9f495c](https://github.com/Sealos/flint/commit/e9f495c2c3206ee85b6a4877878704efe3c576bc)), closes [#1065](https://github.com/Sealos/flint/issues/1065)
+* **app:** follow a single cluster's rollout after a scale, restart or apply ([#1119](https://github.com/Sealos/flint/issues/1119)) ([b829c6c](https://github.com/Sealos/flint/commit/b829c6cecfe46dfd9818ae8511031a2c2b84846f))
+* **app:** keep incident history across restarts ([#1110](https://github.com/Sealos/flint/issues/1110)) ([af6eaed](https://github.com/Sealos/flint/commit/af6eaed4179a13716e4d9711571c392e43b97034))
+* **app:** list recordings and open one as a timeline of events, usage and logs ([#1139](https://github.com/Sealos/flint/issues/1139)) ([a1ebbb8](https://github.com/Sealos/flint/commit/a1ebbb8e0022aa09a97234533e89097cada29264))
+* **app:** range picker, threshold line and keyboard readout on dashboard history charts ([#1105](https://github.com/Sealos/flint/issues/1105)) ([9bf8abf](https://github.com/Sealos/flint/commit/9bf8abf866f5d5b1b857dc3fc47414062ff6b90e))
+* **app:** rank cluster sets by their members' problems and edit set members ([#1115](https://github.com/Sealos/flint/issues/1115)) ([3cc7911](https://github.com/Sealos/flint/commit/3cc7911d4ddf20f9f0990738d18bfae0e00d3424))
+* **app:** record a workload or pod from the UI, and stop, star and delete recordings ([#1201](https://github.com/Sealos/flint/issues/1201)) ([b1eaefb](https://github.com/Sealos/flint/commit/b1eaefb2c87fbaecd908bfd246d3d00407fc590a)), closes [#1200](https://github.com/Sealos/flint/issues/1200)
+* **app:** search every set member with Cmd-P and Open Kind, and filter a set by namespace ([#1116](https://github.com/Sealos/flint/issues/1116)) ([801d1a9](https://github.com/Sealos/flint/commit/801d1a9f7e5ea142600743c74cf57a1299083ce7))
+* **app:** show each cluster's colour tag and protection on write confirmations ([#1138](https://github.com/Sealos/flint/issues/1138)) ([c6e8092](https://github.com/Sealos/flint/commit/c6e80923755a6ed7ef49d2bdaea2ba8b438ef6ed)), closes [#1072](https://github.com/Sealos/flint/issues/1072)
+* **app:** show pods and usage columns in cluster set lists ([#1130](https://github.com/Sealos/flint/issues/1130)) ([a32892c](https://github.com/Sealos/flint/commit/a32892ca0765ea0de38142e8a84c215a7d920a51))
+* **app:** space toggles members in Choose Clusters and Compare stays inside a set ([#1128](https://github.com/Sealos/flint/issues/1128)) ([a74ceeb](https://github.com/Sealos/flint/commit/a74ceeb4c10b27fa73ffe9671b4b0a57aa6baace))
+* **app:** trigger a CronJob now through the reviewed write path ([#1113](https://github.com/Sealos/flint/issues/1113)) ([2d9b236](https://github.com/Sealos/flint/commit/2d9b2365b663667d992b9bd0e6a75125618edd60))
+* **app:** undo a Deployment's rollout to the previous revision with a diff ([#1129](https://github.com/Sealos/flint/issues/1129)) ([cd279f9](https://github.com/Sealos/flint/commit/cd279f96a52be5745d2237ac42d2a2f291ae634b))
+* **app:** unsnooze an alert and choose how long to snooze it ([#1122](https://github.com/Sealos/flint/issues/1122)) ([74a5833](https://github.com/Sealos/flint/commit/74a583378097aa11bf26b7974bb76e09cc7a5b28))
+* **app:** watch a cluster set as one unit ([#1089](https://github.com/Sealos/flint/issues/1089)) ([2330015](https://github.com/Sealos/flint/commit/233001513e936ffa262dc5c47f5ff37153ecaf53))
+* **core:** build a namespace's ownership tree for the resource diagram ([#1147](https://github.com/Sealos/flint/issues/1147)) ([7b84da2](https://github.com/Sealos/flint/commit/7b84da22b7789415e85e9cf035fdda21ae60fad9))
+* **core:** read Helm releases natively, without the helm binary ([#1108](https://github.com/Sealos/flint/issues/1108)) ([0c677bb](https://github.com/Sealos/flint/commit/0c677bb99b3aba91c3f6765192ec66ff074ef2c7))
+* **core:** record a workload automatically when it gets into trouble ([#1143](https://github.com/Sealos/flint/issues/1143)) ([e3c8606](https://github.com/Sealos/flint/commit/e3c8606dbebeddb7de8daf3d2c529e108d72c601))
+* **core:** record a workload's logs, events and usage to local storage ([#1131](https://github.com/Sealos/flint/issues/1131)) ([5e4a723](https://github.com/Sealos/flint/commit/5e4a723aa6b6f0320c486441cafdde504aee9242))
+* **core:** report failed and stuck Helm releases as problems ([#1121](https://github.com/Sealos/flint/issues/1121)) ([040949f](https://github.com/Sealos/flint/commit/040949f082ac46a28867a048619be4b0924b48b9)), closes [#1088](https://github.com/Sealos/flint/issues/1088)
+
+
+### Bug Fixes
+
+* **app:** act on more than five clusters from Home, show the fleet delete blast radius, guard only written members ([#1175](https://github.com/Sealos/flint/issues/1175)) ([56259f1](https://github.com/Sealos/flint/commit/56259f1794d1cacc04a4d2cd30a72d8ae4bb6032))
+* **app:** arrow keys enter and leave every Alerts inbox level on either side ([#1202](https://github.com/Sealos/flint/issues/1202)) ([17d8dfa](https://github.com/Sealos/flint/commit/17d8dfaf0571fadb8f20fb98daf902fcbeea5107))
+* **app:** detail pane conditions, workload usage and containers, set list old revisions ([#1174](https://github.com/Sealos/flint/issues/1174)) ([baa144f](https://github.com/Sealos/flint/commit/baa144f3c27688cae1793c1d504b537b55983f75))
+* **app:** fit the list beside the detail pane and wrap read-only yaml ([#1134](https://github.com/Sealos/flint/issues/1134)) ([158a6c2](https://github.com/Sealos/flint/commit/158a6c23476c6d2e517157fa0ddea79d7bce3862))
+* **app:** fix negative-polarity condition colors, focus rings, recordings keymap, and site contrast ([#1192](https://github.com/Sealos/flint/issues/1192)) ([8d84b3f](https://github.com/Sealos/flint/commit/8d84b3fda2d7e564c2aa17aea3c14cea7c38427b))
+* **app:** group the Alerts inbox by cluster and label every action ([#1173](https://github.com/Sealos/flint/issues/1173)) ([7045e16](https://github.com/Sealos/flint/commit/7045e16d1f17197587a6e9dc6f725e0ead648874))
+* **app:** keyboard access in the multi-cluster screens ([#1111](https://github.com/Sealos/flint/issues/1111)) ([c48901d](https://github.com/Sealos/flint/commit/c48901d91c6b0a70ffd796e85ddcb3ace7880afc))
+* **app:** layout and wording fixes from the e2e screenshots ([#1127](https://github.com/Sealos/flint/issues/1127)) ([148d6fe](https://github.com/Sealos/flint/commit/148d6fe7270b6b9c8b171a7459cc3d260276a7a3))
+* **app:** open a Home problem after leaving a cluster set ([#1142](https://github.com/Sealos/flint/issues/1142)) ([9095cdf](https://github.com/Sealos/flint/commit/9095cdf3f075eaab9f0da348945980386ce1a232))
+* **app:** press the part of a wide list row in view in automation clicks ([#1114](https://github.com/Sealos/flint/issues/1114)) ([09c78fb](https://github.com/Sealos/flint/commit/09c78fb6ecb2d73cb517a2fbfbcb2eba727d9a03))
+* **app:** show Helm releases without reading every record first ([#1180](https://github.com/Sealos/flint/issues/1180)) ([ee2d01b](https://github.com/Sealos/flint/commit/ee2d01b794d6bba9bb6158f3f529d0a7194ec4ec))
+* bound navigation section state and terminal scrollback ([#1145](https://github.com/Sealos/flint/issues/1145)) ([1dfd252](https://github.com/Sealos/flint/commit/1dfd2526039a14bd428a5b29479f240f94d510a2))
+* **core:** keep recordings complete, follow live replay and evict in steps ([#1193](https://github.com/Sealos/flint/issues/1193)) ([34340bb](https://github.com/Sealos/flint/commit/34340bb7f402dfee4f3b077b5caf9efcadaf7a2d)), closes [#1163](https://github.com/Sealos/flint/issues/1163) [#1161](https://github.com/Sealos/flint/issues/1161) [#1155](https://github.com/Sealos/flint/issues/1155)
+* **core:** keep the alert pass linear with thousands of unverified targets ([#1182](https://github.com/Sealos/flint/issues/1182)) ([8e1aa9c](https://github.com/Sealos/flint/commit/8e1aa9c5f63dc3b9db9660cce93ec137c13fcf56))
+* **core:** purge only the removed context's incidents, not a same-named one ([#1124](https://github.com/Sealos/flint/issues/1124)) ([ba60b84](https://github.com/Sealos/flint/commit/ba60b84bd8d382712a820c8941b57cc67c541db7))
+* **core:** redact PEM blocks after credential keys and harden recording/write/read edge cases ([#1191](https://github.com/Sealos/flint/issues/1191)) ([3077068](https://github.com/Sealos/flint/commit/3077068459ac59f4762077d09b73a7d6133b2221))
+* **deps:** move off yanked serde 1.0.229 ([#1195](https://github.com/Sealos/flint/issues/1195)) ([07b5cc4](https://github.com/Sealos/flint/commit/07b5cc48efe714f34fd287786ad2647f5d74a047))
+* **deps:** update serde_json for RUSTSEC-2026-0649 and RUSTSEC-2026-0650 ([#1140](https://github.com/Sealos/flint/issues/1140)) ([cdb053a](https://github.com/Sealos/flint/commit/cdb053a4ff5670e4b319e4a21b3ea8ccb048e80f))
+
+
+### Performance
+
+* **core:** poll Warning events, claims and pod usage only while something reads them ([#1181](https://github.com/Sealos/flint/issues/1181)) ([3d0ae5c](https://github.com/Sealos/flint/commit/3d0ae5c4926a0e1e395fb5f5db8f0366c37d8c56))
+* **core:** trim terminal history before widening and skip exact-fit rows when compacting ([#1198](https://github.com/Sealos/flint/issues/1198)) ([522713a](https://github.com/Sealos/flint/commit/522713a39cc145a5c4f40822760edc3cde409655))
+
 ## [0.10.0](https://github.com/Sealos/flint/compare/v0.9.0...v0.10.0) (2026-12-03)
 
 
