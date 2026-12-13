@@ -150,6 +150,10 @@ pub(super) fn level_name(level: ThresholdLevel) -> &'static str {
 pub struct DashboardState {
     /// Retention or collection notes read from the drawn CPU and memory tiles.
     pub history_notes: Vec<String>,
+    /// Samples in the selected chart range, oldest first, with null for a missing poll.
+    /// CPU is in nanocores and memory in bytes. Both arrays are empty without usage tiles.
+    pub cpu_samples: Vec<Option<u64>>,
+    pub memory_samples: Vec<Option<u64>>,
     /// The visible CPU and memory tiles' threshold levels, when drawn.
     pub cpu_level: Option<&'static str>,
     pub memory_level: Option<&'static str>,

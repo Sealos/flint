@@ -1,5 +1,4 @@
-//! The cluster dashboard's part of the visible view tree ([`crate::ui::view_state`]): the activity
-//! feed's rows.
+//! The cluster dashboard's usage tiles and activity feed in the visible view tree.
 
 // module-tests: dashboard_tests.rs
 
@@ -7,11 +6,11 @@ use gpui_kit::Window;
 use gpui_kit::test::TestWindowExt as _;
 
 use super::super::view_state::{DashboardState, WarningRowState, level_name};
-use super::{DashboardModel, DashboardView, MetricsPanel, WarningsPanel};
+use super::{DashboardModel, DashboardView, HistoryRange, MetricTile, MetricsPanel, WarningsPanel};
 
 impl DashboardView {
     pub(in crate::ui) fn view_state(&self, window: &Window) -> DashboardState {
-        let mut state = self.model.view_state();
+        let mut state = self.model.view_state(self.range);
         state.history_notes = window
             .find_all("history-note")
             .iter()
@@ -22,7 +21,7 @@ impl DashboardView {
 }
 
 impl DashboardModel {
-    pub(in crate::ui) fn view_state(&self) -> DashboardState {
+    pub(in crate::ui) fn view_state(&self, range: HistoryRange) -> DashboardState {
         let (available, total, rows, notice) = match &self.warnings {
             WarningsPanel::Unavailable(missing) => (
                 false,
@@ -37,21 +36,20 @@ impl DashboardModel {
                 ..
             } => (true, *total, rows.as_slice(), notice.clone()),
         };
-        let (cpu_level, memory_level, cpu_reading, memory_reading) = match &self.metrics {
-            MetricsPanel::Tiles { cpu, memory, .. } => (
-                Some(level_name(cpu.level)),
-                Some(level_name(memory.level)),
-                Some(cpu.shown_value().to_owned()),
-                Some(memory.shown_value().to_owned()),
-            ),
-            MetricsPanel::Waiting | MetricsPanel::NotInstalled { .. } => (None, None, None, None),
+        let (cpu, memory) = match &self.metrics {
+            MetricsPanel::Tiles { cpu, memory, .. } => (Some(cpu), Some(memory)),
+            MetricsPanel::Waiting | MetricsPanel::NotInstalled { .. } => (None, None),
         };
+        let samples = |tile: &MetricTile| tile.history(range).values().to_vec();
+        let reading = |tile: &MetricTile| tile.shown_value().to_owned();
         DashboardState {
             history_notes: Vec::new(),
-            cpu_level,
-            memory_level,
-            cpu_reading,
-            memory_reading,
+            cpu_samples: cpu.map(samples).unwrap_or_default(),
+            memory_samples: memory.map(samples).unwrap_or_default(),
+            cpu_level: cpu.map(|tile| level_name(tile.level)),
+            memory_level: memory.map(|tile| level_name(tile.level)),
+            cpu_reading: cpu.map(reading),
+            memory_reading: memory.map(reading),
             warnings_notice: notice,
             warnings_available: available,
             warnings_total: total,
