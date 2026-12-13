@@ -320,6 +320,7 @@ pub(crate) enum Decision {
     Start {
         cluster: String,
         trouble: Trouble,
+        token: u64,
         culprits: Vec<Culprit>,
     },
     /// Stop automatic recording `id`.
@@ -332,8 +333,8 @@ pub(crate) enum Decision {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// Asked to start; the answer is awaited.
-    Starting,
+    /// Asked to start; the answer is awaited for this start token.
+    Starting(u64),
     /// Recording, started by this trigger at this time.
     Recording(RecordingId, Instant),
     /// Not recorded by this trigger: recorded by hand already, its recording ended some other
@@ -363,6 +364,7 @@ struct ClusterState {
 #[derive(Debug, Default)]
 pub(crate) struct AutoRecorder {
     clusters: HashMap<String, ClusterState>,
+    next_token: u64,
 }
 
 impl AutoRecorder {
@@ -371,7 +373,7 @@ impl AutoRecorder {
         self.clusters
             .values()
             .flat_map(|c| c.tracked.values())
-            .filter(|t| matches!(t.state, State::Starting | State::Recording(..)))
+            .filter(|t| matches!(t.state, State::Starting(_) | State::Recording(..)))
             .count()
     }
 
@@ -381,7 +383,7 @@ impl AutoRecorder {
             .values()
             .flat_map(|c| c.tracked.iter())
             .filter(|(trouble, t)| {
-                trouble.is_job() && matches!(t.state, State::Starting | State::Recording(..))
+                trouble.is_job() && matches!(t.state, State::Starting(_) | State::Recording(..))
             })
             .count()
     }
@@ -494,10 +496,12 @@ impl AutoRecorder {
                 job_room -= 1;
             }
             let failed_since = troubles.failed_jobs.contains(trouble).then_some(now);
+            self.next_token = self.next_token.wrapping_add(1);
+            let token = self.next_token;
             state.tracked.insert(
                 trouble.clone(),
                 Tracked {
-                    state: State::Starting,
+                    state: State::Starting(token),
                     healthy_since: None,
                     failed_since,
                 },
@@ -506,6 +510,7 @@ impl AutoRecorder {
             decisions.push(Decision::Start {
                 cluster: cluster.to_owned(),
                 trouble: trouble.clone(),
+                token,
                 culprits: culprits.take(MAX_AUTO_PODS).cloned().collect(),
             });
         }
@@ -517,7 +522,9 @@ impl AutoRecorder {
             }
             let since = *tracked.healthy_since.get_or_insert(now);
             // A start still awaited is judged once it answers.
-            if tracked.state != State::Starting && now.duration_since(since) >= HEALTHY_FOR {
+            if !matches!(tracked.state, State::Starting(_))
+                && now.duration_since(since) >= HEALTHY_FOR
+            {
                 done.push(trouble.clone());
             }
         }
@@ -546,6 +553,7 @@ impl AutoRecorder {
         &mut self,
         cluster: &str,
         trouble: &Trouble,
+        token: u64,
         result: Result<(RecordingId, bool), String>,
         now: Instant,
     ) {
@@ -553,7 +561,7 @@ impl AutoRecorder {
             .clusters
             .get_mut(cluster)
             .and_then(|state| state.tracked.get_mut(trouble))
-            .filter(|tracked| tracked.state == State::Starting)
+            .filter(|tracked| tracked.state == State::Starting(token))
         else {
             return;
         };
@@ -648,12 +656,25 @@ mod tests {
         true
     }
 
-    fn start(cluster: &str, trouble: Trouble) -> Decision {
+    fn start(cluster: &str, trouble: Trouble, token: u64) -> Decision {
         Decision::Start {
             cluster: cluster.into(),
             trouble,
+            token,
             culprits: Vec::new(),
         }
+    }
+
+    fn token_for(decisions: &[Decision], trouble: &Trouble) -> u64 {
+        decisions
+            .iter()
+            .find_map(|d| match d {
+                Decision::Start {
+                    trouble: t, token, ..
+                } if t == trouble => Some(*token),
+                _ => None,
+            })
+            .expect("expected Decision::Start for trouble")
     }
 
     fn job(name: &str) -> Trouble {
@@ -735,11 +756,17 @@ mod tests {
             pod_uid: None,
             container: "app".into(),
         };
-        assert!(decisions.contains(&Decision::Start {
-            cluster: "prod".into(),
-            trouble: deployment("api"),
-            culprits: vec![culprit("api-7d-x"), culprit("api-7d-y")],
-        }));
+        assert!(decisions.iter().any(|d| matches!(
+            d,
+            Decision::Start {
+                cluster,
+                trouble,
+                culprits,
+                ..
+            } if cluster == "prod"
+                && *trouble == deployment("api")
+                && *culprits == vec![culprit("api-7d-x"), culprit("api-7d-y")]
+        )));
         // A pass with the same trouble asks for nothing more.
         assert!(
             auto.observe("prod", ON, Some(&found), all_running, now)
@@ -812,10 +839,10 @@ mod tests {
         let other = auto.observe("dev", ON, Some(&troubles(&["x"])), all_running, now);
         assert!(other.is_empty());
         // One that fails to start frees its place once it answers.
-        let Decision::Start { trouble, .. } = &first[0] else {
+        let Decision::Start { trouble, token, .. } = &first[0] else {
             panic!("a start");
         };
-        auto.started("prod", trouble, Err("full".into()), now);
+        auto.started("prod", trouble, *token, Err("full".into()), now);
         let next = auto.observe("prod", ON, Some(&found), all_running, now);
         assert_eq!(next.len(), 1);
         // The failed one is tried again later, if there is room.
@@ -831,8 +858,14 @@ mod tests {
     fn it_stops_after_the_workload_is_healthy_for_the_wait() {
         let mut auto = AutoRecorder::default();
         let t0 = Instant::now();
-        auto.observe("prod", ON, Some(&troubles(&["api"])), all_running, t0);
-        auto.started("prod", &deployment("api"), Ok((RecordingId(7), true)), t0);
+        let decisions = auto.observe("prod", ON, Some(&troubles(&["api"])), all_running, t0);
+        auto.started(
+            "prod",
+            &deployment("api"),
+            token_for(&decisions, &deployment("api")),
+            Ok((RecordingId(7), true)),
+            t0,
+        );
         assert!(auto.owns("prod", RecordingId(7)));
 
         let healthy = troubles(&[]);
@@ -894,10 +927,22 @@ mod tests {
         let mut auto = AutoRecorder::default();
         let t0 = Instant::now();
         let found = troubles(&["api", "web"]);
-        auto.observe("prod", ON, Some(&found), all_running, t0);
+        let decisions = auto.observe("prod", ON, Some(&found), all_running, t0);
         // Recorded by hand already: never stopped here.
-        auto.started("prod", &deployment("api"), Ok((RecordingId(1), false)), t0);
-        auto.started("prod", &deployment("web"), Ok((RecordingId(2), true)), t0);
+        auto.started(
+            "prod",
+            &deployment("api"),
+            token_for(&decisions, &deployment("api")),
+            Ok((RecordingId(1), false)),
+            t0,
+        );
+        auto.started(
+            "prod",
+            &deployment("web"),
+            token_for(&decisions, &deployment("web")),
+            Ok((RecordingId(2), true)),
+            t0,
+        );
         // Stopped by hand while the trouble goes on: not started again.
         let stopped = |id: RecordingId| id != RecordingId(2);
         assert!(
@@ -916,7 +961,7 @@ mod tests {
         // Healthy for the wait, a new episode records again.
         assert_eq!(
             auto.observe("prod", ON, Some(&troubles(&["web"])), stopped, later),
-            [start("prod", deployment("web"))]
+            [start("prod", deployment("web"), 3)]
         );
     }
 
@@ -926,8 +971,14 @@ mod tests {
         let mut auto = AutoRecorder::default();
         let t0 = Instant::now();
         let found = troubles(&["api"]);
-        auto.observe("prod", ON, Some(&found), all_running, t0);
-        auto.started("prod", &deployment("api"), Ok((RecordingId(3), true)), t0);
+        let decisions = auto.observe("prod", ON, Some(&found), all_running, t0);
+        auto.started(
+            "prod",
+            &deployment("api"),
+            token_for(&decisions, &deployment("api")),
+            Ok((RecordingId(3), true)),
+            t0,
+        );
         let stop = Decision::Stop {
             cluster: "prod".into(),
             trouble: deployment("api"),
@@ -939,11 +990,18 @@ mod tests {
                 .is_empty()
         );
         let changed = Eligibility::Recording { definition: 2 };
+        let decisions = auto.observe("prod", changed, Some(&found), all_running, t0);
         assert_eq!(
-            auto.observe("prod", changed, Some(&found), all_running, t0),
-            [stop.clone(), start("prod", deployment("api"))]
+            decisions,
+            [stop.clone(), start("prod", deployment("api"), 2)]
         );
-        auto.started("prod", &deployment("api"), Ok((RecordingId(4), true)), t0);
+        auto.started(
+            "prod",
+            &deployment("api"),
+            token_for(&decisions, &deployment("api")),
+            Ok((RecordingId(4), true)),
+            t0,
+        );
         assert_eq!(
             auto.observe("prod", Eligibility::Off, Some(&found), all_running, t0),
             [Decision::Stop {
@@ -962,8 +1020,14 @@ mod tests {
         let failed = failed_jobs(&["nightly"]);
         let mut auto = AutoRecorder::default();
         let t0 = Instant::now();
-        auto.observe("prod", ON, Some(&failed), all_running, t0);
-        auto.started("prod", &job("nightly"), Ok((RecordingId(9), true)), t0);
+        let decisions = auto.observe("prod", ON, Some(&failed), all_running, t0);
+        auto.started(
+            "prod",
+            &job("nightly"),
+            token_for(&decisions, &job("nightly")),
+            Ok((RecordingId(9), true)),
+            t0,
+        );
         let t1 = t0 + JOB_WINDOW;
         assert_eq!(
             auto.observe("prod", ON, Some(&failed), all_running, t1),
@@ -987,8 +1051,14 @@ mod tests {
         };
         let mut auto = AutoRecorder::default();
         let t0 = Instant::now();
-        auto.observe("prod", ON, Some(&retrying), all_running, t0);
-        auto.started("prod", &job("import"), Ok((RecordingId(5), true)), t0);
+        let decisions = auto.observe("prod", ON, Some(&retrying), all_running, t0);
+        auto.started(
+            "prod",
+            &job("import"),
+            token_for(&decisions, &job("import")),
+            Ok((RecordingId(5), true)),
+            t0,
+        );
         let t1 = t0 + JOB_WINDOW * 2;
         assert!(
             auto.observe("prod", ON, Some(&retrying), all_running, t1)
@@ -1020,7 +1090,7 @@ mod tests {
         let mut auto = AutoRecorder::default();
         let decisions = auto.observe("prod", ON, Some(&many), all_running, Instant::now());
         assert_eq!(decisions.len(), 1 + MAX_AUTO_JOBS);
-        assert_eq!(decisions[0], start("prod", deployment("api")));
+        assert_eq!(decisions[0], start("prod", deployment("api"), 1));
         assert_eq!(auto.busy(), 1 + MAX_AUTO_JOBS, "a slot stays free");
     }
 
@@ -1029,8 +1099,14 @@ mod tests {
     fn time_held_does_not_count_as_healthy() {
         let mut auto = AutoRecorder::default();
         let t0 = Instant::now();
-        auto.observe("prod", ON, Some(&troubles(&["api"])), all_running, t0);
-        auto.started("prod", &deployment("api"), Ok((RecordingId(7), true)), t0);
+        let decisions = auto.observe("prod", ON, Some(&troubles(&["api"])), all_running, t0);
+        auto.started(
+            "prod",
+            &deployment("api"),
+            token_for(&decisions, &deployment("api")),
+            Ok((RecordingId(7), true)),
+            t0,
+        );
         let healthy = troubles(&[]);
         let t1 = t0 + Duration::from_secs(60);
         auto.observe("prod", ON, Some(&healthy), all_running, t1);
@@ -1060,8 +1136,14 @@ mod tests {
 
         let mut auto = AutoRecorder::default();
         let t0 = Instant::now();
-        auto.observe("prod", ON, Some(&troubles(&["api"])), all_running, t0);
-        auto.started("prod", &deployment("api"), Ok((RecordingId(8), true)), t0);
+        let decisions = auto.observe("prod", ON, Some(&troubles(&["api"])), all_running, t0);
+        auto.started(
+            "prod",
+            &deployment("api"),
+            token_for(&decisions, &deployment("api")),
+            Ok((RecordingId(8), true)),
+            t0,
+        );
         let unsure = Troubles {
             unsure_pods: true,
             ..Troubles::healthy()
@@ -1076,5 +1158,45 @@ mod tests {
             [stop(deployment("api"), 8)]
         );
         assert_eq!(auto.busy(), 0);
+    }
+
+    #[test]
+    fn stale_start_completion_cannot_hijack_a_newer_start() {
+        let mut auto = AutoRecorder::default();
+        let t0 = Instant::now();
+        let found = troubles(&["api"]);
+        let first = auto.observe("prod", ON, Some(&found), all_running, t0);
+        let first_token = token_for(&first, &deployment("api"));
+
+        // Definition changes while Start #1 is still in flight -> forgets cluster and emits Start #2.
+        let second = auto.observe(
+            "prod",
+            Eligibility::Recording { definition: 2 },
+            Some(&found),
+            all_running,
+            t0,
+        );
+        let second_token = token_for(&second, &deployment("api"));
+        assert_ne!(first_token, second_token);
+
+        // Stale Start #1 answers first: must be ignored.
+        auto.started(
+            "prod",
+            &deployment("api"),
+            first_token,
+            Ok((RecordingId(10), true)),
+            t0,
+        );
+        assert!(!auto.owns("prod", RecordingId(10)));
+
+        // Current Start #2 then answers: must be accepted and owned.
+        auto.started(
+            "prod",
+            &deployment("api"),
+            second_token,
+            Ok((RecordingId(11), true)),
+            t0,
+        );
+        assert!(auto.owns("prod", RecordingId(11)));
     }
 }
