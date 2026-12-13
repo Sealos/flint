@@ -62,8 +62,8 @@ use super::workspace::forwards::{self, AlertSwitch};
 use super::{menu_fit, pending_threshold, registry};
 use crate::notifications::investigate_prompt::{InvestigatePrompt, event_prompt};
 use crate::notifications::{
-    ACCEPTED_TEXT, DeliveryError, Notification, NotificationSender, clean, distinct_labels,
-    platform_sender,
+    ACCEPTED_TEXT, DeliveryError, Notification, NotificationSender, RECORDING_TAG_PREFIX, clean,
+    distinct_labels, platform_sender,
 };
 
 /// How many past alerts the app keeps to open from, at most [`MAX_PER_CLUSTER`] of one cluster.
@@ -1174,15 +1174,7 @@ impl AlertTracker {
             .filter(|r| {
                 !r.acknowledged
                     && r.snoozed_until.is_none()
-                    && match &r.event {
-                        AlertEvent::Raised(_) | AlertEvent::ClusterUnavailable { .. } => true,
-                        // A summary of recoveries alone needs no attention.
-                        AlertEvent::Summary(summary) => summary.new > 0 || summary.untracked > 0,
-                        AlertEvent::FleetSummary(summary) => {
-                            summary.new > 0 || summary.untracked > 0
-                        }
-                        AlertEvent::Resolved(_) | AlertEvent::ClusterAvailable { .. } => false,
-                    }
+                    && inbox::Level::of(&r.event).needs_attention()
             })
             .count()
     }
@@ -1267,6 +1259,9 @@ pub struct AlertCenter {
     awaiting_permission: bool,
     /// What arose meanwhile, oldest first and at most [`MAX_HELD`].
     held: VecDeque<Notification>,
+    /// The number of the newest automatic recording start announced, or seen before this center
+    /// was made ([`ClustersModel::auto_recordings`]).
+    announced: u64,
     note: Option<&'static str>,
     /// Where the inbox is saved. `None` keeps it for this run only.
     history: Option<IncidentStore>,
@@ -1458,7 +1453,9 @@ impl AlertCenter {
                 cx.notify();
             }
             this.sync_enabled(cx);
+            this.announce_recordings(cx);
         });
+        let announced = (model.read(cx).auto_recordings.back()).map_or(0, |(number, _)| *number);
         let mut updates = model.read(cx).core().telemetry_updates();
         let on_change = cx.spawn(async move |this, cx| {
             while updates.changed().await {
@@ -1499,6 +1496,7 @@ impl AlertCenter {
             session: Arc::new(AtomicU64::new(0)),
             awaiting_permission: false,
             held: VecDeque::new(),
+            announced,
             note: None,
             history,
             saved,
@@ -1718,6 +1716,46 @@ impl AlertCenter {
             }
             self.delivery = Some(Delivery::AwaitingPermission);
             cx.notify();
+            return;
+        }
+        self.submit(notifications, cx);
+    }
+
+    /// Announces each recording started by itself on trouble since the last call, once, as an
+    /// alert is sent: only while alerts are on for its cluster, and held while the OS is asked
+    /// for permission. With alerts off for its cluster nothing is sent, as for a muted alert;
+    /// the recording itself is kept and listed in Recordings, which is its record.
+    fn announce_recordings(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let fresh: Vec<_> = (model.auto_recordings.iter())
+            .filter(|(number, _)| *number > self.announced)
+            .collect();
+        let Some((newest, _)) = fresh.last() else {
+            return;
+        };
+        self.announced = *newest;
+        let names = model.names();
+        let watching = model.any_kept_watching();
+        let notifications: Vec<Notification> = fresh
+            .iter()
+            .filter_map(|(_, started)| {
+                let summary = (model.clusters.iter()).find(|c| c.info.name == started.cluster)?;
+                let server = summary.info.server.as_deref();
+                let on = model
+                    .settings
+                    .alerts_on_while(&started.cluster, server, watching);
+                (on && self.enabled).then(|| {
+                    Notification::recording_started(started, &names.with_real(&started.cluster))
+                })
+            })
+            .collect();
+        if notifications.is_empty() {
+            return;
+        }
+        if self.awaiting_permission {
+            for notification in notifications {
+                self.hold(notification);
+            }
             return;
         }
         self.submit(notifications, cx);
@@ -2126,15 +2164,31 @@ impl AlertCenter {
     /// The prompt for `recent`, or why Investigate is unavailable. Checks the alert's identity as
     /// it is now, so the menu and the click cannot disagree.
     fn investigation(&self, recent: &RecentAlert, cx: &App) -> Result<String, String> {
-        let context = &*recent.notification.cluster;
         let model = self.model.read(cx);
-        let label = model.names().exact(context);
-        let origin = recent.origin_now(&model.clusters);
-        check_origin_for(context, &origin, &model.clusters, &label, true)?;
-        match event_prompt(&recent.event) {
-            InvestigatePrompt::Ready(prompt) => Ok(prompt),
-            InvestigatePrompt::Disabled(reason) => Err(reason.message().to_owned()),
-        }
+        investigation_in(recent, model, &model.names())
+    }
+
+    /// The inbox, by cluster, with the cluster names built once for every alert in it.
+    fn inbox(&self, cx: &App) -> Vec<inbox::Group> {
+        let model = self.model.read(cx);
+        let names = model.names();
+        let (now, zone) = (Timestamp::now(), jiff::tz::TimeZone::system());
+        let rows = self.tracker.recent().map(|alert| {
+            let investigate = investigation_in(alert, model, &names).map(drop);
+            let row = inbox::Row::of(alert, investigate, now, &zone);
+            let source = match &alert.event {
+                AlertEvent::FleetSummary(_) => inbox::Source::Fleet,
+                _ => source_of(alert, &model.clusters),
+            };
+            (source, row)
+        });
+        inbox::group(rows, |source| match source {
+            inbox::Source::Fleet => inbox::FLEET_LABEL.to_owned(),
+            inbox::Source::Cluster(context) => names.exact(context),
+            inbox::Source::Changed { context, .. } => {
+                format!("{} (changed since raised)", names.exact(context))
+            }
+        })
     }
 
     /// Copies `recent`'s prompt if the alert's identity still allows it.
@@ -2459,10 +2513,83 @@ pub(in crate::ui) fn install_full(
         // forward (a new window has none). Only when no window holding a workspace came up
         // does `alert_switch` refuse it with `NO_WINDOW` (#1099).
         super::background::show_window(cx);
+        // A recording started on trouble: its notification opens that recording, not an alert.
+        // Never silently: what keeps it from opening is said as an alert that can't open is.
+        if let Some(id) = response.tag.strip_prefix(RECORDING_TAG_PREFIX) {
+            // Straight to the workspace, so no wait for the window to become active.
+            let opened = id
+                .parse::<i64>()
+                .map_err(|_| RECORDING_NOT_NAMED)
+                .and_then(|id| open_recording(flint_core::recordings::RecordingId(id), cx));
+            if let Err(why) = opened {
+                center.update(cx, |center, cx| center.refuse(why.to_owned(), cx));
+            }
+            return;
+        }
         if response.tag != super::background::NOTICE_TAG {
             center.update(cx, |center, cx| center.open(&response.tag, cx));
         }
     });
+}
+
+/// Opens recording `id` on the Recordings screen of the first window holding a workspace. Sent to
+/// the workspace itself, not as an action: the window may not be active yet, having just been
+/// brought up, and focus may be in a dialog such as Settings, where no Recordings action is
+/// bound. A dialog left open stays open over it. With no such window, says why.
+fn open_recording(
+    id: flint_core::recordings::RecordingId,
+    cx: &mut App,
+) -> Result<(), &'static str> {
+    for handle in cx.windows() {
+        let opened = handle.update(cx, |_, window, cx| {
+            let workspace = super::closing::workspace(window, cx)?;
+            workspace.update(cx, |ws, cx| ws.show_recordings(Some(id), window, cx));
+            Some(())
+        });
+        if matches!(opened, Ok(Some(()))) {
+            return Ok(());
+        }
+    }
+    Err(RECORDING_NO_WINDOW)
+}
+
+/// Why a "Recording started" notification opened nothing: no window could show it.
+pub(in crate::ui) const RECORDING_NO_WINDOW: &str = "The recording was not opened: no Flint \
+    window was open to show it. It is listed under Recordings.";
+/// Why a "Recording started" notification opened nothing: it named no recording.
+pub(in crate::ui) const RECORDING_NOT_NAMED: &str = "The recording was not opened: the \
+    notification did not name one. It is listed under Recordings.";
+
+/// The inbox entry of `alert`'s cluster: the context while it still holds the identity that raised
+/// the alert, checked as Open checks it, else that identity apart.
+fn source_of(alert: &RecentAlert, clusters: &[ClusterSummary]) -> inbox::Source {
+    let context = &alert.notification.cluster;
+    let origin = alert.origin_now(clusters);
+    let now = clusters.iter().find(|c| *c.info.name == **context);
+    if now.is_some_and(|summary| origin.holds(summary)) {
+        inbox::Source::Cluster(Arc::clone(context))
+    } else {
+        inbox::Source::Changed {
+            context: Arc::clone(context),
+            origin,
+        }
+    }
+}
+
+/// The prompt for `recent`, or why Investigate is unavailable, with `names` built by the caller.
+fn investigation_in(
+    recent: &RecentAlert,
+    model: &ClustersModel,
+    names: &flint_core::display::ClusterNames,
+) -> Result<String, String> {
+    let context = &*recent.notification.cluster;
+    let label = names.exact(context);
+    let origin = recent.origin_now(&model.clusters);
+    check_origin_for(context, &origin, &model.clusters, &label, true)?;
+    match event_prompt(&recent.event) {
+        InvestigatePrompt::Ready(prompt) => Ok(prompt),
+        InvestigatePrompt::Disabled(reason) => Err(reason.message().to_owned()),
+    }
 }
 
 /// Says an entry is old news, and how old, in `zone`. The year shows once it is not `now`'s.
@@ -2551,7 +2678,9 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
                 }
                 let count = state.tracker.unacknowledged_count();
                 if !state.tracker.recent.is_empty() {
-                    menu = menu.separator().label(format!("Alerts ({count})"));
+                    menu = menu
+                        .separator()
+                        .label(inbox::heading(count, state.tracker.recent.len()));
                 }
                 if count > 0 {
                     menu = menu.item(
@@ -2559,67 +2688,14 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
                             .on_click(registry::on_click(AcknowledgeAllAlerts)),
                     );
                 }
-                for alert in state.tracker.recent() {
-                    let tag = alert.notification.tag.clone();
-                    let text = menu_row(&alert.notification);
-                    let text = if alert.acknowledged {
-                        format!("Acknowledged: {text}")
-                    } else if alert.snoozed_until.is_some() {
-                        format!("Snoozed: {text}")
-                    } else {
-                        text
-                    };
-                    menu = menu.item(
-                        PopupMenuItem::new(text)
-                            .on_click(registry::on_click(OpenAlert { tag: tag.clone() })),
-                    );
-                    if alert.earlier_run {
-                        menu = menu.label(earlier_run_label(
-                            alert.at,
-                            Timestamp::now(),
-                            &jiff::tz::TimeZone::system(),
-                        ));
-                    }
-                    if alert.delivery == Delivery::Off {
-                        menu = menu.label(alert.delivery.text());
-                    }
-                    if !alert.acknowledged {
-                        menu =
-                            menu.item(PopupMenuItem::new("Acknowledge").on_click(
-                                registry::on_click(AcknowledgeAlert { tag: tag.clone() }),
-                            ));
-                        if alert.snoozed_until.is_none() {
-                            for hours in SNOOZE_HOURS {
-                                let label = if hours == 1 {
-                                    "Snooze for 1 hour".to_owned()
-                                } else {
-                                    format!("Snooze for {hours} hours")
-                                };
-                                menu = menu.item(PopupMenuItem::new(label).on_click(
-                                    registry::on_click(SnoozeAlert {
-                                        tag: tag.clone(),
-                                        hours,
-                                    }),
-                                ));
-                            }
-                        } else {
-                            menu =
-                                menu.item(PopupMenuItem::new("Unsnooze").on_click(
-                                    registry::on_click(UnsnoozeAlert { tag: tag.clone() }),
-                                ));
-                        }
-                    }
-                    menu = menu.item(match state.investigation(alert, cx) {
-                        Ok(_) => PopupMenuItem::new("Investigate with agent (copies a prompt)")
-                            .on_click(registry::on_click(InvestigateAlert { tag })),
-                        Err(why) => PopupMenuItem::new(format!("Investigate unavailable: {why}"))
-                            .disabled(true),
-                    });
-                }
-                menu
+                let groups = state.inbox(cx);
+                inbox::add_groups(menu, groups, window, cx)
             }),
     )
 }
+
+#[path = "alert_inbox.rs"]
+mod inbox;
 
 #[cfg(test)]
 #[path = "alert_center_tests.rs"]

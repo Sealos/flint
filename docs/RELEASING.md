@@ -157,7 +157,7 @@ use for testing is at hand, and always when a release changes how Flint reads `P
 
 ## 4. README and website
 
-- [ ] Compare the published release and its `CHANGELOG.md` entry with the [README status](../README.md#status) and
+- [ ] Compare the published release and its `CHANGELOG.md` entry with the [README overview](../README.md#what-else-it-does) and
   the [website roadmap](https://flintkube.dev/#roadmap) in [`site/index.html`](../site/index.html). Move shipped
   features out of the upcoming lists and keep planned features there.
 - [ ] Check the README's install steps and key bindings against the release assets and the tagged action registry.

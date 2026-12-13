@@ -625,7 +625,10 @@ fn credentials_are_replaced_before_storage() {
     drop(store);
     let mut raw = Vec::new();
     for entry in std::fs::read_dir(dir.path()).unwrap() {
-        raw.extend(std::fs::read(entry.unwrap().path()).unwrap());
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            raw.extend(std::fs::read(path).unwrap());
+        }
     }
     let find = |needle: &[u8]| raw.windows(needle.len()).any(|w| w == needle);
     assert!(find(b"[REDACTED:"));
@@ -663,7 +666,11 @@ fn the_database_and_its_side_files_are_owner_only() {
         .unwrap();
     let mut seen = 0;
     for entry in std::fs::read_dir(dir.path()).unwrap() {
-        let meta = entry.unwrap().metadata().unwrap();
+        let entry = entry.unwrap();
+        if entry.file_name() == OWNERS_DIR {
+            continue;
+        }
+        let meta = entry.metadata().unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         seen += 1;
     }
@@ -1170,4 +1177,101 @@ fn contents_reads_a_time_range_oldest_first() {
         store.contents(RecordingId(999), 0, 1, 1),
         Err(RecordingError::UnknownRecording)
     ));
+}
+
+fn ended_ms(store: &Store, id: RecordingId) -> Option<i64> {
+    store.info(id).unwrap().ended_ms
+}
+
+/// A recording as a writer of this token left it, with an open gap.
+fn left_running(store: &mut Store, name: &str, token: &str) -> RecordingId {
+    let id = running(store, name);
+    store.pause(id, GapReason::Disconnected, 1).unwrap();
+    store
+        .connection()
+        .execute(
+            "UPDATE recordings SET owner = ?2 WHERE id = ?1",
+            rusqlite::params![id.0, token],
+        )
+        .unwrap();
+    id
+}
+
+fn open_gaps(store: &Store, id: RecordingId) -> i64 {
+    store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM gaps WHERE recording_id = ?1 AND to_ms IS NULL",
+            [id.0],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn another_open_stores_recordings_keep_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = open(dir.path());
+    let id = running(&mut first, "a");
+    let mut second = open(dir.path());
+    assert_eq!(ended_ms(&second, id), None);
+    assert!(matches!(
+        second.start(&identity(), "ns", &pod("a"), 1),
+        Err(RecordingError::RecordedElsewhere)
+    ));
+    let appended = first
+        .append(id, &identity(), lines(vec![line(2, "still recording")]))
+        .unwrap();
+    assert_eq!(appended.stored, 1);
+    drop(first);
+    let third = open(dir.path());
+    assert!(ended_ms(&third, id).is_some());
+    drop(third);
+    assert_ne!(second.start(&identity(), "ns", &pod("a"), 3).unwrap(), id);
+}
+
+#[test]
+fn a_crashed_writers_recordings_are_ended_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path());
+    let no_file = left_running(&mut store, "a", &"1".repeat(32));
+    let unheld = left_running(&mut store, "b", &"2".repeat(32));
+    let unowned = left_running(&mut store, "c", "");
+    let lock = dir
+        .path()
+        .join(OWNERS_DIR)
+        .join(format!("{}.lock", "2".repeat(32)));
+    std::fs::write(&lock, "").unwrap();
+    let other = open(dir.path());
+    for id in [no_file, unheld, unowned] {
+        assert!(ended_ms(&other, id).is_some());
+        assert_eq!(open_gaps(&other, id), 0);
+    }
+    assert!(!lock.exists(), "a gone writer's lock file is removed");
+}
+
+#[test]
+fn a_gone_writers_running_target_is_taken_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path());
+    let id = left_running(&mut store, "a", &"3".repeat(32));
+    let started = store.start(&identity(), "ns", &pod("a"), 5).unwrap();
+    assert_ne!(started, id);
+    assert_eq!(ended_ms(&store, id), Some(5));
+    assert_eq!(open_gaps(&store, id), 0);
+}
+
+#[test]
+fn the_owners_folder_is_owner_only_and_a_closed_store_leaves_no_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let owners = dir.path().join(OWNERS_DIR);
+    let store = open(dir.path());
+    let meta = std::fs::metadata(&owners).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+    let files: Vec<_> = std::fs::read_dir(&owners).unwrap().collect();
+    assert_eq!(files.len(), 1);
+    let file = files[0].as_ref().unwrap().metadata().unwrap();
+    assert_eq!(file.permissions().mode() & 0o777, 0o600);
+    drop(store);
+    assert_eq!(std::fs::read_dir(&owners).unwrap().count(), 0);
 }

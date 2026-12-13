@@ -1485,8 +1485,11 @@ impl Workspace {
             .iter()
             .map(|c| c.info.name.clone())
             .collect();
+        let model = self.model.clone();
         self.nav.update(cx, |nav, cx| {
             nav.retain_clusters(|cluster| listed.contains(cluster));
+            let model = model.read(cx);
+            nav.retain_sections(|cluster| model.discovered(cluster));
             nav.set_connection_failed(failed, cx);
             nav.set_awaiting_confirmation(waiting, cx);
             nav.set_cluster(

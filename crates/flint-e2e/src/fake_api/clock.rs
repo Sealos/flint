@@ -131,6 +131,9 @@ pub struct Clock {
     shift: i64,
     elapsed: Arc<Mutex<Elapsed>>,
     now_at_start: i64,
+    /// The start with its fraction of a second. A client's `sinceTime` is the real time, so
+    /// log lines must not be stamped behind it.
+    start_precise: Timestamp,
 }
 
 impl Clock {
@@ -144,6 +147,7 @@ impl Clock {
                 running_since: Some(Instant::now()),
             })),
             now_at_start,
+            start_precise: Timestamp::try_from(now).unwrap_or(Timestamp::UNIX_EPOCH),
         }
     }
 
@@ -178,9 +182,8 @@ impl Clock {
     /// The server's current time, to the nanosecond (log line timestamps).
     pub fn now_precise(&self) -> Timestamp {
         let elapsed = self.elapsed().get();
-        Timestamp::from_second(self.now_at_start)
-            .ok()
-            .and_then(|start| start.checked_add(elapsed).ok())
+        self.start_precise
+            .checked_add(elapsed)
             .unwrap_or(Timestamp::UNIX_EPOCH)
     }
 
@@ -331,6 +334,23 @@ mod tests {
         let after = clock.now_precise();
         assert!(after > before, "{after} after {before}");
         assert!(after < before + Duration::from_secs(60), "{after} jumped");
+    }
+
+    #[test]
+    fn the_precise_time_keeps_the_starts_fraction_of_a_second() {
+        let start = UNIX_EPOCH + Duration::new(1_900_000_000, 900_000_000);
+        let clock = Clock::new(start);
+        assert!(clock.now_precise() >= Timestamp::try_from(start).unwrap());
+        assert_eq!(clock.start().as_second(), 1_900_000_000);
+        assert_eq!(clock.start().subsec_nanosecond(), 0);
+
+        let clock = Clock::new(SystemTime::now());
+        let real = Timestamp::try_from(SystemTime::now()).unwrap();
+        let shown = clock.now_precise();
+        assert!(
+            shown >= real - Duration::from_millis(50),
+            "{shown} is behind {real}"
+        );
     }
 
     // A timestamp a client writes reads back as it sent it, fraction and all.

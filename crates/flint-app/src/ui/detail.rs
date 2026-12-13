@@ -1594,11 +1594,7 @@ impl DetailView {
                     .gap_1()
                     .children(o.conditions.iter().enumerate().map(|(i, c)| {
                         let color = self.status_color(
-                            match c.status.as_str() {
-                                "True" => theme.success,
-                                "False" => theme.danger,
-                                _ => theme.muted_foreground,
-                            },
+                            condition_color(&c.type_, &c.status, theme),
                             theme,
                         );
                         let age = timestamp_age(&c.last_transition, now);
@@ -2203,9 +2199,62 @@ pub(in crate::ui) use pods::TestPodLister;
 #[path = "detail_state.rs"]
 mod state;
 
+/// Conditions whose `"True"` status indicates an unhealthy or pressure state, so `"False"` is
+/// healthy and `"True"` is an active problem.
+fn is_negative_condition(condition_type: &str) -> bool {
+    matches!(
+        condition_type,
+        "MemoryPressure"
+            | "DiskPressure"
+            | "PIDPressure"
+            | "NetworkUnavailable"
+            | "OutOfDisk"
+            | "Unschedulable"
+            | "Degraded"
+            | "Failing"
+            | "Failed"
+            | "ReplicaFailure"
+            | "Stalled"
+            | "DisruptionTarget"
+            | "ScalingLimited"
+    )
+}
+
+fn condition_color(condition_type: &str, status: &str, theme: &Theme) -> Hsla {
+    let negative = is_negative_condition(condition_type);
+    match (status, negative) {
+        ("True", false) | ("False", true) => theme.success,
+        ("False", false) | ("True", true) => theme.danger,
+        _ => theme.muted_foreground,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{container_label, picker_hint, shell_label, timestamp_age};
+    use super::{
+        container_label, is_negative_condition, picker_hint, shell_label, timestamp_age,
+    };
+
+    #[test]
+    fn negative_polarity_conditions_are_recognized() {
+        for ty in [
+            "MemoryPressure",
+            "DiskPressure",
+            "PIDPressure",
+            "NetworkUnavailable",
+            "ReplicaFailure",
+            "Failed",
+            "Degraded",
+        ] {
+            assert!(is_negative_condition(ty), "{ty} should be negative polarity");
+        }
+        for ty in ["Ready", "Available", "Initialized", "ContainersReady"] {
+            assert!(
+                !is_negative_condition(ty),
+                "{ty} should be positive polarity"
+            );
+        }
+    }
 
     #[test]
     fn pickers_mark_the_container_the_keys_open() {

@@ -28,6 +28,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::clusters::Discovered;
 use super::list::problems::ProblemBadge;
 use super::registry::{
     self, OpenClusterOverview, OpenExternalSecrets, OpenView, RetryConnection, ToggleNavSection,
@@ -199,6 +200,9 @@ pub struct NavPanel {
     set: Option<SetKinds>,
     error: Option<String>,
     collapsed: HashMap<ClusterId, Collapsed>,
+    /// Per cluster, those it has shared a set with: a set keeps every member's sections under
+    /// one of their names.
+    set_peers: HashMap<ClusterId, BTreeSet<ClusterId>>,
     states: HashMap<KindId, SyncState>,
     kinds_in_use: UseTracker,
     /// While a set is open: what each member's watches say, by member.
@@ -257,6 +261,7 @@ impl NavPanel {
             set: None,
             error: None,
             collapsed: HashMap::new(),
+            set_peers: HashMap::new(),
             states: HashMap::new(),
             kinds_in_use: UseTracker::default(),
             member_use: HashMap::new(),
@@ -336,6 +341,71 @@ impl NavPanel {
             .retain(|cluster, _| listed(cluster) || shown.as_ref() == Some(cluster));
         self.expanded_more
             .retain(|cluster, _| listed(cluster) || shown.as_ref() == Some(cluster));
+        self.set_peers.retain(|cluster, peers| {
+            peers.retain(|peer| listed(peer));
+            listed(cluster) || shown.as_ref() == Some(cluster)
+        });
+    }
+
+    /// Forgets the toggles of sections that are gone (a CRD group uninstalled). A cluster's
+    /// toggles are pruned only once its discovery arrived whole: nothing goes while it is
+    /// loading, failed or partial. A cluster that shared a set may hold another member's
+    /// sections, so its peers are asked too: a section one of them serves, or could not vouch
+    /// for, stays, and nothing goes while a peer's discovery is missing or failed, or a set is
+    /// open.
+    pub(in crate::ui) fn retain_sections<'a>(
+        &mut self,
+        discovered: impl Fn(&str) -> Option<&'a Discovered>,
+    ) {
+        if self.set.is_some() {
+            return;
+        }
+        for (cluster, collapsed) in &mut self.collapsed {
+            let Some(own) = discovered(cluster) else {
+                continue;
+            };
+            let Some(found) = &own.discovery else {
+                continue;
+            };
+            if own.error.is_some() || !found.incomplete_groups.is_empty() {
+                continue;
+            }
+            let peers: Option<Vec<_>> = self
+                .set_peers
+                .get(cluster)
+                .into_iter()
+                .flatten()
+                .map(|peer| {
+                    // A failed refresh keeps the discovery from before it.
+                    let found = discovered(peer).filter(|found| found.error.is_none())?;
+                    found.discovery.as_ref()
+                })
+                .collect();
+            let Some(peers) = peers else {
+                continue;
+            };
+            // An API group's section is titled by the group's name.
+            collapsed.0.retain(|title, _| {
+                std::iter::once(found)
+                    .chain(peers.iter().copied())
+                    .any(|d| {
+                        d.navigation.sections.iter().any(|s| s.title == *title)
+                            || d.incomplete_groups.contains(title)
+                    })
+            });
+        }
+    }
+
+    /// The sections of `cluster` whose open or closed state is remembered, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn remembered_sections(&self, cluster: &str) -> Vec<&str> {
+        let mut titles: Vec<&str> = self
+            .collapsed
+            .get(cluster)
+            .map(|c| c.0.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        titles.sort_unstable();
+        titles
     }
 
     /// The watch state text of `id`'s row, for tests.
@@ -376,6 +446,12 @@ impl NavPanel {
             }
             (Some(members), Some(set)) if set.built_from(&members) => {}
             (Some(members), _) => {
+                let names: BTreeSet<ClusterId> =
+                    members.iter().map(|m| m.cluster.clone()).collect();
+                for name in &names {
+                    let peers = self.set_peers.entry(name.clone()).or_default();
+                    peers.extend(names.iter().cloned());
+                }
                 let first = self.set.is_none();
                 self.set = Some(SetKinds::new(members));
                 if first {

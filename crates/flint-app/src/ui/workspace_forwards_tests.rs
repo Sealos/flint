@@ -1898,6 +1898,42 @@ fn click_notification(cx: &mut TestAppContext, tag: &str) {
     cx.run_until_parked();
 }
 
+// covers UP-111: a click on a "Recording started" notification opens that recording.
+#[gpui_kit::test]
+async fn a_recording_notification_click_opens_the_recording(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    click_recording_notification(cx, &t, false).await;
+}
+
+// covers UP-111: the same with Settings open in front, where no Recordings action is bound.
+#[gpui_kit::test]
+async fn a_recording_notification_click_opens_it_behind_settings(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    click_recording_notification(cx, &t, true).await;
+}
+
+async fn click_recording_notification(cx: &mut TestAppContext, t: &TestWorkspace, settings: bool) {
+    let model = t.model.clone();
+    cx.update(|cx| {
+        crate::ui::alert_center::install_with(&model, std::sync::Arc::new(Silent), cx);
+    });
+    if settings {
+        t.dispatch(cx, "flint::OpenSettings", Value::Null).unwrap();
+        cx.run_until_parked();
+    }
+    click_notification(
+        cx,
+        &format!("{}42", crate::notifications::RECORDING_TAG_PREFIX),
+    );
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).recordings_view().is_some()
+    })
+    .await;
+}
+
 // covers #1099: a click on an alert's notification goes through the same question as a click in
 // the window: it asks there before ending a forward, and Enter cancels.
 #[gpui_kit::test]
@@ -1967,4 +2003,53 @@ async fn a_notification_click_with_no_window_to_ask_in_is_refused(cx: &mut TestA
         error.as_deref(),
         Some(crate::ui::workspace::forwards::NO_WINDOW)
     );
+}
+
+// covers UP-111: a "Recording started" notification clicked with no window that holds a
+// workspace, or naming no recording, says why it opened nothing.
+#[gpui_kit::test]
+async fn a_recording_notification_that_cant_open_says_why(cx: &mut TestAppContext) {
+    use crate::ui::alert_center::{RECORDING_NO_WINDOW, RECORDING_NOT_NAMED, install_with};
+    use crate::ui::background;
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let model = t.model.clone();
+    cx.update(|cx| install_with(&model, Arc::new(Silent), cx));
+    let error = |cx: &mut TestAppContext| t.model.read_with(cx, |m, _| m.last_error.clone());
+
+    click_notification(
+        cx,
+        &format!("{}x", crate::notifications::RECORDING_TAG_PREFIX),
+    );
+    assert_eq!(error(cx).as_deref(), Some(RECORDING_NOT_NAMED));
+
+    // Kept watching, so closing the last window leaves Flint running rather than quitting.
+    keep_alpha_watched(cx, &t);
+    let model = t.model.clone();
+    cx.update(|cx| {
+        background::install(
+            model,
+            Arc::new(Silent),
+            |cx| {
+                cx.open_window(gpui_kit::WindowOptions::default(), |_, cx| {
+                    cx.new(|_| Blank)
+                })
+                .unwrap();
+            },
+            true,
+            cx,
+        );
+    });
+    for window in cx.windows() {
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    }
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+    click_notification(
+        cx,
+        &format!("{}42", crate::notifications::RECORDING_TAG_PREFIX),
+    );
+    assert_eq!(cx.windows().len(), 1, "a window opens first");
+    assert_eq!(error(cx).as_deref(), Some(RECORDING_NO_WINDOW));
 }

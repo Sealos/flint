@@ -10,7 +10,8 @@ use gpui_kit::{
 };
 
 use super::{
-    MENU_NOTE, MENU_WIDTH, dismiss_when_shrunk, fit_menu, fit_picker, note_width, picker_item,
+    MENU_NOTE, MENU_WIDTH, SUBMENU_ARROW, WIDE_CHAR, dismiss_when_shrunk, fit_menu, fit_picker,
+    note_width, picker_item, shorten, submenu_chars,
 };
 
 /// A window of `width` by `height` showing `menu`.
@@ -172,4 +173,33 @@ async fn a_menu_is_dismissed_when_the_window_shrinks(cx: &mut TestAppContext) {
     assert_eq!(dismissed.get(), 0, "it grew");
     cx.simulate_window_resize(window, size(px(400.), px(700.)));
     assert_eq!(dismissed.get(), 1, "it shrank");
+}
+
+// covers #1159: a submenu entry's text is cut to leave room for its arrow, in any window width.
+#[gpui_kit::test]
+async fn a_submenu_entry_leaves_room_for_its_arrow(cx: &mut TestAppContext) {
+    let long = LONG_NAME.repeat(3);
+    for width in [240., 520., 1600.] {
+        let window = open(cx, width, 500., |menu, window, _| fit_menu(menu, window));
+        cx.update_window(window, |_, window, _| {
+            let most = submenu_chars(window);
+            let label = shorten(&long, most);
+            let rem = window.rem_size();
+            let text = WIDE_CHAR.to_pixels(rem) * label.chars().count() as f32;
+            assert!(
+                text + SUBMENU_ARROW.to_pixels(rem) <= note_width(window),
+                "{width}: {label}"
+            );
+            assert!(label.ends_with('…'), "{label}");
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn shorten_keeps_short_text_and_cuts_long_text_with_an_ellipsis() {
+    assert_eq!(shorten("prod", 12), "prod");
+    assert_eq!(shorten("0123456789abcdef", 8), "0123456…");
+    assert_eq!(shorten("ab cd ef gh", 7), "ab cd…");
+    assert_eq!(shorten("abcdef", 6), "abcdef");
 }

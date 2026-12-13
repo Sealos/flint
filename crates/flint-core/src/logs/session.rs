@@ -315,6 +315,9 @@ pub(crate) struct SessionConfig {
     pub backoff: Backoff,
     /// Most streams a workload session reads at once.
     pub max_streams: usize,
+    /// Most pods a workload session reads: containers of further pods wait in the queue, as at
+    /// [`Self::max_streams`]. An automatic recording reads at most 10.
+    pub max_pods: usize,
 }
 
 impl SessionConfig {
@@ -328,6 +331,7 @@ impl SessionConfig {
                 max: Duration::from_secs(30),
             },
             max_streams: MAX_STREAMS,
+            max_pods: usize::MAX,
         }
     }
 
@@ -808,6 +812,7 @@ mod tests {
                 max: Duration::from_secs(4),
             },
             max_streams: MAX_STREAMS,
+            max_pods: usize::MAX,
         }
     }
 
