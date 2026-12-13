@@ -2694,6 +2694,16 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
     )
 }
 
+/// Registers a leaf submenu of the Alerts menu so Left/Right Arrow navigation stays consistent
+/// whichever side it opened on.
+pub(super) fn register_leaf_submenu(
+    menu: &gpui_kit::component::menu::PopupMenu,
+    parent: WeakFocusHandle,
+    cx: &mut Context<gpui_kit::component::menu::PopupMenu>,
+) {
+    inbox::register_leaf_submenu(menu, parent, cx);
+}
+
 #[path = "alert_inbox.rs"]
 mod inbox;
 

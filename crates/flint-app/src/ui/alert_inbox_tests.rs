@@ -1,12 +1,22 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use flint_core::alerts::{Alert, AlertEvent, AlertKey, AlertSubject, AlertSummary};
+use flint_core::handle::ReadPin;
 use flint_core::problems::{ProblemKind, ProblemSeverity};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
+use gpui_kit::{
+    Anchor, AnyWindowHandle, AppContext as _, Bounds, Context, IntoElement, ParentElement as _,
+    Point, Render, Styled as _, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
+};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-use flint_core::handle::ReadPin;
-
 use super::super::AlertOrigin;
-use super::{Group, Level, Row, SHOWN_OPEN, Source, group, heading, raised_label};
+use super::{Group, Level, Row, SHOWN_OPEN, Source, add_groups, group, heading, raised_label};
+use crate::ui::menu_fit;
 
 fn raised(kind: ProblemKind) -> AlertEvent {
     AlertEvent::Raised(Alert {
@@ -230,4 +240,254 @@ fn raised_says_the_day_only_when_it_is_not_today() {
         raised_label(last_year, now, &zone),
         "Raised Dec 31 2025, 08:00"
     );
+}
+
+/// Top-right Alerts button opening `groups` anchored `TopRight`, as the header does.
+struct Host {
+    groups: Vec<Group>,
+    toggle_clicks: Rc<Cell<usize>>,
+}
+
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let groups = self.groups.clone();
+        let clicks = Rc::clone(&self.toggle_clicks);
+        div().size_full().flex().justify_end().items_start().child(
+            Button::new("alerts-menu")
+                .label("Alerts")
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+                    let clicks = Rc::clone(&clicks);
+                    let menu = menu_fit::fit_menu(menu, window)
+                        // Full menu width so the cluster submenu opens left while the alert
+                        // submenu fits and opens right, matching the header's Alerts menu.
+                        .min_w(px(500.))
+                        .item(
+                            PopupMenuItem::new("Desktop notifications")
+                                .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                        )
+                        .separator();
+                    add_groups(menu, groups.clone(), window, cx)
+                }),
+        )
+    }
+}
+
+fn open_inbox(cx: &mut TestAppContext, groups: Vec<Group>) -> (AnyWindowHandle, Rc<Cell<usize>>) {
+    cx.update(gpui_kit::init);
+    let clicks = Rc::new(Cell::new(0));
+    let seen = Rc::clone(&clicks);
+    let window = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(1200.), px(600.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| {
+                    cx.new(|_| Host {
+                        groups,
+                        toggle_clicks: seen,
+                    })
+                },
+            )
+        })
+        .unwrap()
+        .0;
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("alerts-menu", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    (window, clicks)
+}
+
+fn press(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
+    cx.update_window(window, |_, window, cx| {
+        window.press(key, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn menu_labeled(window: &Window, label: Option<&str>) -> Option<ElementSnapshot> {
+    window
+        .find_all("popup-menu")
+        .into_iter()
+        .find(|menu| menu.label() == label)
+}
+
+// covers #1177: anchored top right, the cluster submenu opens left while the alert submenu opens
+// right; Right Arrow enters and Left Arrow leaves every level without bouncing back to the parent.
+#[gpui_kit::test]
+async fn right_and_left_arrows_move_through_an_opposite_side_inbox(cx: &mut TestAppContext) {
+    let cluster_label = "prod: 1 critical (1 alert)";
+    let alert_label = "alert a1";
+    let (window, clicks) = open_inbox(
+        cx,
+        vec![Group {
+            label: "prod".to_owned(),
+            rows: vec![row("a1", Level::Critical)],
+        }],
+    );
+
+    // Right Arrow on a regular item does not activate it.
+    press(cx, window, "down");
+    press(cx, window, "right");
+    assert_eq!(clicks.get(), 0, "Right Arrow must not trigger a leaf item");
+
+    // Highlight the cluster submenu, then enter it with Right Arrow.
+    press(cx, window, "down");
+    press(cx, window, "right");
+    cx.update_window(window, |_, window, _| {
+        let root = menu_labeled(window, None).expect("root menu");
+        let cluster = menu_labeled(window, Some(cluster_label)).expect("cluster submenu");
+        let alert = menu_labeled(window, Some(alert_label)).expect("alert submenu");
+        assert!(
+            cluster.bounds().right() <= root.bounds().left(),
+            "cluster opens left of root: cluster={:?}, root={:?}",
+            cluster.bounds(),
+            root.bounds()
+        );
+        assert!(
+            alert.bounds().origin.x > cluster.bounds().origin.x
+                && alert.bounds().right() > cluster.bounds().right(),
+            "alert opens right of cluster: alert={:?}, cluster={:?}",
+            alert.bounds(),
+            cluster.bounds()
+        );
+        assert_eq!(cluster.focused(), Some(true));
+        assert_eq!(alert.focused(), Some(false));
+    })
+    .unwrap();
+
+    // Right Arrow enters the alert's actions instead of bouncing back to the root menu.
+    press(cx, window, "right");
+    cx.update_window(window, |_, window, _| {
+        let alert = menu_labeled(window, Some(alert_label)).expect("alert submenu");
+        assert_eq!(alert.focused(), Some(true));
+    })
+    .unwrap();
+
+    // A further Right Arrow inside the leaf action menu stays there.
+    press(cx, window, "right");
+    cx.update_window(window, |_, window, _| {
+        let alert = menu_labeled(window, Some(alert_label)).expect("alert submenu");
+        assert_eq!(alert.focused(), Some(true));
+    })
+    .unwrap();
+
+    // Left Arrow steps back out: alert -> cluster -> root, and stays at root.
+    press(cx, window, "left");
+    cx.update_window(window, |_, window, _| {
+        let cluster = menu_labeled(window, Some(cluster_label)).expect("cluster submenu");
+        let alert = menu_labeled(window, Some(alert_label)).expect("alert submenu");
+        assert_eq!(cluster.focused(), Some(true));
+        assert_eq!(alert.focused(), Some(false));
+    })
+    .unwrap();
+
+    press(cx, window, "left");
+    cx.update_window(window, |_, window, _| {
+        let root = menu_labeled(window, None).expect("root menu");
+        let cluster = menu_labeled(window, Some(cluster_label)).expect("cluster submenu");
+        assert_eq!(root.focused(), Some(true));
+        assert_eq!(cluster.focused(), Some(false));
+        assert!(
+            menu_labeled(window, Some(alert_label)).is_none(),
+            "leaving the cluster closes the alert submenu"
+        );
+    })
+    .unwrap();
+
+    press(cx, window, "left");
+    cx.update_window(window, |_, window, _| {
+        let root = menu_labeled(window, None).expect("root menu");
+        let cluster = menu_labeled(window, Some(cluster_label)).expect("cluster submenu");
+        assert_eq!(root.focused(), Some(true));
+        assert_eq!(cluster.focused(), Some(false));
+    })
+    .unwrap();
+
+    // Re-entering with Right Arrow reaches the alert actions cleanly again.
+    press(cx, window, "right");
+    press(cx, window, "right");
+    cx.update_window(window, |_, window, _| {
+        let alert = menu_labeled(window, Some(alert_label)).expect("alert submenu");
+        assert_eq!(alert.focused(), Some(true));
+    })
+    .unwrap();
+}
+
+// covers #1177: Right and Left Arrow also move into and out of the "All N alerts" level.
+#[gpui_kit::test]
+async fn right_and_left_arrows_reach_all_alerts_and_return(cx: &mut TestAppContext) {
+    let total = SHOWN_OPEN + 1;
+    let rows: Vec<Row> = (0..total)
+        .map(|i| row(&format!("r{i}"), Level::Warning))
+        .collect();
+    let cluster_label = format!("prod: {total} warning ({total} alerts)");
+    let all_label = format!("All {total} alerts");
+    let alert_label = "alert r0";
+    let (window, _) = open_inbox(
+        cx,
+        vec![Group {
+            label: "prod".to_owned(),
+            rows,
+        }],
+    );
+
+    // Root -> cluster -> "All N alerts" -> alert actions.
+    press(cx, window, "down");
+    press(cx, window, "down");
+    press(cx, window, "right");
+    press(cx, window, "up");
+    press(cx, window, "right");
+    cx.update_window(window, |_, window, _| {
+        let all = menu_labeled(window, Some(&all_label)).expect("All N alerts submenu");
+        assert_eq!(all.focused(), Some(true));
+    })
+    .unwrap();
+
+    press(cx, window, "right");
+    cx.update_window(window, |_, window, _| {
+        let alert = menu_labeled(window, Some(alert_label)).expect("alert submenu");
+        assert_eq!(alert.focused(), Some(true));
+    })
+    .unwrap();
+
+    // Step back out through every level to the root menu.
+    press(cx, window, "left");
+    cx.update_window(window, |_, window, _| {
+        let all = menu_labeled(window, Some(&all_label)).expect("All N alerts submenu");
+        let alert = menu_labeled(window, Some(alert_label)).expect("alert submenu");
+        assert_eq!(all.focused(), Some(true));
+        assert_eq!(alert.focused(), Some(false));
+    })
+    .unwrap();
+
+    press(cx, window, "left");
+    cx.update_window(window, |_, window, _| {
+        let cluster = menu_labeled(window, Some(&cluster_label)).expect("cluster submenu");
+        let all = menu_labeled(window, Some(&all_label)).expect("All N alerts submenu");
+        assert_eq!(cluster.focused(), Some(true));
+        assert_eq!(all.focused(), Some(false));
+    })
+    .unwrap();
+
+    press(cx, window, "left");
+    cx.update_window(window, |_, window, _| {
+        let root = menu_labeled(window, None).expect("root menu");
+        let cluster = menu_labeled(window, Some(&cluster_label)).expect("cluster submenu");
+        assert_eq!(root.focused(), Some(true));
+        assert_eq!(cluster.focused(), Some(false));
+    })
+    .unwrap();
 }
