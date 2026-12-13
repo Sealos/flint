@@ -19,23 +19,27 @@ use flint_core::recordings::{
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, Theme, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
+use super::confirm::{self, DialogText};
 use super::list_usage::{cpu_amount, memory_amount};
 use super::recordings_model::{
     LinesRead, ListRow, MAX_GAP_NOTES, TimeAxis, Timeline, bars, clock, event_text, gap_text,
     line_at, line_text, list_rows, row_label, state_text, target_label, time_range_text,
 };
 use super::registry::{
-    self, ActivateRecordingItem, BackToRecordings, Bind, CloseRecordings, OpenRecording,
-    RefreshRecordings, SelectNextRecordingItem, SelectPreviousRecordingItem,
-    ShowEarlierInRecording, ShowLaterInRecording, ShowRecordingEvent, ZoomInRecording,
-    ZoomOutRecording,
+    self, ActivateRecordingItem, BackToRecordings, Bind, CloseRecordings, DeleteSelectedRecording,
+    OpenHome, OpenRecording, RefreshRecordings, SelectNextRecordingItem,
+    SelectPreviousRecordingItem, ShowEarlierInRecording, ShowLaterInRecording, ShowRecordingEvent,
+    StarSelectedRecording, StopSelectedRecording, ZoomInRecording, ZoomOutRecording,
 };
+use super::settings_view::{Section, ShowSettingsSection};
 
 /// The key context of the screen, where Tab, the arrows, Return and Esc move through it.
 pub(in crate::ui) const RECORDINGS_KEYS: &str = "Recordings";
@@ -52,8 +56,9 @@ const LIVE_REFRESH: Duration = Duration::from_secs(15);
 const HALF_READ: usize = MAX_READ_ROWS / 2;
 
 pub const TITLE: &str = "Recordings";
-pub const EMPTY: &str =
-    "No recordings yet. Record a workload to keep its logs, events and usage here.";
+pub const EMPTY: &str = "No recordings yet. To keep a workload's or pod's logs, events and usage \
+     here, right-click it in a list and choose Record, or use Record in its detail pane or on a \
+     problem on Home. Automatic recording on trouble is turned on per cluster in Settings.";
 pub const NO_LINES: &str = "No log lines in this stretch.";
 pub const NO_EVENTS: &str = "No events";
 pub const LINES_CUT: &str =
@@ -119,6 +124,10 @@ pub struct RecordingsView {
     reread: bool,
     opened: Option<Opened>,
     list_task: Option<Task<()>>,
+    /// Why the last star or delete failed, shown under the header until the next one.
+    failed: Option<String>,
+    /// Star and delete calls on their way.
+    calls: Vec<Task<()>>,
 }
 
 impl RecordingsView {
@@ -134,6 +143,8 @@ impl RecordingsView {
             reread: false,
             opened: None,
             list_task: None,
+            failed: None,
+            calls: Vec::new(),
         };
         view.read_list(cx);
         view
@@ -159,12 +170,124 @@ impl RecordingsView {
             .bind::<ZoomOutRecording>(|view, _, _, cx| view.zoom(2., cx))
             .bind::<ShowEarlierInRecording>(|view, _, _, cx| view.pan(-1, cx))
             .bind::<ShowLaterInRecording>(|view, _, _, cx| view.pan(1, cx))
+            .bind::<StarSelectedRecording>(|view, _, _, cx| view.star_selected(cx))
+            .bind::<DeleteSelectedRecording>(|view, _, window, cx| {
+                view.ask_delete_selected(window, cx)
+            })
+    }
+
+    /// The recording the screen's actions act on: the one open as a timeline, else the one the
+    /// keys are on in the list.
+    pub fn selected(&self) -> Option<&RecordingSummary> {
+        if let Some(opened) = &self.opened {
+            return Some(&opened.summary);
+        }
+        let Load::Ready(recordings) = &self.list else {
+            return None;
+        };
+        let id = self.cursor?;
+        recordings.iter().find(|r| r.id == id)
+    }
+
+    /// Stars the selected recording, or unstars it.
+    pub fn star_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(selected) = self.selected() else {
+            return;
+        };
+        let (id, starred) = (selected.id, !selected.starred);
+        let call = self.core.star_recording(id, starred);
+        self.keep_call(cx.spawn(async move |this, cx| {
+            let done = call.await;
+            let _ = this.update(cx, |view, cx| {
+                view.failed = done
+                    .err()
+                    .map(|why| format!("The recording could not be starred: {why}"));
+                view.refresh(cx);
+            });
+        }));
+    }
+
+    /// Asks before deleting the selected recording. A running one is stopped first.
+    fn ask_delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selected) = self.selected() else {
+            return;
+        };
+        let id = selected.id;
+        if selected.ended_ms.is_none() {
+            self.failed = Some("Stop the recording before deleting it.".into());
+            cx.notify();
+            return;
+        }
+        let what = super::recordings_model::target_label(&selected.target);
+        let dialog = DialogText {
+            title: format!("Delete the recording of {what}?"),
+            text: format!(
+                "Its logs, events and usage in {} on {} are removed from this computer. This \
+                 can't be undone.",
+                selected.namespace, selected.context
+            ),
+            ok: "Delete".into(),
+            cancel: "Cancel".into(),
+            id: "recording-delete-text",
+            default_cancel: true,
+        };
+        let view = cx.weak_entity();
+        confirm::open(window, cx, dialog, move |_, cx| {
+            let _ = view.update(cx, |view, cx| view.delete(id, cx));
+        });
+    }
+
+    /// Deletes recording `id` from the store, and goes back to the list if it was open.
+    pub fn delete(&mut self, id: RecordingId, cx: &mut Context<Self>) {
+        let call = self.core.delete_recording(id);
+        self.keep_call(cx.spawn(async move |this, cx| {
+            let done = call.await;
+            let _ = this.update(cx, |view, cx| {
+                match done {
+                    Ok(()) => {
+                        view.failed = None;
+                        if view.opened_id() == Some(id) {
+                            view.opened = None;
+                            view.reread = false;
+                        }
+                    }
+                    Err(why) => {
+                        view.failed = Some(format!("The recording could not be deleted: {why}"));
+                    }
+                }
+                view.refresh(cx);
+            });
+        }));
+    }
+
+    fn keep_call(&mut self, task: Task<()>) {
+        self.calls.retain(|t| !t.is_ready());
+        self.calls.push(task);
     }
 
     /// The recordings as last read.
     #[cfg(test)]
     pub fn recordings(&self) -> &Load<Vec<RecordingSummary>> {
         &self.list
+    }
+
+    /// The recordings listed, for the automation state.
+    #[cfg(any(test, feature = "automation"))]
+    pub fn listed_state(&self) -> Vec<super::view_state::RecordingState> {
+        let Load::Ready(recordings) = &self.list else {
+            return Vec::new();
+        };
+        recordings
+            .iter()
+            .map(|r| super::view_state::RecordingState {
+                id: r.id.0,
+                context: r.context.clone(),
+                namespace: r.namespace.clone(),
+                target: target_label(&r.target),
+                running: r.ended_ms.is_none(),
+                starred: r.starred,
+            })
+            .collect()
     }
 
     /// The recording open as a timeline.
@@ -681,9 +804,7 @@ impl RecordingsView {
         match &self.list {
             Load::Loading => Self::message("recordings-loading", "Loading…".into(), theme),
             Load::Failed(error) => Self::message("recordings-error", error.clone(), theme),
-            Load::Ready(recordings) if recordings.is_empty() => {
-                Self::message("recordings-empty", EMPTY.into(), theme)
-            }
+            Load::Ready(recordings) if recordings.is_empty() => Self::render_empty(theme),
             Load::Ready(_) => uniform_list(
                 "recordings-rows",
                 self.rows.len(),
@@ -990,6 +1111,92 @@ impl RecordingsView {
             .into_any_element()
     }
 
+    /// Stop, Star and Delete for the selected recording.
+    fn render_selected_actions(&self) -> Vec<AnyElement> {
+        let Some(selected) = self.selected() else {
+            return Vec::new();
+        };
+        let running = selected.ended_ms.is_none();
+        let mut buttons = Vec::new();
+        if running {
+            buttons.push(
+                Button::new("recording-stop")
+                    .ghost()
+                    .xsmall()
+                    .label("Stop")
+                    .tooltip("End this recording. What was recorded stays.")
+                    .on_click(registry::on_click(StopSelectedRecording))
+                    .into_any_element(),
+            );
+        }
+        buttons.push(
+            Button::new("recording-star")
+                .ghost()
+                .xsmall()
+                .label(if selected.starred { "Unstar" } else { "Star" })
+                .tooltip(if selected.starred {
+                    "Let retention remove this recording as it does the others"
+                } else {
+                    "Keep this recording until it is deleted, whatever retention says"
+                })
+                .on_click(registry::on_click(StarSelectedRecording))
+                .into_any_element(),
+        );
+        let delete = Button::new("recording-delete")
+            .ghost()
+            .xsmall()
+            .label("Delete…");
+        buttons.push(if running {
+            delete
+                .disabled(true)
+                .tooltip("Stop the recording before deleting it")
+                .into_any_element()
+        } else {
+            delete
+                .tooltip("Delete this recording from this computer, after asking")
+                .on_click(registry::on_click(DeleteSelectedRecording))
+                .into_any_element()
+        });
+        buttons
+    }
+
+    /// The empty list: what to do to get a recording.
+    fn render_empty(theme: &Theme) -> AnyElement {
+        v_flex()
+            .p_3()
+            .gap_2()
+            .items_start()
+            .child(
+                div()
+                    .id("recordings-empty")
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .aria_label(EMPTY)
+                    .child(EMPTY)
+                    .test_support(),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("recordings-empty-home")
+                            .xsmall()
+                            .label("Show Problems on Home")
+                            .on_click(registry::on_click(OpenHome)),
+                    )
+                    .child(
+                        Button::new("recordings-empty-settings")
+                            .xsmall()
+                            .ghost()
+                            .label("Automatic Recording Settings")
+                            .on_click(registry::on_click(ShowSettingsSection {
+                                section: Section::ClusterOverrides,
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_header(&self, theme: &Theme) -> AnyElement {
         let zone = TimeZone::system();
         let today = Timestamp::now();
@@ -1069,6 +1276,7 @@ impl RecordingsView {
                     .child(detail)
                     .test_support(),
             )
+            .children(self.render_selected_actions())
             .child(
                 Button::new("recordings-refresh")
                     .ghost()
@@ -1392,6 +1600,11 @@ impl Render for RecordingsView {
             .track_focus(&self.focus)
             .size_full()
             .child(self.render_header(&theme))
+            .children(
+                self.failed
+                    .clone()
+                    .map(|why| Self::message("recordings-failed", why, &theme)),
+            )
             .child(body)
             .when(self.focus.is_focused(window), |el| {
                 el.child(super::theme::pane_focus_ring(&theme))

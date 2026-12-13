@@ -16,10 +16,10 @@ use gpui_kit::*;
 use super::super::focus::release_unfocused_input;
 use super::super::recordings::{RecordingsView, TITLE};
 use super::super::registry::{
-    self, ActivateRecordingItem, BackToRecordings, Bind, CloseRecordings, Forward, Guards, OnView,
-    OpenRecording, RefreshRecordings, SelectNextRecordingItem, SelectPreviousRecordingItem,
-    ShowEarlierInRecording, ShowLaterInRecording, ShowRecordingEvent, ShowRecordings,
-    ZoomInRecording, ZoomOutRecording,
+    self, ActivateRecordingItem, BackToRecordings, Bind, CloseRecordings, DeleteSelectedRecording,
+    Forward, Guards, OnView, OpenRecording, RefreshRecordings, SelectNextRecordingItem,
+    SelectPreviousRecordingItem, ShowEarlierInRecording, ShowLaterInRecording, ShowRecordingEvent,
+    ShowRecordings, StarSelectedRecording, ZoomInRecording, ZoomOutRecording,
 };
 use super::Workspace;
 
@@ -28,6 +28,18 @@ impl Workspace {
     pub(super) fn recordings_guards(guards: Guards<Self>) -> Guards<Self> {
         fn open(ws: &Workspace, _: &App) -> bool {
             ws.recordings.is_some()
+        }
+        fn selected(ws: &Workspace, cx: &App) -> bool {
+            ws.recordings
+                .as_ref()
+                .is_some_and(|view| view.read(cx).selected().is_some())
+        }
+        fn ended(ws: &Workspace, cx: &App) -> bool {
+            ws.recordings.as_ref().is_some_and(|view| {
+                view.read(cx)
+                    .selected()
+                    .is_some_and(|summary| summary.ended_ms.is_some())
+            })
         }
         fn timeline(ws: &Workspace, cx: &App) -> bool {
             ws.recordings
@@ -46,6 +58,8 @@ impl Workspace {
             .when::<ZoomOutRecording>(timeline)
             .when::<ShowEarlierInRecording>(timeline)
             .when::<ShowLaterInRecording>(timeline)
+            .when::<StarSelectedRecording>(selected)
+            .when::<DeleteSelectedRecording>(ended)
     }
 
     /// The workspace's own Recordings actions: opening and closing the screen.
@@ -127,6 +141,8 @@ impl Workspace {
     pub(in crate::ui) fn close_recordings(&mut self, cx: &mut Context<Self>) {
         self.recordings_over = None;
         if self.recordings.take().is_some() {
+            // Stops made there show on the detail pane and the row menus.
+            self.refresh_running_recordings(cx);
             cx.notify();
         }
     }
@@ -168,6 +184,8 @@ impl Workspace {
         let view = self.recordings.as_ref()?.read(cx);
         Some(super::super::view_state::Main::Recordings {
             recording: view.opened_id().map(|id| id.0),
+            listed: view.listed_state(),
+            selected: view.selected().map(|summary| summary.id.0),
         })
     }
 

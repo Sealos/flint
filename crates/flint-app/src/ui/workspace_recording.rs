@@ -1,0 +1,394 @@
+//! Record and Stop Recording on a workload or pod (ADR-0018, UP-110): from a row's menu, the
+//! detail pane, the palette and a Home problem row. Each start names the row's cluster and the
+//! connection it was read on, and is refused once the cluster is on another; the core then
+//! records through that cluster's existing connection, reading only, exactly as automatic
+//! recording does.
+//!
+//! The workspace keeps the recordings running, as the local store last listed them, so the
+//! row's menu and the detail pane offer Stop Recording on a workload already recorded. The list
+//! is read again when the pane shows another object, when a row's menu opens, and after every
+//! start and stop; a recording started meanwhile by automatic recording shows as Record until
+//! then, and Record on it answers with the running recording.
+
+// module-tests: recordings_tests.rs
+
+use std::time::Duration;
+
+use flint_core::WorkloadKind;
+use flint_core::recordings::{RecordingId, RecordingSummary, RecordingTarget};
+use gpui_kit::*;
+
+use super::super::detail::{ObjectRef, Subject};
+use super::super::registry::{
+    ActionError, Bind, Guards, RecordObject, RecordSelected, StopRecordingById,
+    StopSelectedRecording,
+};
+use super::Workspace;
+
+/// How long the note that a recording started stays shown.
+pub(in crate::ui) const RECORDING_NOTE_SHOWN: Duration = Duration::from_secs(4);
+
+/// What the detail pane's recording button offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum RecordButton {
+    /// Record the object.
+    Record,
+    /// A start is on its way.
+    Starting,
+    /// The object is recorded: Stop Recording ends it.
+    Stop,
+}
+
+/// Where a recording is: its cluster, namespace and what it follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ui) struct RecordedAt {
+    pub cluster: String,
+    pub namespace: String,
+    pub target: RecordingTarget,
+}
+
+impl RecordedAt {
+    /// Where `a` would be recorded, if it names something that can be.
+    pub(in crate::ui) fn new(a: &RecordObject) -> Option<Self> {
+        Some(Self {
+            cluster: a.cluster.clone(),
+            namespace: a.namespace.clone(),
+            target: target_of(&a.kind, &a.name)?,
+        })
+    }
+
+    fn of(summary: &RecordingSummary) -> Self {
+        Self {
+            cluster: summary.context.clone(),
+            namespace: summary.namespace.clone(),
+            target: summary.target.clone(),
+        }
+    }
+
+    /// "Deployment web in demo".
+    fn label(&self) -> String {
+        format!(
+            "{} in {}",
+            super::super::recordings_model::target_label(&self.target),
+            self.namespace
+        )
+    }
+}
+
+/// The recordings the workspace knows to be running, and the starts and stops on their way.
+#[derive(Default)]
+pub(in crate::ui) struct RecordingActions {
+    running: Vec<RecordingSummary>,
+    starting: Vec<RecordedAt>,
+    /// The object the running list was last read for: another one in the pane reads it again.
+    read_for: Option<ObjectRef>,
+    /// "Recording Deployment web in demo", for a few seconds after a start.
+    note: Option<String>,
+    _read: Option<Task<()>>,
+    _note: Option<Task<()>>,
+    _calls: Vec<Task<()>>,
+}
+
+/// What `kind` and `name` record: a pod, or a workload whose pods the core can follow.
+pub(in crate::ui) fn target_of(kind: &str, name: &str) -> Option<RecordingTarget> {
+    if kind == "Pod" {
+        return Some(RecordingTarget::Pod {
+            name: name.to_owned(),
+        });
+    }
+    [
+        WorkloadKind::Deployment,
+        WorkloadKind::StatefulSet,
+        WorkloadKind::DaemonSet,
+        WorkloadKind::ReplicaSet,
+        WorkloadKind::Job,
+    ]
+    .into_iter()
+    .find(|k| k.name() == kind)
+    .map(|k| RecordingTarget::Workload {
+        kind: k.name().to_owned(),
+        name: name.to_owned(),
+    })
+}
+
+/// The Kubernetes kind a detail pane's subject records as, if it can be recorded.
+pub(in crate::ui) fn recorded_kind(subject: Subject) -> Option<&'static str> {
+    match subject {
+        Subject::Pod => Some("Pod"),
+        Subject::Workload(kind) => Some(kind.name()),
+        Subject::Other => None,
+    }
+}
+
+impl Workspace {
+    pub(super) fn bind_recording_actions<B: Bind<Self>>(bind: B) -> B {
+        bind.bind::<RecordObject>(|ws, a, _, cx| ws.record_object(a, cx))
+            .bind::<RecordSelected>(|ws, _, _, cx| match ws.selected_record(cx) {
+                Some(a) => ws.record_object(&a, cx),
+                None => ws.refuse("the detail pane shows no workload or pod".into(), cx),
+            })
+            .bind::<StopRecordingById>(|ws, a, _, cx| ws.stop_recording(RecordingId(a.id), cx))
+            .bind::<StopSelectedRecording>(|ws, _, _, cx| match ws.selected_running(cx) {
+                Some(id) => ws.stop_recording(id, cx),
+                None => ws.refuse("no running recording is selected".into(), cx),
+            })
+    }
+
+    pub(super) fn recording_guards(guards: Guards<Self>) -> Guards<Self> {
+        guards
+            .add::<RecordObject>(|_, _| true, |ws, a, cx| ws.check_record(a, cx).map(drop))
+            .when::<RecordSelected>(|ws, cx| {
+                ws.recordings.is_none()
+                    && ws
+                        .selected_record(cx)
+                        .is_some_and(|a| ws.check_record(&a, cx).is_ok())
+            })
+            .add::<StopRecordingById>(
+                |_, _| true,
+                |ws, a, _| match ws.is_running(RecordingId(a.id)) {
+                    true => Ok(()),
+                    false => Err(ActionError::rejected::<StopRecordingById>(
+                        "it is not running",
+                    )),
+                },
+            )
+            .when::<StopSelectedRecording>(|ws, cx| ws.selected_running(cx).is_some())
+    }
+
+    /// The start `a` asks for, if it may run now: a workload or pod with a namespace and a
+    /// name, on a cluster still on the connection the row was read on.
+    pub(in crate::ui) fn check_record(
+        &self,
+        a: &RecordObject,
+        cx: &App,
+    ) -> Result<RecordedAt, ActionError> {
+        let Some(target) = target_of(&a.kind, &a.name) else {
+            return Err(ActionError::rejected::<RecordObject>(
+                "only workloads and pods can be recorded",
+            ));
+        };
+        if a.namespace.trim().is_empty() || a.name.trim().is_empty() {
+            return Err(ActionError::rejected::<RecordObject>(
+                "give the namespace and the name",
+            ));
+        }
+        let shown = self.cluster_names(cx).exact(&a.cluster);
+        let Some(summary) = self.cluster_summary(&a.cluster, cx) else {
+            return Err(ActionError::rejected::<RecordObject>(format!(
+                "no kubeconfig context named {shown}"
+            )));
+        };
+        let moved = summary.info.server.as_deref() != Some(a.server.as_str())
+            || (a.definition != 0 && summary.definition != a.definition);
+        if moved {
+            return Err(ActionError::rejected::<RecordObject>(format!(
+                "{shown} has changed since this row was read"
+            )));
+        }
+        if let Some(why) = self.cluster_sessions_blocked(&a.cluster, cx) {
+            return Err(ActionError::rejected::<RecordObject>(why));
+        }
+        Ok(RecordedAt {
+            cluster: a.cluster.clone(),
+            namespace: a.namespace.clone(),
+            target,
+        })
+    }
+
+    /// Record for the workload or pod the detail pane shows, on the connection its cluster is
+    /// on now.
+    pub(in crate::ui) fn selected_record(&self, cx: &App) -> Option<RecordObject> {
+        let detail = self.detail.as_ref()?.read(cx);
+        let kind = recorded_kind(detail.subject())?;
+        Some(self.record_action(detail.object(), kind, cx))
+    }
+
+    /// Record for `object`, of Kubernetes kind `kind`, bound to its cluster's connection now.
+    pub(in crate::ui) fn record_action(
+        &self,
+        object: &ObjectRef,
+        kind: &str,
+        cx: &App,
+    ) -> RecordObject {
+        let pin = self
+            .cluster_summary(&object.cluster, cx)
+            .map(|summary| summary.read_pin());
+        RecordObject {
+            cluster: object.cluster.clone(),
+            server: pin
+                .as_ref()
+                .and_then(|p| p.server.clone())
+                .unwrap_or_default(),
+            definition: pin.map_or(0, |p| p.definition),
+            kind: kind.to_owned(),
+            namespace: object.namespace.clone().unwrap_or_default(),
+            name: object.name.clone(),
+        }
+    }
+
+    /// The running recording of `at`, if the workspace knows of one.
+    pub(in crate::ui) fn running_recording(&self, at: &RecordedAt) -> Option<RecordingId> {
+        self.recording_actions
+            .running
+            .iter()
+            .find(|summary| summary.ended_ms.is_none() && RecordedAt::of(summary) == *at)
+            .map(|summary| summary.id)
+    }
+
+    fn is_running(&self, id: RecordingId) -> bool {
+        self.recording_actions
+            .running
+            .iter()
+            .any(|summary| summary.id == id && summary.ended_ms.is_none())
+    }
+
+    /// Where the detail pane's object would be recorded, if it can be.
+    fn detail_recorded_at(&self, cx: &App) -> Option<RecordedAt> {
+        let detail = self.detail.as_ref()?.read(cx);
+        let object = detail.object();
+        Some(RecordedAt {
+            cluster: object.cluster.clone(),
+            namespace: object.namespace.clone().unwrap_or_default(),
+            target: target_of(recorded_kind(detail.subject())?, &object.name)?,
+        })
+    }
+
+    /// What Record offers for `at`: Record, a start on its way, or Stop Recording.
+    pub(in crate::ui) fn record_state(&self, at: &RecordedAt) -> RecordButton {
+        if self.running_recording(at).is_some() {
+            RecordButton::Stop
+        } else if self.recording_actions.starting.contains(at) {
+            RecordButton::Starting
+        } else {
+            RecordButton::Record
+        }
+    }
+
+    /// What the detail pane's recording button offers for its object, if it can be recorded.
+    pub(in crate::ui) fn record_button(&self, cx: &App) -> Option<RecordButton> {
+        Some(self.record_state(&self.detail_recorded_at(cx)?))
+    }
+
+    /// The recording Stop Recording ends: the one selected on the Recordings screen while it is
+    /// open, else the running recording of the object the detail pane shows.
+    fn selected_running(&self, cx: &App) -> Option<RecordingId> {
+        if let Some(view) = &self.recordings {
+            return view
+                .read(cx)
+                .selected()
+                .filter(|summary| summary.ended_ms.is_none())
+                .map(|summary| summary.id);
+        }
+        self.running_recording(&self.detail_recorded_at(cx)?)
+    }
+
+    /// The note shown for a moment after a recording starts.
+    pub(in crate::ui) fn recording_note(&self) -> Option<&str> {
+        self.recording_actions.note.as_deref()
+    }
+
+    /// Starts recording what `a` names, if it may.
+    pub(in crate::ui) fn record_object(&mut self, a: &RecordObject, cx: &mut Context<Self>) {
+        let at = match self.check_record(a, cx) {
+            Ok(at) => at,
+            Err(e) => {
+                let why = super::super::detail::reason(&e);
+                self.refuse(format!("Can't record {}: {why}", a.name), cx);
+                return;
+            }
+        };
+        if self.recording_actions.starting.contains(&at) {
+            return;
+        }
+        let core = self.model.read(cx).core().clone();
+        let started = core.start_recording(&at.cluster, &at.namespace, at.target.clone());
+        self.recording_actions.starting.push(at.clone());
+        let task = cx.spawn(async move |this, cx| {
+            let started = started.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.recording_actions.starting.retain(|s| *s != at);
+                match started {
+                    Ok(_) => ws.show_recording_note(format!("Recording {}", at.label()), cx),
+                    Err(why) => ws.refuse(format!("Can't record {}: {why}", at.label()), cx),
+                }
+                ws.refresh_running_recordings(cx);
+            });
+        });
+        self.keep_call(task);
+        cx.notify();
+    }
+
+    /// Ends recording `id`; what it recorded stays.
+    pub(in crate::ui) fn stop_recording(&mut self, id: RecordingId, cx: &mut Context<Self>) {
+        let core = self.model.read(cx).core().clone();
+        let stopped = core.stop_recording(id);
+        let task = cx.spawn(async move |this, cx| {
+            let stopped = stopped.await;
+            let _ = this.update(cx, |ws, cx| {
+                if !stopped {
+                    ws.refuse("The recording had already ended".into(), cx);
+                }
+                ws.refresh_running_recordings(cx);
+                if let Some(view) = ws.recordings.clone() {
+                    view.update(cx, |view, cx| view.refresh(cx));
+                }
+            });
+        });
+        self.keep_call(task);
+    }
+
+    fn keep_call(&mut self, task: Task<()>) {
+        let calls = &mut self.recording_actions._calls;
+        calls.retain(|t| !t.is_ready());
+        calls.push(task);
+    }
+
+    fn show_recording_note(&mut self, note: String, cx: &mut Context<Self>) {
+        self.recording_actions.note = Some(note);
+        let shown = cx.background_executor().timer(RECORDING_NOTE_SHOWN);
+        self.recording_actions._note = Some(cx.spawn(async move |this, cx| {
+            shown.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.recording_actions.note = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Reads which recordings run, from the local store.
+    pub(in crate::ui) fn refresh_running_recordings(&mut self, cx: &mut Context<Self>) {
+        let read = self.model.read(cx).core().list_recordings();
+        self.recording_actions._read = Some(cx.spawn(async move |this, cx| {
+            let Ok(listed) = read.await else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                let running: Vec<RecordingSummary> = listed
+                    .into_iter()
+                    .filter(|summary| summary.ended_ms.is_none())
+                    .collect();
+                if ws.recording_actions.running != running {
+                    ws.recording_actions.running = running;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Tells the detail pane what its recording button offers, reading the running recordings
+    /// again when it shows another object.
+    pub(super) fn tell_detail_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = self.detail.clone() else {
+            self.recording_actions.read_for = None;
+            return;
+        };
+        let object = detail.read(cx).object().clone();
+        if self.recording_actions.read_for.as_ref() != Some(&object) {
+            self.recording_actions.read_for = Some(object);
+            self.refresh_running_recordings(cx);
+        }
+        let button = self.record_button(cx);
+        detail.update(cx, |d, cx| d.set_record_button(button, cx));
+    }
+}

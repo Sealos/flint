@@ -404,6 +404,8 @@ pub struct Workspace {
     /// the timer that takes the mark away.
     pub(super) copied_path: Option<PathBuf>,
     pub(super) _copied_path: Task<()>,
+    /// Record and Stop Recording: the recordings running, and the starts on their way.
+    pub(super) recording_actions: recording::RecordingActions,
     /// The name last copied from a row's menu, shown as "Copied" for a moment.
     pub(super) copied_name: Option<String>,
     pub(super) _copied_name: Task<()>,
@@ -642,6 +644,7 @@ impl Workspace {
             _action_error: Task::ready(()),
             copied_path: None,
             _copied_path: Task::ready(()),
+            recording_actions: Default::default(),
             copied_name: None,
             _copied_name: Task::ready(()),
             _show_pods: Task::ready(()),
@@ -1411,6 +1414,7 @@ impl Workspace {
         self.push_list_thresholds(cx);
         self.check_dock_servers(cx);
         self.tell_detail_sessions_blocked(cx);
+        self.tell_detail_recording(cx);
         self.tell_shells_protected(cx);
         self.check_set_row(cx);
         self.check_set_watch_note(cx);
@@ -4923,6 +4927,9 @@ impl Render for Workspace {
                     .when_some(self.copied_name.clone(), |el, name| {
                         el.child(copied_strip(&name, theme))
                     })
+                    .when_some(self.recording_note().map(str::to_owned), |el, note| {
+                        el.child(recording_strip(note, theme))
+                    })
                     .when(self.dock.read(cx).is_visible(), |el| {
                         el.child(self.render_dock(window_height, main_under_traffic_lights, theme))
                     }),
@@ -4962,6 +4969,11 @@ fn copied_strip(name: &str, theme: &Theme) -> impl IntoElement {
         theme,
     )
     .test_support()
+}
+
+/// That a recording started: a strip like [`copied_strip`].
+fn recording_strip(note: String, theme: &Theme) -> impl IntoElement {
+    status_strip("recording-note", IconName::Check, theme.info, note, theme).test_support()
 }
 
 /// Why a Logs or Shell did not open: a row of its own between the main area and the dock, so
@@ -5064,6 +5076,9 @@ mod settings_network;
 
 #[path = "workspace_row_actions.rs"]
 mod row_actions;
+
+#[path = "workspace_recording.rs"]
+pub(in crate::ui) mod recording;
 
 #[path = "workspace_sets.rs"]
 mod sets;

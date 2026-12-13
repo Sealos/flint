@@ -1468,8 +1468,14 @@ Deferred until cluster sets are scheduled (#199).
 ### UP-110 Record a workload
 - **When** I choose Record on a Deployment, close its log tab and keep working, and its pods restart and get replaced.
 - **Then** the recording keeps every pod's logs, the workload's events and its pods' CPU and memory, with no gaps
-  across restarts, and it survives quitting and relaunching Flint.
-- Tests: unit (store, retention), e2e (fake API server with pod churn), cluster.
+  across restarts, and it survives quitting and relaunching Flint. Record is on a Deployment's, StatefulSet's,
+  DaemonSet's, Job's or Pod's row menu, its detail pane and Home's problem rows, and Record Selected Workload is in the
+  palette; once recorded, the row menu and the pane offer Stop Recording instead. A start is bound to the row's
+  cluster as it was read, and refused once that cluster points elsewhere; it records through the cluster's existing
+  connection, reading only. "Recording Deployment web in demo" shows for a moment after it starts.
+- Tests: unit (store, retention, `manager/recordings_tests.rs` star and delete, `ui/recordings_tests.rs`), ui
+  (`row_actions_tests.rs` menus), e2e (fake API server with pod churn; app `tests/app/recordings.rs`: the row menu,
+  the detail pane, the palette and Home), cluster.
 
 ### UP-111 Catch trouble I wasn't watching
 - **When** automatic recording is on for a cluster and a pod starts crash-looping.
@@ -1491,7 +1497,10 @@ Deferred until cluster sets are scheduled (#199).
   and the up and down arrows move through recordings and events, Return opens or jumps, and Esc goes back.
   Everything is read from this computer's store, so it works with every cluster offline, and browsing leaves another
   Flint's running recordings alone. Opening Recordings closes the cluster's list, detail and overview behind it
-  (asking first about an unapplied edit or an unsaved set); it gives way once another view opens.
+  (asking first about an unapplied edit or an unsaved set); it gives way once another view opens. The selected
+  recording (the one open, or the one the keys are on) has Stop while it runs, Star or Unstar, and Delete, which asks
+  first (Enter cancels) and is refused while it runs. With no recording yet, the screen says how to record one and
+  offers Home's problems and the automatic recording settings.
 - Tests: unit (`recordings_model`, `recordings/read.rs`, `manager/recordings_tests.rs`), ui
   (`ui/recordings_tests.rs`, leaks too), e2e (planned: open a seeded recording and click an event).
 

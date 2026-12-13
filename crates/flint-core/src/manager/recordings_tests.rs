@@ -261,6 +261,55 @@ async fn the_list_reads_the_store_and_makes_none() {
     assert_eq!((listed[0].id, listed[0].context.as_str()), (id, "dev"));
 }
 
+// Star and delete act on the store, opened for them when this run has not: starring shows in
+// the list, and a deleted recording is gone from it.
+#[tokio::test]
+async fn a_recording_is_starred_then_deleted() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let id = recorded_earlier(config.path()).await;
+    let manager = set_manager(&plugin, config.path().to_owned(), "other");
+
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    manager.star_recording(id, true, reply);
+    answer.await.unwrap().unwrap();
+    assert!(list(&manager).await[0].starred);
+
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    manager.star_recording(RecordingId(id.0 + 100), true, reply);
+    assert!(answer.await.unwrap().is_err(), "an unknown recording");
+
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    manager.delete_recording(id, reply);
+    answer.await.unwrap().unwrap();
+    assert_eq!(list(&manager).await, Vec::new());
+}
+
+// A recording still running, or ending, is not deleted: its capture still writes to it.
+#[tokio::test]
+async fn a_running_recording_is_not_deleted() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let id = recorded_earlier(config.path()).await;
+    let manager = set_manager(&plugin, config.path().to_owned(), "other");
+    let (stop, _stopped) = tokio::sync::oneshot::channel();
+    let (_ended, ended_rx) = tokio::sync::watch::channel(None);
+    manager.recordings_shared().running().insert(
+        id,
+        recordings::Entry {
+            stop: Some(stop),
+            ended: ended_rx,
+        },
+    );
+
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    manager.delete_recording(id, reply);
+
+    let refused = answer.await.unwrap().unwrap_err();
+    assert!(refused.contains("stop it"), "{refused}");
+    assert_eq!(list(&manager).await.len(), 1);
+}
+
 // Another Flint process sharing the config directory keeps recording while this one lists and
 // reads: browsing never opens the store for writing, so it never ends that recording.
 #[tokio::test]

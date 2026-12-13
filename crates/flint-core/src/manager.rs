@@ -1107,6 +1107,10 @@ impl ClusterManager {
                 reply,
             } => self.start_recording(cluster, namespace, target, reply),
             Request::StopRecording { id, reply } => self.stop_recording(id, reply),
+            Request::StarRecording { id, starred, reply } => {
+                self.star_recording(id, starred, reply)
+            }
+            Request::DeleteRecording { id, reply } => self.delete_recording(id, reply),
             Request::ReadRecording { id, range, reply } => self.read_recording(id, range, reply),
             Request::QueryRecordings { query, reply } => self.query_recordings(query, reply),
             Request::CloseLogs { id } => {

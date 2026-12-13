@@ -36,11 +36,12 @@ use super::notice::{clamped, notice, notice_detail, notice_with};
 use super::object::{self, MASK, Overview, PodContainer, SecretValue};
 use super::registry::{
     self, ApplyYamlEdit, BackToYamlEdit, CancelYamlEdit, Close, EditYaml, OpenContainerLogs,
-    OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, Refresh, ReloadYamlEdit,
-    ReviewYamlEdit, ShowOverview, ShowYaml, ToggleAnnotations, ToggleLabels, ToggleManagedFields,
-    ToggleSecretValue, UnlockCluster,
+    OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, RecordSelected, Refresh,
+    ReloadYamlEdit, ReviewYamlEdit, ShowOverview, ShowYaml, StopSelectedRecording,
+    ToggleAnnotations, ToggleLabels, ToggleManagedFields, ToggleSecretValue, UnlockCluster,
 };
 use super::terminal_model::ShellRequest;
+use super::workspace::recording::RecordButton;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailTab {
@@ -227,6 +228,9 @@ pub struct DetailView {
     /// Why no session can open on the object's cluster (it is not connected), as the workspace
     /// says it (`Workspace::sessions_blocked`): Logs and Shell are disabled, saying so.
     sessions_blocked: Option<String>,
+    /// What the Record button offers, as the workspace says it; `None` for an object that
+    /// cannot be recorded.
+    record_button: Option<RecordButton>,
     /// The object's cluster is protected (ADR-0015), as the workspace says it: Shell is
     /// disabled, saying so, with Unlock beside it. Logs and browsing are not affected.
     protected: bool,
@@ -377,6 +381,7 @@ impl DetailView {
             current_wanted: false,
             pending: None,
             sessions_blocked: None,
+            record_button: None,
             protected: false,
             cluster_label,
             row_cluster: None,
@@ -414,6 +419,18 @@ impl DetailView {
     ) {
         if self.sessions_blocked != why {
             self.sessions_blocked = why;
+            cx.notify();
+        }
+    }
+
+    /// Says what the Record button offers for the object (ADR-0018).
+    pub(in crate::ui) fn set_record_button(
+        &mut self,
+        button: Option<RecordButton>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.record_button != button {
+            self.record_button = button;
             cx.notify();
         }
     }
@@ -838,6 +855,7 @@ impl DetailView {
                     .when(self.fetching, |el| el.child(Spinner::new().xsmall()))
                     .children(self.render_logs_button())
                     .children(self.render_shell_button())
+                    .children(self.render_record_button())
                     .child(
                         Button::new("detail-refresh")
                             .accessibility_label("Fetch again")
@@ -1014,6 +1032,35 @@ impl DetailView {
                     .into_any_element(),
             ),
         }
+    }
+
+    /// For pods and workloads: Record, or Stop Recording once it is recorded (ADR-0018). Reads
+    /// only, so a protected cluster can be recorded; one that is not connected cannot.
+    fn render_record_button(&self) -> Option<AnyElement> {
+        let button = Button::new("detail-record").xsmall().ghost();
+        Some(match self.record_button? {
+            RecordButton::Stop => button
+                .label("Stop Recording")
+                .tooltip("End this recording. What was recorded stays in Recordings.")
+                .on_click(registry::on_click(StopSelectedRecording))
+                .into_any_element(),
+            RecordButton::Starting => button.label("Starting…").disabled(true).into_any_element(),
+            RecordButton::Record => match &self.sessions_blocked {
+                Some(why) => button
+                    .label("Record")
+                    .disabled(true)
+                    .tooltip(why.clone())
+                    .into_any_element(),
+                None => button
+                    .label("Record")
+                    .tooltip(
+                        "Keep this object's logs, events and usage on this computer while Flint \
+                         runs",
+                    )
+                    .on_click(registry::on_click(RecordSelected))
+                    .into_any_element(),
+            },
+        })
     }
 
     /// For pods and workloads: Shell (in a workload's first ready pod), with a container picker
@@ -1593,10 +1640,8 @@ impl DetailView {
                 v_flex()
                     .gap_1()
                     .children(o.conditions.iter().enumerate().map(|(i, c)| {
-                        let color = self.status_color(
-                            condition_color(&c.type_, &c.status, theme),
-                            theme,
-                        );
+                        let color =
+                            self.status_color(condition_color(&c.type_, &c.status, theme), theme);
                         let age = timestamp_age(&c.last_transition, now);
                         v_flex()
                             .id(("condition", i))
@@ -2231,9 +2276,7 @@ fn condition_color(condition_type: &str, status: &str, theme: &Theme) -> Hsla {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        container_label, is_negative_condition, picker_hint, shell_label, timestamp_age,
-    };
+    use super::{container_label, is_negative_condition, picker_hint, shell_label, timestamp_age};
 
     #[test]
     fn negative_polarity_conditions_are_recognized() {
@@ -2246,7 +2289,10 @@ mod tests {
             "Failed",
             "Degraded",
         ] {
-            assert!(is_negative_condition(ty), "{ty} should be negative polarity");
+            assert!(
+                is_negative_condition(ty),
+                "{ty} should be negative polarity"
+            );
         }
         for ty in ["Ready", "Available", "Initialized", "ContainersReady"] {
             assert!(

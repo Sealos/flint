@@ -552,6 +552,17 @@ pub(crate) enum Request {
         id: crate::recordings::RecordingId,
         reply: oneshot::Sender<bool>,
     },
+    /// Star or unstar a recording ([`crate::CoreHandle::star_recording`]).
+    StarRecording {
+        id: crate::recordings::RecordingId,
+        starred: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Delete a recording that is not running ([`crate::CoreHandle::delete_recording`]).
+    DeleteRecording {
+        id: crate::recordings::RecordingId,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Read a recording back ([`crate::CoreHandle::read_recording`]): from, to, and the most
     /// rows of each kind.
     ReadRecording {
@@ -2040,6 +2051,41 @@ impl CoreHandle {
             .push(Request::StopRecording { id, reply })
             .is_ok();
         async move { sent && answer.await.unwrap_or(false) }
+    }
+
+    /// Stars recording `id`, so retention keeps it until it is deleted, or unstars it. Touches
+    /// only the local store, never a cluster.
+    pub fn star_recording(
+        &self,
+        id: crate::recordings::RecordingId,
+        starred: bool,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let (reply, answer) = oneshot::channel();
+        let sent = self
+            .requests
+            .push(Request::StarRecording { id, starred, reply });
+        async move {
+            sent.map_err(|_| "the core is not running".to_owned())?;
+            answer
+                .await
+                .map_err(|_| "the core stopped before answering".to_owned())?
+        }
+    }
+
+    /// Deletes recording `id` and everything it holds from the local store. Refused while it
+    /// is running: stop it first. Touches only the local store, never a cluster.
+    pub fn delete_recording(
+        &self,
+        id: crate::recordings::RecordingId,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let (reply, answer) = oneshot::channel();
+        let sent = self.requests.push(Request::DeleteRecording { id, reply });
+        async move {
+            sent.map_err(|_| "the core is not running".to_owned())?;
+            answer
+                .await
+                .map_err(|_| "the core stopped before answering".to_owned())?
+        }
     }
 
     /// Asks `recordings.sqlite` `query`, reading only: no cluster is asked, and a store another

@@ -360,6 +360,58 @@ impl ClusterManager {
         });
     }
 
+    /// Stars or unstars recording `id` in the store, opening it if this run has not.
+    pub(super) fn star_recording(
+        &self,
+        id: RecordingId,
+        starred: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    ) {
+        let shared = self.recordings.shared.clone();
+        let config_dir = self.config.config_dir.clone();
+        let retention = self.settings.recording_retention();
+        tokio::spawn(async move {
+            let done = async {
+                let recorder = shared.recorder(config_dir, retention).await?;
+                recorder
+                    .call(move |store| store.set_starred(id, starred))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())
+            };
+            let _ = reply.send(done.await);
+        });
+    }
+
+    /// Deletes recording `id` and its rows from the store; refused while it runs or is ending,
+    /// as its capture still writes to it.
+    pub(super) fn delete_recording(
+        &self,
+        id: RecordingId,
+        reply: oneshot::Sender<Result<(), String>>,
+    ) {
+        if self.recordings.shared.running().contains_key(&id) {
+            let _ = reply.send(Err(
+                "it is still recording: stop it before deleting it".to_owned()
+            ));
+            return;
+        }
+        let shared = self.recordings.shared.clone();
+        let config_dir = self.config.config_dir.clone();
+        let retention = self.settings.recording_retention();
+        tokio::spawn(async move {
+            let done = async {
+                let recorder = shared.recorder(config_dir, retention).await?;
+                recorder
+                    .call(move |store| store.delete(id))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())
+            };
+            let _ = reply.send(done.await);
+        });
+    }
+
     /// What recording `id` holds from `from_ms` up to `to_ms`, at most `limit` rows of each kind.
     /// Recordings of an earlier run can be read before any recording starts in this one.
     pub(super) fn read_recording(

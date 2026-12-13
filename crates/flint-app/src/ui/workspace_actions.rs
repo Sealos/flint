@@ -135,7 +135,7 @@ enum StopWatching {
 impl Workspace {
     /// Every workspace action and its handler, for [`Bind`].
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
-        let bind = Self::bind_row_actions(bind);
+        let bind = Self::bind_recording_actions(Self::bind_row_actions(bind));
         bind.bind::<ToggleCommandPalette>(|this, _, window, cx| {
             this.toggle_palette_in(Mode::Actions, window, cx)
         })
@@ -386,7 +386,7 @@ impl Workspace {
     /// The guards the registry checks before dispatching: when each action is enabled, and
     /// whether its arguments would do anything. The handlers use the same checks.
     pub(super) fn guards(this: WeakEntity<Self>) -> Guards<Self> {
-        Self::guard_row_actions(Guards::new(this))
+        Self::recording_guards(Self::guard_row_actions(Guards::new(this)))
             // macOS has these in its app menu; Linux desktops have nothing they would do.
             .when::<BackToList>(|ws, cx| ws.main_panes(cx) == MainPanes::DetailAlone)
             .when::<Hide>(|_, _| cfg!(target_os = "macos"))
