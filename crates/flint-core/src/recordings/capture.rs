@@ -55,6 +55,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const RECENT_POD: Duration = Duration::from_secs(10 * 60);
 /// Tries at ending the recording in the store before giving up.
 const STOP_TRIES: usize = 10;
+/// Most reads of each feed at a stop, for what it already has: a feed that always has more
+/// cannot hold the stop back.
+const STOP_POLLS: usize = 64;
 
 /// Why there is no client now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +199,9 @@ pub(crate) async fn run(
     stop: impl Future<Output = ()>,
 ) -> bool {
     let mut seen = Seen::default();
+    // A single pod's uid, once its first check found it: a new pod under the same name is not
+    // the recording's.
+    let mut bound: Option<String> = None;
     let mut gap: Option<GapReason> = None;
     let mut held = Held::default();
     let mut check = tokio::time::interval(capture.every);
@@ -214,23 +220,32 @@ pub(crate) async fn run(
             () = &mut stop => break,
             _ = check.tick() => {
                 let known = Known::of(&logs);
+                // What this check finds is remembered as recorded only once the store has it.
+                let mut next = seen.clone();
                 let sampled = tokio::select! {
                     biased;
                     () = &mut stop => break,
-                    sampled = tokio::time::timeout(READ_TIMEOUT, capture.sample(known, &mut seen)) => sampled,
+                    sampled = tokio::time::timeout(
+                        READ_TIMEOUT,
+                        capture.sample(known, &mut next, &mut bound),
+                    ) => sampled,
                 };
                 match sampled {
                     Err(_) => tracing::debug!("a recording's check timed out"),
                     Ok(Err(Unavailable::Ended)) => break,
                     Ok(Err(reason)) => capture.pause(&mut gap, gap_reason(reason)).await,
-                    Ok(Ok(mut batch)) => {
+                    Ok(Ok(batch)) => {
                         capture.resume(&mut gap).await;
-                        // Held lines go only once the store takes rows again.
+                        // Nothing goes while paused: the store refuses it, and the next check
+                        // after the resume reads it again.
                         if gap.is_none() {
-                            batch.lines = held.take();
-                            batch.events.append(&mut markers);
+                            capture.submit(Batch {
+                                lines: held.take(),
+                                events: std::mem::take(&mut markers),
+                                ..Batch::default()
+                            });
+                            capture.record(batch, &mut seen, next).await;
                         }
-                        capture.submit(batch);
                     }
                 }
             }
@@ -286,15 +301,37 @@ pub(crate) async fn run(
             }
         }
     }
+    // What the feeds already read goes too, not only what was taken from them.
+    drain(&mut logs, &mut held);
     if gap.is_none() {
         capture.submit(Batch {
             lines: held.take(),
+            events: markers,
             ..Batch::default()
         });
     } else {
         held.lose();
     }
     capture.end().await
+}
+
+/// Takes what `logs` have read, and what their feeds have ready, into `held`, without waiting for
+/// more.
+fn drain(logs: &mut [Logs], held: &mut Held) {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    for log in logs {
+        for _ in 0..STOP_POLLS {
+            log.streams
+                .take(&log.tap.lines(), &mut held.rows, now_ms(), Room::ANY);
+            if log.ended || log.tap.poll(&mut *log.feed, &mut cx).is_pending() {
+                break;
+            }
+            log.ended = log.tap.state().has_ended();
+        }
+        log.streams
+            .take(&log.tap.lines(), &mut held.rows, now_ms(), Room::ANY);
+    }
+    held.weigh();
 }
 
 /// `batch` in parts of at most [`SUBMIT_BYTES`] of lines each, in order. The first part has the
@@ -392,6 +429,34 @@ impl Capture {
         }
     }
 
+    /// Writes a check's events and samples, waiting for the store. Only once the store has them
+    /// is `next` what was recorded: rows the store did not take are read again next check.
+    async fn record(&self, batch: Batch, seen: &mut Seen, next: Seen) -> bool {
+        if batch.rows() == 0 {
+            *seen = next;
+            return true;
+        }
+        let (id, identity) = (self.id, self.identity.clone());
+        match self
+            .recorder
+            .call(move |s| s.append(id, &identity, batch))
+            .await
+        {
+            Ok(Ok(_)) => {
+                *seen = next;
+                true
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "a recording's events and usage were not stored");
+                false
+            }
+            Err(error) => {
+                tracing::debug!(%error, "a recording's events and usage were not stored yet");
+                false
+            }
+        }
+    }
+
     /// Ends the recording in the store, trying again while the writer is busy. Says whether it
     /// was recorded.
     async fn end(&self) -> bool {
@@ -441,10 +506,15 @@ impl Capture {
     /// One check: the recording's events and its pods' usage not recorded yet. A refused
     /// credential is [`Unavailable::SignInNeeded`]; any other failure leaves that part out until
     /// the next check.
-    async fn sample(&self, known: Known, seen: &mut Seen) -> Result<Batch, Unavailable> {
+    async fn sample(
+        &self,
+        known: Known,
+        seen: &mut Seen,
+        bound: &mut Option<String>,
+    ) -> Result<Batch, Unavailable> {
         let client = (self.clients)().await?;
         let mut batch = Batch::default();
-        let pods = self.pods(&client, known).await?;
+        let pods = self.pods(&client, known, bound).await?;
         let now = now_ms();
         let api = Api::<Event>::namespaced(client.clone(), &self.namespace);
         match pages(
@@ -472,14 +542,25 @@ impl Capture {
         Ok(batch)
     }
 
-    /// The recording's pods now.
-    async fn pods(&self, client: &kube::Client, known: Known) -> Result<Pods, Unavailable> {
+    /// The recording's pods now. A single pod is `bound` to the uid it first had.
+    async fn pods(
+        &self,
+        client: &kube::Client,
+        known: Known,
+        bound: &mut Option<String>,
+    ) -> Result<Pods, Unavailable> {
         let selector = match &self.watched {
             Watched::Pod(name) => {
-                return Ok(Pods {
-                    names: HashSet::from([name.clone()]),
-                    uids: HashSet::new(),
-                });
+                let api = Api::<Pod>::namespaced(client.clone(), &self.namespace);
+                let found = match api.get_metadata_opt(name).await {
+                    Ok(pod) => Some(pod.and_then(|p| p.metadata.uid)),
+                    Err(error) => {
+                        signed_out(&error)?;
+                        tracing::debug!(error = %crate::cluster::error_chain(&error), "pod not read");
+                        None
+                    }
+                };
+                return Ok(single_pod(name, bound, found));
             }
             Watched::Selector(selector) => Some(selector.clone()),
             Watched::Workload { .. } => known.selector,
@@ -513,6 +594,41 @@ impl Capture {
                 })
             }
         }
+    }
+}
+
+/// The recording's pod `name`, `found` with this uid now, or not read (`None`). The first uid
+/// found binds the recording: once its pod is gone, a new pod of the same name is not the
+/// recording's, and neither are its events or usage.
+pub(super) fn single_pod(
+    name: &str,
+    bound: &mut Option<String>,
+    found: Option<Option<String>>,
+) -> Pods {
+    if bound.is_none()
+        && let Some(Some(uid)) = &found
+    {
+        *bound = Some(uid.clone());
+    }
+    let Some(uid) = bound.clone() else {
+        // Not bound yet: by name, as the pod's events say.
+        return Pods {
+            names: HashSet::from([name.to_owned()]),
+            uids: HashSet::new(),
+        };
+    };
+    // The pod under the name now is the recording's, or it could not be read: its usage counts.
+    let ours = match &found {
+        Some(now) => now.as_ref() == Some(&uid),
+        None => true,
+    };
+    Pods {
+        names: if ours {
+            HashSet::from([name.to_owned()])
+        } else {
+            HashSet::new()
+        },
+        uids: HashSet::from([uid]),
     }
 }
 
@@ -574,7 +690,6 @@ pub(super) struct Room {
 }
 
 impl Room {
-    #[cfg(test)]
     pub(super) const ANY: Room = Room {
         lines: usize::MAX,
         bytes: usize::MAX,
@@ -675,7 +790,7 @@ impl Streams {
 }
 
 /// What was recorded already, so a row read again is not stored twice.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Seen {
     /// Each event's uid and count as last listed: one listed again unchanged is not new.
     events: HashSet<(String, i32)>,

@@ -44,6 +44,8 @@ pub(super) static OPEN_LOCK: Mutex<()> = Mutex::new(());
 /// small commits let the write-ahead log checkpoint instead of growing.
 const MAX_EVICT_TX_BYTES: u64 = 1024 * 1024;
 const RETENTION_CHUNK: i64 = 1024;
+/// How many rows of one table eviction reads and deletes in one statement.
+const EVICT_CHUNK: i64 = 256;
 /// The least one eviction pass frees.
 const MIN_EVICT_BYTES: u64 = 64 * 1024;
 /// The most of the total budget kept for the write-ahead log.
@@ -379,6 +381,9 @@ pub struct Store {
     deferred_drops: BTreeMap<i64, u64>,
     /// Dropped rows there was no room to keep a count for.
     lost_counts: u64,
+    /// What the running eviction pass still has to free. A pass runs in steps of one small
+    /// transaction each, so the writer answers what is queued between them.
+    evict_left: u64,
     owners_dir: PathBuf,
     /// Last, so the database closes before the lock goes.
     owner: Owner,
@@ -575,6 +580,7 @@ impl Store {
             busy_timeout: BUSY_TIMEOUT,
             deferred_drops: BTreeMap::new(),
             lost_counts: 0,
+            evict_left: 0,
             owners_dir,
             owner,
         };
@@ -930,10 +936,11 @@ impl Store {
         for source in sources.iter().filter(|source| source.has_loss()) {
             self.write_marker(id, source, at_ms);
         }
-        // The rows are stored: a failure here is not a failure of this append.
+        // The rows are stored: a failure here is not a failure of this append. Only one step of
+        // the pass runs here; the writer runs the rest between what it has queued.
         if self.wal_has_room(self.small_write_bytes())
             && self.used_bytes().is_ok_and(|used| used > self.file_budget)
-            && let Err(error) = self.make_room()
+            && let Err(error) = self.start_eviction().and_then(|()| self.evict_step())
         {
             tracing::warn!(%error, "cannot make room in the recordings database");
         }
@@ -952,7 +959,7 @@ impl Store {
         loop {
             let result = match self.write(id, current, part) {
                 Err(e) if is_full(&e) => {
-                    self.make_room()?;
+                    self.free_for(self.part_frames_bytes(&part))?;
                     match self.write(id, current, part) {
                         Err(e) if is_full(&e) => {
                             close_lines(part.lines);
@@ -1197,7 +1204,8 @@ impl Store {
         )?;
         self.vacuum()?;
         if self.used_bytes()? > self.file_budget {
-            self.make_room()?;
+            self.start_eviction()?;
+            self.evict_step()?;
         }
         Ok(())
     }
@@ -1420,42 +1428,96 @@ impl Store {
         Ok(outcome)
     }
 
-    /// Evicts the oldest rows of the oldest unstarred recordings, toward 90% of the file budget.
+    /// Evicts the oldest rows of the oldest unstarred recordings, toward 90% of the file budget,
+    /// in one go: for opening, when nothing else waits on the writer.
+    fn make_room(&mut self) -> Result<(), RecordingError> {
+        self.start_eviction()?;
+        while self.evict_step()? {}
+        Ok(())
+    }
+
+    /// Steps of the eviction pass until about `bytes` are free, or the pass is done: for a write
+    /// the full file refused.
+    fn free_for(&mut self, bytes: u64) -> Result<(), RecordingError> {
+        self.start_eviction()?;
+        let steps = bytes.div_ceil(self.evict_step_bytes()).max(1);
+        for _ in 0..steps {
+            if !self.evict_step()? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts an eviction pass when the file is past 90% of its budget and none is running.
     /// One pass frees at most a tenth of the budget: starred data can keep the file above that
     /// mark for good, and must not cost the unstarred recordings everything they hold.
-    fn make_room(&mut self) -> Result<(), RecordingError> {
-        let target = self.file_budget / 10 * 9;
-        let used = self.used_bytes()?;
-        if used <= target {
+    pub(super) fn start_eviction(&mut self) -> Result<(), RecordingError> {
+        if self.evict_left > 0 {
             return Ok(());
         }
-        let mut left = (used - target).clamp(MIN_EVICT_BYTES, self.file_budget / 10);
-        let step = MAX_EVICT_TX_BYTES.min((self.wal_limit / 4).max(1));
-        while left > 0 && self.wal_has_room(2 * step) {
-            let oldest: Option<i64> = self
-                .conn
-                .query_row(
-                    "SELECT id FROM recordings WHERE starred = 0 AND bytes > 0
-                     ORDER BY started_ms, id LIMIT 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(id) = oldest else {
-                break;
-            };
-            let tx = self.conn.transaction()?;
-            let freed = evict_oldest(&tx, id, left.min(step))?;
-            // Nothing left to free means the count was off: it must not pick this one again.
-            tx.execute(
-                "UPDATE recordings SET bytes = CASE WHEN ?2 = 0 THEN 0 ELSE MAX(bytes - ?2, 0) END
-                 WHERE id = ?1",
-                params![id, freed as i64],
-            )?;
-            tx.commit()?;
-            left = left.saturating_sub(freed);
+        let target = self.file_budget / 10 * 9;
+        let used = self.used_bytes()?;
+        if used > target {
+            self.evict_left = (used - target).clamp(MIN_EVICT_BYTES, self.file_budget / 10);
         }
-        self.vacuum()
+        Ok(())
+    }
+
+    /// Whether an eviction pass is running.
+    pub(super) fn evicting(&self) -> bool {
+        self.evict_left > 0
+    }
+
+    /// The most one eviction step frees.
+    fn evict_step_bytes(&self) -> u64 {
+        MAX_EVICT_TX_BYTES.min((self.wal_limit / 4).max(1))
+    }
+
+    /// One step of the running eviction pass: one transaction that frees at most
+    /// [`Self::evict_step_bytes`]. Says whether the pass goes on. A pass with nothing left to
+    /// free, or no room in the write-ahead log, ends and gives its free pages back.
+    pub(super) fn evict_step(&mut self) -> Result<bool, RecordingError> {
+        if self.evict_left == 0 {
+            return Ok(false);
+        }
+        let stepped = self.evict_one_step();
+        if !matches!(stepped, Ok(true)) {
+            // A failed step ends the pass: the next append or retention starts a new one.
+            self.evict_left = 0;
+            self.vacuum()?;
+        }
+        stepped
+    }
+
+    fn evict_one_step(&mut self) -> Result<bool, RecordingError> {
+        let step = self.evict_step_bytes();
+        if !self.wal_has_room(2 * step) {
+            return Ok(false);
+        }
+        let oldest: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM recordings WHERE starred = 0 AND bytes > 0
+                 ORDER BY started_ms, id LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(id) = oldest else {
+            return Ok(false);
+        };
+        let tx = self.conn.transaction()?;
+        let freed = evict_oldest(&tx, id, self.evict_left.min(step))?;
+        // Nothing left to free means the count was off: it must not pick this one again.
+        tx.execute(
+            "UPDATE recordings SET bytes = CASE WHEN ?2 = 0 THEN 0 ELSE MAX(bytes - ?2, 0) END
+             WHERE id = ?1",
+            params![id, freed as i64],
+        )?;
+        tx.commit()?;
+        self.evict_left = self.evict_left.saturating_sub(freed);
+        Ok(self.evict_left > 0)
     }
 
     /// Gives free pages back to the file system, as many as the write-ahead log has room to move.
@@ -1528,58 +1590,115 @@ fn check_on(
     Ok((starred, bytes as u64))
 }
 
-/// The next thing to evict: when, its table's place, its row and what it frees.
-type Evictable = (i64, usize, i64, u64);
+/// Where a recording's rows to evict are, oldest first across all of them: the row tables, then
+/// its closed gaps.
+struct Evictable {
+    table: &'static str,
+    /// The column rows are ordered by.
+    time: &'static str,
+    /// What one row frees.
+    bytes: &'static str,
+    /// Which of the table's rows may go.
+    only: &'static str,
+}
 
-/// Deletes a recording's oldest rows and closed gaps, one at a time across all tables, until
+const GAP_COST_SQL: &str = "64";
+const _: () = assert!(GAP_COST == 64, "GAP_COST_SQL must say GAP_COST");
+
+const EVICTABLE: [Evictable; 4] = [
+    Evictable {
+        table: ROW_TABLES[0],
+        time: "at_ms",
+        bytes: "bytes",
+        only: "",
+    },
+    Evictable {
+        table: ROW_TABLES[1],
+        time: "at_ms",
+        bytes: "bytes",
+        only: "",
+    },
+    Evictable {
+        table: ROW_TABLES[2],
+        time: "at_ms",
+        bytes: "bytes",
+        only: "",
+    },
+    Evictable {
+        table: "gaps",
+        time: "from_ms",
+        bytes: GAP_COST_SQL,
+        only: "AND to_ms IS NOT NULL",
+    },
+];
+
+/// Deletes a recording's oldest rows and closed gaps, oldest first across all tables, until
 /// `want` bytes are gone or it has none left, and returns the bytes freed. The caller updates the
 /// recording's byte count.
+///
+/// Rows go in runs: the oldest rows of one table up to the oldest row of any other, at most
+/// [`EVICT_CHUNK`] at a time, each run one read and one delete.
 fn evict_oldest(conn: &Connection, recording: i64, want: u64) -> Result<u64, RecordingError> {
     let mut freed = 0u64;
     while freed < want {
-        let mut oldest: Option<Evictable> = None;
-        for (index, table) in ROW_TABLES.iter().enumerate() {
-            let row = conn
+        // Each table's oldest row, as (time, table).
+        let mut heads = Vec::with_capacity(EVICTABLE.len());
+        for (index, e) in EVICTABLE.iter().enumerate() {
+            let head: Option<i64> = conn
                 .prepare_cached(&format!(
-                    "SELECT at_ms, id, bytes FROM {table} WHERE recording_id = ?1
-                     ORDER BY at_ms, id LIMIT 1"
+                    "SELECT {time} FROM {table} WHERE recording_id = ?1 {only}
+                     ORDER BY {time}, id LIMIT 1",
+                    time = e.time,
+                    table = e.table,
+                    only = e.only,
                 ))?
-                .query_row([recording], |row| {
-                    Ok((
-                        row.get(0)?,
-                        index,
-                        row.get(1)?,
-                        row.get::<_, i64>(2)? as u64,
-                    ))
-                })
+                .query_row([recording], |row| row.get(0))
                 .optional()?;
-            oldest = earliest(oldest, row);
+            heads.extend(head.map(|time| (time, index)));
         }
-        let gap = conn
-            .prepare_cached(
-                "SELECT from_ms, id FROM gaps WHERE recording_id = ?1 AND to_ms IS NOT NULL
-                 ORDER BY from_ms, id LIMIT 1",
-            )?
-            .query_row([recording], |row| {
-                Ok((row.get(0)?, ROW_TABLES.len(), row.get(1)?, GAP_COST))
-            })
-            .optional()?;
-        let Some((_, index, id, bytes)) = earliest(oldest, gap) else {
+        heads.sort_unstable();
+        let Some(&(_, index)) = heads.first() else {
             break;
         };
-        let table = ROW_TABLES.get(index).copied().unwrap_or("gaps");
-        conn.prepare_cached(&format!("DELETE FROM {table} WHERE id = ?1"))?
-            .execute([id])?;
-        freed += bytes;
+        // This table's rows go up to the next table's oldest; on the same time, the earlier
+        // table's rows go first.
+        let until = match heads.get(1) {
+            Some(&(time, next)) if index < next => time,
+            Some(&(time, _)) => time.saturating_sub(1),
+            None => i64::MAX,
+        };
+        let e = &EVICTABLE[index];
+        let mut last = None;
+        {
+            let mut select = conn.prepare_cached(&format!(
+                "SELECT {time}, id, {bytes} FROM {table} WHERE recording_id = ?1 {only}
+                 AND {time} <= ?2 ORDER BY {time}, id LIMIT ?3",
+                time = e.time,
+                bytes = e.bytes,
+                table = e.table,
+                only = e.only,
+            ))?;
+            let mut rows = select.query(params![recording, until, EVICT_CHUNK])?;
+            while freed < want
+                && let Some(row) = rows.next()?
+            {
+                last = Some((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?));
+                freed += row.get::<_, i64>(2)?.max(0) as u64;
+            }
+        }
+        let Some((time, id)) = last else {
+            break;
+        };
+        conn.prepare_cached(&format!(
+            "DELETE FROM {table} WHERE recording_id = ?1 {only}
+             AND ({time} < ?2 OR ({time} = ?2 AND id <= ?3))",
+            time = e.time,
+            table = e.table,
+            only = e.only,
+        ))?
+        .execute(params![recording, time, id])?;
     }
     Ok(freed)
-}
-
-fn earliest(a: Option<Evictable>, b: Option<Evictable>) -> Option<Evictable> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(if (b.0, b.1) < (a.0, a.1) { b } else { a }),
-        (a, b) => a.or(b),
-    }
 }
 
 /// Marks each line's stream as having lost it.

@@ -473,3 +473,55 @@ async fn a_closed_recordings_screen_releases_what_it_made(cx: &mut TestAppContex
     workspace.assert_released();
     cx.update(|cx| cx.assert_no_new_leaks(&snapshot));
 }
+
+/// A live recording's `count` lines, one a second, read whole: fewer than one read's limit.
+fn live_lines(count: i64) -> Stretch {
+    let contents = Contents {
+        lines: (0..count)
+            .map(|i| line(i * 1_000, &format!("line {i}")))
+            .collect(),
+        events: Vec::new(),
+        samples: Vec::new(),
+        gaps: Vec::new(),
+    };
+    let to_ms = count * 1_000;
+    let axis = TimeAxis { from_ms: 0, to_ms };
+    Stretch {
+        span: axis,
+        view: None,
+        lines: LinesRead::first(0, to_ms + 1, contents.lines.clone()),
+        timeline: Timeline::new(axis, contents, &[]),
+    }
+}
+
+// covers UP-112: a running recording opens on its newest line however few lines it has, keeps
+// up with its end on each refresh, and stays put once scrolled up.
+#[gpui_kit::test]
+async fn a_running_recording_opens_on_its_newest_lines_and_follows_them(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+    t.dispatch(cx, "recordings::OpenRecording", json!({"id": 3}))
+        .unwrap();
+    let read = |cx: &mut TestAppContext, count: i64| {
+        view.update(cx, |view, cx| {
+            view.set_stretch(RecordingId(3), Ok(live_lines(count)), cx)
+        });
+        cx.run_until_parked();
+    };
+    let at_end = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.logs_at_end());
+
+    read(cx, 300);
+    assert_eq!(at_end(cx), Some(true), "opens on its newest line");
+    assert!(view.read_with(cx, |v, _| v.logs_top()).unwrap() > 0);
+
+    read(cx, 400);
+    assert_eq!(at_end(cx), Some(true), "a refresh keeps it at the end");
+
+    view.update(cx, |view, _| view.scroll_logs_to(0));
+    cx.run_until_parked();
+    assert_eq!(at_end(cx), Some(false));
+    read(cx, 500);
+    assert_eq!(at_end(cx), Some(false), "scrolled up, it stays put");
+    assert_eq!(view.read_with(cx, |v, _| v.logs_top()), Some(0));
+}
