@@ -28,7 +28,7 @@ use crate::keep_watching::KeepWatching;
 use crate::keyfile::{DigestKey, load_or_make_key};
 use crate::logs::{
     self, KubeLogSource, KubePodSource, LineSource, LogError, LogOptions, LogSince, LogSubject,
-    LogTarget, PodSet, SessionConfig, SessionRead, WorkloadKind, WorkloadTarget,
+    LogTarget, PodPin, PodSet, SessionConfig, SessionRead, WorkloadKind, WorkloadTarget,
 };
 use crate::recheck::{ContextPin, Pinned};
 use crate::recordings::capture::{self, Capture, Clients, Logs, Unavailable, Watched};
@@ -363,7 +363,9 @@ impl ClusterManager {
             let _ = reply.send(Ok((id, true)));
             let clients = asking.clients(opened.keys, opened.identity.clone());
             let max_pods = reading.max_pods;
-            let logs = feeds(&subject, &containers, &clients, &routes, &reading);
+            // A pod's container feeds and its events and usage all follow one uid.
+            let pod_pin = PodPin::default();
+            let logs = feeds(&subject, &containers, &clients, &routes, &reading, &pod_pin);
             let capture = Capture {
                 id,
                 identity: opened.identity,
@@ -373,6 +375,7 @@ impl ClusterManager {
                 clients,
                 every: capture::SAMPLE_EVERY,
                 max_pods,
+                pod_pin,
             };
             shared.run(id, capture, logs, stopped, ended).await;
         });
@@ -877,13 +880,15 @@ pub(super) struct FeedPlan {
 }
 
 /// The feeds of a recording of `subject` as `reading` says: one for a workload or selector, one
-/// per container of a pod, all from `reading.since` on and following; and one per culprit,
+/// per container of a pod, all from `reading.since` on and following, and all pinned through
+/// `pod_pin` to one pod's uid, the one the recording's events and usage follow; and one per culprit,
 /// reading its failed (previous) instance once, pinned to the pod's uid when known so a pod
 /// replaced under the same name is refused rather than read.
 pub(super) fn feed_plans(
     subject: &LogSubject,
     containers: &[String],
     reading: &Reading,
+    pod_pin: &PodPin,
 ) -> Vec<FeedPlan> {
     let read = LogOptions {
         follow: true,
@@ -911,7 +916,10 @@ pub(super) fn feed_plans(
                     ..target.clone()
                 }
                 .into(),
-                read: read.clone().into(),
+                read: SessionRead {
+                    options: read.clone(),
+                    pod_pin: pod_pin.clone(),
+                },
                 untagged: LineSource::new(&target.pod, container),
                 earlier: None,
             })
@@ -950,6 +958,7 @@ fn feeds(
     clients: &Clients,
     routes: &watch::Receiver<u64>,
     reading: &Reading,
+    pod_pin: &PodPin,
 ) -> Vec<Logs> {
     let lookup: logs::ClientLookup = {
         let clients = clients.clone();
@@ -964,7 +973,7 @@ fn feeds(
                 .boxed()
         })
     };
-    let plans = feed_plans(subject, containers, reading);
+    let plans = feed_plans(subject, containers, reading, pod_pin);
     let bytes = (BUFFER_BYTES / plans.len().max(1)).max(1024 * 1024);
     let config = SessionConfig {
         max_pods: reading.max_pods,

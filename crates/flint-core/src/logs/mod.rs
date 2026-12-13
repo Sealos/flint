@@ -49,7 +49,7 @@ pub use workload::{PodSetStatus, StreamStatus};
 pub(crate) use pods::{KubePodSource, latest_cronjob_job, list_workload_pods};
 #[cfg(test)]
 pub(crate) use session::Output;
-pub(crate) use session::{Budgeted, Feed, SessionConfig, SessionRead, Tap, feed, run};
+pub(crate) use session::{Budgeted, Feed, PodPin, SessionConfig, SessionRead, Tap, feed, run};
 pub(crate) use source::{ClientLookup, KubeLogSource, LogError};
 pub(crate) use stop::until_stopped;
 pub(crate) use stream::RESUME_GAP_NOTICE;

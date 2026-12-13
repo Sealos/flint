@@ -382,6 +382,7 @@ async fn capture(dir: &std::path::Path, answer: &Arc<Mutex<Result<(), Unavailabl
         clients: clients(answer),
         every: Duration::from_millis(20),
         max_pods: usize::MAX,
+        pod_pin: PodPin::default(),
     }
 }
 
@@ -785,4 +786,241 @@ async fn a_failed_instance_not_read_is_marked_on_the_timeline() {
     assert!(message.contains("container app"), "{message}");
     stop.send(()).unwrap();
     task.await.unwrap();
+}
+
+// A stop stores what the feed had read, not only what was taken from it before the stop.
+#[tokio::test]
+async fn a_stop_stores_the_lines_already_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(Ok(())));
+    let capture = capture(dir.path(), &answer).await;
+    let (id, recorder) = (capture.id, capture.recorder.clone());
+    let feed = FakeFeed::default();
+    let source = tag("p", "app");
+    for text in ["one", "two", "three"] {
+        feed.send(line(&source, text));
+    }
+    let config = SessionConfig::new(1000, 1 << 20);
+    let logs = vec![Logs::new(
+        Box::new(feed),
+        &config,
+        LineSource::new("p", "app"),
+    )];
+
+    // Stopped before the loop ever took a line.
+    assert!(run(capture, logs, async {}).await);
+
+    let stored = contents(&recorder, id).await;
+    assert_eq!(texts(&stored), ["one", "two", "three"]);
+}
+
+fn named_pod_event(uid: &str, pod: &str, pod_uid: &str) -> Event {
+    let mut event = event(uid, "Pod", pod, 1);
+    event.involved_object.uid = Some(pod_uid.into());
+    event.message = Some(format!("event {uid}"));
+    event
+}
+
+// Events and samples count as recorded only once the store has them: a refused write is read
+// again and stored by the next check.
+#[tokio::test]
+async fn events_and_samples_are_remembered_only_once_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(Ok(())));
+    let capture = capture(dir.path(), &answer).await;
+    let (id, recorder) = (capture.id, capture.recorder.clone());
+    let pods = Pods {
+        names: HashSet::from(["p".to_owned()]),
+        uids: HashSet::new(),
+    };
+    let check = |seen: &Seen| {
+        let mut next = seen.clone();
+        let batch = Batch {
+            events: next.events(
+                &[event("1", "Pod", "p", 1)],
+                &capture.watched,
+                &pods,
+                true,
+                0,
+            ),
+            samples: next.samples(&[metrics("p", 100, 250)], &pods.names, 0),
+            ..Batch::default()
+        };
+        (batch, next)
+    };
+    let mut seen = Seen::default();
+
+    // The store refuses the write: the recording is paused.
+    recorder
+        .call(move |s| s.pause(id, GapReason::Disconnected, 1))
+        .await
+        .unwrap()
+        .unwrap();
+    let (batch, next) = check(&seen);
+    assert_eq!(batch.rows(), 2);
+    assert!(!capture.record(batch, &mut seen, next).await);
+
+    // The next check finds the same rows, and stores them.
+    recorder
+        .call(move |s| s.resume(id, 2))
+        .await
+        .unwrap()
+        .unwrap();
+    let (batch, next) = check(&seen);
+    assert_eq!(batch.rows(), 2, "read again after the refused write");
+    assert!(capture.record(batch, &mut seen, next).await);
+    assert_eq!(check(&seen).0.rows(), 0, "recorded once");
+
+    let stored = contents(&recorder, id).await;
+    assert_eq!((stored.events.len(), stored.samples.len()), (1, 1));
+}
+
+// A single-pod recording is bound to its pod's uid: a new pod created under the same name adds
+// neither its events nor its usage, while the recorded pod's own late events still count.
+#[test]
+fn a_single_pod_recording_is_bound_to_its_uid() {
+    let watched = Watched::Pod("db-0".into());
+    let pin = PodPin::default();
+    let bound = |pin: &PodPin| pin.get().cloned().flatten();
+    let mut seen = Seen::default();
+
+    let first = single_pod("db-0", &pin, Some(Some("uid-a".into())));
+    assert_eq!(bound(&pin).as_deref(), Some("uid-a"));
+    let events = seen.events(
+        &[named_pod_event("1", "db-0", "uid-a")],
+        &watched,
+        &first,
+        true,
+        0,
+    );
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        seen.samples(&[metrics("db-0", 100, 250)], &first.names, 0)
+            .len(),
+        1
+    );
+
+    // Deleted, and created again under the same name.
+    let replaced = single_pod("db-0", &pin, Some(Some("uid-b".into())));
+    assert_eq!(bound(&pin).as_deref(), Some("uid-a"), "the binding stays");
+    let events = seen.events(
+        &[
+            named_pod_event("2", "db-0", "uid-b"),
+            named_pod_event("3", "db-0", "uid-a"),
+        ],
+        &watched,
+        &replaced,
+        true,
+        1_000,
+    );
+    let messages: Vec<_> = events.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(messages, ["event 3"], "only the recorded pod's own event");
+    assert!(
+        seen.samples(&[metrics("db-0", 115, 300)], &replaced.names, 1_000)
+            .is_empty(),
+        "the new pod's usage is not the recording's"
+    );
+
+    // Gone with no successor: nothing by name either.
+    let gone = single_pod("db-0", &pin, Some(None));
+    assert!(gone.names.is_empty());
+    assert_eq!(gone.uids, HashSet::from(["uid-a".to_owned()]));
+}
+
+// Before the pod was ever found, its events count by name.
+#[test]
+fn a_single_pod_not_found_yet_counts_by_name() {
+    let pin = PodPin::default();
+    let pods = single_pod("db-0", &pin, Some(None));
+    assert!(pin.get().is_none());
+    assert_eq!(pods.names, HashSet::from(["db-0".to_owned()]));
+    let unread = single_pod("db-0", &pin, None);
+    assert_eq!(unread.names, pods.names);
+}
+
+// Once bound, a pod that could not be read is not the recording's until its uid is seen again:
+// the pod under the name may be a replacement, and its usage must not be recorded.
+#[test]
+fn an_unread_bound_pod_is_not_the_recordings_until_seen_again() {
+    let pin = PodPin::default();
+    single_pod("db-0", &pin, Some(Some("uid-a".into())));
+    let unread = single_pod("db-0", &pin, None);
+    assert!(unread.names.is_empty(), "no usage by name");
+    assert_eq!(unread.uids, HashSet::from(["uid-a".to_owned()]));
+    let mut seen = Seen::default();
+    assert!(
+        seen.samples(&[metrics("db-0", 100, 250)], &unread.names, 0)
+            .is_empty()
+    );
+    let again = single_pod("db-0", &pin, Some(Some("uid-a".into())));
+    assert_eq!(again.names, HashSet::from(["db-0".to_owned()]));
+}
+
+// The pod's log feed found the pod first: the events and usage follow that uid, not the pod the
+// first check finds under the same name.
+#[test]
+fn the_uid_a_log_feed_pinned_binds_the_events_and_usage() {
+    let pin = PodPin::default();
+    pin.set(Some("uid-feed".into())).unwrap();
+    let pods = single_pod("db-0", &pin, Some(Some("uid-new".into())));
+    assert!(pods.names.is_empty());
+    assert_eq!(pods.uids, HashSet::from(["uid-feed".to_owned()]));
+}
+
+// A check's events and samples are stored in one transaction: when a part fails, nothing of the
+// check is stored, so reading it again stores each row once.
+#[tokio::test]
+async fn a_check_is_stored_whole_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(Ok(())));
+    let capture = capture(dir.path(), &answer).await;
+    let (id, recorder) = (capture.id, capture.recorder.clone());
+    let pods = Pods {
+        names: HashSet::from(["p".to_owned()]),
+        uids: HashSet::new(),
+    };
+    let check = |seen: &Seen| {
+        let mut next = seen.clone();
+        let batch = Batch {
+            events: next.events(
+                &[event("1", "Pod", "p", 1)],
+                &capture.watched,
+                &pods,
+                true,
+                0,
+            ),
+            samples: next.samples(&[metrics("p", 100, 250)], &pods.names, 0),
+            ..Batch::default()
+        };
+        (batch, next)
+    };
+    let mut seen = Seen::default();
+
+    // The samples' insert fails after the events' went in.
+    recorder
+        .call(|s| {
+            s.connection().execute_batch(
+                "CREATE TEMP TRIGGER no_samples BEFORE INSERT ON metric_samples
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let (batch, next) = check(&seen);
+    assert!(!capture.record(batch, &mut seen, next).await);
+    assert!(
+        contents(&recorder, id).await.events.is_empty(),
+        "nothing of it"
+    );
+
+    recorder
+        .call(|s| s.connection().execute_batch("DROP TRIGGER no_samples"))
+        .await
+        .unwrap()
+        .unwrap();
+    let (batch, next) = check(&seen);
+    assert!(capture.record(batch, &mut seen, next).await);
+    let stored = contents(&recorder, id).await;
+    assert_eq!((stored.events.len(), stored.samples.len()), (1, 1));
 }

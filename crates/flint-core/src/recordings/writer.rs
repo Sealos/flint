@@ -360,7 +360,17 @@ fn run(store: &mut Store, shared: &Arc<Shared>) -> (Option<Stopped>, u64) {
                 tracing::warn!(%error, "recordings retention failed");
             }
         }
+        // One step of a running eviction pass between messages, so what is queued waits for one
+        // small transaction at most, never for the whole pass.
+        if store.evicting()
+            && let Err(error) = store.evict_step()
+        {
+            tracing::warn!(%error, "cannot make room in the recordings database");
+        }
         let Some(message) = shared.queue.pop() else {
+            if store.evicting() {
+                continue;
+            }
             // Only this thread is left: the open was abandoned before a recorder existed.
             if Arc::strong_count(shared) <= 2 && shared.queue.is_empty() {
                 return (None, unsaved);
@@ -491,6 +501,53 @@ mod tests {
         }));
         running.await.unwrap();
         release
+    }
+
+    #[tokio::test]
+    async fn a_call_is_answered_between_eviction_steps() {
+        use super::super::store_tests::{budgeted, fill_near, recorded_bytes};
+        let dir = tempfile::tempdir().unwrap();
+        let budget = 8 * 1024 * 1024;
+        let recorder = Recorder::open(dir.path().to_owned(), budgeted(budget))
+            .await
+            .unwrap();
+        let on = ConnectionIdentity::for_tests(1);
+        let id = recorder
+            .call(move |store| {
+                store.set_enabled(&on, "dev", true, 0).unwrap();
+                let target = RecordingTarget::Pod { name: "p".into() };
+                store.start(&on, "ns", &target, 0).unwrap()
+            })
+            .await
+            .unwrap();
+        // Both calls queue before the writer runs either: the second waits on the pass the
+        // first starts.
+        let release = stalled(&recorder).await;
+        let started = recorder.call(move |store| {
+            fill_near(store, id, budget - budget / 8);
+            let before = recorded_bytes(store, id);
+            store.start_eviction().unwrap();
+            (store.evicting(), before)
+        });
+        let asked = recorder.call(|store| store.evicting());
+        drop(release);
+        let (evicting, before) = started.await.unwrap();
+        assert!(evicting);
+        let sent = Instant::now();
+        assert!(asked.await.unwrap(), "answered only after the whole pass");
+        assert!(sent.elapsed() < Duration::from_secs(5));
+        // The pass goes on by itself.
+        let mut tries = 0;
+        while recorder.call(|store| store.evicting()).await.unwrap() {
+            tries += 1;
+            assert!(tries < 500, "the pass does not end");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let after = recorder
+            .call(move |store| recorded_bytes(store, id))
+            .await
+            .unwrap();
+        assert!(after < before);
     }
 
     #[tokio::test]
