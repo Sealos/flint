@@ -1177,6 +1177,7 @@ impl Workspace {
     /// Tells the detail pane whether sessions can open on its object's cluster, so its Logs and
     /// Shell are disabled, saying why, while the cluster is not connected.
     pub(super) fn tell_detail_sessions_blocked(&mut self, cx: &mut Context<Self>) {
+        self.tell_detail_recording(cx);
         let Some(detail) = self.detail.clone() else {
             return;
         };
@@ -1414,7 +1415,6 @@ impl Workspace {
         self.push_list_thresholds(cx);
         self.check_dock_servers(cx);
         self.tell_detail_sessions_blocked(cx);
-        self.tell_detail_recording(cx);
         self.tell_shells_protected(cx);
         self.check_set_row(cx);
         self.check_set_watch_note(cx);

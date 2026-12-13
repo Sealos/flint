@@ -189,9 +189,8 @@ impl Workspace {
                 "{shown} has changed since this row was read"
             )));
         }
-        if let Some(why) = self.cluster_sessions_blocked(&a.cluster, cx) {
-            return Err(ActionError::rejected::<RecordObject>(why));
-        }
+        // Whether it is connected is the core's to say: a cluster kept watching records
+        // through its kept connection while another cluster is open.
         Ok(RecordedAt {
             cluster: a.cluster.clone(),
             namespace: a.namespace.clone(),
@@ -307,10 +306,12 @@ impl Workspace {
         let core = self.model.read(cx).core().clone();
         let started = core.start_recording(&at.cluster, &at.namespace, at.target.clone());
         self.recording_actions.starting.push(at.clone());
+        self.tell_detail_recording(cx);
         let task = cx.spawn(async move |this, cx| {
             let started = started.await;
             let _ = this.update(cx, |ws, cx| {
                 ws.recording_actions.starting.retain(|s| *s != at);
+                ws.tell_detail_recording(cx);
                 match started {
                     Ok(_) => ws.show_recording_note(format!("Recording {}", at.label()), cx),
                     Err(why) => ws.refuse(format!("Can't record {}: {why}", at.label()), cx),
@@ -374,6 +375,7 @@ impl Workspace {
                     .collect();
                 if ws.recording_actions.running != running {
                     ws.recording_actions.running = running;
+                    ws.tell_detail_recording(cx);
                     cx.notify();
                 }
             });

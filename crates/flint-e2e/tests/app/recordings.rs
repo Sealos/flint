@@ -133,8 +133,8 @@ fn up_110_record_a_pod_from_the_detail_pane_and_the_palette() -> Result<()> {
     Ok(())
 }
 
-// covers UP-110: a crash-looping pod on Home, on a cluster kept watching, offers Record, which
-// records it.
+// covers UP-110: a crash-looping pod on Home, on a cluster kept watching but not open, offers
+// Record, which records it through the kept connection.
 #[test]
 #[ignore = "app e2e: needs a GUI session (see docs/TESTING.md)"]
 fn up_110_record_a_problem_from_home() -> Result<()> {
@@ -142,6 +142,16 @@ fn up_110_record_a_problem_from_home() -> Result<()> {
     let fake = cluster.fake_server().expect("a fake server");
     let app = App::launch(AppOptions::new(&cluster.kubeconfig).kept_watching(&cluster.context))?;
     connect(&app, &cluster.context)?;
+    app.dispatch(
+        "workspace::DisconnectCluster",
+        json!({"cluster": cluster.context}),
+    )?;
+    app.wait_for("/active_cluster", Equals(Value::Null))?;
+    app.dispatch("workspace::OpenHome", Value::Null)?;
+    app.wait_for(
+        "/main/watched",
+        Any(json!({"cluster": cluster.context, "status": "watching"})),
+    )?;
     fake.add_pod(
         FakePod::new("demo", "crashing", &["app"])
             .restarted("app")
@@ -150,7 +160,6 @@ fn up_110_record_a_problem_from_home() -> Result<()> {
             .restarted("app")
             .waiting("app", "CrashLoopBackOff"),
     );
-    app.dispatch("workspace::OpenHome", Value::Null)?;
     let state = app.wait_for(
         "/main/problems/rows",
         Any(json!({"object": "Pod demo/crashing (app)", "recordable": true})),
