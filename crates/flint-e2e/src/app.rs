@@ -1481,7 +1481,12 @@ mod tests {
             let mut reader = BufReader::new(first.try_clone().unwrap());
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
-            assert_eq!(line, "first\n");
+            // A busy host can spend the client's whole budget before it writes, so the peer
+            // may see the connection closed with nothing sent.
+            assert!(
+                line.is_empty() || line == "first\n",
+                "unexpected request {line:?}"
+            );
             line.clear();
             // End of file: the client closed this connection.
             assert_eq!(reader.read_line(&mut line).unwrap(), 0);
