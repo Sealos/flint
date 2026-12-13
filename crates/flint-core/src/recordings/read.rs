@@ -73,6 +73,9 @@ pub struct RecordingSummary {
     /// Waiting on a sign-in or a connection: it has an open gap.
     pub paused: bool,
     pub bytes: u64,
+    /// While it runs in this app, the server its capture reads from. Never stored: a recording
+    /// listed from the file alone, or one that has ended, has none.
+    pub server: Option<String>,
 }
 
 impl Store {
@@ -358,6 +361,7 @@ fn recordings(conn: &Connection) -> Result<Vec<RecordingSummary>, RecordingError
                 starred: row.get(8)?,
                 bytes: row.get::<_, i64>(9)?.max(0) as u64,
                 paused: row.get(10)?,
+                server: None,
             })
         })?
         .collect::<Result<_, _>>()?;

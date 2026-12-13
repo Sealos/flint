@@ -40,6 +40,7 @@ mod namespaces;
 mod notifications;
 mod pointer;
 mod quit;
+mod recordings;
 mod settings;
 mod sidebar;
 mod soak;

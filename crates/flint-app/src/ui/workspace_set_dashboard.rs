@@ -282,6 +282,13 @@ impl Workspace {
                 telemetry: self.admitted_feed(member, blocked.is_none(), cx),
                 blocked,
                 server: member.server().to_owned(),
+                // Known only while the context is still on the member's server and endpoint.
+                definition: self
+                    .cluster_summary(cluster, cx)
+                    .filter(|c| {
+                        c.info.server.as_deref() == Some(member.server()) && member.same_endpoint(c)
+                    })
+                    .map_or(0, |c| c.definition),
                 thresholds: model
                     .settings
                     .thresholds_for(cluster, Some(member.server())),
@@ -294,6 +301,7 @@ impl Workspace {
             blocked: Some(format!("{}, left out of this set.", member.reason.label())),
             telemetry: None,
             server: String::new(),
+            definition: 0,
             thresholds: model.settings.thresholds_for(&member.context, None),
         });
         admitted.chain(left_out).collect()

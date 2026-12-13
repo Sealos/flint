@@ -444,6 +444,8 @@ pub struct CrossClusterProblemState {
     pub reason: Option<&'static str>,
     pub age: String,
     pub count: usize,
+    /// The row offers Record.
+    pub recordable: bool,
 }
 
 /// One member's card.
@@ -728,7 +730,23 @@ pub enum Main {
     Recordings {
         /// The recording open as a timeline, if any.
         recording: Option<i64>,
+        /// The recordings listed, newest first, once read.
+        listed: Vec<RecordingState>,
+        /// The recording the screen's actions act on.
+        selected: Option<i64>,
     },
+}
+
+/// One recording on the Recordings screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecordingState {
+    pub id: i64,
+    pub context: String,
+    pub namespace: String,
+    /// "Deployment web", "Pod web-1".
+    pub target: String,
+    pub running: bool,
+    pub starred: bool,
 }
 
 /// One saved cluster set on the home screen.
@@ -930,6 +948,9 @@ pub struct DetailState {
     /// For pods and workloads: Logs, Previous Logs and Shell, and whether each can run now
     /// (what the row menu shows, disabled entries with their reason).
     pub actions: Vec<ActionAvailability>,
+    /// What the Record button offers (`record`, `starting` or `stop`); null for an object that
+    /// cannot be recorded.
+    pub record: Option<&'static str>,
     /// The YAML edit's step (`editing`, `reviewing`, `reviewed`, `applying`, `conflict`), or
     /// null with no edit under way. Never its text.
     pub edit: Option<&'static str>,

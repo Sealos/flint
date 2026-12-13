@@ -542,6 +542,28 @@ async fn a_rows_writes_stay_pinned_and_the_gate_refuses_them(cx: &mut TestAppCon
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 0, "the old server");
 }
 
+// covers UP-110: a row's detail kept open after its member moves records on the server the row
+// was admitted on or nowhere: Record names that server, and the workspace refuses it.
+#[gpui_kit::test]
+async fn a_rows_record_stays_pinned_and_is_refused_once_repointed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    let detail = t.detail(cx).expect("the row's detail");
+    let (url, replacement, _api) = repoint_beta(cx, dir.path(), &row).await;
+    let (record, checked) = t.workspace.update(cx, |ws, cx| {
+        ws.detail = Some(detail.clone());
+        detail.update(cx, |d, _| d.set_server(Some(url.clone())));
+        let record = ws.selected_record(cx).expect("a workload's Record");
+        let checked = ws.check_record(&record, cx).map(drop);
+        (record, checked)
+    });
+    assert_eq!(record.server, *row.beta_url, "the admitted server");
+    let why = crate::ui::detail::reason(&checked.expect_err("refused"));
+    assert!(why.contains("has changed"), "{why}");
+    assert_eq!(replacement.load(Ordering::SeqCst), 0, "the replacement");
+}
+
 // A Scale dialog left open while the context goes away and comes back on the same URL with
 // another user: confirming reaches no server, and the core refuses the row's handle.
 #[gpui_kit::test]
@@ -3657,6 +3679,7 @@ fn home_card(cluster: &str, server: &str) -> crate::ui::home::HomeCard {
         vec![crate::ui::home::HomeRead {
             last_read: None,
             read: crate::ui::dashboard::cluster_card::ClusterRead {
+                definition: 0,
                 cluster: cluster.into(),
                 shown: cluster.into(),
                 tag: None,

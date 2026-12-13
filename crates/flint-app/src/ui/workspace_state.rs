@@ -93,6 +93,9 @@ impl Workspace {
                 error_text(error),
             ));
         }
+        if let Some(note) = self.recording_note() {
+            banners.push(Banner::new("recording-note", Level::Info, note.to_owned()));
+        }
         if let Some(name) = &self.copied_name {
             banners.push(Banner::new(
                 "copied-name",

@@ -17,6 +17,7 @@ fn a_deleted_recordings_id_is_never_reused() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = open(dir.path());
     let id = running(&mut store, "a");
+    store.stop(id, 1).unwrap();
     store.delete(id).unwrap();
     assert_ne!(store.start(&identity(), "ns", &pod("b"), 1).unwrap(), id);
 }
@@ -1116,6 +1117,12 @@ fn deleting_a_recording_removes_its_rows() {
     store
         .append(id, &identity(), lines(vec![line(1, "x")]))
         .unwrap();
+    assert!(
+        matches!(store.delete(id), Err(RecordingError::StillRecording)),
+        "a running recording keeps its rows"
+    );
+    assert_eq!(count(&store, "log_lines", id), 1);
+    store.stop(id, 2).unwrap();
     store.delete(id).unwrap();
     assert_eq!(count(&store, "log_lines", id), 0);
     assert!(matches!(
@@ -1274,4 +1281,35 @@ fn the_owners_folder_is_owner_only_and_a_closed_store_leaves_no_lock() {
     assert_eq!(file.permissions().mode() & 0o777, 0o600);
     drop(store);
     assert_eq!(std::fs::read_dir(&owners).unwrap().count(), 0);
+}
+
+// A second Flint on the same file can't delete what the first is still recording.
+#[test]
+fn another_flints_running_recording_is_not_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = open(dir.path());
+    let id = running(&mut first, "a");
+    let mut second = open(dir.path());
+
+    assert!(matches!(
+        second.delete(id),
+        Err(RecordingError::StillRecording)
+    ));
+    first.stop(id, 1).unwrap();
+    second.delete(id).unwrap();
+}
+
+// A recording a Flint that is gone left open is ended on request, and can then be deleted.
+#[test]
+fn a_recording_left_by_a_gone_flint_is_ended_then_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut second = open(dir.path());
+    let id = {
+        let mut first = open(dir.path());
+        running(&mut first, "a")
+    };
+
+    second.end_abandoned().unwrap();
+    assert!(second.info(id).unwrap().ended_ms.is_some());
+    second.delete(id).unwrap();
 }

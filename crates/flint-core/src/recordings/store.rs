@@ -288,6 +288,8 @@ pub enum RecordingError {
     NotAFile,
     #[error("another Flint is recording this target")]
     RecordedElsewhere,
+    #[error("it is still recording: stop it before deleting it")]
+    StillRecording,
     #[error("the recordings write-ahead log is full")]
     LogFull,
     #[error("recordings database error: {0}")]
@@ -597,6 +599,13 @@ impl Store {
         Ok(store)
     }
 
+    /// Ends the recordings a writer that is gone left running, as opening does: one a Flint
+    /// that crashed or was force-quit left open can then be deleted. Another Flint's live ones
+    /// go on.
+    pub fn end_abandoned(&mut self) -> Result<(), RecordingError> {
+        self.end_running(now_ms())
+    }
+
     /// Ends what a writer that is gone left running. Its streams are gone, and so is what was
     /// known about them, so a stream must not continue the same recording mid-block. Recordings
     /// of writers still open, in this process or another, go on.
@@ -823,6 +832,22 @@ impl Store {
 
     /// Deletes a recording and its rows.
     pub fn delete(&mut self, id: RecordingId) -> Result<(), RecordingError> {
+        self.ensure_wal_room()?;
+        // A recording still running, here or in another Flint, keeps its rows: only one whose
+        // writer is gone (and is ended on the next open) may go.
+        let running: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT owner FROM recordings WHERE id = ?1 AND ended_ms IS NULL",
+                [id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(owner) = running
+            && (owner == self.owner.token || owner_alive(&self.owners_dir, &owner)?)
+        {
+            return Err(RecordingError::StillRecording);
+        }
         // In chunks: one cascade over a large recording would not fit the write-ahead log.
         for table in ROW_TABLES {
             loop {
