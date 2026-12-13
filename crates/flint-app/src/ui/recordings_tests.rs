@@ -509,11 +509,12 @@ async fn a_running_recording_opens_on_its_newest_lines_and_follows_them(cx: &mut
         });
         cx.run_until_parked();
     };
-    let at_end = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.logs_at_end());
+    let at_end = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.logs_drawn_at_end());
+    let offset = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.logs_offset()).unwrap();
 
     read(cx, 300);
     assert_eq!(at_end(cx), Some(true), "opens on its newest line");
-    assert!(view.read_with(cx, |v, _| v.logs_top()).unwrap() > 0);
+    assert!(offset(cx) > 0.0);
 
     read(cx, 400);
     assert_eq!(at_end(cx), Some(true), "a refresh keeps it at the end");
@@ -523,5 +524,5 @@ async fn a_running_recording_opens_on_its_newest_lines_and_follows_them(cx: &mut
     assert_eq!(at_end(cx), Some(false));
     read(cx, 500);
     assert_eq!(at_end(cx), Some(false), "scrolled up, it stays put");
-    assert_eq!(view.read_with(cx, |v, _| v.logs_top()), Some(0));
+    assert_eq!(offset(cx), 0.0);
 }

@@ -201,16 +201,19 @@ impl RecordingsView {
             .is_some_and(|o| matches!(o.lines, Load::Loading))
     }
 
-    /// Whether the open recording's logs show their last line.
+    /// Whether the open recording's logs, as last drawn, are scrolled to their end: `None` when
+    /// they are not drawn or all fit.
     #[cfg(test)]
-    pub fn logs_at_end(&self) -> Option<bool> {
-        Some(self.opened.as_ref()?.logs_at_end())
+    pub fn logs_drawn_at_end(&self) -> Option<bool> {
+        self.opened.as_ref()?.log_scroll.is_scrolled_to_end()
     }
 
-    /// The first log line the open recording shows, or is about to.
+    /// How far down the open recording's logs are scrolled, as last drawn.
     #[cfg(test)]
-    pub fn logs_top(&self) -> Option<usize> {
-        Some(self.opened.as_ref()?.log_scroll.logical_scroll_top_index())
+    pub fn logs_offset(&self) -> Option<f32> {
+        let opened = self.opened.as_ref()?;
+        let offset = opened.log_scroll.0.borrow().base_handle.offset().y;
+        Some(-f32::from(offset))
     }
 
     /// Scrolls the open recording's logs to line `ix`, as a reader would.
