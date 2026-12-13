@@ -40,7 +40,7 @@ use super::super::list_combined_usage::CombinedUsage;
 use super::super::list_model::combined::{
     self as model, CombinedSource, EmptyState, MeasuredWidths, RowSeen, TrackedRow,
 };
-use super::super::list_model::{self, CELL_PADDING, CHAR_WIDTH, ColumnWidths};
+use super::super::list_model::{self, CELL_PADDING, CHAR_WIDTH, ColumnWidths, OldRevisionColumns};
 use super::super::list_usage;
 use super::super::registry::{
     self, CancelSignIn, CloseDetail, FocusFilter, FocusRows, OpenSelectedRow, SelectFirst,
@@ -100,6 +100,11 @@ pub struct ToggleGroupByCluster;
 #[action(namespace = combined_list, no_json)]
 pub struct ToggleCombinedWide;
 
+/// Shows or hides old ReplicaSet revisions: a Deployment's ReplicaSets scaled to zero.
+#[derive(Debug, Clone, Default, PartialEq, Action)]
+#[action(namespace = combined_list, no_json)]
+pub struct ToggleCombinedOldRevisions;
+
 /// Shows only the rows with problems.
 #[derive(Debug, Clone, Default, PartialEq, Action)]
 #[action(namespace = combined_list, no_json)]
@@ -120,6 +125,7 @@ pub struct CombinedObject {
 }
 
 /// An object to select, with its uid if already known.
+#[derive(Clone)]
 pub(in crate::ui) struct ObjectIdentity {
     pub cluster: String,
     pub namespace: Option<String>,
@@ -142,6 +148,9 @@ pub enum CombinedListEvent {
     Selected(Option<CombinedRowId>),
     /// The selected row was asked for again (Enter, or another click): show its detail.
     Reopened(CombinedRowId),
+    /// The selected object was deleted from its cluster. The selection stays, so its detail
+    /// stays open on the last copy, marked gone, as on a single cluster's list.
+    SelectedGone(CombinedRowId),
     /// The columns' widths as last measured changed, to remember for the cluster set and kind.
     WidthsChanged {
         /// The members' contexts, as [`super::super::ui_state::set_key`] joins them.
@@ -182,6 +191,12 @@ pub struct CombinedResourceList {
     /// The sort `view` was computed with, which the header's arrow shows.
     pub(in super::super) applied_sort: Option<CombinedSort>,
     pub(in super::super) show_wide: bool,
+    /// Whether old ReplicaSet revisions show, as on a single cluster's list. Hidden by default.
+    pub(in super::super) show_old_revisions: bool,
+    /// How many old revisions the drawn view hides.
+    old_revisions_hidden: usize,
+    /// The selected row is gone from its cluster: its pane stays open, marked gone.
+    selected_gone: bool,
     pub(in super::super) problems: ProblemFilter,
     widths: ColumnWidths,
     /// The widths last saved or reported to be: the newest measurement, not the grown ones.
@@ -271,6 +286,9 @@ impl CombinedResourceList {
             suspended_collapsed: Vec::new(),
             applied_sort: None,
             show_wide: false,
+            show_old_revisions: false,
+            old_revisions_hidden: 0,
+            selected_gone: false,
             problems: ProblemFilter::default(),
             widths: ColumnWidths::seeded(saved_widths.clone(), &columns),
             saved_widths,
@@ -318,6 +336,7 @@ impl CombinedResourceList {
             .bind::<ToggleClusterGroup>(Self::on_toggle_group)
             .bind::<ToggleGroupByCluster>(Self::on_group_by)
             .bind::<ToggleCombinedWide>(Self::on_wide)
+            .bind::<ToggleCombinedOldRevisions>(Self::on_old_revisions)
             .bind::<ToggleCombinedProblems>(Self::on_problems)
             .bind::<ShowAllCombinedRows>(Self::on_show_all)
     }
@@ -410,10 +429,26 @@ impl CombinedResourceList {
         let before = self.selection_now();
         self.selected_line = None;
         self.selected_seen = None;
+        self.selected_gone = false;
         if self.selected.take().is_some() {
             self.selection_before = Some(before);
+            self.selection_moved(cx);
             cx.emit(CombinedListEvent::Selected(None));
             cx.notify();
+        }
+    }
+
+    /// The old-revision filter keeps the selected row: once the selection moves, an old
+    /// revision it kept is hidden again.
+    fn selection_moved(&mut self, cx: &mut Context<Self>) {
+        let hides_old = !self.show_old_revisions
+            && self
+                .latest
+                .kind
+                .as_ref()
+                .is_some_and(|kind| kind.as_str() == list_model::OLD_REVISION_KIND);
+        if hides_old {
+            self.recompute(cx);
         }
     }
 
@@ -479,6 +514,7 @@ impl CombinedResourceList {
         self.selected = before.selected;
         self.selected_line = before.line;
         self.selected_seen = before.seen;
+        self.selected_gone = false;
         cx.notify();
         true
     }
@@ -756,11 +792,20 @@ impl CombinedResourceList {
         let revision = self.filter_revision;
         let job_source = source.clone();
         let keep = self.problem_keep(&source);
+        // As on a single cluster: a search shows them, and so does a narrowing to named objects.
+        let hide_old =
+            !self.show_old_revisions && query.text.trim().is_empty() && query.objects.is_none();
+        // An object asked for by name is shown even if it is an old revision.
+        let pending = self
+            .pending_object
+            .as_ref()
+            .map(|(target, _)| target.clone());
         let job = cx.background_spawn(async move {
             compute_view(
                 &job_source,
                 &query,
                 keep.as_ref(),
+                hide_old.then_some(pending.as_ref()),
                 selected,
                 seen,
                 cached,
@@ -862,6 +907,7 @@ impl CombinedResourceList {
         self.applied_sort = sort;
         self.drawn = self.layout(self.laid_out_width);
         self.problems.set_awaiting(computed.awaiting);
+        self.old_revisions_hidden = computed.old_revisions_hidden;
         if self.selected == computed.selected {
             let tracked = computed.tracked.unwrap_or(TrackedRow {
                 line: None,
@@ -870,7 +916,23 @@ impl CombinedResourceList {
             });
             self.selected_line = tracked.line;
             self.selected_seen = tracked.seen;
-            if tracked.gone {
+            let member_left = self.selected.as_ref().is_some_and(|id| {
+                !self
+                    .shown
+                    .list
+                    .members()
+                    .iter()
+                    .any(|m| m.cluster() == &*id.cluster)
+            });
+            if tracked.gone && !member_left {
+                // Deleted: its pane stays on the last copy, marked gone.
+                if let Some(id) = self.selected.clone()
+                    && !std::mem::replace(&mut self.selected_gone, true)
+                {
+                    cx.emit(CombinedListEvent::SelectedGone(id));
+                }
+            } else if tracked.gone {
+                // Its cluster left the set: nothing of it is shown any more.
                 self.selection_before = None;
                 self.selected = None;
                 self.selected_line = None;
@@ -946,6 +1008,8 @@ impl CombinedResourceList {
         if self.selected.as_ref() != Some(&id) {
             self.selection_before = Some(before);
             self.selected = Some(id.clone());
+            self.selected_gone = false;
+            self.selection_moved(cx);
             cx.emit(CombinedListEvent::Selected(Some(id)));
         }
         cx.notify();
@@ -1093,6 +1157,17 @@ impl CombinedResourceList {
     fn on_wide(&mut self, _: &ToggleCombinedWide, _: &mut Window, cx: &mut Context<Self>) {
         self.show_wide = !self.show_wide;
         self.drawn = self.layout(self.laid_out_width);
+        self.recompute(cx);
+        cx.notify();
+    }
+
+    fn on_old_revisions(
+        &mut self,
+        _: &ToggleCombinedOldRevisions,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_old_revisions = !self.show_old_revisions;
         self.recompute(cx);
         cx.notify();
     }
@@ -1533,6 +1608,9 @@ impl CombinedResourceList {
                     .child(self.count())
                     .test_support(),
             )
+            .when(self.has_old_revisions_toggle(), |el| {
+                el.child(self.render_old_revisions(theme))
+            })
             .child(div().flex_1())
             .child(
                 Button::new("toggle-group-by-cluster")
@@ -1576,6 +1654,58 @@ impl CombinedResourceList {
                             .cleanable(true)
                             .prefix(Icon::new(IconName::Search).small()),
                     ),
+            )
+    }
+
+    /// Whether the toolbar offers to show or hide old revisions: on a ReplicaSets list, with some
+    /// hidden or shown at the user's ask.
+    pub(in super::super) fn has_old_revisions_toggle(&self) -> bool {
+        self.shown
+            .kind
+            .as_ref()
+            .is_some_and(|kind| kind.as_str() == list_model::OLD_REVISION_KIND)
+            && (self.old_revisions_hidden > 0 || self.show_old_revisions)
+    }
+
+    /// How many old ReplicaSet revisions are hidden, and the toggle that shows them, as on a
+    /// single cluster's list.
+    fn render_old_revisions(&self, theme: &Theme) -> impl IntoElement {
+        let text = list_model::old_revisions_text(self.old_revisions_hidden);
+        h_flex()
+            .gap_1()
+            .min_w_0()
+            .when_some(text, |el, text| {
+                el.child(
+                    div()
+                        .id("old-revisions-hidden")
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(text.clone())
+                        .tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+                        .test_support(),
+                )
+            })
+            .child(
+                Button::new("toggle-old-revisions")
+                    .xsmall()
+                    .ghost()
+                    .flex_none()
+                    .label(if self.show_old_revisions {
+                        "Hide"
+                    } else {
+                        "Show"
+                    })
+                    .tooltip(if self.show_old_revisions {
+                        "Hide old ReplicaSet revisions"
+                    } else {
+                        "Show old ReplicaSet revisions"
+                    })
+                    .on_click(registry::on_click_in(
+                        self.focus.clone(),
+                        ToggleCombinedOldRevisions,
+                    )),
             )
     }
 
@@ -1756,6 +1886,14 @@ impl CombinedResourceList {
                 EmptyState::NoRowsListed => base.child(format!(
                     "No {label} in the namespaces listed. Each cluster's note says which."
                 )),
+                // Every row that passed is an old revision the toggle hides.
+                EmptyState::NoMatch if self.old_revisions_hidden > 0 => {
+                    let hidden = list_model::old_revisions_text(self.old_revisions_hidden)
+                        .unwrap_or_default();
+                    base.child(format!(
+                        "Only old revisions: {hidden}. Show in the toolbar lists them."
+                    ))
+                }
                 EmptyState::NoMatch => base.child(format!("No {label} match the filters")),
                 EmptyState::Unresolved => base.child(format!(
                     "Could not list {label} on every cluster. Each cluster's note says why."
@@ -1775,28 +1913,75 @@ struct Computed {
     tracked: Option<TrackedRow>,
     /// Rows shown only because the feed has not judged them yet.
     awaiting: usize,
+    /// Old ReplicaSet revisions left out of the view.
+    old_revisions_hidden: usize,
 }
 
+/// `hide_old`: leave out old ReplicaSet revisions, as a single cluster's list does, all but the
+/// selected row and the object it names, which waits to be selected.
+#[expect(clippy::too_many_arguments, reason = "one background job's inputs")]
 fn compute_view(
     source: &CombinedSource,
     query: &CombinedQuery,
     keep: Option<&MemberFilter>,
+    hide_old: Option<Option<&ObjectIdentity>>,
     selected: Option<CombinedRowId>,
     seen: Option<RowSeen>,
     cached: Option<MeasuredWidths>,
     now: i64,
 ) -> Computed {
     let awaiting = AtomicUsize::new(0);
+    let old_hidden = AtomicUsize::new(0);
+    let members = source.list.members();
+    let pending = hide_old.flatten();
+    let old_columns: Vec<Option<OldRevisionColumns>> = if hide_old.is_some() {
+        members
+            .iter()
+            .map(|m| {
+                OldRevisionColumns::for_list(m.snapshot().kind.as_str(), &m.snapshot().columns)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let is_selected = |member: usize, row: &flint_core::table::Row| {
+        let cluster = members[member].cluster();
+        selected
+            .as_ref()
+            .is_some_and(|id| *id.uid == *row.uid && &*id.cluster == cluster)
+            || pending.is_some_and(|target| {
+                target.cluster == cluster
+                    && match &target.uid {
+                        Some(uid) => **uid == *row.uid,
+                        None => {
+                            target.namespace.as_deref() == row.namespace.as_deref()
+                                && *target.name == *row.name
+                        }
+                    }
+            })
+    };
     let view = source.list.compute_with_usage(
         query,
         now,
         |member, row| {
-            keep.is_none_or(|keep| {
+            let kept = keep.is_none_or(|keep| {
                 if keep.awaits_check(member, row) {
                     awaiting.fetch_add(1, Ordering::Relaxed);
                 }
                 keep.keeps(member, row)
-            })
+            });
+            if kept
+                && old_columns
+                    .get(member)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|columns| columns.is_old(row))
+                && !is_selected(member, row)
+            {
+                old_hidden.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            kept
         },
         |at, role| {
             source
@@ -1815,6 +2000,7 @@ fn compute_view(
         selected,
         tracked,
         awaiting: awaiting.into_inner(),
+        old_revisions_hidden: old_hidden.into_inner(),
     }
 }
 
@@ -1990,6 +2176,8 @@ impl Render for CombinedResourceList {
             .on_action(cx.listener(Self::on_toggle_group))
             .on_action(cx.listener(Self::on_group_by))
             .on_action(cx.listener(Self::on_wide))
+            .on_action(cx.listener(Self::on_old_revisions))
+            .on_action(cx.listener(Self::on_problems))
             .on_action(cx.listener(Self::on_show_all))
             .on_action(cx.listener(Self::show_selected_row_menu))
             .size_full()

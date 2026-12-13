@@ -1929,6 +1929,18 @@ impl Workspace {
             self.menu_row_pending = true;
             return;
         }
+        if let CombinedListEvent::SelectedGone(id) = event {
+            // Only the pane open on that very object: the selection may have moved since.
+            if let Some(detail) = &self.detail {
+                detail.update(cx, |detail, cx| {
+                    let shown = detail.object();
+                    if shown.cluster.as_str() == &*id.cluster && *shown.uid == *id.uid {
+                        detail.mark_gone(cx);
+                    }
+                });
+            }
+            return;
+        }
         if let CombinedListEvent::WidthsChanged { set, kind, widths } = event {
             let save = self
                 .ui_state

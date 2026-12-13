@@ -33,7 +33,9 @@ use super::log_view::LogRequest;
 use super::menu_fit::{fit_picker, picker_item};
 use super::menu_record;
 use super::notice::{clamped, notice, notice_detail, notice_with};
-use super::object::{self, MASK, Overview, PodContainer, SecretValue};
+use super::object::{
+    self, ContainerFacts, ContainerHealth, MASK, Overview, PodContainer, SecretValue,
+};
 use super::registry::{
     self, ApplyYamlEdit, BackToYamlEdit, CancelYamlEdit, Close, EditYaml, OpenContainerLogs,
     OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, RecordSelected, Refresh,
@@ -263,9 +265,11 @@ pub struct DetailView {
     /// A CronJob's latest Job, for its row menu's Logs.
     latest_job: cronjob::LatestJobLookup,
     _yaml: Task<()>,
-    /// A pod's or node's use against its budget, from the cluster feed's metrics poll.
+    /// A pod's, node's or workload's use, from the cluster feed's metrics poll.
     usage: usage::DetailUsage,
     /// Follows that poll. Makes no request.
+    /// What the Usage section reads: a pod's, a node's or a workload's pods' use.
+    usage_subject: Option<UsageSubject>,
     _usage: Task<()>,
 }
 
@@ -315,7 +319,8 @@ impl DetailView {
             subject,
         );
         let cluster_label = flint_core::display::single_line(&object.cluster);
-        let follow_usage = match UsageSubject::of_detail(&object.kind) {
+        let usage_subject = UsageSubject::of(&object.kind);
+        let follow_usage = match usage_subject {
             Some(subject) => {
                 let (core, cluster) = (core.clone(), object.cluster.clone());
                 let mut updates = core.telemetry_updates();
@@ -404,6 +409,7 @@ impl DetailView {
             latest_job: Default::default(),
             _yaml: Task::ready(()),
             usage: usage::DetailUsage::default(),
+            usage_subject,
             _usage: follow_usage,
         };
         view.refresh(window, cx);
@@ -661,6 +667,82 @@ impl DetailView {
             && !(self.gone && self.freshness.state().is_current())
     }
 
+    /// One container of a Pod: its state, readiness, restarts and image, and how its previous
+    /// instance ended.
+    fn render_container(&self, i: usize, c: &ContainerFacts, theme: &Theme) -> AnyElement {
+        let color = self.status_color(
+            match c.health() {
+                ContainerHealth::Good => theme.success,
+                ContainerHealth::Warning => theme.warning,
+                ContainerHealth::Bad => theme.danger,
+                ContainerHealth::Neutral => theme.muted_foreground,
+            },
+            theme,
+        );
+        let muted_xs = |text: String| {
+            div()
+                .pl_3p5()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
+        v_flex()
+            .id(("container", i))
+            .gap_0p5()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .child(super::theme::status_dot(color, true).flex_none())
+                    .child(div().font_semibold().child(c.name.clone()))
+                    .when(c.init, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("init"),
+                        )
+                    })
+                    .child({
+                        let state = c.state_text();
+                        div()
+                            .id(SharedString::from(format!("container-state-{}", c.name)))
+                            .text_color(color)
+                            .aria_label(state.clone())
+                            .child(state)
+                            .test_support()
+                    })
+                    .child(div().flex_1())
+                    .when(c.restarts > 0, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .font_features(tabular_figures())
+                                .text_color(theme.muted_foreground)
+                                .child(match c.restarts {
+                                    1 => "1 restart".to_owned(),
+                                    n => format!("{n} restarts"),
+                                }),
+                        )
+                    }),
+            )
+            .when_some(c.message(), |el, message| {
+                el.child(muted_xs(message.to_owned()))
+            })
+            .when_some(c.last_ended.as_ref(), |el, ended| {
+                el.child(muted_xs(format!("Last ended: {}", ended.summary())))
+            })
+            .map(|el| match &c.status_image {
+                // Changed in place: the container still runs the old image.
+                Some(running) => el
+                    .child(muted_xs(running.clone()))
+                    .child(muted_xs(format!("Spec: {} (on its next restart)", c.image))),
+                None if !c.image.is_empty() => el.child(muted_xs(c.image.clone())),
+                None => el,
+            })
+            .into_any_element()
+    }
+
     /// `color`, or the muted colour while the copy shown may be out of date: a status from
     /// before an outage must not read as the object's status now.
     fn status_color(&self, color: Hsla, theme: &Theme) -> Hsla {
@@ -720,8 +802,7 @@ impl DetailView {
         self.freshness.fetched(self.refetch);
         // A re-render of the previous copy must not land after this one.
         self._yaml = Task::ready(());
-        self.usage
-            .set_object(UsageSubject::of_detail(&self.object.kind), &detail.object);
+        self.usage.set_object(self.usage_subject, &detail.object);
         self.fetch = Fetch::Loaded { detail, overview };
         self.run_pending(cx);
         if self.show_managed_fields == managed {
@@ -982,10 +1063,56 @@ impl DetailView {
             );
         }
         if let Subject::Workload(_) = self.subject {
+            let containers: Vec<PodContainer> = self.workload_log_containers().to_vec();
+            if containers.len() < 2 {
+                return Some(
+                    button
+                        .tooltip(format!("Open the logs of every pod in the dock ({keys})"))
+                        .on_click(registry::on_click(OpenLogs))
+                        .into_any_element(),
+                );
+            }
+            // Merged logs read the app containers and native sidecars; an init container only
+            // when named.
+            let all = if containers.iter().any(|c| c.init) {
+                "All but init containers"
+            } else {
+                "All containers"
+            };
             return Some(
-                button
-                    .tooltip(format!("Open the logs of every pod in the dock ({keys})"))
-                    .on_click(registry::on_click(OpenLogs))
+                with_dropdown_chevron(button)
+                    .tooltip(format!(
+                        "Choose a container ({keys} opens {} of every pod)",
+                        all.to_lowercase()
+                    ))
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+                        menu_record::record(cx, "detail-logs", || {
+                            std::iter::once(menu_record::Entry::new(all.to_owned(), true))
+                                .chain(containers.iter().map(|c| {
+                                    menu_record::Entry::new(
+                                        container_label(&c.name, c.init, false),
+                                        true,
+                                    )
+                                }))
+                                .collect()
+                        });
+                        let mut menu = fit_picker(menu, window, cx).label("Container");
+                        menu = menu.item(
+                            picker_item(all.to_owned(), Some(Box::new(OpenLogs)))
+                                .on_click(registry::on_click(OpenLogs)),
+                        );
+                        for c in &containers {
+                            let action = OpenContainerLogs {
+                                container: c.name.clone(),
+                                previous: false,
+                            };
+                            menu = menu.item(
+                                picker_item(container_label(&c.name, c.init, false), None)
+                                    .on_click(registry::on_click(action)),
+                            );
+                        }
+                        menu
+                    })
                     .into_any_element(),
             );
         }
@@ -1645,6 +1772,20 @@ impl DetailView {
 
         if let Some(secret) = &o.secret {
             body = body.child(self.render_secret(secret, theme, cx));
+        }
+
+        if !o.container_facts.is_empty() {
+            body = body.child(section(
+                "Containers",
+                Some(o.container_facts.len()),
+                v_flex().gap_1p5().children(
+                    o.container_facts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| self.render_container(i, c, theme)),
+                ),
+                theme,
+            ));
         }
 
         if !o.conditions.is_empty() {

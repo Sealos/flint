@@ -90,11 +90,6 @@ pub(in crate::ui) enum UsageSubject {
 }
 
 impl UsageSubject {
-    /// The kinds whose detail pane shows usage: only pods and nodes so far.
-    pub(in crate::ui) fn of_detail(kind: &KindId) -> Option<Self> {
-        Self::of(kind).filter(|subject| !matches!(subject, Self::Workloads(_)))
-    }
-
     /// The read the feed polls only while someone shows it. Node usage is always read.
     pub(in crate::ui) fn need(&self) -> Option<SideNeed> {
         match self {
@@ -1089,10 +1084,6 @@ mod tests {
         assert_eq!(
             workload("batch", "cronjobs"),
             Some(UsageSubject::Workloads(OwnerChain::ViaJobs))
-        );
-        assert_eq!(
-            UsageSubject::of_detail(&KindId::pods()),
-            Some(UsageSubject::Pods)
         );
         assert_eq!(workload("", "services"), None);
         assert_eq!(workload("metrics.k8s.io", "pods"), None);

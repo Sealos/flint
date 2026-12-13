@@ -1668,7 +1668,7 @@ async fn a_replaced_pods_open_menu_offers_no_logs(cx: &mut TestAppContext) {
 }
 
 // The same replaced pod from the keys, the pane's state and the registry: nothing opens, and
-// each says why.
+// the keys and the pane's state say why.
 #[gpui_kit::test]
 async fn a_replaced_pod_refuses_logs_from_the_keys(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -1686,6 +1686,7 @@ async fn a_replaced_pod_refuses_logs_from_the_keys(cx: &mut TestAppContext) {
         (logs.enabled, logs.reason.as_deref()),
         (false, Some("web was deleted"))
     );
+    // A deleted pane offers no container's logs at all: the registry finds nothing to run.
     let refused = dispatch(
         cx,
         &t,
@@ -1694,7 +1695,7 @@ async fn a_replaced_pod_refuses_logs_from_the_keys(cx: &mut TestAppContext) {
     )
     .unwrap_err();
     assert!(
-        format!("{refused:?}").contains("web was deleted"),
+        format!("{refused:?}").contains("NotAvailable"),
         "{refused:?}"
     );
     assert_eq!(dock_tabs(cx, &t).0, Vec::<String>::new());
