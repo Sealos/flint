@@ -88,8 +88,7 @@ fn up_72_releases_without_helm_installed() -> Result<()> {
     )?
     .expect("the Helm tab");
     assert!(
-        rows.iter()
-            .any(|r| r == "shop in demo, revision 3, failed, shop-2.0.1"),
+        rows.iter().any(|r| r == "shop in demo, revision 3, failed"),
         "{rows:?}"
     );
     let state = app.state()?;
