@@ -519,7 +519,11 @@ async fn a_running_recording_opens_on_its_newest_lines_and_follows_them(cx: &mut
     read(cx, 400);
     assert_eq!(at_end(cx), Some(true), "a refresh keeps it at the end");
 
-    view.update(cx, |view, _| view.scroll_logs_to(0));
+    // Scrolled as the wheel does: the list moves at the next draw.
+    view.update(cx, |view, cx| {
+        view.scroll_logs_to(0);
+        cx.notify();
+    });
     cx.run_until_parked();
     assert_eq!(at_end(cx), Some(false));
     read(cx, 500);
