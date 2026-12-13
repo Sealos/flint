@@ -1464,7 +1464,7 @@ fn store_row_button(row: &StoreRow, theme: &Theme) -> impl IntoElement {
 }
 
 impl Render for ExternalSecretsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model_at(Timestamp::now());
         let theme = cx.theme();
         let message = match &model.status {
@@ -1481,6 +1481,7 @@ impl Render for ExternalSecretsView {
         };
         v_flex()
             .id("external-secrets")
+            .relative()
             .track_focus(&self.focus)
             .size_full()
             .min_w_0()
@@ -1506,6 +1507,9 @@ impl Render for ExternalSecretsView {
                             note_numbered(i, text.clone(), theme.muted_foreground)
                         }),
                     )
+            })
+            .when(self.focus.is_focused(window), |el| {
+                el.child(super::theme::pane_focus_ring(theme))
             })
     }
 }
