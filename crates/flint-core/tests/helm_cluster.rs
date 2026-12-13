@@ -9,15 +9,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 
-use flint_core::handle::{Command, ConnectionState, Event};
 use flint_core::helm::{HelmError, HelmOutput, HelmQuery, REASON_MASKED, ReleaseRef};
-use kube::Client;
 
 mod support;
 
-use support::{
-    Core, client, create_namespace, delete_namespace, init_logging, test_kubeconfig, unique_name,
-};
+use support::{Core, context_of, in_namespaces, init_logging, test_kubeconfig};
 
 /// A value set by the upgrade that Flint must hide, and that a template copies under a key not
 /// named like a secret.
@@ -93,22 +89,6 @@ fn helm(context: &str, args: &[&str]) -> bool {
     output.status.success()
 }
 
-impl Core {
-    async fn activate(&self, name: &str) {
-        self.handle.send(Command::Activate(name.to_owned()));
-        self.wait_for_event(60, |event| match event {
-            Event::ConnectionChanged { cluster, state } if cluster == name => match state {
-                ConnectionState::Connected(_) => Some(()),
-                ConnectionState::Failed(e) => panic!("connection failed: {e}"),
-                _ => None,
-            },
-            _ => None,
-        })
-        .await
-        .expect("connected within 60 s");
-    }
-}
-
 async fn read(core: &Core, context: &str, query: HelmQuery) -> Result<HelmOutput, HelmError> {
     let pin = core.handle.helm_pin(context).await.unwrap();
     core.handle.helm_read(context, &pin, query).await
@@ -123,12 +103,6 @@ fn text(output: HelmOutput) -> String {
 
 fn release(name: &str, namespace: &str) -> ReleaseRef {
     ReleaseRef::new(name, namespace).unwrap()
-}
-
-fn context_of(path: &Path) -> String {
-    flint_core::kubeconfig::load(&[path.to_owned()]).contexts[0]
-        .name
-        .clone()
 }
 
 async fn listing(core: &Core, context: &str, namespaces: [&str; 2]) {
@@ -301,7 +275,7 @@ async fn checks(core: &Core, context: &str, namespaces: [&str; 2], charts: &Path
         &["install", "broken", &chart("broken"), "-n", one]
     ));
 
-    core.activate(context).await;
+    core.connect(context).await;
     listing(core, context, namespaces).await;
     details_and_history(core, context, one).await;
     values_and_manifest(core, context, one).await;
@@ -320,32 +294,16 @@ async fn up_71_72_helm_reads() {
     let dir = tempfile::tempdir().unwrap();
     let path = test_kubeconfig();
     let context = context_of(&path);
-    let admin: Client = client(&path).await;
-    let namespaces = [unique_name("helm-test"), unique_name("helm-test")];
     let charts = dir.path().join("charts");
     for (name, broken) in [("web", false), ("api", false), ("broken", true)] {
         write_chart(&charts, name, broken);
     }
     let core = Core::start(path, dir.path().join("config"), Default::default());
-    // Run the checks on their own task so the namespaces are deleted even when one fails.
-    let result = tokio::spawn({
-        let admin = admin.clone();
-        let namespaces = namespaces.clone();
-        async move {
-            for namespace in &namespaces {
-                create_namespace(&admin, namespace).await;
-            }
-            let refs = [namespaces[0].as_str(), namespaces[1].as_str()];
-            checks(&core, &context, refs, &charts).await;
-        }
+    in_namespaces("helm-test", move |_, namespaces: [String; 2]| async move {
+        let refs = [namespaces[0].as_str(), namespaces[1].as_str()];
+        checks(&core, &context, refs, &charts).await;
     })
     .await;
-    for namespace in &namespaces {
-        delete_namespace(&admin, namespace).await;
-    }
-    if let Err(e) = result {
-        std::panic::resume_unwind(e.into_panic());
-    }
 }
 
 // covers UP-72: releases are read without `helm` on `PATH`: Flint reads Helm's records itself.
@@ -379,7 +337,7 @@ async fn up_72_releases_read_without_helm() {
     let path = test_kubeconfig();
     let context = context_of(&path);
     let core = Core::start(path, dir.path().join("config"), Default::default());
-    core.activate(&context).await;
+    core.connect(&context).await;
     let listed = read(&core, &context, HelmQuery::List).await;
     assert!(
         matches!(listed, Ok(HelmOutput::Releases { .. })),

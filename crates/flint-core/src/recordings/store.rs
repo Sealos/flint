@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::ops::Range;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use ring::rand::{SecureRandom as _, SystemRandom};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension as _, TransactionBehavior, params,
 };
@@ -22,6 +23,9 @@ use super::scrub::{CUT_MARKER, LogSource, gap_text, scrub};
 pub const DATABASE_FILE: &str = "recordings.sqlite";
 
 const OWNER_ONLY: u32 = 0o600;
+/// The folder of writers' lock files, next to the database, and its mode.
+pub(super) const OWNERS_DIR: &str = "recordings-owners";
+const OWNER_ONLY_DIR: u32 = 0o700;
 
 /// What a row costs beyond its text, for the per-recording budget.
 const ROW_OVERHEAD: u64 = 64;
@@ -280,8 +284,10 @@ pub enum RecordingError {
     Paused,
     #[error("the recordings database has unknown schema version {0}")]
     UnknownSchema(i64),
-    #[error("the recordings database is not a regular file")]
+    #[error("a recordings file is a link or not of its kind")]
     NotAFile,
+    #[error("another Flint is recording this target")]
+    RecordedElsewhere,
     #[error("the recordings write-ahead log is full")]
     LogFull,
     #[error("recordings database error: {0}")]
@@ -356,6 +362,9 @@ fn is_full(error: &RecordingError) -> bool {
 }
 
 /// The recordings database. Use it from one thread: [`super::Recorder`] gives it one.
+///
+/// Each store owns the recordings it starts, and holds a lock that proves it is open. Opening a
+/// store ends only recordings whose owner no longer holds its lock: another Flint's live ones go on.
 pub struct Store {
     pub(super) conn: Connection,
     retention: Retention,
@@ -370,6 +379,147 @@ pub struct Store {
     deferred_drops: BTreeMap<i64, u64>,
     /// Dropped rows there was no room to keep a count for.
     lost_counts: u64,
+    owners_dir: PathBuf,
+    /// Last, so the database closes before the lock goes.
+    owner: Owner,
+}
+
+/// A store's claim on the recordings it starts: a random token, and an exclusive lock on the
+/// token's file in [`OWNERS_DIR`], held while the store is open.
+struct Owner {
+    token: String,
+    path: PathBuf,
+    _lock: File,
+}
+
+impl Owner {
+    /// Locks a new token's file. The file gets its name only once locked, so a file under a
+    /// token's name that anyone can lock belongs to a writer that is gone.
+    fn claim(owners_dir: &Path) -> Result<Self, RecordingError> {
+        let rng = SystemRandom::new();
+        let mut bytes = [0u8; 16];
+        rng.fill(&mut bytes)
+            .map_err(|_| std::io::Error::other("no random bytes from the system"))?;
+        let token = format!("{:032x}", u128::from_ne_bytes(bytes));
+        let draft = owners_dir.join(format!(".{token}.draft"));
+        let lock = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(OWNER_ONLY)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&draft)?;
+        let path = lock_file(owners_dir, &token);
+        let placed = lock
+            .try_lock()
+            .map_err(std::io::Error::from)
+            .and_then(|()| std::fs::rename(&draft, &path));
+        if let Err(e) = placed {
+            let _ = std::fs::remove_file(&draft);
+            return Err(e.into());
+        }
+        Ok(Owner {
+            token,
+            path,
+            _lock: lock,
+        })
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn lock_file(owners_dir: &Path, token: &str) -> PathBuf {
+    owners_dir.join(format!("{token}.lock"))
+}
+
+fn is_token(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether the writer with this token is still open. A gone writer's file is removed.
+fn owner_alive(owners_dir: &Path, token: &str) -> Result<bool, RecordingError> {
+    if !is_token(token) {
+        return Ok(false);
+    }
+    let path = lock_file(owners_dir, token);
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            // Removed while locked: no one else can take it for live meanwhile.
+            let _ = std::fs::remove_file(&path);
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+/// The tokens of writers still open. Removes the files of those gone, rows or not.
+fn live_owners(owners_dir: &Path) -> Result<std::collections::BTreeSet<String>, RecordingError> {
+    let mut live = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(owners_dir)? {
+        let name = entry?.file_name();
+        let Some(token) = name.to_str().and_then(|n| n.strip_suffix(".lock")) else {
+            continue;
+        };
+        if owner_alive(owners_dir, token)? {
+            live.insert(token.to_owned());
+        }
+    }
+    Ok(live)
+}
+
+/// Makes the owners folder, owner-only. A link or anything else that is not a folder is refused.
+fn prepare_owners_dir(dir: &Path) -> Result<PathBuf, RecordingError> {
+    let owners = dir.join(OWNERS_DIR);
+    match std::fs::DirBuilder::new()
+        .mode(OWNER_ONLY_DIR)
+        .create(&owners)
+    {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    let meta = std::fs::symlink_metadata(&owners)?;
+    if !meta.file_type().is_dir() {
+        return Err(RecordingError::NotAFile);
+    }
+    if meta.permissions().mode() & 0o777 != OWNER_ONLY_DIR {
+        std::fs::set_permissions(&owners, std::fs::Permissions::from_mode(OWNER_ONLY_DIR))?;
+    }
+    Ok(owners)
+}
+
+/// Ends these recordings and closes their open gaps.
+fn end_recordings(
+    tx: &rusqlite::Transaction<'_>,
+    ids: &[i64],
+    now_ms: i64,
+) -> Result<(), RecordingError> {
+    for id in ids {
+        tx.execute(
+            "UPDATE gaps SET to_ms = ?2 WHERE recording_id = ?1 AND to_ms IS NULL",
+            params![id, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE recordings SET ended_ms = MAX(started_ms, ?2)
+             WHERE id = ?1 AND ended_ms IS NULL",
+            params![id, now_ms],
+        )?;
+    }
+    Ok(())
 }
 
 impl Store {
@@ -379,7 +529,10 @@ impl Store {
         std::fs::create_dir_all(dir)?;
         // SQLite's no-follow flag refuses a link anywhere in the path, and a data directory may
         // legitimately sit under one (`/var` on macOS). The file itself still may not be a link.
-        let path = std::fs::canonicalize(dir)?.join(DATABASE_FILE);
+        let dir = std::fs::canonicalize(dir)?;
+        let owners_dir = prepare_owners_dir(&dir)?;
+        let owner = Owner::claim(&owners_dir)?;
+        let path = dir.join(DATABASE_FILE);
         let mut conn = {
             let _creating = OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             prepare_files(&path)?;
@@ -422,6 +575,8 @@ impl Store {
             busy_timeout: BUSY_TIMEOUT,
             deferred_drops: BTreeMap::new(),
             lost_counts: 0,
+            owners_dir,
+            owner,
         };
         store.end_running(now_ms())?;
         while store.used_bytes()? > store.file_budget {
@@ -442,16 +597,29 @@ impl Store {
         Ok(store)
     }
 
-    /// Ends what a previous run left running. Its streams are gone, and so is what was known
-    /// about them, so a stream must not continue the same recording mid-block.
+    /// Ends what a writer that is gone left running. Its streams are gone, and so is what was
+    /// known about them, so a stream must not continue the same recording mid-block. Recordings
+    /// of writers still open, in this process or another, go on.
     fn end_running(&mut self, now_ms: i64) -> Result<(), RecordingError> {
+        // Rows first: a writer locks its file before it starts a recording, so an owner not live
+        // after these were read is gone for good.
+        let running: Vec<(i64, String)> = self
+            .conn
+            .prepare("SELECT id, owner FROM recordings WHERE ended_ms IS NULL")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let live = live_owners(&self.owners_dir)?;
+        let gone: Vec<i64> = running
+            .into_iter()
+            .filter(|(_, owner)| !live.contains(owner))
+            .map(|(id, _)| id)
+            .collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
         self.ensure_wal_room()?;
         let tx = self.conn.transaction()?;
-        tx.execute("UPDATE gaps SET to_ms = ?1 WHERE to_ms IS NULL", [now_ms])?;
-        tx.execute(
-            "UPDATE recordings SET ended_ms = MAX(started_ms, ?1) WHERE ended_ms IS NULL",
-            [now_ms],
-        )?;
+        end_recordings(&tx, &gone, now_ms)?;
         tx.commit()?;
         Ok(())
     }
@@ -503,6 +671,7 @@ impl Store {
     }
 
     /// The running recording of `target` on this connection, started now if there is none.
+    /// Another open store's recording of it is refused; a gone writer's is ended first.
     pub fn start(
         &mut self,
         identity: &ConnectionIdentity,
@@ -523,17 +692,55 @@ impl Store {
         };
         self.ensure_wal_room()?;
         let (kind, workload_kind, name) = target.columns();
-        let id = self.conn.query_row(
-            "INSERT INTO recordings (cluster_id, namespace, target_kind, workload_kind, target, started_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (cluster_id, namespace, target_kind, workload_kind, target)
-                 WHERE ended_ms IS NULL
-             DO UPDATE SET target = excluded.target
-             RETURNING id",
-            params![cluster, namespace, kind, workload_kind, name, now_ms],
-            |row| row.get(0),
-        )?;
-        Ok(RecordingId(id))
+        let columns = params![cluster, namespace, kind, workload_kind, name];
+        for _ in 0..2 {
+            let id = self
+                .conn
+                .query_row(
+                    "INSERT INTO recordings
+                         (cluster_id, namespace, target_kind, workload_kind, target, started_ms, owner)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT (cluster_id, namespace, target_kind, workload_kind, target)
+                         WHERE ended_ms IS NULL
+                     DO UPDATE SET target = excluded.target WHERE owner = excluded.owner
+                     RETURNING id",
+                    params![
+                        cluster,
+                        namespace,
+                        kind,
+                        workload_kind,
+                        name,
+                        now_ms,
+                        self.owner.token
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(id) = id {
+                return Ok(RecordingId(id));
+            }
+            // Another writer's recording runs: take it over only if that writer is gone.
+            let other: Option<(i64, String)> = self
+                .conn
+                .query_row(
+                    "SELECT id, owner FROM recordings
+                     WHERE cluster_id = ?1 AND namespace = ?2 AND target_kind = ?3
+                         AND workload_kind = ?4 AND target = ?5 AND ended_ms IS NULL",
+                    columns,
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((other, owner)) = other else {
+                continue;
+            };
+            if owner_alive(&self.owners_dir, &owner)? {
+                return Err(RecordingError::RecordedElsewhere);
+            }
+            let tx = self.conn.transaction()?;
+            end_recordings(&tx, &[other], now_ms)?;
+            tx.commit()?;
+        }
+        Err(RecordingError::RecordedElsewhere)
     }
 
     /// Ends a recording. It keeps its rows until retention removes them.
@@ -865,8 +1072,8 @@ impl Store {
     pub(super) fn count_on_running(&mut self, rows: u64) -> Result<(), RecordingError> {
         let ids: Vec<i64> = self
             .conn
-            .prepare("SELECT id FROM recordings WHERE ended_ms IS NULL")?
-            .query_map([], |row| row.get(0))?
+            .prepare("SELECT id FROM recordings WHERE ended_ms IS NULL AND owner = ?1")?
+            .query_map([&self.owner.token], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         for id in ids {
             self.count_dropped(RecordingId(id), rows);

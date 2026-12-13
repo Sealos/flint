@@ -211,6 +211,16 @@ pub struct ClusterAlerts {
     pub enabled: bool,
 }
 
+/// A cluster whose trouble starts a recording by itself (ADR-0018, #110): a context at the exact
+/// API server it was turned on for, with its proxy if it has one
+/// ([`crate::kubeconfig::ContextInfo::grant_server`]), pinned as keep watching pins it. Compared
+/// exactly: a context re-pointed elsewhere, or reached through another proxy, is off.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AutoRecordCluster {
+    pub context: String,
+    pub server: String,
+}
+
 /// One cluster the user trusts (ADR-0015): unlocked across restarts, pinned to its server.
 pub type TrustedCluster = ClusterPin;
 
@@ -566,6 +576,15 @@ pub struct Settings {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub cluster_alerts: Vec<ClusterAlerts>,
+    /// Clusters whose CrashLoopBackOff, OOMKilled or failed Job starts a recording of the
+    /// workload by itself (ADR-0018), while they are kept watching. Off for every cluster by
+    /// default. Read them through [`Settings::auto_record`]; an entry this version cannot read
+    /// counts as off, and stays in the file.
+    #[serde(
+        deserialize_with = "readable_auto_record",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub auto_record_clusters: Vec<AutoRecordCluster>,
     /// The proxy for cluster connections without a `proxy-url` of their own. Read at startup,
     /// and put in use again when Settings saves it.
     #[serde(skip_serializing_if = "ProxySetting::is_empty")]
@@ -661,6 +680,7 @@ impl Default for Settings {
             desktop_notifications: None,
             watched_clusters: Vec::new(),
             cluster_alerts: Vec::new(),
+            auto_record_clusters: Vec::new(),
             proxy: ProxySetting::default(),
             file_stamp: FileStamp::default(),
         }
@@ -674,6 +694,16 @@ impl Settings {
             .iter()
             .take(crate::keep_watching::MAX_WATCHED_CLUSTERS)
             .find(|entry| entry.context == context)
+    }
+
+    /// Whether trouble on `context` at `server` (its grant server, proxy included) starts a
+    /// recording by itself. Off unless turned on for exactly that server.
+    pub fn auto_record(&self, context: &str, server: Option<&str>) -> bool {
+        server.is_some_and(|server| {
+            self.auto_record_clusters
+                .iter()
+                .any(|e| e.context == context && e.server == server)
+        })
     }
 
     /// [`Settings::recordings`] as the store applies it, each value kept within its range.
@@ -793,6 +823,8 @@ impl Settings {
             trusted_clusters: Vec::new(),
             protect_local_clusters: true,
             watched_clusters: Vec::new(),
+            // Reads clusters unasked: off until the file can be read again.
+            auto_record_clusters: Vec::new(),
             // Settings not as the file holds them stand for no file.
             file_stamp: FileStamp::default(),
             ..self
@@ -842,6 +874,20 @@ fn readable_cluster_tags<'de, D: serde::Deserializer<'de>>(
 fn readable_cluster_alerts<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<ClusterAlerts>, D::Error> {
+    let toml::Value::Array(entries) = toml::Value::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| entry.try_into().ok())
+        .collect())
+}
+
+/// The entries of `auto_record_clusters` this version can read. A malformed entry is off, and
+/// never makes the settings file unreadable.
+fn readable_auto_record<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<AutoRecordCluster>, D::Error> {
     let toml::Value::Array(entries) = toml::Value::deserialize(deserializer)? else {
         return Ok(Vec::new());
     };
@@ -1029,6 +1075,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "recordings",
     "desktop_notifications",
     "cluster_alerts",
+    "auto_record_clusters",
     "proxy",
 ];
 
@@ -1582,6 +1629,8 @@ pub enum SettingsField {
     ClusterWatchMode(String),
     /// Whether a cluster is kept watched in the background, by context name.
     KeepWatching(String),
+    /// Whether a cluster's trouble starts a recording by itself, by context name.
+    AutoRecord(String),
     LogBufferLines,
     LogBufferMib,
     LogTotalMib,
@@ -1623,6 +1672,7 @@ impl SettingsField {
             SettingsField::ClusterAlerts(pin) => format!("cluster_alerts.{}", pin.context),
             SettingsField::ClusterWatchMode(context) => format!("cluster_watch_mode.{context}"),
             SettingsField::KeepWatching(context) => format!("watched_clusters.{context}"),
+            SettingsField::AutoRecord(context) => format!("auto_record_clusters.{context}"),
             SettingsField::LogBufferLines => "log_buffer_lines".to_owned(),
             SettingsField::LogBufferMib => "log_buffer_mib".to_owned(),
             SettingsField::LogTotalMib => "log_total_mib".to_owned(),
@@ -1667,6 +1717,13 @@ pub enum SettingsWrite {
     KeepWatching {
         context: String,
         on: Option<crate::keep_watching::KeepWatchingOn>,
+    },
+    /// Starts a recording by itself when the cluster gets into trouble, pinned to `server`
+    /// exactly (its grant server, proxy included), or stops doing so (`server: None`). Turning
+    /// it on replaces the context's older entry; off removes every entry of the context.
+    AutoRecord {
+        context: String,
+        server: Option<String>,
     },
     /// Lines each log session keeps, within [`LOG_BUFFER_LINES_RANGE`].
     LogBufferLines(u32),
@@ -1726,6 +1783,7 @@ impl SettingsWrite {
             SettingsWrite::KeepWatching { context, .. } => {
                 SettingsField::KeepWatching(context.clone())
             }
+            SettingsWrite::AutoRecord { context, .. } => SettingsField::AutoRecord(context.clone()),
             SettingsWrite::LogBufferLines(_) => SettingsField::LogBufferLines,
             SettingsWrite::LogBufferMib(_) => SettingsField::LogBufferMib,
             SettingsWrite::LogTotalMib(_) => SettingsField::LogTotalMib,
@@ -1746,6 +1804,7 @@ impl SettingsWrite {
             SettingsWrite::ClusterAlerts { .. } => "the cluster's alerts",
             SettingsWrite::ClusterWatchMode { .. } => "the cluster's watch mode",
             SettingsWrite::KeepWatching { .. } => "keep watching",
+            SettingsWrite::AutoRecord { .. } => "automatic recording",
             SettingsWrite::LogBufferLines(_) => "the log buffer size",
             SettingsWrite::LogBufferMib(_) => "the log buffer memory",
             SettingsWrite::LogTotalMib(_) => "the total log memory",
@@ -1781,6 +1840,17 @@ impl SettingsWrite {
                 match on {
                     Some(on) => entries.any(|entry| entry.server == on.server),
                     None => entries.next().is_none(),
+                }
+            }
+            SettingsWrite::AutoRecord { context, server } => {
+                let entries: Vec<_> = settings
+                    .auto_record_clusters
+                    .iter()
+                    .filter(|e| e.context == *context)
+                    .collect();
+                match server {
+                    Some(server) => entries.len() == 1 && entries[0].server == *server,
+                    None => entries.is_empty(),
                 }
             }
             SettingsWrite::LogBufferLines(n) => settings.log_buffer_lines == *n,
@@ -1831,6 +1901,13 @@ impl SettingsWrite {
             },
             SettingsWrite::KeepWatching { context, on } => {
                 put_watched(&mut settings.watched_clusters, context, on.as_ref());
+            }
+            SettingsWrite::AutoRecord { context, server } => {
+                put_auto_record(
+                    &mut settings.auto_record_clusters,
+                    context,
+                    server.as_deref(),
+                );
             }
             SettingsWrite::LogBufferLines(n) => settings.log_buffer_lines = *n,
             SettingsWrite::LogBufferMib(n) => settings.log_buffer_mib = *n,
@@ -1883,6 +1960,9 @@ impl SettingsWrite {
                 } else {
                     table.insert("watched_clusters".into(), toml::Value::try_from(&entries)?);
                 }
+            }
+            SettingsWrite::AutoRecord { context, server } => {
+                return edit_auto_record(table, context, server.as_deref());
             }
             SettingsWrite::LogBufferLines(n) => {
                 edit_bounded(table, path, "log_buffer_lines", *n, LOG_BUFFER_LINES_RANGE)?;
@@ -1966,6 +2046,7 @@ impl SettingsWrite {
                 set_watch_mode(dir, Some(context), *mode)
             }
             SettingsWrite::KeepWatching { .. }
+            | SettingsWrite::AutoRecord { .. }
             | SettingsWrite::LogBufferLines(_)
             | SettingsWrite::LogBufferMib(_)
             | SettingsWrite::LogTotalMib(_)
@@ -2038,6 +2119,59 @@ fn check_confirmed(
     } else {
         Err(SettingsError::ProtectionConfirmationStale)
     }
+}
+
+/// Puts `context`'s automatic recording entry in `entries`, at `server` exactly, or removes every
+/// entry of `context` (`server: None`).
+fn put_auto_record(entries: &mut Vec<AutoRecordCluster>, context: &str, server: Option<&str>) {
+    entries.retain(|e| e.context != context);
+    if let Some(server) = server {
+        entries.push(AutoRecordCluster {
+            context: context.to_owned(),
+            server: server.to_owned(),
+        });
+        entries.sort();
+    }
+}
+
+/// The table edit of [`SettingsWrite::AutoRecord`]: whether it changed anything. Entries this
+/// version cannot read stay, unless they are of `context`.
+fn edit_auto_record(
+    table: &mut toml::Table,
+    context: &str,
+    server: Option<&str>,
+) -> Result<bool, SettingsError> {
+    let mut entries = match table.remove("auto_record_clusters") {
+        Some(toml::Value::Array(entries)) => entries,
+        _ => Vec::new(),
+    };
+    let before = entries.clone();
+    entries.retain(|e| e.get("context").and_then(toml::Value::as_str) != Some(context));
+    if let Some(server) = server {
+        entries.push(toml::Value::try_from(AutoRecordCluster {
+            context: context.to_owned(),
+            server: server.to_owned(),
+        })?);
+    }
+    let changed = entries != before;
+    if !entries.is_empty() {
+        table.insert("auto_record_clusters".into(), toml::Value::Array(entries));
+    }
+    Ok(changed)
+}
+
+/// Turns automatic recording on for `context` at exactly `server` (`Some`), or off (`None`),
+/// and writes `settings.toml`. Returns the settings as written.
+pub fn set_auto_record(
+    dir: &Path,
+    context: &str,
+    server: Option<&str>,
+) -> Result<Settings, SettingsError> {
+    SettingsWrite::AutoRecord {
+        context: context.to_owned(),
+        server: server.map(str::to_owned),
+    }
+    .write(dir)
 }
 
 /// Sets whether `context` at `server` posts desktop alerts (`None` follows the global setting)
@@ -4890,6 +5024,58 @@ mod tests {
         let cleared = set_cluster_alerts(dir.path(), "prod", SERVER, None).unwrap();
         assert!(cleared.cluster_alerts.is_empty());
         assert!(cleared.alerts_on("prod", Some(SERVER)));
+    }
+
+    // covers UP-111: off by default, on only at the exact server it was turned on for, and the
+    // choice survives a reload.
+    #[test]
+    fn automatic_recording_round_trips_pinned_to_its_exact_server() {
+        const SERVER: &str = "https://prod.example:6443";
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!Settings::default().auto_record("prod", Some(SERVER)));
+        let on = set_auto_record(dir.path(), "prod", Some(SERVER)).unwrap();
+        assert!(on.auto_record("prod", Some(SERVER)));
+        assert!(!on.auto_record("prod", Some("https://prod.example:6443/")));
+        assert!(!on.auto_record("prod", Some("https://other.example:6443")));
+        assert!(!on.auto_record("prod", None));
+        assert!(!on.auto_record("dev", Some(SERVER)));
+        assert_eq!(load_settings(dir.path()).unwrap(), on);
+
+        let moved = set_auto_record(dir.path(), "prod", Some("https://other.example")).unwrap();
+        assert_eq!(moved.auto_record_clusters.len(), 1, "one entry per context");
+        assert!(!moved.auto_record("prod", Some(SERVER)));
+
+        let off = set_auto_record(dir.path(), "prod", None).unwrap();
+        assert!(off.auto_record_clusters.is_empty());
+        assert_eq!(load_settings(dir.path()).unwrap(), off);
+
+        // A malformed entry is off and never makes the file unreadable; Settings in force while
+        // the file can't be read record nothing.
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            "[[auto_record_clusters]]\ncontext = \"prod\"\n",
+        )
+        .unwrap();
+        assert!(
+            load_settings(dir.path())
+                .unwrap()
+                .auto_record_clusters
+                .is_empty()
+        );
+        let mut kept = Settings::default();
+        put_auto_record(&mut kept.auto_record_clusters, "prod", Some(SERVER));
+        assert!(
+            kept.clone()
+                .unreadable_fallback()
+                .auto_record_clusters
+                .is_empty()
+        );
+        let write = SettingsWrite::AutoRecord {
+            context: "prod".into(),
+            server: Some(SERVER.into()),
+        };
+        assert!(write.holds_in(&kept));
+        assert_eq!(write.field().key(), "auto_record_clusters.prod");
     }
 
     #[test]

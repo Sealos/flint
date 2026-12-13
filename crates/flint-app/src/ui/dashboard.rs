@@ -1544,13 +1544,14 @@ impl Focusable for DashboardView {
 }
 
 impl Render for DashboardView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame_drawn();
         let links = self.drawn_links(cx);
         let theme = cx.theme();
         let starting = self.model.status == DashboardStatus::Starting;
         v_flex()
             .id("dashboard")
+            .relative()
             .key_context("Dashboard")
             .track_focus(&self.focus)
             .map(|el| Self::bind_actions(OnView::new(el, cx)).into_element())
@@ -1595,6 +1596,9 @@ impl Render for DashboardView {
                 &links,
                 theme,
             ))
+            .when(self.focus.is_focused(window), |el| {
+                el.child(super::theme::pane_focus_ring(theme))
+            })
             // Registered so automation can scroll the overview to a section below the fold.
             .test_support()
     }

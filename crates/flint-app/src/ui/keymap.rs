@@ -28,7 +28,7 @@ const TERMINAL_VALUE: &str = "terminal";
 
 /// Plain keys in the window: not in a text field, not in a shell tab.
 const PLAIN: &str =
-    "Workspace && keymap == terminal && !Input && !Terminal && !SettingsView && !Compare";
+    "Workspace && keymap == terminal && !Input && !Terminal && !SettingsView && !Compare && !Recordings";
 /// Plain keys while focus is in the cluster sidebar, over [`PLAIN`] (deeper, so they win).
 const SIDEBAR: &str = "((Workspace && keymap == terminal) > ClusterSidebar) && !Input";
 /// The same for the navigation.

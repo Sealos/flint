@@ -6,22 +6,21 @@
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
 use std::time::{Duration, Instant};
 
-use flint_core::handle::{Command, ConnectionState, Event};
 use flint_core::port_forward::{
     ForwardFailureKind, ForwardRequest, ForwardSnapshot, ForwardState, ForwardTarget, PortForward,
     wait_for,
 };
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::{Namespace, Pod, Service};
+use k8s_openapi::api::core::v1::{Pod, Service};
 use kube::Client;
-use kube::api::{Api, DeleteParams, ListParams, PostParams};
+use kube::api::{Api, DeleteParams, PostParams};
 use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 mod support;
 
-use support::{Core, client, init_logging, two_context_kubeconfig, unique_name};
+use support::{Core, in_namespace, init_logging, ready_pods, two_context_kubeconfig};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -31,25 +30,6 @@ const TWO_PORTS: &str = "two-ports";
 const DOOMED: &str = "doomed";
 /// A Service in front of the two pods of the `web` Deployment, on port 80.
 const WEB: &str = "web";
-
-async fn create_namespace(client: &Client, namespace: &str) {
-    let namespaces: Api<Namespace> = Api::all(client.clone());
-    let ns = serde_json::from_value(json!({"metadata": {"name": namespace}})).unwrap();
-    namespaces
-        .create(&PostParams::default(), &ns)
-        .await
-        .unwrap();
-}
-
-async fn delete_namespace(client: &Client, namespace: &str) {
-    let namespaces: Api<Namespace> = Api::all(client.clone());
-    if let Err(e) = namespaces
-        .delete(namespace, &DeleteParams::background().grace_period(0))
-        .await
-    {
-        eprintln!("WARNING: namespace {namespace} was not deleted and is left behind: {e}");
-    }
-}
 
 fn pod(name: &str, containers: serde_json::Value) -> Pod {
     serde_json::from_value(json!({
@@ -70,39 +50,7 @@ fn podinfo() -> serde_json::Value {
            "readinessProbe": {"httpGet": {"port": 9898}, "periodSeconds": 1}})
 }
 
-fn is_ready(pod: &Pod) -> bool {
-    pod.metadata.deletion_timestamp.is_none()
-        && pod
-            .status
-            .as_ref()
-            .and_then(|s| s.container_statuses.as_ref())
-            .is_some_and(|cs| !cs.is_empty() && cs.iter().all(|c| c.ready))
-}
-
-/// Waits until `count` pods matching `selector` are ready and none is terminating.
-async fn ready_pods(client: &Client, namespace: &str, selector: &str, count: usize) -> Vec<String> {
-    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
-    let deadline = Instant::now() + Duration::from_secs(180);
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let all = tokio::time::timeout(left, pods.list(&ListParams::default().labels(selector)))
-            .await
-            .unwrap_or_else(|_| panic!("listing the pods of {selector} timed out"))
-            .unwrap()
-            .items;
-        if all.len() == count && all.iter().all(is_ready) {
-            return all.into_iter().map(|p| p.metadata.name.unwrap()).collect();
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the pods of {selector} did not start"
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
 async fn create_fixtures(client: &Client, namespace: &str) {
-    create_namespace(client, namespace).await;
     let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
     pods.create(
         &PostParams::default(),
@@ -147,22 +95,6 @@ async fn create_fixtures(client: &Client, namespace: &str) {
         ready_pods(client, namespace, &selector, 1).await;
     }
     ready_pods(client, namespace, &format!("app={WEB}"), 2).await;
-}
-
-impl Core {
-    async fn connect(&self, name: &str) {
-        self.handle.send(Command::Activate(name.to_owned()));
-        self.wait_for_event(60, |event| match event {
-            Event::ConnectionChanged { cluster, state } if cluster == name => match state {
-                ConnectionState::Connected(_) => Some(()),
-                ConnectionState::Failed(e) => panic!("connection failed: {e}"),
-                _ => None,
-            },
-            _ => None,
-        })
-        .await
-        .expect("connected within 60 s");
-    }
 }
 
 fn request(
@@ -474,21 +406,10 @@ async fn up_70_73_74_port_forward() {
     init_logging();
     let dir = tempfile::tempdir().unwrap();
     let (path, context, _) = two_context_kubeconfig(dir.path(), None);
-    let admin = client(&path).await;
-    let namespace = unique_name("pf-test");
     let core = Core::start(path, dir.path().join("config"), Default::default());
-    // Run the checks on their own task so the namespace is deleted even when one fails.
-    let result = tokio::spawn({
-        let namespace = namespace.clone();
-        let admin = admin.clone();
-        async move {
-            create_fixtures(&admin, &namespace).await;
-            forwards(&core, &admin, &context, &namespace).await
-        }
+    in_namespace("pf-test", move |admin, namespace| async move {
+        create_fixtures(&admin, &namespace).await;
+        forwards(&core, &admin, &context, &namespace).await
     })
     .await;
-    delete_namespace(&admin, &namespace).await;
-    if let Err(e) = result {
-        std::panic::resume_unwind(e.into_panic());
-    }
 }

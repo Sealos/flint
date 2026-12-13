@@ -54,6 +54,12 @@ pub enum StatusHealth {
     Unrecognized,
 }
 
+/// A `ready/total` count as a Ready column prints it (`1/2`), or `None` for other text.
+pub fn ready_count(text: &str) -> Option<(u32, u32)> {
+    let (ready, total) = text.trim().split_once('/')?;
+    Some((ready.parse().ok()?, total.parse().ok()?))
+}
+
 /// A compound status such as `Ready,SchedulingDisabled` takes its worst component.
 pub fn status_health(text: &str) -> StatusHealth {
     text.split(',')
@@ -83,7 +89,7 @@ fn single_status_health(part: &str) -> StatusHealth {
         | "Released" | "SchedulingDisabled" | "SchedulingGated" | "Unknown" => {
             StatusHealth::Waiting
         }
-        "Completed" | "Succeeded" => StatusHealth::Finished,
+        "Completed" | "Succeeded" | "Complete" => StatusHealth::Finished,
         "Running" | "Ready" | "Active" | "Bound" | "Available" | "True" | "Healthy" => {
             StatusHealth::Healthy
         }
