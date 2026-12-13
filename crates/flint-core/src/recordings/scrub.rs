@@ -78,7 +78,7 @@ impl RunState {
             Some(Block::Cookies) => {
                 let line = text.trim();
                 if line.starts_with(']') {
-                    return scrub(text);
+                    return self.outside_block(text);
                 }
                 if !(line.ends_with(']') || line.ends_with("],")) {
                     self.block = Some(Block::Cookies);
@@ -89,7 +89,12 @@ impl RunState {
                 self.block = Some(Block::Value);
                 text.to_owned()
             }
-            Some(Block::Value) => VALUE_MARKER.to_owned(),
+            Some(Block::Value) => {
+                // Scan the value line so an unclosed multi-line PEM block or cookie array on the
+                // value line still enters its block state instead of leaking subsequent body lines.
+                let _ = self.outside_block(text);
+                VALUE_MARKER.to_owned()
+            }
         }
     }
 
@@ -417,5 +422,37 @@ mod tests {
         let s = source();
         assert_eq!(pass(&s, &"x".repeat(MAX + 1)), None);
         assert_eq!(pass(&s, "plain"), None);
+    }
+
+    #[test]
+    fn a_pem_block_after_a_credential_key_never_leaks_its_body() {
+        let s = source();
+        assert_eq!(pass(&s, "private_key:").as_deref(), Some("private_key:"));
+        assert_eq!(
+            pass(&s, "-----BEGIN RSA PRIVATE KEY-----").as_deref(),
+            Some(VALUE_MARKER)
+        );
+        assert_eq!(
+            pass(&s, "MIIEpAIBAAKCAQEAsecretbase64body").as_deref(),
+            Some(PEM_MARKER)
+        );
+        assert_eq!(
+            pass(&s, "-----END RSA PRIVATE KEY-----").as_deref(),
+            Some(PEM_MARKER)
+        );
+        assert_eq!(pass(&s, "after").as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn a_credential_key_on_the_closing_cookie_bracket_redacts_the_next_line() {
+        let s = source();
+        assert_eq!(pass(&s, r#""Cookie": ["#).as_deref(), Some(r#""Cookie": ["#));
+        assert_eq!(pass(&s, r#"  "session=abc""#).as_deref(), Some(COOKIE_MARKER));
+        assert_eq!(pass(&s, r#"], "token":"#).as_deref(), Some(r#"], "token":"#));
+        assert_eq!(
+            pass(&s, "super-secret-value").as_deref(),
+            Some(VALUE_MARKER)
+        );
+        assert_eq!(pass(&s, "after").as_deref(), Some("after"));
     }
 }

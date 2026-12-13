@@ -62,8 +62,8 @@ use super::workspace::forwards::{self, AlertSwitch};
 use super::{menu_fit, pending_threshold, registry};
 use crate::notifications::investigate_prompt::{InvestigatePrompt, event_prompt};
 use crate::notifications::{
-    ACCEPTED_TEXT, DeliveryError, Notification, NotificationSender, clean, distinct_labels,
-    platform_sender,
+    ACCEPTED_TEXT, DeliveryError, Notification, NotificationSender, RECORDING_TAG_PREFIX, clean,
+    distinct_labels, platform_sender,
 };
 
 /// How many past alerts the app keeps to open from, at most [`MAX_PER_CLUSTER`] of one cluster.
@@ -1259,6 +1259,9 @@ pub struct AlertCenter {
     awaiting_permission: bool,
     /// What arose meanwhile, oldest first and at most [`MAX_HELD`].
     held: VecDeque<Notification>,
+    /// The number of the newest automatic recording start announced, or seen before this center
+    /// was made ([`ClustersModel::auto_recordings`]).
+    announced: u64,
     note: Option<&'static str>,
     /// Where the inbox is saved. `None` keeps it for this run only.
     history: Option<IncidentStore>,
@@ -1450,7 +1453,9 @@ impl AlertCenter {
                 cx.notify();
             }
             this.sync_enabled(cx);
+            this.announce_recordings(cx);
         });
+        let announced = (model.read(cx).auto_recordings.back()).map_or(0, |(number, _)| *number);
         let mut updates = model.read(cx).core().telemetry_updates();
         let on_change = cx.spawn(async move |this, cx| {
             while updates.changed().await {
@@ -1491,6 +1496,7 @@ impl AlertCenter {
             session: Arc::new(AtomicU64::new(0)),
             awaiting_permission: false,
             held: VecDeque::new(),
+            announced,
             note: None,
             history,
             saved,
@@ -1710,6 +1716,46 @@ impl AlertCenter {
             }
             self.delivery = Some(Delivery::AwaitingPermission);
             cx.notify();
+            return;
+        }
+        self.submit(notifications, cx);
+    }
+
+    /// Announces each recording started by itself on trouble since the last call, once, as an
+    /// alert is sent: only while alerts are on for its cluster, and held while the OS is asked
+    /// for permission. With alerts off for its cluster nothing is sent, as for a muted alert;
+    /// the recording itself is kept and listed in Recordings, which is its record.
+    fn announce_recordings(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let fresh: Vec<_> = (model.auto_recordings.iter())
+            .filter(|(number, _)| *number > self.announced)
+            .collect();
+        let Some((newest, _)) = fresh.last() else {
+            return;
+        };
+        self.announced = *newest;
+        let names = model.names();
+        let watching = model.any_kept_watching();
+        let notifications: Vec<Notification> = fresh
+            .iter()
+            .filter_map(|(_, started)| {
+                let summary = (model.clusters.iter()).find(|c| c.info.name == started.cluster)?;
+                let server = summary.info.server.as_deref();
+                let on = model
+                    .settings
+                    .alerts_on_while(&started.cluster, server, watching);
+                (on && self.enabled).then(|| {
+                    Notification::recording_started(started, &names.with_real(&started.cluster))
+                })
+            })
+            .collect();
+        if notifications.is_empty() {
+            return;
+        }
+        if self.awaiting_permission {
+            for notification in notifications {
+                self.hold(notification);
+            }
             return;
         }
         self.submit(notifications, cx);
@@ -2467,11 +2513,52 @@ pub(in crate::ui) fn install_full(
         // forward (a new window has none). Only when no window holding a workspace came up
         // does `alert_switch` refuse it with `NO_WINDOW` (#1099).
         super::background::show_window(cx);
+        // A recording started on trouble: its notification opens that recording, not an alert.
+        // Never silently: what keeps it from opening is said as an alert that can't open is.
+        if let Some(id) = response.tag.strip_prefix(RECORDING_TAG_PREFIX) {
+            // Straight to the workspace, so no wait for the window to become active.
+            let opened = id
+                .parse::<i64>()
+                .map_err(|_| RECORDING_NOT_NAMED)
+                .and_then(|id| open_recording(flint_core::recordings::RecordingId(id), cx));
+            if let Err(why) = opened {
+                center.update(cx, |center, cx| center.refuse(why.to_owned(), cx));
+            }
+            return;
+        }
         if response.tag != super::background::NOTICE_TAG {
             center.update(cx, |center, cx| center.open(&response.tag, cx));
         }
     });
 }
+
+/// Opens recording `id` on the Recordings screen of the first window holding a workspace. Sent to
+/// the workspace itself, not as an action: the window may not be active yet, having just been
+/// brought up, and focus may be in a dialog such as Settings, where no Recordings action is
+/// bound. A dialog left open stays open over it. With no such window, says why.
+fn open_recording(
+    id: flint_core::recordings::RecordingId,
+    cx: &mut App,
+) -> Result<(), &'static str> {
+    for handle in cx.windows() {
+        let opened = handle.update(cx, |_, window, cx| {
+            let workspace = super::closing::workspace(window, cx)?;
+            workspace.update(cx, |ws, cx| ws.show_recordings(Some(id), window, cx));
+            Some(())
+        });
+        if matches!(opened, Ok(Some(()))) {
+            return Ok(());
+        }
+    }
+    Err(RECORDING_NO_WINDOW)
+}
+
+/// Why a "Recording started" notification opened nothing: no window could show it.
+pub(in crate::ui) const RECORDING_NO_WINDOW: &str = "The recording was not opened: no Flint \
+    window was open to show it. It is listed under Recordings.";
+/// Why a "Recording started" notification opened nothing: it named no recording.
+pub(in crate::ui) const RECORDING_NOT_NAMED: &str = "The recording was not opened: the \
+    notification did not name one. It is listed under Recordings.";
 
 /// The inbox entry of `alert`'s cluster: the context while it still holds the identity that raised
 /// the alert, checked as Open checks it, else that identity apart.

@@ -6,9 +6,9 @@
   --border: #e3e3e1;
   --text: #1c1c1e;
   --muted: #6b6b70;
-  --accent: #ea580c;
+  --accent: #c2410c;
   --accent-ink: #c2410c;
-  --accent-text: #1c1c1e;
+  --accent-text: #ffffff;
   --accent-soft: #fff1e6;
   --ok: #166534;
   --warn: #a16207;
@@ -194,7 +194,7 @@ h3 { margin: 0 0 6px; font-size: 16px; }
 .card { background: var(--surface); padding: 22px; }
 .card p { margin: 0; color: var(--muted); font-size: 15px; }
 .grid-2 { grid-template-columns: repeat(2, 1fr); }
-.shots { margin-bottom: 24px; }
+.shots { margin: 24px 0; }
 .card img {
   display: block;
   width: 100%;
@@ -258,7 +258,7 @@ h3 { margin: 0 0 6px; font-size: 16px; }
   .hero { padding-top: 48px; }
   .grid { grid-template-columns: 1fr; }
   .win-body { grid-template-columns: 1fr; }
-  .win-main { overflow: hidden; }
+  .win-main { overflow-x: auto; }
   .code { font-size: 12px; }
   .win-sidebar { display: none; }
   .section { padding-top: 64px; }

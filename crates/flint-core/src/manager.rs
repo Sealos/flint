@@ -509,6 +509,15 @@ enum Internal {
         pin: ContextPin,
         reply: oneshot::Sender<Result<Client, LogError>>,
     },
+    /// Time for a pass of automatic recording ([`ClusterManager::sync_auto_recordings`]).
+    AutoRecordTick,
+    /// An automatic recording's start answered.
+    AutoRecordingStarted {
+        cluster: ClusterId,
+        trouble: crate::recordings::trigger::Trouble,
+        token: u64,
+        result: Result<(crate::recordings::RecordingId, bool), String>,
+    },
     /// A recording's client ([`ClusterManager::recording_client`]).
     RecordingClient {
         cluster: ClusterId,
@@ -738,6 +747,7 @@ impl ClusterManager {
         self.sync_keep_watching();
         self.sync_saved_sign_ins().await;
         let mut sign_in_waits = self.kept_grants().runs().queue().sign_in_waits();
+        self.start_auto_ticker();
         loop {
             tokio::select! {
                 Ok(()) = sign_in_waits.changed() => {
@@ -760,6 +770,7 @@ impl ClusterManager {
             self.sync_namespace_requests();
             self.sync_namespace_problems();
             self.sync_proxy_report();
+            self.sync_auto_ticker();
         }
     }
 
@@ -2221,6 +2232,13 @@ impl ClusterManager {
             } => {
                 let _ = reply.send(self.recording_client(&cluster, &pin));
             }
+            Internal::AutoRecordTick => self.sync_auto_recordings(),
+            Internal::AutoRecordingStarted {
+                cluster,
+                trouble,
+                token,
+                result,
+            } => self.auto_recording_started(cluster, trouble, token, result),
             Internal::CrdsChanged {
                 cluster,
                 generation,

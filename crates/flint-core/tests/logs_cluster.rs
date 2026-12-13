@@ -4,67 +4,24 @@
 //! namespace prefixed `logs-test-`, and delete it again (also when the test fails).
 
 use std::collections::BTreeSet;
-use std::future::Future;
-use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
-use flint_core::handle::{Command, ConnectionState, Event};
+use flint_core::handle::Event;
 use flint_core::{
-    Freshness, LogOptions, LogSearch, LogSession, LogSnapshot, LogState, LogSubject, LogTarget,
-    PodSet, SearchQuery, Settings, Severity, WorkloadKind, WorkloadPod, WorkloadTarget,
+    Freshness, LogOptions, LogSearch, LogSnapshot, LogState, LogSubject, LogTarget, PodSet,
+    SearchQuery, Settings, Severity, WorkloadKind, WorkloadPod, WorkloadTarget,
 };
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::{Namespace, Pod};
-use kube::Client;
+use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams};
 use serde_json::json;
 
 mod support;
 
 use support::{
-    Core, client, init_logging, name_of, test_kubeconfig, two_context_kubeconfig, unique_name,
+    create_pod, in_namespace, name_of, start, test_kubeconfig, two_context_kubeconfig, unique_name,
+    until, wait_pod,
 };
-
-fn start(kubeconfig: PathBuf, settings: Settings) -> (tempfile::TempDir, Core) {
-    init_logging();
-    let dir = tempfile::tempdir().unwrap();
-    let core = Core::start(kubeconfig, dir.path().join("config"), settings);
-    (dir, core)
-}
-
-impl Core {
-    async fn activate(&self, name: &str) {
-        self.handle.send(Command::Activate(name.to_owned()));
-        self.wait_for(60, |e| match e {
-            Event::ConnectionChanged {
-                cluster,
-                state: ConnectionState::Connected(_),
-            } if cluster == name => Some(()),
-            _ => None,
-        })
-        .await;
-    }
-}
-
-/// The first snapshot of `session` for which `pred` holds.
-async fn until(
-    session: &mut LogSession,
-    secs: u64,
-    pred: impl Fn(&LogSnapshot) -> bool,
-) -> Arc<LogSnapshot> {
-    tokio::time::timeout(Duration::from_secs(secs), async {
-        loop {
-            let snapshot = session.latest();
-            if pred(&snapshot) {
-                return snapshot;
-            }
-            assert!(session.changed().await, "core running");
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("log condition not reached: {:?}", session.peek().state))
-}
 
 // Tests `support::unique_name`, here so it runs once rather than in every binary using support.
 #[test]
@@ -83,53 +40,6 @@ fn namespace_names_are_unique_and_valid() {
         let longest = name_of(prefix, u64::MAX, u32::MAX, u32::MAX);
         assert!(longest.len() <= 63, "{longest}");
     }
-}
-
-/// Runs `body` in a fresh namespace and deletes the namespace afterwards, also when it panics.
-async fn in_namespace<F, Fut>(body: F)
-where
-    F: FnOnce(Client, String) -> Fut,
-    Fut: Future<Output = ()> + Send + 'static,
-{
-    let kube = client(&test_kubeconfig()).await;
-    let ns = unique_name("logs-test");
-    let namespaces: Api<Namespace> = Api::all(kube.clone());
-    namespaces
-        .create(
-            &PostParams::default(),
-            &serde_json::from_value(json!({"metadata": {"name": ns}})).unwrap(),
-        )
-        .await
-        .unwrap();
-    let result = tokio::spawn(body(kube.clone(), ns.clone())).await;
-    let _ = namespaces.delete(&ns, &DeleteParams::default()).await;
-    if let Err(e) = result {
-        std::panic::resume_unwind(e.into_panic());
-    }
-}
-
-async fn create_pod(kube: &Client, ns: &str, pod: serde_json::Value) -> Api<Pod> {
-    let pods: Api<Pod> = Api::namespaced(kube.clone(), ns);
-    pods.create(
-        &PostParams::default(),
-        &serde_json::from_value(pod).unwrap(),
-    )
-    .await
-    .unwrap();
-    pods
-}
-
-async fn wait_pod(pods: &Api<Pod>, name: &str, pred: impl Fn(&Pod) -> bool) {
-    tokio::time::timeout(Duration::from_secs(180), async {
-        loop {
-            if pods.get_opt(name).await.unwrap().is_some_and(|p| pred(&p)) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("pod {name} never got ready"));
 }
 
 fn running(pod: &Pod) -> bool {
@@ -159,7 +69,7 @@ done"#;
 async fn follows_a_chatty_pod_within_the_buffer_and_across_cluster_switches() {
     let kc_dir = tempfile::tempdir().unwrap();
     let (path, first, second) = two_context_kubeconfig(kc_dir.path(), None);
-    in_namespace(move |kube, ns| async move {
+    in_namespace("logs-test", move |kube, ns| async move {
         let pods = create_pod(
             &kube,
             &ns,
@@ -178,7 +88,7 @@ async fn follows_a_chatty_pod_within_the_buffer_and_across_cluster_switches() {
         let (_dir, core) = start(path, settings);
         core.wait_for(10, |e| matches!(e, Event::ClustersChanged(_)).then_some(()))
             .await;
-        core.activate(&first).await;
+        core.connect(&first).await;
 
         let target = LogTarget {
             namespace: ns.clone(),
@@ -219,7 +129,7 @@ async fn follows_a_chatty_pod_within_the_buffer_and_across_cluster_switches() {
         assert!(before >= 1);
 
         // Another cluster becomes active; the session keeps streaming.
-        core.activate(&second).await;
+        core.connect(&second).await;
         let end = snapshot.lines.end_id();
         let later = until(&mut session, 30, |s| s.lines.end_id() >= end + 40).await;
         assert_eq!(later.state, LogState::Streaming);
@@ -248,7 +158,7 @@ async fn follows_a_chatty_pod_within_the_buffer_and_across_cluster_switches() {
 #[ignore = "needs the dev cluster: set FLINT_TEST_KUBECONFIG and pass --include-ignored"]
 async fn picks_a_container_and_reads_the_previous_instance() {
     let path = test_kubeconfig();
-    in_namespace(move |kube, ns| async move {
+    in_namespace("logs-test", move |kube, ns| async move {
         let pods = create_pod(
             &kube,
             &ns,
@@ -274,13 +184,8 @@ async fn picks_a_container_and_reads_the_previous_instance() {
         .await;
 
         let (_dir, core) = start(path, Settings::default());
-        let name = core
-            .wait_for(10, |e| match e {
-                Event::ClustersChanged(s) => Some(s.clusters[0].info.name.clone()),
-                _ => None,
-            })
-            .await;
-        core.activate(&name).await;
+        let name = core.first_cluster().await;
+        core.connect(&name).await;
         let target = |container: Option<&str>| LogTarget {
             namespace: ns.clone(),
             pod: "twins".into(),
@@ -348,7 +253,7 @@ fn pods_with_lines(snapshot: &LogSnapshot) -> BTreeSet<String> {
 #[ignore = "needs the dev cluster: set FLINT_TEST_KUBECONFIG and pass --include-ignored"]
 async fn follows_a_deployments_pods_as_they_scale_and_get_replaced() {
     let path = test_kubeconfig();
-    in_namespace(move |kube, ns| async move {
+    in_namespace("logs-test", move |kube, ns| async move {
         let deployments: Api<Deployment> = Api::namespaced(kube.clone(), &ns);
         // Each pod prints its own name, so the lines tell the pods apart by content too.
         let printer =
@@ -376,13 +281,8 @@ async fn follows_a_deployments_pods_as_they_scale_and_get_replaced() {
             .unwrap();
 
         let (_dir, core) = start(path, Settings::default());
-        let name = core
-            .wait_for(10, |e| match e {
-                Event::ClustersChanged(s) => Some(s.clusters[0].info.name.clone()),
-                _ => None,
-            })
-            .await;
-        core.activate(&name).await;
+        let name = core.first_cluster().await;
+        core.connect(&name).await;
         let target = WorkloadTarget {
             namespace: ns.clone(),
             pods: PodSet::Workload {

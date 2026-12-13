@@ -2,21 +2,15 @@
 //! and `FLINT_TEST_KUBECONFIG` pointing at the throwaway dev cluster (see `scripts/dev-cluster.sh`).
 //! They use that file alone and never read `KUBECONFIG` or `~/.kube/config`.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use flint_core::handle::{Command, ConnectionState, CoreConfig, CoreHandle, Event};
 use flint_core::{cluster, kubeconfig, read};
 
-/// The dev cluster's kubeconfig. Panics when unset: these tests only run when asked for.
-fn test_kubeconfig() -> PathBuf {
-    match std::env::var_os("FLINT_TEST_KUBECONFIG") {
-        Some(p) if !p.is_empty() => PathBuf::from(p),
-        _ => panic!(
-            "FLINT_TEST_KUBECONFIG must point at the dev cluster's kubeconfig (scripts/dev-cluster.sh)"
-        ),
-    }
-}
+#[allow(dead_code, reason = "uses only a few of the shared helpers")]
+mod support;
+
+use support::{create_namespace, test_kubeconfig};
 
 // covers UP-03, UP-91
 #[tokio::test]
@@ -199,7 +193,7 @@ async fn the_read_only_client_holds_against_a_real_server() {
     use k8s_openapi::api::core::v1::Namespace;
     use k8s_openapi::api::rbac::v1::ClusterRole;
     use kube::Api;
-    use kube::api::{DeleteParams, ObjectMeta, PostParams};
+    use kube::api::DeleteParams;
 
     let loaded = kubeconfig::load(&[test_kubeconfig()]);
     let context = loaded.contexts.first().expect("a context").name.clone();
@@ -214,19 +208,7 @@ async fn the_read_only_client_holds_against_a_real_server() {
     let role = format!("flint-read-only;{suffix}");
     let namespaces: Api<Namespace> = Api::all(admin.clone());
     let roles: Api<ClusterRole> = Api::all(admin.clone());
-    namespaces
-        .create(
-            &PostParams::default(),
-            &Namespace {
-                metadata: ObjectMeta {
-                    name: Some(namespace.clone()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    create_namespace(&admin, &namespace).await;
 
     // Nothing here panics, so the fixtures are always removed.
     let mut failures = match probe_read_only(&reader, &admin, &namespace, &role).await {
