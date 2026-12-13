@@ -111,3 +111,30 @@ async fn a_feed_nobody_reads_sends_no_side_polls_until_a_reader_comes() {
     // `telemetry/side.rs` tests it with a short one.
     drop((dashboard, usage));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overview_of_a_replaced_slot_reads_no_counts() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    until_checked(&core).await;
+    // The slot the feed was started for, which is the cluster's current one.
+    let generation = core.handle.telemetry(CONTEXT).expect("feed").generation;
+
+    // An overview opened on a slot the context no longer has, as after a re-point that the
+    // overview's registration raced, is refused, and asks for nothing.
+    let stale = core.handle.open_overview_on(CONTEXT, generation + 1);
+    stale.registered().await;
+    tokio::time::sleep(QUIET).await;
+    assert!(stale.telemetry().is_none(), "refused");
+    assert_eq!(side_polls(&server)[..2], [0, 0], "no events or claims read");
+
+    // The current slot's overview reads them at once.
+    let current = core.handle.open_overview_on(CONTEXT, generation);
+    current.registered().await;
+    server
+        .wait_for_request(WAIT, is_warning_list)
+        .await
+        .unwrap();
+    server.wait_for_request(WAIT, is_claim_list).await.unwrap();
+    drop((stale, current));
+}

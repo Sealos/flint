@@ -42,23 +42,11 @@ impl Workspace {
     /// Replace the subscription when admission or settings change. Its first notification
     /// reads the current feeds, even if the change comes between metrics polls.
     pub(in crate::ui::workspace) fn refresh_set_usage(&mut self, cx: &mut Context<Self>) {
-        let core = self.model.read(cx).core().clone();
-        let Some(run) = &mut self.sets.running else {
-            return;
-        };
-        let subject = UsageSubject::of(&run.kind);
-        match subject.as_ref().and_then(UsageSubject::need) {
-            Some(need) => run.usage.interests.hold(
-                &core,
-                need,
-                run.members.iter().map(|member| member.context()),
-            ),
-            None => run.usage.interests.clear(),
-        }
-        let Some(subject) = subject else {
-            return;
-        };
+        self.hold_set_usage(cx);
         let Some(run) = &self.sets.running else {
+            return;
+        };
+        let Some(subject) = UsageSubject::of(&run.kind) else {
             return;
         };
         let gates: Gates = run
@@ -83,6 +71,9 @@ impl Workspace {
         let followed = gates.clone();
         let follow = cx.spawn(async move |this, cx| {
             while updates.changed().await {
+                if this.update(cx, |ws, cx| ws.hold_set_usage(cx)).is_err() {
+                    break;
+                }
                 let Ok(Some((feeds, previous))) = this.read_with(cx, |ws, cx| {
                     let run = ws.sets.running.as_ref()?;
                     if !Arc::ptr_eq(&followed, &run.usage.gates) {
@@ -144,6 +135,44 @@ impl Workspace {
         }
         run.usage.gates = gates;
         run.usage.follow = follow;
+    }
+
+    /// Has pod usage polled for exactly the members the open list shows it for: none while a
+    /// screen covers the list or the kind shows no pod usage, and never for a member whose row
+    /// may not be read, such as one whose context now points elsewhere.
+    pub(in crate::ui::workspace) fn hold_set_usage(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = &self.sets.running else {
+            return;
+        };
+        let covered = run.dashboard.is_some() || run.external_secrets.is_some();
+        let need = UsageSubject::of(&run.kind)
+            .as_ref()
+            .and_then(UsageSubject::need)
+            .filter(|_| !covered);
+        let readable: Vec<String> = match need {
+            Some(_) => run
+                .members
+                .iter()
+                .filter(|member| {
+                    // The admitted endpoint's feed only: a context that now points elsewhere
+                    // has none.
+                    self.set_row_refusal(member.context(), cx).is_none()
+                        && self.admitted_feed(member, true, cx).is_some()
+                })
+                .map(|member| member.context().to_owned())
+                .collect(),
+            None => Vec::new(),
+        };
+        let core = self.model.read(cx).core().clone();
+        let run = self.sets.running.as_mut().expect("open set");
+        match need {
+            Some(need) => {
+                run.usage
+                    .interests
+                    .hold(&core, need, readable.iter().map(String::as_str));
+            }
+            None => run.usage.interests.clear(),
+        }
     }
 
     fn set_usage_sources(

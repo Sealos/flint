@@ -193,6 +193,7 @@ impl Workspace {
             run.dashboard = None;
             run.external_secrets = Some(view);
         }
+        self.hold_set_usage(cx);
         window.focus(&focus, cx);
         release_unfocused_input(window, cx);
         self.nav.update(cx, |nav, cx| {

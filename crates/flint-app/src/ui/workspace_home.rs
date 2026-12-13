@@ -333,11 +333,6 @@ impl Workspace {
         let watched = self.home_plan(cx).watched;
         let seen = Timestamp::now();
         let model = self.model.read(cx);
-        self.home.counts.hold(
-            model.core(),
-            SideNeed::EventsAndClaims,
-            watched.iter().map(|(cluster, _)| cluster.as_str()),
-        );
         for (cluster, _) in &watched {
             if model
                 .core()
@@ -348,6 +343,17 @@ impl Workspace {
             }
         }
         let reads = self.home_reads(&watched, cx);
+        // Only a card that may show its counts asks for them: a paused, moved or unconfirmed
+        // cluster's card reads nothing, and so has nothing polled for it.
+        let core = self.model.read(cx).core().clone();
+        self.home.counts.hold(
+            &core,
+            SideNeed::EventsAndClaims,
+            reads
+                .iter()
+                .filter(|read| read.read.blocked.is_none() && read.read.telemetry.is_some())
+                .map(|read| read.read.cluster.as_str()),
+        );
         self.home.reading = true;
         self.home.dirty = false;
         self.home.current = true;
