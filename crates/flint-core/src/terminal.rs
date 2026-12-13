@@ -11,8 +11,8 @@
 //! The history above the screen is capped twice: at [`SCROLLBACK_LINES`] (10,000) lines, and at
 //! [`SCROLLBACK_BYTES`] (32 MiB) of cells. A line's cost grows with the width, so a terminal wider
 //! than about 139 columns keeps fewer lines (about 5,600 at 250 columns). Resizing applies the
-//! limit of the new width (after wrapped lines have joined, when widening), and lines dropped by
-//! it do not come back. Resized rows are rebuilt to their width, behind the alternate screen too.
+//! limit of the new width to the rewrapped lines, and lines dropped by it do not come back.
+//! Resized row buffers are shrunk to their width, behind the alternate screen too.
 //! The budget counts the cells in use, so the memory held can be somewhat more: some cells
 //! allocate besides (combining marks, hyperlinks), and the grid may keep up to 1,000 spare rows.
 //!
@@ -55,16 +55,39 @@ fn config(cols: u16) -> Config {
     }
 }
 
-/// Rebuilds every row of `grid` to its width: a resize grows a row's buffer by doubling it and
-/// keeps it whole when narrowing, which could hold twice the scrollback budget.
+/// Discard whole logical lines that are certain to fall outside the widened grid. Each hard
+/// line ending below the cut needs at least one output row, however many soft wraps join.
+/// Allow for the new viewport and the one bottom row reflow can remove to position the cursor.
+fn trim_before_widening(grid: &mut Grid<GridCell>, new_limit: usize) {
+    let keep = new_limit + grid.screen_lines() + 1;
+    let history = grid.history_size();
+    if history <= keep {
+        return;
+    }
+
+    let last = grid.last_column();
+    let cut = (1..=history)
+        .filter(|&depth| {
+            !grid[Line(-(depth as i32))][last]
+                .flags
+                .contains(CellFlags::WRAPLINE)
+        })
+        .nth(keep);
+    if let Some(depth) = cut {
+        grid.update_history(depth - 1);
+    }
+}
+
+/// Reclaim excess row capacity from growth and narrowing without copying exact-fit buffers.
 fn compact(grid: &mut Grid<GridCell>) {
-    // The spare rows, which cannot be reached to rebuild them.
     grid.truncate();
     for line in -(grid.history_size() as i32)..grid.screen_lines() as i32 {
         let row = &mut grid[Line(line)];
-        let cells = row[..].to_vec();
-        let occupied = cells.len();
-        *row = Row::from_vec(cells, occupied);
+        let width = row.len();
+        // Splitting at the end returns the original Vec and leaves an empty tail in the row.
+        let mut cells = row.front_split_off(width);
+        cells.shrink_to_fit();
+        *row = Row::from_vec(cells, width);
     }
 }
 
@@ -556,19 +579,26 @@ impl TerminalModel {
         let size = size.normalized();
         if size != self.size {
             let (old, new) = (history_limit(self.size.cols), history_limit(size.cols));
-            let width_changed = size.cols != self.size.cols;
+            let previous = self.size;
             self.size = size;
-            // A narrower grid needs the room before it is rewrapped, for the lines that adds. A
-            // wider one joins lines first, so only what still does not fit is dropped.
+            // Narrowing may add lines, so give the rewrap its new allowance up front.
             if new > old {
                 self.apply_history_limit();
+            } else if new < old {
+                // The grid resizes height first. Let rows move between screen and history at the
+                // old width before deciding which logical lines the wider grid can retain.
+                if size.rows != previous.rows {
+                    self.term
+                        .resize(TerminalSize::new(previous.cols, size.rows));
+                }
+                self.with_primary_grid(|grid| trim_before_widening(grid, new));
             }
             self.term.resize(size);
             if new < old {
                 self.apply_history_limit();
             }
-            if width_changed {
-                self.compact_history();
+            if size.cols != previous.cols {
+                self.with_primary_grid(compact);
             }
         }
     }
@@ -585,18 +615,18 @@ impl TerminalModel {
             .clear();
     }
 
-    /// [`compact`]s the primary screen, which holds the history.
-    fn compact_history(&mut self) {
+    /// Access the primary grid, which holds the history even while a program uses the alternate.
+    fn with_primary_grid(&mut self, f: impl FnOnce(&mut Grid<GridCell>)) {
         if !self.term.mode().contains(TermMode::ALT_SCREEN) {
-            compact(self.term.grid_mut());
+            f(self.term.grid_mut());
             return;
         }
         // The terminal hands out the primary screen only by switching to it, and switching back
         // clears the alternate one, which is therefore put back whole. It also saves the primary
         // cursor, as entering the alternate screen did, now at its rewrapped position.
-        let alternate = self.term.grid().clone();
+        let alternate = std::mem::replace(self.term.grid_mut(), Grid::new(1, 1, 0));
         self.term.swap_alt();
-        compact(self.term.grid_mut());
+        f(self.term.grid_mut());
         self.term.swap_alt();
         *self.term.grid_mut() = alternate;
     }
@@ -795,6 +825,44 @@ mod tests {
         assert_eq!(term.snapshot().history_lines, SCROLLBACK_LINES);
     }
 
+    #[test]
+    fn a_full_history_of_short_lines_is_trimmed_before_rows_grow() {
+        let mut term = model(80, 24);
+        fill(&mut term);
+        let grid = term.term.grid_mut();
+        let limit = history_limit(500);
+        trim_before_widening(grid, limit);
+        assert!((limit..=limit + grid.screen_lines() + 1).contains(&grid.history_size()));
+        assert_eq!(grid.columns(), 80);
+    }
+
+    #[test]
+    fn widening_mixed_history_matches_rewrapping_before_trimming() {
+        let mut term = model(80, 24);
+        let wrapped = format!("{}界{}", "x".repeat(79), "y".repeat(500));
+        for i in 0..3_500 {
+            if i % 4 == 0 {
+                term.advance(wrapped.as_bytes());
+            }
+            term.advance(format!("{i}\r\n").as_bytes());
+        }
+        term.scroll(i32::MAX / 2);
+
+        let size = TerminalSize::new(500, 35);
+        let mut expected = term.term.grid().clone();
+        expected.resize(true, size.screen_lines(), size.columns());
+        expected.update_history(history_limit(size.cols));
+
+        term.resize(size);
+        let grid = term.term.grid();
+        assert_eq!(grid.history_size(), expected.history_size());
+        assert_eq!(grid.display_offset(), expected.display_offset());
+        assert_eq!(grid.cursor.point, expected.cursor.point);
+        for line in grid.topmost_line().0..=grid.bottommost_line().0 {
+            assert_eq!(grid[Line(line)], expected[Line(line)], "line {line}");
+        }
+    }
+
     // Lines that wrapped at the narrow width join at the wide one, and then fit its budget.
     #[test]
     fn widening_keeps_wrapped_output_that_still_fits() {
@@ -808,6 +876,21 @@ mod tests {
         assert!((1_900..=2_000).contains(&lines), "{lines}");
         term.scroll(i32::MAX / 2);
         assert_eq!(term.snapshot().row_text(0), format!("{:0>400}", 0));
+    }
+
+    #[test]
+    fn compact_keeps_exact_fit_buffers_and_releases_excess_capacity() {
+        let mut grid = Grid::<GridCell>::new(2, 80, 0);
+        let mut roomy = Vec::with_capacity(1_000);
+        roomy.resize_with(80, GridCell::default);
+        grid[Line(1)] = Row::from_vec(roomy, 0);
+        grid.resize(true, 2, 500);
+        let exact_fit = grid[Line(0)][..].as_ptr();
+
+        compact(&mut grid);
+
+        assert_eq!(grid[Line(0)][..].as_ptr(), exact_fit);
+        assert_eq!(grid[Line(1)].front_split_off(500).capacity(), 500);
     }
 
     #[test]
