@@ -532,10 +532,9 @@ impl RecordingsView {
             return;
         }
         opened.view = (next != span).then_some(next);
-        // A read of lines for a moment no longer shown is let go.
-        if opened.moment.is_some_and(|at| !next.contains(at)) {
-            opened.lines_task = None;
-        }
+        // Any in-flight line read is for the previous stretch; `read_timeline` reloads lines for
+        // `next`, so drop the stale task before it can overwrite them.
+        opened.lines_task = None;
         self.read_timeline(cx);
         cx.notify();
     }
@@ -1375,7 +1374,7 @@ impl Focusable for RecordingsView {
 }
 
 impl Render for RecordingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let body = match &self.opened {
             Some(opened) => self.render_timeline(opened, &theme, cx),
@@ -1387,12 +1386,16 @@ impl Render for RecordingsView {
         };
         let element = v_flex()
             .id("recordings-view")
+            .relative()
             .key_context(RECORDINGS_KEYS)
             .aria_label(TITLE)
             .track_focus(&self.focus)
             .size_full()
             .child(self.render_header(&theme))
             .child(body)
+            .when(self.focus.is_focused(window), |el| {
+                el.child(super::theme::pane_focus_ring(&theme))
+            })
             .test_support();
         Self::bind_actions(registry::OnView::new(element, cx)).into_element()
     }
