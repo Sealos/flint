@@ -2858,6 +2858,7 @@ impl Workspace {
         let keep_watching =
             h_flex()
                 .flex_none()
+                .gap_0p5()
                 .child(self.render_keep_watching(&name, None, cx).disabled(
                     !controls.keep_watching || self.model.read(cx).settings_error.is_some(),
                 ))
@@ -2866,6 +2867,11 @@ impl Workspace {
                 .when_some(
                     keep_watching::session_state(self.model.read(cx).keep_watching(&name)),
                     |el, state| {
+                        let tip = self
+                            .model
+                            .read(cx)
+                            .keep_watching(&name)
+                            .and_then(keep_watching::session_tip);
                         el.child(
                             div()
                                 .id("keep-watching-session-state")
@@ -2874,25 +2880,33 @@ impl Workspace {
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child(state)
+                                .when_some(tip, |el, tip| {
+                                    el.tooltip(move |window, cx| {
+                                        cap_width(Tooltip::new(tip)).build(window, cx)
+                                    })
+                                    .tooltip_show_delay(SHOW_DELAY)
+                                })
                                 .test_support(),
                         )
                     },
                 );
         let watch_mode = self.render_watch_mode(&name, two_rows, controls.watch_mode, cx);
         let access_mode = self.render_access_mode(cluster, two_rows, theme, cx);
+        let status = vec![
+            access_mode.into_any_element(),
+            namespaces.into_any_element(),
+            watch_mode.into_any_element(),
+        ]
+        .into_iter()
+        .chain(super::alert_center::render_button(cx).map(IntoElement::into_any_element))
+        .collect();
+        let actions = vec![keep_watching.into_any_element()];
         header_shell(
             header_breadcrumb(crumbs, self.detail.is_some(), theme),
             detail_alone,
             two_rows,
-            vec![
-                access_mode.into_any_element(),
-                namespaces.into_any_element(),
-                keep_watching.into_any_element(),
-                watch_mode.into_any_element(),
-            ]
-            .into_iter()
-            .chain(super::alert_center::render_button(cx).map(IntoElement::into_any_element))
-            .collect(),
+            status,
+            actions,
             theme,
         )
     }
@@ -2908,7 +2922,7 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let mut crumbs: Vec<(SharedString, String)> = vec![
-            (label.to_owned().into(), label.to_owned()),
+            (label.to_owned().into(), format!("Set: {label}")),
             (kind_label.to_owned().into(), kind_label.to_owned()),
         ];
         if let Some(detail) = &self.detail {
@@ -2929,7 +2943,7 @@ impl Workspace {
         );
         let keep_watching = Button::new("keep-watching")
             .xsmall()
-            .ghost()
+            .outline()
             .label(keep_watching::toggle_label(
                 KeepWatching::Off,
                 BackgroundSignIn::NotNeeded,
@@ -2947,19 +2961,18 @@ impl Workspace {
             })
             .disabled(!controls.watch_mode)
             .tooltip(per_cluster);
+        let status = vec![namespaces.into_any_element(), watch_mode.into_any_element()]
+            .into_iter()
+            .chain(super::alert_center::render_button(cx).map(IntoElement::into_any_element))
+            .collect();
+        let actions = vec![keep_watching.into_any_element()];
         header_shell(
             header_breadcrumb(crumbs, self.detail.is_some(), theme),
             // Back is the cluster view's: a set keeps its own panes.
             false,
             two_rows,
-            vec![
-                namespaces.into_any_element(),
-                keep_watching.into_any_element(),
-                watch_mode.into_any_element(),
-            ]
-            .into_iter()
-            .chain(super::alert_center::render_button(cx).map(IntoElement::into_any_element))
-            .collect(),
+            status,
+            actions,
             theme,
         )
     }
@@ -2977,7 +2990,7 @@ impl Workspace {
         let settings_ok = model.settings_error.is_none();
         Button::new(member_id("keep-watching", member))
             .xsmall()
-            .ghost()
+            .outline()
             .label(keep_watching::button_label(view))
             .tooltip(keep_watching::view_tip(view, true))
             .disabled(!settings_ok)
@@ -3000,7 +3013,7 @@ impl Workspace {
             .accessibility_label("Keep watching for this session only")
             .icon(IconName::ChevronDown)
             .xsmall()
-            .ghost()
+            .outline()
             .tooltip("Keep watching for this session only")
             .disabled(!enabled)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
@@ -3185,6 +3198,11 @@ impl Workspace {
         } else {
             "remembered per cluster"
         };
+        let tooltip_head = if label.starts_with("Namespace: ") {
+            format!("Namespace: {summary}")
+        } else {
+            summary.to_owned()
+        };
         Popover::new("namespace-filter")
             .anchor(Anchor::TopRight)
             .track_focus(&picker)
@@ -3214,7 +3232,7 @@ impl Workspace {
                     .accessibility_label(summary.to_owned())
                     .track_focus(&self.namespace_button_focus)
                     .tab_stop(false)
-                    .tooltip(format!("{summary}\nFilter by namespace ({kept})")),
+                    .tooltip(format!("{tooltip_head}\nFilter by namespace ({kept})")),
             )
             .content(move |_, window, cx| {
                 // Just opened: its controls have tab stops once this frame is drawn.
@@ -4559,15 +4577,55 @@ fn header_breadcrumb(crumbs: Vec<(SharedString, String)>, mono_last: bool, theme
     breadcrumb
 }
 
-/// The main header around `breadcrumb`: `controls` after it on the same row, or on a second row
-/// when the area is narrow. Every view passes its controls in the same order.
+/// The main header around `breadcrumb`: `status` chips and `actions` after it on the same row,
+/// or on a second row when the area is narrow. Status chips and actions form separate groups
+/// with a vertical separator between them.
 fn header_shell(
     breadcrumb: Div,
     detail_alone: bool,
     two_rows: bool,
-    controls: Vec<AnyElement>,
+    status: Vec<AnyElement>,
+    actions: Vec<AnyElement>,
     theme: &Theme,
 ) -> AnyElement {
+    let has_both = !status.is_empty() && !actions.is_empty();
+    let controls = h_flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .when(!status.is_empty(), |el| {
+            el.child(
+                h_flex()
+                    .id("header-status-group")
+                    .flex_none()
+                    .items_center()
+                    .gap_1p5()
+                    .children(status)
+                    .test_support(),
+            )
+        })
+        .when(has_both, |el| {
+            el.child(
+                div()
+                    .id("header-controls-separator")
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .bg(theme.border)
+                    .test_support(),
+            )
+        })
+        .when(!actions.is_empty(), |el| {
+            el.child(
+                h_flex()
+                    .id("header-actions-group")
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .children(actions)
+                    .test_support(),
+            )
+        });
     let first_row = super::theme::moves_window(h_flex())
         .h(px(HEADER_HEIGHT))
         .flex_none()
@@ -4608,7 +4666,7 @@ fn header_shell(
                     .px_3()
                     .gap_2()
                     .justify_end()
-                    .children(controls)
+                    .child(controls)
                     .test_support(),
             )
             .test_support()
@@ -4617,7 +4675,7 @@ fn header_shell(
         first_row
             .border_b_1()
             .border_color(theme.border)
-            .child(super::theme::keeps_press(h_flex().flex_none().gap_2()).children(controls))
+            .child(super::theme::keeps_press(controls))
             .into_any_element()
     }
 }
@@ -4715,11 +4773,17 @@ pub fn namespace_summary(filter: &[String]) -> String {
     }
 }
 
-/// [`namespace_button_text`] as drawn. Only a namespace's own name can be long; the limited
+/// [`namespace_button_text`] as drawn. A single namespace gets a `"Namespace: "` prefix so the
+/// chip always names what it shows; only a namespace's own name can be long, while the limited
 /// text must stay whole.
 fn namespace_label(filter: &[String], summary: &str) -> String {
     match filter {
-        [one] if one == summary => ellipsize(summary, NAMESPACE_LABEL_MAX_CHARS),
+        [one] if one == summary => {
+            format!(
+                "Namespace: {}",
+                ellipsize(summary, NAMESPACE_LABEL_MAX_CHARS)
+            )
+        }
         _ => summary.to_owned(),
     }
 }
@@ -5130,8 +5194,8 @@ mod tests {
     use super::{
         HANDLE_GUTTER, Layout, LockEntry, MIN_LIST_WIDTH, ServerMove, access_mode_short_text,
         control_name, copy_path_button_id, layout, lock_label, lock_menu, mode_name,
-        namespace_summary, no_contexts_text, repointed_text, watch_mode_label, window_strip_shown,
-        without_settings_path,
+        namespace_label, namespace_summary, no_contexts_text, repointed_text, watch_mode_label,
+        window_strip_shown, without_settings_path,
     };
     use flint_core::settings::{PaneWidths, TrustState};
     use flint_core::{Protection, WatchMode};
@@ -5463,6 +5527,25 @@ mod tests {
         assert_eq!(namespace_summary(&[]), "All namespaces");
         assert_eq!(namespace_summary(&["demo".into()]), "demo");
         assert_eq!(namespace_summary(&["a".into(), "b".into()]), "2 namespaces");
+    }
+
+    // #1231: a single namespace chip carries a "Namespace: " prefix so it is never a bare name.
+    #[test]
+    fn namespace_label_prefixes_a_single_namespace_and_keeps_other_forms() {
+        assert_eq!(namespace_label(&[], "All namespaces"), "All namespaces");
+        assert_eq!(namespace_label(&["demo".into()], "demo"), "Namespace: demo");
+        assert_eq!(
+            namespace_label(&["a".into(), "b".into()], "2 namespaces"),
+            "2 namespaces"
+        );
+        assert_eq!(
+            namespace_label(&["demo".into()], "0 of 1 namespace (limited)"),
+            "0 of 1 namespace (limited)"
+        );
+        let long = "a-very-long-namespace-name";
+        let drawn = namespace_label(&[long.into()], long);
+        assert!(drawn.starts_with("Namespace: "), "{drawn}");
+        assert!(drawn.ends_with('…'), "{drawn}");
     }
 
     // The button and the automation state both read this label; it names the mode as the
