@@ -11,6 +11,8 @@ fn off(sign_in: BackgroundSignIn) -> KeepWatchView {
         status: KeepWatching::Off,
         may_need_browser: false,
         waiting_turn: false,
+        connect_failure: None,
+        retry_at: None,
         sign_in,
         command: None,
         shown_sign_in: None,

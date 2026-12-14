@@ -34,6 +34,9 @@ use super::super::keep_watching;
 use super::super::registry::{self, OpenHome, SelectCluster};
 use super::Workspace;
 
+/// How often Home redraws while a card counts down to its connection's next try.
+const COUNTDOWN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[path = "workspace_home_problems.rs"]
 mod problem_open;
 
@@ -162,7 +165,28 @@ impl Workspace {
                 }
             }
         });
-        self.home._watch = vec![on_update, age_out];
+        // A card counting down to its connection's next try says so to the second.
+        let countdown = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(COUNTDOWN_INTERVAL).await;
+                let alive = this.update(cx, |ws, cx| {
+                    let counting = ws.home_shown(cx)
+                        && ws
+                            .model
+                            .read(cx)
+                            .keep_watching_views()
+                            .values()
+                            .any(|view| view.retry_at.is_some());
+                    if counting {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        self.home._watch = vec![on_update, age_out, countdown];
     }
 
     /// What the main area shows under the home screen, as far as it gives way to it: another
@@ -464,8 +488,14 @@ impl Workspace {
                     .cluster_summary(&cluster, cx)
                     .is_some_and(|c| matches!(c.state, flint_core::ConnectionState::Connected(_)));
                 let waiting_for = model.sign_in_waits_for(&cluster);
+                let unreachable =
+                    view.and_then(|view| home::unreachable_reason(view, std::time::Instant::now()));
                 WatchedCard {
-                    card: self.home_card(&cluster, status, cx),
+                    // With no feed to read, it has no values to show: why stands in their place.
+                    card: self
+                        .home_card(&cluster, status, cx)
+                        .filter(|_| unreachable.is_none()),
+                    unreachable,
                     shown: names.exact(&cluster),
                     cancel: waiting_for.is_some() && !connected,
                     waiting_for,
@@ -685,6 +715,12 @@ impl Workspace {
                     cluster: watched.cluster.clone(),
                     status: home::status_word(watched.status),
                     sign_in_wait: watched.waiting_for.clone(),
+                    note: watched.unreachable.clone(),
+                    dot: if home::dot_warns(watched.status, watched.unreachable.is_some()) {
+                        "warning"
+                    } else {
+                        "watching"
+                    },
                     cpu_level: watched
                         .card
                         .and_then(|c| c.card.cpu.as_ref())

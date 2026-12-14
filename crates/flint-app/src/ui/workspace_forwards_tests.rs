@@ -69,6 +69,8 @@ fn keep_alpha_watched(cx: &mut TestAppContext, t: &TestWorkspace) {
         refusal: None,
         may_need_browser: false,
         waiting_turn: false,
+        connect_failure: None,
+        retry_at: None,
         session: None,
         saved: true,
         route: None,
@@ -995,7 +997,8 @@ async fn leaving_a_set_asks_when_it_would_end_a_members_forward(cx: &mut TestApp
             .unwrap();
         let asked = shown_dialog(cx, &t).await;
         assert_eq!(asked.title, "Leave this unsaved set?");
-        t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+        t.dispatch(cx, "dialog::ConfirmAlternative", Value::Null)
+            .unwrap();
         cx.run_until_parked();
         let asked = shown_dialog(cx, &t).await;
         assert_eq!(asked.title, "Leave the cluster set?");
@@ -1423,6 +1426,8 @@ async fn the_saved_toggle_asks_while_the_session_choice_is_off(cx: &mut TestAppC
         refusal: None,
         may_need_browser: false,
         waiting_turn: false,
+        connect_failure: None,
+        retry_at: None,
         session: Some(false),
         saved: true,
         route: None,
@@ -1541,6 +1546,8 @@ fn alpha_signed_in(cx: &mut TestAppContext, t: &TestWorkspace, session: Option<b
         refusal: None,
         may_need_browser: false,
         waiting_turn: false,
+        connect_failure: None,
+        retry_at: None,
         session,
         saved: true,
         route: None,

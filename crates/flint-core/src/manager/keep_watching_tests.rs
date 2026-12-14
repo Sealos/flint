@@ -1953,3 +1953,124 @@ async fn a_kept_connection_waits_its_first_turn_until_it_starts() {
     assert!(manager.keep.feeds["other"].connecting.is_some());
     assert!(!manager.keep_watching_views()["other"].waiting_turn);
 }
+
+// A kept connection that fails for a reason time may fix shows why and when it is tried again,
+// stays watched, and says it no more once a feed is up.
+#[tokio::test]
+async fn a_failed_kept_connection_says_why_until_its_feed_is_up() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    watched_other(&mut manager).await;
+    manager.keep.feeds.remove("other");
+    sync(&mut manager);
+    let attempt = manager.keep.feeds["other"].attempt;
+    manager.kept_connected(
+        "other",
+        attempt,
+        Err(KeptConnectError {
+            sign_in: false,
+            reason: cluster::SafeErrorText::fixed("connection refused"),
+        }),
+    );
+    sync(&mut manager);
+    assert!(
+        !manager.keep.feeds.contains_key("other"),
+        "it waits to retry"
+    );
+    let view = &manager.keep_watching_views()["other"];
+    assert_eq!(view.status, KeepWatching::Watching);
+    assert_eq!(
+        view.connect_failure
+            .as_ref()
+            .map(cluster::SafeErrorText::as_str),
+        Some("connection refused")
+    );
+    assert!(view.retry_at.is_some_and(|at| at > Instant::now()));
+    assert!(!view.waiting_turn);
+
+    // Its retry is under way: the reason stays, with no time to wait.
+    manager.keep.retry_at.remove("other");
+    sync(&mut manager);
+    assert!(manager.keep.feeds.contains_key("other"));
+    let view = &manager.keep_watching_views()["other"];
+    assert!(view.connect_failure.is_some());
+    assert_eq!(view.retry_at, None);
+
+    land_kept(&mut manager, "other").await;
+    sync(&mut manager);
+    let view = &manager.keep_watching_views()["other"];
+    assert_eq!(view.connect_failure, None);
+    assert_eq!(view.retry_at, None);
+}
+
+// A failure says nothing of a definition changed since, such as a server fixed in the files: the
+// reason goes, and the cluster is tried again at once rather than after the wait.
+#[tokio::test]
+async fn a_changed_definition_drops_the_failure_and_tries_at_once() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    watched_other(&mut manager).await;
+    manager.keep.feeds.remove("other");
+    sync(&mut manager);
+    let attempt = manager.keep.feeds["other"].attempt;
+    manager.kept_connected(
+        "other",
+        attempt,
+        Err(KeptConnectError {
+            sign_in: false,
+            reason: cluster::SafeErrorText::fixed("connection refused"),
+        }),
+    );
+    sync(&mut manager);
+    assert!(
+        manager.keep_watching_views()["other"]
+            .connect_failure
+            .is_some()
+    );
+
+    let slot = manager
+        .clusters
+        .iter_mut()
+        .find(|slot| slot.info.name == "other")
+        .unwrap();
+    slot.fingerprint = slot.fingerprint.map(|print| print.wrapping_add(1));
+    sync(&mut manager);
+    let view = &manager.keep_watching_views()["other"];
+    assert_eq!(view.connect_failure, None);
+    assert_eq!(view.retry_at, None);
+    assert!(
+        manager.keep.feeds.contains_key("other"),
+        "tried again at once"
+    );
+}
+
+// A failure holds only while the cluster wants its kept connection: once its own slot serves it
+// (here, by selecting it), the reason and the wait after it go.
+#[tokio::test]
+async fn a_failure_goes_once_the_cluster_is_served_elsewhere() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    watched_other(&mut manager).await;
+    manager.keep.feeds.remove("other");
+    sync(&mut manager);
+    let attempt = manager.keep.feeds["other"].attempt;
+    manager.kept_connected(
+        "other",
+        attempt,
+        Err(KeptConnectError {
+            sign_in: false,
+            reason: cluster::SafeErrorText::fixed("connection refused"),
+        }),
+    );
+    sync(&mut manager);
+    assert!(manager.keep.failures.contains_key("other"));
+
+    manager.activate("other".to_owned());
+    sync(&mut manager);
+    assert!(!manager.keep.failures.contains_key("other"));
+    assert!(!manager.keep.retry_at.contains_key("other"));
+    assert_eq!(manager.keep_watching_views()["other"].connect_failure, None);
+}

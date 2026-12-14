@@ -1430,7 +1430,9 @@ impl CombinedResourceList {
             let usage_column = list_usage::is_usage(role);
             let values = usage_column.then(|| self.shown.usage_values(at)).flatten();
             let bar = values.and_then(|(v, t)| v.bar(role, at.row(), t));
-            let hover = values.and_then(|(v, _)| v.hover(role, at.row()));
+            let hover = usage_column
+                .then(|| self.shown.usage_hover(at, role))
+                .flatten();
             let bar_room = if usage_column {
                 list_usage::BAR_ROOM_CHARS as f32 * CHAR_WIDTH
             } else {
@@ -1632,9 +1634,14 @@ impl CombinedResourceList {
                 el.child(
                     Button::new("toggle-wide")
                         .xsmall()
-                        .ghost()
+                        .outline()
                         .label("Wide")
                         .selected(self.show_wide)
+                        .toggled(self.show_wide)
+                        .when(self.show_wide, |button| {
+                            button.primary().icon(IconName::Check)
+                        })
+                        .tooltip("Show the extra columns of kubectl get -o wide")
                         .on_click(registry::on_click_in(
                             self.focus.clone(),
                             ToggleCombinedWide,

@@ -849,3 +849,66 @@ async fn keep_watching_for_this_session_is_marked_and_never_saved(cx: &mut TestA
     );
     assert!(t.find(cx, "cluster-watching-kind-alpha").is_none());
 }
+
+// #1231: status chips and actions form separate groups in the header with a separator between
+// them, and every header chip has a label or tooltip.
+#[gpui_kit::test]
+async fn header_separates_status_chips_from_actions_with_tooltips(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    t.open_kind(cx, "pods", pods(ROWS)).await;
+    toggle_namespace(cx, &t, "demo");
+    t.wait_for_label(cx, "namespace-filter-button", "demo")
+        .await;
+
+    let status = t.find(cx, "header-status-group").expect("status group");
+    let sep = t
+        .find(cx, "header-controls-separator")
+        .expect("separator between status and actions");
+    let actions = t.find(cx, "header-actions-group").expect("actions group");
+    assert!(
+        status.bounds().right() <= sep.bounds().left(),
+        "status group is left of separator: {:?} {:?}",
+        status.bounds(),
+        sep.bounds()
+    );
+    assert!(
+        sep.bounds().right() <= actions.bounds().left(),
+        "actions group is right of separator: {:?} {:?}",
+        sep.bounds(),
+        actions.bounds()
+    );
+
+    for id in ["access-mode", "namespace-filter-button", "watch-mode"] {
+        let chip = t.find(cx, id).unwrap_or_else(|| panic!("{id} is shown"));
+        assert!(
+            chip.bounds().right() <= sep.bounds().left(),
+            "{id} is in the status group: {:?} {:?}",
+            chip.bounds(),
+            sep.bounds()
+        );
+    }
+    for id in ["keep-watching", "keep-watching-session"] {
+        let action = t.find(cx, id).unwrap_or_else(|| panic!("{id} is shown"));
+        assert!(
+            action.bounds().left() >= sep.bounds().right(),
+            "{id} is in the actions group: {:?} {:?}",
+            action.bounds(),
+            sep.bounds()
+        );
+    }
+
+    assert!(t.label(cx, "access-mode").is_some_and(|l| !l.is_empty()));
+    let ns_tip = t
+        .description(cx, "namespace-filter-button")
+        .expect("namespace tooltip");
+    assert!(
+        ns_tip.starts_with("Namespace: demo\n"),
+        "unexpected namespace tooltip: {ns_tip}"
+    );
+    for id in ["watch-mode", "keep-watching", "keep-watching-session"] {
+        let tip = t.description(cx, id).unwrap_or_default();
+        assert!(!tip.is_empty(), "{id} has a tooltip");
+    }
+}

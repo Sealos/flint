@@ -22,7 +22,8 @@ use flint_core::telemetry::{
 };
 use flint_core::{ClusterId, KindId, Row};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Selectable as _, Sizable as _};
+use gpui_kit::component::{IconName, Selectable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 
 use super::CountedObjects;
 
@@ -33,9 +34,11 @@ pub const UNCHECKED_BANNER: &str = "list-problems-unchecked";
 pub fn toggle_button(on: bool) -> Button {
     Button::new("toggle-problems")
         .xsmall()
-        .ghost()
+        .outline()
         .label("Problems")
         .selected(on)
+        .toggled(on)
+        .when(on, |button| button.primary().icon(IconName::Check))
         .tooltip("Show only rows with problems")
 }
 

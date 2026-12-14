@@ -1723,7 +1723,7 @@ impl ResourceList {
                     _ => tooltip,
                 };
                 let tooltip = match usage_column
-                    .then(|| self.usage.hover(column.role, row_ix as usize))
+                    .then(|| self.usage.hover(column.role, row_ix as usize, &self.shown))
                     .flatten()
                 {
                     Some(hover) => Some(SharedString::from(hover)),
@@ -1978,9 +1978,13 @@ impl ResourceList {
                 el.child(
                     Button::new("toggle-wide")
                         .xsmall()
-                        .ghost()
+                        .outline()
                         .label("Wide")
                         .selected(self.show_wide)
+                        .toggled(self.show_wide)
+                        .when(self.show_wide, |button| {
+                            button.primary().icon(IconName::Check)
+                        })
                         .tooltip("Show the extra columns of kubectl get -o wide")
                         .on_click(registry::on_click(ToggleWide)),
                 )

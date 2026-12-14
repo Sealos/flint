@@ -1512,9 +1512,18 @@ fn missing_metrics_name_the_members_and_hide_columns_when_none_can_show_them() {
     let col = source.list.column_index(&key("flint:cpu-usage")).unwrap();
     assert_eq!(
         source.cell(view.rows()[0], col, 0),
-        CombinedCell::Value("unknown".into())
+        CombinedCell::Value("—".into())
     );
-    assert_eq!(source.cell(view.rows()[1], col, 0), CombinedCell::Blank);
+    assert_eq!(
+        source.cell(view.rows()[1], col, 0),
+        CombinedCell::Value("—".into())
+    );
+    assert_eq!(
+        source
+            .usage_hover(view.rows()[1], flint_core::ColumnRole::CpuUsage)
+            .as_deref(),
+        Some("No metrics-server on this cluster.")
+    );
     assert_eq!(
         source.usage.hint.as_deref(),
         Some("No metrics-server on shown-b.")
@@ -1649,4 +1658,63 @@ async fn a_set_list_of_only_old_revisions_says_they_are_hidden(cx: &mut TestAppC
     .unwrap();
     click(cx, window, "toggle-old-revisions");
     assert_eq!(state(cx, &list).rows.len(), 2);
+}
+
+// #1231: Problems and Wide toggles on a combined list expose their on/off state.
+#[gpui_kit::test]
+async fn combined_wide_and_problems_toggles_report_their_checked_state(cx: &mut TestAppContext) {
+    let mut wide_snap = (*snapshot(
+        "ctx-prod",
+        "Status",
+        &[("api", "Running")],
+        SyncState::Synced,
+    ))
+    .clone();
+    let mut cols = wide_snap.columns.to_vec();
+    cols.push(Column {
+        name: "Node".into(),
+        ty: ColumnType::String,
+        format: "".into(),
+        description: "".into(),
+        priority: 1,
+        role: ColumnRole::Value,
+    });
+    wide_snap.columns = cols.into();
+    wide_snap.rows = wide_snap
+        .rows
+        .iter()
+        .map(|row| {
+            let mut r = (**row).clone();
+            let mut cells = r.cells.to_vec();
+            cells.push(Cell::Text("node-1".into()));
+            r.cells = cells.into_boxed_slice();
+            Arc::new(r)
+        })
+        .collect();
+    let source = CombinedSource::new(vec![member(Arc::new(wide_snap), "prod", None)]).unwrap();
+    let (window, list) = open(cx, source);
+    state(cx, &list);
+
+    let checked = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).checked()
+        })
+        .unwrap()
+    };
+    assert_eq!(checked(cx, "toggle-wide"), Some(false));
+    assert_eq!(checked(cx, "toggle-problems"), Some(false));
+
+    click(cx, window, "toggle-wide");
+    assert_eq!(checked(cx, "toggle-wide"), Some(true));
+    assert_eq!(checked(cx, "toggle-problems"), Some(false));
+
+    click(cx, window, "toggle-problems");
+    assert_eq!(checked(cx, "toggle-problems"), Some(true));
+    assert_eq!(checked(cx, "toggle-wide"), Some(true));
+
+    click(cx, window, "toggle-wide");
+    assert_eq!(checked(cx, "toggle-wide"), Some(false));
+    click(cx, window, "toggle-problems");
+    assert_eq!(checked(cx, "toggle-problems"), Some(false));
 }

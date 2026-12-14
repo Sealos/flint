@@ -3,7 +3,7 @@
 //!
 //! The columns are appended to the snapshot's definitions and rows hold no cell for them. Their
 //! values live in [`UsageValues`], the raw amounts of each row, built off the UI thread with the
-//! rows they belong to. A value the poll did not report is [`UNKNOWN_TEXT`], never zero, and
+//! rows they belong to. A value the poll did not report is [`MISSING_TEXT`], never zero, and
 //! sorts last in both directions.
 
 use std::collections::BTreeMap;
@@ -15,13 +15,36 @@ use flint_core::telemetry::{
     ClusterCapacity, ClusterTelemetry, PodIndex, PodKey, SideNeed, UsageRead,
 };
 use flint_core::thresholds::{ThresholdMetric, Thresholds};
-use flint_core::{Column, ColumnRole, ColumnType, KindId, MetricsError, Row};
+use flint_core::{Column, ColumnRole, ColumnType, KindId, KindSnapshot, MetricsError, Row};
 
 use super::list_usage_bar::{self, Bar, NODE_LABELS, POD_LABELS, Scale};
 use super::list_usage_workloads::{OwnerChain, Totals, WorkloadTotals};
 
-/// What a cell or detail line says for a value the poll did not report.
+/// Detail lines retain their explicit label for an unreported value.
 pub(in crate::ui) const UNKNOWN_TEXT: &str = "unknown";
+pub(in crate::ui) const MISSING_TEXT: &str = "—";
+
+fn missing_reason(snapshot: &KindSnapshot, row: usize) -> &'static str {
+    if snapshot.kind.as_str() == "pods"
+        && let Some(row) = snapshot.rows.get(row)
+    {
+        for (column, cell) in snapshot.columns.iter().zip(&row.cells) {
+            if !column.name.eq_ignore_ascii_case("status")
+                && !column.name.eq_ignore_ascii_case("phase")
+            {
+                continue;
+            }
+            if let flint_core::Cell::Text(status) = cell {
+                match status.trim() {
+                    "Pending" | "ContainerCreating" => return "Pod is not running yet.",
+                    "Completed" | "Succeeded" | "Failed" => return "Pod has finished.",
+                    _ => {}
+                }
+            }
+        }
+    }
+    "Metrics not reported."
+}
 
 /// What a pod or node list says when the cluster has no metrics-server.
 pub(in crate::ui) const NOT_INSTALLED_HINT: &str = "CPU and memory columns need metrics-server, \
@@ -495,8 +518,7 @@ impl UsageValues {
         let (values, _) = self.of_role(role)?;
         Some(match self.known_value(values, row) {
             Some(value) => display(role, value),
-            None if self.known.get(row) == Some(&Reading::Idle) => String::new(),
-            None => UNKNOWN_TEXT.to_owned(),
+            None => MISSING_TEXT.to_owned(),
         })
     }
 
@@ -513,9 +535,21 @@ impl UsageValues {
         list_usage_bar::bar(used, *scales.get(row)?, thresholds.get(usage_metric(role)?))
     }
 
-    /// What hovering `row`'s cell says, if it has a reading.
-    pub(in crate::ui) fn hover(&self, role: ColumnRole, row: usize) -> Option<String> {
+    /// Explain missing readings using the same snapshot as the displayed row.
+    pub(in crate::ui) fn hover(
+        &self,
+        role: ColumnRole,
+        row: usize,
+        snapshot: &KindSnapshot,
+    ) -> Option<String> {
         let (values, scales) = self.of_role(role)?;
+        match self.known.get(row) {
+            Some(Reading::Idle) => {
+                return Some("No pods are running and reporting metrics.".into());
+            }
+            Some(Reading::Unknown) | None => return Some(missing_reason(snapshot, row).into()),
+            _ => {}
+        }
         let used = self.known_value(values, row)?;
         if self.known.get(row) == Some(&Reading::BudgetUnknown) {
             return Some(list_usage_bar::hover_without_budget(used, |amount| {
@@ -674,8 +708,16 @@ impl ListUsage {
     }
 
     /// What hovering a usage column's cell says for the row at `row` of the snapshot drawn.
-    pub(in crate::ui) fn hover(&self, role: ColumnRole, row: usize) -> Option<String> {
-        self.values.hover(role, row)
+    pub(in crate::ui) fn hover(
+        &self,
+        role: ColumnRole,
+        row: usize,
+        snapshot: &KindSnapshot,
+    ) -> Option<String> {
+        if self.source == UsageSource::Hidden {
+            return None;
+        }
+        self.values.hover(role, row, snapshot)
     }
 
     pub(in crate::ui) fn source(&self) -> &UsageSource {
@@ -799,10 +841,10 @@ mod tests {
         let source = one_pod(sample(5, 7));
         let replacement = [created_row(Some("a"), "web", Some(SAMPLED_AT + 1))];
         let values = source.values(&replacement);
-        assert_eq!(values.text(ColumnRole::CpuUsage, 0).unwrap(), UNKNOWN_TEXT);
+        assert_eq!(values.text(ColumnRole::CpuUsage, 0).unwrap(), MISSING_TEXT);
         assert_eq!(
             values.text(ColumnRole::MemoryUsage, 0).unwrap(),
-            UNKNOWN_TEXT
+            MISSING_TEXT
         );
         // Created while the window was open: the reading may cover the pod before it.
         let during = [created_row(Some("a"), "web", Some(SAMPLED_AT - 1))];
@@ -811,7 +853,7 @@ mod tests {
                 .values(&during)
                 .text(ColumnRole::CpuUsage, 0)
                 .unwrap(),
-            UNKNOWN_TEXT
+            MISSING_TEXT
         );
         let unproved = [created_row(Some("a"), "web", None)];
         assert_eq!(
@@ -819,7 +861,7 @@ mod tests {
                 .values(&unproved)
                 .text(ColumnRole::CpuUsage, 0)
                 .unwrap(),
-            UNKNOWN_TEXT
+            MISSING_TEXT
         );
         let same_pod = [created_row(
             Some("a"),
@@ -943,14 +985,18 @@ mod tests {
         let cpu = values.bar(ColumnRole::CpuUsage, 0, &thresholds).unwrap();
         assert_eq!((cpu.fill, cpu.tick), (0.5, Some(0.5)));
         assert_eq!(
-            values.hover(ColumnRole::CpuUsage, 0).unwrap(),
+            values
+                .hover(ColumnRole::CpuUsage, 0, &KindSnapshot::default())
+                .unwrap(),
             "Using 10m\nRequest: 10m (100% used)\nLimit: 20m (50% used)"
         );
         // A request and no limit: the bar ends at the request, and use past it is over.
         let memory = values.bar(ColumnRole::MemoryUsage, 0, &thresholds).unwrap();
         assert_eq!(memory.fill, 1.);
         assert_eq!(memory.level, list_usage_bar::BarLevel::Over);
-        let hover = values.hover(ColumnRole::MemoryUsage, 0).unwrap();
+        let hover = values
+            .hover(ColumnRole::MemoryUsage, 0, &KindSnapshot::default())
+            .unwrap();
         assert!(hover.contains("No limit"), "{hover}");
     }
 
@@ -972,7 +1018,12 @@ mod tests {
         }
         let missing = UsageSource::Unknown.values(&[web_row()]);
         assert_eq!(missing.bar(ColumnRole::CpuUsage, 0, &thresholds), None);
-        assert_eq!(missing.hover(ColumnRole::CpuUsage, 0), None);
+        assert_eq!(
+            missing
+                .hover(ColumnRole::CpuUsage, 0, &KindSnapshot::default())
+                .as_deref(),
+            Some("Metrics not reported.")
+        );
     }
 
     #[test]
@@ -1009,7 +1060,7 @@ mod tests {
         );
         assert!(
             values
-                .hover(ColumnRole::CpuUsage, 0)
+                .hover(ColumnRole::CpuUsage, 0, &KindSnapshot::default())
                 .unwrap()
                 .contains("Allocatable")
         );
@@ -1211,7 +1262,13 @@ mod tests {
         };
         let rows = [uid_row("empty"), uid_row("sts")];
         let values = source.values(&rows);
-        assert_eq!(values.text(ColumnRole::CpuUsage, 0).unwrap(), "");
+        assert_eq!(values.text(ColumnRole::CpuUsage, 0).unwrap(), "—");
+        assert_eq!(
+            values
+                .hover(ColumnRole::CpuUsage, 0, &KindSnapshot::default())
+                .as_deref(),
+            Some("No pods are running and reporting metrics.")
+        );
         assert_eq!(values.text(ColumnRole::CpuUsage, 1).unwrap(), "10m");
         let thresholds = Thresholds::default();
         assert_eq!(values.bar(ColumnRole::CpuUsage, 0, &thresholds), None);
@@ -1225,24 +1282,55 @@ mod tests {
     }
 
     #[test]
+    fn missing_metrics_explain_the_pod_status_for_both_columns() {
+        for (column, status, reason) in [
+            ("Status", "Pending", "Pod is not running yet."),
+            ("Status", "ContainerCreating", "Pod is not running yet."),
+            ("Status", "Completed", "Pod has finished."),
+            ("Phase", "Succeeded", "Pod has finished."),
+            ("Phase", "Failed", "Pod has finished."),
+            ("Status", "Running", "Metrics not reported."),
+        ] {
+            let mut pod = web_row();
+            Arc::make_mut(&mut pod).cells = vec![flint_core::Cell::Text(status.into())].into();
+            let snapshot = KindSnapshot {
+                kind: KindId::pods(),
+                columns: vec![Column::synthetic(
+                    column,
+                    ColumnType::String,
+                    ColumnRole::Value,
+                )]
+                .into(),
+                rows: vec![pod],
+                ..Default::default()
+            };
+            let values = UsageSource::Unknown.values(&snapshot.rows);
+            for role in [ColumnRole::CpuUsage, ColumnRole::MemoryUsage] {
+                assert_eq!(values.text(role, 0).unwrap(), "—");
+                assert_eq!(values.hover(role, 0, &snapshot).as_deref(), Some(reason));
+            }
+        }
+    }
+
+    #[test]
     fn a_missing_value_is_unknown_and_a_measured_zero_is_zero() {
         let rows = [row(None, "idle"), row(None, "missing")];
         let values = nodes(&[("idle", 0, 0)]).values(&rows);
         assert_eq!(values.text(ColumnRole::CpuUsage, 0).unwrap(), "0m");
         assert_eq!(values.text(ColumnRole::MemoryUsage, 0).unwrap(), "0Mi");
-        assert_eq!(values.text(ColumnRole::CpuUsage, 1).unwrap(), UNKNOWN_TEXT);
+        assert_eq!(values.text(ColumnRole::CpuUsage, 1).unwrap(), MISSING_TEXT);
         assert_eq!(
             values.text(ColumnRole::MemoryUsage, 1).unwrap(),
-            UNKNOWN_TEXT
+            MISSING_TEXT
         );
-        assert_eq!(values.text(ColumnRole::CpuUsage, 9).unwrap(), UNKNOWN_TEXT);
+        assert_eq!(values.text(ColumnRole::CpuUsage, 9).unwrap(), MISSING_TEXT);
         assert_eq!(values.text(ColumnRole::Value, 0), None);
     }
 
     #[test]
     fn a_failed_poll_leaves_every_value_unknown() {
         let values = UsageSource::Unknown.values(&[row(None, "a")]);
-        assert_eq!(values.text(ColumnRole::CpuUsage, 0).unwrap(), UNKNOWN_TEXT);
+        assert_eq!(values.text(ColumnRole::CpuUsage, 0).unwrap(), MISSING_TEXT);
     }
 
     #[test]
@@ -1252,7 +1340,7 @@ mod tests {
         let rows = [row(Some("a"), "web"), row(Some("b"), "web")];
         let values = source.values(&rows);
         assert_eq!(values.text(ColumnRole::CpuUsage, 0).unwrap(), "5m");
-        assert_eq!(values.text(ColumnRole::CpuUsage, 1).unwrap(), UNKNOWN_TEXT);
+        assert_eq!(values.text(ColumnRole::CpuUsage, 1).unwrap(), MISSING_TEXT);
     }
 
     #[test]
@@ -1268,10 +1356,10 @@ mod tests {
         let values = collect(&[Some(tiny), Some(huge)]);
         assert_eq!(values.text(ColumnRole::CpuUsage, 0).unwrap(), "1m");
         assert_eq!(values.text(ColumnRole::MemoryUsage, 0).unwrap(), "1Mi");
-        assert_ne!(values.text(ColumnRole::CpuUsage, 1).unwrap(), UNKNOWN_TEXT);
+        assert_ne!(values.text(ColumnRole::CpuUsage, 1).unwrap(), MISSING_TEXT);
         assert_ne!(
             values.text(ColumnRole::MemoryUsage, 1).unwrap(),
-            UNKNOWN_TEXT
+            MISSING_TEXT
         );
     }
 
@@ -1418,7 +1506,9 @@ mod tests {
         );
         let values = source.values(&[web_row()]);
         assert_eq!(
-            values.hover(ColumnRole::CpuUsage, 0).unwrap(),
+            values
+                .hover(ColumnRole::CpuUsage, 0, &KindSnapshot::default())
+                .unwrap(),
             "Using 10m\nRequest and limit: unknown"
         );
 

@@ -1081,7 +1081,8 @@ impl Workspace {
 
     /// Asks before an unsaved open set is lost: `true` if the caller must stop. Discard runs
     /// `then` (which closes the set as it goes); Save... puts the cursor in the set bar's name
-    /// field; Keep open changes nothing.
+    /// field; Keep open changes nothing. Discard is only its button or its own key: Enter saves,
+    /// which keeps the set.
     pub(in crate::ui) fn asks_before_leaving_set(
         &mut self,
         window: &mut Window,
@@ -1099,7 +1100,7 @@ impl Workspace {
             text: "This set was opened together and has not been saved. Leaving it closes it, \
                    and it can only be opened again by choosing its clusters again."
                 .into(),
-            ok: "Discard".into(),
+            ok: "Save\u{2026}".into(),
             cancel: "Keep open".into(),
             id: "unsaved-set-description",
             default_cancel: false,
@@ -1110,14 +1111,7 @@ impl Workspace {
             window,
             cx,
             dialog,
-            "Save\u{2026}".into(),
-            move |window, cx| {
-                let _ = workspace.update(cx, |ws, cx| {
-                    ws.sets.leave_confirmed = true;
-                    then(ws, window, cx);
-                    ws.sets.leave_confirmed = false;
-                });
-            },
+            "Discard".into(),
             move |window, cx| {
                 let _ = again.update(cx, |ws, cx| {
                     // The bar's field is shown only when not choosing: stop choosing first.
@@ -1129,6 +1123,14 @@ impl Workspace {
                     cx.defer_in(window, move |_, window, cx| {
                         input.update(cx, |input, cx| input.focus(window, cx));
                     });
+                });
+            },
+            // Discarding loses the set: only its button or its own key does it, Enter saves.
+            move |window, cx| {
+                let _ = workspace.update(cx, |ws, cx| {
+                    ws.sets.leave_confirmed = true;
+                    then(ws, window, cx);
+                    ws.sets.leave_confirmed = false;
                 });
             },
         );

@@ -1527,6 +1527,58 @@ async fn wide_columns_appear_only_when_toggled(cx: &mut TestAppContext) {
     .await;
 }
 
+// #1231: Problems and Wide toggles expose their on/off state to assistive technology.
+#[gpui_kit::test]
+async fn wide_and_problems_toggles_report_their_checked_state(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    list.update(cx, |list, cx| {
+        list.set_snapshot(pods(&[("demo", "web", 0)], SyncState::Synced, 1), cx)
+    });
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("toggle-wide").is_some() && window.try_find("toggle-problems").is_some()
+    })
+    .await;
+    let checked = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).checked()
+        })
+        .unwrap()
+    };
+    assert_eq!(checked(cx, "toggle-wide"), Some(false));
+    assert_eq!(checked(cx, "toggle-problems"), Some(false));
+
+    cx.update_window(window, |_, window, cx| window.click("toggle-wide", cx))
+        .unwrap();
+    cx.wait_for(window, WAIT, |window, _| {
+        window.find("toggle-wide").checked() == Some(true)
+    })
+    .await;
+    assert_eq!(checked(cx, "toggle-problems"), Some(false));
+
+    cx.update_window(window, |_, window, cx| window.click("toggle-problems", cx))
+        .unwrap();
+    cx.wait_for(window, WAIT, |window, _| {
+        window.find("toggle-problems").checked() == Some(true)
+    })
+    .await;
+    assert_eq!(checked(cx, "toggle-wide"), Some(true));
+
+    cx.update_window(window, |_, window, cx| window.click("toggle-wide", cx))
+        .unwrap();
+    cx.wait_for(window, WAIT, |window, _| {
+        window.find("toggle-wide").checked() == Some(false)
+    })
+    .await;
+    cx.update_window(window, |_, window, cx| window.click("toggle-problems", cx))
+        .unwrap();
+    cx.wait_for(window, WAIT, |window, _| {
+        window.find("toggle-problems").checked() == Some(false)
+    })
+    .await;
+}
+
 // covers UP-23 (selection opens the detail); also the list's part of UP-33 (arrows)
 #[gpui_kit::test]
 async fn clicking_and_arrows_select_rows(cx: &mut TestAppContext) {

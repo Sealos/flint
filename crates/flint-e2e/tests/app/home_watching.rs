@@ -17,7 +17,7 @@ use flint_core::handle::{Command, CoreConfig, CoreHandle};
 use flint_core::keep_watching::KeepWatching;
 use flint_core::{Settings, WatchTiming, settings};
 
-use crate::support::Equals;
+use crate::support::{Contains, Equals};
 
 /// A sign-in command like `aws eks get-token`: a second's work, then a token good for 15 minutes.
 const PLUGIN: &str = r#"#!/bin/sh
@@ -173,6 +173,52 @@ fn up_123_home_alone_reads_a_kept_plugin_cluster_after_a_restart() -> Result<()>
     assert_ne!(home["problems"]["status"], "Problem data is unavailable.");
     // Nothing was opened: the card alone read the cluster.
     assert_eq!(state["active_cluster"], Value::Null, "{state}");
+    assert!(fake.writes().is_empty());
+    app.quit()?;
+    Ok(())
+}
+
+// A kept cluster whose server can't be reached is not shown as starting: its Home card says why
+// and when it tries again, with a warning dot, and the line on top counts it as unavailable.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn home_says_why_a_kept_cluster_cannot_be_reached() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    // Its static token stays; its server is a port nothing listens on.
+    let unreachable = "https://127.0.0.1:1";
+    let mut config = Kubeconfig::read_from(&cluster.kubeconfig)?;
+    config
+        .clusters
+        .first_mut()
+        .and_then(|named| named.cluster.as_mut())
+        .context("the context's cluster")?
+        .server = Some(unreachable.to_owned());
+    kubeconfig::write(&cluster.kubeconfig, &config)?;
+    let context = cluster.context.clone();
+    let settings =
+        format!("[[watched_clusters]]\ncontext = \"{context}\"\nserver = \"{unreachable}\"\n");
+
+    let app = App::launch(
+        AppOptions::new(&cluster.kubeconfig)
+            .settings(&settings)
+            .kept_watching(&context),
+    )?;
+    app.wait_for("/main/view", Equals("home".into()))?;
+    let state = app.wait_for(
+        "/main/watched/0/note",
+        Contains("Can't reach the cluster: ".into()),
+    )?;
+    let card = &state["main"]["watched"][0];
+    let note = card["note"].as_str().unwrap_or_default();
+    assert!(note.contains("Trying again "), "{note}");
+    assert_eq!(card["status"], "watching", "{card}");
+    assert_eq!(card["dot"], "warning", "{card}");
+    assert_eq!(card["card"], Value::Null, "no values to show: {card}");
+    app.wait_for(
+        "/main/coverage",
+        Equals("1 watched · 0 fully checked · 0 need sign-in · 1 unavailable".into()),
+    )?;
     assert!(fake.writes().is_empty());
     app.quit()?;
     Ok(())
