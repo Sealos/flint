@@ -3645,11 +3645,12 @@ async fn watching_a_set_skips_a_member_without_its_own_sign_in_consent(cx: &mut 
         flint_core::keep_watching::BackgroundSignIn::Off,
         "no consent was given"
     );
-    // Alerts turn on once a cluster is kept watching.
+    // Alerts turn on once a cluster is kept watching. Its server never answers, so its kept
+    // connection is still being made: the set bar says so, as the sidebar does (#1261).
     t.wait_for_label(
         cx,
         "set-member-watch-kind-alpha",
-        "kind-alpha: watching · alerts on",
+        "kind-alpha: connecting… · alerts on",
     )
     .await;
 

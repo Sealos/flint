@@ -1274,7 +1274,9 @@ async fn up_and_down_scroll_home_to_the_focused_control(cx: &mut TestAppContext)
 // Against the fake API server: `b` is selected, but its Keep Watching was turned on for another
 // server.
 #[gpui_kit::test]
-async fn a_selected_cluster_needing_confirmation_is_watching_with_its_counts(cx: &mut TestAppContext) {
+async fn a_selected_cluster_needing_confirmation_is_watching_with_its_counts(
+    cx: &mut TestAppContext,
+) {
     use std::time::{Duration, Instant};
 
     use flint_core::settings::SETTINGS_FILE;
