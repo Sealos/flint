@@ -319,7 +319,7 @@ fn metric_tile(
     let shape = tile.history(range);
     let span = format!("last {}", history_span(range.steps().min(tile.kept_steps)));
     let chart_label = format!(
-        "{} history, {span}. Left and Right read each sample.",
+        "{} history, {span}. Left and Right step through the chart; Home and End jump to the ends.",
         tile.label
     );
     let collection = history_note(range.steps(), tile.kept_steps, shape.values());

@@ -28,7 +28,7 @@ use serde::Deserialize;
 
 use super::super::focus::{RevealBlocks, Reveals, link_focus_then};
 pub use super::cluster_card::CardState;
-use super::cluster_card::{CardActions, CardTarget, card, count_link, render_card};
+use super::cluster_card::{CardActions, CardLayout, CardTarget, card, count_link, render_card};
 pub use super::cluster_card::{ClusterCard as SetCard, ClusterRead as MemberRead};
 pub(in crate::ui) use super::cluster_card::{kind_entry, unreadable_state};
 #[cfg(test)]
@@ -485,9 +485,15 @@ impl Render for SetDashboardView {
             .items_start()
             .gap_3()
             .children(self.model.cards.iter().map(|card| {
-                render_card(card, &open, focus, theme, &mut |key, part| {
-                    reveals.block(key, part, cx).into_any_element()
-                })
+                render_card(
+                    card,
+                    &open,
+                    focus,
+                    theme,
+                    CardLayout::Dashboard,
+                    &mut |key, part| reveals.block(key, part, cx).into_any_element(),
+                )
+                .test_support()
             }))
             .test_support();
         let screen = link_focus_then(

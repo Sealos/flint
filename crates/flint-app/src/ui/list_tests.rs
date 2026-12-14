@@ -2174,6 +2174,40 @@ fn the_keyboard_row_menu_anchors_inside_the_shown_table() {
     assert_eq!(at(0., 40).y, px(340.));
 }
 
+#[test]
+fn usage_headers_keep_the_description_and_show_the_metric_specific_threshold() {
+    use flint_core::thresholds::{ThresholdMetric, ThresholdOverrides, Thresholds};
+
+    let mut custom = ThresholdOverrides::default();
+    custom.set(ThresholdMetric::CpuPercent, Some(65)).unwrap();
+    custom
+        .set(ThresholdMetric::MemoryPercent, Some(82))
+        .unwrap();
+    let mut usage = super::ListUsage::default();
+    usage.set_thresholds(Thresholds::default().merged(&custom));
+
+    for (name, role, threshold) in [
+        ("CPU", ColumnRole::CpuUsage, 65),
+        ("Memory", ColumnRole::MemoryUsage, 82),
+    ] {
+        let mut metric = column(name, role, ColumnType::Number, 0);
+        metric.description = "Current usage".into();
+        let tip = super::header_tooltip(&metric, &usage, &KindId::pods());
+        assert_eq!(
+            tip,
+            format!(
+                "{name}\nCurrent usage\n{}",
+                super::list_usage_bar::legend(threshold, false)
+            )
+        );
+        let node_tip = super::header_tooltip(&metric, &usage, &KindId::new("", "nodes"));
+        assert!(
+            node_tip.contains(&super::list_usage_bar::legend(threshold, true)),
+            "{node_tip}"
+        );
+    }
+}
+
 // covers #1007: usage bars start at the same x in a column, whatever the width of a row's value
 // and whether or not it carries the Over marker.
 #[gpui_kit::test]
@@ -2183,7 +2217,12 @@ async fn usage_bars_line_up_whatever_the_value(cx: &mut TestAppContext) {
     const AT: i64 = 1_000;
     const WINDOW: i64 = 15;
     let pods = [
-        ("uid-s", "3m", 3, r#"{"limits": {"cpu": "100m"}}"#),
+        (
+            "uid-s",
+            "3m",
+            3,
+            r#"{"limits": {"cpu": "100m", "memory": "2Mi"}}"#,
+        ),
         ("uid-m", "110m", 110, r#"{"limits": {"cpu": "200m"}}"#),
         ("uid-o", "150m", 150, r#"{"requests": {"cpu": "100m"}}"#),
     ];
@@ -2252,6 +2291,12 @@ async fn usage_bars_line_up_whatever_the_value(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let lefts: Vec<f32> = cx
         .update_window(window, |_, window, _| {
+            let memory = window.find("usage-bar-uid-s-MemoryUsage").bounds();
+            let cpu = window.find("sort-CPU").bounds();
+            assert!(
+                memory.origin.x - (cpu.origin.x + cpu.size.width)
+                    >= px(super::USAGE_GROUP_GAP + 4.)
+            );
             ["uid-s", "uid-m", "uid-o"]
                 .map(|uid| {
                     let id = format!("usage-bar-{uid}-CpuUsage");

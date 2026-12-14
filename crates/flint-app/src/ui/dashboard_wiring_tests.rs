@@ -16,8 +16,8 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::dashboard::{
-    DashboardModel, DashboardView, FeedId, Missing, ProblemList, ProblemLists, ProblemRow,
-    ProblemTile, ProblemsPanel, WarningRow, WarningsPanel, lists_of, slot_to_read,
+    DashboardModel, DashboardView, FeedId, HistoryRange, Missing, ProblemList, ProblemLists,
+    ProblemRow, ProblemTile, ProblemsPanel, WarningRow, WarningsPanel, lists_of, slot_to_read,
 };
 use super::list::{CountedObjects, ObjectFilter};
 use super::registry::{OpenObject, Scope, tests::assert_binds_scope};
@@ -1307,4 +1307,37 @@ async fn an_alert_whose_object_never_opens_is_given_up(cx: &mut TestAppContext) 
     );
     let said = t.model.read_with(cx, |model, _| model.last_error.clone());
     assert!(said.is_some_and(|said| said.contains("did not open in time")));
+}
+
+#[gpui_kit::test]
+async fn chosen_history_range_survives_reopening_the_overview(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let first = open(cx, &t).await;
+    assert_eq!(
+        first.read_with(cx, |view, _| view.history_range()),
+        HistoryRange::OneHour
+    );
+
+    t.dispatch(cx, "dashboard::SetHistoryRange", json!({"range": "24h"}))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        first.read_with(cx, |view, _| view.history_range()),
+        HistoryRange::OneDay
+    );
+
+    // Leave the overview for a list, dropping the view, then come back.
+    t.dispatch(cx, "workspace::OpenView", json!({"kind": "pods"}))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(dashboard(cx, &t).is_none());
+
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    cx.run_until_parked();
+    let reopened = dashboard(cx, &t).expect("the overview is open again");
+    assert_eq!(
+        reopened.read_with(cx, |view, _| view.history_range()),
+        HistoryRange::OneDay
+    );
 }

@@ -21,6 +21,7 @@ use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck, WatchedKi
 use flint_core::thresholds::{ThresholdLevel, Thresholds};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -28,10 +29,12 @@ use jiff::Timestamp;
 
 use super::super::cluster_tag::tag_dot;
 use super::super::registry;
+use super::super::tooltip_text::cap_width;
 use super::feed::{FeedId, ProblemLists, read};
 use super::sparkline::sparkline;
 use super::{
-    DashboardStatus, METRICS_WAITING, MetricTile, MetricsPanel, Missing, ProblemTile, category_name,
+    DashboardStatus, METRICS_WAITING, MetricTile, MetricsPanel, Missing, NO_VALUE, ProblemTile,
+    category_name,
 };
 
 /// [`ClusterCard::worry`], worst highest.
@@ -483,6 +486,23 @@ pub(in crate::ui) fn short_kind_label(kind_label: &str) -> String {
     format!("{kind_label} short of replicas")
 }
 
+/// Accessible name of a card count row or button, carrying the value (or "not checked yet" for
+/// [`NO_VALUE`]) and whether activating it opens the list.
+pub(in crate::ui) fn count_link_label(label: &str, value: &str, opens_list: bool) -> String {
+    let summary = if value.is_empty() {
+        label.to_owned()
+    } else if value == NO_VALUE {
+        format!("{label}: not checked yet")
+    } else {
+        format!("{label}: {value}")
+    };
+    if opens_list {
+        format!("{summary}. Open the list")
+    } else {
+        summary
+    }
+}
+
 pub(in crate::ui) fn count_link(
     id: String,
     label: String,
@@ -492,16 +512,13 @@ pub(in crate::ui) fn count_link(
     focus: &FocusHandle,
     theme: &Theme,
 ) -> impl IntoElement {
+    let accessible_name = count_link_label(&label, &value, action.is_some());
     let content = h_flex()
         .w_full()
         .justify_between()
         .gap_2()
         .text_xs()
-        .child(
-            div()
-                .text_color(theme.muted_foreground)
-                .child(label.clone()),
-        )
+        .child(div().text_color(theme.muted_foreground).child(label))
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -511,7 +528,7 @@ pub(in crate::ui) fn count_link(
     match action {
         // A button, so Tab reaches it and Enter or Space opens it.
         Some(action) => Button::new(SharedString::from(id))
-            .accessibility_label(format!("Open {label}"))
+            .accessibility_label(accessible_name)
             .ghost()
             .compact()
             .w_full()
@@ -520,7 +537,7 @@ pub(in crate::ui) fn count_link(
             .into_any_element(),
         None => div()
             .id(SharedString::from(id))
-            .aria_label(label)
+            .aria_label(accessible_name)
             .px_1()
             .rounded_sm()
             .child(content)
@@ -559,14 +576,24 @@ fn metric_row(id: String, metric: &MetricTile, theme: &Theme) -> impl IntoElemen
 /// Wraps each control of a card, by a key of its own, so the screen can scroll to it.
 pub(in crate::ui) type CardPart<'a> = dyn FnMut(String, AnyElement) -> AnyElement + 'a;
 
+pub(in crate::ui) enum CardLayout {
+    Dashboard,
+    Home,
+}
+
+pub(super) fn home_note_tooltip(note: String) -> Tooltip {
+    cap_width(Tooltip::new(note))
+}
+
 /// Draws `card`. A click on its name or a count performs what `actions` names, from `focus`.
 pub(in crate::ui) fn render_card(
     card: &ClusterCard,
     actions: &CardActions,
     focus: &FocusHandle,
     theme: &Theme,
+    layout: CardLayout,
     part: &mut CardPart<'_>,
-) -> impl IntoElement + use<> {
+) -> Stateful<Div> {
     let cluster = &card.cluster;
     let opens = card.state.counts();
     let title = h_flex()
@@ -659,6 +686,40 @@ pub(in crate::ui) fn render_card(
         .enumerate()
         .map(|(at, row)| part(format!("set-card-row-{cluster}-{at}"), row))
         .collect();
+    let home = matches!(layout, CardLayout::Home);
+    // On Home a plain name occupies the same space as the compact button on live cards.
+    let header = if home {
+        v_flex()
+            .h_8()
+            .justify_center()
+            .child(header)
+            .into_any_element()
+    } else {
+        header
+    };
+    let note = card.note().map(|note| {
+        div()
+            .id(SharedString::from(format!("set-card-note-{cluster}")))
+            .aria_label(note.clone())
+            .text_xs()
+            .text_color(theme.warning)
+            .when(home, |el| {
+                let full = note.clone();
+                el.line_height(rems(1.))
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .tooltip(move |window, cx| home_note_tooltip(full.clone()).build(window, cx))
+            })
+            .child(note)
+            .test_support()
+            .into_any_element()
+    });
+    // Reserve both lines even when there is no message.
+    let note = if home {
+        Some(div().h_8().children(note).into_any_element())
+    } else {
+        note
+    };
     v_flex()
         .id(SharedString::from(format!("set-card-{cluster}")))
         .aria_label(card.description())
@@ -670,17 +731,7 @@ pub(in crate::ui) fn render_card(
         .border_1()
         .border_color(card.tone().border(theme))
         .child(header)
-        .when_some(card.note(), |el, note| {
-            el.child(
-                div()
-                    .id(SharedString::from(format!("set-card-note-{cluster}")))
-                    .aria_label(note.clone())
-                    .text_xs()
-                    .text_color(theme.warning)
-                    .child(note)
-                    .test_support(),
-            )
-        })
+        .children(note)
         .children(rows)
         .when(card.cpu.is_some() || card.memory.is_some(), |el| {
             el.child(
@@ -698,5 +749,4 @@ pub(in crate::ui) fn render_card(
                     ),
             )
         })
-        .test_support()
 }

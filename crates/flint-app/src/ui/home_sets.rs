@@ -15,12 +15,10 @@ use flint_core::settings::ClusterPin;
 use flint_core::thresholds::ThresholdLevel;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, Theme};
 use gpui_kit::*;
 
-use super::dashboard::cluster_card::{
-    CARD_WIDTH, CardTone, ClusterCard, WORRY_CRITICAL, WORRY_UNKNOWN,
-};
+use super::dashboard::cluster_card::{CardTone, ClusterCard, WORRY_CRITICAL, WORRY_UNKNOWN};
 use super::registry::{self, OpenClusterSet};
 
 /// One saved set as Home shows it.
@@ -113,18 +111,13 @@ fn summarise<'a>(set: &ClusterSet, card: &impl Fn(&str) -> Option<&'a ClusterCar
 
 /// The sets, each a small card whose name opens it.
 pub(super) fn render(sets: &[HomeSet], theme: &Theme) -> impl IntoElement {
-    h_flex()
+    super::home::card_grid()
         .id("home-sets")
-        .flex_wrap()
-        .items_start()
-        .gap_3()
         .children(sets.iter().map(|set| {
             let name = set.name.clone();
-            v_flex()
+            super::home::card_column()
                 .id(SharedString::from(format!("home-set-{name}")))
                 .aria_label(format!("{name}: {}", set.line))
-                .w(px(CARD_WIDTH))
-                .gap_1()
                 .p_2()
                 .rounded(theme.radius)
                 .border_1()
