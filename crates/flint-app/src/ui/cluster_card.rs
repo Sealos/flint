@@ -427,8 +427,11 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
         .flatten()
         .map(|metric| metric.level)
         .fold(counts.overall_level(&member.thresholds), Ord::max);
+    // Values carried from an earlier feed are shown, but check nothing now: the card is not
+    // complete, and its problems cover nothing across clusters until its own feed reads (#1261).
+    let current = usable.filter(|telemetry| !telemetry.carried);
     ClusterCard {
-        complete: usable.is_some_and(|telemetry| {
+        complete: current.is_some_and(|telemetry| {
             telemetry.snapshot.unchecked.is_empty() && telemetry.snapshot.unverified.is_empty()
         }),
         short_kinds: if usable.is_some() {
@@ -437,7 +440,7 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
             Vec::new()
         },
         feed: usable.map(FeedId::of),
-        problems: usable
+        problems: current
             .map(|telemetry| &telemetry.snapshot)
             // Covered when a kind that can hold a problem was read, whether or not one was found.
             .filter(|snapshot| {

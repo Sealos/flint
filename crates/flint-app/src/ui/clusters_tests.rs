@@ -65,6 +65,7 @@ impl ClustersModel {
                     };
                 }
                 ConnectionState::Connecting => return Coverage::Connecting { waiting_for },
+                // Paused or not: a connected slot keeps streaming through a pause, writes refused.
                 ConnectionState::Connected(_) => {
                     return Coverage::Watching {
                         source: FeedSource::Slot,

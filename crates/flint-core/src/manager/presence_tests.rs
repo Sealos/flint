@@ -434,3 +434,20 @@ async fn a_kept_failure_outranks_an_earlier_slot_failure() {
     };
     assert_eq!(reason.as_str(), "connection refused");
 }
+
+// A connected cluster whose kubeconfig definition is paused stays watching: its watches keep
+// streaming and its views stay, with writes refused, never "waiting for the kubeconfig".
+#[tokio::test]
+async fn a_connected_cluster_stays_watching_through_a_pause() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    select_and_land(&mut manager, "other").await;
+    manager.held.insert("other".to_owned());
+    assert!(manager.paused("other"));
+    assert!(matches!(
+        manager.cluster("other").unwrap().state,
+        ConnectionState::Connected(_)
+    ));
+    assert_eq!(presence(&mut manager, "other"), SLOT);
+}

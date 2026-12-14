@@ -143,12 +143,13 @@ impl Workspace {
             });
             view
         });
-        // Its members' values are on the board already: drawn at once, not after a first build
-        // off the UI thread, so coming back to it never shows blank tiles (#1261).
-        let first = set::build(self.member_reads(cx), Timestamp::now());
-        view.update(cx, |view, cx| view.set_model(first, cx));
         let focus = view.read(cx).focus_handle(cx);
         if let Some(run) = &mut self.sets.running {
+            // What it last showed is drawn at once; the build below replaces it, off the UI
+            // thread, and a card whose feed changed since is taken down first (#1261).
+            if let Some(last) = run.last_dashboard.clone() {
+                view.update(cx, |view, cx| view.set_model(last, cx));
+            }
             run.dashboard = Some(view);
         }
         window.focus(&focus, cx);
@@ -382,6 +383,9 @@ impl Workspace {
             card.feed.is_some() && card.feed != self.running_feed_of(&card.cluster, cx)
         });
         if !stale {
+            if let Some(run) = &mut self.sets.running {
+                run.last_dashboard = Some(built.clone());
+            }
             view.update(cx, |view, cx| view.set_model(built, cx));
         }
         if stale || again {

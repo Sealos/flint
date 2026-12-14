@@ -1845,10 +1845,23 @@ impl Workspace {
             return;
         };
         let Some(entry) = self.nav_entry(problems.kind, cx) else {
-            self.refuse(
-                format!("This cluster does not list {}.", problems.filter.label),
-                cx,
-            );
+            // A kept feed may show its counts before the cluster's own connection has listed
+            // its kinds: its lists open once that connection is made.
+            let model = self.model.read(cx);
+            let discovered = model
+                .active
+                .as_ref()
+                .and_then(|active| model.discovered(active))
+                .is_some_and(|found| found.discovery.is_some());
+            let why = if discovered {
+                format!("This cluster does not list {}.", problems.filter.label)
+            } else {
+                format!(
+                    "Still connecting: {} open once the connection is made.",
+                    problems.filter.label
+                )
+            };
+            self.refuse(why, cx);
             return;
         };
         self.navigated(cx);
@@ -3694,8 +3707,10 @@ impl Workspace {
             .dashboard
             .as_ref()
             .filter(|_| !connection_stopped(&coverage));
+        // The cluster's own connection being made, even while a kept feed already reads it: its
+        // progress and Cancel stay over the overview.
         let overview_notice = dashboard
-            .filter(|_| matches!(coverage, Coverage::Connecting { .. }))
+            .filter(|_| matches!(cluster.state, ConnectionState::Connecting))
             .and_then(|_| {
                 connection_progress::connecting_notice(
                     &cluster,
@@ -3767,24 +3782,30 @@ impl Workspace {
                     },
                 )
                 .into_any_element(),
-            (None, coverage) if coverage.watching() => centered(
-                v_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(div().text_sm().child(match &cluster.state {
-                        ConnectionState::Connected(version) => format!(
-                            "Connected. Kubernetes {} ({})",
-                            version.git_version, version.platform
+            // Its kinds come from its own connection: until it is made, its progress shows.
+            (None, coverage)
+                if coverage.watching()
+                    && matches!(cluster.state, ConnectionState::Connected(_)) =>
+            {
+                centered(
+                    v_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(div().text_sm().child(match &cluster.state {
+                            ConnectionState::Connected(version) => format!(
+                                "Connected. Kubernetes {} ({})",
+                                version.git_version, version.platform
+                            ),
+                            _ => String::new(),
+                        }))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("Pick a kind in the navigation."),
                         ),
-                        _ => "Watching.".to_owned(),
-                    }))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("Pick a kind in the navigation."),
-                    ),
-            ),
+                )
+            }
             (_, Coverage::Paused) => centered(
                 v_flex()
                     .id("connection-waiting")

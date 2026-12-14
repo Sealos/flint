@@ -167,6 +167,9 @@ pub(super) struct RunningSet {
     pub(super) list: Entity<CombinedResourceList>,
     /// The set's dashboard, shown in place of the list while open.
     dashboard: Option<Entity<SetDashboardView>>,
+    /// What its dashboard last showed: drawn at once when it opens again, before the build off
+    /// the UI thread lands, so coming back to it never shows blank tiles (#1261).
+    last_dashboard: Option<super::super::dashboard::set::SetDashboardModel>,
     /// The set's External Secrets screen, shown in place of the list while open.
     external_secrets: Option<Entity<ExternalSecretsSetView>>,
     snapshots: Vec<Arc<KindSnapshot>>,
@@ -1475,6 +1478,7 @@ impl Workspace {
             kind_label: shown_kind,
             list,
             dashboard: None,
+            last_dashboard: None,
             external_secrets: None,
             snapshots,
             namespace_names: Default::default(),

@@ -272,6 +272,31 @@ fn a_member_without_a_feed_is_waiting_for_it() {
     assert_eq!(card.note().as_deref(), Some(METRICS_WAITING));
 }
 
+// #1261: values carried from an earlier feed are shown, but cover no problem across clusters and
+// make no card complete until the feed serving it now reads.
+#[test]
+fn a_card_from_carried_values_covers_nothing() {
+    use flint_core::telemetry::{KindCheck, WatchedKind};
+    let read = |carried: bool| {
+        let mut member = member_with_metrics("a", MetricsCheck::default(), None);
+        let telemetry = member.telemetry.as_mut().unwrap();
+        telemetry.carried = carried;
+        let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+        for (kind, check) in snapshot.kinds.iter_mut() {
+            if *kind == WatchedKind::Pods {
+                *check = KindCheck::Current;
+            }
+        }
+        card_with_read(member)
+    };
+    let current = read(false);
+    assert!(current.problems.is_some());
+    let carried = read(true);
+    assert!(carried.problems.is_none());
+    assert!(!carried.complete);
+    assert!(carried.state.counts(), "its values are still shown");
+}
+
 fn card_with_read(member: MemberRead) -> SetCard {
     card(member, Timestamp::now())
 }
@@ -1239,4 +1264,31 @@ fn up_141_set_totals_keep_unknown_members_and_prefer_a_store_link() {
     assert_eq!(total(&model, ProblemCategory::Karpenter).known, 0);
     assert!(total(&assemble(vec![member("d", Some(0), None)]), category).hidden());
     assert!(!total(&assemble(vec![member("c", None, None)]), category).hidden());
+}
+
+// #1261: coming back to a set's overview draws what it last showed at once, in the same update
+// that opens it, while its build runs off the UI thread; it never starts from blank tiles.
+#[gpui_kit::test]
+async fn coming_back_to_the_overview_draws_what_it_last_showed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path()).await;
+    let shown = view.read_with(cx, |view, _| view.model.clone());
+    // As a finished build lands.
+    cx.update_window(t.window, |_, _, cx| {
+        t.workspace
+            .update(cx, |ws, cx| ws.finish_set_read(&view, shown.clone(), cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let drawn = cx
+        .update_window(t.window, |_, window, cx| {
+            registry::dispatch("cluster_sets::ShowClusterSetList", Value::Null, window, cx)
+                .unwrap();
+            registry::dispatch(OPEN, Value::Null, window, cx).unwrap();
+            let view = t.workspace.read(cx).set_dashboard().expect("open again");
+            view.read(cx).model.clone()
+        })
+        .unwrap();
+    assert_eq!(drawn, shown);
+    assert!(!drawn.cards.is_empty());
 }

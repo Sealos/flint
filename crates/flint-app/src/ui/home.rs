@@ -64,6 +64,9 @@ pub(super) fn state_word(coverage: &Coverage, session: Option<bool>) -> String {
     match coverage {
         // Its word says so already.
         Coverage::OffThisSession => coverage.word().to_owned(),
+        // Turned off for the session but read anyway, as the selected cluster or a running set's
+        // member: its state is not the session's choice, which turned watching off.
+        _ if session == Some(false) => coverage.word().to_owned(),
         _ => keep_watching::for_session(coverage.word(), session),
     }
 }
@@ -92,8 +95,9 @@ pub(super) fn blocked_text(coverage: &Coverage) -> Option<String> {
 }
 
 /// Why a cluster kept watching has no feed to read while it should, if so, as of `now`: its
-/// background connection failed and waits to try again, or it waits behind other clusters'
-/// connections for its turn. Its card then says so with a warning, and counts as unavailable.
+/// connection failed, its background connection failed and waits to try again, or it waits
+/// behind other clusters' connections for its turn. Its card then says so with a warning in place
+/// of its values, unless it shows values carried from an earlier feed, and counts as unavailable.
 pub(super) fn unreachable_text(coverage: &Coverage, now: std::time::Instant) -> Option<String> {
     match coverage {
         Coverage::Unreachable { reason, retry_at } => {
@@ -108,6 +112,10 @@ pub(super) fn unreachable_text(coverage: &Coverage, now: std::time::Instant) -> 
             Some(format!("Can't reach the cluster: {why}. {next}"))
         }
         Coverage::WaitingTurn => Some("Waiting for its turn to connect.".to_owned()),
+        Coverage::Failed(why) => Some(format!(
+            "Can't connect: {}.",
+            why.as_str().trim().trim_end_matches('.')
+        )),
         _ => None,
     }
 }
@@ -399,9 +407,10 @@ impl FleetCoverage {
                 (super::clusters::Coverage::Paused | super::clusters::Coverage::Failed(_), _) => {
                     &mut coverage.unavailable
                 }
-                _ if watched.unreachable.is_some() => &mut coverage.unavailable,
-                // Shown from an earlier feed: the one serving it now has checked nothing yet.
+                // Shown from an earlier feed, a connection waiting its turn included: the one
+                // serving it now has checked nothing yet.
                 _ if watched.card.is_some_and(|card| card.carried) => &mut coverage.starting,
+                _ if watched.unreachable.is_some() => &mut coverage.unavailable,
                 (_, Some(CardState::Live)) if watched.card.is_some_and(|c| c.card.complete) => {
                     &mut coverage.checked
                 }
@@ -1247,6 +1256,18 @@ mod tests {
         assert_eq!(plan.unwatched, ["a", "b"]);
     }
 
+    // #1261: a cluster turned off for the session but read as the selected cluster or a set's
+    // member says it is watching, never "watching · this session", which would say the session
+    // turned watching on.
+    #[test]
+    fn a_cluster_off_for_the_session_but_read_is_plainly_watching() {
+        assert_eq!(state_word(&watching(), Some(false)), "watching");
+        assert_eq!(
+            state_word(&watching(), Some(true)),
+            "watching · this session"
+        );
+    }
+
     #[test]
     fn the_card_says_watching_or_sign_in_needed() {
         assert_eq!(state_word(&watching(), None), "watching");
@@ -1863,6 +1884,23 @@ mod tests {
         cards[0].carried = true;
         let coverage = FleetCoverage::of(&views(&cards));
         assert_eq!((coverage.checked, coverage.starting), (0, 1));
+        // Its connection waiting its turn: still starting, its values shown.
+        let mut waiting = views(&cards);
+        waiting[0].coverage = Coverage::WaitingTurn;
+        waiting[0].unreachable =
+            unreachable_text(&Coverage::WaitingTurn, std::time::Instant::now());
+        let coverage = FleetCoverage::of(&waiting);
+        assert_eq!((coverage.starting, coverage.unavailable), (1, 0));
+    }
+
+    // #1261: a kept cluster whose connection failed says why on its card.
+    #[test]
+    fn a_failed_cluster_says_why() {
+        let failed = Coverage::Failed(flint_core::SafeErrorText::reduced("connection refused."));
+        assert_eq!(
+            unreachable_text(&failed, std::time::Instant::now()).as_deref(),
+            Some("Can't connect: connection refused.")
+        );
     }
 
     #[test]

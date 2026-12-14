@@ -499,9 +499,11 @@ impl Workspace {
                     coverage,
                     keep,
                     // With no feed to read, it has no values to show: why stands in their place.
+                    // Values carried from an earlier feed stay while its connection waits its
+                    // turn, its state saying so.
                     card: self
                         .home_card(&cluster, status, cx)
-                        .filter(|_| unreachable.is_none()),
+                        .filter(|card| unreachable.is_none() || card.carried),
                     unreachable,
                     shown: names.exact(&cluster),
                     cancel: waiting_for.is_some() && !connected,
