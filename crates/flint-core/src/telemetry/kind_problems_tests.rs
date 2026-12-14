@@ -88,9 +88,8 @@ fn counted_problems_leave_out_those_still_settling() {
     let mut snapshot = checked();
     let settling = crash("new", "app");
     snapshot.problems = vec![crash("old", "app"), settling.clone()].into();
-    assert_eq!(snapshot.counted_problems().len(), 2);
+    assert_eq!(snapshot.counted_problems().count(), 2);
     snapshot.settling = vec![settling.id];
-    let counted = snapshot.counted_problems();
-    assert_eq!(counted.len(), 1);
-    assert_eq!(counted[0], crash("old", "app"));
+    let counted: Vec<_> = snapshot.counted_problems().collect();
+    assert_eq!(counted, [&crash("old", "app")]);
 }

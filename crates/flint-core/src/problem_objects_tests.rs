@@ -109,7 +109,8 @@ fn a_pod_with_two_crash_looping_containers_counts_once_everywhere() {
         objects.badge(),
         SeverityCounts {
             critical: 1,
-            warning: 0
+            warning: 0,
+            incomplete: false,
         }
     );
     let objects = leak(objects);
@@ -175,8 +176,9 @@ fn an_unread_category_has_no_count_and_no_tile_list_but_keeps_its_objects() {
             .in_category(ProblemCategory::ShortWorkloads)
             .is_none()
     );
-    // The badge counts what the tiles count.
-    assert_eq!(objects.badge().total(), 0);
+    // The badge keeps the problem it knows about and says the count may be short.
+    assert_eq!(objects.badge().total(), 1);
+    assert!(objects.badge().incomplete);
     // Whether the Deployments list can be trusted is the feed's to say, from its kind checks.
     assert_eq!(objects.of_kind(ObjectKind::Deployments).count(), 1);
 }

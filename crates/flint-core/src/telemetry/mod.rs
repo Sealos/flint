@@ -370,9 +370,10 @@ impl TelemetrySnapshot {
         &self.kinds[kind as usize].1
     }
 
-    /// The objects its tiles count, by worst severity: the one count a cluster's badge shows and
-    /// its card is ordered by (#1263). `None` while this pass read no kind that can hold a
-    /// problem, so that nothing reads as none.
+    /// Its problem objects past their hold-down, by worst severity: the one count a cluster's
+    /// badge shows and its card is ordered by (#1263), incomplete when a category could not be
+    /// read. `None` while this pass read no kind that can hold a problem, so that nothing reads
+    /// as none.
     pub fn problem_badge(&self) -> Option<SeverityCounts> {
         let read = matches!(
             self.availability,
@@ -394,17 +395,13 @@ impl TelemetrySnapshot {
         self.objects = Arc::new(objects);
     }
 
-    /// Its problems without those still in their hold-down, which no tile counts yet.
-    pub fn counted_problems(&self) -> Arc<[Problem]> {
-        if self.settling.is_empty() {
-            return Arc::clone(&self.problems);
-        }
+    /// Its problems without those still in their hold-down, which no tile counts yet. Borrowed:
+    /// a large cluster's problems are not copied on every refresh.
+    pub fn counted_problems(&self) -> impl Iterator<Item = &Problem> {
         let settling: std::collections::HashSet<&ProblemId> = self.settling.iter().collect();
         self.problems
             .iter()
-            .filter(|problem| !settling.contains(&problem.id))
-            .cloned()
-            .collect()
+            .filter(move |problem| !settling.contains(&problem.id))
     }
 
     /// The objects of `kind` with a counted problem, `None` when this pass could not read every

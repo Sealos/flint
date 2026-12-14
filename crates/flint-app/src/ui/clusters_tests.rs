@@ -879,7 +879,8 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
         both,
         ProblemBadge {
             critical: 1,
-            warning: 1
+            warning: 1,
+            incomplete: false,
         }
     );
     assert_eq!(both.label(), "2 problems, 1 critical");

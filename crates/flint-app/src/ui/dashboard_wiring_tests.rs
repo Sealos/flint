@@ -1458,3 +1458,86 @@ fn a_pod_with_two_crash_looping_containers_counts_once_everywhere() {
         "card tile"
     );
 }
+
+#[test]
+fn a_short_deployment_shows_while_daemonsets_cannot_be_read() {
+    use super::clusters::sidebar_problem_counts;
+    use super::dashboard::cluster_card::{self, ClusterRead, WORRY_WARNING};
+    use super::home_sets::{MemberState, rank};
+    use flint_core::cluster_sets::ClusterSet;
+    use flint_core::keep_watching::KeepWatching;
+    use flint_core::settings::ClusterPin;
+    use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck, WatchedKind};
+
+    let start = Timestamp::UNIX_EPOCH;
+    let later = start + WORKLOAD_HOLD_DOWN;
+    let problems = [short(WorkloadKind::Deployment, "web")];
+    let mut summariser = ProblemSummariser::default();
+    let pass = |summariser: &mut ProblemSummariser, at| {
+        summariser.tally(
+            &ProblemSnapshot {
+                problems: &problems,
+                unchecked: &[ProblemCategory::ShortWorkloads],
+                warning_events: 0,
+                pending_claims: 0,
+            },
+            at,
+        )
+    };
+    pass(&mut summariser, start);
+    let objects = pass(&mut summariser, later);
+    // The tile can't say how many workloads are short, but the Deployment is known.
+    assert_eq!(objects.counts().get(ProblemCategory::ShortWorkloads), None);
+
+    let mut telemetry =
+        ClusterTelemetry::for_tests(Availability::Partial, Default::default(), false);
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    snapshot.cluster = "kind-alpha".into();
+    snapshot.problems = problems.clone().into();
+    for (_, check) in &mut snapshot.kinds {
+        *check = KindCheck::Current;
+    }
+    snapshot.kinds[WatchedKind::DaemonSets as usize].1 = KindCheck::TooLarge;
+    snapshot.unchecked = vec![ProblemKind::WorkloadShort];
+    snapshot.counts = *objects.counts();
+    snapshot.objects = Arc::new(objects);
+
+    let sidebar = sidebar_problem_counts(snapshot).expect("a badge");
+    assert_eq!((sidebar.count(), sidebar.incomplete), (1, true), "sidebar");
+    assert_eq!(sidebar.text(), "1+");
+    assert_eq!(
+        sidebar.details(),
+        "1 problem, 0 critical\nSome checks couldn't run, so there may be more"
+    );
+
+    let card = cluster_card::card(
+        ClusterRead {
+            definition: 0,
+            cluster: "kind-alpha".into(),
+            shown: "kind-alpha".into(),
+            tag: None,
+            blocked: None,
+            telemetry: Some(telemetry),
+            server: "https://alpha".to_owned(),
+            thresholds: Default::default(),
+        },
+        later,
+    );
+    assert_eq!(card.problem_count(), 1, "the card's count");
+    assert_eq!(card.worry(), WORRY_WARNING, "the card's ordering");
+
+    let set =
+        ClusterSet::new("team", vec![ClusterPin::new("kind-alpha", "https://alpha")]).unwrap();
+    let sets = rank(&[set], |_| MemberState::Watched {
+        status: KeepWatching::Watching,
+        unreachable: false,
+        card: Some(&card),
+        carried: false,
+    });
+    assert_eq!(sets[0].problems, 1, "the set's count");
+    assert!(
+        sets[0].line.contains("0 critical, 1 warning"),
+        "the set's line: {}",
+        sets[0].line
+    );
+}

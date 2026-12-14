@@ -175,8 +175,8 @@ fn problem_row(problem: &Problem, scope: &OpenScope) -> ProblemRow {
 /// are only counted apart.
 ///
 /// [`TelemetrySnapshot::counted_problems`]: flint_core::telemetry::TelemetrySnapshot::counted_problems
-pub fn problems_panel(
-    problems: &[Problem],
+pub fn problems_panel<'a>(
+    problems: impl IntoIterator<Item = &'a Problem>,
     settling: usize,
     readable: bool,
     incomplete: bool,
@@ -185,7 +185,7 @@ pub fn problems_panel(
     if !readable {
         return ProblemsPanel::Unknown;
     }
-    let mut listed: Vec<&Problem> = problems.iter().collect();
+    let mut listed: Vec<&Problem> = problems.into_iter().collect();
     let total = listed.len();
     listed.sort_by_cached_key(|problem| {
         let (kind, _, namespace, name) = subject_parts(&problem.id.subject);

@@ -378,6 +378,15 @@ fn state_of(read: &ClusterRead, status: &DashboardStatus) -> CardState {
     }
 }
 
+/// `snapshot`'s counted problems, shared rather than copied while none is settling.
+fn counted_problems(snapshot: &flint_core::telemetry::TelemetrySnapshot) -> Arc<[Problem]> {
+    if snapshot.settling.is_empty() {
+        Arc::clone(&snapshot.problems)
+    } else {
+        snapshot.counted_problems().cloned().collect()
+    }
+}
+
 fn short_kinds(lists: &ProblemLists) -> Vec<&'static str> {
     lists
         .get(&ProblemCategory::ShortWorkloads)
@@ -443,6 +452,7 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
     // Values carried from an earlier feed are shown, but check nothing now: the card is not
     // complete, and its problems cover nothing across clusters until its own feed reads (#1261).
     let current = usable.filter(|telemetry| !telemetry.carried);
+    let badge = current.and_then(|telemetry| telemetry.snapshot.problem_badge());
     ClusterCard {
         complete: current.is_some_and(|telemetry| {
             telemetry.snapshot.unchecked.is_empty() && telemetry.snapshot.unverified.is_empty()
@@ -454,10 +464,10 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
         },
         feed: usable.map(FeedId::of),
         // Covered when a kind that can hold a problem was read, whether or not one was found.
-        badge: current.and_then(|telemetry| telemetry.snapshot.problem_badge()),
+        badge,
         problems: current
-            .filter(|telemetry| telemetry.snapshot.problem_badge().is_some())
-            .map(|telemetry| telemetry.snapshot.counted_problems()),
+            .filter(|_| badge.is_some())
+            .map(|telemetry| counted_problems(&telemetry.snapshot)),
         server: member.server,
         definition: member.definition,
         cluster: member.cluster,

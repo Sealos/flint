@@ -643,6 +643,13 @@ mod tests {
     }
 
     #[test]
+    fn a_full_read_leaves_the_badge_complete() {
+        let badge = pass(&all_current()).problem_badge().expect("read");
+        assert_eq!(badge.total(), 0);
+        assert!(!badge.incomplete);
+    }
+
+    #[test]
     fn a_forbidden_hpa_read_is_not_checked_and_never_healthy() {
         let mut stores = all_current();
         stores.hpas.invalidate(failure(FailureCause::Forbidden));
@@ -699,6 +706,10 @@ mod tests {
         assert_eq!(snapshot.partial, keda);
         let found: Vec<ProblemKind> = snapshot.problems.iter().map(Problem::kind).collect();
         assert_eq!(found, [keda[0]]);
+        // The badge keeps the failure it knows about, and says the count may be short.
+        let badge = snapshot.problem_badge().expect("read");
+        assert_eq!(badge.total(), 1);
+        assert!(badge.incomplete);
         let ClusterSnapshot::Available { partial, .. } = snapshot.alert_snapshot() else {
             panic!("the cluster was read");
         };
