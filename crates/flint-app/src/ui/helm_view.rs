@@ -1344,11 +1344,13 @@ mod tests {
             driver: Driver::Secrets,
             read: vec!["demo".to_owned()],
             unread: 3,
+            unanswered: 0,
         };
         let config_maps = LimitedView {
             driver: Driver::ConfigMaps,
             read: Vec::new(),
             unread: 4,
+            unanswered: 0,
         };
         let list = |limited: Vec<LimitedView>| HelmOutput::Releases {
             releases: [release("web", "demo")].into(),

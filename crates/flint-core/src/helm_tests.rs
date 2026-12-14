@@ -507,6 +507,7 @@ fn a_limited_view_says_what_it_read() {
         driver: Driver::Secrets,
         read: vec!["apps".to_owned()],
         unread: 4,
+        unanswered: 0,
     };
     assert_eq!(
         one.note(),
@@ -517,6 +518,7 @@ fn a_limited_view_says_what_it_read() {
         driver: Driver::Secrets,
         read: ["a", "b", "c", "d", "e"].map(str::to_owned).to_vec(),
         unread: 1,
+        unanswered: 0,
     };
     assert!(
         many.note().contains("namespaces a, b, c and 2 more,"),
@@ -532,6 +534,7 @@ fn a_limited_view_names_its_driver() {
         driver: Driver::ConfigMaps,
         read: vec!["apps".to_owned()],
         unread: 2,
+        unanswered: 0,
     };
     assert_eq!(
         some.note(),
@@ -542,6 +545,7 @@ fn a_limited_view_names_its_driver() {
         driver: Driver::ConfigMaps,
         read: Vec::new(),
         unread: 3,
+        unanswered: 0,
     };
     assert!(
         none.note().contains("may not read ConfigMaps"),
@@ -552,6 +556,7 @@ fn a_limited_view_names_its_driver() {
         driver: Driver::Secrets,
         read: Vec::new(),
         unread: 3,
+        unanswered: 0,
     };
     assert!(
         no_secrets
@@ -560,6 +565,23 @@ fn a_limited_view_names_its_driver() {
         "{}",
         no_secrets.note()
     );
+}
+
+#[test]
+fn unanswered_namespaces_leave_permissions_uncertain() {
+    for read in [Vec::new(), vec!["apps".to_owned()]] {
+        let note = LimitedView {
+            driver: Driver::Secrets,
+            read,
+            unread: 1,
+            unanswered: 1,
+        }
+        .note();
+        assert!(note.contains("did not answer in time"), "{note}");
+        assert!(note.contains("Secrets may be unreadable"), "{note}");
+        assert!(!note.contains("may not read"), "{note}");
+        assert!(!note.contains("only in"), "{note}");
+    }
 }
 
 // A release found in both drivers is shown from its Secrets, as its panes read it, even where a
@@ -709,6 +731,30 @@ async fn the_pages_read_before_the_time_ran_out_are_listed() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_refused_namespace_list_limits_the_view_even_when_default_is_readable() {
+    let client = client(|path, _| match path {
+        "/api/v1/secrets" | "/api/v1/namespaces" => Some((403, json!({}))),
+        "/api/v1/configmaps" => Some((
+            200,
+            json!({"kind": "PartialObjectMetadataList", "items": []}),
+        )),
+        "/api/v1/namespaces/default/secrets" => Some((200, page("web", "default", None))),
+        _ => None,
+    });
+    let (rows, _, limited) = listed(&client).await;
+    assert_eq!(rows, ["web"]);
+    assert_eq!(
+        limited,
+        [LimitedView {
+            driver: Driver::Secrets,
+            read: vec!["default".to_owned()],
+            unread: 1,
+            unanswered: 0,
+        }]
+    );
+}
+
 // Namespace by namespace, those answered in time are shown, and no note says the others may not
 // be read: they were never refused.
 #[tokio::test(start_paused = true)]
@@ -820,6 +866,7 @@ async fn a_silent_namespace_does_not_hide_a_refusal() {
             driver: Driver::Secrets,
             read: vec!["apps".to_owned()],
             unread: 1,
+            unanswered: 1,
         }]
     );
 }

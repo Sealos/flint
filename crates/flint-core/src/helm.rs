@@ -200,8 +200,10 @@ pub struct LimitedView {
     pub driver: Driver,
     /// The namespaces whose objects were read, sorted.
     pub read: Vec<String>,
-    /// Namespaces where the read failed or was not tried, excluding unanswered requests.
+    /// Failed or untried reads, counting unknown namespaces as one when discovery fails.
     pub unread: usize,
+    /// Namespaces whose reads timed out without returning any objects, excluded from `unread`.
+    pub unanswered: usize,
 }
 
 impl LimitedView {
@@ -215,6 +217,17 @@ impl LimitedView {
                 "releases Helm keeps in ConfigMaps elsewhere are not shown",
             ),
         };
+        if self.unanswered > 0 {
+            let mut note = format!(
+                "Limited view: some namespaces did not answer in time when listing {objects}."
+            );
+            if self.unread > 0 || self.read.is_empty() {
+                note.push_str(&format!(
+                    " {objects} may be unreadable in other namespaces."
+                ));
+            }
+            return note;
+        }
         if self.read.is_empty() {
             return match self.driver {
                 Driver::Secrets => "Limited view: this cluster's credentials may not read \
@@ -479,8 +492,8 @@ async fn scan(
     }
 }
 
-/// The namespaces the cluster lists, or only the context's own when it lists none, to
-/// [`storage::MAX_NAMESPACES`]. Also how many were left out.
+/// Up to [`storage::MAX_NAMESPACES`] namespaces and the number left untried. If the list
+/// fails or is empty, try the context's namespace and count the unknown remainder as one.
 async fn namespaces_to_try(client: &kube::Client, deadline: Instant) -> (Vec<String>, usize) {
     let mut namespaces = match storage::list_metadata(
         client,
@@ -497,7 +510,7 @@ async fn namespaces_to_try(client: &kube::Client, deadline: Instant) -> (Vec<Str
             .map(|meta| meta.name)
             .filter(|name| is_dns1123_label(name))
             .collect::<Vec<_>>(),
-        _ => vec![client.default_namespace().to_owned()],
+        _ => return (vec![client.default_namespace().to_owned()], 1),
     };
     namespaces.sort();
     let untried = namespaces.len().saturating_sub(storage::MAX_NAMESPACES);
@@ -506,8 +519,8 @@ async fn namespaces_to_try(client: &kube::Client, deadline: Instant) -> (Vec<Str
 }
 
 /// `driver`'s objects in each of `namespaces`, with a [`LimitedView`] saying which could be
-/// read. Failed reads and `untried` namespaces count as unread. Unanswered requests
-/// are reported separately by [`Listing::timed_out`].
+/// read if any reads failed or were untried. Unanswered requests set [`Listing::timed_out`]
+/// and are counted separately without triggering a limited view on their own.
 async fn namespace_by_namespace(
     client: &kube::Client,
     driver: Driver,
@@ -529,12 +542,14 @@ async fn namespace_by_namespace(
     let mut listing = Listing::default();
     let mut read = Vec::new();
     let mut unread = untried;
+    let mut unanswered = 0;
     let mut failure = None;
     for (namespace, result) in results {
         match result {
             Ok(listed) => {
                 listing.timed_out |= listed.timed_out;
                 if listed.timed_out && listed.items.is_empty() {
+                    unanswered += 1;
                     failure.get_or_insert(HelmError::TimedOut);
                     continue;
                 }
@@ -560,6 +575,7 @@ async fn namespace_by_namespace(
             driver,
             read,
             unread,
+            unanswered,
         });
     }
     Scan { listing, readable }
