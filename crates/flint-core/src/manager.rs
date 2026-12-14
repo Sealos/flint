@@ -431,6 +431,8 @@ enum Internal {
         revocations: u64,
         /// The kubeconfig load it was checked against.
         load: Arc<kubeconfig::LoadedKubeconfig>,
+        /// The generation of the cluster's slot in that load.
+        generation: Option<u64>,
     },
     /// The credential of a member's connection made under consent, attempt `attempt`, failed
     /// or was refused.
@@ -2080,7 +2082,8 @@ impl ClusterManager {
                 consent,
                 revocations,
                 load,
-            } => self.sign_in_restored(cluster, sign_in, consent, (revocations, load)),
+                generation,
+            } => self.sign_in_restored(cluster, sign_in, consent, (revocations, load, generation)),
             Internal::MemberCredentialFailed { cluster, attempt } => {
                 self.member_credential_failed(&cluster, attempt, running_set::consent_ended());
             }

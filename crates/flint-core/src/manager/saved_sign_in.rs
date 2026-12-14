@@ -115,6 +115,7 @@ impl ClusterManager {
             let definition = self.sign_in(&id);
             let revocations = self.keep.grants.revocations(&id);
             let load = Arc::clone(&self.kubeconfig);
+            let generation = self.cluster(&id).map(|slot| slot.generation);
             let internal = self.internal_tx.clone();
             self.keep.restoring.insert(id.clone());
             let record = sign_in.clone();
@@ -132,6 +133,7 @@ impl ClusterManager {
                     consent,
                     revocations,
                     load,
+                    generation,
                 });
             });
         }
@@ -161,23 +163,28 @@ impl ClusterManager {
     }
 
     /// A saved consent was read back ([`Self::restore_saved_sign_ins`]): holds it if it is still
-    /// the one saved, the kubeconfig load it was checked against is still the current one, no
+    /// the one saved, the context's definition is still the one it was checked against, no
     /// consent was given or voided meanwhile, and its grant was not ended since. Anything else
     /// holds nothing, and the next pass removes it: a definition that changed while it was read,
-    /// even back again, asks once more.
+    /// even back again, asks once more. A load of the files that changed nothing of the context
+    /// keeps its slot, whose generation any change replaces, so a read that only repeats the
+    /// last one (the watcher's first read at launch, say) holds it.
     pub(in crate::manager) fn sign_in_restored(
         &mut self,
         id: ClusterId,
         sign_in: SavedSignIn,
         consent: Option<PluginConsent>,
-        (revocations, load): (u64, Arc<LoadedKubeconfig>),
+        (revocations, load, generation): (u64, Arc<LoadedKubeconfig>, Option<u64>),
     ) {
         self.keep.restoring.remove(&id);
         let Some(consent) = consent else {
             tracing::debug!("a saved background sign-in consent no longer holds");
             return;
         };
-        if !Arc::ptr_eq(&load, &self.kubeconfig) || self.keep.grants.quitting() {
+        let unchanged = Arc::ptr_eq(&load, &self.kubeconfig)
+            || generation
+                .is_some_and(|at| self.cluster(&id).map(|slot| slot.generation) == Some(at));
+        if !unchanged || self.keep.grants.quitting() {
             return;
         }
         let Some(entry) = self.settings.watched_cluster(&id) else {
