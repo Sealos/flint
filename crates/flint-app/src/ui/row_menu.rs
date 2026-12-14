@@ -759,12 +759,16 @@ impl RowActions {
     fn pause_writes(&mut self, why: String) {
         self.unlock = None;
         self.shell_picker = false;
-        if has_sessions(self.subject) || !self.writes.is_empty() {
+        if has_sessions(self.subject) || self.forward.is_some() || !self.writes.is_empty() {
             // Keep more specific refusals (a deleted pod or an operation in progress).
             let why = first_line(&why, MAX_REASON);
             if self.shell.is_ok() || self.shell_protected {
                 self.shell = Err(why.clone());
                 self.shell_protected = false;
+            }
+            if matches!(self.forward, Some(Ok(()))) || self.forward_protected {
+                self.forward = Some(Err(why.clone()));
+                self.forward_protected = false;
             }
             self.writes_paused = Some(why);
         }
@@ -1705,6 +1709,49 @@ pub(in crate::ui) mod tests {
         assert!(a.writes.iter().all(|w| !a.says_reason(&w.can, false)));
         assert!(a.says_reason(&Err("another operation is running".into()), false));
         assert_eq!(entries.iter().filter(|e| !e.enabled).count(), 3);
+    }
+
+    #[test]
+    fn paused_forward_replaces_protection_on_pods_and_non_deletable_services() {
+        let why = "kubeconfig is unreadable";
+        for subject in [Subject::Pod, Subject::Other] {
+            let mut a = RowActions {
+                subject,
+                forward: Some(Err("alpha is protected (read-only in Flint)".into())),
+                forward_protected: true,
+                unlock: Some(UnlockEntry {
+                    cluster: "alpha".into(),
+                    name: "alpha".into(),
+                    tip: "alpha".into(),
+                }),
+                ..pod_actions()
+            };
+            a.pause_writes(why.into());
+            let (header, entries) = menu_state(&a);
+            assert_eq!(header.as_deref(), Some(why));
+            assert!(a.unlock.is_none());
+            assert!(!a.forward_protected);
+            let forward = entries.iter().find(|e| e.label == "Forward Port").unwrap();
+            assert!(!forward.enabled);
+            assert_eq!(forward.reason.as_deref(), Some(why));
+            assert!(!a.says_reason(&forward_in_menu(&a).unwrap(), protected_once(&a)));
+        }
+    }
+
+    #[test]
+    fn paused_forward_disables_open_ports_and_keeps_specific_refusals() {
+        let why = "kubeconfig is unreadable";
+        let busy = "another operation is running";
+        for (can, reason) in [(Ok(()), why), (Err(busy.into()), busy)] {
+            let mut a = RowActions {
+                forward: Some(can),
+                ..pod_actions()
+            };
+            a.pause_writes(why.into());
+            let shown = forward_in_menu(&a).unwrap();
+            assert_eq!(shown, Err(reason.into()));
+            assert_eq!(a.says_reason(&shown, protected_once(&a)), reason != why);
+        }
     }
 
     #[test]
