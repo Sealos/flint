@@ -198,9 +198,9 @@ pub struct HelmDetails {
 pub struct LimitedView {
     /// Where Helm keeps the releases this is about.
     pub driver: Driver,
-    /// The namespaces whose objects were read, sorted. Empty when none could be.
+    /// The namespaces whose objects were read, sorted.
     pub read: Vec<String>,
-    /// Namespaces that could not be read, or were not tried.
+    /// Namespaces where the read failed or was not tried, excluding unanswered requests.
     pub unread: usize,
 }
 
@@ -506,8 +506,8 @@ async fn namespaces_to_try(client: &kube::Client, deadline: Instant) -> (Vec<Str
 }
 
 /// `driver`'s objects in each of `namespaces`, with a [`LimitedView`] saying which could be
-/// read; `untried` namespaces were left out. One that runs out of time gives no
-/// [`LimitedView`], which says what credentials may read: not answering says nothing of that.
+/// read. Failed reads and `untried` namespaces count as unread. Unanswered requests
+/// are reported separately by [`Listing::timed_out`].
 async fn namespace_by_namespace(
     client: &kube::Client,
     driver: Driver,
@@ -535,7 +535,6 @@ async fn namespace_by_namespace(
             Ok(listed) => {
                 listing.timed_out |= listed.timed_out;
                 if listed.timed_out && listed.items.is_empty() {
-                    unread += 1;
                     failure.get_or_insert(HelmError::TimedOut);
                     continue;
                 }
@@ -556,7 +555,7 @@ async fn namespace_by_namespace(
     } else {
         Ok(())
     };
-    if !listing.timed_out {
+    if unread > 0 {
         listing.limited.push(LimitedView {
             driver,
             read,

@@ -791,3 +791,35 @@ async fn a_silent_driver_beside_refused_secrets_is_a_timeout() {
         Err(HelmError::TimedOut)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_namespace_does_not_hide_a_refusal() {
+    let client = client(|path, _| match path {
+        "/api/v1/secrets" | "/api/v1/namespaces/locked/secrets" => Some((403, json!({}))),
+        "/api/v1/configmaps" => Some((
+            200,
+            json!({"kind": "PartialObjectMetadataList", "items": []}),
+        )),
+        "/api/v1/namespaces" => Some((
+            200,
+            json!({"kind": "PartialObjectMetadataList", "items": [
+                {"metadata": {"name": "apps"}},
+                {"metadata": {"name": "locked"}},
+                {"metadata": {"name": "slow"}}
+            ]}),
+        )),
+        "/api/v1/namespaces/apps/secrets" => Some((200, page("web", "apps", None))),
+        _ => None,
+    });
+    let (rows, timed_out, limited) = listed(&client).await;
+    assert_eq!(rows, ["web"]);
+    assert!(timed_out);
+    assert_eq!(
+        limited,
+        [LimitedView {
+            driver: Driver::Secrets,
+            read: vec!["apps".to_owned()],
+            unread: 1,
+        }]
+    );
+}
