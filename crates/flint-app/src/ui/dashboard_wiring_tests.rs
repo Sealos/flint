@@ -1441,6 +1441,7 @@ fn a_pod_with_two_crash_looping_containers_counts_once_everywhere() {
     let card = cluster_card::card(
         ClusterRead {
             definition: 0,
+            fingerprint: 0,
             cluster: "kind-alpha".into(),
             shown: "kind-alpha".into(),
             tag: None,
@@ -1513,6 +1514,7 @@ fn a_short_deployment_shows_while_daemonsets_cannot_be_read() {
     let card = cluster_card::card(
         ClusterRead {
             definition: 0,
+            fingerprint: 0,
             cluster: "kind-alpha".into(),
             shown: "kind-alpha".into(),
             tag: None,
