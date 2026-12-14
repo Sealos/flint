@@ -424,7 +424,7 @@ async fn discovery_fills_the_navigation_and_kinds_open_from_it(cx: &mut TestAppC
     })
     .await;
     let state = t.description(cx, "cluster-kind-alpha").unwrap();
-    assert!(state.contains("\nConnecting\n"), "{state}");
+    assert!(state.contains("\nConnecting…\n"), "{state}");
     // Connecting, before discovery: nothing to open yet.
     assert!(!nav(cx, &t).read_with(cx, |n, _| n.has_sections()));
     assert!(matches!(
