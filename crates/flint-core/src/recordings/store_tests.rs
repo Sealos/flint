@@ -1257,6 +1257,115 @@ fn a_crashed_writers_recordings_are_ended_on_open() {
     assert!(!lock.exists(), "a gone writer's lock file is removed");
 }
 
+// A list tells which open recordings a gone writer left, from the store itself and from a
+// read-only reader, without removing the gone writer's lock file: only a writer tidies. Its own
+// and another live writer's recordings are running.
+#[test]
+fn a_list_marks_what_a_gone_writer_left_and_only_looks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path());
+    let own = running(&mut store, "own");
+    let mut other = open(dir.path());
+    let theirs = running(&mut other, "theirs");
+    let gone = left_running(&mut store, "gone", &"4".repeat(32));
+    let lock = dir
+        .path()
+        .join(OWNERS_DIR)
+        .join(format!("{}.lock", "4".repeat(32)));
+    std::fs::write(&lock, "").unwrap();
+    let ended = running(&mut store, "ended");
+    store.stop(ended, 2).unwrap();
+
+    let reader = super::Reader::open(dir.path()).unwrap().unwrap();
+    let super::Answer::List(read) = reader.query(super::Query::List).unwrap() else {
+        panic!("a list");
+    };
+    for listed in [store.recordings().unwrap(), read] {
+        let of = |id: RecordingId| listed.iter().find(|s| s.id == id).unwrap();
+        assert!(of(own).running() && !of(own).abandoned);
+        assert!(of(theirs).running() && !of(theirs).abandoned);
+        assert!(of(gone).abandoned && !of(gone).running());
+        assert_eq!(of(gone).ended_ms, None, "a list ends nothing");
+        assert!(!of(ended).abandoned && !of(ended).running());
+    }
+    assert!(lock.exists(), "a list leaves a gone writer's file");
+    drop(other);
+    // Once the other writer is gone, its recording lists as left too.
+    let listed = store.recordings().unwrap();
+    assert!(listed.iter().any(|s| s.id == theirs && s.abandoned));
+}
+
+// A recording a crashed writer left open, once a writer opens, ends at the last it stored (its
+// pause's start here, the line before it otherwise), not when the writer opened, however much
+// later; and it still lists as interrupted, from the store and from a reader.
+#[test]
+fn a_crashed_writers_recording_ends_at_its_last_row_and_stays_interrupted() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = {
+        let mut store = open(dir.path());
+        let id = running(&mut store, "a");
+        store
+            .append(id, &identity(), lines(vec![line(40, "last words")]))
+            .unwrap();
+        id
+    };
+    let paused = {
+        let mut store = open(dir.path());
+        left_running(&mut store, "b", &"5".repeat(32))
+    };
+    let store = open(dir.path());
+    assert_eq!(ended_ms(&store, id), Some(40), "its last line");
+    assert_eq!(ended_ms(&store, paused), Some(1), "its pause's start");
+    assert_eq!(open_gaps(&store, paused), 0);
+    let reader = super::Reader::open(dir.path()).unwrap().unwrap();
+    let super::Answer::List(read) = reader.query(super::Query::List).unwrap() else {
+        panic!("a list");
+    };
+    for listed in [store.recordings().unwrap(), read] {
+        for id in [id, paused] {
+            let summary = listed.iter().find(|s| s.id == id).unwrap();
+            assert!(summary.abandoned && !summary.running());
+        }
+    }
+}
+
+// Opening a store tidies a gone writer's lock file even when nothing is recording.
+#[test]
+fn opening_removes_a_gone_writers_file_with_nothing_running() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open(dir.path()));
+    let lock = dir
+        .path()
+        .join(OWNERS_DIR)
+        .join(format!("{}.lock", "5".repeat(32)));
+    std::fs::write(&lock, "").unwrap();
+    let _store = open(dir.path());
+    assert!(!lock.exists(), "a gone writer's lock file is removed");
+}
+
+// A store an older build wrote names no writers: nothing in it lists as left by a gone one.
+#[test]
+fn an_older_store_lists_nothing_as_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DATABASE_FILE);
+    {
+        let mut conn = rusqlite::Connection::open(&path).unwrap();
+        super::schema::ensure_up_to(&mut conn, 1).unwrap();
+        conn.execute_batch(
+            "INSERT INTO clusters (id, identity, context, enabled)
+                 VALUES (1, zeroblob(32), 'dev', 1);
+             INSERT INTO recordings (cluster_id, namespace, target_kind, target, started_ms)
+                 VALUES (1, 'shop', 'pod', 'p', 5);",
+        )
+        .unwrap();
+    }
+    let reader = super::Reader::open(dir.path()).unwrap().unwrap();
+    let super::Answer::List(listed) = reader.query(super::Query::List).unwrap() else {
+        panic!("a list");
+    };
+    assert!(listed[0].running() && !listed[0].abandoned);
+}
+
 #[test]
 fn a_gone_writers_running_target_is_taken_over() {
     let dir = tempfile::tempdir().unwrap();

@@ -2061,9 +2061,11 @@ impl Workspace {
                 let core = self.model.read(cx).core().clone();
                 let startup_logs = std::mem::take(&mut self.startup_logs);
                 let guards = super::write_binding::ConnectionGuards::new(&self.model);
+                let fingerprint = self.read_fingerprint(&object.cluster, cx);
                 let detail = cx.new(|cx| {
                     let mut detail = DetailView::new(core, object, tab, window, cx);
                     detail.set_connection_guards(guards);
+                    detail.set_read_fingerprint(fingerprint);
                     if startup_logs {
                         detail.open_logs_when_loaded(cx);
                     }

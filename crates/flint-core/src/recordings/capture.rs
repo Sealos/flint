@@ -53,6 +53,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a pod's uid still claims its events after the pod was last listed, so the events of
 /// a pod deleted between two checks are kept.
 const RECENT_POD: Duration = Duration::from_secs(10 * 60);
+/// How long a Stop waits to check the workload, for lines still waiting to be admitted.
+const STOP_CHECK: Duration = Duration::from_secs(2);
 /// Tries at ending the recording in the store before giving up.
 const STOP_TRIES: usize = 10;
 /// Most reads of each feed at a stop, for what it already has: a feed that always has more
@@ -69,6 +71,18 @@ pub(crate) enum Unavailable {
     /// The context changed or is gone, or the connection is another identity: the recording can
     /// never go on.
     Ended,
+    /// The core that runs the recording is gone (its manager no longer answers): the recording
+    /// ends as interrupted, as after a crash, never as if it had been stopped.
+    Gone,
+}
+
+/// Why a capture's `stop` resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// Stop was sent: the end is stored, with what waits.
+    Stop,
+    /// What could send Stop is gone without sending one: the recording ends as interrupted.
+    Gone,
 }
 
 /// The current client of the recording's cluster, asked for at every check. It answers only
@@ -79,7 +93,13 @@ pub(crate) type Clients =
 /// Whose events belong to the recording, besides its pods'.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Watched {
-    Workload { kind: String, name: String },
+    /// A workload by kind and name, and, when a start was read with it, its uid: the recording
+    /// ends once the name is another object's, and keeps only that object's own events.
+    Workload {
+        kind: String,
+        name: String,
+        uid: Option<String>,
+    },
     Pod(String),
     Selector(String),
 }
@@ -195,11 +215,13 @@ fn row_bytes(row: &LogRow) -> usize {
 }
 
 /// Runs `capture` until `stop` resolves or the recording can never go on, then ends the
-/// recording. `logs` read its log streams. Says whether the store recorded the end.
+/// recording. `logs` read its log streams. Says whether the store recorded the end as a stop.
+/// When the core is gone ([`Ending::Gone`], [`Unavailable::Gone`]) it is ended as interrupted
+/// instead, and this says false.
 pub(crate) async fn run(
     capture: Capture,
     mut logs: Vec<Logs>,
-    stop: impl Future<Output = ()>,
+    stop: impl Future<Output = Ending>,
 ) -> bool {
     let mut seen = Seen::default();
     let mut gap: Option<GapReason> = None;
@@ -210,6 +232,17 @@ pub(crate) async fn run(
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     }
     let mut selector_known = false;
+    // When the workload may be read again to admit a new pod's lines.
+    let mut retry = Retry::default();
+    // Ended by Stop, not because the recording can never go on.
+    let mut stopped = false;
+    // Ended because the core that ran it is gone.
+    let mut gone = false;
+    if capture.bound_workload() {
+        for log in &mut logs {
+            log.streams.bind();
+        }
+    }
     // Markers of failed instances' logs that could not be read, until the store takes rows.
     let mut markers: Vec<EventRow> = Vec::new();
     tokio::pin!(stop);
@@ -217,14 +250,22 @@ pub(crate) async fn run(
         // Stop and the timers come before the logs, so a busy feed never holds a check back.
         tokio::select! {
             biased;
-            () = &mut stop => break,
+            ending = &mut stop => {
+                stopped = ending == Ending::Stop;
+                gone = !stopped;
+                break;
+            }
             _ = check.tick() => {
                 let known = Known::of(&logs);
                 // What this check finds is remembered as recorded only once the store has it.
                 let mut next = seen.clone();
                 let sampled = tokio::select! {
                     biased;
-                    () = &mut stop => break,
+                    ending = &mut stop => {
+                        stopped = ending == Ending::Stop;
+                        gone = !stopped;
+                        break;
+                    }
                     sampled = tokio::time::timeout(
                         READ_TIMEOUT,
                         capture.sample(known, &mut next),
@@ -233,8 +274,18 @@ pub(crate) async fn run(
                 match sampled {
                     Err(_) => tracing::debug!("a recording's check timed out"),
                     Ok(Err(Unavailable::Ended)) => break,
+                    Ok(Err(Unavailable::Gone)) => {
+                        gone = true;
+                        break;
+                    }
                     Ok(Err(reason)) => capture.pause(&mut gap, gap_reason(reason)).await,
-                    Ok(Ok(batch)) => {
+                    // The workload could not be checked: nothing of this check is the
+                    // recording's, and it is read again next time.
+                    Ok(Ok(None)) => tracing::debug!("a recording's check was skipped"),
+                    Ok(Ok(Some(batch))) => {
+                        // The workload was found unchanged: every pod seen before is its.
+                        admit(&mut logs, &mut held);
+                        retry = Retry::default();
                         capture.resume(&mut gap).await;
                         // Nothing goes while paused: the store refuses it, and the next check
                         // after the resume reads it again.
@@ -298,11 +349,46 @@ pub(crate) async fn run(
                         capture.submit(Batch { events, ..Batch::default() });
                     }
                 }
+                // A new pod's lines are kept only once the workload is found unchanged after
+                // they were seen: a replacement under the name could match its selector. Until
+                // then they are held.
+                if waiting(&logs) && retry.due() {
+                    let bound = tokio::select! {
+                        biased;
+                        ending = &mut stop => {
+                            stopped = ending == Ending::Stop;
+                            gone = !stopped;
+                            break;
+                        }
+                        bound = capture.still_bound() => bound,
+                    };
+                    match bound {
+                        Some(true) => {
+                            admit(&mut logs, &mut held);
+                            retry = Retry::default();
+                        }
+                        Some(false) => break,
+                        None => retry.failed(),
+                    }
+                }
             }
         }
     }
-    // What the feeds already read goes too, not only what was taken from them.
+    if gone {
+        // Nothing is checked or kept any more: what waits is lost, as in a crash.
+        held.lose();
+        capture.interrupt().await;
+        return false;
+    }
+    // What the feeds already read goes too, not only what was taken from them: on a Stop, what
+    // waits is kept if the workload is still the one recorded.
     drain(&mut logs, &mut held);
+    if stopped && waiting(&logs) {
+        let bound = tokio::time::timeout(STOP_CHECK, capture.still_bound()).await;
+        if let Ok(Some(true)) = bound {
+            admit(&mut logs, &mut held);
+        }
+    }
     if gap.is_none() {
         capture.submit(Batch {
             lines: held.take(),
@@ -313,6 +399,50 @@ pub(crate) async fn run(
         held.lose();
     }
     capture.end().await
+}
+
+/// Whether a stream of `logs` waits for a check to admit it.
+fn waiting(logs: &[Logs]) -> bool {
+    logs.iter()
+        .any(|log| log.streams.unadmitted(log.tap.pods().map(|pods| &**pods)))
+}
+
+/// Admits every stream `logs` have seen, their held lines into `held`.
+fn admit(logs: &mut [Logs], held: &mut Held) {
+    for log in logs {
+        let pods = log.tap.pods().cloned();
+        log.streams.admit(pods.as_deref(), &mut held.rows);
+    }
+    held.weigh();
+}
+
+/// When the workload may be read again to admit a new pod's lines: after a read that failed,
+/// later each time, up to a check's interval.
+struct Retry {
+    failed_at: Option<tokio::time::Instant>,
+    wait: Duration,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Retry {
+            failed_at: None,
+            wait: FLUSH_EVERY,
+        }
+    }
+}
+
+impl Retry {
+    fn due(&self) -> bool {
+        self.failed_at.is_none_or(|at| at.elapsed() >= self.wait)
+    }
+
+    fn failed(&mut self) {
+        if self.failed_at.is_some() {
+            self.wait = (self.wait * 2).min(SAMPLE_EVERY);
+        }
+        self.failed_at = Some(tokio::time::Instant::now());
+    }
 }
 
 /// Takes what `logs` have read, and what their feeds have ready, into `held`, without waiting for
@@ -478,6 +608,17 @@ impl Capture {
         false
     }
 
+    /// Ends the recording as interrupted, once: the core that ran it is gone, so there is no
+    /// waiting for a busy writer.
+    async fn interrupt(&self) {
+        let id = self.id;
+        match self.recorder.call(move |s| s.interrupt(id)).await {
+            Ok(Ok(())) | Err(super::RecorderError::Closed) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "a recording could not be ended"),
+            Err(error) => tracing::debug!(%error, "a recording could not be ended"),
+        }
+    }
+
     /// Opens a gap, unless one is open.
     async fn pause(&self, gap: &mut Option<GapReason>, reason: GapReason) {
         if gap.is_some() {
@@ -510,9 +651,13 @@ impl Capture {
 
     /// One check: the recording's events and its pods' usage not recorded yet. A refused
     /// credential is [`Unavailable::SignInNeeded`]; any other failure leaves that part out until
-    /// the next check.
-    async fn sample(&self, known: Known, seen: &mut Seen) -> Result<Batch, Unavailable> {
+    /// the next check. `None` when the workload the recording is bound to could not be checked,
+    /// before or after the read: its selector may match a replacement's pods by then.
+    async fn sample(&self, known: Known, seen: &mut Seen) -> Result<Option<Batch>, Unavailable> {
         let client = (self.clients)().await?;
+        if !self.check_workload(&client).await? {
+            return Ok(None);
+        }
         let mut batch = Batch::default();
         let pods = self.pods(&client, known).await?;
         let now = now_ms();
@@ -539,10 +684,68 @@ impl Capture {
             Err(MetricsError::NotInstalled) => {}
             Err(error) => tracing::debug!(%error, "pod usage not read"),
         }
-        Ok(batch)
+        if self.bound_workload() && !self.check_workload(&client).await? {
+            return Ok(None);
+        }
+        Ok(Some(batch))
     }
 
-    /// The recording's pods now. A single pod is bound to the uid of [`Capture::pod_pin`].
+    /// The recording follows a workload by the uid it was started with.
+    fn bound_workload(&self) -> bool {
+        matches!(&self.watched, Watched::Workload { uid: Some(_), .. })
+    }
+
+    /// Whether the workload the recording follows still has its uid: `None` when that could
+    /// not be read in time, so nothing is admitted until it is.
+    async fn still_bound(&self) -> Option<bool> {
+        let read = async {
+            let client = (self.clients)().await.ok()?;
+            match self.check_workload_read(&client).await {
+                Ok(same) => Some(same),
+                Err(error) => {
+                    tracing::debug!(error = %crate::cluster::error_chain(&error), "workload not read");
+                    None
+                }
+            }
+        };
+        tokio::time::timeout(READ_TIMEOUT, read)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Whether the workload is still the one the recording was started on, by uid; `true` when
+    /// it is not bound to one.
+    async fn check_workload_read(&self, client: &kube::Client) -> Result<bool, kube::Error> {
+        let Watched::Workload {
+            kind,
+            name,
+            uid: Some(uid),
+        } = &self.watched
+        else {
+            return Ok(true);
+        };
+        let found = workload_uid(client.clone(), &self.namespace, kind, name).await?;
+        Ok(found.as_deref() == Some(uid.as_str()))
+    }
+
+    /// Ends the recording once the workload it was started on, by uid, is gone or another object
+    /// took its name: its selector could match the replacement's pods. `false` when it could not
+    /// be read, which says nothing either way: nothing read now is kept.
+    async fn check_workload(&self, client: &kube::Client) -> Result<bool, Unavailable> {
+        match self.check_workload_read(client).await {
+            Ok(true) => Ok(true),
+            Ok(false) => Err(Unavailable::Ended),
+            Err(error) => {
+                signed_out(&error)?;
+                tracing::debug!(error = %crate::cluster::error_chain(&error), "workload not read");
+                Ok(false)
+            }
+        }
+    }
+
+    /// The recording's pods now. A single pod is bound to the uid of [`Capture::pod_pin`], and
+    /// [`Unavailable::Ended`] once that pod is gone or replaced.
     async fn pods(&self, client: &kube::Client, known: Known) -> Result<Pods, Unavailable> {
         let selector = match &self.watched {
             Watched::Pod(name) => {
@@ -555,7 +758,16 @@ impl Capture {
                         None
                     }
                 };
-                return Ok(single_pod(name, &self.pod_pin, found));
+                let pods = single_pod(name, &self.pod_pin, found.clone());
+                // The pod it was bound to is gone, or another took its name: it ends, as a
+                // workload's recording does. Not read says nothing either way.
+                let bound = self.pod_pin.get().cloned().flatten();
+                if let (Some(bound), Some(now)) = (bound, found)
+                    && now.as_deref() != Some(bound.as_str())
+                {
+                    return Err(Unavailable::Ended);
+                }
+                return Ok(pods);
             }
             Watched::Selector(selector) => Some(selector.clone()),
             Watched::Workload { .. } => known.selector,
@@ -589,6 +801,43 @@ impl Capture {
                 })
             }
         }
+    }
+}
+
+/// The uid of workload `name` of `kind` in `namespace` now; `None` when there is none.
+async fn workload_uid(
+    client: kube::Client,
+    namespace: &str,
+    kind: &str,
+    name: &str,
+) -> Result<Option<String>, kube::Error> {
+    use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
+    use k8s_openapi::api::batch::v1::Job;
+    async fn of<K>(
+        client: kube::Client,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<String>, kube::Error>
+    where
+        K: kube::Resource<Scope = k8s_openapi::NamespaceResourceScope>
+            + Clone
+            + std::fmt::Debug
+            + serde::de::DeserializeOwned,
+        K::DynamicType: Default,
+    {
+        let meta = Api::<K>::namespaced(client, namespace)
+            .get_metadata_opt(name)
+            .await?;
+        Ok(meta.and_then(|m| m.metadata.uid))
+    }
+    match kind {
+        "Deployment" => of::<Deployment>(client, namespace, name).await,
+        "StatefulSet" => of::<StatefulSet>(client, namespace, name).await,
+        "DaemonSet" => of::<DaemonSet>(client, namespace, name).await,
+        "ReplicaSet" => of::<ReplicaSet>(client, namespace, name).await,
+        "Job" => of::<Job>(client, namespace, name).await,
+        // Not a kind a recording follows: nothing to tell.
+        _ => Ok(None),
     }
 }
 
@@ -691,6 +940,50 @@ pub(super) struct Streams {
     runs: HashMap<usize, (Arc<LineSource>, LogSource)>,
     /// What lines without a source (a single container's) are tagged as.
     untagged: Arc<LineSource>,
+    /// For a recording bound to a workload's uid, the streams whose lines it keeps: those seen
+    /// before a check found the workload still had that uid, by the address of their
+    /// [`LineSource`], held so the address is not reused. `None` keeps every stream's lines.
+    admitted: Option<HashMap<usize, Arc<LineSource>>>,
+    /// Lines of streams not admitted yet, held until a check admits them, by the same key. A
+    /// stream whose pod is gone before any check stays here until one does.
+    parked: HashMap<usize, Parked>,
+    /// Lines and bytes parked in all, at most [`PARKED_LINES`] and [`PARKED_BYTES`].
+    parked_lines: usize,
+    parked_bytes: usize,
+}
+
+/// Most lines, and bytes of them, held for streams not admitted yet. Past either, a stream's
+/// further lines are lost, and with them the rest of its run.
+const PARKED_LINES: usize = 5_000;
+const PARKED_BYTES: usize = 2 * 1024 * 1024;
+
+/// A stream's lines held until it is admitted.
+struct Parked {
+    tag: Arc<LineSource>,
+    lines: Vec<ParkedLine>,
+    /// A line was dropped at the cap: from there on the stream stores nothing.
+    lost: bool,
+    /// Lines were missed after the last one parked: what follows is after a loss.
+    loss_pending: bool,
+}
+
+impl Parked {
+    fn new(tag: &Arc<LineSource>) -> Self {
+        Parked {
+            tag: tag.clone(),
+            lines: Vec::new(),
+            lost: false,
+            loss_pending: false,
+        }
+    }
+}
+
+struct ParkedLine {
+    at_ms: i64,
+    text: String,
+    truncated: bool,
+    /// Lines may be missing before this one.
+    after_loss: bool,
 }
 
 impl Streams {
@@ -699,7 +992,73 @@ impl Streams {
             next: 0,
             runs: HashMap::new(),
             untagged: Arc::new(untagged),
+            admitted: None,
+            parked: HashMap::new(),
+            parked_lines: 0,
+            parked_bytes: 0,
         }
+    }
+
+    /// Keeps only the lines of streams [`Self::admit`] admits from now on; the others' wait.
+    pub(super) fn bind(&mut self) {
+        self.admitted.get_or_insert_with(HashMap::new);
+    }
+
+    /// Whether a stream waits to be admitted: lines are parked for it, or `pods` lists it.
+    pub(super) fn unadmitted(&self, pods: Option<&PodSetStatus>) -> bool {
+        self.admitted.as_ref().is_some_and(|admitted| {
+            !self.parked.is_empty()
+                || pods.is_some_and(|pods| {
+                    pods.streams
+                        .iter()
+                        .any(|s| !admitted.contains_key(&(Arc::as_ptr(&s.source) as usize)))
+                })
+        })
+    }
+
+    /// Admits every stream seen so far, listed in `pods` or with lines parked: the workload was
+    /// found unchanged after they were seen. Their parked lines become rows in `out`, in order.
+    pub(super) fn admit(&mut self, pods: Option<&PodSetStatus>, out: &mut Vec<LogRow>) {
+        let Some(admitted) = &mut self.admitted else {
+            return;
+        };
+        for stream in pods.iter().flat_map(|p| p.streams.iter()) {
+            admitted.insert(Arc::as_ptr(&stream.source) as usize, stream.source.clone());
+        }
+        let parked = std::mem::take(&mut self.parked);
+        (self.parked_lines, self.parked_bytes) = (0, 0);
+        for (key, parked) in parked {
+            if let Some(admitted) = &mut self.admitted {
+                admitted.insert(key, parked.tag.clone());
+            }
+            let run = self.run(&parked.tag);
+            for line in parked.lines {
+                if line.after_loss {
+                    run.lose_next();
+                }
+                out.push(run.row(line.at_ms, line.text, line.truncated));
+            }
+            if parked.lost || parked.loss_pending {
+                run.lose_next();
+            }
+        }
+    }
+
+    /// Holds `line` of a stream not admitted yet, within the caps.
+    fn park(&mut self, tag: &Arc<LineSource>, line: ParkedLine) {
+        let key = Arc::as_ptr(tag) as usize;
+        let size = line.text.len() + ROW_BYTES;
+        let full = self.parked_lines >= PARKED_LINES || self.parked_bytes + size > PARKED_BYTES;
+        let parked = self.parked.entry(key).or_insert_with(|| Parked::new(tag));
+        if full || parked.lost {
+            parked.lost = true;
+            return;
+        }
+        let mut line = line;
+        line.after_loss |= std::mem::take(&mut parked.loss_pending);
+        parked.lines.push(line);
+        self.parked_lines += 1;
+        self.parked_bytes += size;
     }
 
     fn run(&mut self, tag: &Arc<LineSource>) -> &LogSource {
@@ -729,6 +1088,9 @@ impl Streams {
             for (_, run) in self.runs.values() {
                 run.lose_next();
             }
+            for parked in self.parked.values_mut() {
+                parked.loss_pending = true;
+            }
             self.next = lines.first_id();
         }
         let (mut taken, mut rows, mut bytes) = (0, 0, 0);
@@ -740,6 +1102,25 @@ impl Streams {
             }
             taken += 1;
             let tag = line.source.clone().unwrap_or_else(|| self.untagged.clone());
+            if !self.admits(&tag) {
+                // A stream of a pod that may be another workload's: held until a check says.
+                let notice = line.timestamp.is_none() && &*line.text == RESUME_GAP_NOTICE;
+                if notice {
+                    self.park_loss(&tag);
+                } else {
+                    let at_ms = line.timestamp.map_or(now_ms, |t| t.as_millisecond());
+                    self.park(
+                        &tag,
+                        ParkedLine {
+                            at_ms,
+                            text: line.text.to_string(),
+                            truncated: line.truncated,
+                            after_loss: line.after_gap,
+                        },
+                    );
+                }
+                continue;
+            }
             let run = self.run(&tag);
             if line.timestamp.is_none() && &*line.text == RESUME_GAP_NOTICE {
                 run.lose_next();
@@ -757,6 +1138,23 @@ impl Streams {
         taken
     }
 
+    /// Lines of a stream not admitted yet were missed: what follows is after a loss.
+    fn park_loss(&mut self, tag: &Arc<LineSource>) {
+        let key = Arc::as_ptr(tag) as usize;
+        // The next parked line, or the run once admitted, starts after the loss.
+        self.parked
+            .entry(key)
+            .or_insert_with(|| Parked::new(tag))
+            .loss_pending = true;
+    }
+
+    fn admits(&self, tag: &Arc<LineSource>) -> bool {
+        let key = Arc::as_ptr(tag) as usize;
+        self.admitted
+            .as_ref()
+            .is_none_or(|admitted| admitted.contains_key(&key) || Arc::ptr_eq(tag, &self.untagged))
+    }
+
     /// Forgets the runs of streams the feed dropped: they send nothing more.
     pub(super) fn retain(&mut self, pods: &PodSetStatus) {
         let live: HashSet<usize> = pods
@@ -767,11 +1165,24 @@ impl Streams {
         let untagged = Arc::as_ptr(&self.untagged) as usize;
         self.runs
             .retain(|key, _| live.contains(key) || *key == untagged);
+        if let Some(admitted) = &mut self.admitted {
+            admitted.retain(|key, _| live.contains(key));
+        }
+        // A gone stream's mark of lost lines means nothing more: it sends no line it would come
+        // before. What it parked stays, for an admission to keep, and is within the caps: so at
+        // most one entry a parked line, and one a live stream.
+        self.parked
+            .retain(|key, parked| live.contains(key) || !parked.lines.is_empty());
     }
 
     #[cfg(test)]
     pub(super) fn runs(&self) -> usize {
         self.runs.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn parked_streams(&self) -> usize {
+        self.parked.len()
     }
 }
 
@@ -814,7 +1225,17 @@ impl Seen {
                 continue;
             };
             let ours = match watched {
-                Watched::Workload { kind: k, name: n } => kind == k && name == n,
+                Watched::Workload {
+                    kind: k,
+                    name: n,
+                    uid: bound,
+                } => {
+                    kind == k
+                        && name == n
+                        && bound
+                            .as_deref()
+                            .is_none_or(|bound| object.uid.as_deref() == Some(bound))
+                }
                 Watched::Pod(_) | Watched::Selector(_) => false,
             } || (kind == "Pod"
                 && match object.uid.as_deref() {

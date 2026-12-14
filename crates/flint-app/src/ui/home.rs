@@ -1469,6 +1469,7 @@ mod tests {
     fn read(cluster: &str, blocked: Option<String>) -> ClusterRead {
         ClusterRead {
             definition: 0,
+            fingerprint: 0,
             cluster: cluster.to_owned(),
             shown: cluster.to_owned(),
             tag: None,

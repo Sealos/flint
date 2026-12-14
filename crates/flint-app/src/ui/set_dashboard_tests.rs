@@ -51,6 +51,7 @@ fn card_with(cluster: &str, state: CardState, failing: Option<u32>, feed: &str) 
     };
     SetCard {
         definition: 0,
+        fingerprint: 0,
         cluster: cluster.to_owned(),
         shown: cluster.to_owned(),
         tag: None,
@@ -242,6 +243,7 @@ fn a_total_of_several_short_kinds_opens_no_single_list() {
 fn a_blocked_member_shows_no_values_even_with_a_feed_on_the_board() {
     let member = MemberRead {
         definition: 0,
+        fingerprint: 0,
         cluster: "a".into(),
         shown: "a".into(),
         tag: None,
@@ -263,6 +265,7 @@ fn a_blocked_member_shows_no_values_even_with_a_feed_on_the_board() {
 fn a_member_without_a_feed_is_waiting_for_it() {
     let member = MemberRead {
         definition: 0,
+        fingerprint: 0,
         cluster: "a".into(),
         shown: "a".into(),
         tag: None,
@@ -337,6 +340,7 @@ fn member_with_metrics(
     }
     MemberRead {
         definition: 0,
+        fingerprint: 0,
         cluster: cluster.into(),
         shown: cluster.into(),
         tag: None,
