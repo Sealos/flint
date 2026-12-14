@@ -16,6 +16,9 @@ use crate::cluster::{ClusterId, SafeErrorText};
 use crate::metrics_trend::TrendStore;
 use crate::recheck::ContextPin;
 
+/// Why a feed stopped by a failed sign-in is held.
+const SIGN_IN_NEEDED: &str = "sign-in needed";
+
 /// `good` as last values: readable, its age said in the status, and worth no alert change, since
 /// a pass that could not check the cluster clears nothing and raises nothing.
 fn aged(good: &TelemetrySnapshot, reason: &str, now: Timestamp) -> Arc<TelemetrySnapshot> {
@@ -107,6 +110,8 @@ struct Entry {
     last_good: Arc<Mutex<Option<Arc<TelemetrySnapshot>>>>,
     /// The feed has stopped: its last values stay, in memory only, until the entry is removed.
     held: Option<SideReads>,
+    /// Why it was held, as its status says.
+    held_reason: &'static str,
     /// The definition the feed's connection was on when it started.
     pin: ContextPin,
     /// A kept feed's own discovery. `None` for a feed on a slot.
@@ -144,7 +149,7 @@ impl Entry {
         };
         if let Some(reads) = &self.held {
             let good = last_good()?;
-            let snapshot = aged(&good, "sign-in needed", Timestamp::now());
+            let snapshot = aged(&good, self.held_reason, Timestamp::now());
             return Some(telemetry(snapshot, reads.clone()));
         }
         self.latest.has_changed().ok()?;
@@ -250,6 +255,7 @@ impl TelemetryBoard {
             trends,
             last_good,
             held: None,
+            held_reason: SIGN_IN_NEEDED,
             pin,
             kept,
             generation,
@@ -260,10 +266,20 @@ impl TelemetryBoard {
 
     /// Keeps `cluster`'s last values after its feed stops, or removes it if it read nothing yet.
     pub(crate) fn hold(&self, cluster: &str) {
+        self.hold_as(cluster, SIGN_IN_NEEDED);
+    }
+
+    /// [`Self::hold`], its values said to be last values for `reason`. An entry already held
+    /// keeps its reason.
+    pub(crate) fn hold_as(&self, cluster: &str, reason: &'static str) {
         {
             let mut feeds = self.feeds();
             if let Some(entry) = feeds.get_mut(cluster) {
+                if entry.held.is_some() {
+                    return;
+                }
                 entry.held = Some(entry.side.borrow().clone());
+                entry.held_reason = reason;
                 let empty = entry
                     .last_good
                     .lock()
@@ -287,6 +303,18 @@ impl TelemetryBoard {
         };
         if removed {
             self.bump();
+        }
+    }
+
+    /// Records `cluster`'s latest values as read, as a feed's pass that reached it would.
+    #[cfg(test)]
+    pub(crate) fn mark_read_for_tests(&self, cluster: &str) {
+        if let Some(entry) = self.feeds().get(cluster) {
+            let latest = entry.latest.borrow().clone();
+            *entry
+                .last_good
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(latest);
         }
     }
 

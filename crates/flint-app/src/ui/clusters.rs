@@ -355,6 +355,13 @@ impl ClustersModel {
         self.keep_watching.clone()
     }
 
+    /// Whether `cluster` is kept watching now and may be read, a session-only watch included.
+    pub fn keep_watching_now(&self, cluster: &str) -> bool {
+        self.keep_watching(cluster).is_some_and(|view| {
+            view.status == KeepWatching::Watching && view.session != Some(false)
+        })
+    }
+
     /// Whether any cluster is kept watching now, a session-only watch included.
     pub fn any_kept_watching(&self) -> bool {
         any_watching(&self.keep_watching)
@@ -802,7 +809,15 @@ pub enum Coverage<'a> {
     Connecting,
     OffThisSession,
     Watching,
-    Reconnecting { error: &'a str },
+    /// Kept watching, but its background connection failed and waits to try again: no feed
+    /// reads it ([`KeepWatchView::connect_failure`]).
+    CantReach,
+    /// Kept watching, its background connection still waiting behind other clusters' for its
+    /// first turn ([`KeepWatchView::waiting_turn`]).
+    WaitingTurn,
+    Reconnecting {
+        error: &'a str,
+    },
     NeedsSignIn,
     Paused,
     NotWatched,
@@ -886,6 +901,12 @@ pub fn sidebar_problem_counts(
     (counts.count() > 0).then_some(counts)
 }
 
+/// Whether `view`'s kept feed serves its cluster now: it is up on the slot it was started for, so
+/// selecting the cluster reads it at once, while the slot connects for writes alone.
+pub(super) fn kept_feed_serves(view: &KeepWatchView) -> bool {
+    view.status == KeepWatching::Watching && view.feed_up && view.session != Some(false)
+}
+
 /// One slow breath of the reconnecting dot. The app has no reduced-motion setting to follow, so
 /// the pulse stays slow and shallow: at its dimmest the dot still has 3:1 contrast (UP-32).
 const PULSE_PERIOD: Duration = Duration::from_millis(2400);
@@ -911,6 +932,11 @@ impl<'a> Coverage<'a> {
     ) -> Self {
         if active {
             match state {
+                // Its kept feed was handed over: it reads that feed while the slot connects
+                // for writes alone, so it is watched, as before it was selected.
+                ConnectionState::Connecting if view.is_some_and(kept_feed_serves) => {
+                    return Self::Watching;
+                }
                 ConnectionState::Connecting => return Self::Connecting,
                 ConnectionState::Connected(_) => {
                     return reconnecting(states).unwrap_or(Self::Watching);
@@ -924,8 +950,13 @@ impl<'a> Coverage<'a> {
         match view.map(|view| view.status) {
             // The core keeps it watched without the foreground slot ever connecting, so its own
             // status counts, not the slot's.
+            // Its card on Home says the same of it ([`super::home::unreachable_reason`]).
             Some(KeepWatching::Watching) if !matches!(state, ConnectionState::Failed(_)) => {
-                Self::Watching
+                match view {
+                    Some(view) if view.connect_failure.is_some() => Self::CantReach,
+                    Some(view) if view.waiting_turn => Self::WaitingTurn,
+                    _ => Self::Watching,
+                }
             }
             _ if sign_in_waits => Self::NeedsSignIn,
             Some(KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming) => Self::NeedsSignIn,
@@ -942,6 +973,8 @@ impl<'a> Coverage<'a> {
     fn label(self) -> &'static str {
         match self {
             Self::Watching | Self::Reconnecting { .. } => "Watching",
+            Self::CantReach => "Can't reach",
+            Self::WaitingTurn => "Waiting to connect",
             Self::Connecting => "Connecting…",
             Self::OffThisSession => "Off · this session",
             Self::NeedsSignIn => "Sign-in needed",
@@ -961,6 +994,9 @@ impl<'a> Coverage<'a> {
                 view.status,
                 KeepWatching::NeedsConfirming | KeepWatching::SignInNeeded
             ),
+            Self::CantReach | Self::WaitingTurn => {
+                view.status == KeepWatching::Watching && view.session != Some(false)
+            }
             Self::Paused | Self::OffThisSession => true,
             Self::Connecting | Self::NotWatched | Self::Unavailable => false,
         };
@@ -973,6 +1009,8 @@ impl<'a> Coverage<'a> {
         match self {
             Self::Watching => (theme.success, DotShape::Filled),
             Self::Connecting | Self::Reconnecting { .. } => (theme.warning, DotShape::Filled),
+            Self::CantReach => (theme.warning, DotShape::Square),
+            Self::WaitingTurn => (theme.muted_foreground, DotShape::Filled),
             Self::NeedsSignIn => (theme.warning, DotShape::Ring),
             Self::Paused => (theme.muted_foreground, DotShape::Bars),
             Self::OffThisSession | Self::NotWatched => (theme.muted_foreground, DotShape::Dash),
@@ -1024,6 +1062,8 @@ impl<'a> Coverage<'a> {
             Self::Connecting => "connecting",
             Self::OffThisSession => "off",
             Self::Watching => "live",
+            Self::CantReach => "unreachable",
+            Self::WaitingTurn => "waiting_turn",
             Self::Reconnecting { .. } => "reconnecting",
             Self::NeedsSignIn => "needs_sign_in",
             Self::Paused => "paused",

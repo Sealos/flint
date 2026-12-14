@@ -291,12 +291,24 @@ impl Workspace {
     /// Every cluster in sidebar order, split into cards and rows.
     fn home_plan(&self, cx: &App) -> HomePlan {
         let model = self.model.read(cx);
+        let states = std::collections::HashMap::new();
         home::plan(model.clusters.iter().map(|cluster| {
             let name = cluster.info.name.as_str();
             let status = model
                 .keep_watching(name)
                 .map_or(KeepWatching::Off, |view| view.status);
-            (name, status)
+            // The sidebar's state names the card's: the selected cluster it calls watching, read
+            // from its own feed, gets a card too, and leaves it once no longer watched there.
+            let watched_here = status == KeepWatching::Off
+                && model.coverage(cluster, &states) == super::super::clusters::Coverage::Watching;
+            (
+                name,
+                if watched_here {
+                    KeepWatching::Watching
+                } else {
+                    status
+                },
+            )
         }))
     }
 
@@ -348,7 +360,21 @@ impl Workspace {
         }
         if !self.home_shown(cx) {
             self.home.current = false;
-            self.home.counts.clear();
+            // A kept cluster's card stays, so its Warning events and claims go on being read:
+            // coming back shows them at once. Only a card no longer kept lets its reads go.
+            let core = self.model.read(cx).core().clone();
+            let kept: Vec<String> = self
+                .home
+                .cards
+                .iter()
+                .map(|card| card.cluster().to_owned())
+                .filter(|cluster| self.model.read(cx).keep_watching_now(cluster))
+                .collect();
+            self.home.counts.hold(
+                &core,
+                SideNeed::EventsAndClaims,
+                kept.iter().map(String::as_str),
+            );
             return;
         }
         if self.home.reading {
@@ -568,6 +594,14 @@ impl Workspace {
     /// The problem list Home shows now.
     pub(in crate::ui) fn home_problems(&self, cx: &App) -> CrossClusterProblems {
         self.home_view(cx).problems
+    }
+
+    /// Lets Home read its cards again after [`Self::show_home_cards_for_test`], and reads them
+    /// once now, as a feed's change would.
+    #[cfg(test)]
+    pub(in crate::ui) fn refresh_home_for_test(&mut self, cx: &mut Context<Self>) {
+        self.home.frozen = false;
+        self.refresh_home(cx);
     }
 
     /// Shows `cards` on Home as if its feeds had read them, and reads none again, for tests.

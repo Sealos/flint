@@ -341,6 +341,7 @@ mod tests {
             status,
             may_need_browser: false,
             waiting_turn: false,
+            feed_up: false,
             connect_failure: None,
             retry_at: None,
             sign_in: BackgroundSignIn::NotNeeded,

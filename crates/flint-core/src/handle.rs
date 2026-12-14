@@ -1897,6 +1897,16 @@ impl CoreHandle {
         async move { task.await.unwrap_or_default() }
     }
 
+    /// Whether anyone holds an interest in `cluster`'s `need` now, for front-end tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn side_reads_wanted_for_tests(
+        &self,
+        cluster: &str,
+        need: crate::telemetry::SideNeed,
+    ) -> bool {
+        self.telemetry.side_demand(cluster).borrow().wants(need)
+    }
+
     /// How many unattended plugin runs hold a turn in the app's queue, and how many wait for
     /// one, for tests that act while a run waits.
     #[cfg(any(test, feature = "test-support"))]

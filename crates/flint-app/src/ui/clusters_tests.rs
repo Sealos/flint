@@ -538,6 +538,7 @@ fn keep_view(
         refusal: None,
         may_need_browser: false,
         waiting_turn: false,
+        feed_up: false,
         connect_failure: None,
         retry_at: None,
         route: None,
@@ -892,4 +893,73 @@ async fn the_cluster_filter_has_a_shortcut_a_tab_stop_and_esc_leaves_it(cx: &mut
     assert_eq!(in_filter(cx), (true, false));
     t.press(cx, "escape");
     assert_eq!(in_filter(cx), (false, true));
+}
+
+// #1261: the sidebar names a kept cluster's state as its Home card does. A background connection
+// that failed and waits to try again can't reach it, and one waiting for its first turn waits:
+// neither is called watching, which only a feed that reads it is.
+#[test]
+fn a_kept_cluster_with_no_feed_is_not_called_watching() {
+    use super::Coverage;
+    use flint_core::keep_watching::KeepWatching;
+    let states = std::collections::HashMap::new();
+    let mut failed = keep_view(KeepWatching::Watching, None);
+    failed.connect_failure = Some(flint_core::SafeErrorText::reduced("connection refused."));
+    let mut queued = keep_view(KeepWatching::Watching, None);
+    queued.waiting_turn = true;
+    for state in [ConnectionState::Disconnected, connected()] {
+        let unreachable = Coverage::of(&state, false, &states, Some(&failed), false);
+        assert_eq!(unreachable, Coverage::CantReach);
+        assert_eq!(unreachable.label(), "Can't reach");
+        assert!(!unreachable.watching());
+        let waiting = Coverage::of(&state, false, &states, Some(&queued), false);
+        assert_eq!(waiting, Coverage::WaitingTurn);
+        assert_eq!(waiting.label(), "Waiting to connect");
+        assert!(!waiting.watching());
+    }
+    let theme = gpui_kit::component::Theme::default();
+    assert_ne!(
+        Coverage::CantReach.dot(&theme),
+        Coverage::Watching.dot(&theme)
+    );
+    assert_ne!(
+        Coverage::WaitingTurn.dot(&theme),
+        Coverage::Watching.dot(&theme)
+    );
+}
+
+// #1261: selecting a kept cluster whose kept feed is up reads that feed at once, so it is
+// watching while its slot connects for writes, never "Connecting…". Without a live kept feed,
+// or turned off for the session, it is connecting as before.
+#[test]
+fn a_selected_cluster_reading_its_kept_feed_is_watching_while_it_connects() {
+    use super::{Coverage, kept_feed_serves};
+    use flint_core::keep_watching::KeepWatching;
+    let states = std::collections::HashMap::new();
+    let mut up = keep_view(KeepWatching::Watching, None);
+    up.feed_up = true;
+    assert!(kept_feed_serves(&up));
+    let connecting = ConnectionState::Connecting;
+    assert_eq!(
+        Coverage::of(&connecting, true, &states, Some(&up), false),
+        Coverage::Watching
+    );
+    let not_up = keep_view(KeepWatching::Watching, None);
+    assert_eq!(
+        Coverage::of(&connecting, true, &states, Some(&not_up), false),
+        Coverage::Connecting
+    );
+    let mut off = up.clone();
+    off.session = Some(false);
+    assert!(!kept_feed_serves(&off));
+    assert_eq!(
+        Coverage::of(&connecting, true, &states, Some(&off), false),
+        Coverage::Connecting
+    );
+    let mut paused = up.clone();
+    paused.status = KeepWatching::Paused;
+    assert_eq!(
+        Coverage::of(&connecting, true, &states, Some(&paused), false),
+        Coverage::Connecting
+    );
 }

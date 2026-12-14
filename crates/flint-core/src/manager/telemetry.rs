@@ -20,9 +20,12 @@ use crate::credential::CredentialSource;
 use crate::handle::ConnectionState;
 use crate::telemetry::{SideInterest, SideNeed, Telemetry};
 
+/// What a held board entry says while keep watching connects in place of a feed that stopped.
+const HANDING_OVER: &str = "connecting in the background";
+
 /// A running feed and the connection attempt it follows.
 pub(super) struct SlotFeed {
-    attempt: u64,
+    pub(super) attempt: u64,
     /// Held to keep it running: dropping it stops its tasks.
     feed: Telemetry,
 }
@@ -91,7 +94,24 @@ impl ClusterManager {
     /// connection the cluster already has. It never connects, so a cluster neither selected nor
     /// in the running set gets a feed only by keep watching.
     pub(super) fn wants_telemetry(&self, id: &str) -> bool {
-        self.wants_watches(id) && !self.kept_feed_handed_over(id) && self.can_read_slot(id)
+        (self.wants_watches(id) || self.slot_feed_serves_keep(id))
+            && !self.kept_feed_handed_over(id)
+            && self.can_read_slot(id)
+    }
+
+    /// Whether `id`'s slot feed, still running on the connection it was started on, goes on
+    /// serving keep watching after the cluster was left: its board entry and values stay, and no
+    /// kept connection is made while it reads. It only carries a running feed over, never
+    /// starts one: [`Self::can_read_slot`] still decides whether the slot may be read in the
+    /// background, so a credential that runs a program without background consent is not read
+    /// here, and its kept feed takes over under that consent instead.
+    fn slot_feed_serves_keep(&self, id: &str) -> bool {
+        self.kept_feed_allowed(id)
+            && self.cluster(id).is_some_and(|slot| {
+                slot.telemetry
+                    .as_ref()
+                    .is_some_and(|feed| feed.attempt == slot.attempt)
+            })
     }
 
     fn can_read_slot(&self, id: &str) -> bool {
@@ -209,6 +229,11 @@ impl ClusterManager {
                 .is_some_and(|feed| !wanted || feed.attempt != slot.attempt)
             {
                 slot.telemetry = None;
+                // Left while kept watching, with a kept feed still to come: its last values
+                // stay until that feed lists its own, so its card and row never blank.
+                if self.awaits_kept_feed(&id) {
+                    self.telemetry.hold_as(&id, HANDING_OVER);
+                }
             }
         }
         let running: Vec<&str> = self
@@ -217,9 +242,20 @@ impl ClusterManager {
             .filter(|slot| slot.telemetry.is_some())
             .map(|slot| slot.info.name.as_str())
             .collect();
+        // A held entry stays only while keep watching still waits for its own feed: once that
+        // feed lists its entry in place of the held one, or is no longer wanted, it goes.
+        let awaiting: Vec<String> = self
+            .clusters
+            .iter()
+            .map(|slot| slot.info.name.clone())
+            .filter(|id| self.awaits_kept_feed(id))
+            .collect();
         let keep = &self.keep;
-        self.telemetry
-            .retain(|cluster| running.contains(&cluster) || keep.holds_board_entry(cluster));
+        self.telemetry.retain(|cluster| {
+            running.contains(&cluster)
+                || keep.holds_board_entry(cluster)
+                || awaiting.iter().any(|id| id == cluster)
+        });
     }
 
     /// How long a pod on `id` may stay Pending and an autoscaler at its limit, at the server the

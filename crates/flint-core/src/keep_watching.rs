@@ -919,6 +919,9 @@ pub struct KeepWatchView {
     /// Its background connection waits for its first turn to connect this run, behind other
     /// clusters' connections: nothing has tried to reach it yet, so it is not unreachable.
     pub waiting_turn: bool,
+    /// Its kept feed is up on the slot and definition it was started for, and may run: selecting
+    /// the cluster reads that feed at once, while the slot connects for writes alone.
+    pub feed_up: bool,
     /// Why its latest background connection failed, while it is kept watching with no feed up:
     /// safe to show ([`crate::SafeErrorText`]). Cleared once a feed comes up.
     pub connect_failure: Option<crate::SafeErrorText>,

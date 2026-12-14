@@ -1529,7 +1529,9 @@ impl Workspace {
             .is_some_and(|c| matches!(c.state, ConnectionState::Connected(_)));
         self.follow_external_secrets(discovered.discovery.as_deref(), connected, window, cx);
         let (Some(cluster), Some(discovery)) = (active, discovered.discovery) else {
-            if discovered.error.is_some() {
+            // A kept cluster whose feed was handed over reads it at once: its overview needs no
+            // discovery of the slot, which connects for writes alone.
+            if discovered.error.is_some() || self.reads_kept_feed(cx) {
                 self.open_overview_without_discovery(window, cx);
             }
             return;
@@ -1738,6 +1740,18 @@ impl Workspace {
         }
     }
 
+    /// Whether the selected cluster, still connecting, reads its handed-over kept feed
+    /// ([`super::clusters::kept_feed_serves`]): the sidebar and Home call it watching, and so does this.
+    fn reads_kept_feed(&self, cx: &App) -> bool {
+        let model = self.model.read(cx);
+        model.active_cluster().is_some_and(|cluster| {
+            matches!(cluster.state, ConnectionState::Connecting)
+                && model
+                    .keep_watching(&cluster.info.name)
+                    .is_some_and(super::clusters::kept_feed_serves)
+        })
+    }
+
     /// Opens a connected cluster on its overview when nothing else was asked for. A paused
     /// cluster stays as it is, so no feed starts, and a set being admitted is not cancelled.
     fn open_default_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1745,9 +1759,10 @@ impl Workspace {
         if self.recordings.is_some() {
             return;
         }
+        let kept = self.reads_kept_feed(cx);
         let model = self.model.read(cx);
         let ready = model.active_cluster().is_some_and(|cluster| {
-            matches!(cluster.state, ConnectionState::Connected(_))
+            (matches!(cluster.state, ConnectionState::Connected(_)) || kept)
                 && !model.sessions_paused(cluster)
         });
         if ready && !self.sets.is_opening() {
@@ -3674,7 +3689,9 @@ impl Workspace {
             .as_ref()
             .filter(|_| !connection_stopped(&cluster.state));
         let overview_notice = dashboard
-            .filter(|_| matches!(cluster.state, ConnectionState::Connecting))
+            .filter(|_| {
+                matches!(cluster.state, ConnectionState::Connecting) && !self.reads_kept_feed(cx)
+            })
             .and_then(|_| {
                 connection_progress::connecting_notice(
                     &cluster,

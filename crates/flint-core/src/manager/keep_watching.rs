@@ -821,8 +821,19 @@ impl ClusterManager {
                 || (self.active.as_deref() != Some(id) && !self.wants_telemetry(id)))
     }
 
+    /// Whether `id` wants a kept feed of its own and that feed has listed nothing yet: a slot feed
+    /// stopped meanwhile leaves its last values on the board until then.
+    pub(super) fn awaits_kept_feed(&self, id: &str) -> bool {
+        self.wants_kept_feed(id)
+            && !self
+                .keep
+                .feeds
+                .get(id)
+                .is_some_and(|kept| kept.feed.is_some())
+    }
+
     /// Whether a kept feed may run for `id` at all, disconnected or not.
-    fn kept_feed_allowed(&self, id: &str) -> bool {
+    pub(super) fn kept_feed_allowed(&self, id: &str) -> bool {
         !self.keep.grants.quitting() && self.keep_watching(id) && !self.member_serves_keep(id)
     }
 
@@ -2527,6 +2538,7 @@ impl ClusterManager {
                     may_need_browser: status == KeepWatching::SignInNeeded
                         && self.keep.out_of_time.contains(&id),
                     waiting_turn: self.waiting_turn(&id),
+                    feed_up: self.live_kept_feed(&id).is_some(),
                     connect_failure: self.connect_failure(&id, status).cloned(),
                     retry_at: self
                         .connect_failure(&id, status)
@@ -2567,6 +2579,11 @@ mod saved_sign_in;
 #[cfg(test)]
 #[path = "keep_watching_tests.rs"]
 pub(super) mod tests;
+
+// Leaving a kept cluster hands its slot's feed over (`telemetry.rs`).
+#[cfg(test)]
+#[path = "keep_watching_handover_tests.rs"]
+mod keep_watching_handover_tests;
 
 // The fleet home card's one sign-in (`member_sign_in.rs`), which runs on a kept connection.
 #[cfg(test)]

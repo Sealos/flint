@@ -1150,6 +1150,7 @@ mod tests {
             refusal: None,
             may_need_browser: false,
             waiting_turn: false,
+            feed_up: false,
             connect_failure: None,
             retry_at: None,
             session: None,

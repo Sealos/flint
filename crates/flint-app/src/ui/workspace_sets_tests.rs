@@ -3803,6 +3803,7 @@ async fn home_with_problem_also_on(
                 refusal: None,
                 may_need_browser: false,
                 waiting_turn: false,
+                feed_up: false,
                 connect_failure: None,
                 retry_at: None,
                 session: None,

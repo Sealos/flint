@@ -53,6 +53,7 @@ fn view(status: KeepWatching) -> KeepWatchView {
         refusal: None,
         may_need_browser: false,
         waiting_turn: false,
+        feed_up: false,
         connect_failure: None,
         retry_at: None,
         session: None,
@@ -298,6 +299,81 @@ async fn home_keeps_the_active_cluster(cx: &mut TestAppContext) {
     assert!(!matches!(s.main, Main::Home { .. }), "{:?}", s.main);
     assert_eq!(s.active_cluster.as_deref(), Some("kind-alpha"));
     assert!(!shown(cx, &t, "home"));
+}
+
+// #1261: the selected cluster the sidebar calls watching is watching on Home too, with a card
+// read from its own feed's board entry, not a "not watched" row. Selecting another cluster puts
+// it back in the list.
+#[gpui_kit::test]
+async fn the_selected_cluster_is_watching_on_home_as_in_the_sidebar(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    keep_watching(
+        cx,
+        &t,
+        &[
+            ("kind-alpha", KeepWatching::Off),
+            ("kind-beta", KeepWatching::Off),
+        ],
+    );
+    dispatch(
+        cx,
+        &t,
+        "workspace::SelectCluster",
+        json!({"cluster": "kind-alpha"}),
+    );
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model.read(cx).active_cluster().is_some_and(|cluster| {
+            matches!(cluster.state, flint_core::ConnectionState::Connected(_))
+        })
+    })
+    .await;
+    dispatch(cx, &t, "workspace::OpenHome", json!(null));
+    render(cx, &t);
+    let s = state(cx, &t);
+    let presence = s
+        .clusters
+        .iter()
+        .find(|c| c.name == "kind-alpha")
+        .unwrap()
+        .presence;
+    assert_eq!(presence, "live");
+    let Main::Home {
+        watched, unwatched, ..
+    } = s.main
+    else {
+        panic!("not the home screen");
+    };
+    assert_eq!(
+        watched
+            .iter()
+            .map(|card| (card.cluster.as_str(), card.status))
+            .collect::<Vec<_>>(),
+        [("kind-alpha", "watching")]
+    );
+    assert_eq!(unwatched, [row("kind-beta", true)]);
+
+    dispatch(
+        cx,
+        &t,
+        "workspace::SelectCluster",
+        json!({"cluster": "kind-beta"}),
+    );
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).cluster.as_deref() == Some("kind-beta")
+    })
+    .await;
+    dispatch(cx, &t, "workspace::OpenHome", json!(null));
+    render(cx, &t);
+    let Main::Home { unwatched, .. } = state(cx, &t).main else {
+        panic!("not the home screen");
+    };
+    assert!(
+        unwatched.iter().any(|row| row.cluster == "kind-alpha"),
+        "{unwatched:?}"
+    );
 }
 
 // Choosing another cluster while Home shows over the active one leaves Home for it.
