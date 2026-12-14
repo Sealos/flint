@@ -626,6 +626,7 @@ fn waiting_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
         settling: Vec::new(),
         checked: Arc::default(),
         grouped_external_secrets: Arc::default(),
+        objects: Arc::default(),
         counts: ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), now),
         metrics: MetricsCheck::Waiting,
         capacity: None,

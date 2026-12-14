@@ -106,6 +106,7 @@ fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) -> TelemetryS
         settling: Vec::new(),
         checked: Arc::default(),
         grouped_external_secrets: Arc::default(),
+        objects: Arc::default(),
         counts,
         metrics: MetricsCheck::Waiting,
         capacity: None,

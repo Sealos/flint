@@ -7,7 +7,8 @@
 //! # Counting
 //!
 //! A count is the number of objects its filtered list would show, so a pod with two failing
-//! containers is one failing pod.
+//! containers is one failing pod. [`ProblemSummariser::tally`] gives those objects as
+//! [`ProblemObjects`], which every view reads so none counts differently (#1263).
 //!
 //! # Missing data
 //!
@@ -29,7 +30,8 @@ use std::collections::{HashMap, HashSet};
 use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim};
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
-use crate::problems::{Problem, ProblemId, ProblemKind, ProblemSubject, Scaler, WorkloadKind};
+use crate::problem_objects::{ObjectsBuilder, ProblemObjects};
+use crate::problems::{Problem, ProblemId, ProblemKind, Scaler};
 use crate::thresholds::{ThresholdLevel, ThresholdMetric, Thresholds};
 
 /// How far back a Warning event counts.
@@ -137,7 +139,7 @@ impl ProblemCategory {
         }
     }
 
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         self as usize
     }
 }
@@ -300,43 +302,37 @@ pub struct ProblemSummariser {
 impl ProblemSummariser {
     /// The counts of `snapshot`, taken at `now`.
     pub fn summarise(&mut self, snapshot: &ProblemSnapshot<'_>, now: Timestamp) -> ProblemCounts {
-        let unchecked = |category: ProblemCategory| snapshot.unchecked.contains(&category);
-        let mut counts = ProblemCategory::ALL.map(|category| (!unchecked(category)).then_some(0));
-        let mut set = |category: ProblemCategory, value: u32| {
-            if let Some(count) = &mut counts[category.index()] {
-                *count = value;
-            }
-        };
-        set(ProblemCategory::WarningEvents, snapshot.warning_events);
-        set(ProblemCategory::PendingClaims, snapshot.pending_claims);
+        *self.tally(snapshot, now).counts()
+    }
 
-        let mut counted = HashSet::new();
+    /// The objects of `snapshot` with a counted problem, taken at `now`, and the counts they add
+    /// up to. A problem inside its hold-down is left out and listed as settling.
+    pub fn tally(&mut self, snapshot: &ProblemSnapshot<'_>, now: Timestamp) -> ProblemObjects {
+        let unchecked = |category: ProblemCategory| snapshot.unchecked.contains(&category);
+        let mut objects = ObjectsBuilder::new();
         let mut held = HashSet::new();
         for problem in snapshot.problems {
-            let category = ProblemCategory::of_kind(problem.kind());
             // The wait runs even while the category's total is unknown: another kind in it may be
             // unreadable, and that says nothing about how long this problem has lasted.
-            let mut waiting = false;
             if let Some(hold_down) = problem.hold_down() {
                 held.insert(&problem.id);
                 let first = self.first_seen.entry(problem.id.clone()).or_insert(now);
                 // A clock that moved back must not leave the wait longer than it should be.
                 *first = (*first).min(now);
-                waiting = now.duration_since(*first) < hold_down;
+                if now.duration_since(*first) < hold_down {
+                    objects.settling(&problem.id);
+                    continue;
+                }
             }
-            let Some(count) = &mut counts[category.index()] else {
-                continue;
-            };
-            if waiting {
-                continue;
-            }
-            if counted.insert(CountedObject::of(category, &problem.id.subject)) {
-                *count = count.saturating_add(1);
-            }
+            objects.add(&problem.id.subject, problem.severity());
         }
         self.first_seen
             .retain(|id, _| held.contains(id) || unchecked(ProblemCategory::of_kind(id.kind)));
-        ProblemCounts { counts }
+        objects.finish(
+            |category| !unchecked(category),
+            snapshot.warning_events,
+            snapshot.pending_claims,
+        )
     }
 
     /// Whether `problem`, from the pass just summarised, is not counted yet because its hold-down
@@ -350,116 +346,27 @@ impl ProblemSummariser {
     }
 }
 
-/// The object a problem is counted against, so several problems of one object count once.
-#[derive(PartialEq, Eq, Hash)]
-struct CountedObject<'a> {
-    category: ProblemCategory,
-    workload: Option<WorkloadKind>,
-    external_secrets: Option<crate::external_secrets::EsKind>,
-    namespace: &'a str,
-    name: &'a str,
-    uid: Option<&'a str>,
-}
-
-impl<'a> CountedObject<'a> {
-    fn of(category: ProblemCategory, subject: &'a ProblemSubject) -> Self {
-        let (workload, namespace, name, uid) = match subject {
-            ProblemSubject::Container {
-                namespace,
-                pod,
-                pod_uid,
-                ..
-            } => (None, namespace.as_str(), pod, pod_uid),
-            ProblemSubject::Pod {
-                namespace,
-                name,
-                uid,
-            } => (None, namespace.as_str(), name, uid),
-            ProblemSubject::Node { name, uid } => (None, "", name, uid),
-            ProblemSubject::Job {
-                namespace,
-                name,
-                uid,
-            } => (None, namespace.as_str(), name, uid),
-            ProblemSubject::Workload {
-                kind,
-                namespace,
-                name,
-                uid,
-            } => (Some(*kind), namespace.as_str(), name, uid),
-            ProblemSubject::Scaler {
-                namespace,
-                name,
-                uid,
-                ..
-            } => (None, namespace.as_str(), name, uid),
-            ProblemSubject::ExternalSecrets(subject) => (
-                None,
-                subject.namespace.as_deref().unwrap_or_default(),
-                &subject.name,
-                &subject.uid,
-            ),
-            ProblemSubject::HelmRelease { namespace, name } => {
-                (None, namespace.as_str(), name, &None)
-            }
-        };
-        Self {
-            category,
-            workload,
-            external_secrets: match subject {
-                ProblemSubject::ExternalSecrets(subject) => Some(subject.kind),
-                _ => None,
-            },
-            namespace,
-            name,
-            uid: uid.as_deref(),
-        }
-    }
-}
-
-/// Failing pods and short workloads per namespace, from the problems of one telemetry pass.
+/// Failing pods and short workloads per namespace, from the counted objects of one pass.
 ///
 /// These are the objects the dashboard's two pod and workload counts add up, so a namespace's
-/// count and the cluster's agree: a StatefulSet or DaemonSet shortfall still inside its hold-down
-/// (`settling`) is left out. `None` when the pass could not check either category, because a
-/// count that could not be read must not show as zero.
+/// count and the cluster's agree, and a shortfall still inside its hold-down is left out as it is
+/// there. `None` when the pass could not check either category, because a count that could not
+/// be read must not show as zero.
 pub fn namespace_problems(
-    problems: &[Problem],
-    settling: &[ProblemId],
+    objects: &ProblemObjects,
     unchecked: &[ProblemKind],
 ) -> Option<HashMap<String, u32>> {
-    let in_column = |category| {
-        matches!(
-            category,
-            ProblemCategory::FailingPods | ProblemCategory::ShortWorkloads
-        )
-    };
+    let column = [
+        ProblemCategory::FailingPods,
+        ProblemCategory::ShortWorkloads,
+    ];
     if unchecked
         .iter()
-        .any(|kind| in_column(ProblemCategory::of_kind(*kind)))
+        .any(|kind| column.contains(&ProblemCategory::of_kind(*kind)))
     {
         return None;
     }
-    let mut counted = HashSet::new();
-    let mut counts = HashMap::<String, u32>::new();
-    for problem in problems {
-        let category = ProblemCategory::of_kind(problem.kind());
-        let namespace = match &problem.id.subject {
-            ProblemSubject::Container { namespace, .. }
-            | ProblemSubject::Pod { namespace, .. }
-            | ProblemSubject::Workload { namespace, .. } => namespace,
-            _ => continue,
-        };
-        if !in_column(category)
-            || settling.contains(&problem.id)
-            || !counted.insert(CountedObject::of(category, &problem.id.subject))
-        {
-            continue;
-        }
-        let count = counts.entry(namespace.clone()).or_default();
-        *count = count.saturating_add(1);
-    }
-    Some(counts)
+    Some(objects.by_namespace(&column))
 }
 
 /// How many of `events` are Warnings last seen within [`WARNING_EVENT_WINDOW`] of `now`.

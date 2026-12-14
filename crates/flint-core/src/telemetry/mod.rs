@@ -66,9 +66,10 @@ use tokio::task::JoinSet;
 pub use self::checked::CheckedObjects;
 use crate::alerts::{AlertKey, ClusterSnapshot};
 use crate::cluster::{SafeErrorText, Target};
-use crate::dashboard::{ProblemCounts, ProblemSnapshot, ProblemSummariser};
+use crate::dashboard::{ProblemCategory, ProblemCounts, ProblemSnapshot, ProblemSummariser};
 use crate::metrics::MetricsError;
 use crate::metrics_trend::TrendStore;
+use crate::problem_objects::{KindTally, ObjectKind, ProblemObjects};
 use crate::problems::{Problem, ProblemId, ProblemKind, ProblemWaits};
 use crate::rollout::Rollout;
 
@@ -296,6 +297,9 @@ pub struct TelemetrySnapshot {
     pub unverified: Vec<AlertKey>,
     /// Problems in [`Self::problems`] not counted yet, because their hold-down has not passed.
     pub settling: Vec<ProblemId>,
+    /// The objects with a counted problem, which [`Self::counts`] adds up. Every view's problem
+    /// counts and problem lists come from these.
+    pub objects: Arc<ProblemObjects>,
     /// The objects this pass judged, so a list can tell a healthy row from one not seen yet.
     pub checked: Arc<CheckedObjects>,
     /// Failing ExternalSecrets grouped under another problem, for the individual list rows.
@@ -313,6 +317,27 @@ pub struct TelemetrySnapshot {
     pub version: VersionCheck,
 }
 
+/// The watched kind an object kind's list comes from. Helm releases have their own check.
+const fn watched_of(kind: ObjectKind) -> WatchedKind {
+    match kind {
+        ObjectKind::Pods => WatchedKind::Pods,
+        ObjectKind::Nodes => WatchedKind::Nodes,
+        ObjectKind::Jobs => WatchedKind::Jobs,
+        ObjectKind::Deployments => WatchedKind::Deployments,
+        ObjectKind::StatefulSets => WatchedKind::StatefulSets,
+        ObjectKind::DaemonSets => WatchedKind::DaemonSets,
+        ObjectKind::Hpas => WatchedKind::HorizontalPodAutoscalers,
+        ObjectKind::ScaledObjects => WatchedKind::ScaledObjects,
+        ObjectKind::NodePools => WatchedKind::NodePools,
+        ObjectKind::NodeClaims => WatchedKind::NodeClaims,
+        ObjectKind::ExternalSecrets => WatchedKind::ExternalSecrets,
+        ObjectKind::ClusterExternalSecrets => WatchedKind::ClusterExternalSecrets,
+        ObjectKind::SecretStores => WatchedKind::SecretStores,
+        ObjectKind::ClusterSecretStores => WatchedKind::ClusterSecretStores,
+        ObjectKind::HelmReleases => WatchedKind::HelmSecrets,
+    }
+}
+
 impl TelemetrySnapshot {
     fn starting(cluster: Arc<str>, at: Timestamp) -> Self {
         let mut summariser = ProblemSummariser::default();
@@ -326,6 +351,7 @@ impl TelemetrySnapshot {
             unverified: Vec::new(),
             partial: Vec::new(),
             settling: Vec::new(),
+            objects: Arc::new(ProblemObjects::unavailable()),
             checked: Arc::default(),
             grouped_external_secrets: Arc::default(),
             counts: summariser.summarise(&ProblemSnapshot::unavailable(), at),
@@ -341,6 +367,39 @@ impl TelemetrySnapshot {
     /// The state of `kind`.
     pub fn kind(&self, kind: WatchedKind) -> &KindCheck {
         &self.kinds[kind as usize].1
+    }
+
+    /// The objects of `kind` with a counted problem, `None` when this pass could not read every
+    /// kind they come from: a ScaledObject's problems are its own and its HPA's, and an
+    /// ExternalSecret's depend on every External Secrets kind and its target Secret. An add-on's
+    /// kind the cluster does not serve has none. Last values kept from an unreachable cluster are not
+    /// a read.
+    pub fn kind_problems(&self, kind: ObjectKind) -> Option<&KindTally> {
+        if !matches!(
+            self.availability,
+            Availability::Checked | Availability::Partial
+        ) {
+            return None;
+        }
+        let read = |watched: WatchedKind| self.kind(watched).known(watched);
+        let known = match kind {
+            ObjectKind::HelmReleases => self.counts.get(ProblemCategory::HelmReleases).is_some(),
+            ObjectKind::ScaledObjects => {
+                read(WatchedKind::ScaledObjects)
+                    && (*self.kind(WatchedKind::ScaledObjects) != KindCheck::Current
+                        || *self.kind(WatchedKind::HorizontalPodAutoscalers) == KindCheck::Current)
+            }
+            // Its count waits for every External Secrets kind and every target it checks, as
+            // the category's does: an ExternalSecret whose target could not be verified may be
+            // failing unseen.
+            ObjectKind::ExternalSecrets => {
+                read(WatchedKind::ExternalSecrets)
+                    && self.unverified.is_empty()
+                    && self.counts.get(ProblemCategory::ExternalSecrets).is_some()
+            }
+            _ => read(watched_of(kind)),
+        };
+        known.then(|| self.objects.of_kind(kind))
     }
 
     /// This pass as the alert engine takes it.
@@ -367,6 +426,7 @@ impl TelemetrySnapshot {
             && self.unverified == other.unverified
             && self.partial == other.partial
             && self.settling == other.settling
+            && self.objects == other.objects
             && self.checked == other.checked
             && self.grouped_external_secrets == other.grouped_external_secrets
             && self.counts == other.counts
@@ -710,3 +770,7 @@ pub async fn start_for_tests(
         watch::channel(SideDemand::EVERYTHING).1,
     ))
 }
+
+#[cfg(test)]
+#[path = "kind_problems_tests.rs"]
+mod kind_problems_tests;

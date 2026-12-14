@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use crate::dashboard::namespace_problems;
 use crate::metrics::{MetricsError, PodSample, Usage};
-use crate::problems::{Problem, ProblemId, ProblemKind};
+use crate::problem_objects::ProblemObjects;
+use crate::problems::ProblemKind;
 use crate::telemetry::{PodKey, SideInterest, SideNeed, TelemetryUpdates, UsageRead};
 use crate::{ClusterId, CoreHandle, KindId, KindSnapshot, NamespaceLimit, Subscription};
 use tokio::sync::watch;
@@ -133,7 +134,7 @@ impl NamespaceSummary {
     }
 
     fn read_problems(&mut self, read: &ProblemRead) {
-        self.problems = namespace_problems(&read.problems, &read.settling, &read.unchecked);
+        self.problems = namespace_problems(&read.objects, &read.unchecked);
     }
 
     fn read_metrics(&mut self, metrics: &UsageRead<PodKey, PodSample>) {
@@ -243,8 +244,7 @@ impl NamespaceWatch {
             problems: telemetry
                 .as_ref()
                 .map_or_else(ProblemRead::default, |feed| ProblemRead {
-                    problems: feed.snapshot.problems.clone(),
-                    settling: feed.snapshot.settling.clone(),
+                    objects: feed.snapshot.objects.clone(),
                     unchecked: feed.snapshot.unchecked.clone(),
                 }),
             requests: self
@@ -267,19 +267,17 @@ async fn receiver_changed<T>(receiver: &mut Option<watch::Receiver<T>>) -> bool 
     }
 }
 
-/// The problems of one telemetry pass. Without a feed every kind is unchecked.
+/// The counted problem objects of one telemetry pass. Without a feed every kind is unchecked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProblemRead {
-    problems: Arc<[Problem]>,
-    settling: Vec<ProblemId>,
+    objects: Arc<ProblemObjects>,
     unchecked: Vec<ProblemKind>,
 }
 
 impl Default for ProblemRead {
     fn default() -> Self {
         Self {
-            problems: Arc::from([]),
-            settling: Vec::new(),
+            objects: Arc::default(),
             unchecked: ProblemKind::ALL.to_vec(),
         }
     }
@@ -288,21 +286,18 @@ impl Default for ProblemRead {
 impl ProblemRead {
     #[cfg(feature = "test-support")]
     pub fn for_tests(
-        problems: Vec<Problem>,
-        settling: Vec<ProblemId>,
+        problems: Vec<crate::problems::Problem>,
+        settling: Vec<crate::problems::ProblemId>,
         unchecked: Vec<ProblemKind>,
     ) -> Self {
         Self {
-            problems: problems.into(),
-            settling,
+            objects: Arc::new(ProblemObjects::from_problems(&problems, &settling)),
             unchecked,
         }
     }
 
     fn same_as(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.problems, &other.problems)
-            && self.settling == other.settling
-            && self.unchecked == other.unchecked
+        Arc::ptr_eq(&self.objects, &other.objects) && self.unchecked == other.unchecked
     }
 }
 

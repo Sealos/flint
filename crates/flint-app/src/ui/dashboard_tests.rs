@@ -63,6 +63,7 @@ fn snapshot(availability: Availability, metrics: MetricsCheck) -> TelemetrySnaps
         settling: Vec::new(),
         checked: Arc::default(),
         grouped_external_secrets: Arc::default(),
+        objects: Arc::default(),
         counts,
         metrics,
         capacity: None,
