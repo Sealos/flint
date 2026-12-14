@@ -1280,10 +1280,12 @@ async fn coming_back_to_the_overview_draws_what_it_last_showed(cx: &mut TestAppC
     })
     .unwrap();
     cx.run_until_parked();
+    t.dispatch(cx, "cluster_sets::ShowClusterSetList", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!dashboard_open(cx, &t));
     let drawn = cx
         .update_window(t.window, |_, window, cx| {
-            registry::dispatch("cluster_sets::ShowClusterSetList", Value::Null, window, cx)
-                .unwrap();
             registry::dispatch(OPEN, Value::Null, window, cx).unwrap();
             let view = t.workspace.read(cx).set_dashboard().expect("open again");
             view.read(cx).model.clone()
