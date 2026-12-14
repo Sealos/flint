@@ -92,7 +92,7 @@ pub(super) struct Row {
     pub when: String,
     /// Why no notification was shown for it, when none was.
     pub unsent: Option<String>,
-    /// Whether Investigate can copy a prompt, or why not.
+    /// Prompt restrictions independent of the live cluster check.
     pub investigate: Result<(), String>,
 }
 
@@ -119,7 +119,7 @@ fn open_on(
 }
 
 impl Row {
-    /// Recheck when the leaf opens, since the inbox can outlive a kubeconfig change.
+    /// Recheck on model changes, since the inbox can outlive a kubeconfig change.
     fn can_open(&self, cx: &App) -> Result<(), String> {
         let (center, alert) = cx
             .try_global::<super::Alerts>()
@@ -155,16 +155,12 @@ impl Row {
                 raised_label(alert.at, now, zone)
             },
             unsent: (alert.delivery == super::Delivery::Off).then(|| alert.delivery.text()),
-            investigate: if matches!(alert.event, AlertEvent::FleetSummary(_)) {
-                use crate::notifications::investigate_prompt::DisabledReason;
-                Err(DisabledReason::SeveralClusters.message().to_owned())
-            } else {
-                investigate.map_err(|why| {
-                    // A prompt refusal captured before this submenu opened may be stale.
-                    why.trim_end_matches(", so the prompt was not copied.")
-                        .to_owned()
-                })
-            },
+            // A kubeconfig refusal can mask a prompt restriction. Keep only the latter
+            // here, since both actions also require the live Open check below.
+            investigate: investigate.or_else(|_| match super::event_prompt(&alert.event) {
+                super::InvestigatePrompt::Ready(_) => Ok(()),
+                super::InvestigatePrompt::Disabled(reason) => Err(reason.message().to_owned()),
+            }),
         }
     }
 
@@ -565,8 +561,23 @@ fn add_by_level<'a>(
         let parent = parent.clone();
         let label = menu_fit::shorten(&row.label(), menu_fit::submenu_chars(window));
         menu = menu.submenu(label, window, cx, move |sub, window, cx| {
-            let sub = alert_menu(menu_fit::fit_menu(sub, window), &row, cx);
+            let mut open = row.can_open(cx);
+            let sub = alert_menu(menu_fit::fit_menu(sub, window), &row, &open);
             register_menu(&sub, Some(parent.clone()), MenuKind::Leaf, cx);
+            // PopupMenu builds even hidden leaves immediately. Rebuild in place only
+            // when availability changes, so unrelated updates don't reset selection.
+            if let Some(alerts) = cx.try_global::<super::Alerts>() {
+                let model = alerts.0.read(cx).model.clone();
+                let row = row.clone();
+                cx.observe_in(&model, window, move |menu, _, window, cx| {
+                    let current = row.can_open(cx);
+                    if current != open {
+                        open = current;
+                        menu.rebuild(window, cx, |menu, _, _| alert_menu(menu, &row, &open));
+                    }
+                })
+                .detach();
+            }
             sub
         });
     }
@@ -574,7 +585,7 @@ fn add_by_level<'a>(
 }
 
 /// What can be done with one alert, each entry saying only what it does.
-fn alert_menu(mut menu: PopupMenu, row: &Row, cx: &App) -> PopupMenu {
+fn alert_menu(mut menu: PopupMenu, row: &Row, open: &Result<(), String>) -> PopupMenu {
     let tag = row.tag.clone();
     // The whole alert, which its entry may show cut short, then when it was raised.
     let text = SharedString::from(row.text.clone());
@@ -589,8 +600,7 @@ fn alert_menu(mut menu: PopupMenu, row: &Row, cx: &App) -> PopupMenu {
     if let Some(unsent) = &row.unsent {
         menu = menu.label(unsent.clone());
     }
-    let open = row.can_open(cx);
-    menu = menu.item(match &open {
+    menu = menu.item(match open {
         Ok(()) => {
             PopupMenuItem::new("Open").on_click(registry::on_click(OpenAlert { tag: tag.clone() }))
         }
