@@ -603,7 +603,10 @@ impl ClusterManager {
         let feed = self
             .telemetry
             .get(cluster)
-            .filter(|feed| !feed.stopped && feed.generation == slot.generation)?;
+            .filter(|feed| !feed.stopped && feed.generation == slot.generation)
+            // Values carried from an earlier feed observe nothing now: a handover is unobserved
+            // time, neither a trouble nor a recovery.
+            .filter(|feed| !feed.carried)?;
         let snapshot = &feed.snapshot;
         match snapshot.availability {
             crate::telemetry::Availability::Checked | crate::telemetry::Availability::Partial => {

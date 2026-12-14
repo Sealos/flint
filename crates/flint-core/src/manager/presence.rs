@@ -31,6 +31,8 @@ impl ClusterManager {
                     };
                 }
                 ConnectionState::Connecting => return Presence::Connecting { waiting_for },
+                // A paused definition reads nothing, though its client stays connected.
+                ConnectionState::Connected(_) if self.paused(id) => return Presence::Paused,
                 ConnectionState::Connected(_) => {
                     return Presence::Watching {
                         source: if self.kept_feed_handed_over(id) {

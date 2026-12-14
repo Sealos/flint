@@ -50,6 +50,9 @@ pub(super) enum MemberState<'a> {
         status: KeepWatching,
         unreachable: bool,
         card: Option<&'a ClusterCard>,
+        /// Its card shows values carried from an earlier feed: the one serving it now has
+        /// checked nothing yet.
+        carried: bool,
     },
 }
 
@@ -60,6 +63,7 @@ impl<'a> MemberState<'a> {
             status: keep_state(&watched.coverage),
             unreachable: watched.unreachable.is_some(),
             card: watched.card.map(|home| &home.card),
+            carried: watched.card.is_some_and(|home| home.carried),
         }
     }
 }
@@ -170,6 +174,7 @@ fn classify_member<'a>(
         status,
         unreachable,
         card,
+        carried,
     } = state
     else {
         return (None, Some(UncheckedCause::NotWatched));
@@ -186,6 +191,7 @@ fn classify_member<'a>(
         }
         (KeepWatching::Paused, _) => Some(UncheckedCause::Unavailable),
         _ if unreachable => Some(UncheckedCause::Unavailable),
+        _ if carried => Some(UncheckedCause::Starting),
         (_, Some(CardState::Live)) if card.is_some_and(ClusterCard::checked_in_full) => None,
         (_, Some(CardState::Live | CardState::Partial(_))) => Some(UncheckedCause::Partial),
         (_, Some(CardState::Unavailable(_) | CardState::Blocked(_))) => {
