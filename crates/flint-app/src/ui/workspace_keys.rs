@@ -294,6 +294,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A focused button in the sidebar (saved set, New Cluster Set, Settings) takes Enter for
+        // itself; Enter in the cluster filter still connects to the selected cluster.
+        let filter_focused = self
+            .cluster_filter
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        if !self.sidebar_focus.is_focused(window) && !filter_focused {
+            cx.propagate();
+            return;
+        }
         // While choosing, Enter must not connect to a cluster the user is only picking.
         if self.sets.picking() {
             return;

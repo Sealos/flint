@@ -4,15 +4,17 @@
 use std::sync::Arc;
 
 use flint_core::cluster_sets::ClusterSet;
+use flint_core::dashboard::ProblemCounts;
+use flint_core::keep_watching::KeepWatching;
 use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject};
 use flint_core::settings::ClusterPin;
 use flint_core::thresholds::Thresholds;
 use jiff::Timestamp;
 
 use super::super::dashboard::cluster_card::{
-    CardState, ClusterCard, ClusterRead, WORRY_UNKNOWN, card,
+    CardState, ClusterCard, ClusterRead, WORRY_UNKNOWN, WORRY_WARNING, card,
 };
-use super::{HomeSet, rank};
+use super::{HomeSet, MemberState, rank};
 
 fn server(cluster: &str) -> String {
     format!("https://{cluster}.example:6443")
@@ -70,7 +72,14 @@ fn set(name: &str, members: &[&str]) -> ClusterSet {
 
 fn ranked(saved: &[ClusterSet], cards: &[ClusterCard]) -> Vec<HomeSet> {
     rank(saved, |cluster| {
-        cards.iter().find(|card| card.cluster == cluster)
+        cards
+            .iter()
+            .find(|card| card.cluster == cluster)
+            .map_or(MemberState::NotWatched, |card| MemberState::Watched {
+                status: KeepWatching::Watching,
+                unreachable: false,
+                card: Some(card),
+            })
     })
 }
 
@@ -107,7 +116,7 @@ fn sets_run_by_worst_severity_then_problem_count_and_keep_ties_in_saved_order() 
     );
     assert_eq!(sets[0].line, "2 clusters · 1 critical, 0 warnings");
     assert_eq!(sets[2].line, "2 clusters · 0 critical, 1 warning");
-    assert_eq!(sets[3].line, "2 clusters · 1 of 2 not fully checked");
+    assert_eq!(sets[3].line, "2 clusters · 1 not watched");
     assert_eq!(sets[4].line, "2 clusters · no problems");
 }
 
@@ -127,7 +136,8 @@ fn a_member_read_from_another_server_is_unknown_not_its_problems() {
     .unwrap();
     let sets = ranked(&[moved], &cards);
     assert_eq!(sets[0].problems, 0);
-    assert_eq!(sets[0].line, "2 clusters · 1 of 2 not fully checked");
+    assert_eq!(sets[0].worry, WORRY_UNKNOWN);
+    assert_eq!(sets[0].line, "2 clusters · 1 on another server");
 }
 
 #[test]
@@ -137,7 +147,7 @@ fn a_member_that_cannot_be_read_never_makes_its_set_healthy() {
         card_of("b", CardState::Blocked("sign in".into()), &[]),
     ];
     let sets = ranked(&[set("s", &["a", "b"])], &cards);
-    assert_eq!(sets[0].line, "2 clusters · 1 of 2 not fully checked");
+    assert_eq!(sets[0].line, "2 clusters · 1 unavailable");
     assert_eq!(sets[0].worry, WORRY_UNKNOWN);
 }
 
@@ -148,8 +158,195 @@ fn a_live_member_not_judged_in_full_is_not_fully_checked() {
     partial.complete = false;
     let cards = [card_of("a", CardState::Live, &[]), partial];
     let sets = ranked(&[set("s", &["a", "b"])], &cards);
-    assert_eq!(sets[0].line, "2 clusters · 1 of 2 not fully checked");
+    assert_eq!(sets[0].line, "2 clusters · 1 partly checked");
     assert_eq!(sets[0].worry, WORRY_UNKNOWN);
+}
+
+#[test]
+fn an_all_unwatched_set_tells_how_to_fix_it() {
+    let sets = ranked(&[set("s", &["a", "b"])], &[]);
+    assert_eq!(
+        sets[0].line,
+        "2 clusters · not watched: open it, or keep its clusters watching"
+    );
+    assert_eq!(sets[0].worry, WORRY_UNKNOWN);
+}
+
+#[test]
+fn partially_unwatched_set_counts_not_watched_members() {
+    let cards = [card_of("a", CardState::Live, &[])];
+    let sets = ranked(&[set("s", &["a", "b", "c"])], &cards);
+    assert_eq!(sets[0].line, "3 clusters · 2 not watched");
+    assert_eq!(sets[0].worry, WORRY_UNKNOWN);
+}
+
+#[test]
+fn starting_members_with_waiting_card_or_no_card_yet_say_starting() {
+    let waiting = card_of("a", CardState::Waiting, &[]);
+    let sets = rank(&[set("s", &["a", "b"])], |cluster| match cluster {
+        "a" => MemberState::Watched {
+            status: KeepWatching::Watching,
+            unreachable: false,
+            card: Some(&waiting),
+        },
+        "b" => MemberState::Watched {
+            status: KeepWatching::Watching,
+            unreachable: false,
+            card: None,
+        },
+        _ => MemberState::NotWatched,
+    });
+    assert_eq!(sets[0].line, "2 clusters · 2 starting");
+    assert_eq!(sets[0].worry, WORRY_UNKNOWN);
+}
+
+#[test]
+fn sign_in_members_say_needs_or_need_sign_in() {
+    let ok = card_of("a", CardState::Live, &[]);
+    let blocked = card_of("b", CardState::Blocked("Sign-in needed".into()), &[]);
+    let one = rank(&[set("s", &["a", "b"])], |cluster| match cluster {
+        "a" => MemberState::Watched {
+            status: KeepWatching::Watching,
+            unreachable: false,
+            card: Some(&ok),
+        },
+        "b" => MemberState::Watched {
+            status: KeepWatching::SignInNeeded,
+            unreachable: false,
+            card: Some(&blocked),
+        },
+        _ => MemberState::NotWatched,
+    });
+    assert_eq!(one[0].line, "2 clusters · 1 needs sign-in");
+    assert_eq!(one[0].worry, WORRY_UNKNOWN);
+
+    let two = rank(&[set("s", &["a", "b"])], |cluster| match cluster {
+        "a" => MemberState::Watched {
+            status: KeepWatching::SignInNeeded,
+            unreachable: false,
+            card: None,
+        },
+        "b" => MemberState::Watched {
+            status: KeepWatching::NeedsConfirming,
+            unreachable: false,
+            card: None,
+        },
+        _ => MemberState::NotWatched,
+    });
+    assert_eq!(two[0].line, "2 clusters · 2 need sign-in");
+    assert_eq!(two[0].worry, WORRY_UNKNOWN);
+}
+
+#[test]
+fn paused_unreachable_and_unavailable_members_say_unavailable() {
+    let unavail = card_of("c", CardState::Unavailable("offline".into()), &[]);
+    let sets = rank(&[set("s", &["a", "b", "c"])], |cluster| match cluster {
+        "a" => MemberState::Watched {
+            status: KeepWatching::Paused,
+            unreachable: false,
+            card: None,
+        },
+        "b" => MemberState::Watched {
+            status: KeepWatching::Watching,
+            unreachable: true,
+            card: None,
+        },
+        "c" => MemberState::Watched {
+            status: KeepWatching::Watching,
+            unreachable: false,
+            card: Some(&unavail),
+        },
+        _ => MemberState::NotWatched,
+    });
+    assert_eq!(sets[0].line, "3 clusters · 3 unavailable");
+    assert_eq!(sets[0].worry, WORRY_UNKNOWN);
+}
+
+#[test]
+fn partial_card_says_partly_checked_and_keeps_its_problems() {
+    let partial = card_of(
+        "b",
+        CardState::Partial("nodes could not be read".into()),
+        &[ProblemKind::OomKilled],
+    );
+    let cards = [card_of("a", CardState::Live, &[]), partial];
+    let sets = ranked(&[set("s", &["a", "b"])], &cards);
+    assert_eq!(
+        sets[0].line,
+        "2 clusters · 0 critical, 1 warning · 1 partly checked"
+    );
+    assert_eq!(sets[0].worry, WORRY_WARNING);
+}
+
+#[test]
+fn mixed_causes_are_listed_in_coverage_order() {
+    let sets = rank(&[set("s", &["a", "b"])], |cluster| match cluster {
+        "a" => MemberState::Watched {
+            status: KeepWatching::Watching,
+            unreachable: false,
+            card: None,
+        },
+        "b" => MemberState::Watched {
+            status: KeepWatching::SignInNeeded,
+            unreachable: false,
+            card: None,
+        },
+        _ => MemberState::NotWatched,
+    });
+    assert_eq!(sets[0].line, "2 clusters · 1 starting · 1 needs sign-in");
+    assert_eq!(sets[0].worry, WORRY_UNKNOWN);
+
+    let partial = card_of("p", CardState::Partial("partial".into()), &[]);
+    let moved = card_of("m", CardState::Live, &[]);
+    let all_causes = ClusterSet::new(
+        "all",
+        vec![
+            ClusterPin::new("p", server("p")),
+            ClusterPin::new("si", server("si")),
+            ClusterPin::new("un", server("un")),
+            ClusterPin::new("m", "https://elsewhere.example:6443"),
+            ClusterPin::new("nw", server("nw")),
+        ],
+    )
+    .unwrap();
+    let mixed = rank(&[all_causes], |cluster| match cluster {
+        "p" => MemberState::Watched {
+            status: KeepWatching::Watching,
+            unreachable: false,
+            card: Some(&partial),
+        },
+        "si" => MemberState::Watched {
+            status: KeepWatching::SignInNeeded,
+            unreachable: false,
+            card: None,
+        },
+        "un" => MemberState::Watched {
+            status: KeepWatching::Paused,
+            unreachable: false,
+            card: None,
+        },
+        "m" => MemberState::Watched {
+            status: KeepWatching::Watching,
+            unreachable: false,
+            card: Some(&moved),
+        },
+        _ => MemberState::NotWatched,
+    });
+    assert_eq!(
+        mixed[0].line,
+        "5 clusters · 1 partly checked · 1 needs sign-in · 1 unavailable · 1 on another server · 1 not watched"
+    );
+    assert_eq!(mixed[0].worry, WORRY_UNKNOWN);
+}
+
+#[test]
+fn problems_counted_without_listed_problems_says_problems_found_not_yet_listed() {
+    let mut counted = card_of("b", CardState::Live, &[]);
+    counted.counts = ProblemCounts::from_fn(|_| Some(1));
+    let cards = [card_of("a", CardState::Live, &[]), counted];
+    let sets = ranked(&[set("s", &["a", "b"])], &cards);
+    assert_eq!(sets[0].line, "2 clusters · problems found, not yet listed");
+    assert_eq!(sets[0].worry, WORRY_WARNING);
 }
 
 // covers #1167, UP-85: a saved set's card is drawn as its worst member's card: red for a critical

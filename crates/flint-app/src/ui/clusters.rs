@@ -799,6 +799,8 @@ pub fn startup_cluster(requested: &str, clusters: &[ClusterSummary]) -> Option<C
 /// What Flint is currently watching on a cluster. Only the active cluster owns the nav watch states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Coverage<'a> {
+    Connecting,
+    OffThisSession,
     Watching,
     Reconnecting { error: &'a str },
     NeedsSignIn,
@@ -907,12 +909,17 @@ impl<'a> Coverage<'a> {
         view: Option<&KeepWatchView>,
         sign_in_waits: bool,
     ) -> Self {
-        let connected = matches!(state, ConnectionState::Connected(_));
-        if active && connected {
-            return reconnecting(states).unwrap_or(Self::Watching);
+        if active {
+            match state {
+                ConnectionState::Connecting => return Self::Connecting,
+                ConnectionState::Connected(_) => {
+                    return reconnecting(states).unwrap_or(Self::Watching);
+                }
+                _ => {}
+            }
         }
         if view.is_some_and(|v| v.session == Some(false)) {
-            return Self::Paused;
+            return Self::OffThisSession;
         }
         match view.map(|view| view.status) {
             // The core keeps it watched without the foreground slot ever connecting, so its own
@@ -935,6 +942,8 @@ impl<'a> Coverage<'a> {
     fn label(self) -> &'static str {
         match self {
             Self::Watching | Self::Reconnecting { .. } => "Watching",
+            Self::Connecting => "Connecting…",
+            Self::OffThisSession => "Off · this session",
             Self::NeedsSignIn => "Sign-in needed",
             Self::Paused => "Paused",
             Self::NotWatched => "Not watched",
@@ -952,8 +961,8 @@ impl<'a> Coverage<'a> {
                 view.status,
                 KeepWatching::NeedsConfirming | KeepWatching::SignInNeeded
             ),
-            Self::Paused => true,
-            Self::NotWatched | Self::Unavailable => false,
+            Self::Paused | Self::OffThisSession => true,
+            Self::Connecting | Self::NotWatched | Self::Unavailable => false,
         };
         matches
             .then(|| super::keep_watching::session_badge(view))
@@ -963,10 +972,10 @@ impl<'a> Coverage<'a> {
     pub fn dot(self, theme: &Theme) -> (Hsla, DotShape) {
         match self {
             Self::Watching => (theme.success, DotShape::Filled),
-            Self::Reconnecting { .. } => (theme.warning, DotShape::Filled),
+            Self::Connecting | Self::Reconnecting { .. } => (theme.warning, DotShape::Filled),
             Self::NeedsSignIn => (theme.warning, DotShape::Ring),
             Self::Paused => (theme.muted_foreground, DotShape::Bars),
-            Self::NotWatched => (theme.muted_foreground, DotShape::Dash),
+            Self::OffThisSession | Self::NotWatched => (theme.muted_foreground, DotShape::Dash),
             Self::Unavailable => (theme.danger, DotShape::Square),
         }
     }
@@ -1004,15 +1013,16 @@ impl<'a> Coverage<'a> {
         }
     }
 
-    /// Whether the marker pulses: only while reconnecting.
     fn pulses(self) -> bool {
-        matches!(self, Coverage::Reconnecting { .. })
+        matches!(self, Self::Connecting | Self::Reconnecting { .. })
     }
 
     /// Its name in the automation state.
     #[cfg(any(test, feature = "automation"))]
     pub fn name(self, state: &ConnectionState) -> &'static str {
         match self {
+            Self::Connecting => "connecting",
+            Self::OffThisSession => "off",
             Self::Watching => "live",
             Self::Reconnecting { .. } => "reconnecting",
             Self::NeedsSignIn => "needs_sign_in",
@@ -1088,7 +1098,10 @@ fn cluster_details_without_source(
     } else {
         ""
     };
-    let state = format!("{state}\n{}{wait}{problems}{pin}", coverage.label());
+    let state = match coverage {
+        Coverage::Connecting => format!("{}{wait}{problems}{pin}", coverage.label()),
+        _ => format!("{state}\n{}{wait}{problems}{pin}", coverage.label()),
+    };
     let tag_line = model
         .cluster_tag(cluster)
         .map_or_else(String::new, |t| format!("\n{}", cluster_tag::tag_text(t)));
@@ -1308,14 +1321,17 @@ mod tests {
         assert_eq!(startup_cluster("prod", &[]), None);
     }
 
-    // covers UP-32: only reconnecting pulses, and it keeps the colour and shape of its state.
+    // covers UP-32: connecting and reconnecting share a pulse.
     #[test]
-    fn only_reconnecting_pulses() {
+    fn only_connecting_and_reconnecting_pulse() {
         let theme = gpui_kit::component::Theme::default();
         let reconnecting = Coverage::Reconnecting { error: "dropped" };
+        assert!(Coverage::Connecting.pulses());
+        assert_eq!(Coverage::Connecting.dot(&theme), reconnecting.dot(&theme));
         assert!(reconnecting.pulses());
         assert_eq!(reconnecting.dot(&theme).0, theme.warning);
         for quiet in [
+            Coverage::OffThisSession,
             Coverage::NotWatched,
             Coverage::NeedsSignIn,
             Coverage::Watching,
@@ -1387,8 +1403,12 @@ mod tests {
             Coverage::of(&failed, true, &states, None, false),
             Coverage::Unavailable
         );
+        let connecting = Coverage::of(&ConnectionState::Connecting, true, &states, None, false);
+        assert_eq!(connecting, Coverage::Connecting);
+        assert_eq!(connecting.label(), "Connecting…");
+        assert!(!connecting.watching());
         assert_eq!(
-            Coverage::of(&ConnectionState::Connecting, true, &states, None, false),
+            Coverage::of(&ConnectionState::Connecting, false, &states, None, false),
             Coverage::NotWatched
         );
         assert_eq!(

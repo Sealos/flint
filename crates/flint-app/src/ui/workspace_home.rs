@@ -277,7 +277,7 @@ impl Workspace {
     pub(in crate::ui) fn home_shown(&self, cx: &App) -> bool {
         let model = self.model.read(cx);
         // With no context at all, the main area keeps saying where Flint looked.
-        if !model.loaded || model.clusters.is_empty() {
+        if self.recordings.is_some() || !model.loaded || model.clusters.is_empty() {
             return false;
         }
         self.home.open
@@ -300,6 +300,37 @@ impl Workspace {
         }))
     }
 
+    /// Use the same route and sign-in eligibility for the card note and its button.
+    fn home_sign_in(
+        &self,
+        cluster: &str,
+        cx: &App,
+    ) -> Option<Result<home::CardSignIn, &'static str>> {
+        let model = self.model.read(cx);
+        let view = model.keep_watching(cluster)?;
+        if !matches!(
+            view.status,
+            KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming
+        ) || model.sign_in_waits_for(cluster).is_some()
+        {
+            return None;
+        }
+        let summary = self.cluster_summary(cluster, cx)?;
+        home::card_sign_in(
+            cluster,
+            Some(view),
+            summary.info.server.as_deref(),
+            home::CardRoute {
+                now: summary.info.grant_server().as_deref(),
+                kept: view.route.as_deref(),
+            },
+            model
+                .active_cluster()
+                .is_some_and(|c| c.info.name == cluster)
+                || self.sets.has_member(Some(cluster)),
+        )
+    }
+
     /// Each watched cluster as it stands now. Reads only what the core already holds, and no
     /// feed of a cluster whose keep-watching state says it may not run.
     fn home_reads(&self, watched: &[(String, KeepWatching)], cx: &App) -> Vec<HomeRead> {
@@ -312,10 +343,11 @@ impl Workspace {
             .iter()
             .filter_map(|(cluster, status)| {
                 let summary = self.cluster_summary(cluster, cx)?;
-                let may_need_browser = model
-                    .keep_watching(cluster)
-                    .is_some_and(|view| view.may_need_browser);
-                let blocked = home::blocked_reason(*status, may_need_browser);
+                let blocked = home::blocked_reason(
+                    *status,
+                    model.keep_watching(cluster),
+                    self.home_sign_in(cluster, cx).as_ref(),
+                );
                 let server = summary.info.server.clone();
                 Some(HomeRead {
                     last_read: self.home.last_read.get(cluster.as_str()).copied(),
@@ -462,41 +494,32 @@ impl Workspace {
         let model = self.model.read(cx);
         let names = model.names();
         let settings_ok = model.settings_error.is_none();
-        let active = model.active_cluster().map(|c| c.info.name.as_str());
-        let in_set = |cluster: &str| self.sets.has_member(Some(cluster));
         let mut watched: Vec<_> = plan
             .watched
             .into_iter()
             .map(|(cluster, status)| {
                 let summary = self.cluster_summary(&cluster, cx);
-                let server = summary.and_then(|summary| summary.info.server.as_deref());
-                let now = summary.and_then(|summary| summary.info.grant_server());
                 let view = model.keep_watching(&cluster);
-                // The route kept watching for: the session's choice's, else the saved entry's.
-                let route = home::CardRoute {
-                    now: now.as_deref(),
-                    kept: view.and_then(|view| view.route.as_deref()),
-                };
-                let sign_in = home::card_sign_in(
-                    &cluster,
-                    view,
-                    server,
-                    route,
-                    active == Some(cluster.as_str()) || in_set(&cluster),
-                );
+                let sign_in = self.home_sign_in(&cluster, cx);
                 // A connected cluster's refresh waiting is no click to withdraw.
-                let connected = self
-                    .cluster_summary(&cluster, cx)
+                let connected = summary
                     .is_some_and(|c| matches!(c.state, flint_core::ConnectionState::Connected(_)));
                 let waiting_for = model.sign_in_waits_for(&cluster);
                 let unreachable =
                     view.and_then(|view| home::unreachable_reason(view, std::time::Instant::now()));
+                // The button can change before the background card read catches up.
+                let blocked = home::blocked_reason(status, view, sign_in.as_ref());
+                let card = self
+                    .home_card(&cluster, status, cx)
+                    .filter(|_| unreachable.is_none())
+                    .filter(|card| blocked.is_none() || card.card.state.note() == blocked);
                 WatchedCard {
-                    // With no feed to read, it has no values to show: why stands in their place.
-                    card: self
-                        .home_card(&cluster, status, cx)
-                        .filter(|_| unreachable.is_none()),
-                    unreachable,
+                    card,
+                    unreachable: if card.is_none() {
+                        unreachable.or(blocked)
+                    } else {
+                        None
+                    },
                     shown: names.exact(&cluster),
                     cancel: waiting_for.is_some() && !connected,
                     waiting_for,
@@ -528,15 +551,21 @@ impl Workspace {
             )
             .expandable(self.home.problems_expanded)
         };
+        let coverage = home::Coverage::of(&watched);
+        let problems = problems.with_home_coverage(coverage);
         let fleet = super::super::fleet_view::home::offers(self, problems.workload_groups(), cx);
         let sets = home_sets::rank(self.sets.saved(), |cluster| {
             watched
                 .iter()
                 .find(|watched| watched.cluster == cluster)
-                .and_then(|watched| watched.card.map(|home| &home.card))
+                .map_or(
+                    home_sets::MemberState::NotWatched,
+                    home_sets::MemberState::from_watched,
+                )
         });
         HomeView {
             worst_first: !self.home.sidebar_order,
+            coverage,
             watched,
             sets,
             fleet,
@@ -666,6 +695,17 @@ impl Workspace {
         ))
     }
 
+    pub(in crate::ui) fn open_home_button(&self, cx: &App) -> Button {
+        Button::new("open-home")
+            .xsmall()
+            .ghost()
+            .w_full()
+            .label("Home")
+            .selected(self.home_shown(cx))
+            .tooltip("Every cluster at a glance. The active cluster stays connected.")
+            .on_click(registry::on_click(OpenHome))
+    }
+
     /// The sidebar's Home entry, at its top.
     pub(super) fn render_home_entry(&self, theme: &Theme, cx: &App) -> impl IntoElement {
         div()
@@ -676,16 +716,7 @@ impl Workspace {
             .pb_1()
             .border_b_1()
             .border_color(theme.sidebar_border)
-            .child(
-                Button::new("open-home")
-                    .xsmall()
-                    .ghost()
-                    .w_full()
-                    .label("Home")
-                    .selected(self.home_shown(cx))
-                    .tooltip("Every cluster at a glance. The active cluster stays connected.")
-                    .on_click(registry::on_click(OpenHome)),
-            )
+            .child(self.open_home_button(cx))
             .test_support()
     }
 
@@ -704,7 +735,7 @@ impl Workspace {
                     line: set.line.clone(),
                 })
                 .collect(),
-            coverage: home::Coverage::of(&view.watched).line(),
+            coverage: view.coverage.line(),
             worst_first: view.worst_first,
             problems: view.problems.view_state(),
             watched: view

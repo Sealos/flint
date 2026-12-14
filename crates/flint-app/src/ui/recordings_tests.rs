@@ -5,6 +5,7 @@ use flint_core::recordings::{
     Contents, EventKind, MAX_READ_ROWS, RecordingId, RecordingSummary, RecordingTarget,
     StoredEvent, StoredLine, UsageSlot,
 };
+use gpui_kit::component::Selectable as _;
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use serde_json::json;
@@ -349,6 +350,11 @@ async fn the_sidebar_entry_opens_the_screen_with_no_cluster(cx: &mut TestAppCont
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     assert!(t.model.read_with(cx, |m, _| m.active.is_none()));
+    let home_selected = |cx: &mut TestAppContext| {
+        t.workspace
+            .read_with(cx, |ws, cx| ws.open_home_button(cx).is_selected())
+    };
+    assert!(home_selected(cx));
     t.click(cx, "open-recordings");
     cx.run_until_parked();
     assert!(
@@ -356,6 +362,10 @@ async fn the_sidebar_entry_opens_the_screen_with_no_cluster(cx: &mut TestAppCont
             .read_with(cx, |ws, _| ws.recordings_view())
             .is_some()
     );
+    assert!(!home_selected(cx));
+    let available = t.available(cx);
+    assert!(!available.contains(&"workspace::OpenCrossClusterProblem"));
+    assert!(!available.contains(&"workspace::FleetFromHomeProblem"));
     assert!(!t.server_was_contacted());
 }
 

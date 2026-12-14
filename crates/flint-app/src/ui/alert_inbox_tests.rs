@@ -6,7 +6,7 @@ use flint_core::handle::ReadPin;
 use flint_core::problems::{ProblemKind, ProblemSeverity};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::test::{ElementSnapshot, TestWindowExt as _};
+use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     Anchor, AnyWindowHandle, AppContext as _, Bounds, Context, IntoElement, ParentElement as _,
     Point, Render, Styled as _, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
@@ -274,6 +274,13 @@ impl Render for Host {
 
 fn open_inbox(cx: &mut TestAppContext, groups: Vec<Group>) -> (AnyWindowHandle, Rc<Cell<usize>>) {
     cx.update(gpui_kit::init);
+    open_inbox_window(cx, groups)
+}
+
+fn open_inbox_window(
+    cx: &mut TestAppContext,
+    groups: Vec<Group>,
+) -> (AnyWindowHandle, Rc<Cell<usize>>) {
     let clicks = Rc::new(Cell::new(0));
     let seen = Rc::clone(&clicks);
     let window = cx
@@ -322,6 +329,78 @@ fn menu_labeled(window: &Window, label: Option<&str>) -> Option<ElementSnapshot>
         .find_all("popup-menu")
         .into_iter()
         .find(|menu| menu.label() == label)
+}
+
+#[gpui_kit::test]
+async fn alert_actions_follow_kubeconfig_changes_while_the_menu_is_open(cx: &mut TestAppContext) {
+    use super::super::{AlertCenter, Alerts};
+    use crate::notifications::FreedesktopSender;
+    use crate::ui::support_tests::open_workspace;
+    use flint_core::{ClustersSnapshot, Event};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let center = cx.update(|cx| {
+        let center =
+            cx.new(|cx| AlertCenter::new(t.model.clone(), Arc::new(FreedesktopSender), cx));
+        cx.set_global(Alerts(center.clone()));
+        center
+    });
+    center.update(cx, |center, cx| {
+        center.summary_alert_for_test("kind-alpha", cx);
+    });
+    let mut clusters = t.model.read_with(cx, |model, _| model.clusters.clone());
+    let mut pause = |cx: &mut TestAppContext, paused| {
+        clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-alpha")
+            .unwrap()
+            .paused = paused;
+        t.feed(
+            cx,
+            Event::ClustersChanged(Arc::new(ClustersSnapshot {
+                clusters: clusters.clone(),
+                ..Default::default()
+            })),
+        );
+    };
+
+    // Capture a real prompt refusal at root construction, then recover before entering.
+    pause(cx, true);
+    let groups = center.read_with(cx, |center, cx| center.inbox(cx));
+    let (window, _) = open_inbox_window(cx, groups);
+    pause(cx, false);
+    for key in ["down", "down", "right"] {
+        press(cx, window, key);
+    }
+    cx.update_window(window, |_, window, _| {
+        for label in ["Open", "Investigate with agent (copies a prompt)"] {
+            assert_ne!(
+                window.find_by_label(label).disabled(),
+                Some(true),
+                "{label}"
+            );
+        }
+    })
+    .unwrap();
+
+    // The same visible leaf must also stop offering both actions immediately.
+    pause(cx, true);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for action in ["Open", "Investigate"] {
+            let label = format!(
+                "{action} unavailable: cluster is paused until its kubeconfig is confirmed"
+            );
+            assert_eq!(
+                window.find_by_label(&label).disabled(),
+                Some(true),
+                "{label}"
+            );
+        }
+    })
+    .unwrap();
 }
 
 // covers #1177: anchored top right, the cluster submenu opens left while the alert submenu opens

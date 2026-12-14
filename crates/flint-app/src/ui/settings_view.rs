@@ -481,8 +481,9 @@ pub fn render_entry(page: &SettingsPage, theme: &Theme) -> impl IntoElement {
         .child(
             Button::new("open-settings")
                 .xsmall()
-                .ghost()
+                .outline()
                 .w_full()
+                .icon(IconName::Settings)
                 .label("Settings")
                 .selected(page.open)
                 .tooltip(format!(
