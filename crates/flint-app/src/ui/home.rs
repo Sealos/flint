@@ -232,6 +232,8 @@ pub(super) fn keep_button(view: Option<&KeepWatchView>, settings_ok: bool) -> Ke
 /// Whether a feed reads its cluster now: it passes every few seconds, and what it holds is current.
 pub(super) fn is_reading(telemetry: &flint_core::telemetry::ClusterTelemetry) -> bool {
     !telemetry.stopped
+        // Values an earlier feed read are no read now: their age runs on.
+        && !telemetry.carried
         && matches!(
             telemetry.snapshot.availability,
             Availability::Checked | Availability::Partial

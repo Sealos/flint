@@ -850,6 +850,11 @@ impl ClusterManager {
         self.active.as_deref() == Some(id) && self.live_kept_feed(id).is_some()
     }
 
+    /// Whether `id`'s kept feed is up and may run now.
+    pub(super) fn kept_feed_up(&self, id: &str) -> bool {
+        self.live_kept_feed(id).is_some()
+    }
+
     /// `id`'s kept feed, if it is up on the slot and whole definition it was started for and may
     /// run now.
     fn live_kept_feed(&self, id: &str) -> Option<&KeptFeed> {

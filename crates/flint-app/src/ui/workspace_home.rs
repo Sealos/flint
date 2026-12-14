@@ -18,7 +18,7 @@ use gpui_kit::component::{Selectable as _, Sizable as _, Theme};
 use gpui_kit::*;
 use jiff::Timestamp;
 
-use super::super::clusters::{Coverage, PickedCluster};
+use super::super::clusters::{ClustersModel, Coverage, PickedCluster};
 use super::super::dashboard::FeedId;
 use super::super::dashboard::cluster_card::{
     CardActions, CardTarget, ClusterRead, unreadable_state,
@@ -488,9 +488,9 @@ impl Workspace {
                 let connected = self
                     .cluster_summary(&cluster, cx)
                     .is_some_and(|c| matches!(c.state, flint_core::ConnectionState::Connected(_)));
-                let waiting_for = model.sign_in_waits_for(&cluster);
                 let coverage =
                     summary.map_or(Coverage::NotWatched, |summary| model.coverage(summary));
+                let waiting_for = ClustersModel::waiting_phrase(&cluster, &coverage);
                 let unreachable = home::unreachable_text(&coverage, std::time::Instant::now());
                 // Read only as the selected cluster: it may be kept watching from here.
                 let keep =

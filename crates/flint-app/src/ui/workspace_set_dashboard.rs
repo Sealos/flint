@@ -143,6 +143,10 @@ impl Workspace {
             });
             view
         });
+        // Its members' values are on the board already: drawn at once, not after a first build
+        // off the UI thread, so coming back to it never shows blank tiles (#1261).
+        let first = set::build(self.member_reads(cx), Timestamp::now());
+        view.update(cx, |view, cx| view.set_model(first, cx));
         let focus = view.read(cx).focus_handle(cx);
         if let Some(run) = &mut self.sets.running {
             run.dashboard = Some(view);

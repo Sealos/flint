@@ -768,6 +768,8 @@ impl ClusterManager {
         self.sync_saved_sign_ins().await;
         let mut sign_in_waits = self.kept_grants().runs().queue().sign_in_waits();
         self.start_auto_ticker();
+        // Every loaded cluster's state, before the first message, so no view waits for one.
+        self.publish_cluster_status();
         loop {
             tokio::select! {
                 Ok(()) = sign_in_waits.changed() => {

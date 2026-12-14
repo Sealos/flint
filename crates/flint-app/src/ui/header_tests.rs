@@ -381,6 +381,7 @@ async fn waiting_for_confirmation_is_not_a_failure(cx: &mut TestAppContext) {
             .find(|c| c.info.name == "kind-alpha")
             .unwrap();
         alpha.state = ConnectionState::AwaitingConfirmation;
+        model.fed_for_test = true;
         cx.notify();
     });
     t.wait_for_label(

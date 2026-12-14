@@ -1256,6 +1256,24 @@ impl CoreHandle {
     /// own screens show, under one name. `None` for a cluster the core has no slot for. Never
     /// blocks.
     pub fn cluster_status(&self, cluster: &str) -> Option<crate::cluster_status::ClusterStatus> {
+        let (generation, presence) = self.cluster_presence(cluster)?;
+        let telemetry = self
+            .telemetry
+            .get(cluster)
+            .filter(|telemetry| telemetry.generation == generation);
+        Some(crate::cluster_status::ClusterStatus {
+            generation,
+            presence,
+            telemetry,
+        })
+    }
+
+    /// [`Self::cluster_status`]'s state alone, with the slot generation it describes: cheap
+    /// enough for every row of every frame, since it reads no values.
+    pub fn cluster_presence(
+        &self,
+        cluster: &str,
+    ) -> Option<(u64, crate::cluster_status::Presence)> {
         let written = self.statuses.get(cluster)?;
         let states = if written.selected {
             self.hubs.states(cluster)
@@ -1264,15 +1282,7 @@ impl CoreHandle {
         };
         let presence =
             crate::cluster_status::with_watches(written.presence, written.selected, &states);
-        let telemetry = self
-            .telemetry
-            .get(cluster)
-            .filter(|telemetry| telemetry.generation == written.generation);
-        Some(crate::cluster_status::ClusterStatus {
-            generation: written.generation,
-            presence,
-            telemetry,
-        })
+        Some((written.generation, presence))
     }
 
     /// Wakes when any cluster's telemetry changes, or a feed starts or stops.

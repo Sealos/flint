@@ -60,6 +60,10 @@ pub struct ClustersModel {
     /// States set by tests in place of the core's store.
     #[cfg(test)]
     presence_for_test: HashMap<ClusterId, Coverage>,
+    /// Whether a test fed the model a cluster's state itself, in place of the core: each
+    /// cluster's state then comes from a stand-in for the core's store (`clusters_tests.rs`).
+    #[cfg(test)]
+    pub(in crate::ui) fed_for_test: bool,
     /// Recordings started by themselves on trouble, newest last, each with its number in this
     /// run, for the alert center to announce once. At most [`MAX_AUTO_RECORDINGS_KEPT`].
     pub auto_recordings: std::collections::VecDeque<(u64, Arc<flint_core::AutoRecording>)>,
@@ -140,6 +144,8 @@ impl ClustersModel {
             keep_watching: Arc::default(),
             #[cfg(test)]
             presence_for_test: HashMap::new(),
+            #[cfg(test)]
+            fed_for_test: false,
             auto_recordings: Default::default(),
             next_auto_recording: 0,
             sign_in_asks: Default::default(),
@@ -332,6 +338,18 @@ impl ClustersModel {
 
     /// What `cluster`'s sign-in waits for, if it waits, as a lowercase phrase ("waiting for the
     /// sign-in of …"): one sign-in that may prompt runs at a time.
+    /// What `coverage` says `cluster`'s sign-in waits for, if it waits, in words.
+    pub fn waiting_phrase(cluster: &str, coverage: &Coverage) -> Option<String> {
+        match coverage {
+            Coverage::Connecting { waiting_for } | Coverage::NeedsSignIn { waiting_for, .. } => {
+                waiting_for
+                    .as_ref()
+                    .map(|wait| super::connection_progress::sign_in_wait_phrase(cluster, wait))
+            }
+            _ => None,
+        }
+    }
+
     pub fn sign_in_waits_for(&self, cluster: &str) -> Option<String> {
         self.sign_in_waits
             .get(cluster)
@@ -530,10 +548,24 @@ impl ClustersModel {
         if let Some(presence) = self.presence_for_test.get(name) {
             return presence.clone();
         }
+        #[cfg(test)]
+        if self.fed_for_test {
+            return self.stand_in_presence(cluster);
+        }
+        // The store can be ahead of this model's list after a reload: a newer slot's state is
+        // still this cluster's, and the list catches up.
         self.core
-            .cluster_status(name)
-            .filter(|status| status.generation == cluster.generation)
-            .map_or(Coverage::NotWatched, |status| status.presence)
+            .cluster_presence(name)
+            .filter(|(generation, _)| *generation >= cluster.generation)
+            .map_or(Coverage::NotWatched, |(_, presence)| presence)
+    }
+
+    /// The state of the cluster named `cluster`, as the core's store says it.
+    pub fn coverage_of(&self, cluster: &str) -> Coverage {
+        self.clusters
+            .iter()
+            .find(|summary| summary.info.name == cluster)
+            .map_or(Coverage::NotWatched, |summary| self.coverage(summary))
     }
 
     /// The selected cluster's state, if one is selected.

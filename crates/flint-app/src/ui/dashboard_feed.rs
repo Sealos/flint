@@ -123,14 +123,8 @@ impl DashboardView {
         range: HistoryRange,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (waiting, lists) = read(
-            None,
-            &cluster,
-            None,
-            &Thresholds::default(),
-            Timestamp::now(),
-        );
-        let mut view = Self::new(waiting, cx);
+        let (first, lists) = first_read(&model, &cluster, generation, cx);
+        let mut view = Self::new(first, cx);
         view.range = range;
         view.lists = lists;
         let mut updates = model.read(cx).core().telemetry_updates();
@@ -527,6 +521,32 @@ impl DashboardView {
 }
 
 /// The active cluster's summary, if it describes the slot this view follows.
+/// What a dashboard opened on `cluster`'s slot `generation` shows at once: the values the core's
+/// store holds for it, if any, so coming back to it draws them straight away (#1261). Its own
+/// feed's reads replace them once the core has registered it.
+fn first_read(
+    model: &Entity<ClustersModel>,
+    cluster: &str,
+    generation: u64,
+    cx: &App,
+) -> (DashboardModel, ProblemLists) {
+    let model = model.read(cx);
+    let slot = slot_to_read(model.active_cluster(), cluster, generation);
+    let telemetry = slot
+        .and_then(|_| model.core().cluster_status(cluster))
+        .and_then(|status| status.telemetry)
+        .filter(|telemetry| telemetry.generation == generation);
+    let server = slot.and_then(|slot| slot.info.server.clone());
+    let thresholds = model.settings.thresholds_for(cluster, server.as_deref());
+    read(
+        telemetry.as_ref(),
+        cluster,
+        server.as_deref(),
+        &thresholds,
+        Timestamp::now(),
+    )
+}
+
 pub(in crate::ui) fn slot_to_read<'a>(
     active: Option<&'a ClusterSummary>,
     cluster: &str,

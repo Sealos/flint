@@ -181,7 +181,12 @@ async fn a_plugin_cluster_carries_its_values_until_the_kept_feed_reads() {
         .clone();
 
     manager.activate("other".to_owned());
-    assert_eq!(presence(&mut manager, "dev"), KEPT);
+    // No feed reads it until its kept connection is up: never called watching meanwhile.
+    let handing = presence(&mut manager, "dev");
+    assert!(
+        matches!(handing, Presence::WaitingTurn | Presence::Connecting { .. }),
+        "{handing:?}"
+    );
 
     let slot = manager.cluster("dev").unwrap();
     assert!(
@@ -201,9 +206,17 @@ async fn a_plugin_cluster_carries_its_values_until_the_kept_feed_reads() {
         .get("dev")
         .expect("its values are carried");
     assert!(carried.carried && !carried.stopped);
-    assert_eq!(carried.snapshot.availability, read, "the values as read");
+    assert!(
+        matches!(
+            carried.snapshot.availability,
+            crate::telemetry::Availability::CannotBeChecked(_)
+        ),
+        "last values, never taken for a read: {:?} was {read:?}",
+        carried.snapshot.availability
+    );
 
     land_kept(&mut manager, "dev").await;
+    assert_eq!(presence(&mut manager, "dev"), KEPT);
     sync(&mut manager);
     assert!(
         manager.telemetry.get("dev").unwrap().carried,
@@ -213,7 +226,8 @@ async fn a_plugin_cluster_carries_its_values_until_the_kept_feed_reads() {
     assert!(!manager.telemetry.get("dev").unwrap().carried);
 }
 
-// Defect 3: carried values go once the cluster is no longer followed.
+// Defect 3: carried values go once the cluster is no longer followed, or its new feed can't take
+// over: readers then see it unread, and an outage alerts as it would without them.
 #[tokio::test]
 async fn carried_values_go_when_keep_watching_ends() {
     let plugin = token_plugin();
@@ -230,6 +244,35 @@ async fn carried_values_go_when_keep_watching_ends() {
     manager.set_keep_watching("dev".to_owned(), None).await;
     presence(&mut manager, "dev");
 
+    assert!(manager.telemetry.get("dev").is_none());
+}
+
+#[tokio::test]
+async fn carried_values_go_when_the_kept_connection_fails() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    select_and_land(&mut manager, "dev").await;
+    allow(&mut manager).await;
+    sync(&mut manager);
+    manager.telemetry.mark_read_for_tests("dev");
+    manager.activate("other".to_owned());
+    presence(&mut manager, "dev");
+    assert!(manager.telemetry.get("dev").is_some_and(|t| t.carried));
+
+    let attempt = manager.keep.feeds["dev"].attempt;
+    manager.kept_connected(
+        "dev",
+        attempt,
+        Err(KeptConnectError {
+            sign_in: false,
+            reason: cluster::SafeErrorText::fixed("connection refused"),
+        }),
+    );
+    assert!(matches!(
+        presence(&mut manager, "dev"),
+        Presence::Unreachable { .. }
+    ));
     assert!(manager.telemetry.get("dev").is_none());
 }
 
@@ -319,4 +362,44 @@ async fn a_kept_cluster_without_consent_needs_a_sign_in_and_one_off_for_the_sess
         crate::keep_watching::SessionKeepWatching::Off { route },
     );
     assert_eq!(presence(&mut manager, "dev"), Presence::OffThisSession);
+}
+
+// The selected cluster's failed connection shows as failed, with its Retry, whatever its
+// background choice: turned off for the session, it still says why it failed.
+#[tokio::test]
+async fn the_selected_clusters_failure_comes_before_its_background_choice() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    keep(&mut manager, "other").await;
+    let route = manager.keep_watching_views()["other"].grant_route.clone();
+    manager.set_session_keep_watching(
+        "other".to_owned(),
+        crate::keep_watching::SessionKeepWatching::Off { route },
+    );
+    manager.activate("other".to_owned());
+    manager.cluster_mut("other").unwrap().state =
+        ConnectionState::Failed(cluster::SafeErrorText::fixed("refused"));
+    assert_eq!(
+        presence(&mut manager, "other"),
+        Presence::Failed(cluster::SafeErrorText::fixed("refused"))
+    );
+}
+
+// A cluster left after its connection failed is watching once its kept feed is up: the old
+// failure no longer speaks for it.
+#[tokio::test]
+async fn a_kept_feed_that_is_up_outranks_an_earlier_failure() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    keep(&mut manager, "other").await;
+    manager.cluster_mut("other").unwrap().state =
+        ConnectionState::Failed(cluster::SafeErrorText::fixed("refused"));
+    assert!(matches!(
+        presence(&mut manager, "other"),
+        Presence::Failed(_)
+    ));
+    land_kept(&mut manager, "other").await;
+    assert_eq!(presence(&mut manager, "other"), KEPT);
 }

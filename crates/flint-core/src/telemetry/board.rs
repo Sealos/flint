@@ -43,7 +43,7 @@ pub struct ClusterTelemetry {
     pub stopped: bool,
     /// These are the last values an earlier feed of the same slot read, shown until the feed
     /// that serves the cluster now reads it: a feed handed from the slot to keep watching, say.
-    /// Their age is the snapshot's.
+    /// The snapshot says they could not be checked, with their age.
     pub carried: bool,
     /// Where the catalog that may vouch for this feed's kinds comes from.
     pub discovery: FeedDiscovery,
@@ -133,7 +133,13 @@ struct Carried {
 impl Carried {
     fn read(&self) -> ClusterTelemetry {
         ClusterTelemetry {
-            snapshot: Arc::clone(&self.snapshot),
+            // Last values, with their age: no reader takes them for a pass that read the cluster,
+            // and none raises or clears an alert on them.
+            snapshot: aged(
+                &self.snapshot,
+                "Switching to another connection",
+                Timestamp::now(),
+            ),
             reads: self.reads.clone(),
             stopped: false,
             carried: true,
@@ -385,12 +391,12 @@ impl TelemetryBoard {
         self.carried.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Forgets the carried values of every cluster `keep` does not accept.
-    pub(crate) fn retain_carried(&self, keep: impl Fn(&str) -> bool) {
+    /// Forgets the carried values of every cluster and slot generation `keep` does not accept.
+    pub(crate) fn retain_carried(&self, keep: impl Fn(&str, u64) -> bool) {
         let removed = {
             let mut carried = self.carried_values();
             let before = carried.len();
-            carried.retain(|cluster, _| keep(cluster));
+            carried.retain(|cluster, carried| keep(cluster, carried.generation));
             carried.len() != before
         };
         if removed {

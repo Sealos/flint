@@ -71,13 +71,23 @@ impl Presence {
         matches!(self, Self::Watching { .. } | Self::Reconnecting { .. })
     }
 
-    /// Whether it is meant to be read, kept watching or selected, though it may not be now.
-    pub fn followed(&self) -> bool {
-        !matches!(self, Self::NotWatched | Self::Idle | Self::OffThisSession)
+    /// Whether a feed reads it or is about to: the values an earlier feed read may stand in.
+    pub fn handing_over(&self) -> bool {
+        matches!(
+            self,
+            Self::Watching { .. }
+                | Self::Reconnecting { .. }
+                | Self::Connecting { .. }
+                | Self::WaitingTurn
+        )
     }
 }
 
 /// A cluster's state and its latest values.
+///
+/// Values worked out once per snapshot for every view (problem counts with one unit and one
+/// settling rule, #1263) belong here beside `telemetry`, written with the presence, so no
+/// view counts them again.
 #[derive(Debug, Clone)]
 pub struct ClusterStatus {
     /// The slot this describes ([`crate::ClusterSummary::generation`]).
@@ -194,5 +204,26 @@ mod tests {
             with_watches(Presence::WaitingTurn, true, &lost),
             Presence::WaitingTurn
         );
+    }
+
+    // A relist has no error, and a refusal being retried is the server answering: neither is
+    // connection trouble, even on the only watched kind.
+    #[test]
+    fn a_routine_relist_or_a_retried_refusal_is_not_connection_trouble() {
+        let watching = Presence::Watching {
+            source: FeedSource::Slot,
+        };
+        let retrying = |cause| SyncState::RetryingRefusal {
+            error: "refused".into(),
+            cause,
+        };
+        for state in [
+            SyncState::Reconnecting { error: None },
+            retrying(Some(crate::RefusalCause::Denied)),
+            retrying(None),
+        ] {
+            let states = [(KindId::pods(), state)];
+            assert_eq!(with_watches(watching.clone(), true, &states), watching);
+        }
     }
 }
