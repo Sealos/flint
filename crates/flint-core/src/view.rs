@@ -621,6 +621,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ages_with_the_same_list_text_sort_by_seconds() {
+        let mut s = snapshot();
+        s.rows = vec![
+            row("a", "older", "Running", 0, -555),
+            row("a", "younger", "Running", 0, -540),
+        ];
+        assert!(s.rows.iter().all(|row| row.cell_text(4, 0) == "9m"));
+        assert_eq!(sorted(&s, 4, false), ["younger", "older"]);
+        assert_eq!(sorted(&s, 4, true), ["older", "younger"]);
+    }
+
     // covers UP-21
     #[test]
     fn sorts_by_typed_columns() {

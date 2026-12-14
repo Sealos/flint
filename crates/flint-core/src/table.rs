@@ -219,21 +219,21 @@ pub struct Row {
 }
 
 impl Row {
-    /// The cell's display text, as `kubectl get` prints it. `now` is Unix seconds.
+    /// The cell's display text in a list. `now` is Unix seconds.
     pub fn cell_text(&self, index: usize, now: i64) -> Cow<'_, str> {
         match self.cells.get(index) {
             None | Some(Cell::Null) => Cow::Borrowed(""),
             Some(Cell::Name) => Cow::Borrowed(&self.name),
             Some(Cell::Namespace) => Cow::Borrowed(self.namespace.as_deref().unwrap_or("")),
             Some(Cell::Age) => match self.created {
-                Some(t) => Cow::Owned(human_duration(now - t)),
+                Some(t) => Cow::Owned(list_age(now - t)),
                 None => Cow::Borrowed("<unknown>"),
             },
             Some(Cell::Bool(b)) => Cow::Borrowed(if *b { "true" } else { "false" }),
             Some(Cell::Int(i)) => Cow::Owned(i.to_string()),
             Some(Cell::Float(f)) => Cow::Owned(f.to_string()),
             Some(Cell::Text(s)) => Cow::Borrowed(s),
-            Some(Cell::Time(t)) => Cow::Owned(human_duration(now - t)),
+            Some(Cell::Time(t)) => Cow::Owned(list_age(now - t)),
             Some(Cell::Replicas(facts)) => Cow::Owned(facts.text()),
         }
     }
@@ -266,6 +266,34 @@ pub enum ListFormat {
     Table,
     /// The server did not return a Table: columns are Name, Namespace and Age only.
     Fallback,
+}
+
+/// Compact list ages. The second unit is omitted when zero, and months are 30 days.
+fn list_age(seconds: i64) -> String {
+    if seconds < 0 {
+        return "<invalid>".into();
+    }
+    if seconds < 60 {
+        return format!("{seconds}s");
+    }
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        return format!("{minutes}m");
+    }
+    let hours = minutes / 60;
+    let days = hours / 24;
+    let (major, unit, minor, suffix) = if hours < 24 {
+        (hours, 'h', minutes % 60, 'm')
+    } else if days < 365 {
+        (days, 'd', hours % 24, 'h')
+    } else {
+        (days / 365, 'y', (days % 365 / 30).min(11), 'm')
+    };
+    if minor == 0 {
+        format!("{major}{unit}")
+    } else {
+        format!("{major}{unit}{minor}{suffix}")
+    }
 }
 
 /// Formats a duration like `kubectl get` does (`45s`, `5m30s`, `3h`, `2d5h`, `3y45d`).
@@ -1620,7 +1648,7 @@ pub(crate) mod tests {
         assert_eq!(row.cells[1], Cell::Namespace);
         // Age is computed, never the server's frozen "81s".
         assert_eq!(row.cells[5], Cell::Age);
-        assert_eq!(row.cell_text(5, 1_767_225_700), "100s");
+        assert_eq!(row.cell_text(5, 1_767_225_700), "1m");
         assert_eq!(row.cell_text(3, 0), "Running");
     }
 
@@ -2073,7 +2101,7 @@ pub(crate) mod tests {
         assert_eq!(rows[0].cells[1], Cell::Int(1));
         assert_eq!(rows[0].cells[3], Cell::Time(1000 - 300));
         assert_eq!(rows[0].cells[4], Cell::Age);
-        assert_eq!(rows[0].cell_text(3, 1000 + 60), "6m");
+        assert_eq!(rows[0].cell_text(3, 1000 + 75), "6m");
     }
 
     // covers UP-28
@@ -2133,6 +2161,35 @@ pub(crate) mod tests {
         );
         let plain = parse(pod_table(&[("u", "d", "n", "s")], true, "1"));
         assert!(!plain.is_initial_events_end());
+    }
+
+    #[test]
+    fn list_ages_keep_one_precision_per_magnitude() {
+        const DAY: i64 = 86_400;
+        for (seconds, text) in [
+            (-1, "<invalid>"),
+            (0, "0s"),
+            (59, "59s"),
+            (60, "1m"),
+            (9 * 60 + 15, "9m"),
+            (3599, "59m"),
+            (3600, "1h"),
+            (78 * 60, "1h18m"),
+            (3 * 3600 + 125, "3h2m"),
+            (DAY - 1, "23h59m"),
+            (DAY, "1d"),
+            (4 * DAY + 12 * 3600, "4d12h"),
+            (8 * DAY + 3599, "8d"),
+            (365 * DAY - 1, "364d23h"),
+            (365 * DAY, "1y"),
+            (394 * DAY, "1y"),
+            (395 * DAY, "1y1m"),
+            (510 * DAY, "1y4m"),
+            (730 * DAY - 1, "1y11m"),
+            (730 * DAY, "2y"),
+        ] {
+            assert_eq!(list_age(seconds), text, "{seconds}");
+        }
     }
 
     #[test]

@@ -1512,9 +1512,18 @@ fn missing_metrics_name_the_members_and_hide_columns_when_none_can_show_them() {
     let col = source.list.column_index(&key("flint:cpu-usage")).unwrap();
     assert_eq!(
         source.cell(view.rows()[0], col, 0),
-        CombinedCell::Value("unknown".into())
+        CombinedCell::Value("—".into())
     );
-    assert_eq!(source.cell(view.rows()[1], col, 0), CombinedCell::Blank);
+    assert_eq!(
+        source.cell(view.rows()[1], col, 0),
+        CombinedCell::Value("—".into())
+    );
+    assert_eq!(
+        source
+            .usage_hover(view.rows()[1], flint_core::ColumnRole::CpuUsage)
+            .as_deref(),
+        Some("No metrics-server on this cluster.")
+    );
     assert_eq!(
         source.usage.hint.as_deref(),
         Some("No metrics-server on shown-b.")

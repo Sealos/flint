@@ -146,7 +146,7 @@ async fn usage_columns_show_sort_and_keep_unknown_last(cx: &mut TestAppContext) 
             .and_then(|(_, cpu)| cpu.clone())
     };
     assert_eq!(cell("web").as_deref(), Some("5m"));
-    assert_eq!(cell("api").as_deref(), Some("unknown"));
+    assert_eq!(cell("api").as_deref(), Some("—"));
 
     t.click(cx, "sort-CPU");
     expect_rows(
