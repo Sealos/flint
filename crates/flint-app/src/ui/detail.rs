@@ -2119,7 +2119,7 @@ fn usage_ring_block(id: &'static str, ring: usage::UsageRing, theme: &Theme) -> 
         .gap_3()
         .items_center()
         .child(match spec {
-            Some(spec) => self::ring::usage_ring(spec, center, theme).into_any_element(),
+            Some(spec) => self::ring::usage_ring(label, spec, center, theme).into_any_element(),
             None => div()
                 .w(px(88.))
                 .flex_none()

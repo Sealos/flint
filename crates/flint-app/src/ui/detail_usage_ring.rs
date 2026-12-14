@@ -8,7 +8,7 @@
 use std::f32::consts::TAU;
 
 use flint_core::thresholds::{ThresholdLevel, ThresholdMetric, Thresholds};
-use gpui_kit::component::{StyledExt as _, Theme};
+use gpui_kit::component::{StyledExt as _, Theme, v_flex};
 use gpui_kit::*;
 
 use crate::ui::list_usage_bar::BarLevel;
@@ -118,8 +118,13 @@ pub(super) fn level(tone: Tone) -> BarLevel {
     }
 }
 
-/// `spec` painted as a ring with `center` in its middle.
-pub(super) fn usage_ring(spec: RingSpec, center: String, theme: &Theme) -> impl IntoElement {
+/// Keep the number inside the ring and give the caption the full width below it.
+pub(super) fn usage_ring(
+    label: &'static str,
+    spec: RingSpec,
+    center: String,
+    theme: &Theme,
+) -> impl IntoElement {
     let fill = tone_color(spec.tone, theme);
     let track = theme.border;
     let tick_color = theme.foreground;
@@ -160,22 +165,29 @@ pub(super) fn usage_ring(spec: RingSpec, center: String, theme: &Theme) -> impl 
         },
     )
     .size_full();
-    div()
-        .relative()
+    let (number, caption) = center.split_once(' ').unwrap_or((&center, ""));
+    v_flex()
+        .id(SharedString::from(format!("usage-ring-{label}")))
+        .role(Role::Image)
+        .aria_label(format!("{label} {center}"))
         .flex_none()
-        .size(px(RING_SIZE))
-        .child(ring)
+        .w(px(RING_SIZE))
+        .items_center()
+        .gap_0p5()
         .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .font_semibold()
-                .child(center),
+            div().relative().size(px(RING_SIZE)).child(ring).child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .font_semibold()
+                    .child(number.to_owned()),
+            ),
         )
+        .child(div().text_xs().text_center().child(caption.to_owned()))
 }
 
 #[cfg(test)]
