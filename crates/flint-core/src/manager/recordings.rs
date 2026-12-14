@@ -132,8 +132,12 @@ impl RecordingsShared {
     /// ([`Self::unstored`]), at the last each stored, and forgets them. Only those that no
     /// capture runs: one claimed since is never ended. Runs on the recorder's thread, before a
     /// start, a Stop of what runs nowhere, and a delete, so no start is given such a row back
-    /// and Delete finds it ended.
-    pub(super) fn end_unstored(&self, store: &mut crate::recordings::Store) {
+    /// and Delete finds it ended. A failure leaves them to try again; a start must not go on
+    /// after one ([`Self::start_row`]).
+    pub(super) fn end_unstored(
+        &self,
+        store: &mut crate::recordings::Store,
+    ) -> Result<(), crate::recordings::RecordingError> {
         let ids: Vec<RecordingId> = {
             let running = self.running();
             self.unstored()
@@ -148,9 +152,30 @@ impl RecordingsShared {
                 for id in &ids {
                     left.remove(id);
                 }
+                Ok(())
             }
-            Err(error) => tracing::debug!(%error, "a recording's end is still not stored"),
+            Err(error) => {
+                tracing::debug!(%error, "a recording's end is still not stored");
+                Err(error)
+            }
         }
+    }
+
+    /// Starts a recording's row in `store`, on the recorder's thread. A row left open by an end
+    /// not stored is ended first, and if that fails nothing starts: the start could otherwise
+    /// be given that row back and go on with what it recorded, maybe of a replaced object.
+    pub(super) fn start_row(
+        &self,
+        store: &mut crate::recordings::Store,
+        at: &ConnectionIdentity,
+        context: &str,
+        namespace: &str,
+        target: &RecordingTarget,
+        now_ms: i64,
+    ) -> Result<RecordingId, crate::recordings::RecordingError> {
+        self.end_unstored(store)?;
+        store.set_enabled(at, context, true, now_ms)?;
+        store.start(at, namespace, target, now_ms)
     }
 
     pub(super) fn unstored(&self) -> std::sync::MutexGuard<'_, HashSet<RecordingId>> {
@@ -527,7 +552,8 @@ impl ClusterManager {
                     if let Ok(recorder) = shared.recorder(config_dir, retention).await {
                         let _ = recorder
                             .call(move |store| {
-                                shared.end_unstored(store);
+                                // Tried again at the next write if it fails.
+                                let _ = shared.end_unstored(store);
                                 store.end_abandoned()
                             })
                             .await;
@@ -592,7 +618,8 @@ impl ClusterManager {
                 let recorder = shared.recorder(config_dir, retention).await?;
                 recorder
                     .call(move |store| {
-                        shared.end_unstored(store);
+                        // Deleted with its rows either way.
+                        let _ = shared.end_unstored(store);
                         store.delete(id)
                     })
                     .await
@@ -1356,11 +1383,8 @@ impl Opening {
             let shared = self.shared.clone();
             let id = recorder
                 .call(move |s| {
-                    // A row left open by an end not stored is never given back to a start.
-                    shared.end_unstored(s);
                     let now = Timestamp::now().as_millisecond();
-                    s.set_enabled(&at, &context, true, now)?;
-                    s.start(&at, &namespace, &target, now)
+                    shared.start_row(s, &at, &context, &namespace, &target, now)
                 })
                 .await
                 .map_err(|e| e.to_string())?

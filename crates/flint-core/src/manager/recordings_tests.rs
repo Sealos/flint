@@ -907,7 +907,7 @@ fn an_unstored_end_is_stored_before_the_next_write_but_never_a_running_ones() {
         panic!("claimed");
     };
 
-    shared.end_unstored(&mut store);
+    shared.end_unstored(&mut store).unwrap();
     assert_eq!(
         store.info(left).unwrap().ended_ms,
         Some(5),
@@ -929,4 +929,40 @@ fn an_unstored_end_is_stored_before_the_next_write_but_never_a_running_ones() {
         .unwrap();
     assert_ne!(again, left, "a new recording, not the open row");
     store.delete(left).unwrap();
+}
+
+// #1264: a start does not go on when the end left unstored can't be stored first: it could be
+// given that open row back. Once the end is stored, the start is a new recording.
+#[test]
+fn a_start_fails_while_an_unstored_end_cannot_be_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = crate::recordings::Store::open(dir.path(), Retention::default()).unwrap();
+    let identity = ConnectionIdentity::for_tests(1);
+    let target = RecordingTarget::Pod { name: "a".into() };
+    store.set_enabled(&identity, "dev", true, 0).unwrap();
+    let left = store.start(&identity, "demo", &target, 5).unwrap();
+    let shared = RecordingsShared::default();
+    shared.unstored().insert(left);
+    // Ending a recording fails, as when the store can't take the write.
+    let other =
+        rusqlite::Connection::open(dir.path().join(crate::recordings::DATABASE_FILE)).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER no_end BEFORE UPDATE OF ended_ms ON recordings
+             WHEN NEW.ended_ms IS NOT NULL BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+    let refused = shared.start_row(&mut store, &identity, "dev", "demo", &target, 9);
+    assert!(refused.is_err(), "no start: {refused:?}");
+    assert_eq!(store.info(left).unwrap().ended_ms, None);
+    assert_eq!(*shared.unstored(), [left].into(), "tried again later");
+
+    other.execute_batch("DROP TRIGGER no_end;").unwrap();
+    let started = shared
+        .start_row(&mut store, &identity, "dev", "demo", &target, 9)
+        .unwrap();
+    assert_ne!(started, left, "a new recording, not the open row");
+    assert!(store.info(left).unwrap().ended_ms.is_some());
+    assert!(shared.unstored().is_empty());
 }
