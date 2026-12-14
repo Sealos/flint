@@ -36,11 +36,10 @@ pub(super) fn for_session(words: &str, session: Option<bool>) -> String {
 }
 
 /// The sidebar's badge for `view`: [`badge`], marked when the state is the session's choice. A
-/// cluster turned off for the session alone reads "paused", as does one on for the session while
-/// a kubeconfig file defining it can't be read.
+/// cluster turned off for the session reads "off". An unreadable kubeconfig reads "paused".
 pub(super) fn session_badge(view: &KeepWatchView) -> Option<String> {
     match (view.session, badge(view.status)) {
-        (Some(false), _) => Some(for_session("paused", view.session)),
+        (Some(false), _) => Some(for_session("off", view.session)),
         (Some(true), None) if view.status == KeepWatching::Paused => {
             Some(for_session("paused", view.session))
         }
@@ -99,7 +98,7 @@ pub(super) fn button_label(view: Option<&KeepWatchView>) -> &'static str {
 }
 
 /// What the session's choice makes of `view` now, shown beside the button, if one is set:
-/// "watching · this session" or "paused · this session".
+/// "watching · this session" or "off · this session".
 pub(super) fn session_state(view: Option<&KeepWatchView>) -> Option<String> {
     let view = view?;
     view.session?;
@@ -391,10 +390,7 @@ mod tests {
             Some("watching · this session")
         );
         let off = view(KeepWatching::Off, Some(false), true);
-        assert_eq!(
-            session_badge(&off).as_deref(),
-            Some("paused · this session")
-        );
+        assert_eq!(session_badge(&off).as_deref(), Some("off · this session"));
         let saved = view(KeepWatching::Watching, None, true);
         assert_eq!(session_badge(&saved).as_deref(), Some("watching"));
         assert_eq!(session_badge(&view(KeepWatching::Off, None, false)), None);
@@ -608,12 +604,12 @@ mod tests {
             session_state(Some(&on_for_session)).as_deref(),
             Some("watching · this session")
         );
-        let paused = view(KeepWatching::Off, Some(false), true);
-        assert!(!saves_on(&paused));
-        assert_eq!(button_label(Some(&paused)), "Stop Watching");
+        let off = view(KeepWatching::Off, Some(false), true);
+        assert!(!saves_on(&off));
+        assert_eq!(button_label(Some(&off)), "Stop Watching");
         assert_eq!(
-            session_state(Some(&paused)).as_deref(),
-            Some("paused · this session")
+            session_state(Some(&off)).as_deref(),
+            Some("off · this session")
         );
         let both = view(KeepWatching::Watching, Some(true), true);
         assert_eq!(button_label(Some(&both)), "Stop Watching");
