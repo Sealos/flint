@@ -367,11 +367,12 @@ impl Workspace {
 
     /// What the detail pane's recording button offers for its object, if it can be recorded.
     /// A pane read before its cluster was given another user or credential stops nothing:
-    /// it offers Record, which is refused.
+    /// it offers Record, which is refused. One whose cluster only waits for a sign-in, is
+    /// paused or is disconnected, on the same connection, still stops: stopping is always safe.
     pub(in crate::ui) fn record_button(&self, cx: &App) -> Option<RecordButton> {
         let state = self.record_state(&self.detail_recorded_at(cx)?);
         Some(match state {
-            RecordButton::Stop if !self.detail_read_current(cx) => RecordButton::Record,
+            RecordButton::Stop if !self.detail_same_connection(cx) => RecordButton::Record,
             state => state,
         })
     }
@@ -393,15 +394,32 @@ impl Workspace {
         }]);
     }
 
-    /// Whether the detail pane's object was read on the connection its cluster is on now
-    /// ([`Workspace::read_changed`]).
-    fn detail_read_current(&self, cx: &App) -> bool {
-        self.detail_read_moved(cx).is_none()
+    /// Whether the detail pane's object was read on the connection its cluster is defined
+    /// with now: the same server and the same whole definition, whether or not a session can
+    /// run on it now (a set member waiting for a sign-in, paused or disconnected still is).
+    /// What a Stop of its recording needs.
+    fn detail_same_connection(&self, cx: &App) -> bool {
+        let Some(detail) = self.detail.as_ref().map(|d| d.read(cx)) else {
+            return false;
+        };
+        let Some(summary) = self.cluster_summary(&detail.object().cluster, cx) else {
+            return false;
+        };
+        let now = summary.info.server.as_deref();
+        let read_on = detail.row_server().or(now);
+        now.is_some()
+            && now == read_on
+            && detail.read_fingerprint().is_some()
+            && summary.fingerprint == detail.read_fingerprint()
     }
 
     /// Why the detail pane's object is not on the connection it was read on, if it is not
-    /// ([`Self::record_moved`]): its Record is then disabled, saying so.
+    /// ([`Self::record_moved`]): its Record is then disabled, saying so. `None` when it only
+    /// can't run a session now: the pane says why it can't (sign-in, paused, disconnected).
     fn detail_read_moved(&self, cx: &App) -> Option<String> {
+        if self.detail_same_connection(cx) {
+            return None;
+        }
         match self.selected_record(cx) {
             Some(record) => self.record_moved(&record, cx),
             None => Some("It can't be recorded".into()),
@@ -410,7 +428,7 @@ impl Workspace {
 
     /// The recording Stop Recording ends: the one selected on the Recordings screen while it is
     /// open, else the running recording of the object the detail pane shows.
-    fn selected_running(&self, cx: &App) -> Option<RecordingId> {
+    pub(in crate::ui) fn selected_running(&self, cx: &App) -> Option<RecordingId> {
         if let Some(view) = &self.recordings {
             return view
                 .read(cx)
@@ -418,7 +436,7 @@ impl Workspace {
                 .filter(|summary| summary.running())
                 .map(|summary| summary.id);
         }
-        if !self.detail_visible(cx) || !self.detail_read_current(cx) {
+        if !self.detail_visible(cx) || !self.detail_same_connection(cx) {
             return None;
         }
         self.running_recording(&self.detail_recorded_at(cx)?)

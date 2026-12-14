@@ -682,6 +682,48 @@ async fn a_rows_record_is_refused_after_another_user_on_the_same_server(cx: &mut
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 0, "reads only");
 }
 
+// covers UP-110, #1264: a set member that can't run a session now (disconnected here; waiting
+// for a sign-in or paused alike), on the connection the pane was read on, still offers Stop
+// Recording, since stopping is always safe; and Record says why it can't run, not that the
+// connection changed.
+#[gpui_kit::test]
+async fn a_blocked_members_recording_can_still_be_stopped(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    let detail = t.detail(cx).expect("the row's detail");
+    let (before, after, stops) = t.workspace.update(cx, |ws, cx| {
+        ws.detail = Some(detail.clone());
+        ws.pretend_detail_recorded(None, cx);
+        let before = ws.record_button(cx);
+        ws.sets
+            .running
+            .as_mut()
+            .expect("a running set")
+            .disconnected
+            .insert("kind-beta".into());
+        ws.tell_detail_sessions_blocked(cx);
+        (before, ws.record_button(cx), ws.selected_running(cx))
+    });
+    assert_eq!(before, Some(RecordButton::Stop));
+    assert_eq!(
+        after,
+        Some(RecordButton::Stop),
+        "Stop stays on a blocked member"
+    );
+    assert!(stops.is_some(), "Stop Recording ends it");
+
+    // Not recorded: Record is disabled for the disconnection, not for a change.
+    let refused = t.workspace.update(cx, |ws, cx| {
+        ws.pretend_detail_recorded(Some("another-object"), cx);
+        ws.tell_detail_sessions_blocked(cx);
+        detail.read(cx).record_refused()
+    });
+    let refused = refused.expect("Record is disabled");
+    assert!(refused.contains("disconnected"), "{refused}");
+    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 0, "reads only");
+}
+
 // A Scale dialog left open while the context goes away and comes back on the same URL with
 // another user: confirming reaches no server, and the core refuses the row's handle.
 #[gpui_kit::test]

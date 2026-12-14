@@ -1393,8 +1393,11 @@ fn a_gone_writers_running_target_is_taken_over() {
     let id = left_running(&mut store, "a", &"3".repeat(32));
     let started = store.start(&identity(), "ns", &pod("a"), 5).unwrap();
     assert_ne!(started, id);
-    assert_eq!(ended_ms(&store, id), Some(5));
+    // At the last it stored (its pause's start), not at the takeover, and still interrupted.
+    assert_eq!(ended_ms(&store, id), Some(1));
     assert_eq!(open_gaps(&store, id), 0);
+    let listed = store.recordings().unwrap();
+    assert!(listed.iter().any(|s| s.id == id && s.abandoned));
 }
 
 #[test]
