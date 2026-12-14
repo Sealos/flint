@@ -247,7 +247,7 @@ pub const NAME_MIN_CHARS: usize = 16;
 /// The longest object name Kubernetes allows (a DNS subdomain), so the name column can grow
 /// into spare width as far as any name needs.
 const NAME_MAX_CHARS: usize = 253;
-const AGE_CHARS: usize = 7;
+const AGE_CHARS: usize = 6;
 /// What a managed row's marker takes from its name cell, in characters.
 pub const MARKER_CHARS: usize = 5;
 /// Rows sampled per column when measuring. Enough to see the widths that matter without
@@ -285,13 +285,17 @@ pub fn measure_columns(snapshot: &KindSnapshot, rows: &[u32], now: i64) -> Vec<u
                     .step_by(step)
                     .map(|&row| {
                         let row = &snapshot.rows[row as usize];
-                        let marker = if column.role == ColumnRole::Name && shows_marker(row, secret)
+                        let extra = if column.role == ColumnRole::Name && shows_marker(row, secret)
                         {
                             MARKER_CHARS
+                        } else if column.role == ColumnRole::Ready {
+                            // Leave room for the health dot and the gap beside it on the cell,
+                            // without widening a short column past its header.
+                            2
                         } else {
                             0
                         };
-                        row.cell_text(i, now).chars().count() + marker
+                        row.cell_text(i, now).chars().count() + extra
                     })
                     .max()
                     .unwrap_or(0)
@@ -549,12 +553,9 @@ impl ColumnWidths {
             return chars.clamp(NAME_MIN_CHARS, MAX_CHARS);
         }
         // Ages keep counting without new snapshots (and so without new measurements): leave
-        // room for a full day and hour value such as "364d23h".
+        // room for two-unit values such as "99d23h" or "1y11m".
         if column.role == ColumnRole::Age || column.ty == ColumnType::Date {
             chars.max(AGE_CHARS)
-        } else if column.role == ColumnRole::Ready {
-            // leave room for the dot and the gap beside it.
-            chars + 2
         } else {
             chars
         }
@@ -1829,6 +1830,34 @@ mod tests {
         let other: Arc<[Column]> = pod_columns()[..1].to_vec().into();
         widths.update(&other, &[5], false);
         assert_eq!(widths.chars(0, &other[0]), NAME_MIN_CHARS);
+    }
+
+    #[test]
+    fn ready_dot_room_applies_to_cells_not_headers() {
+        let columns: Arc<[Column]> = vec![
+            col("Name", 0, ColumnRole::Name, ColumnType::String),
+            col("Namespace", 0, ColumnRole::Namespace, ColumnType::String),
+            col("Ready", 0, ColumnRole::Ready, ColumnType::Other),
+        ]
+        .into();
+        let short = KindSnapshot {
+            columns: columns.clone(),
+            rows: vec![row("web", "1/1")],
+            ..Default::default()
+        };
+        // "1/1" + 2 for the dot is 5, which fits inside the "Ready" + 2 header (7).
+        assert_eq!(measure_columns(&short, &[0], 10)[2], 7);
+        let mut widths = ColumnWidths::default();
+        widths.update(&columns, &measure_columns(&short, &[0], 10), false);
+        assert_eq!(widths.chars(2, &columns[2]), 7);
+
+        // Wide replica counts still add room for the dot.
+        let wide = KindSnapshot {
+            columns: columns.clone(),
+            rows: vec![row("web", "100/100")],
+            ..Default::default()
+        };
+        assert_eq!(measure_columns(&wide, &[0], 10)[2], 9);
     }
 
     #[test]

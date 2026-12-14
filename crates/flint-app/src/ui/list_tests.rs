@@ -341,10 +341,12 @@ fn header_width(cx: &mut TestAppContext, window: AnyWindowHandle, column: &str) 
     .unwrap()
 }
 
-// covers UP-20, UP-25, UP-27: in a wide list a long name shows in full; the room goes to
-// Name, not to a filler after the last column. Narrower, Namespace gives way before Name.
+// covers #1209: long names stop at the cap instead of pushing Namespace far away; they truncate
+// in the middle and show the full name in a tooltip.
 #[gpui_kit::test]
-async fn the_name_column_takes_the_spare_width(cx: &mut TestAppContext) {
+async fn long_names_stop_at_the_cap_and_truncate_in_the_middle_with_a_tooltip(
+    cx: &mut TestAppContext,
+) {
     let (core, _dir) = core();
     let long = "podinfo-frontend-canary-7b9c8d5f4-abcde-with-a-long-suffix-xy";
     assert_eq!(long.chars().count(), 61);
@@ -362,12 +364,39 @@ async fn the_name_column_takes_the_spare_width(cx: &mut TestAppContext) {
     cx.wait_for(window, WAIT, |window, _| {
         window
             .try_find("sort-Name")
-            .is_some_and(|h| f32::from(h.bounds().size.width) > 500.)
+            .is_some_and(|h| f32::from(h.bounds().size.width) > 300.)
     })
     .await;
-    // 61 characters at 8.5 px, plus padding: well past the 48-character cap.
+    cx.run_until_parked();
+    let cap = super::NAME_CAP_CHARS as f32 * super::CHAR_WIDTH + super::CELL_PADDING;
     let name = header_width(cx, window, "Name");
-    assert!(name >= 61. * 8.5 + 16. - 0.5, "Name is {name} wide");
+    assert!(
+        (name - cap).abs() < 0.5,
+        "Name is {name} wide, expected cap {cap}"
+    );
+    let shown = cx
+        .update_window(window, |_, window, _| {
+            gpui_kit::base::test_support::texts(window)
+                .into_iter()
+                .map(|t| t.text().to_owned())
+                .find(|t| t.starts_with("podinfo-"))
+        })
+        .unwrap()
+        .expect("truncated name is drawn");
+    assert!(
+        shown.contains('…') && shown.ends_with("suffix-xy"),
+        "expected middle-truncated name, got {shown}"
+    );
+    let long_uid = format!("row-uid-{long}");
+    let tips = hover_tooltip(cx, window, |window| {
+        let row = window.find(long_uid).bounds();
+        let header = window.find("sort-Name").bounds();
+        Point::new(header.center().x, row.center().y)
+    });
+    assert!(
+        tips.iter().any(|tip| tip == long),
+        "expected full name in tooltip, got {tips:?}"
+    );
 }
 
 // covers UP-21: typing a filter leaves every column where it was, even when the row it hides is
@@ -390,7 +419,7 @@ async fn a_text_filter_keeps_the_column_widths(cx: &mut TestAppContext) {
     cx.wait_for(window, WAIT, |window, _| {
         window
             .try_find("sort-Name")
-            .is_some_and(|h| f32::from(h.bounds().size.width) > 500.)
+            .is_some_and(|h| f32::from(h.bounds().size.width) > 300.)
     })
     .await;
     cx.run_until_parked();
@@ -2362,5 +2391,268 @@ async fn usage_bars_line_up_whatever_the_value(cx: &mut TestAppContext) {
             .windows(2)
             .all(|pair| (pair[0] - pair[1]).abs() < 0.01),
         "bars start at {lefts:?}"
+    );
+}
+
+#[test]
+fn column_width_caps_names_and_right_sizes_numeric_columns() {
+    let name = column("Name", ColumnRole::Name, ColumnType::String, 0);
+    let ready = column("Ready", ColumnRole::Value, ColumnType::String, 0);
+    let restarts = column("Restarts", ColumnRole::Value, ColumnType::Integer, 0);
+    let age = column("Age", ColumnRole::Age, ColumnType::Date, 0);
+    let mem = column("Memory", ColumnRole::MemoryUsage, ColumnType::Number, 0);
+
+    // Name fits its content up to NAME_CAP_CHARS.
+    assert_eq!(
+        super::column_width(&name, 24),
+        24. * super::CHAR_WIDTH + super::CELL_PADDING
+    );
+    assert_eq!(
+        super::column_width(&name, 48),
+        super::NAME_CAP_CHARS as f32 * super::CHAR_WIDTH + super::CELL_PADDING
+    );
+    // Narrow numeric columns use NUMERIC_CHAR_WIDTH.
+    assert_eq!(
+        super::column_width(&ready, 7),
+        7. * super::CHAR_WIDTH + super::CELL_PADDING
+    );
+    for (col, chars) in [(&restarts, 10), (&age, 6)] {
+        assert_eq!(
+            super::column_width(col, chars),
+            chars as f32 * super::NUMERIC_CHAR_WIDTH + super::CELL_PADDING,
+            "{}",
+            col.name
+        );
+    }
+    // Usage columns keep CHAR_WIDTH and the Memory group gap.
+    assert_eq!(
+        super::column_width(&mem, 17),
+        17. * super::CHAR_WIDTH + super::CELL_PADDING + super::USAGE_GROUP_GAP
+    );
+}
+
+#[test]
+fn widen_usage_splits_spare_room_up_to_bar_cap() {
+    let columns = vec![
+        column("Name", ColumnRole::Name, ColumnType::String, 0),
+        column("CPU", ColumnRole::CpuUsage, ColumnType::Number, 0),
+        column("Memory", ColumnRole::MemoryUsage, ColumnType::Number, 0),
+    ];
+    let mut drawn = vec![(0, 200.), (1, 160.), (2, 172.)];
+    super::widen_usage(&mut drawn, &columns, 632.);
+    assert_eq!(drawn, vec![(0, 200.), (1, 210.), (2, 222.)]);
+
+    // Huge room stops at the bar width cap.
+    let mut wide = vec![(0, 200.), (1, 160.), (2, 172.)];
+    let max_extra = super::USAGE_BAR_MAX_WIDTH - super::USAGE_BAR_WIDTH;
+    super::widen_usage(&mut wide, &columns, 2000.);
+    assert_eq!(
+        wide,
+        vec![(0, 200.), (1, 160. + max_extra), (2, 172. + max_extra)]
+    );
+
+    // No spare room: unchanged.
+    let mut tight = vec![(0, 200.), (1, 160.), (2, 172.)];
+    super::widen_usage(&mut tight, &columns, 500.);
+    assert_eq!(tight, vec![(0, 200.), (1, 160.), (2, 172.)]);
+}
+
+#[test]
+fn stretch_to_room_fills_unused_width_beside_detail() {
+    let mut drawn = vec![(0, 200.), (1, 100.), (2, 100.)];
+    super::stretch_to_room(&mut drawn, 500.);
+    let total: f32 = drawn.iter().map(|(_, w)| *w).sum();
+    assert_eq!(total, 500.);
+    assert!(drawn[0].1 > 200. && drawn[1].1 > 100. && drawn[2].1 > 100.);
+
+    // Already at or past room: unchanged.
+    let mut full = vec![(0, 300.), (1, 200.)];
+    super::stretch_to_room(&mut full, 500.);
+    assert_eq!(full, vec![(0, 300.), (1, 200.)]);
+}
+
+#[test]
+fn usage_bar_width_expands_into_extra_column_width() {
+    let base_cpu = 17. * super::CHAR_WIDTH + super::CELL_PADDING;
+    let base_mem = base_cpu + super::USAGE_GROUP_GAP;
+    let slot = 10;
+    let at_base = super::usage_bar_width(ColumnRole::CpuUsage, base_cpu, slot);
+    assert!(at_base >= super::USAGE_BAR_WIDTH);
+    let expanded_cpu = super::usage_bar_width(ColumnRole::CpuUsage, base_cpu + 60., slot);
+    let expanded_mem = super::usage_bar_width(ColumnRole::MemoryUsage, base_mem + 60., slot);
+    assert!((expanded_cpu - (at_base + 60.)).abs() < 0.01);
+    assert!((expanded_mem - expanded_cpu).abs() < 0.01);
+    assert_eq!(
+        super::usage_bar_width(ColumnRole::CpuUsage, base_cpu + 500., slot),
+        super::USAGE_BAR_MAX_WIDTH
+    );
+}
+
+// covers #1209: narrow numeric columns are right-sized and the freed width expands metric bars.
+#[gpui_kit::test]
+async fn narrow_numeric_columns_are_right_sized_and_freed_width_goes_to_metric_bars(
+    cx: &mut TestAppContext,
+) {
+    use flint_core::metrics::{ContainerMetrics, Cpu, Memory, PodBudgetCheck, PodMetrics, Usage};
+    use flint_core::telemetry::{PodIndex, PodRecord};
+
+    const AT: i64 = 1_000;
+    const WINDOW: i64 = 15;
+    let template = pod_like("pods", "api", "Running");
+    let sample = PodMetrics {
+        namespace: NARROW_NAMESPACE.into(),
+        name: "api".into(),
+        timestamp: Some(jiff::Timestamp::from_second(AT).unwrap()),
+        window: Some(jiff::SignedDuration::from_secs(WINDOW)),
+        containers: vec![ContainerMetrics {
+            name: "app".into(),
+            usage: Usage {
+                cpu: Cpu::from_nanos(25_000_000),
+                memory: Memory::from_bytes(32 << 20),
+            },
+        }],
+    }
+    .sample();
+    let mut usage = std::collections::BTreeMap::new();
+    usage.insert((NARROW_NAMESPACE.to_owned(), "api".to_owned()), sample);
+    let spec = serde_json::from_value(serde_json::json!({
+        "containers": [{"name": "app", "resources": {"limits": {"cpu": "100m", "memory": "128Mi"}}}]
+    }))
+    .unwrap();
+    let records = vec![(
+        "uid-api",
+        PodRecord {
+            namespace: NARROW_NAMESPACE.into(),
+            name: "api".into(),
+            created: Some(AT - WINDOW),
+            budget: PodBudgetCheck::of(&spec),
+            node: None,
+            owner: None,
+            finished: false,
+        },
+    )];
+    let mut row = (*template.rows[0]).clone();
+    row.created = Some(AT - WINDOW);
+    row.cells[4] = Cell::Int(0);
+    let snapshot = Arc::new(KindSnapshot {
+        rows: vec![Arc::new(row)],
+        ..(*template).clone()
+    });
+    let (core, _dir) = core();
+    let (window, list) = open_sized(cx, core, "Pods", 1100.);
+    let source = super::list_usage::UsageSource::Pods(
+        Arc::new(usage),
+        Some(PodIndex::for_tests(records, Default::default())),
+    );
+    list.update(cx, |list, cx| {
+        list.pin_usage_source(source, cx);
+        list.set_snapshot(snapshot, cx);
+    });
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("usage-bar-uid-api-CpuUsage").is_some()
+    })
+    .await;
+    cx.run_until_parked();
+
+    // Narrow numeric columns stay tighter than CHAR_WIDTH-based sizing.
+    assert!(
+        header_width(cx, window, "Restarts") < 10. * super::CHAR_WIDTH + super::CELL_PADDING,
+        "Restarts is {} wide",
+        header_width(cx, window, "Restarts")
+    );
+    assert!(
+        header_width(cx, window, "Ready") <= 7. * super::CHAR_WIDTH + super::CELL_PADDING,
+        "Ready is {} wide",
+        header_width(cx, window, "Ready")
+    );
+    assert!(
+        header_width(cx, window, "Age") < 7. * super::CHAR_WIDTH + super::CELL_PADDING,
+        "Age is {} wide",
+        header_width(cx, window, "Age")
+    );
+    // Freed width goes to the metric bars.
+    let (cpu_bar, mem_bar) = cx
+        .update_window(window, |_, window, _| {
+            (
+                f32::from(
+                    window
+                        .find("usage-bar-uid-api-CpuUsage")
+                        .bounds()
+                        .size
+                        .width,
+                ),
+                f32::from(
+                    window
+                        .find("usage-bar-uid-api-MemoryUsage")
+                        .bounds()
+                        .size
+                        .width,
+                ),
+            )
+        })
+        .unwrap();
+    assert!(
+        cpu_bar > super::USAGE_BAR_WIDTH + 20.,
+        "CPU bar did not expand: {cpu_bar}"
+    );
+    assert!(
+        (cpu_bar - mem_bar).abs() < 1.0,
+        "CPU ({cpu_bar}) and Memory ({mem_bar}) bars should match"
+    );
+}
+
+// Part of #1232: columns stretch to the list width when the detail pane is open.
+#[gpui_kit::test]
+async fn columns_stretch_to_the_list_width_when_the_detail_pane_is_open(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open_sized(cx, core, "Pods", 520.);
+    let pod = pod_like("pods", "api", "Running");
+    show_narrow(cx, window, &list, pod, &[]).await;
+
+    // Selecting a row opens the detail-beside layout; the remaining columns fill the pane width.
+    cx.update_window(window, |_, window, cx| {
+        window.click("row-uid-api", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    let (drawn_total, pane_width) = cx
+        .update_window(window, |_, window, cx| {
+            let total: f32 = list.read(cx).drawn.iter().map(|(_, w)| *w).sum();
+            let pane = f32::from(window.find("list-hscroll").bounds().size.width);
+            (total, pane)
+        })
+        .unwrap();
+    assert!(
+        (drawn_total - (pane_width - super::SCROLLBAR_TRACK)).abs() < 1.0,
+        "drawn columns total {drawn_total}, expected {} for pane {pane_width}",
+        pane_width - super::SCROLLBAR_TRACK
+    );
+}
+
+// Part of #1232: the filter placeholder fits at default width and its tooltip holds the full hint.
+#[gpui_kit::test]
+async fn the_filter_placeholder_fits_and_its_tooltip_holds_the_full_hint(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open_sized(cx, core, "Pods", 900.);
+    list.update(cx, |list, cx| {
+        list.set_snapshot(pods(&[("default", "api", 0)], SyncState::Synced, 1), cx)
+    });
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("list-filter-box").is_some()
+    })
+    .await;
+    assert!(
+        super::FILTER_PLACEHOLDER.len() < super::FILTER_TOOLTIP.len(),
+        "placeholder should be shorter than the full tooltip"
+    );
+    let tips = hover_tooltip(cx, window, |window| {
+        window.find("list-filter-box").bounds().center()
+    });
+    assert!(
+        tips.iter().any(|tip| tip == super::FILTER_TOOLTIP),
+        "expected full filter hint in tooltip, got {tips:?}"
     );
 }
