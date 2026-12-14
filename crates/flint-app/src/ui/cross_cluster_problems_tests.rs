@@ -54,6 +54,8 @@ fn card(cluster: &str, problems: Vec<Problem>, settling: Vec<ProblemId>) -> Clus
     for (_, check) in &mut snapshot.kinds {
         *check = KindCheck::Current;
     }
+    snapshot.recount_problems();
+    snapshot.recount_problems();
     cluster_card::card(
         ClusterRead {
             definition: 7,
@@ -375,6 +377,7 @@ fn a_cluster_stays_covered_when_its_last_problem_clears() {
                 KindCheck::Starting
             };
         }
+        snapshot.recount_problems();
         cluster_card::card(
             ClusterRead {
                 definition: 0,

@@ -69,7 +69,7 @@ use crate::cluster::{SafeErrorText, Target};
 use crate::dashboard::{ProblemCategory, ProblemCounts, ProblemSnapshot, ProblemSummariser};
 use crate::metrics::MetricsError;
 use crate::metrics_trend::TrendStore;
-use crate::problem_objects::{KindTally, ObjectKind, ProblemObjects};
+use crate::problem_objects::{KindTally, ObjectKind, ProblemObjects, SeverityCounts};
 use crate::problems::{Problem, ProblemId, ProblemKind, ProblemWaits};
 use crate::rollout::Rollout;
 
@@ -368,6 +368,43 @@ impl TelemetrySnapshot {
     /// The state of `kind`.
     pub fn kind(&self, kind: WatchedKind) -> &KindCheck {
         &self.kinds[kind as usize].1
+    }
+
+    /// The objects its tiles count, by worst severity: the one count a cluster's badge shows and
+    /// its card is ordered by (#1263). `None` while this pass read no kind that can hold a
+    /// problem, so that nothing reads as none.
+    pub fn problem_badge(&self) -> Option<SeverityCounts> {
+        let read = matches!(
+            self.availability,
+            Availability::Checked | Availability::Partial
+        ) && self
+            .kinds
+            .iter()
+            .any(|(kind, check)| *kind != WatchedKind::ReplicaSets && *check == KindCheck::Current);
+        read.then(|| self.objects.badge())
+    }
+
+    /// Counts `problems` into `objects` again, holding the `settling` ones back and reading every
+    /// category, with the grouped ExternalSecrets: for a snapshot made by hand, whose `objects`
+    /// a feed's pass would have filled. `counts` is left as it is.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn recount_problems(&mut self) {
+        let mut objects = ProblemObjects::from_problems(&self.problems, &self.settling);
+        objects.add_grouped(self.grouped_external_secrets.iter());
+        self.objects = Arc::new(objects);
+    }
+
+    /// Its problems without those still in their hold-down, which no tile counts yet.
+    pub fn counted_problems(&self) -> Arc<[Problem]> {
+        if self.settling.is_empty() {
+            return Arc::clone(&self.problems);
+        }
+        let settling: std::collections::HashSet<&ProblemId> = self.settling.iter().collect();
+        self.problems
+            .iter()
+            .filter(|problem| !settling.contains(&problem.id))
+            .cloned()
+            .collect()
     }
 
     /// The objects of `kind` with a counted problem, `None` when this pass could not read every

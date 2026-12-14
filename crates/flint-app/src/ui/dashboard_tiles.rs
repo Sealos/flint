@@ -28,9 +28,6 @@ use flint_core::problems::ProblemSeverity;
 use flint_core::rollout::RolloutState;
 use flint_core::thresholds::ThresholdLevel;
 
-/// On a tile whose count includes objects still in their grace period.
-const STILL_SETTLING: &str = "Some are still settling";
-
 /// The narrowest a tile gets before the row wraps.
 const TILE_MIN_WIDTH: f32 = 132.;
 const TILE_HEIGHT: f32 = 68.;
@@ -147,7 +144,6 @@ fn problem_tile(
     theme: &Theme,
 ) -> AnyElement {
     let is_button = tile.opens_list() && drill.is_none_or(|lists| lists.len() == 1);
-    let settling = tile.opens_list() && drill.is_some_and(<[ProblemList]>::is_empty);
     let body = v_flex()
         .id(tile_content_id(tile))
         .when(!is_button, |el| el.aria_label(tile.description()))
@@ -173,14 +169,6 @@ fn problem_tile(
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(tile.missing.tile_note()),
-            )
-        })
-        .when(settling, |el| {
-            el.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(STILL_SETTLING),
             )
         })
         .test_support();

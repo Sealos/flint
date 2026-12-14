@@ -63,7 +63,7 @@ fn snapshot_judging(
     kinds[WatchedKind::Pods as usize].1 = pods;
     let mut checked = CheckedObjects::default();
     checked.record_uids(WatchedKind::Pods, judged);
-    TelemetrySnapshot {
+    let mut snapshot = TelemetrySnapshot {
         cluster: "fixture".into(),
         at,
         availability,
@@ -83,7 +83,9 @@ fn snapshot_judging(
         inventory: Default::default(),
         rollouts: Default::default(),
         version: Default::default(),
-    }
+    };
+    snapshot.recount_problems();
+    snapshot
 }
 
 fn row(name: &str, uid: &str) -> Row {
@@ -173,6 +175,20 @@ fn a_badge_counts_only_the_namespaces_shown() {
     assert!(!out_of_scope.contains_key(&KindId::pods()));
     let all = nav_badges(&[problems], &[]);
     assert_eq!(all[&KindId::pods()].text, "1");
+}
+
+// covers #1206: a badge counting only the chosen namespaces says so, so that it is not read
+// against the cluster's own count in the sidebar or on its tiles.
+#[test]
+fn a_scoped_badge_says_it_counts_only_the_selected_namespaces() {
+    let problems = checked_with_pod("web", "uid-web", &[]);
+    let scoped = nav_badges(std::slice::from_ref(&problems), &["default".to_owned()]);
+    assert_eq!(
+        scoped[&KindId::pods()].detail,
+        "1 object with problems in the selected namespaces"
+    );
+    let all = nav_badges(&[problems], &[]);
+    assert_eq!(all[&KindId::pods()].detail, "1 object with problems");
 }
 
 #[test]

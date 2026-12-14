@@ -93,7 +93,7 @@ fn bad_node(cluster: &str, name: &str) -> Problem {
 
 fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) -> TelemetrySnapshot {
     let counts = ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), now);
-    TelemetrySnapshot {
+    let mut snapshot = TelemetrySnapshot {
         cluster: Arc::from(cluster),
         at: now,
         availability: Availability::Checked,
@@ -113,7 +113,9 @@ fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) -> TelemetryS
         inventory: Default::default(),
         rollouts: Default::default(),
         version: Default::default(),
-    }
+    };
+    snapshot.recount_problems();
+    snapshot
 }
 
 fn complete() -> ClusterDiscovery {

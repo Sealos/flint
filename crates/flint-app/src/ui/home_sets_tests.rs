@@ -56,6 +56,7 @@ fn card_of(cluster: &str, state: CardState, kinds: &[ProblemKind]) -> ClusterCar
         })
         .collect();
     card.problems = state.counts().then(|| Arc::from(problems));
+    card.recount_badge();
     card.complete = state == CardState::Live;
     card.state = state;
     card

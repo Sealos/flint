@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use flint_core::compare::SideRead as ObjectRead;
-use flint_core::dashboard::{ProblemCategory, ProblemCounts, ProblemSnapshot, ProblemSummariser};
+use flint_core::dashboard::{ProblemCategory, ProblemSnapshot, ProblemSummariser};
+use flint_core::problem_objects::ProblemObjects;
 use flint_core::problems::{
     Problem, ProblemId, ProblemKind, ProblemSeverity, ProblemSubject, WORKLOAD_HOLD_DOWN,
     WorkloadKind,
@@ -127,12 +128,12 @@ fn short(kind: WorkloadKind, name: &str) -> Problem {
     }
 }
 
-fn counts(
+fn tally(
     problems: &[Problem],
     summariser: &mut ProblemSummariser,
     at: Timestamp,
-) -> ProblemCounts {
-    summariser.summarise(
+) -> ProblemObjects {
+    summariser.tally(
         &ProblemSnapshot {
             problems,
             unchecked: &[],
@@ -143,16 +144,27 @@ fn counts(
     )
 }
 
-fn short_kinds(problems: &[Problem], counts: &ProblemCounts) -> Vec<(&'static str, usize)> {
+/// Each list of the short-workloads tile: its kind and the objects it shows.
+fn short_lists(objects: &ProblemObjects) -> Vec<(&'static str, Arc<CountedObjects>)> {
     lists_of(
-        problems,
-        counts,
+        objects,
         CountedObjects::default(),
         CountedObjects::default(),
     )[&ProblemCategory::ShortWorkloads]
         .iter()
-        .map(|list| (list.kind, list.filter.objects.len()))
+        .map(|list| (list.kind, Arc::clone(&list.filter.objects)))
         .collect()
+}
+
+/// Short workloads of `kind` in namespace `demo`, as `short` makes them.
+fn shorts(kind: &'static str, names: &[&str]) -> (&'static str, Arc<CountedObjects>) {
+    let uids: Vec<String> = names.iter().map(|name| format!("uid-{name}")).collect();
+    let objects: Vec<(&str, &str, &str)> = names
+        .iter()
+        .zip(&uids)
+        .map(|(name, uid)| ("demo", *name, uid.as_str()))
+        .collect();
+    (kind, Arc::new(counted(&objects)))
 }
 
 #[test]
@@ -165,24 +177,47 @@ fn short_workloads_list_only_what_the_tile_counted() {
         short(WorkloadKind::StatefulSet, "db"),
     ];
     // Inside its grace period the StatefulSet is not counted, so it is not listed.
-    let first = counts(&both, &mut summariser, start);
-    assert_eq!(first.get(ProblemCategory::ShortWorkloads), Some(1));
-    assert_eq!(short_kinds(&both, &first), [("deployments", 1)]);
+    let first = tally(&both, &mut summariser, start);
+    assert_eq!(first.counts().get(ProblemCategory::ShortWorkloads), Some(1));
+    assert_eq!(short_lists(&first), [shorts("deployments", &["web"])]);
     // Once it counts, each kind has its own list.
-    let second = counts(&both, &mut summariser, later);
-    assert_eq!(second.get(ProblemCategory::ShortWorkloads), Some(2));
+    let second = tally(&both, &mut summariser, later);
     assert_eq!(
-        short_kinds(&both, &second),
-        [("deployments", 1), ("statefulsets", 1)]
+        second.counts().get(ProblemCategory::ShortWorkloads),
+        Some(2)
     );
-    // One held StatefulSet of two: no list can say which, so none is offered.
+    assert_eq!(
+        short_lists(&second),
+        [
+            shorts("deployments", &["web"]),
+            shorts("statefulsets", &["db"]),
+        ]
+    );
+}
+
+// Two short StatefulSets, one past its hold-down and one still settling: the tile counts one, and
+// the list it opens holds exactly that one (#1263).
+#[test]
+fn a_tile_and_its_list_agree_when_only_some_statefulsets_have_settled() {
+    let start = Timestamp::UNIX_EPOCH;
+    let later = start + WORKLOAD_HOLD_DOWN;
+    let mut summariser = ProblemSummariser::default();
+    tally(
+        &[short(WorkloadKind::StatefulSet, "db")],
+        &mut summariser,
+        start,
+    );
     let mixed = [
         short(WorkloadKind::StatefulSet, "db"),
         short(WorkloadKind::StatefulSet, "cache"),
     ];
-    let third = counts(&mixed, &mut summariser, later);
-    assert_eq!(third.get(ProblemCategory::ShortWorkloads), Some(1));
-    assert!(short_kinds(&mixed, &third).is_empty());
+    let objects = tally(&mixed, &mut summariser, later);
+    assert_eq!(
+        objects.counts().get(ProblemCategory::ShortWorkloads),
+        Some(1)
+    );
+    assert_eq!(objects.settling().len(), 1, "cache is still settling");
+    assert_eq!(short_lists(&objects), [shorts("statefulsets", &["db"])]);
 }
 
 #[gpui_kit::test]
@@ -1339,5 +1374,87 @@ async fn chosen_history_range_survives_reopening_the_overview(cx: &mut TestAppCo
     assert_eq!(
         reopened.read_with(cx, |view, _| view.history_range()),
         HistoryRange::OneDay
+    );
+}
+
+// A pod with two crash-looping containers has two problems and is one object: the sidebar badge,
+// the tile, the list it opens, the Pods nav badge and the card's ordering count it once (#1263).
+#[test]
+fn a_pod_with_two_crash_looping_containers_counts_once_everywhere() {
+    use super::clusters::sidebar_problem_counts;
+    use super::dashboard::cluster_card::{self, ClusterRead};
+    use super::list::problems::{ClusterProblems, nav_badges};
+    use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
+
+    let crash = |container: &str| Problem {
+        id: ProblemId {
+            cluster: Arc::from("kind-alpha"),
+            kind: ProblemKind::CrashLoop,
+            subject: ProblemSubject::Container {
+                namespace: "demo".to_owned(),
+                pod: "twin".to_owned(),
+                pod_uid: Some("uid-twin".to_owned()),
+                container: container.to_owned(),
+            },
+        },
+        owner: None,
+        owner_known: true,
+        affected: 0,
+        reason: None,
+        since: None,
+    };
+    let problems = [crash("app"), crash("side")];
+    let at = Timestamp::UNIX_EPOCH;
+    let objects = tally(&problems, &mut ProblemSummariser::default(), at);
+    let mut telemetry =
+        ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    snapshot.cluster = "kind-alpha".into();
+    snapshot.problems = problems.into();
+    snapshot.unchecked.clear();
+    for (_, check) in &mut snapshot.kinds {
+        *check = KindCheck::Current;
+    }
+    snapshot.counts = *objects.counts();
+    snapshot.objects = Arc::new(objects);
+
+    let sidebar = sidebar_problem_counts(snapshot).expect("a badge");
+    assert_eq!((sidebar.critical, sidebar.count()), (1, 1), "sidebar");
+    assert_eq!(
+        snapshot.counts.get(ProblemCategory::FailingPods),
+        Some(1),
+        "tile"
+    );
+    let lists = lists_of(
+        &snapshot.objects,
+        CountedObjects::default(),
+        CountedObjects::default(),
+    );
+    assert_eq!(
+        lists[&ProblemCategory::FailingPods][0].filter.objects,
+        Arc::new(counted(&[("demo", "twin", "uid-twin")])),
+        "the tile's list"
+    );
+    let nav = nav_badges(&[ClusterProblems::read(Some(snapshot))], &[]);
+    assert_eq!(nav[&flint_core::KindId::pods()].text, "1", "nav badge");
+
+    let card = cluster_card::card(
+        ClusterRead {
+            definition: 0,
+            cluster: "kind-alpha".into(),
+            shown: "kind-alpha".into(),
+            tag: None,
+            blocked: None,
+            telemetry: Some(telemetry),
+            server: "https://alpha".to_owned(),
+            thresholds: Default::default(),
+        },
+        at,
+    );
+    assert_eq!(card.problem_count(), 1, "the card's ordering");
+    assert_eq!(
+        card.counts.get(ProblemCategory::FailingPods),
+        Some(1),
+        "card tile"
     );
 }

@@ -5,11 +5,10 @@
 //! than zero, and requests do not depend on it.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
 
 use flint_core::metrics::{Share, Usage, share};
 pub use flint_core::problem_list::MAX_PROBLEM_ROWS;
-use flint_core::problems::{Problem, ProblemId, ProblemSeverity, ProblemSubject, WorkloadKind};
+use flint_core::problems::{Problem, ProblemSeverity, ProblemSubject, WorkloadKind};
 use flint_core::telemetry::{ClusterCapacity, Inventory, NodeCapacity, UsageRead, VersionCheck};
 
 use super::super::registry::{OpenObject, OpenView};
@@ -171,11 +170,14 @@ fn problem_row(problem: &Problem, scope: &OpenScope) -> ProblemRow {
     }
 }
 
-/// The problems to list: most severe, then newest, then by name. Those still in their hold-down
-/// are not counted by the tiles, so they are not listed either.
+/// The problems to list: most severe, then newest, then by name. `problems` are those the tiles
+/// count ([`TelemetrySnapshot::counted_problems`]); the `settling` ones still in their hold-down
+/// are only counted apart.
+///
+/// [`TelemetrySnapshot::counted_problems`]: flint_core::telemetry::TelemetrySnapshot::counted_problems
 pub fn problems_panel(
     problems: &[Problem],
-    settling: &[ProblemId],
+    settling: usize,
     readable: bool,
     incomplete: bool,
     scope: &OpenScope,
@@ -183,11 +185,7 @@ pub fn problems_panel(
     if !readable {
         return ProblemsPanel::Unknown;
     }
-    let held: HashSet<&ProblemId> = settling.iter().collect();
-    let mut listed: Vec<&Problem> = problems
-        .iter()
-        .filter(|problem| !held.contains(&problem.id))
-        .collect();
+    let mut listed: Vec<&Problem> = problems.iter().collect();
     let total = listed.len();
     listed.sort_by_cached_key(|problem| {
         let (kind, _, namespace, name) = subject_parts(&problem.id.subject);
@@ -207,7 +205,7 @@ pub fn problems_panel(
             .map(|problem| problem_row(problem, scope))
             .collect(),
         total,
-        settling: problems.len() - total,
+        settling,
         incomplete,
     }
 }
@@ -521,6 +519,7 @@ mod tests {
     use jiff::Timestamp;
 
     use super::*;
+    use flint_core::problems::ProblemId;
 
     const CORE: u64 = 1_000_000_000;
     const GIB: u64 = 1 << 30;
@@ -580,7 +579,7 @@ mod tests {
     #[test]
     fn problems_rank_by_severity_then_newest_and_open_their_exact_object() {
         let problems = [job("old", 10), job("new", 20), node_problem("node-1")];
-        let panel = problems_panel(&problems, &[], true, false, &scope());
+        let panel = problems_panel(&problems, 0, true, false, &scope());
         let rows = rows(&panel);
         assert_eq!(rows[0].object, "Node node-1");
         assert_eq!(rows[1].object, "Job shop/new");
@@ -610,7 +609,7 @@ mod tests {
             },
             None,
         );
-        let panel = problems_panel(&[crash], &[], true, false, &scope());
+        let panel = problems_panel(&[crash], 0, true, false, &scope());
         let row = &rows(&panel)[0];
         assert_eq!(row.object, "Pod shop/web-0 (app)");
         assert_eq!(row.open.kind, "pods");
@@ -619,9 +618,8 @@ mod tests {
 
     #[test]
     fn a_problem_still_settling_is_counted_apart_and_not_listed() {
-        let problems = [job("a", 1), job("b", 2)];
-        let settling = [problems[0].id.clone()];
-        let panel = problems_panel(&problems, &settling, true, false, &scope());
+        let problems = [job("b", 2)];
+        let panel = problems_panel(&problems, 1, true, false, &scope());
         let ProblemsPanel::Rows {
             rows,
             total,
@@ -640,7 +638,7 @@ mod tests {
         let problems: Vec<Problem> = (0..MAX_PROBLEM_ROWS as i64 + 5)
             .map(|i| job(&format!("job-{i}"), i))
             .collect();
-        let panel = problems_panel(&problems, &[], true, false, &scope());
+        let panel = problems_panel(&problems, 0, true, false, &scope());
         let ProblemsPanel::Rows { rows, total, .. } = panel else {
             panic!("unknown");
         };
@@ -651,7 +649,7 @@ mod tests {
     #[test]
     fn an_unreadable_cluster_has_no_problem_list_rather_than_an_empty_one() {
         assert_eq!(
-            problems_panel(&[], &[], false, true, &scope()),
+            problems_panel(&[], 0, false, true, &scope()),
             ProblemsPanel::Unknown
         );
     }

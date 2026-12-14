@@ -110,6 +110,7 @@ async fn home_with_a_row(cx: &mut TestAppContext, dir: &std::path::Path) -> Test
     for (_, check) in &mut snapshot.kinds {
         *check = KindCheck::Current;
     }
+    snapshot.recount_problems();
     let server = row(cx, &t).object.server.expect("kind-alpha has a server");
     let mut card = crate::ui::home::build(
         vec![crate::ui::home::HomeRead {

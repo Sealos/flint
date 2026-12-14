@@ -12,14 +12,13 @@
 
 // module-tests: list_problems_tests.rs
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use flint_core::external_secrets::EsKind;
-use flint_core::problems::{ProblemId, ProblemSubject, Scaler, WorkloadKind};
-use flint_core::telemetry::{
-    Availability, CheckedObjects, KindCheck, TelemetrySnapshot, WatchedKind,
-};
+use flint_core::problem_objects::{KindTally, ObjectKind};
+use flint_core::problems::Scaler;
+use flint_core::telemetry::{CheckedObjects, TelemetrySnapshot, WatchedKind};
 use flint_core::{ClusterId, KindId, Row};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{IconName, Selectable as _, Sizable as _};
@@ -78,16 +77,6 @@ impl ProblemListKind {
         Self::SecretStores,
         Self::ClusterSecretStores,
     ];
-
-    /// The list of an autoscaler's objects.
-    const fn of_scaler(scaler: Scaler) -> Self {
-        match scaler {
-            Scaler::Hpa => Self::Hpas,
-            Scaler::Keda => Self::ScaledObjects,
-            Scaler::NodePool => Self::NodePools,
-            Scaler::NodeClaim => Self::NodeClaims,
-        }
-    }
 
     const fn of_external_secrets(kind: EsKind) -> Self {
         match kind {
@@ -158,109 +147,47 @@ impl ProblemListKind {
         }
     }
 
-    /// Whether `snapshot` read every kind this list's problems come from: a ScaledObject's
-    /// problems are its own and its HPA's. An add-on's kind the cluster does not serve has none.
-    fn read_in(self, snapshot: &TelemetrySnapshot) -> bool {
-        let check = snapshot.kind(self.watched());
-        if *check != KindCheck::Current {
-            return check.known(self.watched());
-        }
-        self != Self::ScaledObjects
-            || *snapshot.kind(WatchedKind::HorizontalPodAutoscalers) == KindCheck::Current
+    /// Whether its objects live in namespaces, so a namespace choice narrows its count.
+    const fn namespaced(self) -> bool {
+        !matches!(
+            self,
+            Self::Nodes
+                | Self::NodePools
+                | Self::NodeClaims
+                | Self::ClusterExternalSecrets
+                | Self::ClusterSecretStores
+        )
     }
-}
 
-/// The object a problem is about, and the list kind it appears in. A Helm release appears in no
-/// resource list.
-fn subject(
-    subject: &ProblemSubject,
-) -> Option<(ProblemListKind, Option<&str>, &str, Option<&str>)> {
-    let found: (ProblemListKind, Option<&str>, &str, Option<&str>) = match subject {
-        ProblemSubject::Container {
-            namespace,
-            pod,
-            pod_uid,
-            ..
-        } => (
-            ProblemListKind::Pods,
-            Some(namespace),
-            pod,
-            pod_uid.as_deref(),
-        ),
-        ProblemSubject::Pod {
-            namespace,
-            name,
-            uid,
-        } => (ProblemListKind::Pods, Some(namespace), name, uid.as_deref()),
-        ProblemSubject::Node { name, uid } => (ProblemListKind::Nodes, None, name, uid.as_deref()),
-        ProblemSubject::Job {
-            namespace,
-            name,
-            uid,
-        } => (ProblemListKind::Jobs, Some(namespace), name, uid.as_deref()),
-        ProblemSubject::Workload {
-            kind,
-            namespace,
-            name,
-            uid,
-        } => {
-            let kind = match kind {
-                WorkloadKind::Deployment => ProblemListKind::Deployments,
-                WorkloadKind::StatefulSet => ProblemListKind::StatefulSets,
-                WorkloadKind::DaemonSet => ProblemListKind::DaemonSets,
-            };
-            (kind, Some(namespace), name, uid.as_deref())
+    /// Core's kind of the same objects.
+    const fn object_kind(self) -> ObjectKind {
+        match self {
+            Self::Pods => ObjectKind::Pods,
+            Self::Nodes => ObjectKind::Nodes,
+            Self::Jobs => ObjectKind::Jobs,
+            Self::Deployments => ObjectKind::Deployments,
+            Self::StatefulSets => ObjectKind::StatefulSets,
+            Self::DaemonSets => ObjectKind::DaemonSets,
+            Self::Hpas => ObjectKind::Hpas,
+            Self::ScaledObjects => ObjectKind::ScaledObjects,
+            Self::NodePools => ObjectKind::NodePools,
+            Self::NodeClaims => ObjectKind::NodeClaims,
+            Self::ExternalSecrets => ObjectKind::ExternalSecrets,
+            Self::ClusterExternalSecrets => ObjectKind::ClusterExternalSecrets,
+            Self::SecretStores => ObjectKind::SecretStores,
+            Self::ClusterSecretStores => ObjectKind::ClusterSecretStores,
         }
-        ProblemSubject::Scaler {
-            scaler,
-            namespace,
-            name,
-            uid,
-        } => (
-            ProblemListKind::of_scaler(*scaler),
-            Some(namespace.as_str()).filter(|namespace| !namespace.is_empty()),
-            name,
-            uid.as_deref(),
-        ),
-        ProblemSubject::ExternalSecrets(subject) => (
-            ProblemListKind::of_external_secrets(subject.kind),
-            subject.namespace.as_deref(),
-            &subject.name,
-            subject.uid.as_deref(),
-        ),
-        ProblemSubject::HelmRelease { .. } => return None,
-    };
-    Some(found)
+    }
 }
 
 /// The problem objects of one kind on one cluster, and which objects the feed judged.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Findings {
+    /// To match rows against.
     objects: CountedObjects,
-    by_namespace: HashMap<String, usize>,
+    /// Core's count of the same objects, which the badges show.
+    tally: KindTally,
     judged: Arc<CheckedObjects>,
-}
-
-impl Findings {
-    fn insert(&mut self, namespace: Option<&str>, name: &str, uid: Option<&str>) {
-        let before = self.objects.len();
-        self.objects.insert(namespace, name, uid);
-        if let Some(namespace) = namespace.filter(|_| self.objects.len() > before) {
-            *self.by_namespace.entry(namespace.to_owned()).or_default() += 1;
-        }
-    }
-
-    /// How many objects are in `namespaces`; all of them when none is chosen or the kind is
-    /// cluster-scoped.
-    fn count_in(&self, namespaces: &[String]) -> usize {
-        if namespaces.is_empty() || self.by_namespace.is_empty() {
-            return self.objects.len();
-        }
-        namespaces
-            .iter()
-            .filter_map(|namespace| self.by_namespace.get(namespace))
-            .sum()
-    }
 }
 
 /// What one cluster's feed says about one kind.
@@ -290,44 +217,33 @@ impl ClusterProblems {
         }
     }
 
-    /// What `snapshot` says. Last values kept from an unreachable cluster are not a check, and a
-    /// problem still in its hold-down is not counted, as on the dashboard.
+    /// What `snapshot` says: core's count of each kind's problem objects
+    /// ([`TelemetrySnapshot::kind_problems`]), with the hold-down the dashboard's tiles use. Last
+    /// values kept from an unreachable cluster are not a check.
     pub fn read(snapshot: Option<&TelemetrySnapshot>) -> Self {
-        let Some(snapshot) = snapshot.filter(|snapshot| {
-            matches!(
-                snapshot.availability,
-                Availability::Checked | Availability::Partial
-            )
-        }) else {
+        let Some(snapshot) = snapshot else {
             return Self::unchecked();
         };
-        let settling: HashSet<&ProblemId> = snapshot.settling.iter().collect();
-        let mut found: [Findings; ProblemListKind::ALL.len()] = Default::default();
-        for problem in snapshot.problems.iter() {
-            if settling.contains(&problem.id) {
-                continue;
-            }
-            let Some((kind, namespace, name, uid)) = subject(&problem.id.subject) else {
-                continue;
-            };
-            found[kind as usize].insert(namespace, name, uid);
-        }
-        for subject in snapshot.grouped_external_secrets.iter() {
-            let kind = ProblemListKind::of_external_secrets(subject.kind);
-            found[kind as usize].insert(
-                subject.namespace.as_deref(),
-                &subject.name,
-                subject.uid.as_deref(),
-            );
-        }
         let by_kind = ProblemListKind::ALL.map(|kind| {
-            if kind.read_in(snapshot) {
-                let mut findings = std::mem::take(&mut found[kind as usize]);
-                findings.judged = Arc::clone(&snapshot.checked);
-                KindProblems::Checked(Arc::new(findings))
-            } else {
-                KindProblems::Unchecked
+            let object_kind = kind.object_kind();
+            let Some(tally) = snapshot.kind_problems(object_kind) else {
+                return KindProblems::Unchecked;
+            };
+            let mut objects = CountedObjects::default();
+            for object in snapshot.objects.objects() {
+                if object.kind == object_kind {
+                    objects.insert(
+                        object.namespace.as_deref(),
+                        &object.name,
+                        object.uid.as_deref(),
+                    );
+                }
             }
+            KindProblems::Checked(Arc::new(Findings {
+                objects,
+                tally: tally.clone(),
+                judged: Arc::clone(&snapshot.checked),
+            }))
         });
         Self { by_kind }
     }
@@ -390,8 +306,15 @@ pub struct ProblemBadge {
 }
 
 impl ProblemBadge {
-    /// `None` when every cluster was checked and has no problem of this kind.
-    fn new(found: usize, unchecked: usize, clusters: usize) -> Option<Self> {
+    /// `None` when every cluster was checked and has no problem of this kind. `scoped`: only the
+    /// selected namespaces are counted, which the detail says, so that it is not read against the
+    /// cluster's own count (#1206).
+    fn new(found: usize, unchecked: usize, clusters: usize, scoped: bool) -> Option<Self> {
+        let where_ = if scoped {
+            " in the selected namespaces"
+        } else {
+            ""
+        };
         let objects = |n: usize| {
             if n == 1 {
                 "1 object".to_owned()
@@ -404,7 +327,7 @@ impl ProblemBadge {
             (0, 0) => None,
             (found, 0) => Some(Self {
                 text: found.to_string(),
-                detail: format!("{} with problems", objects(found)),
+                detail: format!("{} with problems{where_}", objects(found)),
             }),
             (0, unchecked) => Some(Self {
                 text: "?".to_owned(),
@@ -417,7 +340,7 @@ impl ProblemBadge {
             (found, unchecked) => Some(Self {
                 text: format!("{found}+"),
                 detail: format!(
-                    "{} with problems; {unchecked} of {clusters} clusters cannot be checked",
+                    "{} with problems{where_}; {unchecked} of {clusters} clusters cannot be checked",
                     objects(found)
                 ),
             }),
@@ -439,10 +362,13 @@ pub fn nav_badges(
             for cluster in clusters {
                 match cluster.of(kind) {
                     KindProblems::Unchecked => unchecked += 1,
-                    KindProblems::Checked(findings) => found += findings.count_in(namespaces),
+                    KindProblems::Checked(findings) => {
+                        found += findings.tally.in_namespaces(namespaces) as usize;
+                    }
                 }
             }
-            let badge = ProblemBadge::new(found, unchecked, clusters.len())?;
+            let scoped = !namespaces.is_empty() && kind.namespaced();
+            let badge = ProblemBadge::new(found, unchecked, clusters.len(), scoped)?;
             Some((kind.kind_id(), badge))
         })
         .collect()

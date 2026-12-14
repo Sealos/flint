@@ -610,10 +610,11 @@ impl ClustersModel {
         if !coverage.watching() {
             return None;
         }
-        let feed = self
+        let status = self
             .core
-            .telemetry(&cluster.info.name)
-            .filter(|feed| feed.generation == cluster.generation)?;
+            .cluster_status(&cluster.info.name)
+            .filter(|status| status.generation == cluster.generation)?;
+        let feed = status.telemetry?;
         let mut cache = self.problem_counts.borrow_mut();
         if let Some((seen, counts)) = cache.get(&cluster.info.name)
             && Arc::ptr_eq(seen, &feed.snapshot)
@@ -903,33 +904,17 @@ impl ProblemBadge {
     }
 }
 
+/// The sidebar's count: [`TelemetrySnapshot::problem_badge`], shown only when it finds one.
+///
+/// [`TelemetrySnapshot::problem_badge`]: flint_core::telemetry::TelemetrySnapshot::problem_badge
 pub fn sidebar_problem_counts(
     snapshot: &flint_core::telemetry::TelemetrySnapshot,
 ) -> Option<ProblemBadge> {
-    use flint_core::problems::ProblemSeverity;
-    use flint_core::telemetry::{Availability, KindCheck, WatchedKind};
-    if !matches!(
-        snapshot.availability,
-        Availability::Checked | Availability::Partial
-    ) || !snapshot
-        .kinds
-        .iter()
-        .any(|(kind, check)| *kind != WatchedKind::ReplicaSets && *check == KindCheck::Current)
-    {
-        return None;
-    }
-    let settling: HashSet<_> = snapshot.settling.iter().collect();
-    let mut counts = ProblemBadge::default();
-    for problem in snapshot
-        .problems
-        .iter()
-        .filter(|p| !settling.contains(&p.id))
-    {
-        match problem.severity() {
-            ProblemSeverity::Critical => counts.critical += 1,
-            ProblemSeverity::Warning => counts.warning += 1,
-        }
-    }
+    let badge = snapshot.problem_badge()?;
+    let counts = ProblemBadge {
+        critical: badge.critical as usize,
+        warning: badge.warning as usize,
+    };
     (counts.count() > 0).then_some(counts)
 }
 

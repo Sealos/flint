@@ -12,12 +12,13 @@ use std::time::Duration;
 
 use flint_core::compare::{CompareTarget, SideRead as ObjectRead};
 use flint_core::dashboard::{
-    ProblemCategory, ProblemCounts, ProblemSnapshot, ProblemSummariser, count_pending_claims,
+    ProblemCategory, ProblemSnapshot, ProblemSummariser, count_pending_claims,
     count_recent_warnings,
 };
 use flint_core::external_secrets::EsKind;
 use flint_core::metrics_trend::TrendStore;
-use flint_core::problems::{Problem, ProblemSubject, Scaler, WorkloadKind};
+use flint_core::problem_objects::{ObjectKind, ProblemObjects};
+use flint_core::problems::Scaler;
 use flint_core::telemetry::{
     Availability, ClusterTelemetry, Inventory, KindCheck, MetricsCheck, SideRead,
     TelemetrySnapshot, UsageRead, VersionCheck, WatchedKind,
@@ -704,12 +705,7 @@ pub(super) fn problem_lists(telemetry: &ClusterTelemetry, now: Timestamp) -> Pro
         |claim| count_pending_claims([claim]) == 1,
         |claim| &claim.metadata,
     );
-    lists_of(
-        &telemetry.snapshot.problems,
-        &telemetry.snapshot.counts,
-        warnings,
-        claims,
-    )
+    lists_of(&telemetry.snapshot.objects, warnings, claims)
 }
 
 fn list(kind: &'static str, label: &str, objects: CountedObjects) -> ProblemList {
@@ -731,87 +727,36 @@ pub(in crate::ui) const EXTERNAL_SECRETS_LIST_ORDER: [EsKind; EsKind::ALL.len()]
     EsKind::ExternalSecret,
 ];
 
-/// The lists behind each tile, from the problems and counts of one snapshot.
+/// The lists behind each tile: the objects core counts on it, so a tile and its list agree.
 pub(in crate::ui) fn lists_of(
-    problems: &[Problem],
-    counts: &ProblemCounts,
+    objects: &ProblemObjects,
     warnings: CountedObjects,
     claims: CountedObjects,
 ) -> ProblemLists {
-    let mut pods = CountedObjects::default();
-    let mut nodes = CountedObjects::default();
-    let mut jobs = CountedObjects::default();
-    let mut deployments = CountedObjects::default();
-    let mut stateful_sets = CountedObjects::default();
-    let mut daemon_sets = CountedObjects::default();
-    let mut scalers = Scaler::ALL.map(|_| CountedObjects::default());
-    let mut eso = EsKind::ALL.map(|_| CountedObjects::default());
-    for problem in problems {
-        match &problem.id.subject {
-            ProblemSubject::Container {
-                namespace,
-                pod,
-                pod_uid,
-                ..
-            } => pods.insert(Some(namespace), pod, pod_uid.as_deref()),
-            ProblemSubject::Pod {
-                namespace,
-                name,
-                uid,
-            } => pods.insert(Some(namespace), name, uid.as_deref()),
-            ProblemSubject::Node { name, uid } => nodes.insert(None, name, uid.as_deref()),
-            ProblemSubject::Job {
-                namespace,
-                name,
-                uid,
-            } => jobs.insert(Some(namespace), name, uid.as_deref()),
-            ProblemSubject::Workload {
-                kind,
-                namespace,
-                name,
-                uid,
-            } => {
-                let set = match kind {
-                    WorkloadKind::Deployment => &mut deployments,
-                    WorkloadKind::StatefulSet => &mut stateful_sets,
-                    WorkloadKind::DaemonSet => &mut daemon_sets,
-                };
-                set.insert(Some(namespace), name, uid.as_deref());
-            }
-            ProblemSubject::Scaler {
-                scaler,
-                namespace,
-                name,
-                uid,
-            } => {
-                let namespace = Some(namespace.as_str()).filter(|n| !n.is_empty());
-                scalers[scaler.index()].insert(namespace, name, uid.as_deref());
-            }
-            ProblemSubject::ExternalSecrets(subject) => {
-                eso[subject.kind as usize].insert(
-                    subject.namespace.as_deref(),
-                    &subject.name,
-                    subject.uid.as_deref(),
-                );
-            }
-            // Helm releases are no resource list: their rows open the Helm releases tab.
-            ProblemSubject::HelmRelease { .. } => {}
+    let mut found = ObjectKind::ALL.map(|_| CountedObjects::default());
+    for category in ProblemCategory::ALL {
+        for object in objects.in_category(category).into_iter().flatten() {
+            found[object.kind as usize].insert(
+                object.namespace.as_deref(),
+                &object.name,
+                object.uid.as_deref(),
+            );
         }
     }
+    let mut take = |kind: ObjectKind| std::mem::take(&mut found[kind as usize]);
     let short = short_lists(
-        deployments,
-        stateful_sets,
-        daemon_sets,
-        counts.get(ProblemCategory::ShortWorkloads),
+        take(ObjectKind::Deployments),
+        take(ObjectKind::StatefulSets),
+        take(ObjectKind::DaemonSets),
     );
     let mut lists = ProblemLists::from([
         (
             ProblemCategory::FailingPods,
-            vec![list("pods", "failing pods", pods)],
+            vec![list("pods", "failing pods", take(ObjectKind::Pods))],
         ),
         (
             ProblemCategory::NotReadyNodes,
-            vec![list("nodes", "nodes not ready", nodes)],
+            vec![list("nodes", "nodes not ready", take(ObjectKind::Nodes))],
         ),
         (
             ProblemCategory::WarningEvents,
@@ -823,12 +768,13 @@ pub(in crate::ui) fn lists_of(
         ),
         (
             ProblemCategory::FailedJobs,
-            vec![list("jobs", "failed jobs", jobs)],
+            vec![list("jobs", "failed jobs", take(ObjectKind::Jobs))],
         ),
         (ProblemCategory::ShortWorkloads, short),
     ]);
-    for (scaler, objects) in Scaler::ALL.into_iter().zip(scalers) {
+    for scaler in Scaler::ALL {
         let category = ProblemCategory::of_scaler(scaler);
+        let objects = take(ObjectKind::of_scaler(scaler));
         // Karpenter's count covers NodePools and NodeClaims and opens one list: the NodePools
         // when one of them has a problem, as the cause of its NodeClaims', else the NodeClaims.
         if lists
@@ -846,11 +792,10 @@ pub(in crate::ui) fn lists_of(
         EXTERNAL_SECRETS_LIST_ORDER
             .into_iter()
             .map(|kind| {
-                let objects = std::mem::take(&mut eso[kind as usize]);
                 list(
                     kind.qualified_plural(),
                     "External Secrets problems",
-                    objects,
+                    take(ObjectKind::of_external_secrets(kind)),
                 )
             })
             .collect(),
@@ -879,27 +824,12 @@ const fn scaler_list_label(scaler: Scaler) -> &'static str {
     }
 }
 
-/// One list per kind the short-workloads tile counts.
-///
-/// StatefulSets and DaemonSets count only after their hold-down, which the feed tracks privately.
-/// Deployments always count, so what is left of the count says how many of the others do: all or
-/// none identifies them. Between the two it cannot be told which, so this returns no list rather
-/// than one that disagrees with the tile.
+/// One list per kind the short-workloads tile counts, or one empty list when it counts none.
 fn short_lists(
     deployments: CountedObjects,
     stateful_sets: CountedObjects,
     daemon_sets: CountedObjects,
-    counted: Option<u32>,
 ) -> Vec<ProblemList> {
-    let held = stateful_sets.len() + daemon_sets.len();
-    let held_counted = (counted.unwrap_or(0) as usize).saturating_sub(deployments.len());
-    let (stateful_sets, daemon_sets) = if held_counted == 0 {
-        (CountedObjects::default(), CountedObjects::default())
-    } else if held_counted == held {
-        (stateful_sets, daemon_sets)
-    } else {
-        return Vec::new();
-    };
     let lists: Vec<ProblemList> = [
         ("deployments", "short Deployments", deployments),
         ("statefulsets", "short StatefulSets", stateful_sets),

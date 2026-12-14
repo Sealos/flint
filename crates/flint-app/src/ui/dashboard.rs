@@ -621,8 +621,8 @@ impl DashboardModel {
                 .map(|category| tile(category, input))
                 .collect(),
             problems: problems_panel(
-                &snapshot.problems,
-                &snapshot.settling,
+                &snapshot.counted_problems(),
+                snapshot.settling.len(),
                 readable,
                 !snapshot.unchecked.is_empty() || !snapshot.unverified.is_empty(),
                 &scope,

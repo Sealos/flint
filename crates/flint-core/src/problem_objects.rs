@@ -309,10 +309,7 @@ impl ProblemObjects {
     /// pass whose hold-downs were already judged elsewhere. Tests only: a feed's pass comes from
     /// the summariser.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn from_problems(
-        problems: &[crate::problems::Problem],
-        settling: &[ProblemId],
-    ) -> Self {
+    pub fn from_problems(problems: &[crate::problems::Problem], settling: &[ProblemId]) -> Self {
         let mut objects = ObjectsBuilder::new();
         for problem in problems {
             if settling.contains(&problem.id) {

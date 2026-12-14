@@ -63,6 +63,7 @@ fn card_with(cluster: &str, state: CardState, failing: Option<u32>, feed: &str) 
         short_kinds: vec!["deployments"],
         feed: counting.then(|| FeedId::for_test(feed)),
         problems: counting.then(|| Arc::from([])),
+        badge: counting.then(Default::default),
         complete: counting,
         server: format!("https://{cluster}"),
         state,
@@ -116,6 +117,7 @@ fn cards_rank_by_worst_severity_before_the_count() {
             })
             .collect();
         card.problems = Some(Arc::from(problems));
+        card.recount_badge();
         card
     };
     use ProblemKind::{CrashLoop, OomKilled};
@@ -148,6 +150,7 @@ fn a_card_with_a_critical_problem_is_drawn_critical_as_a_saved_set_card_is() {
         reason: None,
         since: None,
     }]));
+    critical.recount_badge();
     let healthy = card_with("h", CardState::Live, Some(0), "h");
     let mut hot = card_with("m", CardState::Live, Some(0), "m");
     hot.level = ThresholdLevel::Warning;
@@ -1107,6 +1110,7 @@ fn crashing_card(pods: &[&str]) -> SetCard {
             })
             .collect(),
     );
+    card.recount_badge();
     card
 }
 
@@ -1240,13 +1244,15 @@ fn up_141_set_totals_keep_unknown_members_and_prefer_a_store_link() {
             since: None,
             affected: if kind == EsKind::ExternalSecret { 0 } else { 2 },
         });
-        SetCard {
+        let mut card = SetCard {
             definition: 0,
             tiles: tiles(counts),
             counts: ProblemCounts::from_fn(counts),
             problems: Some(problem.into_iter().collect()),
             ..card_with(cluster, CardState::Live, Some(0), cluster)
-        }
+        };
+        card.recount_badge();
+        card
     };
     let model = assemble(vec![
         member("a", Some(1), Some(EsKind::ExternalSecret)),
