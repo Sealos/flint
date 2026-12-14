@@ -1468,3 +1468,48 @@ fn the_setting_is_typed_and_capped_on_write() {
     let removed = settings::set_watched_cluster(dir.path(), "c0", None).unwrap();
     assert_eq!(removed.watched_clusters.len(), MAX_WATCHED_CLUSTERS - 1);
 }
+
+/// A token that expires in 15 minutes, as `aws eks get-token` gives.
+const FIFTEEN_MINUTES: &str = "at=$(date -u -v+15M +%Y-%m-%dT%H:%M:%SZ)\n\
+                               printf '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\
+                               \"kind\":\"ExecCredential\",\"status\":{\"token\":\"t\",\
+                               \"expirationTimestamp\":\"%s\"}}' \"$at\"\n";
+
+// Repro: after a restart with saved consent, a kept cluster nobody opened is read in full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repro_a_kept_plugin_cluster_is_read_after_a_restart() {
+    for body in [LASTING, FIFTEEN_MINUTES] {
+        let f = fixture(body, Settings::default()).await;
+        f.turn_on().await;
+        f.until_read().await;
+        let config = f.core.dir.path().join("config");
+        saved_sign_in(&config).await;
+        let Core { handle, dir: first } = f.core;
+        drop(handle);
+        let core = relaunch(&config, &f.earlier, &f.file).await;
+        let read = tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(t) = core.handle.telemetry("b")
+                    && matches!(t.snapshot.availability, Availability::Checked)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        let status = core.handle.keep_watching().await["b"].status;
+        let feed = core.handle.telemetry("b").map(|t| {
+            format!(
+                "{:?} kinds={:?} gen={}",
+                t.snapshot.availability, t.snapshot.kinds, t.generation
+            )
+        });
+        assert!(
+            read.is_ok(),
+            "body {body}: status {status:?}, feed {feed:?}, runs {:?}",
+            run_lines(&f.runs)
+        );
+        drop((first, core));
+    }
+}
