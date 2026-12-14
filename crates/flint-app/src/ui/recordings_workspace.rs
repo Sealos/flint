@@ -141,8 +141,6 @@ impl Workspace {
     pub(in crate::ui) fn close_recordings(&mut self, cx: &mut Context<Self>) {
         self.recordings_over = None;
         if self.recordings.take().is_some() {
-            // Stops made there show on the detail pane and the row menus.
-            self.refresh_running_recordings(cx);
             cx.notify();
         }
     }

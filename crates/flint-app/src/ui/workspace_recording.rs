@@ -13,11 +13,12 @@
 
 // module-tests: recordings_tests.rs
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use flint_core::WorkloadKind;
 use flint_core::handle::{ReadPin, RecordingRead};
-use flint_core::recordings::{RecordingId, RecordingSummary, RecordingTarget};
+use flint_core::recordings::{RecordingId, RecordingTarget, RunningRecording};
 use gpui_kit::*;
 
 use super::super::detail::{ObjectRef, Subject};
@@ -65,16 +66,16 @@ impl RecordedAt {
         })
     }
 
-    /// Whether running recording `summary` records this: the same name, read from the same
-    /// server, and the same object when it is bound to one. One running without a server here
-    /// (another Flint's) matches no row. A recording bound to an earlier object of the name,
-    /// such as a pod since recreated, is not this one's: its Stop would end the other's.
-    fn records(&self, summary: &RecordingSummary) -> bool {
-        summary.context == self.cluster
-            && summary.server.as_deref() == Some(self.server.as_str())
-            && summary.namespace == self.namespace
-            && summary.target == self.target
-            && summary
+    /// Whether running recording `running` records this: the same name, read from the same
+    /// server, and the same object when it is bound to one. A recording bound to an earlier
+    /// object of the name, such as a pod since recreated, is not this one's: its Stop would end
+    /// the other's.
+    fn records(&self, running: &RunningRecording) -> bool {
+        running.context == self.cluster
+            && running.server == self.server
+            && running.namespace == self.namespace
+            && running.target == self.target
+            && running
                 .object
                 .as_deref()
                 .is_none_or(|bound| bound == self.uid)
@@ -93,13 +94,12 @@ impl RecordedAt {
 /// The recordings the workspace knows to be running, and the starts and stops on their way.
 #[derive(Default)]
 pub(in crate::ui) struct RecordingActions {
-    running: Vec<RecordingSummary>,
+    /// As the core last published them ([`Workspace::follow_running_recordings`]).
+    running: Arc<[RunningRecording]>,
     starting: Vec<RecordedAt>,
-    /// The object the running list was last read for: another one in the pane reads it again.
-    read_for: Option<ObjectRef>,
     /// "Recording Deployment web in demo", for a few seconds after a start.
     note: Option<String>,
-    _read: Option<Task<()>>,
+    _follow: Option<Task<()>>,
     _note: Option<Task<()>>,
     _calls: Vec<Task<()>>,
 }
@@ -341,15 +341,12 @@ impl Workspace {
         self.recording_actions
             .running
             .iter()
-            .find(|summary| summary.running() && at.records(summary))
-            .map(|summary| summary.id)
+            .find(|running| at.records(running))
+            .map(|running| running.id)
     }
 
     fn is_running(&self, id: RecordingId) -> bool {
-        self.recording_actions
-            .running
-            .iter()
-            .any(|summary| summary.id == id && summary.running())
+        self.recording_actions.running.iter().any(|r| r.id == id)
     }
 
     /// Where the detail pane's object would be recorded, if it can be.
@@ -386,25 +383,18 @@ impl Workspace {
         let Some(at) = self.detail_recorded_at(cx) else {
             return;
         };
-        self.recording_actions.running = vec![RecordingSummary {
+        self.recording_actions.running = Arc::from(vec![RunningRecording {
             id: RecordingId(1),
-            cluster: 1,
             context: at.cluster,
+            server: at.server,
             namespace: at.namespace,
             target: at.target,
-            started_ms: 0,
-            ended_ms: None,
-            starred: false,
-            paused: false,
-            bytes: 0,
-            server: Some(at.server),
             object: Some(bound.map_or(at.uid, str::to_owned)),
-            abandoned: false,
-        }];
+        }]);
     }
 
-    /// Whether the detail pane's object was read on the connection its cluster is on now: the
-    /// same server and confirmed definition, and the same whole definition.
+    /// Whether the detail pane's object was read on the connection its cluster is on now
+    /// ([`Workspace::read_changed`]).
     fn detail_read_current(&self, cx: &App) -> bool {
         self.detail_read_moved(cx).is_none()
     }
@@ -471,7 +461,6 @@ impl Workspace {
                     Ok(_) => ws.show_recording_note(format!("Recording {}", at.label()), cx),
                     Err(why) => ws.refuse(format!("Can't record {}: {why}", at.label()), cx),
                 }
-                ws.refresh_running_recordings(cx);
                 if let Some(view) = ws.recordings.clone() {
                     view.update(cx, |view, cx| view.refresh(cx));
                 }
@@ -506,7 +495,6 @@ impl Workspace {
                     ),
                     (false, false) => ws.refuse("The recording had already ended".into(), cx),
                 }
-                ws.refresh_running_recordings(cx);
                 if let Some(view) = ws.recordings.clone() {
                     view.update(cx, |view, cx| view.refresh(cx));
                 }
@@ -534,39 +522,44 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Reads which recordings run, from the local store.
-    pub(in crate::ui) fn refresh_running_recordings(&mut self, cx: &mut Context<Self>) {
-        let read = self.model.read(cx).core().list_recordings();
-        self.recording_actions._read = Some(cx.spawn(async move |this, cx| {
-            let Ok(listed) = read.await else {
-                return;
-            };
-            let _ = this.update(cx, |ws, cx| {
-                let running: Vec<RecordingSummary> = listed
-                    .into_iter()
-                    .filter(|summary| summary.running())
-                    .collect();
-                if ws.recording_actions.running != running {
-                    ws.recording_actions.running = running;
-                    ws.tell_detail_recording(cx);
-                    cx.notify();
+    /// Follows the recordings the core runs, as it publishes them: a start or an end from any
+    /// cause (a Stop, an automatic start, a replaced workload, a changed context) shows at once
+    /// on the detail pane, the row menu and the Recordings screen.
+    pub(super) fn follow_running_recordings(&mut self, cx: &mut Context<Self>) {
+        let mut running = self.model.read(cx).core().running_recordings();
+        self.recording_actions._follow = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let now = running.borrow_and_update().clone();
+                if this
+                    .update(cx, |ws, cx| ws.set_running_recordings(now, cx))
+                    .is_err()
+                {
+                    break;
                 }
-            });
+                if running.changed().await.is_err() {
+                    break;
+                }
+            }
         }));
     }
 
-    /// Tells the detail pane what its recording button offers, reading the running recordings
-    /// again when it shows another object.
+    fn set_running_recordings(&mut self, running: Arc<[RunningRecording]>, cx: &mut Context<Self>) {
+        if self.recording_actions.running == running {
+            return;
+        }
+        self.recording_actions.running = running;
+        self.tell_detail_recording(cx);
+        if let Some(view) = self.recordings.clone() {
+            view.update(cx, |view, cx| view.refresh(cx));
+        }
+        cx.notify();
+    }
+
+    /// Tells the detail pane what its recording button offers.
     pub(in crate::ui) fn tell_detail_recording(&mut self, cx: &mut Context<Self>) {
         let Some(detail) = self.detail.clone() else {
-            self.recording_actions.read_for = None;
             return;
         };
-        let object = detail.read(cx).object().clone();
-        if self.recording_actions.read_for.as_ref() != Some(&object) {
-            self.recording_actions.read_for = Some(object);
-            self.refresh_running_recordings(cx);
-        }
         let button = self.record_button(cx);
         let moved = button.and_then(|_| self.detail_read_moved(cx));
         detail.update(cx, |d, cx| d.set_record_button(button, moved, cx));

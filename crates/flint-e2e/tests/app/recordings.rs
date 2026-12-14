@@ -191,3 +191,75 @@ fn up_110_record_a_problem_from_home() -> Result<()> {
     app.quit()?;
     Ok(())
 }
+
+// covers UP-110, #1264: a recording that ends by itself, its Deployment replaced under its name,
+// shows at once on the detail pane, with no action in the app: it offers Record again.
+#[test]
+#[ignore = "app e2e: needs a GUI session (see docs/TESTING.md)"]
+fn up_110_a_recording_that_ends_by_itself_shows_on_the_pane() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    connect(&app, &cluster.context)?;
+    app.dispatch("workspace::SetNamespaces", json!({"namespaces": ["demo"]}))?;
+    open_live(&app, "deployments.apps", 1)?;
+    show(&app, "web")?;
+    app.wait_for("/detail/record", Equals("record".into()))?;
+    app.click("detail-record")?;
+    app.wait_for("/detail/record", Equals("stop".into()))?;
+
+    let deployments = fake.gvr("deployments");
+    let mut web = fake
+        .object(&deployments, Some("demo"), "web")
+        .context("web")?;
+    web["metadata"]["uid"] = json!("web-replacement");
+    fake.set_object(&deployments, web);
+    // The recording's next check finds its Deployment replaced and ends it.
+    app.wait_for_within(
+        "/detail/record",
+        Equals("record".into()),
+        std::time::Duration::from_secs(60),
+    )?;
+    listed(&app, "Deployment web", json!({"running": false}))?;
+    app.quit()?;
+    Ok(())
+}
+
+// covers UP-111, #1264: an automatic recording started on a crash-looping pod shows at once on
+// the Recordings screen already open, with no action in the app.
+#[test]
+#[ignore = "app e2e: needs a GUI session (see docs/TESTING.md)"]
+fn up_111_an_automatic_recording_shows_on_the_open_recordings_screen() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let settings = format!(
+        "[[watched_clusters]]\ncontext = \"{context}\"\nserver = \"{server}\"\n\n\
+         [[auto_record_clusters]]\ncontext = \"{context}\"\nserver = \"{server}\"\n",
+        context = cluster.context,
+        server = fake.url()
+    );
+    let app = App::launch(
+        AppOptions::new(&cluster.kubeconfig)
+            .settings(&settings)
+            .kept_watching(&cluster.context),
+    )?;
+    connect(&app, &cluster.context)?;
+    app.dispatch("recordings::ShowRecordings", Value::Null)?;
+    app.wait_for("/main/listed", Exists(true))?;
+
+    fake.add_pod(
+        FakePod::new("demo", "crashing", &["app"])
+            .restarted("app")
+            .restarted("app")
+            .restarted("app")
+            .restarted("app")
+            .waiting("app", "CrashLoopBackOff"),
+    );
+    app.wait_for_within(
+        "/main/listed",
+        Any(json!({"target": "Pod crashing", "running": true})),
+        std::time::Duration::from_secs(90),
+    )?;
+    app.quit()?;
+    Ok(())
+}

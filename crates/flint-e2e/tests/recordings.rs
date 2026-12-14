@@ -655,3 +655,43 @@ async fn a_check_whose_workload_cannot_be_read_keeps_nothing() {
     .await;
     assert!(server.writes().is_empty(), "a recording reads only");
 }
+
+// covers UP-110, #1264: the core publishes the recordings it runs as they start and end: a
+// recording that ends by itself (its Deployment replaced under its name) leaves the published
+// list with no Stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_recordings_are_published_as_they_start_and_end_by_themselves() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&server, Some("demo"), Default::default()).await;
+    let mut running = core.handle.running_recordings();
+    assert!(running.borrow_and_update().is_empty());
+    let id = core
+        .handle
+        .start_recording(CONTEXT, web_read(&core, &server).await, "demo", web())
+        .await
+        .expect("recording starts");
+    let published = running.borrow_and_update().clone();
+    assert_eq!(
+        published.len(),
+        1,
+        "published by the time the start answers"
+    );
+    assert_eq!(
+        (
+            published[0].id,
+            published[0].context.as_str(),
+            &published[0].target
+        ),
+        (id, CONTEXT, &web())
+    );
+
+    let gvr = server.gvr("deployments");
+    let mut object = server.object(&gvr, Some("demo"), "web").expect("web");
+    object["metadata"]["uid"] = serde_json::json!("web-replacement");
+    server.set_object(&gvr, object);
+    tokio::time::timeout(Duration::from_secs(45), running.wait_for(|r| r.is_empty()))
+        .await
+        .expect("the end is published")
+        .expect("the core runs");
+    assert!(server.writes().is_empty(), "a recording reads only");
+}

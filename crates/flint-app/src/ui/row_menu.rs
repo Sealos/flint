@@ -641,19 +641,6 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
             ws.cluster_names(cx).exact(&object.cluster)
         )),
     };
-    // The whole definition the row was read on: another user or credential on the same server
-    // keeps the pin but not this.
-    let fingerprint_changed = || {
-        let now = ws
-            .cluster_summary(&object.cluster, cx)
-            .and_then(|summary| summary.fingerprint);
-        (opened.fingerprint.is_none() || now != opened.fingerprint).then(|| {
-            format!(
-                "{} has changed since this row was read",
-                ws.cluster_names(cx).exact(&object.cluster)
-            )
-        })
-    };
     let show_pods = detail.is_workload().then(|| ShowPodsEntry {
         can: match ws.show_pods_blocked(&object.cluster, cx).or_else(moved) {
             Some(why) => Err(first_line(&why, MAX_REASON)),
@@ -684,10 +671,12 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
         let can = match (&stop, state) {
             // A row read before its context moved, or was given another user or credential,
             // stops nothing on the new connection.
-            (Some(_), _) => match moved().or_else(fingerprint_changed) {
-                Some(why) => Err(first_line(&why, MAX_REASON)),
-                None => Ok(()),
-            },
+            (Some(_), _) => {
+                match ws.read_changed(&object.cluster, pin.as_ref(), opened.fingerprint, cx) {
+                    Some(why) => Err(first_line(&why, MAX_REASON)),
+                    None => Ok(()),
+                }
+            }
             (None, Some(RecordButton::Starting)) => Err("starting…".to_owned()),
             (None, _) if detail.is_gone() => Err("it was deleted".to_owned()),
             (None, _) => match blocked.clone().or_else(moved) {
@@ -855,12 +844,6 @@ pub fn row_menu(workspace: WeakEntity<Workspace>) -> RowMenu {
         let Some(opened) = OpenedOn::now(ws.read(cx), cx) else {
             return menu;
         };
-        // Whether the row is recorded, for Record or Stop Recording.
-        // Deferred: the workspace may be the one drawing the menu now.
-        let refresh = ws.downgrade();
-        cx.defer(move |cx| {
-            let _ = refresh.update(cx, |ws, cx| ws.refresh_running_recordings(cx));
-        });
         // The pod a workload's shell opens in, for the Shell entry; a CronJob's latest Job.
         detail.update(cx, |detail, cx| {
             detail.ensure_pods_listed(cx);
