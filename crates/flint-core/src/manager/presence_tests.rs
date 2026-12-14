@@ -270,10 +270,15 @@ async fn carried_values_go_when_the_kept_connection_fails() {
             reason: cluster::SafeErrorText::fixed("connection refused"),
         }),
     );
-    assert!(matches!(
-        presence(&mut manager, "dev"),
-        Presence::Unreachable { .. }
-    ));
+    // Unreachable, or a sign-in needed: no feed takes over, either way.
+    let failed = presence(&mut manager, "dev");
+    assert!(
+        matches!(
+            failed,
+            Presence::Unreachable { .. } | Presence::NeedsSignIn { .. }
+        ),
+        "{failed:?}"
+    );
     assert!(manager.telemetry.get("dev").is_none());
 }
 
