@@ -499,12 +499,12 @@ mod tests {
         cx.run_until_parked();
         t.dispatch(cx, "cluster_sets::CloseClusterSet", Value::Null)
             .unwrap();
-        // An unsaved set asks before it closes.
+        // An unsaved set asks before it closes: Discard.
         cx.wait_for(t.window, WAIT, |window, cx| {
             gpui_kit::component::WindowExt::has_active_dialog(window, cx)
         })
         .await;
-        t.click(cx, "ok");
+        t.click(cx, "alternative");
         cx.run_until_parked();
         let cleared = t
             .workspace
