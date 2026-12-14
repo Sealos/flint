@@ -995,7 +995,8 @@ async fn leaving_a_set_asks_when_it_would_end_a_members_forward(cx: &mut TestApp
             .unwrap();
         let asked = shown_dialog(cx, &t).await;
         assert_eq!(asked.title, "Leave this unsaved set?");
-        t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+        t.dispatch(cx, "dialog::ConfirmAlternative", Value::Null)
+            .unwrap();
         cx.run_until_parked();
         let asked = shown_dialog(cx, &t).await;
         assert_eq!(asked.title, "Leave the cluster set?");

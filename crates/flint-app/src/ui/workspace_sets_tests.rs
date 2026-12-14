@@ -1274,7 +1274,7 @@ async fn discarding_keeps_the_left_out_notice(cx: &mut TestAppContext) {
     t.click(cx, "ok");
     // The set it replaces was never saved: that asks as well.
     asked_about_unsaved_set(cx, t).await;
-    t.click(cx, "ok");
+    t.click(cx, "alternative");
     answered(cx, t).await;
     let workspace = t.workspace.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| {
@@ -2976,7 +2976,8 @@ fn set_is_open(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
     t.workspace.read_with(cx, |ws, _| ws.sets.is_open())
 }
 
-// #766: closing a set opened together asks first; Keep open keeps it, Discard closes it.
+// #766, #1220: closing a set opened together asks first; Keep open keeps it, Enter saves and
+// keeps it too, and only the Discard button closes it.
 #[gpui_kit::test]
 async fn leaving_an_unsaved_set_asks(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -2991,9 +2992,47 @@ async fn leaving_an_unsaved_set_asks(cx: &mut TestAppContext) {
     t.dispatch(cx, "cluster_sets::CloseClusterSet", Value::Null)
         .unwrap();
     asked_about_unsaved_set(cx, &t).await;
-    t.click(cx, "ok");
+    t.click(cx, "alternative");
     answered(cx, &t).await;
     assert!(!set_is_open(cx, &t), "Discard closes it");
+}
+
+// #1220: Enter never discards an unsaved set. It answers Save..., which keeps the set open and
+// unsaved and puts the cursor in the bar's name field.
+#[gpui_kit::test]
+async fn enter_keeps_an_unsaved_set(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    open_both(cx, &t).await;
+    t.dispatch(cx, "cluster_sets::CloseClusterSet", Value::Null)
+        .unwrap();
+    asked_about_unsaved_set(cx, &t).await;
+    let workspace = t.workspace.clone();
+    let asked = cx
+        .update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.view_state(window, cx).dialog)
+        })
+        .unwrap()
+        .expect("a dialog is open");
+    assert_eq!(asked.buttons, ["Save\u{2026}", "Keep open"]);
+    assert!(
+        t.find(cx, "alternative").is_some(),
+        "Discard is its own button"
+    );
+    t.press(cx, "enter");
+    answered(cx, &t).await;
+    cx.run_until_parked();
+    assert!(set_is_open(cx, &t), "Enter keeps the set");
+    assert!(
+        t.workspace.read_with(cx, |ws, _| ws.sets.is_unsaved()),
+        "Enter saves nothing by itself"
+    );
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |window, cx| {
+        let input = workspace.read(cx).sets.bar_name_input.clone();
+        gpui_kit::Focusable::focus_handle(input.read(cx), cx).is_focused(window)
+    })
+    .await;
 }
 
 // #762, #766: a set opened together is saved from its own bar, after which leaving asks nothing.
@@ -3102,7 +3141,7 @@ async fn clicking_the_active_non_member_leaves_the_set(cx: &mut TestAppContext) 
     )
     .unwrap();
     asked_about_unsaved_set(cx, &t).await;
-    t.click(cx, "ok");
+    t.click(cx, "alternative");
     answered(cx, &t).await;
     assert!(!set_is_open(cx, &t), "the set closed");
     assert!(t.find(cx, "cluster-set-view").is_none());
@@ -3144,7 +3183,7 @@ async fn leaving_an_unsaved_set_with_an_edit_asks_each_once(cx: &mut TestAppCont
     asked(cx, &t).await;
     t.click(cx, "ok");
     asked_about_unsaved_set(cx, &t).await;
-    t.click(cx, "ok");
+    t.click(cx, "alternative");
     answered(cx, &t).await;
     cx.run_until_parked();
     assert!(!set_is_open(cx, &t), "the set closed");
