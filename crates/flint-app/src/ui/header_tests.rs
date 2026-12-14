@@ -828,9 +828,9 @@ async fn keep_watching_for_this_session_is_marked_and_never_saved(cx: &mut TestA
     );
 
     session("workspace::StopWatchingForSession", &t, cx);
-    t.wait_for_label(cx, "keep-watching-session-state", "paused · this session")
+    t.wait_for_label(cx, "keep-watching-session-state", "off · this session")
         .await;
-    // The active watch still runs while its background choice is paused.
+    // The active watch still runs while background watching is off.
     assert!(t.find(cx, "cluster-watching-kind-alpha").is_none());
     assert!(
         t.description(cx, "cluster-kind-alpha")
