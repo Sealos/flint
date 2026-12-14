@@ -53,6 +53,8 @@ fn view(status: KeepWatching) -> KeepWatchView {
         refusal: None,
         may_need_browser: false,
         waiting_turn: false,
+        connect_failure: None,
+        retry_at: None,
         session: None,
         saved: false,
         route: None,

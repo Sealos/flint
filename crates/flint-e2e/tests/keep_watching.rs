@@ -1528,3 +1528,51 @@ async fn a_saved_consent_reads_the_cluster_at_once_after_a_restart_with_files_wa
     assert!(f.b.writes().is_empty(), "{:?}", f.b.writes());
     drop((first, core));
 }
+
+// A kept cluster whose server can't be reached says so: its view carries the failure as safe
+// text, when it is tried again, and it stays watched, waiting for no turn. Nothing is stopped and
+// nothing reached the other cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreachable_kept_cluster_says_why_and_when_it_tries_again() {
+    let f = fixture(TOKEN, Settings::default()).await;
+    // `b` signs in with a static token, on a port nothing listens on.
+    let mut config: serde_json::Value = serde_json::from_str(&config(
+        &f.a,
+        &f.b,
+        serde_json::json!({ "token": "secret-token" }),
+    ))
+    .unwrap();
+    config["clusters"][1]["cluster"]["server"] = "https://127.0.0.1:1".into();
+    std::fs::write(&f.file, config.to_string()).unwrap();
+    f.core.handle.reload_kubeconfig().await.unwrap();
+    f.keep().await;
+    let asked = std::time::Instant::now();
+
+    let view = tokio::time::timeout(WAIT, async {
+        loop {
+            let view = f.core.handle.keep_watching().await["b"].clone();
+            if view.connect_failure.is_some() {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the failure reaches the view");
+    assert_eq!(view.status, KeepWatching::Watching);
+    assert!(!view.waiting_turn);
+    let why = view.connect_failure.unwrap();
+    let why = why.as_str();
+    assert!(!why.is_empty());
+    assert!(!why.contains("secret-token"), "{why}");
+    assert!(why.len() <= 300, "one short reason: {why}");
+    let retry_at = view.retry_at.expect("a time it is tried again");
+    let wait = retry_at.duration_since(asked);
+    assert!(
+        wait > Duration::from_secs(50) && wait <= Duration::from_secs(61),
+        "{wait:?}"
+    );
+    assert!(f.core.handle.telemetry("b").is_none());
+    assert!(run_lines(&f.runs).is_empty(), "a static token runs nothing");
+    assert!(f.a.writes().is_empty());
+}

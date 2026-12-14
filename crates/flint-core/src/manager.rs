@@ -404,11 +404,14 @@ enum Internal {
     },
     /// Time to look at the running set again.
     MemberTick,
-    /// A kept cluster's background connection finished. `Err` says whether it needs a sign-in.
+    /// A kept cluster's background connection finished.
     KeepWatchConnected {
         cluster: ClusterId,
         attempt: u64,
-        result: Result<(Client, Option<crate::recordings::IdentityMaterial>), bool>,
+        result: Result<
+            (Client, Option<crate::recordings::IdentityMaterial>),
+            keep_watching::KeptConnectError,
+        >,
     },
     /// A kept cluster's background connection had its turn and started connecting.
     KeepWatchStarted {

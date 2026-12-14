@@ -919,6 +919,11 @@ pub struct KeepWatchView {
     /// Its background connection waits for its first turn to connect this run, behind other
     /// clusters' connections: nothing has tried to reach it yet, so it is not unreachable.
     pub waiting_turn: bool,
+    /// Why its latest background connection failed, while it is kept watching with no feed up:
+    /// safe to show ([`crate::SafeErrorText`]). Cleared once a feed comes up.
+    pub connect_failure: Option<crate::SafeErrorText>,
+    /// When that connection is tried again, while it waits to. `None` while it is being tried.
+    pub retry_at: Option<std::time::Instant>,
     pub sign_in: BackgroundSignIn,
     /// The command the background sign-in toggle names, when the credential is an exec plugin.
     pub command: Option<String>,

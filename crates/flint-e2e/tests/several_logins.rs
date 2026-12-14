@@ -488,12 +488,17 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
     // deadline from when it asked, not a whole deadline after its wait.
     f.until_status("c1", KeepWatching::SignInNeeded).await;
     let c1_ended = c1_asked.elapsed();
-    until_queue(&f, |counts| counts == (0, 0)).await;
-    let c2_ended = c2_asked.elapsed();
     // c2's turn came as c1 ended, close to c2's own deadline. The app says how c2's sign-in
-    // ended, and the log is read then, before a retry could run c2 again.
+    // ended, and the log is read then. One that only waited is queued again at once, so the
+    // queue is not watched for its end here.
     let c2_started = sign_in_end(&f, "c2").await;
+    let c2_ended = c2_asked.elapsed();
     let c2_noted = measure(&f.log).runs_of("c2");
+    if !c2_started {
+        // It never ran, so nothing of the cluster was tried: it takes its turn again as soon as
+        // the queue frees, not a minute later, and its plugin runs under the same consent.
+        f.until_runs("c2", 1).await;
+    }
     tokio::time::sleep(QUIET).await;
     let measured = measure(&f.log);
     eprintln!(
@@ -507,8 +512,9 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
         "the queued sign-in had a deadline of its own after its wait: {c2_ended:?}"
     );
     assert_unattended(&measured);
-    // Nothing ran c2 again while the test watched.
-    assert_eq!(measured.runs_of("c2"), c2_noted, "{measured:?}");
+    // A c2 that ran was not run again while the test watched; one that only waited ran once.
+    let c2_runs = if c2_started { c2_noted } else { 1 };
+    assert_eq!(measured.runs_of("c2"), c2_runs, "{measured:?}");
     assert_eq!(measured.runs_of("c1"), 1, "{measured:?}");
     assert_eq!(
         measured.runs_of("c3"),
@@ -519,8 +525,8 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
     // Started before its deadline, c2 ran out of time and may need a browser. Its program counts
     // as started once it is spawned, a moment before the plugin notes its run: killed at the
     // deadline right after its start, it may not have noted it. Still waiting at its deadline,
-    // c2 never ran, so it says nothing of a browser and is tried again rather than stopped: the
-    // plugin then has no run of it.
+    // c2 never ran, so it says nothing of a browser and is tried again rather than stopped: its
+    // second try, running now, has the queue to itself.
     if c2_started {
         assert!(c2_noted <= 1, "{measured:?}");
         assert!(f.may_need_browser("c2").await);

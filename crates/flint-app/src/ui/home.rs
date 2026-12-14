@@ -86,6 +86,36 @@ pub(super) fn blocked_reason(status: KeepWatching, may_need_browser: bool) -> Op
     }
 }
 
+/// Why a cluster kept watching has no feed to read while it should, if so, as of `now`: its
+/// background connection failed and waits to try again, or it waits behind other clusters'
+/// connections for its turn. Its card then says so with a warning, and counts as unavailable.
+pub(super) fn unreachable_reason(view: &KeepWatchView, now: std::time::Instant) -> Option<String> {
+    if view.status != KeepWatching::Watching {
+        return None;
+    }
+    if let Some(why) = &view.connect_failure {
+        let why = why.as_str().trim().trim_end_matches('.');
+        let next = match view.retry_at.map(|at| at.saturating_duration_since(now)) {
+            Some(left) if !left.is_zero() => {
+                format!(
+                    "Trying again in {} s.",
+                    left.as_secs() + u64::from(left.subsec_nanos() > 0)
+                )
+            }
+            _ => "Trying again now.".to_owned(),
+        };
+        return Some(format!("Can't reach the cluster: {why}. {next}"));
+    }
+    view.waiting_turn
+        .then(|| "Waiting for its turn to connect.".to_owned())
+}
+
+/// Whether a watched card's status dot is drawn in the warning colour rather than as watching:
+/// any state but watching, or watching with no feed it can read ([`unreachable_reason`]).
+pub(super) fn dot_warns(status: KeepWatching, unreachable: bool) -> bool {
+    status != KeepWatching::Watching || unreachable
+}
+
 /// What a card's Sign in was drawn for. The click is the consent to run that cluster's sign-in
 /// command once, now, for exactly this (`Workspace::sign_in_home_card`): the core refuses it if
 /// any of it changed since.
@@ -349,7 +379,8 @@ pub(super) struct Coverage {
     pub sign_in: usize,
     /// Its feed shows nothing yet.
     pub starting: usize,
-    /// Paused, or its feed can't read it now.
+    /// Paused, its feed can't read it now, or it has no feed it can read
+    /// ([`unreachable_reason`]).
     pub unavailable: usize,
 }
 
@@ -365,6 +396,7 @@ impl Coverage {
                     &mut coverage.sign_in
                 }
                 (KeepWatching::Paused, _) => &mut coverage.unavailable,
+                _ if watched.unreachable.is_some() => &mut coverage.unavailable,
                 (_, Some(CardState::Live)) if watched.card.is_some_and(|c| c.card.complete) => {
                     &mut coverage.checked
                 }
@@ -443,6 +475,9 @@ pub(super) struct WatchedCard<'a> {
     pub waiting_for: Option<String>,
     /// Whether its waiting Sign in click can be withdrawn here: a Cancel in place of Sign in.
     pub cancel: bool,
+    /// Why it has no feed to read while kept watching ([`unreachable_reason`]): its card then
+    /// says so in place of its values.
+    pub unreachable: Option<String>,
 }
 
 /// What the home screen draws.
@@ -562,6 +597,7 @@ fn render_watched(
         sign_in,
         waiting_for,
         cancel,
+        unreachable,
     } = watched;
     let status_text = SharedString::from(match waiting_for {
         Some(wait) => keep_watching::for_session(wait, *session),
@@ -571,9 +607,10 @@ fn render_watched(
         Some(tip) => format!("{status_text}. {tip}"),
         None => status_text.to_string(),
     };
-    let status_color = match status {
-        KeepWatching::Watching => theme.success,
-        _ => theme.warning,
+    let status_color = if dot_warns(*status, unreachable.is_some()) {
+        theme.warning
+    } else {
+        theme.success
     };
     let body = match card {
         Some(card) => render_card(
@@ -656,9 +693,17 @@ fn render_watched(
             )
             .child(
                 div()
+                    .id(SharedString::from(format!("home-note-{cluster}")))
                     .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(super::dashboard::METRICS_WAITING),
+                    .text_color(if unreachable.is_some() {
+                        theme.warning
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .child(SharedString::from(unreachable.clone().unwrap_or_else(
+                        || super::dashboard::METRICS_WAITING.to_owned(),
+                    )))
+                    .test_support(),
             )
             .into_any_element(),
     };
@@ -666,7 +711,10 @@ fn render_watched(
         .id(SharedString::from(format!("home-card-{cluster}")))
         .aria_label(match card {
             Some(card) => format!("{} ({status_text})", card.card.description()),
-            None => format!("{shown} ({status_text})"),
+            None => match unreachable {
+                Some(why) => format!("{shown}: {why} ({status_text})"),
+                None => format!("{shown} ({status_text})"),
+            },
         })
         .child(body)
         .child(
@@ -1080,8 +1128,8 @@ mod tests {
     use super::super::dashboard::cluster_card::{CardState, ClusterRead};
     use super::{
         CardRoute, CardSignIn, Coverage, HomeCard, HomeRead, ROUTE_CHANGED, STALE_AFTER_SECS,
-        WatchedCard, age_text, blocked_reason, build, card_sign_in, card_status, keep_button,
-        order_worst_first, plan, status_word,
+        WatchedCard, age_text, blocked_reason, build, card_sign_in, card_status, dot_warns,
+        keep_button, order_worst_first, plan, status_word, unreachable_reason,
     };
 
     fn view(status: KeepWatching, definition: Option<u64>) -> KeepWatchView {
@@ -1094,6 +1142,8 @@ mod tests {
             refusal: None,
             may_need_browser: false,
             waiting_turn: false,
+            connect_failure: None,
+            retry_at: None,
             session: None,
             saved: false,
             route: None,
@@ -1414,6 +1464,7 @@ mod tests {
                 sign_in: None,
                 waiting_for: None,
                 cancel: false,
+                unreachable: None,
             })
             .collect()
     }
@@ -1662,6 +1713,71 @@ mod tests {
         assert_eq!(
             coverage.line(),
             "8 watched · 2 fully checked · 1 partly checked · 1 starting · 2 need sign-in · 2 unavailable"
+        );
+    }
+
+    // A watched cluster whose background connection failed says why and when it tries again; one
+    // queued behind others says it waits its turn. Both count as unavailable, not starting, and
+    // draw a warning dot.
+    #[test]
+    fn a_watched_cluster_with_no_feed_says_why_and_counts_as_unavailable() {
+        let now = std::time::Instant::now();
+        let mut failed = view(KeepWatching::Watching, Some(7));
+        failed.connect_failure = Some(flint_core::SafeErrorText::reduced("connection refused."));
+        failed.retry_at = Some(now + std::time::Duration::from_millis(39_200));
+        assert_eq!(
+            unreachable_reason(&failed, now).as_deref(),
+            Some("Can't reach the cluster: connection refused. Trying again in 40 s.")
+        );
+        failed.retry_at = None;
+        assert!(
+            unreachable_reason(&failed, now)
+                .unwrap()
+                .ends_with("Trying again now.")
+        );
+        let mut queued = view(KeepWatching::Watching, Some(7));
+        queued.waiting_turn = true;
+        assert_eq!(
+            unreachable_reason(&queued, now).as_deref(),
+            Some("Waiting for its turn to connect.")
+        );
+        assert_eq!(
+            unreachable_reason(&view(KeepWatching::Watching, None), now),
+            None
+        );
+        // A stopped or paused cluster says why on its own.
+        let mut stopped = failed.clone();
+        stopped.status = KeepWatching::SignInNeeded;
+        assert_eq!(unreachable_reason(&stopped, now), None);
+
+        assert!(dot_warns(KeepWatching::Watching, true));
+        assert!(!dot_warns(KeepWatching::Watching, false));
+        assert!(dot_warns(KeepWatching::Paused, false));
+
+        let card = |cluster: &str, unreachable: Option<&str>| WatchedCard {
+            cluster: cluster.to_owned(),
+            shown: cluster.to_owned(),
+            status: KeepWatching::Watching,
+            session: None,
+            session_tip: None,
+            card: None,
+            sign_in: None,
+            waiting_for: None,
+            cancel: false,
+            unreachable: unreachable.map(str::to_owned),
+        };
+        let coverage = Coverage::of(&[
+            card(
+                "down",
+                Some("Can't reach the cluster: refused. Trying again now."),
+            ),
+            card("queued", Some("Waiting for its turn to connect.")),
+            card("new", None),
+        ]);
+        assert_eq!((coverage.unavailable, coverage.starting), (2, 1));
+        assert_eq!(
+            coverage.line(),
+            "3 watched · 0 fully checked · 1 starting · 0 need sign-in · 2 unavailable"
         );
     }
 
