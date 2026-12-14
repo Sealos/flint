@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use flint_core::handle::{Command, Event, RecordingRead};
 use flint_core::recordings::{Contents, EventKind, RecordingId, RecordingTarget};
-use flint_e2e::fake_api::{CONTEXT, ContainerLog, FakeApiServer, FakePod, MetricsTarget};
+use flint_e2e::fake_api::{CONTEXT, ContainerLog, FakeApiServer, FakePod, Fault, MetricsTarget};
 
 #[allow(dead_code)]
 mod core_support;
@@ -558,5 +558,53 @@ async fn a_replacement_workloads_pod_logs_are_never_recorded() {
             .any(|l| l.contains("from the replacement") || l.starts_with(NEW)),
         "no line of the replacement's pod: {lines:?}"
     );
+    assert!(server.writes().is_empty(), "a recording reads only");
+}
+
+// covers UP-110, #1200: while the recorded workload cannot be read, a check keeps nothing of
+// what it reads (the workload may have been replaced), and the recording goes on; once it can be
+// read again, the next check stores it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_whose_workload_cannot_be_read_keeps_nothing() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&server, Some("demo"), Default::default()).await;
+    let id = core
+        .handle
+        .start_recording(CONTEXT, web_read(&core, &server).await, "demo", web())
+        .await
+        .expect("recording starts");
+    server.wait_for_log_streams(2, WAIT).await.unwrap();
+
+    let deployments = server.gvr("deployments");
+    server.inject(Fault::status(500).on(&deployments));
+    let mut scaled = event("e9", "Deployment", "web", "WhileUnread");
+    scaled["involvedObject"]["uid"] = serde_json::json!(uid_of(&server, "deployments", "web"));
+    server.set_object(&server.gvr("events"), scaled);
+    // More than a whole check interval.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let contents = core
+        .handle
+        .read_recording(id, i64::MIN, i64::MAX, 1000)
+        .await
+        .expect("the recording reads back");
+    assert!(
+        !contents.events.iter().any(|e| e.reason == "WhileUnread"),
+        "nothing kept while the workload could not be read"
+    );
+    let listed = core.handle.list_recordings().await.unwrap();
+    assert!(
+        listed.iter().any(|s| s.id == id && s.ended_ms.is_none()),
+        "still recording"
+    );
+
+    server.clear_faults();
+    until(
+        &core,
+        &server,
+        id,
+        "the event once the workload reads",
+        |c| c.events.iter().any(|e| e.reason == "WhileUnread"),
+    )
+    .await;
     assert!(server.writes().is_empty(), "a recording reads only");
 }

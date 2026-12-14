@@ -247,7 +247,10 @@ pub(crate) async fn run(
                     Err(_) => tracing::debug!("a recording's check timed out"),
                     Ok(Err(Unavailable::Ended)) => break,
                     Ok(Err(reason)) => capture.pause(&mut gap, gap_reason(reason)).await,
-                    Ok(Ok(batch)) => {
+                    // The workload could not be checked: nothing of this check is the
+                    // recording's, and it is read again next time.
+                    Ok(Ok(None)) => tracing::debug!("a recording's check was skipped"),
+                    Ok(Ok(Some(batch))) => {
                         capture.resume(&mut gap).await;
                         // Nothing goes while paused: the store refuses it, and the next check
                         // after the resume reads it again.
@@ -551,10 +554,13 @@ impl Capture {
 
     /// One check: the recording's events and its pods' usage not recorded yet. A refused
     /// credential is [`Unavailable::SignInNeeded`]; any other failure leaves that part out until
-    /// the next check.
-    async fn sample(&self, known: Known, seen: &mut Seen) -> Result<Batch, Unavailable> {
+    /// the next check. `None` when the workload the recording is bound to could not be checked,
+    /// before or after the read: its selector may match a replacement's pods by then.
+    async fn sample(&self, known: Known, seen: &mut Seen) -> Result<Option<Batch>, Unavailable> {
         let client = (self.clients)().await?;
-        self.check_workload(&client).await?;
+        if !self.check_workload(&client).await? {
+            return Ok(None);
+        }
         let mut batch = Batch::default();
         let pods = self.pods(&client, known).await?;
         let now = now_ms();
@@ -581,7 +587,10 @@ impl Capture {
             Err(MetricsError::NotInstalled) => {}
             Err(error) => tracing::debug!(%error, "pod usage not read"),
         }
-        Ok(batch)
+        if self.bound_workload() && !self.check_workload(&client).await? {
+            return Ok(None);
+        }
+        Ok(Some(batch))
     }
 
     /// The recording follows a workload by the uid it was started with.
@@ -624,16 +633,16 @@ impl Capture {
     }
 
     /// Ends the recording once the workload it was started on, by uid, is gone or another object
-    /// took its name: its selector could match the replacement's pods. A read that fails says
-    /// nothing either way.
-    async fn check_workload(&self, client: &kube::Client) -> Result<(), Unavailable> {
+    /// took its name: its selector could match the replacement's pods. `false` when it could not
+    /// be read, which says nothing either way: nothing read now is kept.
+    async fn check_workload(&self, client: &kube::Client) -> Result<bool, Unavailable> {
         match self.check_workload_read(client).await {
-            Ok(true) => Ok(()),
+            Ok(true) => Ok(true),
             Ok(false) => Err(Unavailable::Ended),
             Err(error) => {
                 signed_out(&error)?;
                 tracing::debug!(error = %crate::cluster::error_chain(&error), "workload not read");
-                Ok(())
+                Ok(false)
             }
         }
     }

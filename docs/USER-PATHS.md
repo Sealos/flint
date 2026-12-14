@@ -1501,7 +1501,7 @@ Deferred until cluster sets are scheduled (#199).
   `ui/recordings_tests.rs`, `cross_cluster_problems_tests.rs` uids and fingerprints), ui (`row_actions_tests.rs`
   menus, `workspace_sets_tests.rs` a moved set row and another user on the same server, before and after Record is
   built), e2e (fake API server with pod churn, a repoint before the screen hears, another user on the same server, an
-  object replaced under its name and a replacement's pod logs; app `tests/app/recordings.rs`: the row menu, the detail pane, the palette and
+  object replaced under its name, a replacement's pod logs and a workload that cannot be read; app `tests/app/recordings.rs`: the row menu, the detail pane, the palette and
   Home), cluster.
 
 ### UP-111 Catch trouble I wasn't watching
