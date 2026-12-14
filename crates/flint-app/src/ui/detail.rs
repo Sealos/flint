@@ -1182,9 +1182,10 @@ impl DetailView {
         if self.gone {
             return Some("It was deleted: a recording would follow whatever takes its name".into());
         }
-        self.sessions_blocked
+        // Changed since it was read comes first: reconnecting would not make Record work.
+        self.record_moved
             .clone()
-            .or_else(|| self.record_moved.clone())
+            .or_else(|| self.sessions_blocked.clone())
     }
 
     /// For pods and workloads: Record, or Stop Recording once it is recorded (ADR-0018). Reads
