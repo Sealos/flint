@@ -93,20 +93,13 @@ impl NavPanel {
                                 .and_then(|coverage| coverage.badge()),
                             problems: self.problems.get(&entry.id).map(|badge| badge.text.clone()),
                         };
-                        // In the order the navigation draws them: the entry follows the kinds
-                        // shown, before the folded ones.
+                        // In the order the navigation draws them: kinds in discovery order,
+                        // followed by External Secrets when present.
                         folded
-                            .shown
+                            .visible_entries(more_expanded)
                             .into_iter()
                             .map(kind)
                             .chain(external)
-                            .chain(
-                                folded
-                                    .hidden
-                                    .into_iter()
-                                    .filter(|_| more_expanded)
-                                    .map(kind),
-                            )
                             .collect()
                     },
                 }

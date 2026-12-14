@@ -154,6 +154,7 @@ enum TreeRow<'a> {
     More {
         key: &'a str,
         count: usize,
+        expanded: bool,
     },
     ExternalSecrets,
 }
@@ -697,10 +698,19 @@ impl NavPanel {
         cx.notify();
     }
 
+    /// Folds sections by kind usage. Kinds whose watch state is no-access are reported as
+    /// [`KindUse::Unknown`] rather than [`KindUse::NotInUse`], so an inaccessible kind stays
+    /// visible (with its no-access tooltip) instead of being folded into the "N empty" row.
     fn folded<'a>(&self, sections: &'a [NavSection]) -> Folded<'a> {
         fold::fold(
             sections,
-            &|kind| self.use_of(kind),
+            &|kind| {
+                if self.state_of(kind).is_some_and(SyncState::is_no_access) {
+                    KindUse::Unknown
+                } else {
+                    self.use_of(kind)
+                }
+            },
             self.selected.as_ref(),
             self.folding,
         )
@@ -822,11 +832,13 @@ impl NavPanel {
             self.push_section_rows(&mut rows, cluster, collapsed, section);
         }
         if !folded.empty_groups.is_empty() {
+            let expanded = self.more_expanded(cluster, EMPTY_GROUPS_KEY);
             rows.push(TreeRow::More {
                 key: EMPTY_GROUPS_KEY,
                 count: folded.empty_groups.len(),
+                expanded,
             });
-            if self.more_expanded(cluster, EMPTY_GROUPS_KEY) {
+            if expanded {
                 for section in folded.empty_groups {
                     let group = FoldedSection::plain(section, &|kind| self.use_of(kind));
                     self.push_section_rows(&mut rows, cluster, collapsed, group);
@@ -854,7 +866,13 @@ impl NavPanel {
         if collapsed {
             return;
         }
-        rows.extend(folded.shown.into_iter().map(TreeRow::Kind));
+        let expanded = !folded.hidden.is_empty() && self.more_expanded(cluster, &section.title);
+        rows.extend(
+            folded
+                .visible_entries(expanded)
+                .into_iter()
+                .map(TreeRow::Kind),
+        );
         if section.title == CONFIG_AND_STORAGE && self.has_external_secrets() {
             rows.push(TreeRow::ExternalSecrets);
         }
@@ -862,10 +880,8 @@ impl NavPanel {
             rows.push(TreeRow::More {
                 key: &section.title,
                 count: folded.hidden.len(),
+                expanded,
             });
-            if self.more_expanded(cluster, &section.title) {
-                rows.extend(folded.hidden.into_iter().map(TreeRow::Kind));
-            }
         }
     }
 
@@ -1019,20 +1035,29 @@ impl NavPanel {
             .into_any_element()
     }
 
-    fn render_more(&self, key: &str, count: usize, theme: &Theme, cursor: bool) -> AnyElement {
+    fn render_more(
+        &self,
+        key: &str,
+        count: usize,
+        expanded: bool,
+        theme: &Theme,
+        cursor: bool,
+    ) -> AnyElement {
         let (id, label) = if key == EMPTY_GROUPS_KEY {
             ("nav-empty-groups".to_owned(), empty_groups_label(count))
         } else {
-            (format!("nav-more-{key}"), format!("{count} more"))
+            (format!("nav-more-{key}"), more_label(count))
         };
+        let chevron_id = format!("{id}-chevron");
         h_flex()
             .id(SharedString::from(id))
             .role(gpui_kit::accesskit::Role::Button)
             .aria_label(label.clone())
-            .pl_5()
-            .pr_2()
+            .when(key == EMPTY_GROUPS_KEY, |el| el.px_1())
+            .when(key != EMPTY_GROUPS_KEY, |el| el.pl_5().pr_2())
             .h(px(ROW_HEIGHT))
             .flex_none()
+            .gap_1()
             .rounded(theme.radius)
             .text_sm()
             .text_color(theme.muted_foreground)
@@ -1044,7 +1069,15 @@ impl NavPanel {
                 section: key.to_owned(),
                 more: true,
             }))
-            .child(format!("… {label}"))
+            .child(
+                h_flex()
+                    .id(SharedString::from(chevron_id))
+                    .flex_none()
+                    .aria_label(if expanded { "expanded" } else { "collapsed" })
+                    .child(Icon::new(more_chevron(expanded)).xsmall())
+                    .test_support(),
+            )
+            .child(label)
             .test_support()
             .into_any_element()
     }
@@ -1215,6 +1248,21 @@ fn empty_groups_label(count: usize) -> String {
     format!("{count} empty group{plural}")
 }
 
+/// The label of the row that stands for a section's folded empty kinds.
+fn more_label(count: usize) -> String {
+    format!("{count} empty")
+}
+
+/// The chevron of a more row, pointing down when expanded and right when collapsed like section
+/// headers.
+fn more_chevron(expanded: bool) -> IconName {
+    if expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    }
+}
+
 fn same_discovery(a: &Option<Arc<ClusterDiscovery>>, b: &Option<Arc<ClusterDiscovery>>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -1330,9 +1378,13 @@ impl Render for NavPanel {
                             }
                             self.render_entry(entry, &theme, ring)
                         }
-                        TreeRow::More { key, count } => {
+                        TreeRow::More {
+                            key,
+                            count,
+                            expanded,
+                        } => {
                             in_empty_groups |= key == EMPTY_GROUPS_KEY;
-                            self.render_more(key, count, &theme, ring)
+                            self.render_more(key, count, expanded, &theme, ring)
                         }
                         TreeRow::ExternalSecrets => {
                             if self.external_secrets_open {
@@ -1404,6 +1456,12 @@ mod tests {
     fn one_empty_group_is_not_plural() {
         assert_eq!(super::empty_groups_label(1), "1 empty group");
         assert_eq!(super::empty_groups_label(2), "2 empty groups");
+    }
+
+    #[test]
+    fn more_label_counts_empty_kinds() {
+        assert_eq!(super::more_label(2), "2 empty");
+        assert_eq!(super::more_label(5), "5 empty");
     }
 
     use super::{Collapsed, Marker, collapsed_by_default, marker, state_text};

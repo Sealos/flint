@@ -58,6 +58,17 @@ impl Core {
         Core::start_configured(dir, paths, Settings::default(), context, true).await
     }
 
+    /// [`Core::start_watching_files`], with `settings`.
+    #[allow(dead_code, reason = "not every test binary uses it")]
+    pub async fn start_watching_files_with(
+        dir: tempfile::TempDir,
+        paths: Vec<PathBuf>,
+        settings: Settings,
+        context: &str,
+    ) -> Core {
+        Core::start_configured(dir, paths, settings, context, true).await
+    }
+
     async fn start_configured(
         dir: tempfile::TempDir,
         paths: Vec<PathBuf>,

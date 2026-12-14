@@ -493,6 +493,55 @@ async fn a_protected_cluster_disables_shell_until_unlocked(cx: &mut TestAppConte
     assert_eq!(disabled(cx, &t, "terminal-unlock"), None);
 }
 
+// The detail header puts Unlock… apart after Logs, Shell and Record, explains what Unlock… allows
+// and for how long, and exposes the disabled Shell button's reason both on hover and to assistive
+// tech.
+#[gpui_kit::test]
+async fn detail_header_sets_unlock_apart_and_labels_disabled_shell(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_with_settings(cx, dir.path(), PROTECT_LOCAL).await;
+    show_web(cx, &t).await;
+    draw(cx, &t);
+
+    // Header button order: read actions (Logs, Shell, Record), then Unlock… apart from them, then
+    // refresh and close.
+    let lefts: Vec<_> = [
+        "detail-logs",
+        "detail-shell",
+        "detail-record",
+        "detail-unlock",
+        "detail-refresh",
+        "detail-close",
+    ]
+    .into_iter()
+    .map(|id| t.find(cx, id).expect(id).bounds().left())
+    .collect();
+    assert!(
+        lefts.windows(2).all(|pair| pair[0] < pair[1]),
+        "header button order: {lefts:?}"
+    );
+
+    // Disabled Shell carries its reason both in its tooltip (description) and accessibility label.
+    let why = "kind-alpha is protected (read-only in Flint) until you unlock it";
+    assert_eq!(t.description(cx, "detail-shell").as_deref(), Some(why));
+    assert_eq!(t.label(cx, "detail-shell"), Some(format!("Shell: {why}")));
+
+    // Unlock… tooltip says what it allows and for how long.
+    let tip = t.description(cx, "detail-unlock").expect("unlock tooltip");
+    assert!(tip.contains("kind-alpha"), "{tip}");
+    assert!(tip.contains("allow writes"), "{tip}");
+    assert!(tip.contains("until Flint quits"), "{tip}");
+
+    // Once unlocked, Unlock… disappears and Shell reverts to its plain label.
+    t.click(cx, "detail-unlock");
+    wait_for_dialog(cx, &t, true).await;
+    t.click(cx, "ok");
+    wait_for_protection(cx, &t, "kind-alpha", Protection::Unlocked).await;
+    draw(cx, &t);
+    assert!(t.find(cx, "detail-unlock").is_none());
+    assert_eq!(t.label(cx, "detail-shell").as_deref(), Some("Shell"));
+}
+
 // covers UP-55: trusting asks first, naming the server, and writes the trust to settings.toml,
 // pinned to the server; Stop Trusting protects the cluster again. A trust left at another
 // server counts as protected, and trusting again names both servers.

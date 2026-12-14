@@ -359,6 +359,8 @@ pub struct RowActions {
     /// Why nothing can open: the cluster is not connected, with core's summary of why
     /// (`ClusterError::summary`, already one short line).
     pub blocked: Option<String>,
+    /// Shared by Shell and writes only. Reads keep their own availability.
+    writes_paused: Option<String>,
     pub subject: Subject,
     pub logs: Availability,
     /// For pods only.
@@ -385,7 +387,7 @@ pub struct RowActions {
     /// The resource actions the row's kind has, in menu order, and whether each can run now.
     pub writes: Vec<WriteEntry>,
     /// The fleet actions a cluster set's row offers: the same action on every member.
-    pub fleet: Vec<FleetChoice>,
+    pub fleet: Vec<(FleetChoice, Availability)>,
     /// Forward Port, on a pod or service.
     pub forward: Option<Availability>,
     /// Forward Port is refused because the cluster is protected.
@@ -537,6 +539,41 @@ pub fn row_actions(ws: &Workspace, cx: &App) -> Option<RowActions> {
     row_actions_for(ws, &OpenedOn::now(ws, cx)?, cx)
 }
 
+/// Match the structural checks in fleet_view::available even while a running fleet
+/// operation takes precedence over them. Keep every applicable action's live refusal.
+fn fleet_entries(
+    in_set: bool,
+    kind: &KindId,
+    deletable: bool,
+    available: impl Fn(FleetChoice) -> Availability,
+) -> Vec<(FleetChoice, Availability)> {
+    if !in_set {
+        return Vec::new();
+    }
+    let actions = resource_actions::offered_for(
+        kind,
+        flint_core::action_kinds::scales_built_in(kind),
+        deletable,
+        None,
+        None,
+        None,
+    );
+    [
+        FleetChoice::Scale,
+        FleetChoice::RolloutRestart,
+        FleetChoice::ApplyYaml,
+        FleetChoice::Delete,
+    ]
+    .into_iter()
+    .filter(|choice| {
+        choice
+            .resource_action()
+            .is_none_or(|action| actions.contains(&action))
+    })
+    .map(|choice| (choice, available(choice)))
+    .collect()
+}
+
 fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowActions> {
     let detail = opened.detail.read(cx);
     let subject = detail.subject();
@@ -551,16 +588,6 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
             }
         })
         .collect();
-    // Offered only where one can run: a set's row of a kind that has the action.
-    let fleet: Vec<FleetChoice> = [
-        FleetChoice::Scale,
-        FleetChoice::RolloutRestart,
-        FleetChoice::ApplyYaml,
-        FleetChoice::Delete,
-    ]
-    .into_iter()
-    .filter(|choice| fleet_view::available(ws, *choice, cx).is_ok())
-    .collect();
     let object = detail.object();
     let compare = compare_entry(ws, compare_object(object), cx);
     let deletable = ws.kind_deletable(&object.cluster, &object.kind, cx);
@@ -578,6 +605,14 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
     {
         return None;
     }
+    let in_set = ws.set_members_to_act_on(cx).is_some_and(|members| {
+        members
+            .iter()
+            .any(|(member, _)| member.context() == object.cluster)
+    });
+    let fleet = fleet_entries(in_set, &object.kind, deletable, |choice| {
+        fleet_view::available(ws, choice, cx)
+    });
     let blocked = ws.sessions_blocked(&object.cluster, cx);
     // An action's own reason can quote a server's error (a pod list refused): one short line.
     let gate = |checked: Result<(), registry::ActionError>| match &blocked {
@@ -675,7 +710,8 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
     let copy_name = CopyRowName {
         name: object.name.clone(),
     };
-    Some(RowActions {
+    let mut actions = RowActions {
+        writes_paused: None,
         logs: gate(detail.log_plan::<OpenLogs>(None, false).map(drop)),
         previous: (subject == Subject::Pod)
             .then(|| gate(detail.log_plan::<OpenPreviousLogs>(None, true).map(drop))),
@@ -710,7 +746,42 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
         subject,
         writes,
         fleet,
-    })
+    };
+    if actions.blocked.is_none()
+        && let Some(why) = ws.writes_paused_why(&object.cluster, cx)
+    {
+        actions.pause_writes(why);
+    }
+    Some(actions)
+}
+
+impl RowActions {
+    fn pause_writes(&mut self, why: String) {
+        self.unlock = None;
+        self.shell_picker = false;
+        if has_sessions(self.subject) || self.forward.is_some() || !self.writes.is_empty() {
+            // Keep more specific refusals (a deleted pod or an operation in progress).
+            let why = first_line(&why, MAX_REASON);
+            if self.shell.is_ok() || self.shell_protected {
+                self.shell = Err(why.clone());
+                self.shell_protected = false;
+            }
+            if matches!(self.forward, Some(Ok(()))) || self.forward_protected {
+                self.forward = Some(Err(why.clone()));
+                self.forward_protected = false;
+            }
+            self.writes_paused = Some(why);
+        }
+    }
+
+    fn says_reason(&self, can: &Availability, protected_once: bool) -> bool {
+        self.blocked.is_none()
+            && !(protected_once && says_protected(can))
+            && !self
+                .writes_paused
+                .as_ref()
+                .is_some_and(|why| can.as_ref().err() == Some(why))
+    }
 }
 
 /// An entry's availability `can` as the menu draws it: refused because the cluster is protected
@@ -881,7 +952,7 @@ fn fill(
     };
     record_shown(&a, cx);
     let mut menu = fit_menu(menu, window);
-    if let Some(why) = &a.blocked {
+    if let Some(why) = a.blocked.as_ref().or(a.writes_paused.as_ref()) {
         menu = say(menu, why).separator();
     }
     // The cluster's reason is said once, above.
@@ -922,7 +993,7 @@ fn fill(
         );
     }
     if let Some(can) = forward_in_menu(&a) {
-        let says = says_why && !(once && says_protected(&can));
+        let says = a.says_reason(&can, once);
         menu = entry(
             menu,
             registry::label::<ForwardPort>().into(),
@@ -961,7 +1032,7 @@ fn fill(
         for write in &a.writes {
             let can = write_in_menu(&a, write);
             // The protected note is said once, above Unlock.
-            let says = says_why && !(once && says_protected(&can));
+            let says = a.says_reason(&can, once);
             menu = entry(
                 menu,
                 write.action.label().into(),
@@ -974,13 +1045,13 @@ fn fill(
     }
     if !a.fleet.is_empty() {
         menu = menu.separator();
-        for choice in &a.fleet {
+        for (choice, can) in &a.fleet {
             menu = entry(
                 menu,
                 choice.label().into(),
                 choice.boxed(),
-                &Ok(()),
-                says_why,
+                can,
+                true,
                 &workspace,
             );
         }
@@ -1095,7 +1166,7 @@ fn session_entries(
     }
     let label = shell_entry_label_within(a, pod_name_chars(SHELL_POD_NAME, window));
     let shell_shown = shell_in_menu(a);
-    let says_shell = says_why && !(once && says_protected(&shell_shown));
+    let says_shell = a.says_reason(&shell_shown, once);
     match a.shell_pod.clone() {
         // The pod picker, then the containers of a pod that has several.
         Some(_) if pod_picker(a).is_some() => {
@@ -1505,8 +1576,8 @@ fn listed(a: &RowActions) -> Vec<Listed> {
             &write_in_menu(a, write),
         ));
     }
-    for choice in &a.fleet {
-        entries.push(entry(choice.label().to_owned(), &Ok(())));
+    for (choice, can) in &a.fleet {
+        entries.push(entry(choice.label().to_owned(), can));
     }
     if let Some(unlock) = &a.unlock {
         entries.push(entry(unlock_label(&unlock.name), &Ok(())));
@@ -1542,7 +1613,10 @@ pub fn menu_state(a: &RowActions) -> (Option<String>, Vec<MenuEntryState>) {
                 .collect(),
         })
         .collect();
-    (a.blocked.clone(), entries)
+    (
+        a.blocked.clone().or_else(|| a.writes_paused.clone()),
+        entries,
+    )
 }
 
 #[cfg(test)]
@@ -1579,6 +1653,7 @@ pub(in crate::ui) mod tests {
     fn pod_actions() -> RowActions {
         RowActions {
             blocked: None,
+            writes_paused: None,
             subject: Subject::Pod,
             logs: Ok(()),
             previous: Some(Err("No container has restarted.".into())),
@@ -1599,6 +1674,119 @@ pub(in crate::ui) mod tests {
             cron_logs: None,
             copy_name: super::CopyRowName { name: "app".into() },
         }
+    }
+
+    #[test]
+    fn paused_writes_share_one_reason_and_offer_no_unlock() {
+        let why = "writes and new shells are paused";
+        let mut a = RowActions {
+            subject: Subject::Workload(WorkloadKind::Deployment),
+            previous: None,
+            shell_picker: true,
+            writes: [super::ResourceAction::Scale, super::ResourceAction::Delete]
+                .into_iter()
+                .map(|action| WriteEntry {
+                    action,
+                    can: Err(why.into()),
+                    protected: false,
+                })
+                .collect(),
+            unlock: Some(UnlockEntry {
+                cluster: "alpha".into(),
+                name: "alpha".into(),
+                tip: "alpha".into(),
+            }),
+            ..pod_actions()
+        };
+        a.pause_writes(why.into());
+        let (header, entries) = menu_state(&a);
+        assert_eq!(header.as_deref(), Some(why));
+        assert!(a.unlock.is_none());
+        assert!(!a.shell_picker);
+        assert!(a.logs.is_ok());
+        assert_eq!(a.shell, Err(why.into()));
+        assert!(!a.says_reason(&a.shell, false));
+        assert!(a.writes.iter().all(|w| !a.says_reason(&w.can, false)));
+        assert!(a.says_reason(&Err("another operation is running".into()), false));
+        assert_eq!(entries.iter().filter(|e| !e.enabled).count(), 3);
+    }
+
+    #[test]
+    fn paused_forward_replaces_protection_on_pods_and_non_deletable_services() {
+        let why = "kubeconfig is unreadable";
+        for subject in [Subject::Pod, Subject::Other] {
+            let mut a = RowActions {
+                subject,
+                forward: Some(Err("alpha is protected (read-only in Flint)".into())),
+                forward_protected: true,
+                unlock: Some(UnlockEntry {
+                    cluster: "alpha".into(),
+                    name: "alpha".into(),
+                    tip: "alpha".into(),
+                }),
+                ..pod_actions()
+            };
+            a.pause_writes(why.into());
+            let (header, entries) = menu_state(&a);
+            assert_eq!(header.as_deref(), Some(why));
+            assert!(a.unlock.is_none());
+            assert!(!a.forward_protected);
+            let forward = entries.iter().find(|e| e.label == "Forward Port").unwrap();
+            assert!(!forward.enabled);
+            assert_eq!(forward.reason.as_deref(), Some(why));
+            assert!(!a.says_reason(&forward_in_menu(&a).unwrap(), protected_once(&a)));
+        }
+    }
+
+    #[test]
+    fn paused_forward_disables_open_ports_and_keeps_specific_refusals() {
+        let why = "kubeconfig is unreadable";
+        let busy = "another operation is running";
+        for (can, reason) in [(Ok(()), why), (Err(busy.into()), busy)] {
+            let mut a = RowActions {
+                forward: Some(can),
+                ..pod_actions()
+            };
+            a.pause_writes(why.into());
+            let shown = forward_in_menu(&a).unwrap();
+            assert_eq!(shown, Err(reason.into()));
+            assert_eq!(a.says_reason(&shown, protected_once(&a)), reason != why);
+        }
+    }
+
+    #[test]
+    fn fleet_refusals_keep_only_the_sets_applicable_actions_visible() {
+        use super::{FleetChoice, KindId, fleet_entries};
+
+        let deployment = KindId::new("apps", "deployments");
+        let busy = "a fleet run is still going in this window";
+        let refused = |_| Err(busy.to_owned());
+        assert!(fleet_entries(false, &deployment, true, refused).is_empty());
+        let a = RowActions {
+            fleet: fleet_entries(true, &deployment, true, refused),
+            ..pod_actions()
+        };
+        assert_eq!(a.fleet.len(), 4);
+        let (_, entries) = menu_state(&a);
+        for (choice, _) in &a.fleet {
+            let item = entries.iter().find(|e| e.label == choice.label()).unwrap();
+            assert!(!item.enabled);
+            assert_eq!(item.reason.as_deref(), Some(busy));
+        }
+        let secret = KindId::new("", "secrets");
+        assert_eq!(
+            fleet_entries(true, &secret, true, |choice| match choice {
+                FleetChoice::ApplyYaml => Err("Secret values are hidden".into()),
+                _ => Ok(()),
+            }),
+            vec![
+                (
+                    FleetChoice::ApplyYaml,
+                    Err("Secret values are hidden".into())
+                ),
+                (FleetChoice::Delete, Ok(())),
+            ]
+        );
     }
 
     // covers UP-54: on a protected cluster Forward Port shows the short note beside Unlock.

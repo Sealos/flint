@@ -35,7 +35,7 @@ pub(super) enum UsagePanel {
 pub(super) struct UsageRing {
     pub label: &'static str,
     pub spec: Option<RingSpec>,
-    /// What the middle of the ring says: the share of the limit, request or allocatable. Without
+    /// The number and caption of the ring: the share of the limit, request or allocatable. Without
     /// a ring, the amount in use, or `unknown`.
     pub center: String,
     /// The exact amounts and shares, one per line.
@@ -222,10 +222,21 @@ fn unknown_rings() -> UsagePanel {
     }
 }
 
+/// Keep small, nonzero readings distinct from zero in both the ring and its lines.
+fn percent_text(used: u64, percent: u32) -> String {
+    if used > 0 && percent == 0 {
+        "<1%".to_owned()
+    } else {
+        format!("{percent}%")
+    }
+}
+
 /// `50% of 250m request`, or what stands in for it.
 fn against(used: u64, amount: Option<u64>, text: &dyn Fn(u64) -> String, what: &str) -> String {
     match (share(used, amount), amount) {
-        (Share::Percent(percent), Some(amount)) => format!("{percent}% of {} {what}", text(amount)),
+        (Share::Percent(percent), Some(amount)) => {
+            format!("{} of {} {what}", percent_text(used, percent), text(amount))
+        }
         (Share::ZeroBudget, _) => format!("{what} is zero"),
         _ => format!("no {what}"),
     }
@@ -256,12 +267,19 @@ impl Measure<'_> {
     /// (`end_word` names it).
     fn ring(&self, request: Option<u64>, end: Option<u64>, end_word: &str) -> UsageRing {
         let spec = RingSpec::of(self.used, request, end, self.metric, self.thresholds);
-        let circle = end
-            .filter(|&end| end > 0)
-            .or(request.filter(|&request| request > 0));
-        let center = match (spec, share(self.used, circle)) {
-            (Some(_), Share::Percent(percent)) => format!("{percent}%"),
-            _ => (self.text)(self.used),
+        let end = end.filter(|&value| value > 0);
+        let (circle, caption) = match end {
+            Some(end) => (Some(end), end_word),
+            _ => (request, "request (no limit)"),
+        };
+        let (spec, center) = match share(self.used, circle) {
+            // With no limit and no use, show the amount instead of a zero ring.
+            Share::Percent(0) if self.used == 0 && end.is_none() => (None, (self.text)(self.used)),
+            Share::Percent(percent) => (
+                spec,
+                format!("{} of {caption}", percent_text(self.used, percent)),
+            ),
+            _ => (None, (self.text)(self.used)),
         };
         let mut lines = vec![format!("{} used", (self.text)(self.used))];
         match request {
@@ -458,12 +476,12 @@ mod tests {
         let detail = pod_detail(pod_source(&["app"], usage(100, 200)));
         let (cpu, memory) = rings(detail.panel(Some("ns"), "web"));
         // No CPU limit: the request ends the circle.
-        assert_eq!(cpu.center, "50%");
+        assert_eq!(cpu.center, "50% of request (no limit)");
         assert_eq!(cpu.lines, ["100m used", "50% of 200m request", "no limit"]);
         let spec = cpu.spec.unwrap();
         assert_eq!((spec.fill, spec.tick, spec.tone), (0.5, None, Tone::Normal));
         // Memory limit 400Mi, request 100Mi: the circle is the limit, the tick the request.
-        assert_eq!(memory.center, "50%");
+        assert_eq!(memory.center, "50% of limit");
         assert_eq!(
             memory.lines,
             [
@@ -479,12 +497,64 @@ mod tests {
         );
     }
 
+    #[gpui_kit::test]
+    fn ring_names_include_the_metric_and_the_visible_comparison(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::accesskit::{Node, Role};
+        use gpui_kit::component::ActiveTheme as _;
+        use gpui_kit::{Element as _, IntoElement as _};
+
+        use super::super::ring::usage_ring;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let thresholds = Thresholds::default();
+            let (cpu, memory) = measures(usage(100, 200), &thresholds);
+            for (ring, name) in [
+                (
+                    memory.ring(Some(250 * MIB), Some(400 * MIB), "limit"),
+                    "Memory 50% of limit",
+                ),
+                (
+                    cpu.ring(Some(200_000_000), None, "limit"),
+                    "CPU 50% of request (no limit)",
+                ),
+                (
+                    cpu.ring(Some(200_000_000), Some(400_000_000), "allocatable"),
+                    "CPU 25% of allocatable",
+                ),
+            ] {
+                let element = usage_ring(ring.label, ring.spec.unwrap(), ring.center, cx.theme())
+                    .into_element();
+                let mut node = Node::new(element.a11y_role().unwrap());
+                element.write_a11y_info(&mut node);
+                assert_eq!(node.role(), Role::Image);
+                assert_eq!(node.label(), Some(name));
+            }
+        });
+    }
+
+    #[test]
+    fn a_missing_or_zero_limit_never_produces_a_zero_percent_ring() {
+        let thresholds = Thresholds::default();
+        let (_, memory) = measures(usage(0, 1), &thresholds);
+        let tiny = memory.ring(Some(512 * MIB), Some(0), "limit");
+        assert_eq!(tiny.center, "<1% of request (no limit)");
+        assert!(tiny.spec.is_some());
+        assert_eq!(tiny.lines[1], "<1% of 512 MiB request");
+
+        let (_, memory) = measures(usage(0, 0), &thresholds);
+        let idle = memory.ring(Some(512 * MIB), None, "limit");
+        assert!(idle.spec.is_none());
+        assert_eq!(idle.center, memory_text_of(0));
+        assert_eq!(idle.lines.last().unwrap(), "no limit");
+    }
+
     #[test]
     fn use_past_the_request_with_no_limit_is_red() {
         let detail = pod_detail(pod_source(&["app"], usage(300, 200)));
         let (cpu, _) = rings(detail.panel(Some("ns"), "web"));
         assert_eq!(cpu.spec.unwrap().tone, Tone::Over);
-        assert_eq!(cpu.center, "150%");
+        assert_eq!(cpu.center, "150% of request (no limit)");
     }
 
     #[test]
@@ -559,12 +629,12 @@ mod tests {
             &json!({"status": {"allocatable": {"cpu": "4", "memory": "1Gi"}}}),
         );
         let (cpu, memory) = rings(detail.panel(None, "n1"));
-        assert_eq!(cpu.center, "25%");
+        assert_eq!(cpu.center, "25% of allocatable");
         assert_eq!(
             cpu.lines,
             ["1.00 cores used", "25% of 4.00 cores allocatable"]
         );
-        assert_eq!(memory.center, "50%");
+        assert_eq!(memory.center, "50% of allocatable");
         assert_eq!(memory.lines, ["512 MiB used", "50% of 1.0 GiB allocatable"]);
         let (cpu, memory) = rings(detail.panel(None, "n2"));
         assert!(unknown_ring(&cpu) && unknown_ring(&memory));
@@ -769,7 +839,7 @@ mod tests {
         let detail = workload_detail(&[("u1", "a"), ("u2", "b")], "sts");
         let (cpu, memory) = rings(detail.panel(Some("ns"), "db"));
         // 20m used of a 400m limit, with 200m requested.
-        assert_eq!(cpu.center, "5%");
+        assert_eq!(cpu.center, "5% of limit");
         let spec = cpu.spec.unwrap();
         assert_eq!(
             (spec.fill, spec.tick, spec.tone),
@@ -780,7 +850,7 @@ mod tests {
             ["20m used", "10% of 200m request", "5% of 400m limit"]
         );
         // 40Mi used of a 200Mi limit.
-        assert_eq!(memory.center, "20%");
+        assert_eq!(memory.center, "20% of limit");
     }
 
     #[test]
