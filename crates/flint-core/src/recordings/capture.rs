@@ -53,6 +53,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a pod's uid still claims its events after the pod was last listed, so the events of
 /// a pod deleted between two checks are kept.
 const RECENT_POD: Duration = Duration::from_secs(10 * 60);
+/// How long a Stop waits to check the workload, for lines still waiting to be admitted.
+const STOP_CHECK: Duration = Duration::from_secs(2);
 /// Tries at ending the recording in the store before giving up.
 const STOP_TRIES: usize = 10;
 /// Most reads of each feed at a stop, for what it already has: a feed that always has more
@@ -216,8 +218,10 @@ pub(crate) async fn run(
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     }
     let mut selector_known = false;
-    // When the workload could last not be read for a new pod's lines.
-    let mut unread_at: Option<tokio::time::Instant> = None;
+    // When the workload may be read again to admit a new pod's lines.
+    let mut retry = Retry::default();
+    // Ended by Stop, not because the recording can never go on.
+    let mut stopped = false;
     if capture.bound_workload() {
         for log in &mut logs {
             log.streams.bind();
@@ -230,14 +234,20 @@ pub(crate) async fn run(
         // Stop and the timers come before the logs, so a busy feed never holds a check back.
         tokio::select! {
             biased;
-            () = &mut stop => break,
+            () = &mut stop => {
+                stopped = true;
+                break;
+            }
             _ = check.tick() => {
                 let known = Known::of(&logs);
                 // What this check finds is remembered as recorded only once the store has it.
                 let mut next = seen.clone();
                 let sampled = tokio::select! {
                     biased;
-                    () = &mut stop => break,
+                    () = &mut stop => {
+                        stopped = true;
+                        break;
+                    }
                     sampled = tokio::time::timeout(
                         READ_TIMEOUT,
                         capture.sample(known, &mut next),
@@ -251,6 +261,9 @@ pub(crate) async fn run(
                     // recording's, and it is read again next time.
                     Ok(Ok(None)) => tracing::debug!("a recording's check was skipped"),
                     Ok(Ok(Some(batch))) => {
+                        // The workload was found unchanged: every pod seen before is its.
+                        admit(&mut logs, &mut held);
+                        retry = Retry::default();
                         capture.resume(&mut gap).await;
                         // Nothing goes while paused: the store refuses it, and the next check
                         // after the resume reads it again.
@@ -269,32 +282,7 @@ pub(crate) async fn run(
                 capture.submit(Batch { lines: held.take(), ..Batch::default() });
             }
             () = ready(&mut logs), if logs.iter().any(|l| !l.ended) => {
-                let mut done = false;
                 for log in &mut logs {
-                    // A new pod's lines are kept only once the workload is found unchanged
-                    // after it was listed: a replacement under the name could match its
-                    // selector. Until then they are dropped.
-                    if let Some(pods) = log.tap.pods().cloned()
-                        && log.streams.unadmitted(&pods)
-                        && unread_at.is_none_or(|at| at.elapsed() >= FLUSH_EVERY)
-                    {
-                        let bound = tokio::select! {
-                            biased;
-                            () = &mut stop => None,
-                            bound = capture.still_bound() => Some(bound),
-                        };
-                        match bound {
-                            None | Some(Some(false)) => {
-                                done = true;
-                                break;
-                            }
-                            Some(Some(true)) => {
-                                unread_at = None;
-                                log.streams.admit(&pods);
-                            }
-                            Some(None) => unread_at = Some(tokio::time::Instant::now()),
-                        }
-                    }
                     // In steps, so what is held never passes its cap: taking a whole buffer at
                     // once could hold several times that.
                     loop {
@@ -339,14 +327,39 @@ pub(crate) async fn run(
                         capture.submit(Batch { events, ..Batch::default() });
                     }
                 }
-                if done {
-                    break;
+                // A new pod's lines are kept only once the workload is found unchanged after
+                // they were seen: a replacement under the name could match its selector. Until
+                // then they are held.
+                if waiting(&logs) && retry.due() {
+                    let bound = tokio::select! {
+                        biased;
+                        () = &mut stop => {
+                            stopped = true;
+                            break;
+                        }
+                        bound = capture.still_bound() => bound,
+                    };
+                    match bound {
+                        Some(true) => {
+                            admit(&mut logs, &mut held);
+                            retry = Retry::default();
+                        }
+                        Some(false) => break,
+                        None => retry.failed(),
+                    }
                 }
             }
         }
     }
-    // What the feeds already read goes too, not only what was taken from them.
+    // What the feeds already read goes too, not only what was taken from them: on a Stop, what
+    // waits is kept if the workload is still the one recorded.
     drain(&mut logs, &mut held);
+    if stopped && waiting(&logs) {
+        let bound = tokio::time::timeout(STOP_CHECK, capture.still_bound()).await;
+        if let Ok(Some(true)) = bound {
+            admit(&mut logs, &mut held);
+        }
+    }
     if gap.is_none() {
         capture.submit(Batch {
             lines: held.take(),
@@ -357,6 +370,50 @@ pub(crate) async fn run(
         held.lose();
     }
     capture.end().await
+}
+
+/// Whether a stream of `logs` waits for a check to admit it.
+fn waiting(logs: &[Logs]) -> bool {
+    logs.iter()
+        .any(|log| log.streams.unadmitted(log.tap.pods().map(|pods| &**pods)))
+}
+
+/// Admits every stream `logs` have seen, their held lines into `held`.
+fn admit(logs: &mut [Logs], held: &mut Held) {
+    for log in logs {
+        let pods = log.tap.pods().cloned();
+        log.streams.admit(pods.as_deref(), &mut held.rows);
+    }
+    held.weigh();
+}
+
+/// When the workload may be read again to admit a new pod's lines: after a read that failed,
+/// later each time, up to a check's interval.
+struct Retry {
+    failed_at: Option<tokio::time::Instant>,
+    wait: Duration,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Retry {
+            failed_at: None,
+            wait: FLUSH_EVERY,
+        }
+    }
+}
+
+impl Retry {
+    fn due(&self) -> bool {
+        self.failed_at.is_none_or(|at| at.elapsed() >= self.wait)
+    }
+
+    fn failed(&mut self) {
+        if self.failed_at.is_some() {
+            self.wait = (self.wait * 2).min(SAMPLE_EVERY);
+        }
+        self.failed_at = Some(tokio::time::Instant::now());
+    }
 }
 
 /// Takes what `logs` have read, and what their feeds have ready, into `held`, without waiting for
@@ -833,10 +890,50 @@ pub(super) struct Streams {
     runs: HashMap<usize, (Arc<LineSource>, LogSource)>,
     /// What lines without a source (a single container's) are tagged as.
     untagged: Arc<LineSource>,
-    /// For a recording bound to a workload's uid, the streams whose lines it keeps: those of
-    /// pods listed while the workload still had that uid, by the address of their
+    /// For a recording bound to a workload's uid, the streams whose lines it keeps: those seen
+    /// before a check found the workload still had that uid, by the address of their
     /// [`LineSource`], held so the address is not reused. `None` keeps every stream's lines.
     admitted: Option<HashMap<usize, Arc<LineSource>>>,
+    /// Lines of streams not admitted yet, held until a check admits them, by the same key. A
+    /// stream whose pod is gone before any check stays here until one does.
+    parked: HashMap<usize, Parked>,
+    /// Lines and bytes parked in all, at most [`PARKED_LINES`] and [`PARKED_BYTES`].
+    parked_lines: usize,
+    parked_bytes: usize,
+}
+
+/// Most lines, and bytes of them, held for streams not admitted yet. Past either, a stream's
+/// further lines are lost, and with them the rest of its run.
+const PARKED_LINES: usize = 5_000;
+const PARKED_BYTES: usize = 2 * 1024 * 1024;
+
+/// A stream's lines held until it is admitted.
+struct Parked {
+    tag: Arc<LineSource>,
+    lines: Vec<ParkedLine>,
+    /// A line was dropped at the cap: from there on the stream stores nothing.
+    lost: bool,
+    /// Lines were missed after the last one parked: what follows is after a loss.
+    loss_pending: bool,
+}
+
+impl Parked {
+    fn new(tag: &Arc<LineSource>) -> Self {
+        Parked {
+            tag: tag.clone(),
+            lines: Vec::new(),
+            lost: false,
+            loss_pending: false,
+        }
+    }
+}
+
+struct ParkedLine {
+    at_ms: i64,
+    text: String,
+    truncated: bool,
+    /// Lines may be missing before this one.
+    after_loss: bool,
 }
 
 impl Streams {
@@ -846,30 +943,72 @@ impl Streams {
             runs: HashMap::new(),
             untagged: Arc::new(untagged),
             admitted: None,
+            parked: HashMap::new(),
+            parked_lines: 0,
+            parked_bytes: 0,
         }
     }
 
-    /// Keeps only the lines of streams [`Self::admit`] admits from now on.
+    /// Keeps only the lines of streams [`Self::admit`] admits from now on; the others' wait.
     pub(super) fn bind(&mut self) {
         self.admitted.get_or_insert_with(HashMap::new);
     }
 
-    /// Whether `pods` lists a stream not admitted yet.
-    pub(super) fn unadmitted(&self, pods: &PodSetStatus) -> bool {
+    /// Whether a stream waits to be admitted: lines are parked for it, or `pods` lists it.
+    pub(super) fn unadmitted(&self, pods: Option<&PodSetStatus>) -> bool {
         self.admitted.as_ref().is_some_and(|admitted| {
-            pods.streams
-                .iter()
-                .any(|s| !admitted.contains_key(&(Arc::as_ptr(&s.source) as usize)))
+            !self.parked.is_empty()
+                || pods.is_some_and(|pods| {
+                    pods.streams
+                        .iter()
+                        .any(|s| !admitted.contains_key(&(Arc::as_ptr(&s.source) as usize)))
+                })
         })
     }
 
-    /// Admits every stream `pods` lists: the workload was found unchanged after they were.
-    pub(super) fn admit(&mut self, pods: &PodSetStatus) {
-        if let Some(admitted) = &mut self.admitted {
-            for stream in &pods.streams {
-                admitted.insert(Arc::as_ptr(&stream.source) as usize, stream.source.clone());
+    /// Admits every stream seen so far, listed in `pods` or with lines parked: the workload was
+    /// found unchanged after they were seen. Their parked lines become rows in `out`, in order.
+    pub(super) fn admit(&mut self, pods: Option<&PodSetStatus>, out: &mut Vec<LogRow>) {
+        let Some(admitted) = &mut self.admitted else {
+            return;
+        };
+        for stream in pods.iter().flat_map(|p| p.streams.iter()) {
+            admitted.insert(Arc::as_ptr(&stream.source) as usize, stream.source.clone());
+        }
+        let parked = std::mem::take(&mut self.parked);
+        (self.parked_lines, self.parked_bytes) = (0, 0);
+        for (key, parked) in parked {
+            if let Some(admitted) = &mut self.admitted {
+                admitted.insert(key, parked.tag.clone());
+            }
+            let run = self.run(&parked.tag);
+            for line in parked.lines {
+                if line.after_loss {
+                    run.lose_next();
+                }
+                out.push(run.row(line.at_ms, line.text, line.truncated));
+            }
+            if parked.lost || parked.loss_pending {
+                run.lose_next();
             }
         }
+    }
+
+    /// Holds `line` of a stream not admitted yet, within the caps.
+    fn park(&mut self, tag: &Arc<LineSource>, line: ParkedLine) {
+        let key = Arc::as_ptr(tag) as usize;
+        let size = line.text.len() + ROW_BYTES;
+        let full = self.parked_lines >= PARKED_LINES || self.parked_bytes + size > PARKED_BYTES;
+        let parked = self.parked.entry(key).or_insert_with(|| Parked::new(tag));
+        if full || parked.lost {
+            parked.lost = true;
+            return;
+        }
+        let mut line = line;
+        line.after_loss |= std::mem::take(&mut parked.loss_pending);
+        parked.lines.push(line);
+        self.parked_lines += 1;
+        self.parked_bytes += size;
     }
 
     fn run(&mut self, tag: &Arc<LineSource>) -> &LogSource {
@@ -899,6 +1038,9 @@ impl Streams {
             for (_, run) in self.runs.values() {
                 run.lose_next();
             }
+            for parked in self.parked.values_mut() {
+                parked.loss_pending = true;
+            }
             self.next = lines.first_id();
         }
         let (mut taken, mut rows, mut bytes) = (0, 0, 0);
@@ -911,8 +1053,22 @@ impl Streams {
             taken += 1;
             let tag = line.source.clone().unwrap_or_else(|| self.untagged.clone());
             if !self.admits(&tag) {
-                // A stream of a pod that may be another workload's: its lines are not kept.
-                self.run(&tag).lose_next();
+                // A stream of a pod that may be another workload's: held until a check says.
+                let notice = line.timestamp.is_none() && &*line.text == RESUME_GAP_NOTICE;
+                if notice {
+                    self.park_loss(&tag);
+                } else {
+                    let at_ms = line.timestamp.map_or(now_ms, |t| t.as_millisecond());
+                    self.park(
+                        &tag,
+                        ParkedLine {
+                            at_ms,
+                            text: line.text.to_string(),
+                            truncated: line.truncated,
+                            after_loss: line.after_gap,
+                        },
+                    );
+                }
                 continue;
             }
             let run = self.run(&tag);
@@ -930,6 +1086,16 @@ impl Streams {
         }
         self.next = self.next.max(lines.end_id());
         taken
+    }
+
+    /// Lines of a stream not admitted yet were missed: what follows is after a loss.
+    fn park_loss(&mut self, tag: &Arc<LineSource>) {
+        let key = Arc::as_ptr(tag) as usize;
+        // The next parked line, or the run once admitted, starts after the loss.
+        self.parked
+            .entry(key)
+            .or_insert_with(|| Parked::new(tag))
+            .loss_pending = true;
     }
 
     fn admits(&self, tag: &Arc<LineSource>) -> bool {

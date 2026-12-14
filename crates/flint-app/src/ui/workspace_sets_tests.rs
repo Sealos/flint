@@ -36,6 +36,7 @@ use crate::ui::support_tests::{
     open_workspace_with, standard_sections,
 };
 use crate::ui::view_state::Focus;
+use crate::ui::workspace::recording::RecordButton;
 
 pub(super) fn pods_of(cluster: &str, rows: &[(&str, &str, i64)]) -> Arc<KindSnapshot> {
     let mut snapshot = (*objects(flint_core::KindId::pods(), rows, SyncState::Synced, 1)).clone();
@@ -586,6 +587,15 @@ async fn a_rows_record_is_refused_after_another_user_on_the_same_server(cx: &mut
         checked.map_err(|e| crate::ui::detail::reason(&e))
     );
     assert_ne!(record.fingerprint, 0, "bound to the whole definition");
+    let shown = t.workspace.update(cx, |ws, cx| {
+        ws.pretend_detail_recorded(cx);
+        ws.record_button(cx)
+    });
+    assert_eq!(
+        shown,
+        Some(RecordButton::Stop),
+        "the pane offers Stop while it records"
+    );
     assert!(!record.uid.is_empty(), "bound to the object's uid");
     let no_uid = crate::ui::registry::RecordObject {
         uid: String::new(),
@@ -640,6 +650,12 @@ async fn a_rows_record_is_refused_after_another_user_on_the_same_server(cx: &mut
         "the fingerprint the row was read on"
     );
     assert_eq!(admitted, Some(before), "the member's, as admitted");
+    let shown = t.workspace.read_with(cx, |ws, cx| ws.record_button(cx));
+    assert_eq!(
+        shown,
+        Some(RecordButton::Record),
+        "a pane read before the change stops nothing"
+    );
     let why = why.expect_err("refused");
     assert!(why.contains("has changed"), "{why}");
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 0, "reads only");

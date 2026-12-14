@@ -361,8 +361,51 @@ impl Workspace {
     }
 
     /// What the detail pane's recording button offers for its object, if it can be recorded.
+    /// A pane read before its cluster was given another user or credential stops nothing:
+    /// it offers Record, which is refused.
     pub(in crate::ui) fn record_button(&self, cx: &App) -> Option<RecordButton> {
-        Some(self.record_state(&self.detail_recorded_at(cx)?))
+        let state = self.record_state(&self.detail_recorded_at(cx)?);
+        Some(match state {
+            RecordButton::Stop if !self.detail_read_current(cx) => RecordButton::Record,
+            state => state,
+        })
+    }
+
+    /// Says the detail pane's object is being recorded, as a running recording read now would.
+    #[cfg(test)]
+    pub(in crate::ui) fn pretend_detail_recorded(&mut self, cx: &App) {
+        let Some(at) = self.detail_recorded_at(cx) else {
+            return;
+        };
+        self.recording_actions.running = vec![RecordingSummary {
+            id: RecordingId(1),
+            cluster: 1,
+            context: at.cluster,
+            namespace: at.namespace,
+            target: at.target,
+            started_ms: 0,
+            ended_ms: None,
+            starred: false,
+            paused: false,
+            bytes: 0,
+            server: Some(at.server),
+            abandoned: false,
+        }];
+    }
+
+    /// Whether the detail pane's object was read on the connection its cluster is on now: the
+    /// same server and confirmed definition, and the same whole definition.
+    fn detail_read_current(&self, cx: &App) -> bool {
+        self.selected_record(cx).is_some_and(|record| {
+            let summary = self.cluster_summary(&record.cluster, cx);
+            record.definition != 0
+                && record.fingerprint != 0
+                && summary.is_some_and(|summary| {
+                    summary.info.server.as_deref() == Some(record.server.as_str())
+                        && summary.definition == record.definition
+                        && summary.fingerprint == Some(record.fingerprint)
+                })
+        })
     }
 
     /// The recording Stop Recording ends: the one selected on the Recordings screen while it is
@@ -375,7 +418,7 @@ impl Workspace {
                 .filter(|summary| summary.running())
                 .map(|summary| summary.id);
         }
-        if !self.detail_visible(cx) {
+        if !self.detail_visible(cx) || !self.detail_read_current(cx) {
             return None;
         }
         self.running_recording(&self.detail_recorded_at(cx)?)

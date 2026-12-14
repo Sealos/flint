@@ -192,7 +192,8 @@ pub enum Query {
         to_ms: i64,
         slot_ms: i64,
     },
-    /// The first and last time anything of the recording was stored.
+    /// The first and last time anything of the recording was stored, a pause's ends included:
+    /// what an interrupted recording's timeline spans.
     Bounds { id: RecordingId },
 }
 
@@ -341,7 +342,10 @@ fn bounds(conn: &Connection, id: RecordingId) -> Result<Option<(i64, i64)>, Reco
             "SELECT MIN(at_ms), MAX(at_ms) FROM (
                  SELECT at_ms FROM log_lines WHERE recording_id = ?1
                  UNION ALL SELECT at_ms FROM events WHERE recording_id = ?1
-                 UNION ALL SELECT at_ms FROM metric_samples WHERE recording_id = ?1)",
+                 UNION ALL SELECT at_ms FROM metric_samples WHERE recording_id = ?1
+                 UNION ALL SELECT from_ms FROM gaps WHERE recording_id = ?1
+                 UNION ALL SELECT to_ms FROM gaps
+                     WHERE recording_id = ?1 AND to_ms IS NOT NULL)",
         )?
         .query_row([id.0], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(match found {
@@ -721,6 +725,12 @@ mod tests {
         assert_eq!(
             store.query(Query::Bounds { id }).unwrap(),
             Answer::Bounds(Some((-500, 25)))
+        );
+        // A pause after the last row, as a recording interrupted while paused leaves it.
+        store.pause(id, GapReason::Disconnected, 40).unwrap();
+        assert_eq!(
+            store.query(Query::Bounds { id }).unwrap(),
+            Answer::Bounds(Some((-500, 40)))
         );
         assert_eq!(
             Answer::without_store(&Query::List).unwrap(),

@@ -168,42 +168,77 @@ fn streams_the_feed_dropped_are_forgotten() {
 }
 
 #[test]
-fn a_bound_recording_keeps_only_the_lines_of_admitted_pods() {
+fn a_bound_recording_holds_a_new_pods_lines_until_it_is_admitted() {
     let dir = tempfile::tempdir().unwrap();
     let (mut store, id) = open_store(dir.path());
-    let (ours, replacement) = (tag("web-1", "app"), tag("web-2", "app"));
+    let (ours, new, gone) = (
+        tag("web-1", "app"),
+        tag("web-2", "app"),
+        tag("job-1", "app"),
+    );
     let mut streams = Streams::new(LineSource::new("", ""));
     streams.bind();
-    streams.admit(&pods_streaming(&[&ours]));
-    let both = pods_streaming(&[&ours, &replacement]);
+    let mut rows = Vec::new();
+    streams.admit(Some(&pods_streaming(&[&ours])), &mut rows);
+    let both = pods_streaming(&[&ours, &new]);
     assert!(
-        streams.unadmitted(&both),
+        streams.unadmitted(Some(&both)),
         "a pod listed since is not admitted"
     );
     let mut buffer = LogBuffer::new(1000);
     buffer.push(line(&ours, "ours"));
-    buffer.push(line(&replacement, "theirs"));
-    let mut rows = Vec::new();
+    buffer.push(line(&new, "first"));
+    // A pod whose stream ended and went before any list named it.
+    buffer.push(line(&gone, "last words"));
 
     streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
+    assert!(streams.unadmitted(None), "lines wait");
+    let lines = stored(&mut store, id, std::mem::take(&mut rows));
+    assert_eq!(
+        lines,
+        ["web-1/app ours"],
+        "only the admitted pod's line so far"
+    );
 
-    let lines = stored(&mut store, id, rows);
-    assert_eq!(lines, ["web-1/app ours"], "only the admitted pod's line");
-
-    // Admitted only later (its workload could not be read when it was listed): lines were
-    // dropped, so, as after any loss, its stream stores no text until it restarts.
-    streams.admit(&both);
-    assert!(!streams.unadmitted(&both));
-    buffer.push(line(&replacement, "later"));
-    let mut rows = Vec::new();
+    // A check finds the workload unchanged: every stream seen before is admitted, and what
+    // waited is stored in order, before what follows.
+    streams.admit(Some(&both), &mut rows);
+    assert!(!streams.unadmitted(Some(&both)));
+    buffer.push(line(&new, "second"));
     streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
     let lines = stored(&mut store, id, rows);
-    assert!(!lines.iter().any(|l| l.contains("later")), "{lines:?}");
+    for wanted in [
+        "web-2/app first",
+        "web-2/app second",
+        "job-1/app last words",
+    ] {
+        assert!(has(&lines, wanted), "{wanted}: {lines:?}");
+    }
+}
+
+#[test]
+fn what_waits_to_be_admitted_stays_within_its_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, id) = open_store(dir.path());
+    let new = tag("web-2", "app");
+    let mut streams = Streams::new(LineSource::new("", ""));
+    streams.bind();
+    let mut buffer = LogBuffer::new(PARKED_LINES + 10);
+    for n in 0..PARKED_LINES + 5 {
+        buffer.push(line(&new, &format!("l{n}")));
+    }
+    let mut rows = Vec::new();
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
+    assert!(rows.is_empty());
+
+    streams.admit(None, &mut rows);
+    assert_eq!(rows.len(), PARKED_LINES, "no more than the cap waits");
+    let lines = stored(&mut store, id, rows);
+    assert!(has(&lines, "web-2/app l0"), "the first lines are kept");
     assert!(
-        lines
+        !lines
             .iter()
-            .any(|l| l.starts_with("web-2/app") && l.contains("not recorded")),
-        "{lines:?}"
+            .any(|l| l.contains(&format!("l{PARKED_LINES}")))
     );
 }
 
