@@ -53,6 +53,7 @@ pub mod paging;
 mod pod_requests;
 pub mod port_forward;
 pub mod problem_list;
+pub mod problem_objects;
 pub mod problems;
 pub mod protection;
 pub mod read;

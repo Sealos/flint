@@ -4,7 +4,7 @@ use k8s_openapi::api::core::v1::Pod;
 use serde_json::json;
 
 use super::*;
-use crate::problems::{Classifier, WORKLOAD_HOLD_DOWN};
+use crate::problems::{Classifier, ProblemSubject, WORKLOAD_HOLD_DOWN, WorkloadKind};
 use crate::thresholds::ThresholdOverrides;
 
 const NOW: &str = "2026-06-01T12:00:00Z";

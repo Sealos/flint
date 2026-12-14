@@ -765,6 +765,7 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
         settling: Vec::new(),
         checked: Arc::default(),
         grouped_external_secrets: Arc::default(),
+        objects: Arc::default(),
         counts: ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), at),
         metrics: Default::default(),
         capacity: None,
