@@ -63,7 +63,7 @@ fn snapshot_judging(
     kinds[WatchedKind::Pods as usize].1 = pods;
     let mut checked = CheckedObjects::default();
     checked.record_uids(WatchedKind::Pods, judged);
-    TelemetrySnapshot {
+    let mut snapshot = TelemetrySnapshot {
         cluster: "fixture".into(),
         at,
         availability,
@@ -83,7 +83,9 @@ fn snapshot_judging(
         inventory: Default::default(),
         rollouts: Default::default(),
         version: Default::default(),
-    }
+    };
+    snapshot.recount_problems();
+    snapshot
 }
 
 fn row(name: &str, uid: &str) -> Row {
@@ -173,6 +175,20 @@ fn a_badge_counts_only_the_namespaces_shown() {
     assert!(!out_of_scope.contains_key(&KindId::pods()));
     let all = nav_badges(&[problems], &[]);
     assert_eq!(all[&KindId::pods()].text, "1");
+}
+
+// covers #1206: a badge counting only the chosen namespaces says so, so that it is not read
+// against the cluster's own count in the sidebar or on its tiles.
+#[test]
+fn a_scoped_badge_says_it_counts_only_the_selected_namespaces() {
+    let problems = checked_with_pod("web", "uid-web", &[]);
+    let scoped = nav_badges(std::slice::from_ref(&problems), &["default".to_owned()]);
+    assert_eq!(
+        scoped[&KindId::pods()].detail,
+        "1 object with problems in the selected namespaces"
+    );
+    let all = nav_badges(&[problems], &[]);
+    assert_eq!(all[&KindId::pods()].detail, "1 object with problems");
 }
 
 #[test]
@@ -1314,4 +1330,34 @@ fn up_141_forbidden_external_secrets_lists_keep_rows_and_badge_unknown() {
                 .keeps(&row("unknown", "uid-unknown"))
         );
     }
+}
+
+// An ExternalSecret whose target is not verified yet leaves the kind's count unknown, so its nav
+// badge says so, while the toggle still hides the ExternalSecrets the feed judged healthy.
+#[test]
+fn an_unverified_target_leaves_the_count_unknown_and_the_filter_working() {
+    use flint_core::external_secrets::{EsKind, Subject};
+    let mut read = snapshot(Vec::new(), Availability::Checked, KindCheck::Current);
+    read.counts = flint_core::dashboard::ProblemCounts::from_fn(|_| Some(0));
+    let mut checked = CheckedObjects::default();
+    checked.record_uids(WatchedKind::ExternalSecrets, vec!["uid-healthy".to_owned()]);
+    read.checked = Arc::new(checked);
+    read.unverified = vec![flint_core::alerts::AlertKey::external_secret_target(
+        &Subject {
+            kind: EsKind::ExternalSecret,
+            namespace: Some("default".to_owned()),
+            name: "pending".to_owned(),
+            uid: Some("uid-pending".to_owned()),
+        },
+    )];
+    let problems = ClusterProblems::read(Some(&read));
+    let kind = EsKind::ExternalSecret.id();
+    assert_eq!(
+        nav_badges(std::slice::from_ref(&problems), &[])[&kind].text,
+        "?"
+    );
+    let filter = filter_of("c", problems);
+    assert!(filter.is_checked(&kind, "c"));
+    assert!(filter.hides(&kind, "c", &row("healthy", "uid-healthy")));
+    assert!(!filter.hides(&kind, "c", &row("pending", "uid-pending")));
 }

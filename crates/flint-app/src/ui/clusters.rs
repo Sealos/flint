@@ -610,10 +610,11 @@ impl ClustersModel {
         if !coverage.watching() {
             return None;
         }
-        let feed = self
+        let status = self
             .core
-            .telemetry(&cluster.info.name)
-            .filter(|feed| feed.generation == cluster.generation)?;
+            .cluster_status(&cluster.info.name)
+            .filter(|status| status.generation == cluster.generation)?;
+        let feed = status.telemetry?;
         let mut cache = self.problem_counts.borrow_mut();
         if let Some((seen, counts)) = cache.get(&cluster.info.name)
             && Arc::ptr_eq(seen, &feed.snapshot)
@@ -867,6 +868,8 @@ pub struct SidebarStatus {
 pub struct ProblemBadge {
     pub critical: usize,
     pub warning: usize,
+    /// Some checks could not run, so there may be more than the count.
+    pub incomplete: bool,
 }
 
 impl ProblemBadge {
@@ -880,7 +883,7 @@ impl ProblemBadge {
             .rounded_sm()
             .bg(self.color(theme).opacity(0.14))
             .text_color(self.color(theme))
-            .child(self.count().to_string())
+            .child(self.text())
             .test_support()
     }
 
@@ -888,7 +891,32 @@ impl ProblemBadge {
         self.critical + self.warning
     }
 
+    /// The count, marked "+" when some checks could not run.
+    pub fn text(self) -> String {
+        let marker = if self.incomplete { "+" } else { "" };
+        format!("{}{marker}", self.count())
+    }
+
     pub fn label(self) -> String {
+        let incomplete = if self.incomplete {
+            ", some checks couldn't run"
+        } else {
+            ""
+        };
+        format!("{}{incomplete}", self.counted())
+    }
+
+    /// Its lines in the row's tooltip.
+    pub fn details(self) -> String {
+        let incomplete = if self.incomplete {
+            "\nSome checks couldn't run, so there may be more"
+        } else {
+            ""
+        };
+        format!("{}{incomplete}", self.counted())
+    }
+
+    fn counted(self) -> String {
         let count = self.count();
         let noun = if count == 1 { "problem" } else { "problems" };
         format!("{count} {noun}, {} critical", self.critical)
@@ -903,33 +931,19 @@ impl ProblemBadge {
     }
 }
 
+/// The sidebar's count: [`TelemetrySnapshot::problem_badge`], shown only when it finds one, and
+/// marked when some checks could not run.
+///
+/// [`TelemetrySnapshot::problem_badge`]: flint_core::telemetry::TelemetrySnapshot::problem_badge
 pub fn sidebar_problem_counts(
     snapshot: &flint_core::telemetry::TelemetrySnapshot,
 ) -> Option<ProblemBadge> {
-    use flint_core::problems::ProblemSeverity;
-    use flint_core::telemetry::{Availability, KindCheck, WatchedKind};
-    if !matches!(
-        snapshot.availability,
-        Availability::Checked | Availability::Partial
-    ) || !snapshot
-        .kinds
-        .iter()
-        .any(|(kind, check)| *kind != WatchedKind::ReplicaSets && *check == KindCheck::Current)
-    {
-        return None;
-    }
-    let settling: HashSet<_> = snapshot.settling.iter().collect();
-    let mut counts = ProblemBadge::default();
-    for problem in snapshot
-        .problems
-        .iter()
-        .filter(|p| !settling.contains(&p.id))
-    {
-        match problem.severity() {
-            ProblemSeverity::Critical => counts.critical += 1,
-            ProblemSeverity::Warning => counts.warning += 1,
-        }
-    }
+    let badge = snapshot.problem_badge()?;
+    let counts = ProblemBadge {
+        critical: badge.critical as usize,
+        warning: badge.warning as usize,
+        incomplete: badge.incomplete,
+    };
     (counts.count() > 0).then_some(counts)
 }
 
@@ -1131,7 +1145,7 @@ fn cluster_details_without_source(
                 super::connection_progress::sign_in_wait_text(&phrase)
             )
         });
-    let problems = problems.map_or_else(String::new, |badge| format!("\n{}", badge.label()));
+    let problems = problems.map_or_else(String::new, |badge| format!("\n{}", badge.details()));
     let pin = if model.is_pinned(name) {
         "\nPinned"
     } else {

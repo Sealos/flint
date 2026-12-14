@@ -11,7 +11,6 @@ use std::cmp::Reverse;
 
 use flint_core::cluster_sets::ClusterSet;
 use flint_core::keep_watching::KeepWatching;
-use flint_core::problems::ProblemSeverity;
 use flint_core::settings::ClusterPin;
 use flint_core::thresholds::ThresholdLevel;
 use gpui_kit::base::TestSupportExt as _;
@@ -150,8 +149,8 @@ impl UncheckedCounts {
     }
 }
 
-/// `saved` worst first: by the worst severity among their members, then how many problems the
-/// members list. Sets that rank alike keep their saved order. `member` reports how Home knows a
+/// `saved` worst first: by the worst severity among their members, then how many objects with
+/// problems their badges count. Sets that rank alike keep their saved order. `member` reports how Home knows a
 /// context.
 pub(super) fn rank<'a>(
     saved: &[ClusterSet],
@@ -231,16 +230,16 @@ fn summarise<'a>(set: &ClusterSet, member: &impl Fn(&str) -> MemberState<'a>) ->
             CardTone::of(worry, ThresholdLevel::Healthy),
             CardTone::worse,
         );
-    let listed = || {
-        classified
-            .iter()
-            .filter_map(|(card, _)| *card)
-            .flat_map(|card| card.problems.as_deref().unwrap_or_default())
-    };
-    let critical = listed()
-        .filter(|problem| problem.severity() == ProblemSeverity::Critical)
-        .count();
-    let problems = listed().count();
+    // Objects with problems, counted as each member's badge counts them.
+    let (critical, problems) = classified
+        .iter()
+        .filter_map(|(card, _)| card.and_then(|card| card.badge))
+        .fold((0, 0), |(critical, problems), badge| {
+            (
+                critical + badge.critical as usize,
+                problems + badge.total() as usize,
+            )
+        });
     let mut unchecked = UncheckedCounts::default();
     for (_, cause) in &classified {
         if let Some(cause) = cause {

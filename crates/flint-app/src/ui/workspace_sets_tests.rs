@@ -3891,6 +3891,7 @@ fn home_card(cluster: &str, server: &str) -> crate::ui::home::HomeCard {
     for (_, check) in &mut snapshot.kinds {
         *check = KindCheck::Current;
     }
+    snapshot.recount_problems();
     let mut card = crate::ui::home::build(
         vec![crate::ui::home::HomeRead {
             last_read: None,

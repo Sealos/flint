@@ -17,6 +17,12 @@
 //! A problem still inside its hold-down is left out of every count and every object list here,
 //! and listed in [`ProblemObjects::settling`] instead. Nothing downstream filters it again.
 //!
+//! # Unread categories
+//!
+//! A category that could not be read in full has no count and no tile list, since neither could
+//! be told. Its known objects still count in the badge, which says it is incomplete: a short
+//! Deployment shows while DaemonSets cannot be read.
+//!
 //! # Grouped objects
 //!
 //! An ExternalSecret that fails only because of its store's problem is grouped under that problem:
@@ -265,11 +271,13 @@ impl KindTally {
     }
 }
 
-/// A cluster's counted objects by severity, for its badge.
+/// A cluster's problem objects by severity, for its badge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SeverityCounts {
     pub critical: u32,
     pub warning: u32,
+    /// Some category could not be read, so there may be more than these.
+    pub incomplete: bool,
 }
 
 impl SeverityCounts {
@@ -309,10 +317,7 @@ impl ProblemObjects {
     /// pass whose hold-downs were already judged elsewhere. Tests only: a feed's pass comes from
     /// the summariser.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn from_problems(
-        problems: &[crate::problems::Problem],
-        settling: &[ProblemId],
-    ) -> Self {
+    pub fn from_problems(problems: &[crate::problems::Problem], settling: &[ProblemId]) -> Self {
         let mut objects = ObjectsBuilder::new();
         for problem in problems {
             if settling.contains(&problem.id) {
@@ -369,13 +374,22 @@ impl ProblemObjects {
         counts
     }
 
-    /// The objects the tiles count, by their worst severity: the same objects as the tile counts,
-    /// over the categories that could be read. Like [`ProblemCounts::known_total`], it leaves out
-    /// an unread category even where some of its problems are known, so show such a cluster's
-    /// unknown state beside it, as [`ProblemCounts::attention_rank`] orders it.
+    /// Every object with a known problem past its hold-down, once, by its worst severity. Unlike
+    /// the tile counts it keeps the known problems of a category that could not be read in full,
+    /// such as a short Deployment while DaemonSets cannot be read, and says the count is
+    /// incomplete instead: a watching tool must not hide a problem it knows about.
     pub fn badge(&self) -> SeverityCounts {
-        let mut counts = SeverityCounts::default();
-        for object in self.counted() {
+        let mut counts = SeverityCounts {
+            // Warning events and pending claims are the caller's, and have no objects here.
+            incomplete: ProblemCategory::ALL.into_iter().any(|category| {
+                !matches!(
+                    category,
+                    ProblemCategory::WarningEvents | ProblemCategory::PendingClaims
+                ) && self.counts.get(category).is_none()
+            }),
+            ..SeverityCounts::default()
+        };
+        for object in self.objects.iter().filter(|object| !object.grouped) {
             match object.severity {
                 ProblemSeverity::Critical => counts.critical = counts.critical.saturating_add(1),
                 ProblemSeverity::Warning => counts.warning = counts.warning.saturating_add(1),

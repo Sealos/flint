@@ -414,8 +414,8 @@ async fn up_65_a_short_stateful_set_is_not_counted_while_it_is_held_down() {
 }
 
 /// What core's tally gives for one category: its badge total, the category's count, the names of
-/// the objects that count holds and the list kind's own count. The app does not read these yet:
-/// they are the counts its views are to share (#1263).
+/// the objects that count holds and the list kind's own count: what the sidebar badge, the tile,
+/// the list it opens and the nav badge each show (#1263).
 fn tally(
     snapshot: &TelemetrySnapshot,
     category: ProblemCategory,
@@ -429,7 +429,7 @@ fn tally(
         .collect();
     listed.sort();
     (
-        objects.badge().total(),
+        snapshot.problem_badge().expect("a kind was read").total(),
         snapshot
             .counts
             .get(category)
@@ -442,11 +442,11 @@ fn tally(
     )
 }
 
-// covers #1263 in core: a pod with two crash-looping containers is two problems but one object,
+// covers #1263: a pod with two crash-looping containers is two problems but one object,
 // so core's tally counts it once in its badge total, its failing-pods count, that count's objects
 // and its Pods count; and a short StatefulSet still inside its hold-down is in neither the
-// short-workloads count nor its objects. The app's sidebar, tiles and lists still count on their
-// own; checking that they read these counts comes with them.
+// short-workloads count nor its objects. The app's views read these counts; its own tests check
+// that each view shows them.
 #[tokio::test]
 async fn core_tally_counts_each_problem_object_once() {
     let server = FakeApiServer::start().await.unwrap();

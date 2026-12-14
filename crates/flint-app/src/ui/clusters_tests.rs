@@ -867,6 +867,7 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
         rollouts: Arc::default(),
         version: Default::default(),
     };
+    snapshot.recount_problems();
     snapshot.kinds[WatchedKind::ReplicaSets as usize].1 = KindCheck::Current;
     assert_eq!(sidebar_problem_counts(&snapshot), None);
     snapshot.kinds[WatchedKind::Pods as usize].1 = KindCheck::Current;
@@ -878,7 +879,8 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
         both,
         ProblemBadge {
             critical: 1,
-            warning: 1
+            warning: 1,
+            incomplete: false,
         }
     );
     assert_eq!(both.label(), "2 problems, 1 critical");
@@ -888,6 +890,7 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
         Some(theme.danger)
     );
     snapshot.settling.push(crit.id);
+    snapshot.recount_problems();
     let remaining = sidebar_problem_counts(&snapshot).unwrap();
     assert_eq!(remaining.label(), "1 problem, 0 critical");
     assert_eq!(
@@ -895,8 +898,10 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
         Some(theme.warning)
     );
     snapshot.settling.push(warn.id);
+    snapshot.recount_problems();
     assert_eq!(sidebar_problem_counts(&snapshot), None);
     snapshot.settling.clear();
+    snapshot.recount_problems();
     snapshot.availability = Availability::CannotBeChecked(None);
     assert_eq!(sidebar_problem_counts(&snapshot), None);
 }

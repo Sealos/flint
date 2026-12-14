@@ -15,6 +15,7 @@ use std::time::Instant;
 
 use crate::cluster::{ClusterId, SafeErrorText};
 use crate::handle::SignInWait;
+use crate::problem_objects::{ProblemObjects, SeverityCounts};
 use crate::store::SyncState;
 use crate::telemetry::ClusterTelemetry;
 
@@ -93,9 +94,9 @@ impl Presence {
 
 /// A cluster's state and its latest values.
 ///
-/// Values worked out once per snapshot for every view (problem counts with one unit and one
-/// settling rule, #1263) belong here beside `telemetry`, written with the presence, so no
-/// view counts them again.
+/// Values worked out once per snapshot for every view belong here beside `telemetry`, so no
+/// view works them out again: its problems, counted once per object with one settling rule
+/// ([`Self::problems`], [`Self::problem_badge`], #1263).
 #[derive(Debug, Clone)]
 pub struct ClusterStatus {
     /// The slot this describes ([`crate::ClusterSummary::generation`]).
@@ -105,6 +106,25 @@ pub struct ClusterStatus {
     /// slot until that one reads ([`ClusterTelemetry::carried`]). `None` while nothing has read
     /// it on this slot.
     pub telemetry: Option<ClusterTelemetry>,
+}
+
+impl ClusterStatus {
+    /// Its problem objects, each counted once with the hold-down applied, as every view counts
+    /// them: the tiles and the lists they open, the per-kind and per-namespace counts. `None`
+    /// while nothing has read it on this slot.
+    pub fn problems(&self) -> Option<&Arc<ProblemObjects>> {
+        self.telemetry
+            .as_ref()
+            .map(|telemetry| &telemetry.snapshot.objects)
+    }
+
+    /// The count its badge shows and its card is ordered by:
+    /// [`TelemetrySnapshot::problem_badge`](crate::telemetry::TelemetrySnapshot::problem_badge).
+    pub fn problem_badge(&self) -> Option<SeverityCounts> {
+        self.telemetry
+            .as_ref()
+            .and_then(|telemetry| telemetry.snapshot.problem_badge())
+    }
 }
 
 /// What the manager last wrote for one cluster.

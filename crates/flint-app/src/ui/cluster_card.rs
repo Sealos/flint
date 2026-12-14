@@ -9,15 +9,15 @@
 
 // module-tests: set_dashboard_tests.rs
 
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use flint_core::KindId;
 use flint_core::dashboard::{ProblemCategory, ProblemCounts};
-use flint_core::problems::{Problem, ProblemSeverity};
+use flint_core::problem_objects::SeverityCounts;
+use flint_core::problems::Problem;
 use flint_core::settings::ClusterTag;
-use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck, WatchedKind};
+use flint_core::telemetry::{Availability, ClusterTelemetry};
 use flint_core::thresholds::{ThresholdLevel, Thresholds};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -253,6 +253,9 @@ pub struct ClusterCard {
     pub feed: Option<FeedId>,
     /// Current problems after settling, from the same snapshot as the counts.
     pub problems: Option<Arc<[Problem]>>,
+    /// The objects those problems are about, counted once, by worst severity: what the sidebar
+    /// badge shows, and what cards are ordered by.
+    pub badge: Option<SeverityCounts>,
     /// Its problems were judged in full: none of its kinds or alerts went unchecked or unverified.
     pub complete: bool,
     pub server: String,
@@ -281,20 +284,24 @@ impl ClusterCard {
     /// problems can't be told (not read in full, or not read at all), then one read in full with
     /// none.
     pub(in crate::ui) fn worry(&self) -> u8 {
-        let worst = self
-            .problems
-            .as_deref()
-            .into_iter()
-            .flatten()
-            .map(Problem::severity)
-            .max();
-        match worst {
-            Some(ProblemSeverity::Critical) => WORRY_CRITICAL,
-            Some(ProblemSeverity::Warning) => WORRY_WARNING,
-            None if self.counts.known_total() > 0 => WORRY_WARNING,
-            None if self.checked_in_full() => WORRY_NONE,
-            None => WORRY_UNKNOWN,
+        let badge = self.badge.unwrap_or_default();
+        if badge.critical > 0 {
+            WORRY_CRITICAL
+        } else if badge.warning > 0 || self.counts.known_total() > 0 {
+            WORRY_WARNING
+        } else if self.checked_in_full() {
+            WORRY_NONE
+        } else {
+            WORRY_UNKNOWN
         }
+    }
+
+    /// Counts `problems` into `badge` again, as a feed's pass would, for a card made by hand.
+    #[cfg(test)]
+    pub(in crate::ui) fn recount_badge(&mut self) {
+        self.badge = self.problems.as_deref().map(|problems| {
+            flint_core::problem_objects::ProblemObjects::from_problems(problems, &[]).badge()
+        });
     }
 
     /// Whether every kind of its cluster was read and its problems judged in full.
@@ -302,9 +309,9 @@ impl ClusterCard {
         self.state == CardState::Live && self.complete
     }
 
-    /// How many problems it lists.
+    /// How many objects have a problem, as its badge counts them.
     pub(in crate::ui) fn problem_count(&self) -> usize {
-        self.problems.as_deref().map_or(0, <[_]>::len)
+        self.badge.map_or(0, |badge| badge.total() as usize)
     }
 
     /// The card in one line, for accessibility and tests.
@@ -342,6 +349,7 @@ impl ClusterCard {
         self.short_kinds.clear();
         self.feed = None;
         self.problems = None;
+        self.badge = None;
         self.complete = false;
     }
 }
@@ -371,6 +379,15 @@ fn state_of(read: &ClusterRead, status: &DashboardStatus) -> CardState {
         DashboardStatus::Checked => CardState::Live,
         DashboardStatus::Partial(why) => CardState::Partial(why.clone()),
         DashboardStatus::CannotBeChecked(why) => CardState::Unavailable(why.clone()),
+    }
+}
+
+/// `snapshot`'s counted problems, shared rather than copied while none is settling.
+fn counted_problems(snapshot: &flint_core::telemetry::TelemetrySnapshot) -> Arc<[Problem]> {
+    if snapshot.settling.is_empty() {
+        Arc::clone(&snapshot.problems)
+    } else {
+        snapshot.counted_problems().cloned().collect()
     }
 }
 
@@ -439,6 +456,7 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
     // Values carried from an earlier feed are shown, but check nothing now: the card is not
     // complete, and its problems cover nothing across clusters until its own feed reads (#1261).
     let current = usable.filter(|telemetry| !telemetry.carried);
+    let badge = current.and_then(|telemetry| telemetry.snapshot.problem_badge());
     ClusterCard {
         complete: current.is_some_and(|telemetry| {
             telemetry.snapshot.unchecked.is_empty() && telemetry.snapshot.unverified.is_empty()
@@ -449,27 +467,11 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
             Vec::new()
         },
         feed: usable.map(FeedId::of),
+        // Covered when a kind that can hold a problem was read, whether or not one was found.
+        badge,
         problems: current
-            .map(|telemetry| &telemetry.snapshot)
-            // Covered when a kind that can hold a problem was read, whether or not one was found.
-            .filter(|snapshot| {
-                snapshot.kinds.iter().any(|(kind, check)| {
-                    *kind != WatchedKind::ReplicaSets && *check == KindCheck::Current
-                })
-            })
-            .map(|snapshot| {
-                if snapshot.settling.is_empty() {
-                    Arc::clone(&snapshot.problems)
-                } else {
-                    let settling: HashSet<_> = snapshot.settling.iter().collect();
-                    snapshot
-                        .problems
-                        .iter()
-                        .filter(|problem| !settling.contains(&problem.id))
-                        .cloned()
-                        .collect()
-                }
-            }),
+            .filter(|_| badge.is_some())
+            .map(|telemetry| counted_problems(&telemetry.snapshot)),
         server: member.server,
         definition: member.definition,
         fingerprint: member.fingerprint,

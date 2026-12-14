@@ -1709,6 +1709,7 @@ mod tests {
                 card.card.state = state.clone();
                 card.card.complete = *state == CardState::Live;
                 card.card.problems = problems.clone().map(Into::into);
+                card.card.recount_badge();
                 card
             })
             .collect()
