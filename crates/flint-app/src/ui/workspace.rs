@@ -316,6 +316,8 @@ pub struct Workspace {
     detail: Option<Entity<DetailView>>,
     /// The active cluster's overview, in place of a list.
     dashboard: Option<(Entity<DashboardView>, Subscription)>,
+    /// What the overview last showed, while it is closed: drawn at once when it opens again.
+    last_overview: Option<super::dashboard::LastOverview>,
     /// The history range last chosen on the cluster overview.
     dashboard_range: HistoryRange,
     /// The active cluster's External Secrets screen, in place of a list.
@@ -604,6 +606,7 @@ impl Workspace {
             problem_feed: Default::default(),
             detail: None,
             dashboard: None,
+            last_overview: None,
             dashboard_range: HistoryRange::default(),
             external_secrets: None,
             recordings: None,
@@ -1653,7 +1656,8 @@ impl Workspace {
         self.list = None;
         self.drop_pane_unless_edited(cx);
         self._list_subscriptions.clear();
-        if self.dashboard.take().is_some() {
+        if let Some((view, _)) = self.dashboard.take() {
+            self.last_overview = view.read(cx).last_overview();
             self.nav.update(cx, |nav, cx| nav.set_overview(false, cx));
         }
         self.close_external_secrets(cx);
@@ -1809,7 +1813,9 @@ impl Workspace {
         self.close_list(cx);
         let model = self.model.clone();
         let range = self.dashboard_range;
-        let view = cx.new(|cx| DashboardView::following(model, cluster, generation, range, cx));
+        let last = self.last_overview.take();
+        let view =
+            cx.new(|cx| DashboardView::following(model, cluster, generation, range, last, cx));
         let events = cx.subscribe_in(&view, window, Self::on_dashboard_event);
         if take_focus {
             let focus = view.read(cx).focus_handle(cx);
@@ -2535,6 +2541,18 @@ impl Workspace {
             .as_ref()
             .and_then(|view| coverage.keep_badge(view));
         let keep_tip = keep_watching::view_tip(keep_view.as_ref(), false);
+        // Kept watching while its background connection can't read it: why comes first, not
+        // "watching in the background".
+        let keep_tip = match super::home::unreachable_text(&coverage, std::time::Instant::now()) {
+            Some(why) if keep_badge.is_some() => {
+                let rest = keep_tip
+                    .strip_prefix("Watching in the background.")
+                    .unwrap_or(&keep_tip)
+                    .trim_start();
+                format!("Kept watching. {why} {rest}").trim_end().to_owned()
+            }
+            _ => keep_tip,
+        };
         let session_items = keep_watching::session_items(keep_view.as_ref());
         // With a custom name, it starts with the real one: the row always says which cluster.
         let host = cluster.info.server.as_deref().map(shown_host);
@@ -3694,15 +3712,7 @@ impl Workspace {
             return self.render_home(cx).unwrap_or_else(|| centered(div()));
         };
         let coverage = model.coverage(&cluster);
-        let waiting_for = match &coverage {
-            Coverage::Connecting {
-                waiting_for: Some(wait),
-            } => Some(connection_progress::sign_in_wait_phrase(
-                &cluster.info.name,
-                wait,
-            )),
-            _ => None,
-        };
+        let waiting_for = model.waiting_phrase(&cluster, &coverage);
         let dashboard = self
             .dashboard
             .as_ref()
@@ -3783,8 +3793,9 @@ impl Workspace {
                 )
                 .into_any_element(),
             // Its kinds come from its own connection: until it is made, its progress shows.
+            // Paused with its connection up: its kinds stay to pick, writes refused.
             (None, coverage)
-                if coverage.watching()
+                if (coverage.watching() || coverage.paused_connected())
                     && matches!(cluster.state, ConnectionState::Connected(_)) =>
             {
                 centered(
@@ -3806,7 +3817,7 @@ impl Workspace {
                         ),
                 )
             }
-            (_, Coverage::Paused) => centered(
+            (_, Coverage::Paused { connected: false }) => centered(
                 v_flex()
                     .id("connection-waiting")
                     .aria_label(state_label(&ConnectionState::AwaitingConfirmation))

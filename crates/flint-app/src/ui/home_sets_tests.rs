@@ -224,6 +224,24 @@ fn a_member_with_carried_values_says_starting() {
         _ => MemberState::NotWatched,
     });
     assert_eq!(sets[0].line, "2 clusters · 1 starting");
+    // Its kept connection waiting its turn, or unreachable, with those values shown: starting
+    // still, as Home's own line counts it.
+    let sets = rank(&[set("s", &["a", "b"])], |cluster| match cluster {
+        "a" => MemberState::Watched {
+            status: KeepWatching::Watching,
+            unreachable: true,
+            card: Some(&a),
+            carried: true,
+        },
+        "b" => MemberState::Watched {
+            status: KeepWatching::Watching,
+            unreachable: false,
+            card: Some(&b),
+            carried: false,
+        },
+        _ => MemberState::NotWatched,
+    });
+    assert_eq!(sets[0].line, "2 clusters · 1 starting");
 }
 
 #[test]

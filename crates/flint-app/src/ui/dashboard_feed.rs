@@ -124,11 +124,27 @@ impl DashboardView {
         cluster: ClusterId,
         generation: u64,
         range: HistoryRange,
+        last: Option<LastOverview>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (first, lists) = first_read(&model, &cluster, generation, cx);
+        // What it last showed of this slot, drawn at once (#1261); else the waiting state. The
+        // full read runs off the UI thread, once the core has registered this view's feed.
+        let (first, lists, shown) =
+            match last.filter(|last| last.cluster == cluster && last.generation == generation) {
+                Some(last) => (last.model, last.lists, true),
+                None => {
+                    let (waiting, lists) = read(
+                        None,
+                        &cluster,
+                        None,
+                        &Thresholds::default(),
+                        Timestamp::now(),
+                    );
+                    (waiting, lists, false)
+                }
+            };
         let mut view = Self::new(first, cx);
-        view.feed.first_read = true;
+        view.feed.first_read = shown;
         view.range = range;
         view.lists = lists;
         let mut updates = model.read(cx).core().telemetry_updates();
@@ -526,30 +542,28 @@ impl DashboardView {
 }
 
 /// The active cluster's summary, if it describes the slot this view follows.
-/// What a dashboard opened on `cluster`'s slot `generation` shows at once: the values the core's
-/// store holds for it, if any, so coming back to it draws them straight away (#1261). Its own
-/// feed's reads replace them once the core has registered it.
-fn first_read(
-    model: &Entity<ClustersModel>,
-    cluster: &str,
+/// What an overview last showed of one slot, kept while it is closed so that coming back to it
+/// draws those values at once (#1261).
+pub(in crate::ui) struct LastOverview {
+    cluster: ClusterId,
     generation: u64,
-    cx: &App,
-) -> (DashboardModel, ProblemLists) {
-    let model = model.read(cx);
-    let slot = slot_to_read(model.active_cluster(), cluster, generation);
-    let telemetry = slot
-        .and_then(|_| model.core().cluster_status(cluster))
-        .and_then(|status| status.telemetry)
-        .filter(|telemetry| telemetry.generation == generation);
-    let server = slot.and_then(|slot| slot.info.server.clone());
-    let thresholds = model.settings.thresholds_for(cluster, server.as_deref());
-    read(
-        telemetry.as_ref(),
-        cluster,
-        server.as_deref(),
-        &thresholds,
-        Timestamp::now(),
-    )
+    model: DashboardModel,
+    lists: ProblemLists,
+}
+
+impl DashboardView {
+    /// What it shows now, to draw when an overview of the same slot opens again. `None` while
+    /// it shows the waiting state.
+    pub(in crate::ui) fn last_overview(&self) -> Option<LastOverview> {
+        let (_, cluster) = self.feed.source.as_ref()?;
+        self.feed.shown.as_ref()?;
+        Some(LastOverview {
+            cluster: cluster.clone(),
+            generation: self.feed.generation,
+            model: self.model.clone(),
+            lists: self.lists.clone(),
+        })
+    }
 }
 
 pub(in crate::ui) fn slot_to_read<'a>(

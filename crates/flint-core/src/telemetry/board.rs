@@ -130,17 +130,29 @@ struct Carried {
     snapshot: Arc<TelemetrySnapshot>,
     reads: SideReads,
     trends: Arc<Mutex<TrendStore>>,
+    /// How they are shown now.
+    carry: CarryAs,
+}
+
+/// How values kept from an earlier feed are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CarryAs {
+    /// Until another feed of the same slot reads: shown, as checking nothing now.
+    HandingOver,
+    /// Nothing reads the cluster, paused with its connection up: shown as a stopped feed's.
+    Stopped,
 }
 
 impl Carried {
     fn read(&self) -> ClusterTelemetry {
+        let stopped = self.carry == CarryAs::Stopped;
         ClusterTelemetry {
             // As read, so views show them. Their discovery vouches for no kind, so no reader
             // raises or clears a problem or an alert on them.
             snapshot: Arc::clone(&self.snapshot),
             reads: self.reads.clone(),
-            stopped: false,
-            carried: true,
+            stopped,
+            carried: !stopped,
             // An ended connection vouches for no kind.
             discovery: FeedDiscovery::Kept(KeptCoverage::NONE),
             generation: self.generation,
@@ -166,6 +178,7 @@ impl Entry {
                 .clone()
                 .unwrap_or_else(|| self.side.borrow().clone()),
             trends: Arc::clone(&self.trends),
+            carry: CarryAs::HandingOver,
         })
     }
 
@@ -396,20 +409,29 @@ impl TelemetryBoard {
         self.carried.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Forgets the carried values of every cluster and slot generation `keep` does not accept.
-    /// Also forgets those a feed of the same slot has replaced by a pass of its own.
-    pub(crate) fn retain_carried(&self, keep: impl Fn(&str, u64) -> bool) {
+    /// Forgets the carried values of every cluster and slot generation `keep` does not accept,
+    /// and shows the others as it says. Also forgets those a feed of the same slot has replaced
+    /// by a pass of its own.
+    pub(crate) fn retain_carried(&self, keep: impl Fn(&str, u64) -> Option<CarryAs>) {
         let removed = {
             let feeds = self.feeds();
             let mut carried = self.carried_values();
             let before = carried.len();
+            let mut changed = false;
             carried.retain(|cluster, carried| {
                 let replaced = feeds.get(cluster).is_some_and(|entry| {
                     entry.generation == carried.generation && entry.has_tried()
                 });
-                keep(cluster, carried.generation) && !replaced
+                match keep(cluster, carried.generation) {
+                    Some(carry) if !replaced => {
+                        changed |= carried.carry != carry;
+                        carried.carry = carry;
+                        true
+                    }
+                    _ => false,
+                }
             });
-            carried.len() != before
+            changed || carried.len() != before
         };
         if removed {
             self.bump();

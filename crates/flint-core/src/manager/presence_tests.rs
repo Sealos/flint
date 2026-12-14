@@ -370,6 +370,31 @@ async fn a_kept_cluster_without_consent_needs_a_sign_in_and_one_off_for_the_sess
     assert_eq!(presence(&mut manager, "dev"), Presence::OffThisSession);
 }
 
+// A kept cluster needing confirming whose sign-in waits behind another one still needs
+// confirming: the wait adds what it waits for, never "its sign-in failed".
+#[tokio::test]
+async fn a_queued_sign_in_keeps_the_reason_for_it() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    let definition = manager.keep_watching_views()["dev"].definition;
+    manager
+        .set_keep_watching("dev".to_owned(), definition)
+        .await;
+    sync(&mut manager);
+    assert_eq!(manager.keep_status("dev"), KeepWatching::NeedsConfirming);
+    let wait = crate::SignInWait::Behind("other".to_owned());
+    manager.sign_in_waits = Arc::new([("dev".to_owned(), wait.clone())].into());
+    assert_eq!(
+        presence(&mut manager, "dev"),
+        Presence::NeedsSignIn {
+            may_need_browser: false,
+            confirming: true,
+            waiting_for: Some(wait),
+        }
+    );
+}
+
 // The selected cluster's failed connection shows as failed, with its Retry, whatever its
 // background choice: turned off for the session, it still says why it failed.
 #[tokio::test]
@@ -435,19 +460,34 @@ async fn a_kept_failure_outranks_an_earlier_slot_failure() {
     assert_eq!(reason.as_str(), "connection refused");
 }
 
-// A connected cluster whose kubeconfig definition is paused stays watching: its watches keep
-// streaming and its views stay, with writes refused, never "waiting for the kubeconfig".
+// A connected cluster whose kubeconfig definition is paused is paused, its connection up:
+// nothing reads it, so its views keep its last values as a stopped feed's, never as live or as
+// a handover's, and never "waiting for the kubeconfig".
 #[tokio::test]
-async fn a_connected_cluster_stays_watching_through_a_pause() {
+async fn a_connected_cluster_paused_keeps_its_values_stopped() {
     let plugin = token_plugin();
     let config = tempfile::tempdir().unwrap();
     let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
     select_and_land(&mut manager, "other").await;
+    sync(&mut manager);
+    manager.telemetry.mark_read_for_tests("other");
     manager.held.insert("other".to_owned());
     assert!(manager.paused("other"));
+    manager.stop_unwanted_telemetry();
     assert!(matches!(
         manager.cluster("other").unwrap().state,
         ConnectionState::Connected(_)
     ));
-    assert_eq!(presence(&mut manager, "other"), SLOT);
+    assert_eq!(
+        presence(&mut manager, "other"),
+        Presence::Paused { connected: true }
+    );
+    let kept = manager
+        .telemetry
+        .get("other")
+        .expect("its last values stay");
+    assert!(kept.stopped && !kept.carried, "{kept:?}");
+    // Still so on the next publish: a pause is no handover that would end.
+    presence(&mut manager, "other");
+    assert!(manager.telemetry.get("other").is_some_and(|t| t.stopped));
 }

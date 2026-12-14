@@ -65,13 +65,18 @@ impl ClustersModel {
                     };
                 }
                 ConnectionState::Connecting => return Coverage::Connecting { waiting_for },
-                // Paused or not: a connected slot keeps streaming through a pause, writes refused.
+                // Paused, its connection stays up but nothing reads it.
+                ConnectionState::Connected(_) if self.writes_paused(cluster) => {
+                    return Coverage::Paused { connected: true };
+                }
                 ConnectionState::Connected(_) => {
                     return Coverage::Watching {
                         source: FeedSource::Slot,
                     };
                 }
-                ConnectionState::AwaitingConfirmation => return Coverage::Paused,
+                ConnectionState::AwaitingConfirmation => {
+                    return Coverage::Paused { connected: false };
+                }
                 ConnectionState::Failed(why) => return Coverage::Failed(why.clone()),
                 ConnectionState::Disconnected => {}
             }
@@ -118,7 +123,9 @@ impl ClustersModel {
                     waiting_for: None,
                 }
             }
-            Some(view) if view.status == KeepWatching::Paused => Coverage::Paused,
+            Some(view) if view.status == KeepWatching::Paused => {
+                Coverage::Paused { connected: false }
+            }
             _ => match (failed, &cluster.state) {
                 (Some(why), _) => Coverage::Failed(why),
                 (None, ConnectionState::Connected(_)) => Coverage::Idle,
@@ -660,7 +667,7 @@ fn a_watching_cluster_keeps_its_badge_and_never_reads_not_watched() {
     use flint_core::keep_watching::KeepWatching;
     let off = keep_view(KeepWatching::Off, Some(false));
     assert_eq!(Coverage::OffThisSession.label(), "Off · this session");
-    assert_eq!(Coverage::Paused.label(), "Paused");
+    assert_eq!(Coverage::Paused { connected: false }.label(), "Paused");
     for coverage in [
         Coverage::Reconnecting {
             error: "retrying".into(),
@@ -679,6 +686,27 @@ fn a_watching_cluster_keeps_its_badge_and_never_reads_not_watched() {
         );
         assert!(!text.to_lowercase().contains("not watched"), "{text}");
     }
+}
+
+// #1261: a kept cluster its background connection can't read yet never says "watching" in its
+// badge: it says what that connection does, as its row and Home do.
+#[test]
+fn a_kept_cluster_not_read_yet_says_why_in_its_badge() {
+    use super::{Coverage, CoverageView as _};
+    use flint_core::keep_watching::KeepWatching;
+    let kept = keep_view(KeepWatching::Watching, None);
+    assert_eq!(
+        Coverage::WaitingTurn.keep_badge(&kept).as_deref(),
+        Some("waiting to connect")
+    );
+    let unreachable = Coverage::Unreachable {
+        reason: flint_core::SafeErrorText::reduced("refused"),
+        retry_at: None,
+    };
+    assert_eq!(
+        unreachable.keep_badge(&kept).as_deref(),
+        Some("can't reach")
+    );
 }
 
 #[gpui_kit::test]

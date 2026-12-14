@@ -89,7 +89,9 @@ pub(super) fn blocked_text(coverage: &Coverage) -> Option<String> {
         Coverage::NeedsSignIn { .. } => {
             Some("Sign-in needed: its sign-in failed. Select the cluster to sign in.".to_owned())
         }
-        Coverage::Paused => Some("Paused: a kubeconfig file defining it can't be read.".to_owned()),
+        Coverage::Paused { .. } => {
+            Some("Paused: a kubeconfig file defining it can't be read.".to_owned())
+        }
         _ => None,
     }
 }
@@ -377,6 +379,42 @@ pub(super) fn order_worst_first(watched: &mut [WatchedCard<'_>]) {
     });
 }
 
+/// How one watched cluster stands: the one rule Home's line and its set cards both count by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Standing {
+    Checked,
+    Partial,
+    SignIn,
+    Starting,
+    Unavailable,
+}
+
+/// The [`Standing`] of a watched cluster. `sign_in`: it needs a sign-in; `stopped`: paused or
+/// failed; `unreachable`: no feed can read it now ([`unreachable_text`]); `carried`: its card
+/// shows values carried from an earlier feed, which check nothing now.
+pub(super) fn standing(
+    sign_in: bool,
+    stopped: bool,
+    unreachable: bool,
+    carried: bool,
+    card: Option<&ClusterCard>,
+) -> Standing {
+    match card.map(|card| &card.state) {
+        _ if sign_in => Standing::SignIn,
+        _ if stopped => Standing::Unavailable,
+        // Shown from an earlier feed, a connection waiting its turn included: the one serving it
+        // now has checked nothing yet.
+        _ if carried => Standing::Starting,
+        _ if unreachable => Standing::Unavailable,
+        Some(CardState::Live) if card.is_some_and(ClusterCard::checked_in_full) => {
+            Standing::Checked
+        }
+        Some(CardState::Live | CardState::Partial(_)) => Standing::Partial,
+        Some(CardState::Unavailable(_) | CardState::Blocked(_)) => Standing::Unavailable,
+        Some(CardState::Waiting) | None => Standing::Starting,
+    }
+}
+
 /// How the watched clusters stand, for the line on top of Home. Every watched cluster counts in
 /// exactly one of them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -402,24 +440,21 @@ impl FleetCoverage {
             ..Self::default()
         };
         for watched in watched {
-            let count = match (&watched.coverage, watched.card.map(|card| &card.card.state)) {
-                (super::clusters::Coverage::NeedsSignIn { .. }, _) => &mut coverage.sign_in,
-                (super::clusters::Coverage::Paused | super::clusters::Coverage::Failed(_), _) => {
-                    &mut coverage.unavailable
-                }
-                // Shown from an earlier feed, a connection waiting its turn included: the one
-                // serving it now has checked nothing yet.
-                _ if watched.card.is_some_and(|card| card.carried) => &mut coverage.starting,
-                _ if watched.unreachable.is_some() => &mut coverage.unavailable,
-                (_, Some(CardState::Live)) if watched.card.is_some_and(|c| c.card.complete) => {
-                    &mut coverage.checked
-                }
-                (_, Some(CardState::Live)) => &mut coverage.partial,
-                (_, Some(CardState::Partial(_))) => &mut coverage.partial,
-                (_, Some(CardState::Unavailable(_) | CardState::Blocked(_))) => {
-                    &mut coverage.unavailable
-                }
-                (_, Some(CardState::Waiting) | None) => &mut coverage.starting,
+            let count = match standing(
+                matches!(watched.coverage, Coverage::NeedsSignIn { .. }),
+                matches!(
+                    watched.coverage,
+                    Coverage::Paused { .. } | Coverage::Failed(_)
+                ),
+                watched.unreachable.is_some(),
+                watched.card.is_some_and(|card| card.carried),
+                watched.card.map(|card| &card.card),
+            ) {
+                Standing::Checked => &mut coverage.checked,
+                Standing::Partial => &mut coverage.partial,
+                Standing::SignIn => &mut coverage.sign_in,
+                Standing::Starting => &mut coverage.starting,
+                Standing::Unavailable => &mut coverage.unavailable,
             };
             *count += 1;
         }
@@ -1173,7 +1208,7 @@ mod tests {
             KeepWatching::Watching => watching(),
             KeepWatching::NeedsConfirming => sign_in(false, true),
             KeepWatching::SignInNeeded => sign_in(false, false),
-            KeepWatching::Paused => Coverage::Paused,
+            KeepWatching::Paused => Coverage::Paused { connected: false },
             KeepWatching::Off => Coverage::NotWatched,
         }
     }
@@ -1273,12 +1308,15 @@ mod tests {
         assert_eq!(state_word(&watching(), None), "watching");
         assert_eq!(state_word(&sign_in(false, false), None), "sign-in needed");
         assert_eq!(state_word(&sign_in(false, true), None), "sign-in needed");
-        assert_eq!(state_word(&Coverage::Paused, None), "paused");
+        assert_eq!(
+            state_word(&Coverage::Paused { connected: false }, None),
+            "paused"
+        );
         assert_eq!(blocked_text(&watching()), None);
         for coverage in [
             sign_in(false, false),
             sign_in(false, true),
-            Coverage::Paused,
+            Coverage::Paused { connected: false },
         ] {
             assert!(blocked_text(&coverage).is_some(), "{coverage:?}");
         }

@@ -13,7 +13,7 @@ use crate::cluster_status::{FeedSource, Presence, Written};
 use crate::handle::ConnectionState;
 use crate::handle::Event;
 use crate::keep_watching::KeepWatching;
-use crate::telemetry::SideNeed;
+use crate::telemetry::{CarryAs, SideNeed};
 
 impl ClusterManager {
     /// `id`'s state, under the one name every view shows it by.
@@ -31,8 +31,11 @@ impl ClusterManager {
                     };
                 }
                 ConnectionState::Connecting => return Presence::Connecting { waiting_for },
-                // Connected stays connected through a pause: its watches keep streaming and its
-                // views stay, with writes refused, as the header's writes-paused notice says.
+                // Paused, its connection stays up but nothing reads it: its views stay with its
+                // last values, stopped, and writes are refused.
+                ConnectionState::Connected(_) if self.paused(id) => {
+                    return Presence::Paused { connected: true };
+                }
                 ConnectionState::Connected(_) => {
                     return Presence::Watching {
                         source: if self.kept_feed_handed_over(id) {
@@ -42,7 +45,9 @@ impl ClusterManager {
                         },
                     };
                 }
-                ConnectionState::AwaitingConfirmation => return Presence::Paused,
+                ConnectionState::AwaitingConfirmation => {
+                    return Presence::Paused { connected: false };
+                }
                 // The selected cluster's own failure comes first, with its Retry: no background
                 // choice hides it.
                 ConnectionState::Failed(why) => return Presence::Failed(why.clone()),
@@ -98,17 +103,19 @@ impl ClusterManager {
                     Presence::Connecting { waiting_for }
                 }
             }
+            // Its own reason for a sign-in comes first; a queued sign-in only adds what it waits
+            // for.
+            KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming => Presence::NeedsSignIn {
+                may_need_browser: status == KeepWatching::SignInNeeded && self.keep_out_of_time(id),
+                confirming: status == KeepWatching::NeedsConfirming,
+                waiting_for,
+            },
             _ if waiting_for.is_some() => Presence::NeedsSignIn {
                 may_need_browser: false,
                 confirming: false,
                 waiting_for,
             },
-            KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming => Presence::NeedsSignIn {
-                may_need_browser: status == KeepWatching::SignInNeeded && self.keep_out_of_time(id),
-                confirming: status == KeepWatching::NeedsConfirming,
-                waiting_for: None,
-            },
-            KeepWatching::Paused => Presence::Paused,
+            KeepWatching::Paused => Presence::Paused { connected: false },
             _ => match failed {
                 Some(why) => Presence::Failed(why),
                 None if matches!(slot.state, ConnectionState::Connected(_)) => Presence::Idle,
@@ -147,13 +154,25 @@ impl ClusterManager {
         // Values carried over from an earlier feed stay only while another feed of the same slot
         // takes over: once it can't (unreachable, a sign-in needed, failed, no longer followed),
         // they go, and readers see the cluster unread, as they would without them.
-        let handing_over: BTreeMap<&str, u64> = states
+        // A paused cluster whose connection stays up keeps them too, as they are: stopped.
+        let keep: BTreeMap<&str, (u64, CarryAs)> = states
             .iter()
-            .filter(|(_, written)| written.presence.handing_over())
-            .map(|(id, written)| (id.as_str(), written.generation))
+            .filter_map(|(id, written)| {
+                let carry = if written.presence.handing_over() {
+                    CarryAs::HandingOver
+                } else if written.presence.paused_connected() {
+                    CarryAs::Stopped
+                } else {
+                    return None;
+                };
+                Some((id.as_str(), (written.generation, carry)))
+            })
             .collect();
-        self.telemetry
-            .retain_carried(|cluster, generation| handing_over.get(cluster) == Some(&generation));
+        self.telemetry.retain_carried(|cluster, generation| {
+            keep.get(cluster)
+                .filter(|(kept, _)| *kept == generation)
+                .map(|(_, carry)| *carry)
+        });
         if self.statuses.replace(states) {
             self.emit(Event::ClusterStatusChanged);
         }

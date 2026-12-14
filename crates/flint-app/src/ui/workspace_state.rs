@@ -120,14 +120,19 @@ impl Workspace {
             (Some(_), Some(Coverage::Failed(e))) => Main::Failed {
                 error: connection_error_text(e),
             },
-            (Some(_), Some(Coverage::Paused)) => Main::AwaitingConfirmation,
+            (Some(_), Some(Coverage::Paused { connected: false })) => Main::AwaitingConfirmation,
             (Some(_), _) if list.is_some() => Main::List,
-            (Some(cluster), Some(coverage)) if coverage.watching() => Main::Connected {
-                version: match &cluster.state {
-                    ConnectionState::Connected(v) => v.git_version.clone(),
-                    _ => String::new(),
-                },
-            },
+            // Paused with its connection up: its views stay, as connected.
+            (Some(cluster), Some(coverage))
+                if coverage.watching() || coverage.paused_connected() =>
+            {
+                Main::Connected {
+                    version: match &cluster.state {
+                        ConnectionState::Connected(v) => v.git_version.clone(),
+                        _ => String::new(),
+                    },
+                }
+            }
             (Some(_), _) => Main::Connecting,
         };
         let main = if covered { self.home_state(cx) } else { main };

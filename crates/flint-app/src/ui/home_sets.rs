@@ -19,9 +19,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, Theme};
 use gpui_kit::*;
 
-use super::dashboard::cluster_card::{
-    CardState, CardTone, ClusterCard, WORRY_CRITICAL, WORRY_UNKNOWN,
-};
+use super::dashboard::cluster_card::{CardTone, ClusterCard, WORRY_CRITICAL, WORRY_UNKNOWN};
 use super::home::WatchedCard;
 use super::registry::{self, OpenClusterSet};
 
@@ -73,7 +71,7 @@ fn keep_state(coverage: &super::clusters::Coverage) -> KeepWatching {
     use super::clusters::Coverage;
     match coverage {
         Coverage::NeedsSignIn { .. } => KeepWatching::SignInNeeded,
-        Coverage::Paused | Coverage::Failed(_) => KeepWatching::Paused,
+        Coverage::Paused { .. } | Coverage::Failed(_) => KeepWatching::Paused,
         Coverage::Watching { .. }
         | Coverage::Reconnecting { .. }
         | Coverage::Unreachable { .. }
@@ -185,19 +183,21 @@ fn classify_member<'a>(
     if card.is_some_and(|card| !pin.matches(&card.cluster, &card.server)) {
         return (None, Some(UncheckedCause::AnotherServer));
     }
-    let cause = match (status, card.map(|card| &card.state)) {
-        (KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming, _) => {
-            Some(UncheckedCause::SignIn)
-        }
-        (KeepWatching::Paused, _) => Some(UncheckedCause::Unavailable),
-        _ if unreachable => Some(UncheckedCause::Unavailable),
-        _ if carried => Some(UncheckedCause::Starting),
-        (_, Some(CardState::Live)) if card.is_some_and(ClusterCard::checked_in_full) => None,
-        (_, Some(CardState::Live | CardState::Partial(_))) => Some(UncheckedCause::Partial),
-        (_, Some(CardState::Unavailable(_) | CardState::Blocked(_))) => {
-            Some(UncheckedCause::Unavailable)
-        }
-        (_, Some(CardState::Waiting) | None) => Some(UncheckedCause::Starting),
+    let cause = match super::home::standing(
+        matches!(
+            status,
+            KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming
+        ),
+        status == KeepWatching::Paused,
+        unreachable,
+        carried,
+        card,
+    ) {
+        super::home::Standing::Checked => None,
+        super::home::Standing::Partial => Some(UncheckedCause::Partial),
+        super::home::Standing::SignIn => Some(UncheckedCause::SignIn),
+        super::home::Standing::Starting => Some(UncheckedCause::Starting),
+        super::home::Standing::Unavailable => Some(UncheckedCause::Unavailable),
     };
     let usable_card = card.filter(|_| status == KeepWatching::Watching && !unreachable);
     (usable_card, cause)

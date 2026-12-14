@@ -59,8 +59,10 @@ pub enum Presence {
         confirming: bool,
         waiting_for: Option<SignInWait>,
     },
-    /// A kubeconfig file that may define it can't be read: nothing starts on it.
-    Paused,
+    /// A kubeconfig file that may define it can't be read: nothing starts on it, and nothing
+    /// reads it. `connected`: the selected cluster's connection stays up, so its views stay
+    /// with its last values, stopped, and writes are refused.
+    Paused { connected: bool },
     /// The selected cluster's connection failed.
     Failed(SafeErrorText),
 }
@@ -69,6 +71,12 @@ impl Presence {
     /// Whether a feed reads it now, so its values are current.
     pub fn watching(&self) -> bool {
         matches!(self, Self::Watching { .. } | Self::Reconnecting { .. })
+    }
+
+    /// Whether it is paused with its connection up: its views stay, with its last values
+    /// stopped.
+    pub fn paused_connected(&self) -> bool {
+        matches!(self, Self::Paused { connected: true })
     }
 
     /// Whether a feed reads it or is about to: the values an earlier feed read may stand in.

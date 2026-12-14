@@ -336,18 +336,28 @@ impl ClustersModel {
         self.send(Command::SetWatchMode { cluster, mode });
     }
 
-    /// What `cluster`'s sign-in waits for, if it waits, as a lowercase phrase ("waiting for the
-    /// sign-in of …"): one sign-in that may prompt runs at a time.
-    /// What `coverage` says `cluster`'s sign-in waits for, if it waits, in words.
-    pub fn waiting_phrase(cluster: &str, coverage: &Coverage) -> Option<String> {
+    /// What `cluster`'s sign-in waits for, if it waits: the store's, or, while a kept feed serves
+    /// the selected cluster as its own connection is made, that connection's wait.
+    pub fn sign_in_wait(
+        &self,
+        cluster: &ClusterSummary,
+        coverage: &Coverage,
+    ) -> Option<flint_core::SignInWait> {
         match coverage {
             Coverage::Connecting { waiting_for } | Coverage::NeedsSignIn { waiting_for, .. } => {
-                waiting_for
-                    .as_ref()
-                    .map(|wait| super::connection_progress::sign_in_wait_phrase(cluster, wait))
+                waiting_for.clone()
+            }
+            Coverage::Watching { .. } if matches!(cluster.state, ConnectionState::Connecting) => {
+                self.sign_in_waits.get(&cluster.info.name).cloned()
             }
             _ => None,
         }
+    }
+
+    /// [`Self::sign_in_wait`] in words ("waiting for the sign-in of …").
+    pub fn waiting_phrase(&self, cluster: &ClusterSummary, coverage: &Coverage) -> Option<String> {
+        self.sign_in_wait(cluster, coverage)
+            .map(|wait| super::connection_progress::sign_in_wait_phrase(&cluster.info.name, &wait))
     }
 
     pub fn sign_in_waits_for(&self, cluster: &str) -> Option<String> {
@@ -964,7 +974,7 @@ impl CoverageView for Coverage {
             Self::Connecting { .. } => "connecting…",
             Self::OffThisSession => "off · this session",
             Self::NeedsSignIn { .. } => "sign-in needed",
-            Self::Paused => "paused",
+            Self::Paused { .. } => "paused",
             Self::NotWatched | Self::Idle => "not watched",
             Self::Failed(_) => "unavailable",
         }
@@ -978,7 +988,7 @@ impl CoverageView for Coverage {
             Self::Connecting { .. } => "Connecting…",
             Self::OffThisSession => "Off · this session",
             Self::NeedsSignIn { .. } => "Sign-in needed",
-            Self::Paused => "Paused",
+            Self::Paused { .. } => "Paused",
             Self::NotWatched | Self::Idle => "Not watched",
             Self::Failed(_) => "Unavailable",
         }
@@ -986,17 +996,19 @@ impl CoverageView for Coverage {
 
     fn keep_badge(&self, view: &KeepWatchView) -> Option<String> {
         let matches = match self {
-            Self::Watching { .. }
-            | Self::Reconnecting { .. }
-            | Self::Unreachable { .. }
-            | Self::WaitingTurn => {
+            // Kept watching, but nothing reads it yet: the badge says what its connection does.
+            Self::Unreachable { .. } | Self::WaitingTurn => {
+                return (view.status == KeepWatching::Watching && view.session != Some(false))
+                    .then(|| super::keep_watching::for_session(self.word(), view.session));
+            }
+            Self::Watching { .. } | Self::Reconnecting { .. } => {
                 view.status == KeepWatching::Watching && view.session != Some(false)
             }
             Self::NeedsSignIn { .. } => matches!(
                 view.status,
                 KeepWatching::NeedsConfirming | KeepWatching::SignInNeeded
             ),
-            Self::Paused | Self::OffThisSession => true,
+            Self::Paused { .. } | Self::OffThisSession => true,
             Self::Connecting { .. } | Self::NotWatched | Self::Idle | Self::Failed(_) => false,
         };
         matches
@@ -1012,7 +1024,7 @@ impl CoverageView for Coverage {
             }
             Self::Unreachable { .. } => (theme.warning, DotShape::Square),
             Self::NeedsSignIn { .. } => (theme.warning, DotShape::Ring),
-            Self::Paused => (theme.muted_foreground, DotShape::Bars),
+            Self::Paused { .. } => (theme.muted_foreground, DotShape::Bars),
             Self::OffThisSession | Self::NotWatched | Self::Idle => {
                 (theme.muted_foreground, DotShape::Dash)
             }
@@ -1069,7 +1081,7 @@ impl CoverageView for Coverage {
             Self::WaitingTurn => "waiting_turn",
             Self::Reconnecting { .. } => "reconnecting",
             Self::NeedsSignIn { .. } => "needs_sign_in",
-            Self::Paused => "paused",
+            Self::Paused { .. } => "paused",
             Self::Failed(_) => "failed",
             Self::Idle => "idle",
             Self::NotWatched => "not_connected",
@@ -1111,21 +1123,14 @@ fn cluster_details_without_source(
         (_, ConnectionState::Connected(v)) => format!("Connected, Kubernetes {}", v.git_version),
         (_, other) => state_label(other).to_owned(),
     };
-    let wait = match coverage {
-        Coverage::Connecting {
-            waiting_for: Some(wait),
-        }
-        | Coverage::NeedsSignIn {
-            waiting_for: Some(wait),
-            ..
-        } => format!(
-            "\n{}",
-            super::connection_progress::sign_in_wait_text(
-                &super::connection_progress::sign_in_wait_phrase(name, wait)
+    let wait = model
+        .waiting_phrase(cluster, coverage)
+        .map_or_else(String::new, |phrase| {
+            format!(
+                "\n{}",
+                super::connection_progress::sign_in_wait_text(&phrase)
             )
-        ),
-        _ => String::new(),
-    };
+        });
     let problems = problems.map_or_else(String::new, |badge| format!("\n{}", badge.label()));
     let pin = if model.is_pinned(name) {
         "\nPinned"
@@ -1234,7 +1239,10 @@ pub fn state_name(state: &ConnectionState) -> &'static str {
 /// Whether the selected cluster's connection stopped, as the store says: it failed, or a
 /// kubeconfig file that may define it can't be read. Its views then say why instead of loading.
 pub fn connection_stopped(coverage: &Coverage) -> bool {
-    matches!(coverage, Coverage::Failed(_) | Coverage::Paused)
+    matches!(
+        coverage,
+        Coverage::Failed(_) | Coverage::Paused { connected: false }
+    )
 }
 
 /// A short label for a connection state.
@@ -1400,7 +1408,7 @@ mod tests {
             needs_sign_in(),
             watching(),
             unreachable(),
-            Coverage::Paused,
+            Coverage::Paused { connected: false },
             Coverage::Failed(flint_core::SafeErrorText::reduced("refused")),
         ] {
             assert!(!quiet.pulses(), "{quiet:?}");
@@ -1434,8 +1442,11 @@ mod tests {
         assert_ne!(not_connected, shape(watching()));
         assert_ne!(not_connected, shape(needs_sign_in()));
         assert_ne!(not_connected, shape(unreachable()));
-        assert_ne!(not_connected, shape(Coverage::Paused));
-        assert_ne!(shape(watching()), shape(Coverage::Paused));
+        assert_ne!(not_connected, shape(Coverage::Paused { connected: false }));
+        assert_ne!(
+            shape(watching()),
+            shape(Coverage::Paused { connected: false })
+        );
     }
 
     // #1261: a kept cluster whose background connection failed, or that waits for its turn, is
