@@ -794,3 +794,57 @@ fn a_recording_whose_end_was_not_stored_lists_as_interrupted() {
     let summary = &listed(&shared)[0];
     assert!(summary.abandoned && !summary.running());
 }
+
+// #1264: an end not stored is stored before the next start, Stop or delete, so no start is given
+// the open row back and Delete finds it ended; a recording claimed since is never ended.
+#[test]
+fn an_unstored_end_is_stored_before_the_next_write_but_never_a_running_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = crate::recordings::Store::open(dir.path(), Retention::default()).unwrap();
+    let identity = ConnectionIdentity::for_tests(1);
+    store.set_enabled(&identity, "dev", true, 0).unwrap();
+    let left = store
+        .start(
+            &identity,
+            "demo",
+            &RecordingTarget::Pod { name: "a".into() },
+            5,
+        )
+        .unwrap();
+    let live = store
+        .start(
+            &identity,
+            "demo",
+            &RecordingTarget::Pod { name: "b".into() },
+            5,
+        )
+        .unwrap();
+    let shared = RecordingsShared::default();
+    shared.unstored().extend([left, live]);
+    let recordings::Claim::New(..) = shared.claim(running_of(live), &Default::default()) else {
+        panic!("claimed");
+    };
+
+    shared.end_unstored(&mut store);
+    assert_eq!(
+        store.info(left).unwrap().ended_ms,
+        Some(5),
+        "at the last it stored"
+    );
+    assert_eq!(
+        store.info(live).unwrap().ended_ms,
+        None,
+        "a running one goes on"
+    );
+    assert_eq!(*shared.unstored(), [live].into());
+    let again = store
+        .start(
+            &identity,
+            "demo",
+            &RecordingTarget::Pod { name: "a".into() },
+            9,
+        )
+        .unwrap();
+    assert_ne!(again, left, "a new recording, not the open row");
+    store.delete(left).unwrap();
+}

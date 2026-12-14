@@ -128,6 +128,31 @@ impl RecordingsShared {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Ends, in `store`, the recordings whose end it could not take before
+    /// ([`Self::unstored`]), at the last each stored, and forgets them. Only those that no
+    /// capture runs: one claimed since is never ended. Runs on the recorder's thread, before a
+    /// start, a Stop of what runs nowhere, and a delete, so no start is given such a row back
+    /// and Delete finds it ended.
+    pub(super) fn end_unstored(&self, store: &mut crate::recordings::Store) {
+        let ids: Vec<RecordingId> = {
+            let running = self.running();
+            self.unstored()
+                .iter()
+                .filter(|id| !running.contains_key(id))
+                .copied()
+                .collect()
+        };
+        match store.end_unstored(&ids) {
+            Ok(()) => {
+                let mut left = self.unstored();
+                for id in &ids {
+                    left.remove(id);
+                }
+            }
+            Err(error) => tracing::debug!(%error, "a recording's end is still not stored"),
+        }
+    }
+
     pub(super) fn unstored(&self) -> std::sync::MutexGuard<'_, HashSet<RecordingId>> {
         self.unstored.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -493,19 +518,14 @@ impl ClusterManager {
                 let shared = self.recordings.shared.clone();
                 let config_dir = self.config.config_dir.clone();
                 let retention = self.settings.recording_retention();
-                let unstored: Vec<RecordingId> = shared.unstored().iter().copied().collect();
                 tokio::spawn(async move {
                     if let Ok(recorder) = shared.recorder(config_dir, retention).await {
-                        let _ = recorder.call(|store| store.end_abandoned()).await;
-                        let ended = recorder
-                            .call(move |store| store.end_unstored(&unstored).map(|()| unstored))
+                        let _ = recorder
+                            .call(move |store| {
+                                shared.end_unstored(store);
+                                store.end_abandoned()
+                            })
                             .await;
-                        if let Ok(Ok(ended)) = ended {
-                            let mut left = shared.unstored();
-                            for id in ended {
-                                left.remove(&id);
-                            }
-                        }
                     }
                     let _ = reply.send(false);
                 });
@@ -566,7 +586,10 @@ impl ClusterManager {
             let done = async {
                 let recorder = shared.recorder(config_dir, retention).await?;
                 recorder
-                    .call(move |store| store.delete(id))
+                    .call(move |store| {
+                        shared.end_unstored(store);
+                        store.delete(id)
+                    })
                     .await
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())
@@ -1321,8 +1344,11 @@ impl Opening {
                 self.namespace.clone(),
                 self.target.clone(),
             );
+            let shared = self.shared.clone();
             let id = recorder
                 .call(move |s| {
+                    // A row left open by an end not stored is never given back to a start.
+                    shared.end_unstored(s);
                     let now = Timestamp::now().as_millisecond();
                     s.set_enabled(&at, &context, true, now)?;
                     s.start(&at, &namespace, &target, now)
