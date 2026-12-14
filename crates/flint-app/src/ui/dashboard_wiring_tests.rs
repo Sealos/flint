@@ -1526,13 +1526,25 @@ fn a_short_deployment_shows_while_daemonsets_cannot_be_read() {
     assert_eq!(card.problem_count(), 1, "the card's count");
     assert_eq!(card.worry(), WORRY_WARNING, "the card's ordering");
 
-    let set =
-        ClusterSet::new("team", vec![ClusterPin::new("kind-alpha", "https://alpha")]).unwrap();
-    let sets = rank(&[set], |_| MemberState::Watched {
-        status: KeepWatching::Watching,
-        unreachable: false,
-        card: Some(&card),
-        carried: false,
+    let set = ClusterSet::new(
+        "team",
+        vec![
+            ClusterPin::new("kind-alpha", "https://alpha"),
+            ClusterPin::new("kind-beta", "https://beta"),
+        ],
+    )
+    .unwrap();
+    let sets = rank(&[set], |context| {
+        if context == "kind-alpha" {
+            MemberState::Watched {
+                status: KeepWatching::Watching,
+                unreachable: false,
+                card: Some(&card),
+                carried: false,
+            }
+        } else {
+            MemberState::NotWatched
+        }
     });
     assert_eq!(sets[0].problems, 1, "the set's count");
     assert!(
