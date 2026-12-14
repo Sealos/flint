@@ -368,6 +368,7 @@ impl ClustersModel {
         waits: std::collections::BTreeMap<ClusterId, flint_core::SignInWait>,
     ) {
         self.sign_in_waits = Arc::new(waits);
+        self.fed_for_test = true;
     }
 
     /// `cluster`'s keep-watching toggle, once the core has reported it.
@@ -392,6 +393,7 @@ impl ClustersModel {
         views: std::collections::BTreeMap<ClusterId, KeepWatchView>,
     ) {
         self.keep_watching = Arc::new(views);
+        self.fed_for_test = true;
     }
 
     /// Turns keeping `cluster` watched on, on `definition`, or off (`None`). This never lets an
