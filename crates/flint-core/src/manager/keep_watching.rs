@@ -977,21 +977,23 @@ impl ClusterManager {
         self.keep
             .stopped
             .retain(|id, _| watched.iter().any(|name| name == id));
-        // Kept with its pending retry while it stays watched with the definition it failed on: a
-        // pause shows its own state, and the failure again if it comes back before the retry. A
-        // changed definition, such as a server fixed in the files, says nothing of the old
-        // failure, and is tried at once.
-        let changed: Vec<ClusterId> = self
+        // A failure, and the wait after it, hold only while the cluster still wants this kept
+        // connection for the definition it failed on. One served by its slot or a set member,
+        // paused or turned off says so by itself; a changed definition, such as a server fixed in
+        // the files, says nothing of the old failure. Either way it is tried at once when it
+        // wants the connection again.
+        let ended: Vec<ClusterId> = self
             .keep
             .failures
             .iter()
             .filter(|(id, (_, failed_on))| {
                 !watched.contains(*id)
+                    || !self.wants_kept_feed(id)
                     || self.cluster(id).and_then(|slot| slot.fingerprint) != *failed_on
             })
             .map(|(id, _)| id.clone())
             .collect();
-        for id in changed {
+        for id in ended {
             self.keep.failures.remove(&id);
             self.keep.retry_at.remove(&id);
         }

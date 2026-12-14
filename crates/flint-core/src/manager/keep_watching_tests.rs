@@ -2045,3 +2045,32 @@ async fn a_changed_definition_drops_the_failure_and_tries_at_once() {
         "tried again at once"
     );
 }
+
+// A failure holds only while the cluster wants its kept connection: once its own slot serves it
+// (here, by selecting it), the reason and the wait after it go.
+#[tokio::test]
+async fn a_failure_goes_once_the_cluster_is_served_elsewhere() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    watched_other(&mut manager).await;
+    manager.keep.feeds.remove("other");
+    sync(&mut manager);
+    let attempt = manager.keep.feeds["other"].attempt;
+    manager.kept_connected(
+        "other",
+        attempt,
+        Err(KeptConnectError {
+            sign_in: false,
+            reason: cluster::SafeErrorText::fixed("connection refused"),
+        }),
+    );
+    sync(&mut manager);
+    assert!(manager.keep.failures.contains_key("other"));
+
+    manager.activate("other".to_owned());
+    sync(&mut manager);
+    assert!(!manager.keep.failures.contains_key("other"));
+    assert!(!manager.keep.retry_at.contains_key("other"));
+    assert_eq!(manager.keep_watching_views()["other"].connect_failure, None);
+}
