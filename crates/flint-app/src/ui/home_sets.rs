@@ -10,6 +10,7 @@
 use std::cmp::Reverse;
 
 use flint_core::cluster_sets::ClusterSet;
+use flint_core::keep_watching::KeepWatching;
 use flint_core::problems::ProblemSeverity;
 use flint_core::settings::ClusterPin;
 use flint_core::thresholds::ThresholdLevel;
@@ -18,14 +19,17 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, Theme};
 use gpui_kit::*;
 
-use super::dashboard::cluster_card::{CardTone, ClusterCard, WORRY_CRITICAL, WORRY_UNKNOWN};
+use super::dashboard::cluster_card::{
+    CardState, CardTone, ClusterCard, WORRY_CRITICAL, WORRY_UNKNOWN,
+};
+use super::home::WatchedCard;
 use super::registry::{self, OpenClusterSet};
 
 /// One saved set as Home shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct HomeSet {
     pub name: String,
-    /// What its members' cards add up to, and how many of them are not known in full.
+    /// What its members' cards add up to, and why any of them are not checked in full.
     pub line: String,
     /// The worst [`ClusterCard::worry`] of its members.
     pub worry: u8,
@@ -35,57 +39,193 @@ pub(super) struct HomeSet {
     pub problems: usize,
 }
 
+/// How Home currently knows one member of a saved set.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum MemberState<'a> {
+    /// Not kept watching.
+    NotWatched,
+    /// Kept watching: its keep-watching state, whether its feed is currently unreachable, and its
+    /// card once read.
+    Watched {
+        status: KeepWatching,
+        unreachable: bool,
+        card: Option<&'a ClusterCard>,
+    },
+}
+
+impl<'a> MemberState<'a> {
+    /// Reads a member's state from its Home [`WatchedCard`].
+    pub(super) fn from_watched(watched: &WatchedCard<'a>) -> Self {
+        Self::Watched {
+            status: watched.status,
+            unreachable: watched.unreachable.is_some(),
+            card: watched.card.map(|home| &home.card),
+        }
+    }
+}
+
+/// Why a member of a set is not checked in full. Every unchecked member lands in exactly one cause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UncheckedCause {
+    Partial,
+    Starting,
+    SignIn,
+    Unavailable,
+    AnotherServer,
+    NotWatched,
+}
+
+#[derive(Default)]
+struct UncheckedCounts {
+    partial: usize,
+    starting: usize,
+    sign_in: usize,
+    unavailable: usize,
+    another_server: usize,
+    not_watched: usize,
+}
+
+impl UncheckedCounts {
+    fn add(&mut self, cause: UncheckedCause) {
+        match cause {
+            UncheckedCause::Partial => self.partial += 1,
+            UncheckedCause::Starting => self.starting += 1,
+            UncheckedCause::SignIn => self.sign_in += 1,
+            UncheckedCause::Unavailable => self.unavailable += 1,
+            UncheckedCause::AnotherServer => self.another_server += 1,
+            UncheckedCause::NotWatched => self.not_watched += 1,
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.partial
+            + self.starting
+            + self.sign_in
+            + self.unavailable
+            + self.another_server
+            + self.not_watched
+    }
+
+    fn push_parts(&self, members: usize, parts: &mut Vec<String>) {
+        if self.not_watched == members && members > 0 {
+            parts.push("not watched: open it, or keep its clusters watching".to_owned());
+            return;
+        }
+        if self.partial > 0 {
+            parts.push(format!("{} partly checked", self.partial));
+        }
+        if self.starting > 0 {
+            parts.push(format!("{} starting", self.starting));
+        }
+        if self.sign_in > 0 {
+            let verb = if self.sign_in == 1 { "needs" } else { "need" };
+            parts.push(format!("{} {verb} sign-in", self.sign_in));
+        }
+        if self.unavailable > 0 {
+            parts.push(format!("{} unavailable", self.unavailable));
+        }
+        if self.another_server > 0 {
+            parts.push(format!("{} on another server", self.another_server));
+        }
+        if self.not_watched > 0 {
+            parts.push(format!("{} not watched", self.not_watched));
+        }
+    }
+}
+
 /// `saved` worst first: by the worst severity among their members, then how many problems the
-/// members list. Sets that rank alike keep their saved order. `card` gives the card read for a
-/// context, if it is kept watching.
+/// members list. Sets that rank alike keep their saved order. `member` reports how Home knows a
+/// context.
 pub(super) fn rank<'a>(
     saved: &[ClusterSet],
-    card: impl Fn(&str) -> Option<&'a ClusterCard>,
+    member: impl Fn(&str) -> MemberState<'a>,
 ) -> Vec<HomeSet> {
-    let mut sets: Vec<HomeSet> = saved.iter().map(|set| summarise(set, &card)).collect();
+    let mut sets: Vec<HomeSet> = saved.iter().map(|set| summarise(set, &member)).collect();
     sets.sort_by_key(|set| (Reverse(set.worry), Reverse(set.problems)));
     sets
 }
 
-/// The card of the cluster `pin` names, if it was read from the server the set pins.
-fn member_card<'a>(
+/// Classifies one member of a set: the card whose problems, worry and tone count (if any), and
+/// the single cause why it is not checked in full (if it is not).
+fn classify_member<'a>(
     pin: &ClusterPin,
-    card: &impl Fn(&str) -> Option<&'a ClusterCard>,
-) -> Option<&'a ClusterCard> {
-    card(&pin.context).filter(|card| pin.matches(&card.cluster, &card.server))
+    state: MemberState<'a>,
+) -> (Option<&'a ClusterCard>, Option<UncheckedCause>) {
+    let MemberState::Watched {
+        status,
+        unreachable,
+        card,
+    } = state
+    else {
+        return (None, Some(UncheckedCause::NotWatched));
+    };
+    if status == KeepWatching::Off {
+        return (None, Some(UncheckedCause::NotWatched));
+    }
+    if card.is_some_and(|card| !pin.matches(&card.cluster, &card.server)) {
+        return (None, Some(UncheckedCause::AnotherServer));
+    }
+    let cause = match (status, card.map(|card| &card.state)) {
+        (KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming, _) => {
+            Some(UncheckedCause::SignIn)
+        }
+        (KeepWatching::Paused, _) => Some(UncheckedCause::Unavailable),
+        _ if unreachable => Some(UncheckedCause::Unavailable),
+        (_, Some(CardState::Live)) if card.is_some_and(ClusterCard::checked_in_full) => None,
+        (_, Some(CardState::Live | CardState::Partial(_))) => Some(UncheckedCause::Partial),
+        (_, Some(CardState::Unavailable(_) | CardState::Blocked(_))) => {
+            Some(UncheckedCause::Unavailable)
+        }
+        (_, Some(CardState::Waiting) | None) => Some(UncheckedCause::Starting),
+    };
+    let usable_card = card.filter(|_| status == KeepWatching::Watching && !unreachable);
+    (usable_card, cause)
 }
 
-fn summarise<'a>(set: &ClusterSet, card: &impl Fn(&str) -> Option<&'a ClusterCard>) -> HomeSet {
-    let cards: Vec<_> = set
+fn summarise<'a>(set: &ClusterSet, member: &impl Fn(&str) -> MemberState<'a>) -> HomeSet {
+    let classified: Vec<_> = set
         .members
         .iter()
-        .map(|pin| member_card(pin, card))
+        .map(|pin| classify_member(pin, member(&pin.context)))
         .collect();
-    let worry = cards
+    let worry = classified
         .iter()
-        .map(|card| card.map_or(WORRY_UNKNOWN, ClusterCard::worry))
+        .map(|(card, cause)| {
+            let base = card.map_or(WORRY_UNKNOWN, ClusterCard::worry);
+            if cause.is_some() {
+                base.max(WORRY_UNKNOWN)
+            } else {
+                base
+            }
+        })
         .max()
         .unwrap_or(WORRY_UNKNOWN);
     // Critical before a warning, a warning (a member's usage past its threshold included)
     // before none.
-    let tone = cards.iter().flatten().map(|card| card.tone()).fold(
-        CardTone::of(worry, ThresholdLevel::Healthy),
-        CardTone::worse,
-    );
+    let tone = classified
+        .iter()
+        .filter_map(|(card, _)| *card)
+        .map(ClusterCard::tone)
+        .fold(
+            CardTone::of(worry, ThresholdLevel::Healthy),
+            CardTone::worse,
+        );
     let listed = || {
-        cards
+        classified
             .iter()
-            .flatten()
+            .filter_map(|(card, _)| *card)
             .flat_map(|card| card.problems.as_deref().unwrap_or_default())
     };
     let critical = listed()
         .filter(|problem| problem.severity() == ProblemSeverity::Critical)
         .count();
     let problems = listed().count();
-    let unknown = cards
-        .iter()
-        .filter(|card| !card.is_some_and(|card| card.checked_in_full()))
-        .count();
+    let mut unchecked = UncheckedCounts::default();
+    for (_, cause) in &classified {
+        if let Some(cause) = cause {
+            unchecked.add(*cause);
+        }
+    }
     let members = set.members.len();
     let mut parts = vec![format!("{members} clusters")];
     if problems > 0 {
@@ -93,13 +233,11 @@ fn summarise<'a>(set: &ClusterSet, card: &impl Fn(&str) -> Option<&'a ClusterCar
         let plural = if warnings == 1 { "" } else { "s" };
         parts.push(format!("{critical} critical, {warnings} warning{plural}"));
     } else if worry > WORRY_UNKNOWN && worry < WORRY_CRITICAL {
-        parts.push("problems counted".to_owned());
-    } else if unknown == 0 {
+        parts.push("problems found, not yet listed".to_owned());
+    } else if unchecked.total() == 0 {
         parts.push("no problems".to_owned());
     }
-    if unknown > 0 {
-        parts.push(format!("{unknown} of {members} not fully checked"));
-    }
+    unchecked.push_parts(members, &mut parts);
     HomeSet {
         name: set.name.clone(),
         line: parts.join(" · "),

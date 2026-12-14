@@ -557,7 +557,10 @@ impl Workspace {
             watched
                 .iter()
                 .find(|watched| watched.cluster == cluster)
-                .and_then(|watched| watched.card.map(|home| &home.card))
+                .map_or(
+                    home_sets::MemberState::NotWatched,
+                    home_sets::MemberState::from_watched,
+                )
         });
         HomeView {
             worst_first: !self.home.sidebar_order,
