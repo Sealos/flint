@@ -16,9 +16,6 @@ use crate::cluster::{ClusterId, SafeErrorText};
 use crate::metrics_trend::TrendStore;
 use crate::recheck::ContextPin;
 
-/// Why a feed stopped by a failed sign-in is held.
-const SIGN_IN_NEEDED: &str = "sign-in needed";
-
 /// `good` as last values: readable, its age said in the status, and worth no alert change, since
 /// a pass that could not check the cluster clears nothing and raises nothing.
 fn aged(good: &TelemetrySnapshot, reason: &str, now: Timestamp) -> Arc<TelemetrySnapshot> {
@@ -44,6 +41,10 @@ pub struct ClusterTelemetry {
     pub reads: SideReads,
     /// The feed has stopped, so `reads` are its last values and nothing polls any more.
     pub stopped: bool,
+    /// These are the last values an earlier feed of the same slot read, shown until the feed
+    /// that serves the cluster now reads it: a feed handed from the slot to keep watching, say.
+    /// Their age is the snapshot's.
+    pub carried: bool,
     /// Where the catalog that may vouch for this feed's kinds comes from.
     pub discovery: FeedDiscovery,
     /// The slot this feed was started for. A summary of any other slot is not about this feed.
@@ -70,6 +71,7 @@ impl ClusterTelemetry {
             snapshot: Arc::new(snapshot),
             reads,
             stopped,
+            carried: false,
             discovery: FeedDiscovery::Slot,
             generation: 0,
             trends: Arc::default(),
@@ -110,8 +112,6 @@ struct Entry {
     last_good: Arc<Mutex<Option<Arc<TelemetrySnapshot>>>>,
     /// The feed has stopped: its last values stay, in memory only, until the entry is removed.
     held: Option<SideReads>,
-    /// Why it was held, as its status says.
-    held_reason: &'static str,
     /// The definition the feed's connection was on when it started.
     pin: ContextPin,
     /// A kept feed's own discovery. `None` for a feed on a slot.
@@ -120,7 +120,58 @@ struct Entry {
     generation: u64,
 }
 
+/// The last values a feed read before it was replaced or stopped, kept for the next feed of the
+/// same slot until that one reads.
+#[derive(Debug)]
+struct Carried {
+    generation: u64,
+    snapshot: Arc<TelemetrySnapshot>,
+    reads: SideReads,
+    trends: Arc<Mutex<TrendStore>>,
+}
+
+impl Carried {
+    fn read(&self) -> ClusterTelemetry {
+        ClusterTelemetry {
+            snapshot: Arc::clone(&self.snapshot),
+            reads: self.reads.clone(),
+            stopped: false,
+            carried: true,
+            // An ended connection vouches for no kind.
+            discovery: FeedDiscovery::Kept(KeptCoverage::NONE),
+            generation: self.generation,
+            trends: Arc::clone(&self.trends),
+        }
+    }
+}
+
 impl Entry {
+    /// What it read last, to carry over to the next feed, if it read anything.
+    fn carried(&self) -> Option<Carried> {
+        let good = self
+            .last_good
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        Some(Carried {
+            generation: self.generation,
+            snapshot: good,
+            reads: self
+                .held
+                .clone()
+                .unwrap_or_else(|| self.side.borrow().clone()),
+            trends: Arc::clone(&self.trends),
+        })
+    }
+
+    /// Whether a pass of its feed read the cluster.
+    fn has_read(&self) -> bool {
+        self.last_good
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
     /// What may vouch for this feed's kinds. A stopped feed's connection vouches for nothing.
     fn discovery(&self) -> FeedDiscovery {
         match &self.kept {
@@ -143,13 +194,14 @@ impl Entry {
             snapshot,
             reads,
             stopped: self.held.is_some(),
+            carried: false,
             discovery: self.discovery(),
             generation: self.generation,
             trends: Arc::clone(&self.trends),
         };
         if let Some(reads) = &self.held {
             let good = last_good()?;
-            let snapshot = aged(&good, self.held_reason, Timestamp::now());
+            let snapshot = aged(&good, "sign-in needed", Timestamp::now());
             return Some(telemetry(snapshot, reads.clone()));
         }
         self.latest.has_changed().ok()?;
@@ -168,6 +220,8 @@ impl Entry {
 #[derive(Clone, Debug)]
 pub(crate) struct TelemetryBoard {
     feeds: Arc<Mutex<BTreeMap<ClusterId, Entry>>>,
+    /// Each cluster's last values from a feed that was replaced or stopped (#1261).
+    carried: Arc<Mutex<BTreeMap<ClusterId, Carried>>>,
     version: watch::Sender<u64>,
     /// Shared by every feed of this core whose credential is a token file.
     token_file_requests: RequestGate,
@@ -179,6 +233,7 @@ impl Default for TelemetryBoard {
     fn default() -> Self {
         Self {
             feeds: Arc::default(),
+            carried: Arc::default(),
             version: watch::channel(0).0,
             token_file_requests: RequestGate::token_file_limit(),
             demands: SideDemands::default(),
@@ -255,31 +310,22 @@ impl TelemetryBoard {
             trends,
             last_good,
             held: None,
-            held_reason: SIGN_IN_NEEDED,
             pin,
             kept,
             generation,
         };
-        self.feeds().insert(cluster.to_owned(), entry);
+        if let Some(before) = self.feeds().insert(cluster.to_owned(), entry) {
+            self.carry(cluster, &before);
+        }
         self.bump();
     }
 
     /// Keeps `cluster`'s last values after its feed stops, or removes it if it read nothing yet.
     pub(crate) fn hold(&self, cluster: &str) {
-        self.hold_as(cluster, SIGN_IN_NEEDED);
-    }
-
-    /// [`Self::hold`], its values said to be last values for `reason`. An entry already held
-    /// keeps its reason.
-    pub(crate) fn hold_as(&self, cluster: &str, reason: &'static str) {
         {
             let mut feeds = self.feeds();
             if let Some(entry) = feeds.get_mut(cluster) {
-                if entry.held.is_some() {
-                    return;
-                }
                 entry.held = Some(entry.side.borrow().clone());
-                entry.held_reason = reason;
                 let empty = entry
                     .last_good
                     .lock()
@@ -298,7 +344,13 @@ impl TelemetryBoard {
         let removed = {
             let mut feeds = self.feeds();
             let before = feeds.len();
-            feeds.retain(|cluster, _| keep(cluster));
+            feeds.retain(|cluster, entry| {
+                let kept = keep(cluster);
+                if !kept {
+                    self.carry(cluster, entry);
+                }
+                kept
+            });
             feeds.len() != before
         };
         if removed {
@@ -322,8 +374,48 @@ impl TelemetryBoard {
         self.version.send_modify(|version| *version += 1);
     }
 
+    /// Keeps what `entry` last read for the cluster's next feed.
+    fn carry(&self, cluster: &str, entry: &Entry) {
+        if let Some(carried) = entry.carried() {
+            self.carried_values().insert(cluster.to_owned(), carried);
+        }
+    }
+
+    fn carried_values(&self) -> MutexGuard<'_, BTreeMap<ClusterId, Carried>> {
+        self.carried.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Forgets the carried values of every cluster `keep` does not accept.
+    pub(crate) fn retain_carried(&self, keep: impl Fn(&str) -> bool) {
+        let removed = {
+            let mut carried = self.carried_values();
+            let before = carried.len();
+            carried.retain(|cluster, _| keep(cluster));
+            carried.len() != before
+        };
+        if removed {
+            self.bump();
+        }
+    }
+
+    /// `cluster`'s values: its feed's once that has read the cluster, else the last values an
+    /// earlier feed of the same slot read ([`ClusterTelemetry::carried`]), else the feed's own.
     pub(crate) fn get(&self, cluster: &str) -> Option<ClusterTelemetry> {
-        self.feeds().get(cluster).and_then(Entry::read)
+        let feeds = self.feeds();
+        let entry = feeds.get(cluster);
+        if let Some(entry) = entry.filter(|entry| entry.has_read()) {
+            return entry.read();
+        }
+        let live = entry.and_then(Entry::read);
+        let carried = self
+            .carried_values()
+            .get(cluster)
+            .filter(|carried| {
+                live.as_ref()
+                    .is_none_or(|t| t.generation == carried.generation)
+            })
+            .map(Carried::read);
+        carried.or(live)
     }
 
     /// [`Self::get`], only if the feed started on the endpoint of `pin`.
@@ -335,7 +427,14 @@ impl TelemetryBoard {
     }
 
     pub(crate) fn all(&self) -> Vec<ClusterTelemetry> {
-        self.feeds().values().filter_map(Entry::read).collect()
+        let mut clusters: Vec<ClusterId> = self.feeds().keys().cloned().collect();
+        clusters.extend(self.carried_values().keys().cloned());
+        clusters.sort();
+        clusters.dedup();
+        clusters
+            .iter()
+            .filter_map(|cluster| self.get(cluster))
+            .collect()
     }
 
     pub(crate) fn updates(&self) -> TelemetryUpdates {

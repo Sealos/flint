@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
-use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+use gpui_kit::test::TestAppContextExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::json;
 
@@ -259,51 +259,4 @@ async fn a_waiting_click_is_dropped_when_its_cluster_was_replaced(cx: &mut TestA
         });
     })
     .unwrap();
-}
-
-// #1261: leaving Home keeps the Warning-event and claim reads of a kept cluster whose card it
-// shows, so coming back finds them read. A cluster no longer kept lets them go.
-#[gpui_kit::test]
-async fn leaving_home_keeps_a_kept_cards_counts_read(cx: &mut TestAppContext) {
-    use flint_core::telemetry::SideNeed;
-
-    let dir = tempfile::tempdir().unwrap();
-    let t = home_with_a_row(cx, dir.path()).await;
-    let wanted = |cx: &mut TestAppContext, t: &TestWorkspace| {
-        t.model.read_with(cx, |model, _| {
-            model
-                .core()
-                .side_reads_wanted_for_tests("kind-alpha", SideNeed::EventsAndClaims)
-        })
-    };
-    t.dispatch(
-        cx,
-        "workspace::SelectCluster",
-        json!({"cluster": "kind-beta"}),
-    )
-    .unwrap();
-    let workspace = t.workspace.clone();
-    cx.wait_for(t.window, WAIT, move |_, cx| {
-        workspace.read(cx).cluster.as_deref() == Some("kind-beta")
-    })
-    .await;
-    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
-        .unwrap();
-    t.workspace
-        .update(cx, |ws, cx| ws.refresh_home_for_test(cx));
-    cx.run_until_parked();
-    assert!(
-        !t.workspace.read_with(cx, |ws, cx| ws.home_shown(cx)),
-        "Home is hidden"
-    );
-    assert!(wanted(cx, &t), "a kept card's counts are still read");
-
-    t.model.update(cx, |model, cx| {
-        model.set_keep_watching_for_test(Default::default());
-        cx.notify();
-    });
-    t.workspace
-        .update(cx, |ws, cx| ws.refresh_home_for_test(cx));
-    cx.run_until_parked();
-    assert!(!wanted(cx, &t), "no longer kept, nothing is read for it");
 }

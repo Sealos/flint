@@ -34,7 +34,8 @@ use super::alert_center::AlertGoal;
 use super::closing;
 use super::cluster_tag;
 use super::clusters::{
-    ClustersModel, SidebarStatus, cluster_tooltip, connection_stopped, state_label,
+    ClustersModel, Coverage, CoverageView as _, SidebarStatus, cluster_tooltip, connection_stopped,
+    state_label,
 };
 use super::confirm::{self, DialogText};
 use super::connection_progress;
@@ -1531,7 +1532,12 @@ impl Workspace {
         let (Some(cluster), Some(discovery)) = (active, discovered.discovery) else {
             // A kept cluster whose feed was handed over reads it at once: its overview needs no
             // discovery of the slot, which connects for writes alone.
-            if discovered.error.is_some() || self.reads_kept_feed(cx) {
+            let read = self
+                .model
+                .read(cx)
+                .active_coverage()
+                .is_some_and(|coverage| coverage.watching());
+            if discovered.error.is_some() || read {
                 self.open_overview_without_discovery(window, cx);
             }
             return;
@@ -1740,18 +1746,6 @@ impl Workspace {
         }
     }
 
-    /// Whether the selected cluster, still connecting, reads its handed-over kept feed
-    /// ([`super::clusters::kept_feed_serves`]): the sidebar and Home call it watching, and so does this.
-    fn reads_kept_feed(&self, cx: &App) -> bool {
-        let model = self.model.read(cx);
-        model.active_cluster().is_some_and(|cluster| {
-            matches!(cluster.state, ConnectionState::Connecting)
-                && model
-                    .keep_watching(&cluster.info.name)
-                    .is_some_and(super::clusters::kept_feed_serves)
-        })
-    }
-
     /// Opens a connected cluster on its overview when nothing else was asked for. A paused
     /// cluster stays as it is, so no feed starts, and a set being admitted is not cancelled.
     fn open_default_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1759,11 +1753,10 @@ impl Workspace {
         if self.recordings.is_some() {
             return;
         }
-        let kept = self.reads_kept_feed(cx);
         let model = self.model.read(cx);
+        // A feed reads it: its own slot's, or a kept one handed over while the slot connects.
         let ready = model.active_cluster().is_some_and(|cluster| {
-            (matches!(cluster.state, ConnectionState::Connected(_)) || kept)
-                && !model.sessions_paused(cluster)
+            model.coverage(cluster).watching() && !model.sessions_paused(cluster)
         });
         if ready && !self.sets.is_opening() {
             // Connecting from the sidebar leaves focus there, so its arrows keep working.
@@ -2205,7 +2198,6 @@ impl Workspace {
             .then(|| self.cursor_in(&rows, cx))
             .flatten()
             .map(|at| rows[at].info.name.as_str());
-        let states = self.nav.read(cx).states();
         if self.panes.clusters_collapsed {
             let picking = self.sets.picking();
             return sidebar
@@ -2223,7 +2215,7 @@ impl Workspace {
                         self.render_cluster_dot(
                             name,
                             names.with_real(name),
-                            model.sidebar_status(cluster, states),
+                            model.sidebar_status(cluster),
                             (active, cursor == Some(name.as_str())),
                             picking.then(|| self.sets.is_picked(name)),
                             theme,
@@ -2270,7 +2262,7 @@ impl Workspace {
             let set_member = open_members
                 .as_deref()
                 .is_some_and(|members| members.contains(&cluster.info.name.as_str()));
-            let status = model.sidebar_status(cluster, states);
+            let status = model.sidebar_status(cluster);
             let pinned = status.pinned;
             let settings_ok = model.settings_error.is_none();
             let protection = (
@@ -2447,7 +2439,7 @@ impl Workspace {
         &self,
         name: &str,
         label: String,
-        status: SidebarStatus<'_>,
+        status: SidebarStatus,
         (active, ring): (bool, bool),
         picked: Option<bool>,
         theme: &Theme,
@@ -2503,7 +2495,7 @@ impl Workspace {
             bool,
             bool,
             bool,
-            SidebarStatus<'_>,
+            SidebarStatus,
             Option<LiveBadge>,
         ),
         (protection, trust, writes_paused): (Protection, TrustState, bool),
@@ -2844,7 +2836,7 @@ impl Workspace {
         let name = cluster.info.name.clone();
         let filter = self.ui_state.namespace_filter(&name).to_vec();
         let list = self.list.as_ref().map(|l| l.read(cx));
-        let controls = header_controls(cluster, list);
+        let controls = header_controls(&self.model.read(cx).coverage(cluster), list);
         let ns_summary = namespace_button_text(&filter, list.and_then(|l| l.limited_to()));
         let ns_label = namespace_label(&filter, &ns_summary);
 
@@ -3339,7 +3331,11 @@ impl Workspace {
         }
         let model = self.model.read(cx);
         model.active_cluster().is_some_and(|cluster| {
-            header_controls(cluster, self.list.as_ref().map(|l| l.read(cx))).namespaces
+            header_controls(
+                &self.model.read(cx).coverage(cluster),
+                self.list.as_ref().map(|l| l.read(cx)),
+            )
+            .namespaces
         })
     }
 
@@ -3534,8 +3530,8 @@ impl Workspace {
         let stopped = self
             .model
             .read(cx)
-            .active_cluster()
-            .is_some_and(|c| connection_stopped(&c.state));
+            .active_coverage()
+            .is_some_and(|coverage| connection_stopped(&coverage));
         if !self.narrow || self.detail.is_none() || self.list.is_none() || stopped {
             MainPanes::Split
         } else if self.list_in_front {
@@ -3684,27 +3680,35 @@ impl Workspace {
             // On launch: the fleet home screen, which connects nothing.
             return self.render_home(cx).unwrap_or_else(|| centered(div()));
         };
+        let coverage = model.coverage(&cluster);
+        let waiting_for = match &coverage {
+            Coverage::Connecting {
+                waiting_for: Some(wait),
+            } => Some(connection_progress::sign_in_wait_phrase(
+                &cluster.info.name,
+                wait,
+            )),
+            _ => None,
+        };
         let dashboard = self
             .dashboard
             .as_ref()
-            .filter(|_| !connection_stopped(&cluster.state));
+            .filter(|_| !connection_stopped(&coverage));
         let overview_notice = dashboard
-            .filter(|_| {
-                matches!(cluster.state, ConnectionState::Connecting) && !self.reads_kept_feed(cx)
-            })
+            .filter(|_| matches!(coverage, Coverage::Connecting { .. }))
             .and_then(|_| {
                 connection_progress::connecting_notice(
                     &cluster,
                     model.active_progress(),
-                    model.sign_in_waits_for(&cluster.info.name).as_deref(),
+                    waiting_for.as_deref(),
                     theme,
                 )
             });
         let external_secrets = self
             .external_secrets
             .as_ref()
-            .filter(|_| !connection_stopped(&cluster.state));
-        let content: AnyElement = match (&self.list, &cluster.state) {
+            .filter(|_| !connection_stopped(&coverage));
+        let content: AnyElement = match (&self.list, &coverage) {
             _ if external_secrets.is_some() => div()
                 .flex_1()
                 .min_h_0()
@@ -3716,8 +3720,9 @@ impl Workspace {
                 .children(dashboard.map(|(view, _)| view.clone()))
                 .into_any_element(),
             // A failed connection stops the watches; say why instead of an endless "Loading".
-            (Some(_), state)
-                if !connection_stopped(state) && self.main_panes(cx) == MainPanes::DetailAlone =>
+            (Some(_), coverage)
+                if !connection_stopped(coverage)
+                    && self.main_panes(cx) == MainPanes::DetailAlone =>
             {
                 h_flex()
                     .id("detail-alone-pane")
@@ -3735,7 +3740,7 @@ impl Workspace {
                     .test_support()
                     .into_any_element()
             }
-            (Some(list), state) if !connection_stopped(state) => h_flex()
+            (Some(list), coverage) if !connection_stopped(coverage) => h_flex()
                 .flex_1()
                 .min_h_0()
                 .child(div().flex_1().min_w_0().h_full().child(list.clone()))
@@ -3762,14 +3767,17 @@ impl Workspace {
                     },
                 )
                 .into_any_element(),
-            (None, ConnectionState::Connected(version)) => centered(
+            (None, coverage) if coverage.watching() => centered(
                 v_flex()
                     .gap_1()
                     .items_center()
-                    .child(div().text_sm().child(format!(
-                        "Connected. Kubernetes {} ({})",
-                        version.git_version, version.platform
-                    )))
+                    .child(div().text_sm().child(match &cluster.state {
+                        ConnectionState::Connected(version) => format!(
+                            "Connected. Kubernetes {} ({})",
+                            version.git_version, version.platform
+                        ),
+                        _ => "Watching.".to_owned(),
+                    }))
                     .child(
                         div()
                             .text_sm()
@@ -3777,7 +3785,7 @@ impl Workspace {
                             .child("Pick a kind in the navigation."),
                     ),
             ),
-            (_, ConnectionState::AwaitingConfirmation) => centered(
+            (_, Coverage::Paused) => centered(
                 v_flex()
                     .id("connection-waiting")
                     .aria_label(state_label(&ConnectionState::AwaitingConfirmation))
@@ -3790,7 +3798,7 @@ impl Workspace {
                                  Flint connects once it can.",
                     )),
             ),
-            (_, ConnectionState::Failed(message)) => centered(
+            (_, Coverage::Failed(message)) => centered(
                 v_flex()
                     .gap_1()
                     .max_w(px(640.))
@@ -3814,7 +3822,7 @@ impl Workspace {
             _ => centered(connection_progress::connecting(
                 &cluster,
                 model.active_progress(),
-                model.sign_in_waits_for(&cluster.info.name).as_deref(),
+                waiting_for.as_deref(),
                 theme,
             )),
         };
@@ -4713,10 +4721,10 @@ struct HeaderControls {
 /// A cluster's header: none works while its connection failed (no namespaces to pick, nothing
 /// to watch; the main area offers Retry), and the namespace filter only for a namespaced kind.
 fn header_controls(
-    cluster: &ClusterSummary,
+    coverage: &Coverage,
     list: Option<&super::list::ResourceList>,
 ) -> HeaderControls {
-    let stopped = connection_stopped(&cluster.state);
+    let stopped = connection_stopped(coverage);
     HeaderControls {
         namespaces: !stopped && list.is_none_or(|l| l.namespaced()),
         keep_watching: !stopped,

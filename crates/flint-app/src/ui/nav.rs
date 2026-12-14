@@ -527,11 +527,6 @@ impl NavPanel {
             cx.notify();
         }
     }
-
-    pub fn states(&self) -> &HashMap<KindId, SyncState> {
-        &self.states
-    }
-
     pub fn set_states(
         &mut self,
         states: Vec<(KindId, SyncState)>,

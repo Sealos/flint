@@ -57,10 +57,25 @@ impl<'a> MemberState<'a> {
     /// Reads a member's state from its Home [`WatchedCard`].
     pub(super) fn from_watched(watched: &WatchedCard<'a>) -> Self {
         Self::Watched {
-            status: watched.status,
+            status: keep_state(&watched.coverage),
             unreachable: watched.unreachable.is_some(),
             card: watched.card.map(|home| &home.card),
         }
+    }
+}
+
+/// The store's state of a member, in the terms a set's summary counts.
+fn keep_state(coverage: &super::clusters::Coverage) -> KeepWatching {
+    use super::clusters::Coverage;
+    match coverage {
+        Coverage::NeedsSignIn { .. } => KeepWatching::SignInNeeded,
+        Coverage::Paused | Coverage::Failed(_) => KeepWatching::Paused,
+        Coverage::Watching { .. }
+        | Coverage::Reconnecting { .. }
+        | Coverage::Unreachable { .. }
+        | Coverage::WaitingTurn
+        | Coverage::Connecting { .. } => KeepWatching::Watching,
+        Coverage::NotWatched | Coverage::Idle | Coverage::OffThisSession => KeepWatching::Off,
     }
 }
 

@@ -18,7 +18,7 @@ use gpui_kit::component::{Selectable as _, Sizable as _, Theme};
 use gpui_kit::*;
 use jiff::Timestamp;
 
-use super::super::clusters::PickedCluster;
+use super::super::clusters::{Coverage, PickedCluster};
 use super::super::dashboard::FeedId;
 use super::super::dashboard::cluster_card::{
     CardActions, CardTarget, ClusterRead, unreadable_state,
@@ -291,24 +291,12 @@ impl Workspace {
     /// Every cluster in sidebar order, split into cards and rows.
     fn home_plan(&self, cx: &App) -> HomePlan {
         let model = self.model.read(cx);
-        let states = std::collections::HashMap::new();
         home::plan(model.clusters.iter().map(|cluster| {
             let name = cluster.info.name.as_str();
             let status = model
                 .keep_watching(name)
                 .map_or(KeepWatching::Off, |view| view.status);
-            // The sidebar's state names the card's: the selected cluster it calls watching, read
-            // from its own feed, gets a card too, and leaves it once no longer watched there.
-            let watched_here = status == KeepWatching::Off
-                && model.coverage(cluster, &states) == super::super::clusters::Coverage::Watching;
-            (
-                name,
-                if watched_here {
-                    KeepWatching::Watching
-                } else {
-                    status
-                },
-            )
+            (name, status, model.coverage(cluster))
         }))
     }
 
@@ -324,10 +312,8 @@ impl Workspace {
             .iter()
             .filter_map(|(cluster, status)| {
                 let summary = self.cluster_summary(cluster, cx)?;
-                let may_need_browser = model
-                    .keep_watching(cluster)
-                    .is_some_and(|view| view.may_need_browser);
-                let blocked = home::blocked_reason(*status, may_need_browser);
+                let coverage = model.coverage(summary);
+                let blocked = home::blocked_text(&coverage);
                 let server = summary.info.server.clone();
                 Some(HomeRead {
                     last_read: self.home.last_read.get(cluster.as_str()).copied(),
@@ -337,9 +323,10 @@ impl Workspace {
                         tag: model.cluster_tag(summary),
                         telemetry: blocked
                             .is_none()
-                            .then(|| model.core().telemetry(cluster))
+                            .then(|| model.core().cluster_status(cluster))
                             .flatten()
-                            .filter(|telemetry| telemetry.generation == summary.generation),
+                            .filter(|status| status.generation == summary.generation)
+                            .and_then(|status| status.telemetry),
                         blocked,
                         thresholds: model.settings.thresholds_for(cluster, server.as_deref()),
                         server: server.unwrap_or_default(),
@@ -360,21 +347,9 @@ impl Workspace {
         }
         if !self.home_shown(cx) {
             self.home.current = false;
-            // A kept cluster's card stays, so its Warning events and claims go on being read:
-            // coming back shows them at once. Only a card no longer kept lets its reads go.
-            let core = self.model.read(cx).core().clone();
-            let kept: Vec<String> = self
-                .home
-                .cards
-                .iter()
-                .map(|card| card.cluster().to_owned())
-                .filter(|cluster| self.model.read(cx).keep_watching_now(cluster))
-                .collect();
-            self.home.counts.hold(
-                &core,
-                SideNeed::EventsAndClaims,
-                kept.iter().map(String::as_str),
-            );
+            // Kept clusters' counts are held by the core while a feed reads them for keep
+            // watching: Home's own interest covers only what it shows.
+            self.home.counts.clear();
             return;
         }
         if self.home.reading {
@@ -514,9 +489,15 @@ impl Workspace {
                     .cluster_summary(&cluster, cx)
                     .is_some_and(|c| matches!(c.state, flint_core::ConnectionState::Connected(_)));
                 let waiting_for = model.sign_in_waits_for(&cluster);
-                let unreachable =
-                    view.and_then(|view| home::unreachable_reason(view, std::time::Instant::now()));
+                let coverage =
+                    summary.map_or(Coverage::NotWatched, |summary| model.coverage(summary));
+                let unreachable = home::unreachable_text(&coverage, std::time::Instant::now());
+                // Read only as the selected cluster: it may be kept watching from here.
+                let keep =
+                    (status == KeepWatching::Off).then(|| home::keep_button(view, settings_ok));
                 WatchedCard {
+                    coverage,
+                    keep,
                     // With no feed to read, it has no values to show: why stands in their place.
                     card: self
                         .home_card(&cluster, status, cx)
@@ -526,7 +507,6 @@ impl Workspace {
                     cancel: waiting_for.is_some() && !connected,
                     waiting_for,
                     cluster,
-                    status,
                     session: view.and_then(|view| view.session),
                     session_tip: view.and_then(keep_watching::session_tip),
                     sign_in,
@@ -575,7 +555,11 @@ impl Workspace {
                 .into_iter()
                 .map(|cluster| {
                     let view = model.keep_watching(&cluster);
-                    let (state, state_tip) = home::row_state(view);
+                    let coverage = self
+                        .cluster_summary(&cluster, cx)
+                        .map_or(Coverage::NotWatched, |summary| model.coverage(summary));
+                    let state = home::state_word(&coverage, None);
+                    let state_tip = view.and_then(keep_watching::session_tip);
                     HomeRow {
                         label: names.of(&cluster),
                         tag: self
@@ -594,14 +578,6 @@ impl Workspace {
     /// The problem list Home shows now.
     pub(in crate::ui) fn home_problems(&self, cx: &App) -> CrossClusterProblems {
         self.home_view(cx).problems
-    }
-
-    /// Lets Home read its cards again after [`Self::show_home_cards_for_test`], and reads them
-    /// once now, as a feed's change would.
-    #[cfg(test)]
-    pub(in crate::ui) fn refresh_home_for_test(&mut self, cx: &mut Context<Self>) {
-        self.home.frozen = false;
-        self.refresh_home(cx);
     }
 
     /// Shows `cards` on Home as if its feeds had read them, and reads none again, for tests.
@@ -742,7 +718,7 @@ impl Workspace {
                     line: set.line.clone(),
                 })
                 .collect(),
-            coverage: home::Coverage::of(&view.watched).line(),
+            coverage: home::FleetCoverage::of(&view.watched).line(),
             worst_first: view.worst_first,
             problems: view.problems.view_state(),
             watched: view
@@ -750,10 +726,10 @@ impl Workspace {
                 .iter()
                 .map(|watched| HomeCardState {
                     cluster: watched.cluster.clone(),
-                    status: home::status_word(watched.status),
+                    status: super::super::clusters::CoverageView::word(&watched.coverage),
                     sign_in_wait: watched.waiting_for.clone(),
                     note: watched.unreachable.clone(),
-                    dot: if home::dot_warns(watched.status, watched.unreachable.is_some()) {
+                    dot: if !watched.coverage.watching() {
                         "warning"
                     } else {
                         "watching"

@@ -45,6 +45,7 @@ enum Key {
     Connection(ClusterId, Phase),
     Progress,
     SignInWaits,
+    ClusterStatus,
     WritesEnded(ClusterId),
     Settings,
     Discovery(ClusterId),
@@ -68,6 +69,7 @@ fn key(event: &Event, next_error: &mut u64) -> Key {
         }
         Event::ConnectionProgress(_) => Key::Progress,
         Event::SignInWaits(_) => Key::SignInWaits,
+        Event::ClusterStatusChanged => Key::ClusterStatus,
         Event::WritesEnded { cluster, .. } => Key::WritesEnded(cluster.clone()),
         Event::SettingsChanged { .. } => Key::Settings,
         Event::DiscoveryChanged { cluster, .. } => Key::Discovery(cluster.clone()),

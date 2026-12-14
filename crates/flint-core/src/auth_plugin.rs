@@ -53,7 +53,7 @@ use crate::redact;
 mod run_queue;
 
 pub(crate) use run_queue::{
-    Reservation, RunQueue, SignInHold, SlotWaits, Turn, UNATTENDED_DEADLINE,
+    Reservation, RunQueue, SignInHold, SignInWaits, SlotWaits, Turn, UNATTENDED_DEADLINE,
     timeout_excluding_waits,
 };
 

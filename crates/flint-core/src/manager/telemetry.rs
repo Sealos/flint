@@ -20,9 +20,6 @@ use crate::credential::CredentialSource;
 use crate::handle::ConnectionState;
 use crate::telemetry::{SideInterest, SideNeed, Telemetry};
 
-/// What a held board entry says while keep watching connects in place of a feed that stopped.
-const HANDING_OVER: &str = "connecting in the background";
-
 /// A running feed and the connection attempt it follows.
 pub(super) struct SlotFeed {
     pub(super) attempt: u64,
@@ -228,12 +225,9 @@ impl ClusterManager {
                 .as_ref()
                 .is_some_and(|feed| !wanted || feed.attempt != slot.attempt)
             {
+                // Its last values stay on the board, carried, until the next feed of the slot
+                // reads, as long as the cluster is still followed ([`Self::publish_cluster_status`]).
                 slot.telemetry = None;
-                // Left while kept watching, with a kept feed still to come: its last values
-                // stay until that feed lists its own, so its card and row never blank.
-                if self.awaits_kept_feed(&id) {
-                    self.telemetry.hold_as(&id, HANDING_OVER);
-                }
             }
         }
         let running: Vec<&str> = self
@@ -242,20 +236,9 @@ impl ClusterManager {
             .filter(|slot| slot.telemetry.is_some())
             .map(|slot| slot.info.name.as_str())
             .collect();
-        // A held entry stays only while keep watching still waits for its own feed: once that
-        // feed lists its entry in place of the held one, or is no longer wanted, it goes.
-        let awaiting: Vec<String> = self
-            .clusters
-            .iter()
-            .map(|slot| slot.info.name.clone())
-            .filter(|id| self.awaits_kept_feed(id))
-            .collect();
         let keep = &self.keep;
-        self.telemetry.retain(|cluster| {
-            running.contains(&cluster)
-                || keep.holds_board_entry(cluster)
-                || awaiting.iter().any(|id| id == cluster)
-        });
+        self.telemetry
+            .retain(|cluster| running.contains(&cluster) || keep.holds_board_entry(cluster));
     }
 
     /// How long a pod on `id` may stay Pending and an autoscaler at its limit, at the server the

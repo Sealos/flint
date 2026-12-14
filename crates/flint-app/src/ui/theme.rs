@@ -808,7 +808,8 @@ pub(super) mod tests {
             UI,
         );
         // The disconnected dot is the row's only mark of that state.
-        let (not_connected, _) = crate::ui::clusters::Coverage::NotWatched.dot(t);
+        let (not_connected, _) =
+            crate::ui::clusters::CoverageView::dot(&crate::ui::clusters::Coverage::NotWatched, t);
         for (surface, bg) in [("sidebar", t.sidebar), ("active cluster", active_cluster)] {
             need(
                 &format!("disconnected mark on the {surface}"),

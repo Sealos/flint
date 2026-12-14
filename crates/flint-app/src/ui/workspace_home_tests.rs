@@ -322,13 +322,20 @@ async fn the_selected_cluster_is_watching_on_home_as_in_the_sidebar(cx: &mut Tes
         "workspace::SelectCluster",
         json!({"cluster": "kind-alpha"}),
     );
-    let model = t.model.clone();
+    let workspace = t.workspace.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| {
-        model.read(cx).active_cluster().is_some_and(|cluster| {
-            matches!(cluster.state, flint_core::ConnectionState::Connected(_))
-        })
+        workspace.read(cx).cluster.as_deref() == Some("kind-alpha")
     })
     .await;
+    // The core's store says its feed reads it, as once its slot connects.
+    t.model.update(cx, |model, _| {
+        model.set_presence_for_test(
+            "kind-alpha",
+            flint_core::cluster_status::Presence::Watching {
+                source: flint_core::cluster_status::FeedSource::Slot,
+            },
+        )
+    });
     dispatch(cx, &t, "workspace::OpenHome", json!(null));
     render(cx, &t);
     let s = state(cx, &t);
@@ -365,6 +372,9 @@ async fn the_selected_cluster_is_watching_on_home_as_in_the_sidebar(cx: &mut Tes
         workspace.read(cx).cluster.as_deref() == Some("kind-beta")
     })
     .await;
+    t.model.update(cx, |model, _| {
+        model.set_presence_for_test("kind-alpha", flint_core::cluster_status::Presence::Idle)
+    });
     dispatch(cx, &t, "workspace::OpenHome", json!(null));
     render(cx, &t);
     let Main::Home { unwatched, .. } = state(cx, &t).main else {

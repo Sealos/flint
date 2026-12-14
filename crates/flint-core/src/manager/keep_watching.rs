@@ -821,15 +821,19 @@ impl ClusterManager {
                 || (self.active.as_deref() != Some(id) && !self.wants_telemetry(id)))
     }
 
-    /// Whether `id` wants a kept feed of its own and that feed has listed nothing yet: a slot feed
-    /// stopped meanwhile leaves its last values on the board until then.
-    pub(super) fn awaits_kept_feed(&self, id: &str) -> bool {
-        self.wants_kept_feed(id)
-            && !self
-                .keep
-                .feeds
-                .get(id)
-                .is_some_and(|kept| kept.feed.is_some())
+    /// Whether `id`'s keep watching is turned off for this session alone.
+    pub(super) fn kept_off_for_session(&self, id: &str) -> bool {
+        matches!(self.keep.session.get(id), Some(SessionChoice::Off(_)))
+    }
+
+    /// When `id`'s failed background connection is tried again, while it waits to.
+    pub(super) fn kept_retry_at(&self, id: &str) -> Option<Instant> {
+        self.keep.retry_at.get(id).copied()
+    }
+
+    /// Whether `id`'s unattended sign-in was ended at its deadline: it may need a browser.
+    pub(super) fn keep_out_of_time(&self, id: &str) -> bool {
+        self.keep.out_of_time.contains(id)
     }
 
     /// Whether a kept feed may run for `id` at all, disconnected or not.
@@ -1523,7 +1527,7 @@ impl ClusterManager {
 
     /// Whether `id`'s kept connection is waiting for its first turn to connect this run, behind
     /// others: nothing has tried to reach it yet.
-    fn waiting_turn(&self, id: &str) -> bool {
+    pub(super) fn waiting_turn(&self, id: &str) -> bool {
         self.keep.feeds.get(id).is_some_and(|kept| {
             kept.connecting.is_some()
                 && (!self.keep.tried.contains(id)
@@ -1535,7 +1539,11 @@ impl ClusterManager {
 
     /// Why `id`'s latest background connection failed, while it is kept watching with no feed
     /// up and waits to try again: a feed that came up since, or a stop, clears it.
-    fn connect_failure(&self, id: &str, status: KeepWatching) -> Option<&cluster::SafeErrorText> {
+    pub(super) fn connect_failure(
+        &self,
+        id: &str,
+        status: KeepWatching,
+    ) -> Option<&cluster::SafeErrorText> {
         let fed = self
             .keep
             .feeds
@@ -1647,6 +1655,8 @@ impl ClusterManager {
     fn stop_keep_watching_now(&mut self, id: &ClusterId) {
         self.end_kept_now(id);
         self.keep.turned_off.insert(id.clone());
+        // A slot feed left running for keep watching stops with it, before the settings write.
+        self.stop_unwanted_telemetry();
     }
 
     /// Ends `id`'s feed, offer and consent at once.
@@ -2580,10 +2590,11 @@ mod saved_sign_in;
 #[path = "keep_watching_tests.rs"]
 pub(super) mod tests;
 
-// Leaving a kept cluster hands its slot's feed over (`telemetry.rs`).
+// Each cluster's one state (`presence.rs`) and the slot feed handed to keep watching
+// (`telemetry.rs`): #1261.
 #[cfg(test)]
-#[path = "keep_watching_handover_tests.rs"]
-mod keep_watching_handover_tests;
+#[path = "presence_tests.rs"]
+mod presence_tests;
 
 // The fleet home card's one sign-in (`member_sign_in.rs`), which runs on a kept connection.
 #[cfg(test)]

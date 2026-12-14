@@ -150,7 +150,7 @@ impl SideInterests {
         self.hold_with(|cluster| core.want_side_reads(cluster, need), clusters);
     }
 
-    fn hold_with<'a>(
+    pub(crate) fn hold_with<'a>(
         &mut self,
         want: impl Fn(&str) -> SideInterest,
         clusters: impl IntoIterator<Item = &'a str>,
