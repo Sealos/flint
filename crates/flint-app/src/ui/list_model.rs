@@ -549,7 +549,7 @@ impl ColumnWidths {
             return chars.clamp(NAME_MIN_CHARS, MAX_CHARS);
         }
         // Ages keep counting without new snapshots (and so without new measurements): leave
-        // room for the longest form `kubectl` prints ("5m30s", "3y45d").
+        // room for a full day and hour value such as "364d23h".
         if column.role == ColumnRole::Age || column.ty == ColumnType::Date {
             chars.max(AGE_CHARS)
         } else if column.role == ColumnRole::Ready {
@@ -762,7 +762,11 @@ impl<T: CellText> CellStyle<T> {
         };
         let chars = text.as_ref();
         // stale rows are already muted, and flint ready cells show health in the dot.
-        let tone = if flags.stale || !flags.health || column.role == ColumnRole::Ready {
+        let tone = if super::list_usage::is_usage(column.role)
+            && chars == super::list_usage::MISSING_TEXT
+        {
+            Tone::Muted
+        } else if flags.stale || !flags.health || column.role == ColumnRole::Ready {
             Tone::Normal
         } else {
             cell_tone(&column.name, chars, flags.finished)
@@ -2124,6 +2128,18 @@ mod tests {
         finished: false,
         masked: false,
     };
+
+    #[test]
+    fn only_missing_usage_is_muted() {
+        for column in flint_core::table::usage_columns() {
+            assert_eq!(style(&column, "—", WIDE, HEALTHY).tone, Tone::Muted);
+            assert_eq!(style(&column, "0", WIDE, HEALTHY).tone, Tone::Normal);
+        }
+        assert_eq!(
+            style(&value("Other"), "—", WIDE, HEALTHY).tone,
+            Tone::Normal
+        );
+    }
 
     #[test]
     fn flint_ready_leaves_health_coloring_to_the_dot() {

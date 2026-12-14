@@ -1723,7 +1723,7 @@ impl ResourceList {
                     _ => tooltip,
                 };
                 let tooltip = match usage_column
-                    .then(|| self.usage.hover(column.role, row_ix as usize))
+                    .then(|| self.usage.hover(column.role, row_ix as usize, &self.shown))
                     .flatten()
                 {
                     Some(hover) => Some(SharedString::from(hover)),

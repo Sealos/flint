@@ -2,7 +2,7 @@
 
 // module-tests: list_combined_tests.rs
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use flint_core::combined::{CombinedCell, CombinedMember, RowRef};
@@ -25,6 +25,7 @@ struct MemberUsage {
 #[derive(Clone, Debug, Default)]
 pub(super) struct CombinedUsage {
     values: HashMap<ClusterId, MemberUsage>,
+    not_installed: HashSet<ClusterId>,
     pub hint: Option<String>,
     widest: [usize; 2],
 }
@@ -45,7 +46,10 @@ impl CombinedUsage {
                 continue;
             };
             match source {
-                UsageSource::NotInstalled => missing.push(member.display_name.as_str()),
+                UsageSource::NotInstalled => {
+                    usage.not_installed.insert(member.snapshot.cluster.clone());
+                    missing.push(member.display_name.as_str());
+                }
                 UsageSource::NoFeed => no_feed.push(member.display_name.as_str()),
                 _ => {}
             }
@@ -101,6 +105,7 @@ impl CombinedUsage {
 
     pub fn forget(&mut self, cluster: &str) {
         self.values.remove(cluster);
+        self.not_installed.remove(cluster);
     }
 }
 
@@ -112,9 +117,25 @@ impl CombinedSource {
             .map(|member| &member.shown)
     }
 
+    pub(super) fn usage_hover(&self, at: RowRef, role: ColumnRole) -> Option<String> {
+        let member = &self.list.members()[at.member()];
+        if self.usage.not_installed.contains(member.cluster()) {
+            return Some("No metrics-server on this cluster.".into());
+        }
+        let (values, _) = self.usage_values(at)?;
+        values.hover(role, at.row(), member.snapshot())
+    }
+
     pub(super) fn cell(&self, at: RowRef, col: usize, now: i64) -> CombinedCell<'_> {
         let role = self.columns[col].role;
         if list_usage::is_usage(role) {
+            if self
+                .usage
+                .not_installed
+                .contains(self.list.members()[at.member()].cluster())
+            {
+                return CombinedCell::Value(list_usage::MISSING_TEXT.into());
+            }
             return self
                 .usage_values(at)
                 .and_then(|(values, _)| values.text(role, at.row()))
