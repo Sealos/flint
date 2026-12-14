@@ -190,13 +190,21 @@ fn a_bound_recording_keeps_only_the_lines_of_admitted_pods() {
     let lines = stored(&mut store, id, rows);
     assert_eq!(lines, ["web-1/app ours"], "only the admitted pod's line");
 
+    // Admitted only later (its workload could not be read when it was listed): lines were
+    // dropped, so, as after any loss, its stream stores no text until it restarts.
     streams.admit(&both);
     assert!(!streams.unadmitted(&both));
     buffer.push(line(&replacement, "later"));
     let mut rows = Vec::new();
     streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
     let lines = stored(&mut store, id, rows);
-    assert!(has(&lines, "web-2/app later"), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("later")), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("web-2/app") && l.contains("not recorded")),
+        "{lines:?}"
+    );
 }
 
 fn pods_streaming(sources: &[&Arc<LineSource>]) -> PodSetStatus {
