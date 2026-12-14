@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use super::{NavEvent, NavPanel, NavRow};
 use crate::ui::registry::ActionError;
 use crate::ui::support_tests::{
-    CURRENT_GENERATION, TestWorkspace, discovery, objects, open_workspace, pods, standard_sections,
+    CURRENT_GENERATION, TestWorkspace, discovery, entry, objects, open_workspace, pods,
+    standard_sections,
 };
 
 fn nav(cx: &mut TestAppContext, t: &TestWorkspace) -> Entity<NavPanel> {
@@ -65,29 +66,38 @@ fn count(objects: usize) -> ObjectCount {
 async fn more_expands_in_place_and_remembers_the_cluster(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
-    t.connect_alpha(cx, standard_sections()).await;
+    let mut sections = standard_sections();
+    sections[0]
+        .entries
+        .push(entry("batch", "jobs", "Job", "Jobs", true));
+    t.connect_alpha(cx, sections).await;
     let nav = nav(cx, &t);
     let pods = KindId::pods();
     let deployments = KindId::new("apps", "deployments");
+    let jobs = KindId::new("batch", "jobs");
     nav.update(cx, |nav, cx| {
         assert!(nav.folding());
         nav.set_states(
             vec![
                 (pods.clone(), SyncState::Synced),
-                (
-                    deployments.clone(),
-                    SyncState::Failed {
-                        error: "forbidden".into(),
-                        cause: Some(RefusalCause::Denied),
-                    },
-                ),
+                (deployments.clone(), SyncState::Synced),
+                (jobs.clone(), SyncState::Synced),
             ],
-            vec![(pods, count(1)), (deployments, count(0))],
+            vec![(pods, count(1)), (deployments, count(0)), (jobs, count(0))],
             cx,
         );
     });
     assert!(t.find(cx, "nav-more-Workloads").is_some());
+    assert_eq!(
+        t.label(cx, "nav-more-Workloads").as_deref(),
+        Some("2 empty")
+    );
+    assert_eq!(
+        t.label(cx, "nav-more-Workloads-chevron").as_deref(),
+        Some("collapsed")
+    );
     assert!(t.find(cx, "nav-deployments.apps").is_none());
+    assert!(t.find(cx, "nav-jobs.batch").is_none());
 
     let events = Rc::new(RefCell::new(Vec::new()));
     let seen = events.clone();
@@ -98,6 +108,11 @@ async fn more_expands_in_place_and_remembers_the_cluster(cx: &mut TestAppContext
     });
     t.click(cx, "nav-more-Workloads");
     assert!(t.find(cx, "nav-deployments.apps").is_some());
+    assert!(t.find(cx, "nav-jobs.batch").is_some());
+    assert_eq!(
+        t.label(cx, "nav-more-Workloads-chevron").as_deref(),
+        Some("expanded")
+    );
     assert_eq!(
         *events.borrow(),
         [NavEvent::MoreToggled {
@@ -109,9 +124,8 @@ async fn more_expands_in_place_and_remembers_the_cluster(cx: &mut TestAppContext
     let workloads = &state.sections[0];
     assert_eq!(
         (workloads.count, workloads.more, workloads.more_expanded),
-        (1, 1, true)
+        (1, 2, true)
     );
-    assert_eq!(workloads.entries[1].marker, Some("failed"));
     t.click(cx, ("nav-section", 0usize));
     let state = nav.read_with(cx, |n, _| n.view_state().unwrap());
     assert!(state.sections[0].collapsed);
@@ -119,6 +133,148 @@ async fn more_expands_in_place_and_remembers_the_cluster(cx: &mut TestAppContext
     assert!(t.find(cx, "nav-more-Workloads").is_none());
     t.click(cx, ("nav-section", 0usize));
     assert!(t.find(cx, "nav-deployments.apps").is_some());
+}
+
+#[gpui_kit::test]
+async fn single_empty_kind_shows_inline_without_more_row(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    let nav = nav(cx, &t);
+    let pods = KindId::pods();
+    let deployments = KindId::new("apps", "deployments");
+    nav.update(cx, |nav, cx| {
+        nav.set_states(
+            vec![
+                (pods.clone(), SyncState::Synced),
+                (deployments.clone(), SyncState::Synced),
+            ],
+            vec![(pods, count(1)), (deployments, count(0))],
+            cx,
+        );
+    });
+    assert!(t.find(cx, "nav-more-Workloads").is_none());
+    assert!(t.find(cx, "nav-deployments.apps").is_some());
+    let state = nav.read_with(cx, |n, _| n.view_state().unwrap());
+    let workloads = &state.sections[0];
+    assert_eq!(workloads.more, 0);
+    let kinds: Vec<&str> = workloads.entries.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["pods", "deployments.apps"]);
+}
+
+#[gpui_kit::test]
+async fn expanding_and_selecting_keep_fixed_discovery_order(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let mut sections = standard_sections();
+    sections[0].entries = vec![
+        entry("", "pods", "Pod", "Pods", true),
+        entry("apps", "deployments", "Deployment", "Deployments", true),
+        entry(
+            "",
+            "replicationcontrollers",
+            "ReplicationController",
+            "Replication Controllers",
+            true,
+        ),
+        entry("batch", "jobs", "Job", "Jobs", true),
+        entry("batch", "cronjobs", "CronJob", "Cron Jobs", true),
+    ];
+    t.connect_alpha(cx, sections).await;
+    let nav = nav(cx, &t);
+    let pods = KindId::pods();
+    let deployments = KindId::new("apps", "deployments");
+    let rc = KindId::new("", "replicationcontrollers");
+    let jobs = KindId::new("batch", "jobs");
+    let cronjobs = KindId::new("batch", "cronjobs");
+    nav.update(cx, |nav, cx| {
+        nav.set_states(
+            vec![
+                (pods.clone(), SyncState::Synced),
+                (deployments.clone(), SyncState::Synced),
+                (rc.clone(), SyncState::Synced),
+                (jobs.clone(), SyncState::Synced),
+                (cronjobs.clone(), SyncState::Synced),
+            ],
+            vec![
+                (pods.clone(), count(1)),
+                (deployments.clone(), count(0)),
+                (rc.clone(), count(0)),
+                (jobs.clone(), count(0)),
+                (cronjobs.clone(), count(1)),
+            ],
+            cx,
+        );
+    });
+
+    let workload_kinds = |cx: &mut TestAppContext| -> Vec<String> {
+        nav.read_with(cx, |n, _| {
+            n.view_state().unwrap().sections[0]
+                .entries
+                .iter()
+                .map(|e| e.kind.clone())
+                .collect()
+        })
+    };
+    let expected_all = [
+        "pods",
+        "deployments.apps",
+        "replicationcontrollers",
+        "jobs.batch",
+        "cronjobs.batch",
+    ];
+
+    assert_eq!(workload_kinds(cx), ["pods", "cronjobs.batch"]);
+    assert_eq!(
+        t.label(cx, "nav-more-Workloads").as_deref(),
+        Some("3 empty")
+    );
+    // The more row sits at the end of Workloads, after the last kind and before Network.
+    let rows = nav.read_with(cx, |n, _| n.rows());
+    assert_eq!(
+        rows[..5],
+        [
+            NavRow::Section("Workloads".into()),
+            NavRow::Kind(pods.clone()),
+            NavRow::Kind(cronjobs.clone()),
+            NavRow::More("Workloads".into()),
+            NavRow::Section("Network".into()),
+        ]
+    );
+
+    // Expanding shows all kinds in fixed discovery order, with the more row still at the end.
+    t.click(cx, "nav-more-Workloads");
+    assert_eq!(workload_kinds(cx), expected_all);
+    let rows = nav.read_with(cx, |n, _| n.rows());
+    assert_eq!(
+        rows[..8],
+        [
+            NavRow::Section("Workloads".into()),
+            NavRow::Kind(pods.clone()),
+            NavRow::Kind(deployments.clone()),
+            NavRow::Kind(rc.clone()),
+            NavRow::Kind(jobs.clone()),
+            NavRow::Kind(cronjobs.clone()),
+            NavRow::More("Workloads".into()),
+            NavRow::Section("Network".into()),
+        ]
+    );
+
+    // Collapsing and selecting a hidden kind shows it in its fixed place, not at the top or end.
+    t.click(cx, "nav-more-Workloads");
+    nav.update(cx, |nav, cx| nav.set_selected(Some(rc.clone()), cx));
+    assert_eq!(
+        workload_kinds(cx),
+        ["pods", "replicationcontrollers", "cronjobs.batch"]
+    );
+    assert_eq!(
+        t.label(cx, "nav-more-Workloads").as_deref(),
+        Some("2 empty")
+    );
+
+    // Expanding again keeps the exact same discovery order.
+    t.click(cx, "nav-more-Workloads");
+    assert_eq!(workload_kinds(cx), expected_all);
 }
 
 // covers UP-57: On view mode shows the full tree, and nothing is folded while folding is off.
@@ -157,6 +313,10 @@ async fn empty_groups_expand_to_collapsed_headers(cx: &mut TestAppContext) {
         );
     });
     assert!(t.find(cx, "nav-empty-groups").is_some());
+    assert_eq!(
+        t.label(cx, "nav-empty-groups-chevron").as_deref(),
+        Some("collapsed")
+    );
     assert!(t.find(cx, ("nav-section", 4usize)).is_none());
     let state = nav.read_with(cx, |n, _| n.view_state().unwrap());
     assert_eq!(state.empty_groups, 1);
@@ -167,6 +327,10 @@ async fn empty_groups_expand_to_collapsed_headers(cx: &mut TestAppContext) {
         json!({"section": "", "more": true}),
     )
     .unwrap();
+    assert_eq!(
+        t.label(cx, "nav-empty-groups-chevron").as_deref(),
+        Some("expanded")
+    );
     assert!(t.find(cx, ("nav-section", 4usize)).is_some());
     let state = nav.read_with(cx, |n, _| n.view_state().unwrap());
     assert!(state.empty_groups_expanded);
@@ -187,13 +351,21 @@ async fn empty_groups_expand_to_collapsed_headers(cx: &mut TestAppContext) {
 async fn enter_toggles_more_and_the_cursor_follows_visible_rows(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
-    t.connect_alpha(cx, standard_sections()).await;
+    let mut sections = standard_sections();
+    sections[0]
+        .entries
+        .push(entry("batch", "jobs", "Job", "Jobs", true));
+    t.connect_alpha(cx, sections).await;
     let nav = nav(cx, &t);
     let deployments = KindId::new("apps", "deployments");
+    let jobs = KindId::new("batch", "jobs");
     nav.update(cx, |nav, cx| {
         nav.set_states(
-            vec![(deployments.clone(), SyncState::Synced)],
-            vec![(deployments.clone(), count(0))],
+            vec![
+                (deployments.clone(), SyncState::Synced),
+                (jobs.clone(), SyncState::Synced),
+            ],
+            vec![(deployments.clone(), count(0)), (jobs.clone(), count(0))],
             cx,
         );
     });
@@ -211,14 +383,20 @@ async fn enter_toggles_more_and_the_cursor_follows_visible_rows(cx: &mut TestApp
     );
     t.press(cx, "enter");
     assert!(t.find(cx, "nav-deployments.apps").is_some());
+    assert!(t.find(cx, "nav-jobs.batch").is_some());
     t.press(cx, "enter");
     assert!(t.find(cx, "nav-deployments.apps").is_none());
+    assert!(t.find(cx, "nav-jobs.batch").is_none());
 
-    // Only the count changes. The row goes away and the cursor returns to a visible one.
+    // Only the count changes: one empty kind left is not worth a row, so it shows inline and the
+    // cursor returns to a visible row.
     nav.update(cx, |nav, cx| {
         assert!(nav.set_states(
-            vec![(deployments.clone(), SyncState::Synced)],
-            vec![(deployments, count(1))],
+            vec![
+                (deployments.clone(), SyncState::Synced),
+                (jobs.clone(), SyncState::Synced),
+            ],
+            vec![(deployments, count(1)), (jobs, count(0))],
             cx,
         ));
     });
@@ -228,6 +406,7 @@ async fn enter_toggles_more_and_the_cursor_follows_visible_rows(cx: &mut TestApp
     );
     assert!(t.find(cx, "nav-more-Workloads").is_none());
     assert!(t.find(cx, "nav-deployments.apps").is_some());
+    assert!(t.find(cx, "nav-jobs.batch").is_some());
 }
 
 // covers UP-03, UP-20, UP-22: the cluster shows "connecting", then "connected" with the server
@@ -641,14 +820,18 @@ fn shown(nav: &Entity<NavPanel>, cx: &mut TestAppContext) -> crate::ui::view_sta
 // losing the discovery with the connection, or another cluster, starts over.
 #[gpui_kit::test]
 fn a_discovery_refresh_keeps_usage_but_a_new_connection_starts_over(cx: &mut TestAppContext) {
-    use crate::ui::support_tests::{entry, section};
+    use crate::ui::support_tests::section;
     let nav = cx.new(NavPanel::new);
-    let first = std::sync::Arc::new(discovery(standard_sections()));
+    let mut base = standard_sections();
+    base[0]
+        .entries
+        .push(entry("batch", "jobs", "Job", "Jobs", true));
+    let first = std::sync::Arc::new(discovery(base.clone()));
     nav.update(cx, |nav, cx| {
         nav.set_cluster(Some("a".into()), Some(first.clone()), None, cx);
         nav.set_folding(true, cx);
     });
-    let ids = entries_of(&standard_sections());
+    let ids = entries_of(&base);
     let all: Vec<&KindId> = ids.iter().collect();
     let counts: Vec<_> = ids
         .iter()
@@ -659,10 +842,10 @@ fn a_discovery_refresh_keeps_usage_but_a_new_connection_starts_over(cx: &mut Tes
         let state = shown(&nav, cx);
         (state.sections[0].entries.len(), state.sections[0].more)
     };
-    assert_eq!(workloads(cx), (1, 1));
+    assert_eq!(workloads(cx), (1, 2));
 
     // A CRD appears: a new discovery, with the same kinds beside it.
-    let mut sections = standard_sections();
+    let mut sections = base;
     sections.push(section(
         "gadgets.example.com",
         flint_core::SectionKind::ApiGroup,
@@ -678,7 +861,7 @@ fn a_discovery_refresh_keeps_usage_but_a_new_connection_starts_over(cx: &mut Tes
     nav.update(cx, |nav, cx| {
         nav.set_cluster(Some("a".into()), Some(refreshed.clone()), None, cx)
     });
-    assert_eq!(workloads(cx), (1, 1), "deployments stay folded");
+    assert_eq!(workloads(cx), (1, 2), "empty workloads stay folded");
 
     // The connection is lost and comes back: nothing is known, so every kind shows.
     nav.update(cx, |nav, cx| {
@@ -687,7 +870,53 @@ fn a_discovery_refresh_keeps_usage_but_a_new_connection_starts_over(cx: &mut Tes
     nav.update(cx, |nav, cx| {
         nav.set_cluster(Some("a".into()), Some(refreshed), None, cx)
     });
-    assert_eq!(workloads(cx), (2, 0));
+    assert_eq!(workloads(cx), (3, 0));
+}
+
+#[gpui_kit::test]
+fn a_denied_kind_stays_visible_and_is_not_counted_as_empty(cx: &mut TestAppContext) {
+    let nav = cx.new(NavPanel::new);
+    let mut base = standard_sections();
+    base[0]
+        .entries
+        .push(entry("batch", "jobs", "Job", "Jobs", true));
+    base[0]
+        .entries
+        .push(entry("batch", "cronjobs", "CronJob", "Cron Jobs", true));
+    let found = Arc::new(discovery(base.clone()));
+    nav.update(cx, |nav, cx| {
+        nav.set_cluster(Some("a".into()), Some(found), None, cx);
+        nav.set_folding(true, cx);
+    });
+    let pods = KindId::pods();
+    let deployments = KindId::new("apps", "deployments");
+    let ids = entries_of(&base);
+    let states: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let state = if *id == deployments {
+                SyncState::Failed {
+                    error: "forbidden".into(),
+                    cause: Some(RefusalCause::Denied),
+                }
+            } else {
+                SyncState::Synced
+            };
+            (id.clone(), state)
+        })
+        .collect();
+    let counts: Vec<_> = ids
+        .iter()
+        .map(|id| (id.clone(), count(usize::from(*id == pods))))
+        .collect();
+    nav.update(cx, |nav, cx| nav.set_states(states, counts, cx));
+
+    let state = shown(&nav, cx);
+    let workloads = &state.sections[0];
+    let kinds: Vec<&str> = workloads.entries.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["pods", "deployments.apps"]);
+    assert_eq!(workloads.entries[1].marker, Some("failed"));
+    assert_eq!(workloads.more, 2);
 }
 
 // covers UP-57: in a cluster set a kind is in use if any member has an object, the set folds only
@@ -696,10 +925,18 @@ fn a_discovery_refresh_keeps_usage_but_a_new_connection_starts_over(cx: &mut Tes
 fn a_cluster_set_folds_by_the_usage_of_all_its_members(cx: &mut TestAppContext) {
     use crate::ui::set_kinds::MemberKinds;
     use crate::ui::support_tests::discovery;
+    let mut base = standard_sections();
+    base[1].entries.push(entry(
+        "networking.k8s.io",
+        "ingresses",
+        "Ingress",
+        "Ingresses",
+        true,
+    ));
     let member = |name: &str| MemberKinds {
         cluster: name.into(),
         shown: name.into(),
-        discovery: Some(std::sync::Arc::new(discovery(standard_sections()))),
+        discovery: Some(std::sync::Arc::new(discovery(base.clone()))),
         complete: true,
         signed_out: false,
         invalid: false,
@@ -709,7 +946,7 @@ fn a_cluster_set_folds_by_the_usage_of_all_its_members(cx: &mut TestAppContext) 
         nav.set_cluster_set(Some(vec![member("a"), member("b")]), None, cx);
         nav.set_folding(true, cx);
     });
-    let ids = entries_of(&standard_sections());
+    let ids = entries_of(&base);
     let all: Vec<&KindId> = ids.iter().collect();
     let counts = |used: &KindId| {
         ids.iter()
@@ -734,7 +971,7 @@ fn a_cluster_set_folds_by_the_usage_of_all_its_members(cx: &mut TestAppContext) 
     let state = shown(&nav, cx);
     assert_eq!(state.sections[0].entries.len(), 2);
     assert_eq!(state.sections[0].more, 0);
-    assert_eq!(state.sections[1].more, 1);
+    assert_eq!(state.sections[1].more, 2);
     assert_eq!(state.empty_groups, 1);
 
     // One member on On view: the set shows the full tree.

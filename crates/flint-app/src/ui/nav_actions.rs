@@ -62,15 +62,17 @@ impl NavPanel {
         }
     }
 
-    /// Right: opens the section under the cursor.
+    /// Right: opens the section or more row under the cursor.
     fn expand_cursor(&mut self, cx: &mut Context<Self>) {
-        if let Some(NavRow::Section(title)) = self.cursor() {
-            self.set_collapsed(&title, Some(false), cx);
+        match self.cursor() {
+            Some(NavRow::Section(title)) => self.set_collapsed(&title, Some(false), cx),
+            Some(NavRow::More(key)) => self.set_more_expanded(&key, true, cx),
+            _ => {}
         }
     }
 
-    /// Left: closes the section under the cursor, or the section of the kind under it, which
-    /// the cursor moves to.
+    /// Left: closes the section or expanded more row under the cursor, or the section of the kind
+    /// under it, which the cursor moves to.
     fn collapse_cursor(&mut self, cx: &mut Context<Self>) {
         let title = match self.cursor() {
             Some(NavRow::Section(title)) => title,
@@ -79,8 +81,20 @@ impl NavPanel {
                 None => return,
             },
             Some(NavRow::ExternalSecrets) => CONFIG_AND_STORAGE.to_owned(),
-            Some(NavRow::More(key)) if key != EMPTY_GROUPS_KEY => key,
-            _ => return,
+            Some(NavRow::More(key)) => {
+                if self
+                    .tree()
+                    .is_some_and(|(cluster, _)| self.more_expanded(cluster, &key))
+                {
+                    self.set_more_expanded(&key, false, cx);
+                    return;
+                }
+                if key == EMPTY_GROUPS_KEY {
+                    return;
+                }
+                key
+            }
+            None => return,
         };
         self.cursor = Some(NavRow::Section(title.clone()));
         self.scroll_to_cursor = true;
@@ -142,13 +156,28 @@ impl NavPanel {
         let Some(cluster) = self.tree().map(|(cluster, _)| cluster.clone()) else {
             return;
         };
+        let open = !self.more_expanded(&cluster, key);
+        self.set_more_expanded(key, open, cx);
+    }
+
+    /// Sets a more row open (`true`) or closed (`false`), emitting [`NavEvent::MoreToggled`]
+    /// only when its state changes.
+    fn set_more_expanded(&mut self, key: &str, open: bool, cx: &mut Context<Self>) {
+        let Some(cluster) = self.tree().map(|(cluster, _)| cluster.clone()) else {
+            return;
+        };
         let mut expanded = self
             .expanded_more
             .get(&cluster)
             .cloned()
             .unwrap_or_default();
-        if !expanded.remove(key) {
-            expanded.insert(key.to_owned());
+        let changed = if open {
+            expanded.insert(key.to_owned())
+        } else {
+            expanded.remove(key)
+        };
+        if !changed {
+            return;
         }
         self.set_expanded_more(&cluster, expanded.clone(), cx);
         cx.emit(NavEvent::MoreToggled { cluster, expanded });
@@ -405,6 +434,13 @@ mod tests {
                 vec![
                     entry("", "services", "Service", "Services", true),
                     entry("", "endpoints", "Endpoints", "Endpoints", true),
+                    entry(
+                        "networking.k8s.io",
+                        "ingresses",
+                        "Ingress",
+                        "Ingresses",
+                        true,
+                    ),
                 ],
             ),
             section(
