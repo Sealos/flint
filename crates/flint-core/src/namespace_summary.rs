@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::dashboard::namespace_problems;
 use crate::metrics::{MetricsError, PodSample, Usage};
 use crate::problem_objects::ProblemObjects;
-use crate::problems::{Problem, ProblemId, ProblemKind};
+use crate::problems::ProblemKind;
 use crate::telemetry::{PodKey, SideInterest, SideNeed, TelemetryUpdates, UsageRead};
 use crate::{ClusterId, CoreHandle, KindId, KindSnapshot, NamespaceLimit, Subscription};
 use tokio::sync::watch;
@@ -286,8 +286,8 @@ impl Default for ProblemRead {
 impl ProblemRead {
     #[cfg(feature = "test-support")]
     pub fn for_tests(
-        problems: Vec<Problem>,
-        settling: Vec<ProblemId>,
+        problems: Vec<crate::problems::Problem>,
+        settling: Vec<crate::problems::ProblemId>,
         unchecked: Vec<ProblemKind>,
     ) -> Self {
         Self {

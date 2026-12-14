@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::metrics::{ContainerMetrics, PodMetrics};
-use crate::problems::{ProblemSubject, WorkloadKind};
+use crate::problems::{Problem, ProblemId, ProblemSubject, WorkloadKind};
 use crate::{Cell, Column, ColumnRole, ColumnType, ListFormat, Row, SyncState};
 
 fn pod(namespace: &str, name: &str) -> Arc<Row> {

@@ -29,7 +29,7 @@ use std::collections::HashMap;
 
 use crate::dashboard::{ProblemCategory, ProblemCounts};
 use crate::external_secrets::{EsKind, health::Subject as EsSubject};
-use crate::problems::{Problem, ProblemId, ProblemSeverity, ProblemSubject, Scaler, WorkloadKind};
+use crate::problems::{ProblemId, ProblemSeverity, ProblemSubject, Scaler, WorkloadKind};
 
 /// The kind of object a problem is counted against: one resource list each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -306,8 +306,13 @@ impl ProblemObjects {
     }
 
     /// The objects of `problems` with every category read, leaving out the `settling` ones. For a
-    /// pass whose hold-downs were already judged elsewhere.
-    pub(crate) fn from_problems(problems: &[Problem], settling: &[ProblemId]) -> Self {
+    /// pass whose hold-downs were already judged elsewhere. Tests only: a feed's pass comes from
+    /// the summariser.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn from_problems(
+        problems: &[crate::problems::Problem],
+        settling: &[ProblemId],
+    ) -> Self {
         let mut objects = ObjectsBuilder::new();
         for problem in problems {
             if settling.contains(&problem.id) {
