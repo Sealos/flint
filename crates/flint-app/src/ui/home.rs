@@ -452,7 +452,7 @@ pub(super) struct HomeRow {
 pub(super) fn row_state(view: Option<&KeepWatchView>) -> (String, Option<&'static str>) {
     let tip = view.and_then(keep_watching::session_tip);
     match view.and_then(|view| view.session) {
-        Some(false) => (keep_watching::for_session("paused", Some(false)), tip),
+        Some(false) => (keep_watching::for_session("off", Some(false)), tip),
         _ => ("not watched".to_owned(), tip),
     }
 }
@@ -1157,6 +1157,14 @@ mod tests {
             route: None,
             grant_route: None,
         }
+    }
+
+    #[test]
+    fn a_row_turned_off_for_the_session_says_off() {
+        let mut off = view(KeepWatching::Off, None);
+        assert_eq!(super::row_state(Some(&off)).0, "not watched");
+        off.session = Some(false);
+        assert_eq!(super::row_state(Some(&off)).0, "off · this session");
     }
 
     // covers UP-139: a card whose state is the session's choice alone says so.
