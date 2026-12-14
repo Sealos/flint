@@ -1515,7 +1515,8 @@ Deferred until cluster sets are scheduled (#199).
   The notification follows the cluster's alert choice; with alerts off, the recording is still made and listed. It
   shows at once on the Recordings screen, the detail pane and the row menu.
 - Tests: unit (`recordings/trigger.rs`, `logs/workload.rs` pod cap, `recordings/capture_tests.rs`, `settings.rs`
-  round trip, `notifications.rs`, `manager/recordings_tests.rs` published starts and ends), app e2e
+  round trip, `notifications.rs`, `manager/recordings_tests.rs` published starts and ends), e2e
+  (`tests/recordings.rs`: an automatic start is published), app e2e
   (`tests/app/recordings.rs`: an automatic recording shows on the open Recordings screen).
 
 ### UP-112 Replay what happened
@@ -1533,7 +1534,8 @@ Deferred until cluster sets are scheduled (#199).
   first (Enter cancels) and is refused while it runs. A recording a Flint that crashed or was force-quit left open
   lists as Interrupted, not running, as soon as that Flint is gone, so Delete is offered at once; listing never
   ends or changes it. Its timeline ends at the last it stored or paused, not now; once another Flint writes to the
-  store it is ended there, and still lists as Interrupted. With no recording yet, the screen says how to record one and offers Home's problems and the
+  store it is ended there, and still lists as Interrupted. So does one whose end this Flint could not store (a
+  full disk); Stop ends it there. With no recording yet, the screen says how to record one and offers Home's problems and the
   automatic recording settings.
 - Tests: unit (`recordings_model` an interrupted axis, `recordings/read.rs`, `recordings/store_tests.rs` gone writers,
   `manager/recordings_tests.rs`), ui (`ui/recordings_tests.rs`, leaks too), e2e (`tests/recordings.rs`: a recording a

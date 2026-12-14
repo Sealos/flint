@@ -450,19 +450,21 @@ impl Workspace {
             uid: Some(a.uid.clone()),
         };
         let started = core.start_recording(&at.cluster, read, &at.namespace, at.target.clone());
+        let published = core.running_recordings();
         self.recording_actions.starting.push(at.clone());
         self.tell_detail_recording(cx);
         let task = cx.spawn(async move |this, cx| {
             let started = started.await;
             let _ = this.update(cx, |ws, cx| {
+                // The core published the start before answering: take it now, so Starting turns
+                // straight into Stop rather than into Record until the follower catches up.
+                let running = published.borrow().clone();
                 ws.recording_actions.starting.retain(|s| *s != at);
+                ws.set_running_recordings(running, cx);
                 ws.tell_detail_recording(cx);
                 match started {
                     Ok(_) => ws.show_recording_note(format!("Recording {}", at.label()), cx),
                     Err(why) => ws.refuse(format!("Can't record {}: {why}", at.label()), cx),
-                }
-                if let Some(view) = ws.recordings.clone() {
-                    view.update(cx, |view, cx| view.refresh(cx));
                 }
             });
         });
@@ -495,9 +497,9 @@ impl Workspace {
                     ),
                     (false, false) => ws.refuse("The recording had already ended".into(), cx),
                 }
-                if let Some(view) = ws.recordings.clone() {
-                    view.update(cx, |view, cx| view.refresh(cx));
-                }
+                // Its end, published before Stop answered, shows at once.
+                let running = core.running_recordings().borrow().clone();
+                ws.set_running_recordings(running, cx);
             });
         });
         self.keep_call(task);

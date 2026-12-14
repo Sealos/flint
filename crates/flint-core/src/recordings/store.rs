@@ -686,6 +686,20 @@ impl Store {
         self.end_running()
     }
 
+    /// Ends recordings this writer ran whose end it could not store then (the file was full, or
+    /// a write failed): at the last each stored, marked interrupted, as a gone writer's are.
+    pub fn end_unstored(&mut self, ids: &[RecordingId]) -> Result<(), RecordingError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.ensure_wal_room()?;
+        let ids: Vec<i64> = ids.iter().map(|id| id.0).collect();
+        let tx = self.conn.transaction()?;
+        end_interrupted(&tx, &ids)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Ends what a writer that is gone left running ([`abandoned`]). Its streams are gone, and
     /// so is what was known about them, so a stream must not continue the same recording
     /// mid-block. Recordings of writers still open, in this process or another, go on.
