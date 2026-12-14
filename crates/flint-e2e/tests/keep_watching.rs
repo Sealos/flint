@@ -1471,7 +1471,8 @@ fn the_setting_is_typed_and_capped_on_write() {
 
 /// A token that expires in 15 minutes, as `aws eks get-token` gives, after a second's work.
 const FIFTEEN_MINUTES: &str = "sleep 1\n\
-                               at=$(date -u -v+15M +%Y-%m-%dT%H:%M:%SZ)\n\
+                               at=$(date -u -d '+15 minutes' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null \
+                               || date -u -v+15M +%Y-%m-%dT%H:%M:%SZ)\n\
                                printf '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\
                                \"kind\":\"ExecCredential\",\"status\":{\"token\":\"t\",\
                                \"expirationTimestamp\":\"%s\"}}' \"$at\"\n";
@@ -1500,6 +1501,7 @@ async fn a_saved_consent_reads_the_cluster_at_once_after_a_restart_with_files_wa
     .unwrap();
     let saved = settings::load_settings(&config).unwrap();
     let paths = vec![f.earlier.clone(), f.file.clone()];
+    let before = run_lines(&f.runs).len();
     let core = Core::start_watching_files_with(next, paths, saved, "a").await;
     let read = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -1520,6 +1522,9 @@ async fn a_saved_consent_reads_the_cluster_at_once_after_a_restart_with_files_wa
         run_lines(&f.runs)
     );
     assert_eq!(status, KeepWatching::Watching);
+    // The run the watcher's read ended, and the one after it: no more.
+    let runs = run_lines(&f.runs).len() - before;
+    assert!((1..=2).contains(&runs), "{runs} runs");
     assert!(f.b.writes().is_empty(), "{:?}", f.b.writes());
     drop((first, core));
 }

@@ -78,14 +78,14 @@ fn up_123_home_alone_reads_a_kept_plugin_cluster_after_a_restart() -> Result<()>
         "settings::EditClusterKeepWatching",
         json!({ "cluster": context, "enabled": true }),
     )?;
-    until(
-        "the background sign-in switch",
-        || app.bounds("settings-override-0-sign-in").is_ok(),
-        |shown| *shown,
-    )?;
+    let consent = "/settings/thresholds/overrides/0/sign_in_consent";
+    app.wait_for(consent, Equals(false.into()))?;
     app.click("settings-override-0-sign-in")?;
+    app.wait_for(consent, Equals(true.into()))?;
     app.dispatch("settings::SaveSettings", Value::Null)?;
-    app.wait_for("/settings/dirty", Equals(false.into()))?;
+    let state = app.wait_for("/settings/dirty", Equals(false.into()))?;
+    let row = &state["settings"]["thresholds"]["overrides"][0];
+    assert_eq!(row["keep_watching_note"], Value::Null, "{row}");
     let path = app.config_dir().join("settings.toml");
     until(
         "the consent saved with the entry",
