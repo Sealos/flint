@@ -195,9 +195,8 @@ impl Workspace {
         let close = workspace.downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
             let close = close.clone();
-            #[cfg(feature = "automation")]
-            let dialog = dialog.entrance(gpui_kit::component::dialog::DialogEntrance::None);
             dialog
+                .entrance(confirm::dialog_entrance())
                 .w(px(MODAL_WIDTH))
                 .p_0()
                 .close_button(false)
