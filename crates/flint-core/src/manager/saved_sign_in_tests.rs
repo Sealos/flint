@@ -381,18 +381,48 @@ async fn an_off_sent_just_before_a_quit_is_still_written() {
 }
 
 #[tokio::test]
-async fn a_definition_reloaded_while_it_is_read_back_asks_again() {
+async fn a_definition_changed_while_it_is_read_back_asks_again() {
     let plugin = plugin();
     let config = tempfile::tempdir().unwrap();
     drop(allowed(&plugin, config.path()).await);
+
+    let (mut manager, path) = launched(&plugin, config.path());
+    manager.sync_keep_watching();
+    manager.sync_saved_sign_ins().await;
+    assert!(manager.keep.restoring.contains("dev"));
+    // A change lands before the answer, and is undone: the slot read back is gone.
+    edit(
+        &path,
+        "    user: u\n",
+        "    user: u\n    namespace: other\n",
+    );
+    manager.reload_kubeconfig().await;
+    edit(
+        &path,
+        "    user: u\n    namespace: other\n",
+        "    user: u\n",
+    );
+    manager.reload_kubeconfig().await;
+    settle(&mut manager).await;
+    assert_eq!(manager.keep_status("dev"), KeepWatching::NeedsConfirming);
+    assert_eq!(saved(config.path()), None);
+}
+
+// The file watcher reads the files once more as it starts, at every launch: a read that changes
+// nothing of the context keeps the consent being read back, and the one saved.
+#[tokio::test]
+async fn a_read_that_changes_nothing_while_it_is_read_back_keeps_it() {
+    let plugin = plugin();
+    let config = tempfile::tempdir().unwrap();
+    drop(allowed(&plugin, config.path()).await);
+    let saved_then = saved(config.path()).unwrap();
 
     let (mut manager, _) = launched(&plugin, config.path());
     manager.sync_keep_watching();
     manager.sync_saved_sign_ins().await;
     assert!(manager.keep.restoring.contains("dev"));
-    // A read of the files lands before the answer, even one that changes nothing.
     manager.reload_kubeconfig().await;
     settle(&mut manager).await;
-    assert_eq!(manager.keep_status("dev"), KeepWatching::NeedsConfirming);
-    assert_eq!(saved(config.path()), None);
+    assert_eq!(manager.keep_status("dev"), KeepWatching::Watching);
+    assert_eq!(saved(config.path()), Some(saved_then));
 }
