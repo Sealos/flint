@@ -695,3 +695,47 @@ async fn running_recordings_are_published_as_they_start_and_end_by_themselves() 
         .expect("the core runs");
     assert!(server.writes().is_empty(), "a recording reads only");
 }
+
+// covers UP-111, #1264: on a cluster kept watching with automatic recording on, a crash-looping
+// pod starts a recording by itself, which the core publishes with no action in the app.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_automatic_start_is_published() {
+    let server = FakeApiServer::start().await.unwrap();
+    let settings = flint_core::Settings {
+        watched_clusters: vec![flint_core::keep_watching::WatchedCluster::new(
+            CONTEXT.to_owned(),
+            server.url(),
+        )],
+        auto_record_clusters: vec![flint_core::settings::AutoRecordCluster {
+            context: CONTEXT.to_owned(),
+            server: server.url(),
+        }],
+        ..flint_core::Settings::default()
+    };
+    let core = Core::start_with(&server, Some("demo"), settings).await;
+    let mut running = core.handle.running_recordings();
+    assert!(running.borrow_and_update().is_empty());
+
+    server.add_pod(
+        FakePod::new("demo", "crashing", &["app"])
+            .restarted("app")
+            .restarted("app")
+            .restarted("app")
+            .restarted("app")
+            .waiting("app", "CrashLoopBackOff"),
+    );
+    let published =
+        tokio::time::timeout(Duration::from_secs(90), running.wait_for(|r| !r.is_empty()))
+            .await
+            .expect("an automatic start is published")
+            .expect("the core runs")
+            .clone();
+    assert_eq!(published[0].context, CONTEXT);
+    assert_eq!(
+        published[0].target,
+        RecordingTarget::Pod {
+            name: "crashing".into()
+        }
+    );
+    assert!(server.writes().is_empty(), "a recording reads only");
+}

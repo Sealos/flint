@@ -841,3 +841,38 @@ async fn running_recordings_are_published_as_they_start_and_end() {
     assert!(published.has_changed().unwrap(), "an end is sent at once");
     assert!(published.borrow_and_update().is_empty());
 }
+
+// #1264: a recording whose capture ended here while the store could not take its end lists as
+// interrupted, not running, though the file still has it open.
+#[test]
+fn a_recording_whose_end_was_not_stored_lists_as_interrupted() {
+    let shared = RecordingsShared::default();
+    let open = crate::recordings::RecordingSummary {
+        id: RecordingId(7),
+        cluster: 1,
+        context: "dev".into(),
+        namespace: "demo".into(),
+        target: RecordingTarget::Pod { name: "p".into() },
+        started_ms: 0,
+        ended_ms: None,
+        starred: false,
+        paused: false,
+        bytes: 0,
+        server: None,
+        object: None,
+        abandoned: false,
+    };
+    let listed = |shared: &RecordingsShared| match shared
+        .with_servers(crate::recordings::Answer::List(vec![open.clone()]))
+    {
+        crate::recordings::Answer::List(listed) => listed,
+        other => panic!("not a list: {other:?}"),
+    };
+    assert!(
+        listed(&shared)[0].running(),
+        "another Flint's, as far as this one knows"
+    );
+    shared.unstored().insert(RecordingId(7));
+    let summary = &listed(&shared)[0];
+    assert!(summary.abandoned && !summary.running());
+}

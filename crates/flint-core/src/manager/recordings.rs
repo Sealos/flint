@@ -11,7 +11,7 @@
 //! the recording ends.
 // module-tests: recordings_tests.rs
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -97,6 +97,10 @@ pub(crate) struct RecordingsShared {
     running: Arc<Mutex<HashMap<RecordingId, Entry>>>,
     /// The running recordings, published whenever one starts or ends, from any cause.
     published: Published,
+    /// Recordings this process ran whose end the store did not take (it was full, or failed):
+    /// still open in the file, though nothing records them. Listed as interrupted, never as
+    /// running.
+    unstored: Arc<Mutex<HashSet<RecordingId>>>,
 }
 
 /// The running recordings as last published, oldest first.
@@ -122,6 +126,10 @@ pub(super) struct Recordings {
 impl RecordingsShared {
     pub(super) fn running(&self) -> std::sync::MutexGuard<'_, HashMap<RecordingId, Entry>> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn unstored(&self) -> std::sync::MutexGuard<'_, HashSet<RecordingId>> {
+        self.unstored.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The running recordings, as they change: one starting or ending, from any cause (a Stop,
@@ -178,10 +186,15 @@ impl RecordingsShared {
     }
 
     /// `answer`, with the server each listed recording running here reads from.
-    fn with_servers(&self, mut answer: Answer) -> Answer {
+    pub(super) fn with_servers(&self, mut answer: Answer) -> Answer {
         if let Answer::List(listed) = &mut answer {
             let running = self.running();
+            let unstored = self.unstored();
             for summary in listed.iter_mut().filter(|s| s.ended_ms.is_none()) {
+                // Its capture ended here, but the store kept it open: nothing records it.
+                if !running.contains_key(&summary.id) && unstored.contains(&summary.id) {
+                    summary.abandoned = true;
+                }
                 let entry = running.get(&summary.id);
                 summary.server = entry.map(|e| e.recording.server.clone());
                 summary.object = entry.and_then(|e| e.object.get().cloned().flatten());
@@ -209,6 +222,9 @@ impl RecordingsShared {
             }
         };
         let stored = capture::run(capture, logs, stop).await;
+        if !stored {
+            self.unstored().insert(id);
+        }
         {
             let mut running = self.running();
             running.remove(&id);
@@ -478,12 +494,23 @@ impl ClusterManager {
             let Some(entry) = running.get_mut(&id) else {
                 // Not running here: a row a Flint that is gone left open is ended now, so it
                 // lists as ended and can be deleted. Another Flint's live one goes on.
+                // So is one of this Flint's whose end the store could not take then.
                 let shared = self.recordings.shared.clone();
                 let config_dir = self.config.config_dir.clone();
                 let retention = self.settings.recording_retention();
+                let unstored: Vec<RecordingId> = shared.unstored().iter().copied().collect();
                 tokio::spawn(async move {
                     if let Ok(recorder) = shared.recorder(config_dir, retention).await {
                         let _ = recorder.call(|store| store.end_abandoned()).await;
+                        let ended = recorder
+                            .call(move |store| store.end_unstored(&unstored).map(|()| unstored))
+                            .await;
+                        if let Ok(Ok(ended)) = ended {
+                            let mut left = shared.unstored();
+                            for id in ended {
+                                left.remove(&id);
+                            }
+                        }
                     }
                     let _ = reply.send(false);
                 });
