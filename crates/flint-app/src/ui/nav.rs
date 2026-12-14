@@ -698,10 +698,19 @@ impl NavPanel {
         cx.notify();
     }
 
+    /// Folds sections by kind usage. Kinds whose watch state is no-access are reported as
+    /// [`KindUse::Unknown`] rather than [`KindUse::NotInUse`], so an inaccessible kind stays
+    /// visible (with its no-access tooltip) instead of being folded into the "N empty" row.
     fn folded<'a>(&self, sections: &'a [NavSection]) -> Folded<'a> {
         fold::fold(
             sections,
-            &|kind| self.use_of(kind),
+            &|kind| {
+                if self.state_of(kind).is_some_and(SyncState::is_no_access) {
+                    KindUse::Unknown
+                } else {
+                    self.use_of(kind)
+                }
+            },
             self.selected.as_ref(),
             self.folding,
         )

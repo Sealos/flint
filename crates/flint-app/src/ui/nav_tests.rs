@@ -80,13 +80,7 @@ async fn more_expands_in_place_and_remembers_the_cluster(cx: &mut TestAppContext
         nav.set_states(
             vec![
                 (pods.clone(), SyncState::Synced),
-                (
-                    deployments.clone(),
-                    SyncState::Failed {
-                        error: "forbidden".into(),
-                        cause: Some(RefusalCause::Denied),
-                    },
-                ),
+                (deployments.clone(), SyncState::Synced),
                 (jobs.clone(), SyncState::Synced),
             ],
             vec![(pods, count(1)), (deployments, count(0)), (jobs, count(0))],
@@ -132,7 +126,6 @@ async fn more_expands_in_place_and_remembers_the_cluster(cx: &mut TestAppContext
         (workloads.count, workloads.more, workloads.more_expanded),
         (1, 2, true)
     );
-    assert_eq!(workloads.entries[1].marker, Some("failed"));
     t.click(cx, ("nav-section", 0usize));
     let state = nav.read_with(cx, |n, _| n.view_state().unwrap());
     assert!(state.sections[0].collapsed);
@@ -878,6 +871,52 @@ fn a_discovery_refresh_keeps_usage_but_a_new_connection_starts_over(cx: &mut Tes
         nav.set_cluster(Some("a".into()), Some(refreshed), None, cx)
     });
     assert_eq!(workloads(cx), (3, 0));
+}
+
+#[gpui_kit::test]
+fn a_denied_kind_stays_visible_and_is_not_counted_as_empty(cx: &mut TestAppContext) {
+    let nav = cx.new(NavPanel::new);
+    let mut base = standard_sections();
+    base[0]
+        .entries
+        .push(entry("batch", "jobs", "Job", "Jobs", true));
+    base[0]
+        .entries
+        .push(entry("batch", "cronjobs", "CronJob", "Cron Jobs", true));
+    let found = Arc::new(discovery(base.clone()));
+    nav.update(cx, |nav, cx| {
+        nav.set_cluster(Some("a".into()), Some(found), None, cx);
+        nav.set_folding(true, cx);
+    });
+    let pods = KindId::pods();
+    let deployments = KindId::new("apps", "deployments");
+    let ids = entries_of(&base);
+    let states: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let state = if *id == deployments {
+                SyncState::Failed {
+                    error: "forbidden".into(),
+                    cause: Some(RefusalCause::Denied),
+                }
+            } else {
+                SyncState::Synced
+            };
+            (id.clone(), state)
+        })
+        .collect();
+    let counts: Vec<_> = ids
+        .iter()
+        .map(|id| (id.clone(), count(usize::from(*id == pods))))
+        .collect();
+    nav.update(cx, |nav, cx| nav.set_states(states, counts, cx));
+
+    let state = shown(&nav, cx);
+    let workloads = &state.sections[0];
+    let kinds: Vec<&str> = workloads.entries.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["pods", "deployments.apps"]);
+    assert_eq!(workloads.entries[1].marker, Some("failed"));
+    assert_eq!(workloads.more, 2);
 }
 
 // covers UP-57: in a cluster set a kind is in use if any member has an object, the set folds only
