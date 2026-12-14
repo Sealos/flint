@@ -1564,7 +1564,15 @@ impl ResourceList {
         let width = |chars: usize| chars as f32 * CHAR_WIDTH + CELL_PADDING;
         let mut drawn: Vec<_> = list_model::visible_columns(columns, self.show_wide)
             .into_iter()
-            .map(|i| (i, width(self.widths.chars(i, &columns[i]))))
+            .map(|i| {
+                let column = &columns[i];
+                let gap = if column.role == ColumnRole::MemoryUsage {
+                    USAGE_GROUP_GAP
+                } else {
+                    0.
+                };
+                (i, width(self.widths.chars(i, column)) + gap)
+            })
             .collect();
         if let Some(room) = available {
             let name_min = width(list_model::NAME_MIN_CHARS);
@@ -1821,11 +1829,7 @@ impl ResourceList {
                 .flatten();
             let numeric = list_model::is_numeric(column);
             let sortable = !self.is_masked(&self.shown_columns, col);
-            let tip = if column.description.is_empty() {
-                name.clone()
-            } else {
-                format!("{name}\n{}", column.description)
-            };
+            let tip = header_tooltip(column, &self.usage, &self.kind);
             // By key: a header shared by two columns sorts the one clicked.
             let click = SortBy {
                 column: name.clone(),
@@ -1846,7 +1850,15 @@ impl ResourceList {
                     })
                     .w(px(width))
                     .flex_none()
-                    .when(numeric, |el| el.justify_end())
+                    .map(|el| {
+                        if list_usage::is_usage(column.role) {
+                            el.justify_center()
+                        } else if numeric {
+                            el.justify_end()
+                        } else {
+                            el
+                        }
+                    })
                     .child(div().truncate().child(name.to_uppercase()))
                     .when_some(sorted, |el, descending| {
                         el.child(
@@ -2507,6 +2519,19 @@ fn ready_tooltip(
     tooltip
 }
 
+fn header_tooltip(column: &flint_core::Column, usage: &ListUsage, kind: &KindId) -> String {
+    let mut tip = column.name.to_string();
+    if !column.description.is_empty() {
+        tip.push('\n');
+        tip.push_str(&column.description);
+    }
+    if let Some(legend) = usage.legend(column.role, kind) {
+        tip.push('\n');
+        tip.push_str(&legend);
+    }
+    tip
+}
+
 fn list_tooltip(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
     move |window, cx| {
         #[cfg(test)]
@@ -2537,7 +2562,8 @@ pub fn find_row(snapshot: &KindSnapshot, namespace: Option<&str>, name: &str) ->
         .map(|i| start + i)
 }
 
-/// Tabular figures, so digits line up in numeric columns.
+/// Extra space before the right-aligned memory group, outside the bar and value.
+const USAGE_GROUP_GAP: f32 = 12.;
 /// The width of a usage bar, and the gap between it and its value.
 const USAGE_BAR_WIDTH: f32 = 48.;
 const USAGE_BAR_GAP: f32 = 8.;
@@ -2567,7 +2593,7 @@ fn value_slot(
     div()
         .flex()
         .flex_none()
-        .justify_end()
+        // Keep the value beside its bar and leave unused space between metric groups.
         .w(px(chars as f32 * CHAR_WIDTH))
         .children(marker)
         .child(text)
@@ -2609,6 +2635,7 @@ fn usage_bar(bar: list_usage_bar::Bar, theme: &Theme, id: String) -> impl IntoEl
         })
 }
 
+/// Tabular figures, so digits line up in numeric columns.
 pub fn tabular_figures() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
