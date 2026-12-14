@@ -135,6 +135,29 @@ pub(in crate::ui) const NODE_LABELS: Labels = Labels {
     limit: "Allocatable",
 };
 
+/// The header explains the same scale and warning boundary as `bar`.
+pub(in crate::ui) fn legend(threshold: u32, nodes: bool) -> String {
+    let (scale, tick, over) = if nodes {
+        (
+            "the node's allocatable capacity",
+            "total requested by pods",
+            "allocatable capacity",
+        )
+    } else {
+        (
+            "the limit, or the request if there is no limit",
+            "request",
+            "the limit, or over the request if there is no limit",
+        )
+    };
+    format!(
+        "Bar: usage against {scale}.\n\
+         Tick: {tick}, when below the end of the bar.\n\
+         Green: below {threshold}%. Orange: at or above {threshold}% (warning).\n\
+         Red (!): over {over}."
+    )
+}
+
 /// The hover text of a bar: the exact usage, the request and the limit, and the percentages.
 /// `format` writes an amount as the column does.
 pub(in crate::ui) fn hover(
@@ -173,6 +196,39 @@ mod tests {
 
     fn scale(request: Option<u64>, limit: Option<u64>) -> Scale {
         Scale::new(request, limit)
+    }
+
+    #[test]
+    fn the_legend_explains_the_request_fallback_and_warning_boundary() {
+        let text = legend(83, false);
+        assert!(
+            text.contains("usage against the limit, or the request if there is no limit"),
+            "{text}"
+        );
+        assert!(text.contains("Tick: request"), "{text}");
+        assert!(
+            text.contains("Green: below 83%. Orange: at or above 83%"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Red (!): over the limit, or over the request if there is no limit"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_node_legend_uses_allocatable_and_pod_requests() {
+        let text = legend(75, true);
+        assert!(
+            text.contains("usage against the node's allocatable capacity"),
+            "{text}"
+        );
+        assert!(text.contains("Tick: total requested by pods"), "{text}");
+        assert!(
+            text.contains("Red (!): over allocatable capacity"),
+            "{text}"
+        );
+        assert!(!text.contains("limit"), "{text}");
     }
 
     #[test]

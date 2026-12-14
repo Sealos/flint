@@ -23,7 +23,7 @@ use jiff::Timestamp;
 
 use super::cluster_tag::tag_dot;
 use super::dashboard::cluster_card::{
-    self, CARD_WIDTH, CardActions, CardState, ClusterCard, ClusterRead, render_card,
+    self, CARD_WIDTH, CardActions, CardLayout, CardState, ClusterCard, ClusterRead, render_card,
 };
 use super::dashboard::cross_cluster::CrossClusterProblems;
 use super::fleet_view::home::HomeFleet;
@@ -265,7 +265,7 @@ impl HomeCard {
         &self.card.cluster
     }
 
-    /// The line under the card: nodes and pods, version.
+    /// The inventory line on the card.
     fn facts(&self) -> Option<String> {
         let mut facts = Vec::new();
         if let Some((nodes, pods)) = self.inventory {
@@ -530,6 +530,19 @@ fn cancel_sign_in_button(cluster: &str, shown: &str) -> Button {
         }))
 }
 
+pub(super) fn card_grid() -> Div {
+    h_flex().w_full().flex_wrap().items_stretch().gap_3()
+}
+
+pub(super) fn card_column() -> Div {
+    v_flex()
+        .w(px(CARD_WIDTH))
+        .max_w_full()
+        .min_w_0()
+        .flex_none()
+        .gap_1()
+}
+
 fn render_watched(
     watched: &WatchedCard<'_>,
     actions: &CardActions,
@@ -554,18 +567,81 @@ fn render_watched(
         Some(wait) => keep_watching::for_session(wait, *session),
         None => card_status(*status, *session),
     });
+    let status_tip = match session_tip {
+        Some(tip) => format!("{status_text}. {tip}"),
+        None => status_text.to_string(),
+    };
     let status_color = match status {
         KeepWatching::Watching => theme.success,
         _ => theme.warning,
     };
     let body = match card {
-        Some(card) => render_card(&card.card, actions, focus, theme, &mut |key, part| {
-            reveals.block(key, part, cx).into_any_element()
+        Some(card) => render_card(
+            &card.card,
+            actions,
+            focus,
+            theme,
+            CardLayout::Home,
+            &mut |key, part| reveals.block(key, part, cx).into_any_element(),
+        )
+        .w_full()
+        .flex_grow_1()
+        .when_some(card.facts(), |el, facts| {
+            el.child(
+                div()
+                    .id(SharedString::from(format!("home-facts-{cluster}")))
+                    .aria_label(facts.clone())
+                    .px_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(facts)
+                    .test_support(),
+            )
         })
+        .when_some(card.updated(), |el, text| {
+            let stale = card.stale();
+            let text = if stale {
+                format!("{text} (stale)")
+            } else {
+                text
+            };
+            el.child(
+                div()
+                    .id(SharedString::from(format!("home-age-{cluster}")))
+                    .aria_label(text.clone())
+                    .px_1()
+                    .text_xs()
+                    .text_color(if stale {
+                        theme.warning
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .truncate()
+                    .child(text)
+                    .test_support(),
+            )
+        })
+        .when_some(card.latest_alert.as_ref(), |el, alert| {
+            let text = format!("Latest alert: {alert}");
+            el.child(
+                div()
+                    .id(SharedString::from(format!("home-alert-{cluster}")))
+                    .aria_label(text.clone())
+                    .px_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .truncate()
+                    .child(text)
+                    .test_support(),
+            )
+        })
+        .test_support()
         .into_any_element(),
         // Not read yet: the name and state, in a card's place.
         None => v_flex()
-            .w(px(CARD_WIDTH))
+            .w_full()
+            .flex_grow_1()
             .p_3()
             .gap_1()
             .rounded(theme.radius)
@@ -586,18 +662,12 @@ fn render_watched(
             )
             .into_any_element(),
     };
-    let facts = card.and_then(|card| card.facts());
-    let age = card.and_then(|card| Some((card.updated()?, card.stale())));
-    let alert = card.and_then(|card| card.latest_alert.clone());
-    v_flex()
+    card_column()
         .id(SharedString::from(format!("home-card-{cluster}")))
         .aria_label(match card {
             Some(card) => format!("{} ({status_text})", card.card.description()),
             None => format!("{shown} ({status_text})"),
         })
-        .w(px(CARD_WIDTH))
-        .flex_none()
-        .gap_1()
         .child(body)
         .child(
             reveals.block(
@@ -620,11 +690,10 @@ fn render_watched(
                                     .id(SharedString::from(format!("home-status-{cluster}")))
                                     .aria_label(status_text.clone())
                                     .text_color(theme.muted_foreground)
-                                    .child(status_text.clone())
-                                    .when_some(*session_tip, |el, tip| {
-                                        el.tooltip(move |window, cx| {
-                                            Tooltip::new(tip).build(window, cx)
-                                        })
+                                    .truncate()
+                                    .child(status_text)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(status_tip.clone()).build(window, cx)
                                     })
                                     .test_support(),
                             ),
@@ -654,55 +723,6 @@ fn render_watched(
                 cx,
             ),
         )
-        .when_some(facts, |el, facts| {
-            el.child(
-                div()
-                    .id(SharedString::from(format!("home-facts-{cluster}")))
-                    .aria_label(facts.clone())
-                    .px_1()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .truncate()
-                    .child(facts)
-                    .test_support(),
-            )
-        })
-        .when_some(age, |el, (text, stale)| {
-            let text = if stale {
-                format!("{text} (stale)")
-            } else {
-                text
-            };
-            el.child(
-                div()
-                    .id(SharedString::from(format!("home-age-{cluster}")))
-                    .aria_label(text.clone())
-                    .px_1()
-                    .text_xs()
-                    .text_color(if stale {
-                        theme.warning
-                    } else {
-                        theme.muted_foreground
-                    })
-                    .truncate()
-                    .child(text)
-                    .test_support(),
-            )
-        })
-        .when_some(alert, |el, alert| {
-            let text = format!("Latest alert: {alert}");
-            el.child(
-                div()
-                    .id(SharedString::from(format!("home-alert-{cluster}")))
-                    .aria_label(text.clone())
-                    .px_1()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .truncate()
-                    .child(text)
-                    .test_support(),
-            )
-        })
         .test_support()
 }
 
@@ -972,11 +992,8 @@ pub(super) fn render(
                     ),
                 )
                 .child(
-                    h_flex()
+                    card_grid()
                         .id("home-cards")
-                        .flex_wrap()
-                        .items_start()
-                        .gap_3()
                         .children(view.watched.iter().map(|watched| {
                             render_watched(watched, actions, on_sign_in, focus, &mut reveals, cx)
                         }))
@@ -1399,6 +1416,136 @@ mod tests {
                 cancel: false,
             })
             .collect()
+    }
+
+    #[gpui_kit::test]
+    fn home_aligns_mixed_cards_and_wraps_both_grids_together(cx: &mut gpui_kit::TestAppContext) {
+        use super::{CardActions, HomeScroll, HomeSet, HomeView, OnSignIn, cluster_card, registry};
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::*;
+        use std::rc::Rc;
+
+        struct TestHome(Vec<HomeCard>);
+
+        impl Render for TestHome {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let mut watched = views(&self.0);
+                watched[1].sign_in = Some(Err("Select the cluster to sign in."));
+                let sets = self
+                    .0
+                    .iter()
+                    .map(|card| HomeSet {
+                        name: card.cluster().to_owned(),
+                        line: card.card.description(),
+                        worry: 0,
+                        tone: card.card.tone(),
+                        problems: 0,
+                    })
+                    .collect();
+                let actions: CardActions = Rc::new(|cluster, target| match target {
+                    cluster_card::CardTarget::Cluster => Some(Box::new(registry::SelectCluster {
+                        cluster: cluster.into(),
+                    })),
+                    _ => None,
+                });
+                let sign_in: OnSignIn = Rc::new(|_, _| {});
+                let focus = cx.focus_handle();
+                super::render(
+                    &HomeView {
+                        watched,
+                        sets,
+                        unwatched: vec![],
+                        problems: Default::default(),
+                        fleet: vec![],
+                        worst_first: false,
+                        error: None,
+                    },
+                    &actions,
+                    &sign_in,
+                    &focus,
+                    HomeScroll {
+                        scope: &focus,
+                        scroll: &ScrollHandle::new(),
+                        blocks: &Default::default(),
+                        focused: false,
+                    },
+                    None,
+                    cx,
+                )
+            }
+        }
+
+        let status = KeepWatching::NeedsConfirming;
+        let mut cards = cards(&[
+            spec("west", KeepWatching::Watching, CardState::Waiting, None),
+            spec(
+                "east",
+                status,
+                CardState::Blocked(blocked_reason(status, false).unwrap()),
+                None,
+            ),
+            spec("north", KeepWatching::Watching, CardState::Live, None),
+        ]);
+        cards[2].inventory = Some((2, 10));
+        let (window, _home) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            registry::init(cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|_| TestHome(cards))
+            })
+            .unwrap()
+        });
+        for (width, columns) in [(1100., 3), (750., 2), (320., 1)] {
+            VisualTestContext::from_window(window, cx).simulate_resize(size(px(width), px(900.)));
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let bounds = |id: &str| {
+                    window
+                        .try_find(SharedString::from(id.to_owned()))
+                        .unwrap_or_else(|| panic!("missing {id}"))
+                        .bounds()
+                };
+                let first = bounds("home-card-west");
+                let set = bounds("home-set-west");
+                assert_eq!(
+                    bounds("home-sign-in-east").top(),
+                    bounds("home-open-east").top()
+                );
+                for (index, name) in ["west", "east", "north"].into_iter().enumerate() {
+                    let card = bounds(&format!("home-card-{name}"));
+                    let group = bounds(&format!("home-set-{name}"));
+                    assert_eq!(group.left(), card.left());
+                    assert_eq!(group.size.width, card.size.width);
+                    let wrapped = index >= columns;
+                    assert_eq!(group.top() > set.top(), wrapped);
+                    assert_eq!(card.top() > first.top(), wrapped);
+                    if index % columns == 0 {
+                        assert_eq!(card.left(), first.left());
+                    }
+                    if !wrapped {
+                        assert_eq!(group.size.height, set.size.height);
+                        assert_eq!(card.size.height, first.size.height);
+                        assert_eq!(
+                            bounds(&format!("set-card-{name}")).bottom(),
+                            bounds("set-card-west").bottom()
+                        );
+                        assert_eq!(
+                            bounds(&format!("set-card-{name}-failing_pods")).top(),
+                            bounds("set-card-west-failing_pods").top()
+                        );
+                        assert_eq!(
+                            bounds(&format!("home-status-{name}")).top(),
+                            bounds("home-status-west").top()
+                        );
+                        assert_eq!(
+                            bounds(&format!("home-open-{name}")).top(),
+                            bounds("home-open-west").top()
+                        );
+                    }
+                }
+            })
+            .unwrap();
+        }
     }
 
     #[test]
