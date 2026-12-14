@@ -976,13 +976,14 @@ impl ClusterManager {
         self.keep
             .stopped
             .retain(|id, _| watched.iter().any(|name| name == id));
-        let wanted: HashSet<ClusterId> = watched
-            .iter()
-            .filter(|id| self.wants_kept_feed(id))
-            .cloned()
-            .collect();
-        self.keep.failures.retain(|id, _| wanted.contains(id));
-        self.keep.queued_out.retain(|id| wanted.contains(id));
+        // Kept with its pending retry while it stays watched: a pause shows its own state, and
+        // the failure again if it comes back before the retry.
+        self.keep
+            .failures
+            .retain(|id, _| watched.iter().any(|name| name == id));
+        self.keep
+            .queued_out
+            .retain(|id| watched.iter().any(|name| name == id));
         let now = Instant::now();
         for id in &watched {
             let due = self.keep.retry_at.get(id).is_none_or(|at| now >= *at);
@@ -1492,12 +1493,13 @@ impl ClusterManager {
     /// Whether `id`'s kept connection is waiting for its first turn to connect this run, behind
     /// others: nothing has tried to reach it yet.
     fn waiting_turn(&self, id: &str) -> bool {
-        (!self.keep.tried.contains(id) || self.keep.queued_out.contains(id))
-            && self
-                .keep
-                .feeds
-                .get(id)
-                .is_some_and(|kept| kept.connecting.is_some())
+        self.keep.feeds.get(id).is_some_and(|kept| {
+            kept.connecting.is_some()
+                && (!self.keep.tried.contains(id)
+                    // A retry after its sign-in only waited behind others waits again, until its
+                    // program starts.
+                    || (self.keep.queued_out.contains(id) && !kept.access.launched()))
+        })
     }
 
     /// Why `id`'s latest background connection failed, while it is kept watching with no feed

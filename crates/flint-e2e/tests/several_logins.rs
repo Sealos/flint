@@ -531,8 +531,9 @@ async fn queued_sign_ins_end_at_their_deadline_and_an_ended_one_leaves_the_queue
         assert!(c2_noted <= 1, "{measured:?}");
         assert!(f.may_need_browser("c2").await);
     } else {
-        assert_eq!(
-            c2_noted, 0,
+        // Its retry starts at once and may have noted its run by the time the log was read.
+        assert!(
+            c2_noted <= 1,
             "a sign-in that ran was said to wait: {measured:?}"
         );
         assert_eq!(f.status("c2").await, KeepWatching::Watching);
