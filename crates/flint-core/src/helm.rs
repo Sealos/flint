@@ -520,7 +520,7 @@ async fn namespaces_to_try(client: &kube::Client, deadline: Instant) -> (Vec<Str
 
 /// `driver`'s objects in each of `namespaces`, with a [`LimitedView`] saying which could be
 /// read. Unanswered requests set [`Listing::timed_out`] and are counted apart from `unread`;
-/// a scan that only ran out of time while still returning objects gives no [`LimitedView`].
+/// a scan whose only gaps ran out of time gives no [`LimitedView`].
 async fn namespace_by_namespace(
     client: &kube::Client,
     driver: Driver,
@@ -571,9 +571,9 @@ async fn namespace_by_namespace(
         Ok(())
     };
     // Reading namespace by namespace already means the cluster-wide list was refused, so a
-    // full read still says so. Only a scan whose sole gap is a slow answer with objects in it
-    // says nothing of what the credentials may read.
-    if unread > 0 || unanswered > 0 || !listing.timed_out {
+    // full read still says so. A scan whose only gaps are namespaces that ran out of time says
+    // nothing of what the credentials may read, so it gives none.
+    if unread > 0 || !listing.timed_out {
         listing.limited.push(LimitedView {
             driver,
             read,
