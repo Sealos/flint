@@ -772,6 +772,22 @@ impl ClusterNames {
             None => rest,
         }
     }
+
+    /// The second line of `context`'s sidebar row, fitted to `max_chars` characters; see
+    /// [`fitted_subtitle`].
+    pub fn subtitle_fitted(
+        &self,
+        context: &str,
+        server_host: Option<&str>,
+        max_chars: usize,
+    ) -> String {
+        fitted_subtitle(
+            context,
+            server_host,
+            self.custom(context).is_some(),
+            max_chars,
+        )
+    }
 }
 
 /// The second line of a sidebar row: region and account for EKS ARNs (the API host is a random
@@ -780,6 +796,113 @@ pub fn subtitle(context: &str, server_host: Option<&str>) -> String {
     match parse_eks_arn(context) {
         Some(arn) => format!("{} · {}", arn.region, arn.account),
         None => server_host.unwrap_or("no server").to_owned(),
+    }
+}
+
+/// The separator between parts of a sidebar subtitle.
+const SUBTITLE_SEP: &str = " · ";
+/// The length of [`SUBTITLE_SEP`] in characters.
+const SUBTITLE_SEP_CHARS: usize = 3;
+/// The narrowest cut of a region worth appending to a cluster name in a subtitle.
+const MIN_SUBTITLE_REGION_CHARS: usize = 4;
+/// The narrowest cut of a server host worth appending to a context name in a subtitle.
+const MIN_SUBTITLE_HOST_CHARS: usize = 6;
+
+/// `text` cut to at most `max` characters by keeping its end after "…".
+fn tail_truncate(text: &str, max: usize) -> String {
+    let len = text.chars().count();
+    if len <= max || max < 2 {
+        return text.to_owned();
+    }
+    let tail: String = text.chars().skip(len - (max - 1)).collect();
+    format!("…{tail}")
+}
+
+/// Appends `account` to `prefix` (which has `prefix_len` characters and no ellipsis) when it fits
+/// whole, or its last digits when at least [`MIN_ACCOUNT_TAIL_CHARS`] digits fit; otherwise drops
+/// it.
+fn append_account(prefix: String, prefix_len: usize, account: &str, max_chars: usize) -> String {
+    let Some(room) = max_chars.checked_sub(prefix_len + SUBTITLE_SEP_CHARS) else {
+        return prefix;
+    };
+    if account.chars().count() <= room {
+        format!("{prefix}{SUBTITLE_SEP}{account}")
+    } else if room > MIN_ACCOUNT_TAIL_CHARS {
+        format!("{prefix}{SUBTITLE_SEP}{}", tail_truncate(account, room))
+    } else {
+        prefix
+    }
+}
+
+/// The second line of a sidebar row fitted to `max_chars` characters, with at most one ellipsis.
+///
+/// For EKS ARNs, parts are kept in priority order instead of middle-cutting the joined string:
+/// when a custom name is shown, the uncut cluster name comes first (keeping its tail if cut),
+/// then the region, and the account is shortened to its last digits or dropped when room runs out.
+/// Without a custom name, the region comes first and the account follows as room allows.
+///
+/// Non-ARN subtitles without a custom name keep the existing middle cut on the server host so its
+/// port stays visible.
+pub fn fitted_subtitle(
+    context: &str,
+    server_host: Option<&str>,
+    has_custom_name: bool,
+    max_chars: usize,
+) -> String {
+    if let Some(arn) = parse_eks_arn(context) {
+        if has_custom_name {
+            let name_len = arn.name.chars().count();
+            if name_len > max_chars {
+                return middle_truncate(arn.name, max_chars);
+            }
+            let Some(room) = max_chars.checked_sub(name_len + SUBTITLE_SEP_CHARS) else {
+                return arn.name.to_owned();
+            };
+            let region_len = arn.region.chars().count();
+            if region_len <= room {
+                let prefix = format!("{}{SUBTITLE_SEP}{}", arn.name, arn.region);
+                return append_account(
+                    prefix,
+                    name_len + SUBTITLE_SEP_CHARS + region_len,
+                    arn.account,
+                    max_chars,
+                );
+            }
+            return if room >= MIN_SUBTITLE_REGION_CHARS {
+                format!(
+                    "{}{SUBTITLE_SEP}{}",
+                    arn.name,
+                    middle_truncate(arn.region, room)
+                )
+            } else {
+                arn.name.to_owned()
+            };
+        }
+
+        let region_len = arn.region.chars().count();
+        if region_len > max_chars {
+            return middle_truncate(arn.region, max_chars);
+        }
+        return append_account(arn.region.to_owned(), region_len, arn.account, max_chars);
+    }
+
+    let host = server_host.unwrap_or("no server");
+    if !has_custom_name {
+        return middle_truncate(host, max_chars);
+    }
+    let ctx_len = context.chars().count();
+    if ctx_len > max_chars {
+        return middle_truncate(context, max_chars);
+    }
+    let Some(room) = max_chars.checked_sub(ctx_len + SUBTITLE_SEP_CHARS) else {
+        return context.to_owned();
+    };
+    if host.chars().count() <= room {
+        format!("{context}{SUBTITLE_SEP}{host}")
+    } else if room >= MIN_SUBTITLE_HOST_CHARS {
+        format!("{context}{SUBTITLE_SEP}{}", middle_truncate(host, room))
+    } else {
+        context.to_owned()
     }
 }
 
@@ -1355,5 +1478,98 @@ mod tests {
         assert!(one.starts_with("…1000"), "{one}");
         assert!(two.starts_with("…2000"), "{two}");
         assert_ne!(narrow_key(&one), narrow_key(&two));
+    }
+
+    // covers UP-01: long EKS ARN subtitles keep the cluster name's tail with at most one ellipsis.
+    #[test]
+    fn fitted_subtitle_keeps_eks_cluster_name_tail_with_at_most_one_ellipsis() {
+        let prod = "arn:aws:eks:eu-west-1:064434343023:cluster/transiett-platform-eks-prod";
+        let qa = "arn:aws:eks:eu-west-1:064434343023:cluster/transiett-platform-eks-qa";
+        let shown = ClusterNames::new([prod, qa], &names(&[(prod, "Prod"), (qa, "QA")]));
+
+        for width in [16, 23] {
+            let a = shown.subtitle_fitted(prod, None, width);
+            let b = shown.subtitle_fitted(qa, None, width);
+            assert!(a.chars().count() <= width);
+            assert!(b.chars().count() <= width);
+            assert!(a.matches('…').count() <= 1);
+            assert!(b.matches('…').count() <= 1);
+            assert_ne!(a, b, "width {width}");
+            assert!(a.ends_with("eks-prod"));
+            assert!(b.ends_with("eks-qa"));
+            assert!(!a.contains("343023"));
+            assert!(!b.contains("343023"));
+        }
+        assert_eq!(fitted_subtitle(prod, None, true, 16), "transie…eks-prod");
+        assert_eq!(
+            fitted_subtitle(prod, None, true, 23),
+            "transiett-p…rm-eks-prod"
+        );
+    }
+
+    // covers UP-01: EKS ARNs differing only in region stay distinct at 16 and 23 characters.
+    #[test]
+    fn fitted_subtitle_keeps_eks_region_distinct_at_16_and_23_chars() {
+        let eu1 = "arn:aws:eks:eu-west-1:064434343023:cluster/main-qa";
+        let eu2 = "arn:aws:eks:eu-west-2:064434343023:cluster/main-qa";
+
+        for has_custom in [false, true] {
+            for width in [16, 23] {
+                let a = fitted_subtitle(eu1, None, has_custom, width);
+                let b = fitted_subtitle(eu2, None, has_custom, width);
+                assert!(a.chars().count() <= width);
+                assert!(b.chars().count() <= width);
+                assert!(a.matches('…').count() <= 1);
+                assert!(b.matches('…').count() <= 1);
+                assert_ne!(a, b, "custom={has_custom} width={width}");
+                if has_custom {
+                    assert!(a.starts_with("main-qa"));
+                    assert!(b.starts_with("main-qa"));
+                }
+            }
+        }
+        assert_eq!(fitted_subtitle(eu1, None, false, 16), "eu-west-1");
+        assert_eq!(
+            fitted_subtitle(eu1, None, false, 23),
+            "eu-west-1 · …4434343023"
+        );
+        assert_eq!(
+            fitted_subtitle(eu1, None, false, 24),
+            "eu-west-1 · 064434343023"
+        );
+        assert_eq!(fitted_subtitle(eu1, None, true, 16), "main-qa · eu…t-1");
+        assert_eq!(fitted_subtitle(eu1, None, true, 23), "main-qa · eu-west-1");
+    }
+
+    // covers UP-01: non-ARN server hosts keep their middle cut so ports stay visible.
+    #[test]
+    fn fitted_subtitle_preserves_middle_cut_for_non_arn_hosts() {
+        let shown = fitted_subtitle("kind-dev", Some("127.0.0.1:50123"), false, 12);
+        assert_eq!(shown.chars().count(), 12);
+        assert!(shown.starts_with("127.0"));
+        assert!(shown.ends_with("50123"));
+        assert_ne!(
+            shown,
+            fitted_subtitle("kind-dev", Some("127.0.0.1:50124"), false, 12)
+        );
+        assert_eq!(
+            fitted_subtitle("kind-dev", Some("10.0.0.1:6443"), false, 16),
+            "10.0.0.1:6443"
+        );
+        assert_eq!(fitted_subtitle("kind-dev", None, false, 16), "no server");
+
+        // With a custom name, a long non-ARN context is cut once and keeps its tail.
+        let gke = "gke_my-very-long-project-name_europe-west1-b_cluster-one";
+        let cut = fitted_subtitle(gke, Some("35.1.2.3"), true, 16);
+        assert_eq!(cut, "gke_my-…ster-one");
+        assert_eq!(cut.matches('…').count(), 1);
+        assert_eq!(
+            fitted_subtitle("kind-alpha", Some("127.0.0.1:50123"), true, 16),
+            "kind-alpha"
+        );
+        assert_eq!(
+            fitted_subtitle("kind-alpha", Some("127.0.0.1:50123"), true, 23),
+            "kind-alpha · 127.…50123"
+        );
     }
 }
