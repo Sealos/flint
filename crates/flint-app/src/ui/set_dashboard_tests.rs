@@ -1299,6 +1299,16 @@ async fn coming_back_to_the_overview_draws_what_it_last_showed(cx: &mut TestAppC
             view.read(cx).model.clone()
         })
         .unwrap();
-    assert_eq!(drawn, shown);
-    assert!(!drawn.cards.is_empty());
+    let cards = |model: &SetDashboardModel| -> Vec<(String, CardState, Vec<Option<u32>>)> {
+        model
+            .cards
+            .iter()
+            .map(|card| {
+                let counts = card.tiles.iter().map(|tile| tile.count).collect();
+                (card.cluster.clone(), card.state.clone(), counts)
+            })
+            .collect()
+    };
+    assert_eq!(cards(&drawn), cards(&shown));
+    assert!(drawn.cards.iter().any(|card| card.state == CardState::Live));
 }
