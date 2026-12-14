@@ -14,6 +14,7 @@ use flint_core::helm::{
     ReleaseRef,
 };
 use flint_core::problems::{Problem, ProblemSubject};
+use flint_core::telemetry::{KindCheck, WatchedKind};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
@@ -292,6 +293,20 @@ fn helm_problems(problems: &[Problem]) -> impl Iterator<Item = &Problem> {
         .filter(|p| matches!(p.id.subject, ProblemSubject::HelmRelease { .. }))
 }
 
+fn helm_problems_changed(previous: &mut Arc<[Problem]>, current: Option<Arc<[Problem]>>) -> bool {
+    // Keep the last known problems across gaps in the Helm watch.
+    let Some(current) = current else {
+        return false;
+    };
+    // The wake-up is shared by all clusters and all kinds of telemetry.
+    if Arc::ptr_eq(previous, &current) {
+        return false;
+    }
+    let changed = helm_problems(previous).ne(helm_problems(&current));
+    *previous = current;
+    changed
+}
+
 impl HelmView {
     pub fn new(core: CoreHandle, cluster: ClusterId, cx: &mut Context<Self>) -> Self {
         // Asked here, not in the task, so the pin is of the definition the tab opened on.
@@ -310,21 +325,16 @@ impl HelmView {
             let cluster = cluster.clone();
             move || {
                 core.telemetry(&cluster)
+                    .filter(|t| t.snapshot.kind(WatchedKind::HelmSecrets) == &KindCheck::Current)
                     .map(|t| t.snapshot.problems.clone())
-                    .unwrap_or_default()
             }
         };
-        let mut previous = problems();
+        let mut previous = problems().unwrap_or_default();
         let _problem_updates = cx.spawn(async move |this, cx| {
             while updates.changed().await {
-                let current = problems();
-                // The wake-up is shared by all clusters and all kinds of telemetry.
-                if Arc::ptr_eq(&previous, &current) {
-                    continue;
-                }
-                let changed = helm_problems(&previous).ne(helm_problems(&current));
-                previous = current;
-                if changed && this.update(cx, Self::refresh).is_err() {
+                if helm_problems_changed(&mut previous, problems())
+                    && this.update(cx, Self::refresh).is_err()
+                {
                     break;
                 }
             }
@@ -1005,6 +1015,7 @@ mod tests {
     use flint_core::helm::{
         HelmDetails, HelmError, HelmOutput, HelmRelease, HelmRevision, MASK, mask_values,
     };
+    use flint_core::problems::{HelmIssue, Problem, ProblemId, ProblemKind, ProblemSubject};
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
     use serde_json::json;
 
@@ -1013,7 +1024,7 @@ mod tests {
 
     use super::{
         HISTORY_INCOMPLETE, HelmView, Lines, Load, NO_VALUES, Pane, TIMED_OUT_NOTE, details_text,
-        history_text, keep_selection, pane_lines, release_label,
+        helm_problems_changed, history_text, keep_selection, pane_lines, release_label,
     };
     use std::sync::Arc;
 
@@ -1024,6 +1035,58 @@ mod tests {
             revision: 2,
             status: "deployed".into(),
         }
+    }
+
+    fn helm_problem(issue: HelmIssue) -> Problem {
+        Problem {
+            id: ProblemId {
+                cluster: "c".into(),
+                kind: ProblemKind::HelmRelease(issue),
+                subject: ProblemSubject::HelmRelease {
+                    namespace: "demo".into(),
+                    name: "shop".into(),
+                },
+            },
+            owner: None,
+            owner_known: true,
+            affected: 0,
+            reason: None,
+            since: None,
+        }
+    }
+
+    #[test]
+    fn losing_and_recovering_telemetry_does_not_trigger_a_read() {
+        let failed = || Arc::<[Problem]>::from([helm_problem(HelmIssue::Failed)]);
+        let mut previous = failed();
+        assert!(!helm_problems_changed(&mut previous, None));
+        assert!(!helm_problems_changed(&mut previous, Some(failed())));
+        assert!(helm_problems_changed(&mut previous, Some(Arc::default())));
+    }
+
+    #[test]
+    fn only_changes_to_helm_problems_trigger_a_read() {
+        let mut previous = Arc::default();
+        let failed = helm_problem(HelmIssue::Failed);
+        let node = Problem {
+            id: ProblemId {
+                cluster: "c".into(),
+                kind: ProblemKind::NodeNotReady,
+                subject: ProblemSubject::Node {
+                    name: "worker".into(),
+                    uid: None,
+                },
+            },
+            ..failed.clone()
+        };
+        let mut changed =
+            |problems: Vec<Problem>| helm_problems_changed(&mut previous, Some(problems.into()));
+        assert!(!changed(vec![]));
+        assert!(changed(vec![failed.clone()]));
+        assert!(!changed(vec![node, failed.clone()]));
+        assert!(!changed(vec![failed]));
+        assert!(changed(vec![helm_problem(HelmIssue::StuckPending)]));
+        assert!(changed(vec![]));
     }
 
     fn open_helm(cx: &mut TestAppContext, t: &TestWorkspace) -> Entity<HelmView> {
