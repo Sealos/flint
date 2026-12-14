@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.12.0](https://github.com/Sealos/flint/compare/v0.11.0...v0.12.0) (2026-12-14)
+
+
+### Features
+
+* **app:** explain the CPU and memory bars in list headers and separate the two columns ([#1237](https://github.com/Sealos/flint/issues/1237)) ([7cdb97a](https://github.com/Sealos/flint/commit/7cdb97acd0118068696df7819b2538ef790529e1))
+* **app:** separate toolbar status chips from actions and show toggle state ([#1250](https://github.com/Sealos/flint/issues/1250)) ([7737ee8](https://github.com/Sealos/flint/commit/7737ee86fc017b60148735ade1ac415f2fdec692))
+* **app:** set Unlock apart from read actions in the detail header ([#1245](https://github.com/Sealos/flint/issues/1245)) ([3851e7f](https://github.com/Sealos/flint/commit/3851e7f229a6d9bebb4b0c273f6eb2cbc6f7e783))
+
+
+### Bug Fixes
+
+* **app:** align Home's cluster set and watched cards on one grid ([#1234](https://github.com/Sealos/flint/issues/1234)) ([2553f51](https://github.com/Sealos/flint/commit/2553f5115ec7656bd6591f58d47a55463f38a26a))
+* **app:** collapse nav kinds only when it hides two or more, keep their order and label why ([#1239](https://github.com/Sealos/flint/issues/1239)) ([46efebd](https://github.com/Sealos/flint/commit/46efebd702b632cdf0ee2a97782e824ed34def26))
+* **app:** fade dialogs in instead of sliding them down from the top ([#1247](https://github.com/Sealos/flint/issues/1247)) ([25ae35f](https://github.com/Sealos/flint/commit/25ae35fbc1cc4f0c52cd4dd29ede1fcdd7311d1d))
+* **app:** keep the cluster name when fitting a sidebar subtitle for long EKS ARNs ([#1242](https://github.com/Sealos/flint/issues/1242)) ([20acf06](https://github.com/Sealos/flint/commit/20acf06ad2b4237a3bd674e1dcca3db73cf67624))
+* **app:** keep the overview range, clarify chart keys, Starred colour and card count names ([#1236](https://github.com/Sealos/flint/issues/1236)) ([84dc023](https://github.com/Sealos/flint/commit/84dc0233a1072b73ba32488a565d9175b803b83d))
+* **app:** muted dash for missing metrics and one AGE precision in lists ([#1249](https://github.com/Sealos/flint/issues/1249)) ([ad60991](https://github.com/Sealos/flint/commit/ad60991a24d5d8681133065bc0608dab67f9cf52))
+* **app:** name sidebar states for connecting, session-off and Recordings selection ([#1251](https://github.com/Sealos/flint/issues/1251)) ([9e73821](https://github.com/Sealos/flint/commit/9e73821f8ae1bc7cc752a7457bed69e9fd0a5f08))
+* **app:** name what the detail usage rings measure ([#1241](https://github.com/Sealos/flint/issues/1241)) ([adf8ec7](https://github.com/Sealos/flint/commit/adf8ec7e13d3e2b1a5d690eb0f41156e41adc090))
+* **app:** pressing Enter keeps an unsaved set instead of discarding it ([#1235](https://github.com/Sealos/flint/issues/1235)) ([1fae811](https://github.com/Sealos/flint/commit/1fae811c40a5d2c666647b968316a1dfef406b2b))
+* **app:** re-read the Helm tab when a Helm problem changes or is opened ([#1266](https://github.com/Sealos/flint/issues/1266)) ([76d5d5b](https://github.com/Sealos/flint/commit/76d5d5b9e06493ac9f029ddb00dd299f10863995))
+* **app:** recheck Open and Investigate in the alerts menu when the kubeconfig changes ([#1254](https://github.com/Sealos/flint/issues/1254)) ([eca0642](https://github.com/Sealos/flint/commit/eca0642c4f7424647bb983e62e7ac8d6d3900114))
+* **app:** say why cluster set members are not fully checked on Home ([#1256](https://github.com/Sealos/flint/issues/1256)) ([b1a9891](https://github.com/Sealos/flint/commit/b1a98916a4883b6f9b5ea1eb71a2aac637d20980))
+* **app:** show disabled reasons once in the row menu and disable alert Open earlier ([#1238](https://github.com/Sealos/flint/issues/1238)) ([85817f5](https://github.com/Sealos/flint/commit/85817f5ed6bab3a4c9f11ea89889d80c0ffbe90c))
+* **app:** show one reason line on Home cards that cannot be counted and say why problem data is missing ([#1253](https://github.com/Sealos/flint/issues/1253)) ([75d9776](https://github.com/Sealos/flint/commit/75d97766f5006a67fcbc1ac2c488b09fcc67ea5c))
+* **app:** show Saved Sets, New Cluster Set and Settings as sidebar controls ([#1258](https://github.com/Sealos/flint/issues/1258)) ([0ba60b2](https://github.com/Sealos/flint/commit/0ba60b20e2b07c7543fc516b76a5ced4bfa8d9d4))
+* **app:** show why a kept cluster can't be reached on Home ([#1248](https://github.com/Sealos/flint/issues/1248)) ([c5a29db](https://github.com/Sealos/flint/commit/c5a29dbbe5b3b26c490ca4bdfb5196196d06bfff))
+* **app:** size list columns to their content and stretch them beside the detail pane ([#1257](https://github.com/Sealos/flint/issues/1257)) ([d44784c](https://github.com/Sealos/flint/commit/d44784c7bd1fec9bc352f25f0ac6ddcceb224230))
+* **core:** keep the refused-namespaces note on a Helm list that also runs out of time ([#1252](https://github.com/Sealos/flint/issues/1252)) ([00327b4](https://github.com/Sealos/flint/commit/00327b455534f25ac1d98385eb2a87ed7c6f47cd))
+* **core:** read kept exec-plugin clusters at once after launch ([#1240](https://github.com/Sealos/flint/issues/1240)) ([b39a5f6](https://github.com/Sealos/flint/commit/b39a5f61ce6e182f0eca67cca09a41d4fdca98aa))
+* count problems once per object in every view ([#1269](https://github.com/Sealos/flint/issues/1269)) ([f43f4aa](https://github.com/Sealos/flint/commit/f43f4aa10bf8b80b191040272ff2113b522e2939))
+* keep cluster state and values in step across sidebar, Home and cluster screens ([#1262](https://github.com/Sealos/flint/issues/1262)) ([cb9039a](https://github.com/Sealos/flint/commit/cb9039a76f67c06003a247df45411fe92b13c286))
+* **recordings:** bind Record to the whole definition and the object's uid, and list interrupted recordings ([#1255](https://github.com/Sealos/flint/issues/1255)) ([d69600f](https://github.com/Sealos/flint/commit/d69600fb4b4f8857f384ed8cea77c99b707e8481))
+* **recordings:** show recording starts and ends at once from core-published state ([#1270](https://github.com/Sealos/flint/issues/1270)) ([1db16ff](https://github.com/Sealos/flint/commit/1db16ffcc1644b28948464cc1d3d337fb21f06a9))
+
 ## [0.11.0](https://github.com/Sealos/flint/compare/v0.10.0...v0.11.0) (2026-12-13)
 
 
