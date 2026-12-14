@@ -206,17 +206,24 @@ fn starting_members_with_waiting_card_or_no_card_yet_say_starting() {
 // in full, as Home's own count says.
 #[test]
 fn a_member_with_carried_values_says_starting() {
-    let live = card_of("a", CardState::Live, &[]);
-    let sets = rank(&[set("s", &["a"])], |cluster| match cluster {
+    let a = card_of("a", CardState::Live, &[]);
+    let b = card_of("b", CardState::Live, &[]);
+    let sets = rank(&[set("s", &["a", "b"])], |cluster| match cluster {
         "a" => MemberState::Watched {
             status: KeepWatching::Watching,
             unreachable: false,
-            card: Some(&live),
+            card: Some(&a),
             carried: true,
+        },
+        "b" => MemberState::Watched {
+            status: KeepWatching::Watching,
+            unreachable: false,
+            card: Some(&b),
+            carried: false,
         },
         _ => MemberState::NotWatched,
     });
-    assert_eq!(sets[0].line, "1 cluster · 1 starting");
+    assert_eq!(sets[0].line, "2 clusters · 1 starting");
 }
 
 #[test]
