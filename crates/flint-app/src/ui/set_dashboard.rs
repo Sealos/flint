@@ -464,12 +464,15 @@ impl Render for SetDashboardView {
                                 count_link(
                                     format!("set-total-{name}"),
                                     total.label.to_owned(),
-                                    total.value(members),
-                                    match (total.known, total.missing) {
-                                        (0, 0) => theme.foreground,
-                                        (0, _) => theme.muted_foreground,
-                                        _ => theme.warning,
-                                    },
+                                    (
+                                        total.value(members),
+                                        match (total.known, total.missing) {
+                                            (0, 0) => theme.foreground,
+                                            (0, _) => theme.muted_foreground,
+                                            _ => theme.warning,
+                                        },
+                                    ),
+                                    None,
                                     action.map(|action| Box::new(action) as Box<dyn Action>),
                                     focus,
                                     theme,

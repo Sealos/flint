@@ -66,16 +66,36 @@ pub(super) fn card_status(status: KeepWatching, session: Option<bool>) -> String
 }
 
 /// Why a watched cluster's feed may not be read now, if so: its card then shows no values.
-/// `may_need_browser`: its background sign-in ran out of time.
-pub(super) fn blocked_reason(status: KeepWatching, may_need_browser: bool) -> Option<String> {
+pub(super) fn blocked_reason(
+    status: KeepWatching,
+    view: Option<&KeepWatchView>,
+    sign_in: Option<&Result<CardSignIn, &'static str>>,
+) -> Option<String> {
+    if let Some(Err(why)) = sign_in {
+        return Some((*why).to_owned());
+    }
     match status {
-        KeepWatching::Watching | KeepWatching::Off => None,
-        KeepWatching::SignInNeeded if may_need_browser => Some(format!(
+        KeepWatching::SignInNeeded if view.is_some_and(|v| v.may_need_browser) => Some(format!(
             "Sign-in needed: {} Select the cluster to sign in.",
             keep_watching::OUT_OF_TIME
         )),
         KeepWatching::SignInNeeded => {
             Some("Sign-in needed: its sign-in failed. Select the cluster to sign in.".to_owned())
+        }
+        _ if matches!(sign_in, Some(Ok(_))) => Some(
+            "Sign-in needed. Sign in here once, or select the cluster to allow background sign-in."
+                .to_owned(),
+        ),
+        KeepWatching::Watching | KeepWatching::Off => None,
+        KeepWatching::NeedsConfirming
+            if view.is_some_and(|v| v.sign_in == BackgroundSignIn::NotNeeded) =>
+        {
+            Some("Its server changed since Keep Watching was turned on.".to_owned())
+        }
+        KeepWatching::NeedsConfirming
+            if view.is_some_and(|v| v.sign_in == BackgroundSignIn::Unavailable) =>
+        {
+            Some("Sign-in needed. Select the cluster to sign in.".to_owned())
         }
         KeepWatching::NeedsConfirming => {
             Some("Sign-in needed: select the cluster and allow its background sign-in.".to_owned())
@@ -141,7 +161,7 @@ pub(super) struct CardRoute<'a> {
 /// Why a card's Sign in is disabled when its cluster's route changed since Keep Watching was
 /// turned on: the core refuses such a click, so the card does not offer it.
 pub(super) const ROUTE_CHANGED: &str = "Its server or proxy changed since Keep Watching was \
-     turned on. Stop Watching, then Keep Watching again to sign in on the new route.";
+     turned on. Turn Keep Watching off and on again.";
 
 /// The Sign in of a watched cluster's card, if it shows one: only for a cluster that needs a
 /// sign-in through an exec plugin and does not sign in `elsewhere`: the selected cluster signs
@@ -429,9 +449,39 @@ impl Coverage {
         line
     }
 
-    /// Whether every watched cluster was read in full.
-    pub fn complete(&self) -> bool {
-        self.watched == self.checked
+    /// Why the problem list has no data from any watched cluster.
+    pub fn no_problem_data(&self) -> String {
+        if self.watched == 0 {
+            return String::new();
+        }
+        if self.starting == self.watched {
+            return "No watched cluster has been read yet.".to_owned();
+        }
+        let mut reasons = Vec::new();
+        for (count, singular, plural) in [
+            (self.sign_in, "needs sign-in", "need sign-in"),
+            (self.starting, "is still starting", "are still starting"),
+            (self.unavailable, "is unavailable", "are unavailable"),
+            (
+                self.partial,
+                "was only partly checked",
+                "were only partly checked",
+            ),
+            (self.checked, "has no problem data", "have no problem data"),
+        ] {
+            match count {
+                0 => (),
+                1 => reasons.push(format!("1 cluster {singular}")),
+                n if reasons.is_empty() => reasons.push(format!("{n} clusters {plural}")),
+                n => reasons.push(format!("{n} {plural}")),
+            }
+        }
+        format!("{}.", reasons.join(", "))
+    }
+
+    /// Starting alone is expected while the first reads arrive.
+    pub fn warns(&self) -> bool {
+        self.partial + self.sign_in + self.unavailable > 0
     }
 }
 
@@ -475,8 +525,8 @@ pub(super) struct WatchedCard<'a> {
     pub waiting_for: Option<String>,
     /// Whether its waiting Sign in click can be withdrawn here: a Cancel in place of Sign in.
     pub cancel: bool,
-    /// Why it has no feed to read while kept watching ([`unreachable_reason`]): its card then
-    /// says so in place of its values.
+    /// Why the placeholder shows a warning instead of checking: a connection issue or
+    /// a blocked cluster whose current card has not arrived yet.
     pub unreachable: Option<String>,
 }
 
@@ -484,6 +534,7 @@ pub(super) struct WatchedCard<'a> {
 pub(super) struct HomeView<'a> {
     /// One per watched cluster, in sidebar order.
     pub watched: Vec<WatchedCard<'a>>,
+    pub coverage: Coverage,
     /// The saved cluster sets, worst first.
     pub sets: Vec<HomeSet>,
     pub unwatched: Vec<HomeRow>,
@@ -612,6 +663,9 @@ fn render_watched(
     } else {
         theme.success
     };
+    let placeholder = unreachable
+        .as_deref()
+        .unwrap_or(super::dashboard::CHECKING_CLUSTER);
     let body = match card {
         Some(card) => render_card(
             &card.card,
@@ -694,6 +748,7 @@ fn render_watched(
             .child(
                 div()
                     .id(SharedString::from(format!("home-note-{cluster}")))
+                    .aria_label(placeholder.to_owned())
                     .text_xs()
                     // Two lines at most, as a card's note: the reason may be long, and the grid
                     // keeps its row heights. The whole of it is in the tooltip.
@@ -708,9 +763,7 @@ fn render_watched(
                     } else {
                         theme.muted_foreground
                     })
-                    .child(SharedString::from(unreachable.clone().unwrap_or_else(
-                        || super::dashboard::METRICS_WAITING.to_owned(),
-                    )))
+                    .child(placeholder.to_owned())
                     .test_support(),
             )
             .into_any_element(),
@@ -969,17 +1022,17 @@ pub(super) fn render(
             ),
         )
         .when(!view.watched.is_empty(), |el| {
-            let coverage = Coverage::of(&view.watched);
+            let coverage = view.coverage;
             let line = coverage.line();
             el.child(
                 div()
                     .id("home-coverage")
                     .aria_label(line.clone())
                     .text_sm()
-                    .text_color(if coverage.complete() {
-                        theme.muted_foreground
-                    } else {
+                    .text_color(if coverage.warns() {
                         theme.warning
+                    } else {
+                        theme.muted_foreground
                     })
                     .child(line)
                     .test_support(),
@@ -1004,7 +1057,7 @@ pub(super) fn render(
                 .child(reveals.block("home-sets", home_sets::render(&view.sets, theme), cx)),
         );
     }
-    if view.watched.is_empty() {
+    let reveal: super::focus::AfterMove = if view.watched.is_empty() {
         content = content.child(
             div()
                 .id("home-no-watched")
@@ -1016,6 +1069,7 @@ pub(super) fn render(
                 )
                 .test_support(),
         );
+        Rc::new(|_, _| {})
     } else {
         content = content.child(
             v_flex()
@@ -1056,9 +1110,10 @@ pub(super) fn render(
                         .test_support(),
                 ),
         );
-    }
-    let (problems, reveal) = view.problems.render_scrolling(scope, scroll, theme);
-    content = content.child(problems);
+        let (problems, reveal) = view.problems.render_scrolling(scope, scroll, theme);
+        content = content.child(problems);
+        reveal
+    };
     if !view.fleet.is_empty() {
         content = content.child(render_fleet(&view.fleet, focus, &mut reveals, theme, cx));
     }
@@ -1216,15 +1271,17 @@ mod tests {
         assert_eq!(status_word(KeepWatching::SignInNeeded), "sign-in needed");
         assert_eq!(status_word(KeepWatching::NeedsConfirming), "sign-in needed");
         assert_eq!(status_word(KeepWatching::Paused), "paused");
-        assert_eq!(blocked_reason(KeepWatching::Watching, false), None);
+        assert_eq!(blocked_reason(KeepWatching::Watching, None, None), None);
         for status in [
             KeepWatching::SignInNeeded,
             KeepWatching::NeedsConfirming,
             KeepWatching::Paused,
         ] {
-            assert!(blocked_reason(status, false).is_some(), "{status:?}");
+            assert!(blocked_reason(status, None, None).is_some(), "{status:?}");
         }
-        let out_of_time = blocked_reason(KeepWatching::SignInNeeded, true).unwrap();
+        let mut timed_out = view(KeepWatching::SignInNeeded, None);
+        timed_out.may_need_browser = true;
+        let out_of_time = blocked_reason(timed_out.status, Some(&timed_out), None).unwrap();
         assert!(out_of_time.contains("may need a browser"), "{out_of_time}");
     }
 
@@ -1236,7 +1293,10 @@ mod tests {
             (KeepWatching::SignInNeeded, false),
             (KeepWatching::NeedsConfirming, false),
         ] {
-            let reason = blocked_reason(status, may_need_browser).unwrap();
+            let mut plugin = view(status, None);
+            plugin.sign_in = BackgroundSignIn::Off;
+            plugin.may_need_browser = may_need_browser;
+            let reason = blocked_reason(status, Some(&plugin), None).unwrap();
             assert!(
                 reason.to_lowercase().contains("select the cluster"),
                 "{reason}"
@@ -1313,7 +1373,10 @@ mod tests {
                     last_read: None,
                 },
                 HomeRead {
-                    read: read("eks", blocked_reason(KeepWatching::NeedsConfirming, false)),
+                    read: read(
+                        "eks",
+                        blocked_reason(KeepWatching::NeedsConfirming, None, None),
+                    ),
                     status: KeepWatching::NeedsConfirming,
                     latest_alert: None,
                     last_read: None,
@@ -1334,6 +1397,65 @@ mod tests {
                 .iter()
                 .all(|category| cards[1].card.counts.get(*category).is_none())
         );
+    }
+
+    #[test]
+    fn the_blocked_note_matches_the_sign_in_on_the_card() {
+        let server = Some("https://example.test");
+        let reason = |view: &KeepWatchView, kept| {
+            let route = CardRoute { now: server, kept };
+            let button = card_sign_in("eks", Some(view), server, route, false);
+            blocked_reason(view.status, Some(view), button.as_ref()).unwrap()
+        };
+        let mut plugin = view(KeepWatching::NeedsConfirming, Some(7));
+        assert_eq!(
+            reason(&plugin, server),
+            "Its server changed since Keep Watching was turned on."
+        );
+        plugin.sign_in = BackgroundSignIn::Unavailable;
+        assert_eq!(
+            reason(&plugin, server),
+            "Sign-in needed. Select the cluster to sign in."
+        );
+        plugin.sign_in = BackgroundSignIn::Off;
+        plugin.shown_sign_in = Some(9);
+        assert_eq!(
+            reason(&plugin, server),
+            "Sign-in needed. Sign in here once, or select the cluster to allow background sign-in."
+        );
+        for status in [KeepWatching::NeedsConfirming, KeepWatching::SignInNeeded] {
+            plugin.status = status;
+            assert_eq!(
+                reason(&plugin, Some("https://old.example.test")),
+                "Its server or proxy changed since Keep Watching was turned on. Turn Keep Watching off and on again."
+            );
+        }
+    }
+
+    #[test]
+    fn an_available_sign_in_button_preserves_the_background_sign_in_failure() {
+        let server = Some("https://example.test");
+        let route = CardRoute {
+            now: server,
+            kept: server,
+        };
+        let mut plugin = view(KeepWatching::SignInNeeded, Some(7));
+        plugin.sign_in = BackgroundSignIn::On;
+        plugin.shown_sign_in = Some(9);
+        let button = card_sign_in("eks", Some(&plugin), server, route, false).expect("shown");
+        assert!(button.is_ok());
+        for (may_need_browser, explanation) in [
+            (true, super::keep_watching::OUT_OF_TIME),
+            (false, "its sign-in failed."),
+        ] {
+            plugin.may_need_browser = may_need_browser;
+            assert_eq!(
+                blocked_reason(plugin.status, Some(&plugin), Some(&button)),
+                Some(format!(
+                    "Sign-in needed: {explanation} Select the cluster to sign in."
+                ))
+            );
+        }
     }
 
     #[test]
@@ -1519,6 +1641,7 @@ mod tests {
                 let focus = cx.focus_handle();
                 super::render(
                     &HomeView {
+                        coverage: Coverage::of(&watched),
                         watched,
                         sets,
                         unwatched: vec![],
@@ -1548,7 +1671,7 @@ mod tests {
             spec(
                 "east",
                 status,
-                CardState::Blocked(blocked_reason(status, false).unwrap()),
+                CardState::Blocked(blocked_reason(status, None, None).unwrap()),
                 None,
             ),
             spec("north", KeepWatching::Watching, CardState::Live, None),
@@ -1572,6 +1695,15 @@ mod tests {
                         .unwrap_or_else(|| panic!("missing {id}"))
                         .bounds()
                 };
+                for name in ["west", "east"] {
+                    bounds(&format!("set-card-note-{name}"));
+                    assert!(
+                        window
+                            .try_find(SharedString::from(format!("set-card-{name}-failing_pods")))
+                            .is_none()
+                    );
+                }
+                bounds("set-card-north-failing_pods");
                 let first = bounds("home-card-west");
                 let set = bounds("home-set-west");
                 assert_eq!(
@@ -1595,10 +1727,6 @@ mod tests {
                         assert_eq!(
                             bounds(&format!("set-card-{name}")).bottom(),
                             bounds("set-card-west").bottom()
-                        );
-                        assert_eq!(
-                            bounds(&format!("set-card-{name}-failing_pods")).top(),
-                            bounds("set-card-west-failing_pods").top()
                         );
                         assert_eq!(
                             bounds(&format!("home-status-{name}")).top(),
@@ -1677,6 +1805,23 @@ mod tests {
     }
 
     #[test]
+    fn starting_is_not_a_coverage_warning() {
+        let cards = cards(&[
+            spec("west", KeepWatching::Watching, CardState::Waiting, None),
+            spec("east", KeepWatching::Watching, CardState::Live, None),
+            spec(
+                "north",
+                KeepWatching::Watching,
+                CardState::Partial("No pods".into()),
+                None,
+            ),
+        ]);
+        assert!(!Coverage::of(&views(&cards[..1])).warns());
+        assert!(!Coverage::of(&views(&cards[..2])).warns());
+        assert!(Coverage::of(&views(&cards)).warns());
+    }
+
+    #[test]
     fn the_coverage_line_counts_each_watched_cluster_once() {
         let cards = cards(&[
             spec("ok", KeepWatching::Watching, CardState::Live, None),
@@ -1725,7 +1870,7 @@ mod tests {
                 unavailable: 2,
             }
         );
-        assert!(!coverage.complete());
+        assert!(coverage.warns());
         assert_eq!(
             coverage.line(),
             "8 watched · 2 fully checked · 1 partly checked · 1 starting · 2 need sign-in · 2 unavailable"
@@ -1813,7 +1958,7 @@ mod tests {
             coverage.line(),
             "2 watched · 1 fully checked · 1 need sign-in · 0 unavailable"
         );
-        assert!(Coverage::of(&views(&cards[..1])).complete());
+        assert!(!Coverage::of(&views(&cards[..1])).warns());
     }
 
     #[test]
