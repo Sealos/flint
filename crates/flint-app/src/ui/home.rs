@@ -261,6 +261,9 @@ pub(super) struct HomeCard {
     pub latest_alert: Option<String>,
     /// Seconds since its feed last read the cluster, when it has read it at all.
     pub age: Option<u64>,
+    /// Its values were read by an earlier feed, and the one serving it now has not read yet:
+    /// shown, but no check of the cluster now ([`flint_core::telemetry::ClusterTelemetry::carried`]).
+    pub carried: bool,
 }
 
 /// A card's values older than this are drawn as stale. A feed that reads its cluster refreshes
@@ -338,6 +341,7 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
                     Some(now.duration_since(seen).as_secs().max(0).unsigned_abs())
                 }
             });
+            let carried = telemetry.is_some_and(|t| t.carried);
             let card = cluster_card::card(home.read, now);
             let live = card.state.counts();
             HomeCard {
@@ -347,6 +351,7 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
                 inventory: inventory.filter(|_| live),
                 latest_alert: home.latest_alert,
                 age,
+                carried,
             }
         })
         .collect()
@@ -395,6 +400,8 @@ impl FleetCoverage {
                     &mut coverage.unavailable
                 }
                 _ if watched.unreachable.is_some() => &mut coverage.unavailable,
+                // Shown from an earlier feed: the one serving it now has checked nothing yet.
+                _ if watched.card.is_some_and(|card| card.carried) => &mut coverage.starting,
                 (_, Some(CardState::Live)) if watched.card.is_some_and(|c| c.card.complete) => {
                     &mut coverage.checked
                 }
@@ -1845,6 +1852,17 @@ mod tests {
             coverage.line(),
             "3 watched · 0 fully checked · 1 starting · 0 need sign-in · 2 unavailable"
         );
+    }
+
+    // #1261: a card showing values carried from an earlier feed is starting, not fully checked:
+    // the feed serving it now has checked nothing yet.
+    #[test]
+    fn a_card_with_carried_values_is_starting() {
+        let mut cards = cards(&[spec("a", KeepWatching::Watching, CardState::Live, None)]);
+        assert_eq!(FleetCoverage::of(&views(&cards)).checked, 1);
+        cards[0].carried = true;
+        let coverage = FleetCoverage::of(&views(&cards));
+        assert_eq!((coverage.checked, coverage.starting), (0, 1));
     }
 
     #[test]

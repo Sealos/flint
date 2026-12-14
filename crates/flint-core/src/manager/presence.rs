@@ -70,7 +70,9 @@ impl ClusterManager {
         match status {
             // The core keeps it watched without the selected slot ever connecting: its own state
             // counts, not the slot's.
-            KeepWatching::Watching if failed.is_none() || kept_up => {
+            KeepWatching::Watching
+                if failed.is_none() || kept_up || self.connect_failure(id, status).is_some() =>
+            {
                 if let Some(reason) = self.connect_failure(id, status) {
                     return Presence::Unreachable {
                         reason: reason.clone(),

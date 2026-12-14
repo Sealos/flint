@@ -125,6 +125,8 @@ struct Entry {
 #[derive(Debug)]
 struct Carried {
     generation: u64,
+    /// The endpoint the feed that read them was on.
+    pin: ContextPin,
     snapshot: Arc<TelemetrySnapshot>,
     reads: SideReads,
     trends: Arc<Mutex<TrendStore>>,
@@ -157,6 +159,7 @@ impl Entry {
             .clone()?;
         Some(Carried {
             generation: self.generation,
+            pin: self.pin.clone(),
             snapshot: good,
             reads: self
                 .held
@@ -166,13 +169,13 @@ impl Entry {
         })
     }
 
-    /// Whether a pass of its feed read the cluster.
     /// Whether a pass of its own has ended, read or not: its own result then speaks for the
     /// cluster, failure included, not values carried from an earlier feed.
     fn has_tried(&self) -> bool {
         self.has_read() || !matches!(self.latest.borrow().availability, Availability::Starting)
     }
 
+    /// Whether a pass of its feed read the cluster.
     fn has_read(&self) -> bool {
         self.last_good
             .lock()
@@ -434,11 +437,26 @@ impl TelemetryBoard {
     }
 
     /// [`Self::get`], only if the feed started on the endpoint of `pin`.
+    /// Carried values count only if the feed that read them was on that endpoint too.
     pub(crate) fn get_on(&self, cluster: &str, pin: &ContextPin) -> Option<ClusterTelemetry> {
-        self.feeds()
+        let feeds = self.feeds();
+        let entry = feeds
             .get(cluster)
-            .filter(|entry| entry.pin.same_endpoint_as(pin))
-            .and_then(Entry::read)
+            .filter(|entry| entry.pin.same_endpoint_as(pin));
+        if let Some(entry) = entry.filter(|entry| entry.has_tried()) {
+            return entry.read();
+        }
+        let live = entry.and_then(Entry::read);
+        let carried = self
+            .carried_values()
+            .get(cluster)
+            .filter(|carried| carried.pin.same_endpoint_as(pin))
+            .filter(|carried| {
+                live.as_ref()
+                    .is_none_or(|t| t.generation == carried.generation)
+            })
+            .map(Carried::read);
+        carried.or(live)
     }
 
     pub(crate) fn all(&self) -> Vec<ClusterTelemetry> {

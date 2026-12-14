@@ -409,3 +409,28 @@ async fn a_kept_feed_that_is_up_outranks_an_earlier_failure() {
     land_kept(&mut manager, "other").await;
     assert_eq!(presence(&mut manager, "other"), KEPT);
 }
+
+// A cluster left after its connection failed, whose kept connection fails too, says why the kept
+// one failed and when it tries again: the current failure, not the old one.
+#[tokio::test]
+async fn a_kept_failure_outranks_an_earlier_slot_failure() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    keep(&mut manager, "other").await;
+    manager.cluster_mut("other").unwrap().state =
+        ConnectionState::Failed(cluster::SafeErrorText::fixed("old failure"));
+    let attempt = manager.keep.feeds["other"].attempt;
+    manager.kept_connected(
+        "other",
+        attempt,
+        Err(KeptConnectError {
+            sign_in: false,
+            reason: cluster::SafeErrorText::fixed("connection refused"),
+        }),
+    );
+    let Presence::Unreachable { reason, .. } = presence(&mut manager, "other") else {
+        panic!("not unreachable");
+    };
+    assert_eq!(reason.as_str(), "connection refused");
+}
