@@ -4401,7 +4401,7 @@ async fn home_lists_the_saved_sets(cx: &mut TestAppContext) {
     t.wait_for_label(
         cx,
         "home-set-saved",
-        "saved: 2 clusters · 2 of 2 not fully checked",
+        "saved: 2 clusters · not watched: open it, or keep its clusters watching",
     )
     .await;
 }
