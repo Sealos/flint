@@ -2054,12 +2054,14 @@ impl Workspace {
         self.clear_action_error(cx);
         let shown = self.cluster_names(cx).exact(member.context());
         let server = member.server().to_owned();
+        let fingerprint = member.fingerprint();
         // Every read this view makes is bound to the member, in the core.
         let core = self.model.read(cx).core().bound_to(member);
         let guards = crate::ui::write_binding::ConnectionGuards::new(&self.model);
         let detail = cx.new(|cx| {
             let mut view = DetailView::new(core, object, tab, window, cx);
             view.set_row_cluster(shown, server, cx);
+            view.set_read_fingerprint(fingerprint);
             view.set_connection_guards(guards);
             view
         });

@@ -1,8 +1,9 @@
 //! Record and Stop Recording on a workload or pod (ADR-0018, UP-110): from a row's menu, the
-//! detail pane, the palette and a Home problem row. Each start names the row's cluster and the
-//! connection it was read on, and is refused once the cluster is on another; the core then
-//! records through that cluster's existing connection, reading only, exactly as automatic
-//! recording does.
+//! detail pane, the palette and a Home problem row. Each start names the row's cluster, the
+//! connection it was read on (server, confirmed definition and whole definition) and the
+//! object's uid, and is refused once the cluster is on another connection or the name is another
+//! object's; the core then records through that cluster's existing connection, reading only,
+//! exactly as automatic recording does.
 //!
 //! The workspace keeps the recordings running, as the local store last listed them, so the
 //! row's menu and the detail pane offer Stop Recording on a workload already recorded. The list
@@ -15,6 +16,7 @@
 use std::time::Duration;
 
 use flint_core::WorkloadKind;
+use flint_core::handle::{ReadPin, RecordingRead};
 use flint_core::recordings::{RecordingId, RecordingSummary, RecordingTarget};
 use gpui_kit::*;
 
@@ -47,6 +49,8 @@ pub(in crate::ui) struct RecordedAt {
     pub server: String,
     pub namespace: String,
     pub target: RecordingTarget,
+    /// The uid of the object read: another of the same name is not this one.
+    pub uid: String,
 }
 
 impl RecordedAt {
@@ -57,18 +61,23 @@ impl RecordedAt {
             server: a.server.clone(),
             namespace: a.namespace.clone(),
             target: target_of(&a.kind, &a.name)?,
+            uid: a.uid.clone(),
         })
     }
 
-    /// Where running recording `summary` is; `None` without the server it reads from, which
-    /// then matches no row.
-    fn of(summary: &RecordingSummary) -> Option<Self> {
-        Some(Self {
-            cluster: summary.context.clone(),
-            server: summary.server.clone()?,
-            namespace: summary.namespace.clone(),
-            target: summary.target.clone(),
-        })
+    /// Whether running recording `summary` records this: the same name, read from the same
+    /// server, and the same object when it is bound to one. One running without a server here
+    /// (another Flint's) matches no row. A recording bound to an earlier object of the name,
+    /// such as a pod since recreated, is not this one's: its Stop would end the other's.
+    fn records(&self, summary: &RecordingSummary) -> bool {
+        summary.context == self.cluster
+            && summary.server.as_deref() == Some(self.server.as_str())
+            && summary.namespace == self.namespace
+            && summary.target == self.target
+            && summary
+                .object
+                .as_deref()
+                .is_none_or(|bound| bound == self.uid)
     }
 
     /// "Deployment web in demo".
@@ -115,6 +124,29 @@ pub(in crate::ui) fn target_of(kind: &str, name: &str) -> Option<RecordingTarget
         kind: k.name().to_owned(),
         name: name.to_owned(),
     })
+}
+
+/// Record for `object`, recorded as `kind`, bound to where its row was read: `server`, and the
+/// cluster's `read` then, its pin and whole-definition fingerprint. Both definitions are bound
+/// only while the pin is on `server`; otherwise they are 0, which [`Workspace::check_record`]
+/// refuses. The row menu and the detail pane both make theirs here.
+pub(in crate::ui) fn record_for(
+    object: &ObjectRef,
+    kind: &str,
+    server: Option<String>,
+    read: Option<(&ReadPin, Option<u64>)>,
+) -> RecordObject {
+    let read = read.filter(|(pin, _)| pin.server.is_some() && pin.server == server);
+    RecordObject {
+        cluster: object.cluster.clone(),
+        server: server.unwrap_or_default(),
+        definition: read.map_or(0, |(pin, _)| pin.definition),
+        fingerprint: read.and_then(|(_, print)| print).unwrap_or(0),
+        kind: kind.to_owned(),
+        namespace: object.namespace.clone().unwrap_or_default(),
+        name: object.name.clone(),
+        uid: object.uid.to_string(),
+    }
 }
 
 /// The Kubernetes kind a detail pane's subject records as, if it can be recorded.
@@ -186,27 +218,13 @@ impl Workspace {
                 "it was deleted: a recording would follow whatever takes its name",
             ));
         }
-        let shown = self.cluster_names(cx).exact(&a.cluster);
-        let Some(summary) = self.cluster_summary(&a.cluster, cx) else {
-            return Err(ActionError::rejected::<RecordObject>(format!(
-                "no kubeconfig context named {shown}"
-            )));
-        };
-        let Some(server) = summary.info.server.as_deref() else {
-            return Err(ActionError::rejected::<RecordObject>(format!(
-                "{shown} has no server to record from"
-            )));
-        };
-        let moved = server != a.server || (a.definition != 0 && summary.definition != a.definition);
-        if moved {
-            return Err(ActionError::rejected::<RecordObject>(format!(
-                "{shown} has changed since this row was read"
-            )));
+        if let Some(why) = self.record_moved(a, cx) {
+            return Err(ActionError::rejected::<RecordObject>(why));
         }
-        if a.definition == 0 {
-            return Err(ActionError::rejected::<RecordObject>(format!(
-                "{shown} is not on the connection this was read on"
-            )));
+        if a.uid.trim().is_empty() {
+            return Err(ActionError::rejected::<RecordObject>(
+                "it was not read with its uid: a recording would follow whatever takes its name",
+            ));
         }
         // Whether it is connected is the core's to say: a cluster kept watching records
         // through its kept connection while another cluster is open.
@@ -215,7 +233,31 @@ impl Workspace {
             server: a.server.clone(),
             namespace: a.namespace.clone(),
             target,
+            uid: a.uid.clone(),
         })
+    }
+
+    /// Why `a` can't be recorded on the connection it was read on: its cluster is gone, has no
+    /// server, or was re-pointed or given another user or credential since. `None` while it
+    /// still is that connection.
+    fn record_moved(&self, a: &RecordObject, cx: &App) -> Option<String> {
+        let shown = self.cluster_names(cx).exact(&a.cluster);
+        let Some(summary) = self.cluster_summary(&a.cluster, cx) else {
+            return Some(format!("no kubeconfig context named {shown}"));
+        };
+        let Some(server) = summary.info.server.as_deref() else {
+            return Some(format!("{shown} has no server to record from"));
+        };
+        // Another user, token, exec plugin or TLS setting on the same server keeps the
+        // definition but not the fingerprint: it is another connection.
+        let moved = server != a.server
+            || (a.definition != 0 && summary.definition != a.definition)
+            || (a.fingerprint != 0 && summary.fingerprint != Some(a.fingerprint));
+        if moved {
+            return Some(format!("{shown} has changed since this row was read"));
+        }
+        (a.definition == 0 || a.fingerprint == 0)
+            .then(|| format!("{shown} is not on the connection this was read on"))
     }
 
     /// Whether the detail pane shows what `a` names, marked deleted.
@@ -249,9 +291,25 @@ impl Workspace {
             .map(|_| "it was deleted")
     }
 
+    /// The fingerprint of the whole definition `cluster`'s rows are read on: a set member's
+    /// when it was admitted, the open cluster's for the slot its rows were opened on (a changed
+    /// definition is a new slot). `None` when no row of it is read now.
+    pub(in crate::ui) fn read_fingerprint(&self, cluster: &str, cx: &App) -> Option<u64> {
+        match self.sets.member(cluster) {
+            Some(member) => member.fingerprint(),
+            None => self
+                .cluster_summary(cluster, cx)
+                .filter(|summary| {
+                    self.cluster.as_deref() == Some(cluster)
+                        && self.generation == Some(summary.generation)
+                })
+                .and_then(|summary| summary.fingerprint),
+        }
+    }
+
     /// Record for the workload or pod the detail pane shows, bound to the server it was read
     /// from: a cluster set's row keeps the server it was admitted on, any other the one its
-    /// cluster is on now. The definition is bound only while the cluster is still on that
+    /// cluster is on now. The definitions are bound only while the cluster is still on that
     /// server; on another the start is refused anyway.
     pub(in crate::ui) fn selected_record(&self, cx: &App) -> Option<RecordObject> {
         let detail = self.detail.as_ref()?.read(cx);
@@ -260,22 +318,21 @@ impl Workspace {
         // The binding a row's actions use: a set member's only while it is on the server and
         // endpoint it was admitted on, the open cluster's only for the slot it was opened on.
         let pin = self.row_pin(&object.cluster, cx);
-        let now = pin.as_ref().and_then(|p| p.server.clone()).or_else(|| {
-            self.cluster_summary(&object.cluster, cx)
-                .and_then(|summary| summary.info.server.clone())
-        });
+        let summary = self.cluster_summary(&object.cluster, cx);
+        let now = pin
+            .as_ref()
+            .and_then(|p| p.server.clone())
+            .or_else(|| summary.and_then(|summary| summary.info.server.clone()));
         let server = detail.row_server().map(str::to_owned).or(now);
-        let definition = pin
-            .filter(|pin| pin.server.is_some() && pin.server == server)
-            .map_or(0, |pin| pin.definition);
-        Some(RecordObject {
-            cluster: object.cluster.clone(),
-            server: server.unwrap_or_default(),
-            definition,
-            kind: kind.to_owned(),
-            namespace: object.namespace.clone().unwrap_or_default(),
-            name: object.name.clone(),
-        })
+        // The fingerprint the pane's object was read on, not the cluster's now: a token changed
+        // since on the same server is another connection, which the check refuses.
+        let fingerprint = detail.read_fingerprint();
+        Some(record_for(
+            object,
+            kind,
+            server,
+            pin.as_ref().map(|pin| (pin, fingerprint)),
+        ))
     }
 
     /// The running recording of `at`, if the workspace knows of one: same cluster, namespace
@@ -284,9 +341,7 @@ impl Workspace {
         self.recording_actions
             .running
             .iter()
-            .find(|summary| {
-                summary.ended_ms.is_none() && RecordedAt::of(summary).as_ref() == Some(at)
-            })
+            .find(|summary| summary.running() && at.records(summary))
             .map(|summary| summary.id)
     }
 
@@ -294,7 +349,7 @@ impl Workspace {
         self.recording_actions
             .running
             .iter()
-            .any(|summary| summary.id == id && summary.ended_ms.is_none())
+            .any(|summary| summary.id == id && summary.running())
     }
 
     /// Where the detail pane's object would be recorded, if it can be.
@@ -314,8 +369,53 @@ impl Workspace {
     }
 
     /// What the detail pane's recording button offers for its object, if it can be recorded.
+    /// A pane read before its cluster was given another user or credential stops nothing:
+    /// it offers Record, which is refused.
     pub(in crate::ui) fn record_button(&self, cx: &App) -> Option<RecordButton> {
-        Some(self.record_state(&self.detail_recorded_at(cx)?))
+        let state = self.record_state(&self.detail_recorded_at(cx)?);
+        Some(match state {
+            RecordButton::Stop if !self.detail_read_current(cx) => RecordButton::Record,
+            state => state,
+        })
+    }
+
+    /// Says the detail pane's object's name is being recorded, as a running recording read now
+    /// would: bound to the object's uid, or to `bound` in its place.
+    #[cfg(test)]
+    pub(in crate::ui) fn pretend_detail_recorded(&mut self, bound: Option<&str>, cx: &App) {
+        let Some(at) = self.detail_recorded_at(cx) else {
+            return;
+        };
+        self.recording_actions.running = vec![RecordingSummary {
+            id: RecordingId(1),
+            cluster: 1,
+            context: at.cluster,
+            namespace: at.namespace,
+            target: at.target,
+            started_ms: 0,
+            ended_ms: None,
+            starred: false,
+            paused: false,
+            bytes: 0,
+            server: Some(at.server),
+            object: Some(bound.map_or(at.uid, str::to_owned)),
+            abandoned: false,
+        }];
+    }
+
+    /// Whether the detail pane's object was read on the connection its cluster is on now: the
+    /// same server and confirmed definition, and the same whole definition.
+    fn detail_read_current(&self, cx: &App) -> bool {
+        self.detail_read_moved(cx).is_none()
+    }
+
+    /// Why the detail pane's object is not on the connection it was read on, if it is not
+    /// ([`Self::record_moved`]): its Record is then disabled, saying so.
+    fn detail_read_moved(&self, cx: &App) -> Option<String> {
+        match self.selected_record(cx) {
+            Some(record) => self.record_moved(&record, cx),
+            None => Some("It can't be recorded".into()),
+        }
     }
 
     /// The recording Stop Recording ends: the one selected on the Recordings screen while it is
@@ -325,10 +425,10 @@ impl Workspace {
             return view
                 .read(cx)
                 .selected()
-                .filter(|summary| summary.ended_ms.is_none())
+                .filter(|summary| summary.running())
                 .map(|summary| summary.id);
         }
-        if !self.detail_visible(cx) {
+        if !self.detail_visible(cx) || !self.detail_read_current(cx) {
             return None;
         }
         self.running_recording(&self.detail_recorded_at(cx)?)
@@ -353,14 +453,13 @@ impl Workspace {
             return;
         }
         let core = self.model.read(cx).core().clone();
-        let definition = (a.definition != 0).then_some(a.definition);
-        let started = core.start_recording(
-            &at.cluster,
-            &at.server,
-            definition,
-            &at.namespace,
-            at.target.clone(),
-        );
+        let read = RecordingRead {
+            server: at.server.clone(),
+            definition: a.definition,
+            fingerprint: a.fingerprint,
+            uid: Some(a.uid.clone()),
+        };
+        let started = core.start_recording(&at.cluster, read, &at.namespace, at.target.clone());
         self.recording_actions.starting.push(at.clone());
         self.tell_detail_recording(cx);
         let task = cx.spawn(async move |this, cx| {
@@ -396,7 +495,7 @@ impl Workspace {
                     .await
                     .ok()
                     .and_then(|all| all.into_iter().find(|s| s.id == id))
-                    .is_some_and(|s| s.ended_ms.is_none()),
+                    .is_some_and(|s| s.running()),
             };
             let _ = this.update(cx, |ws, cx| {
                 match (stopped, elsewhere) {
@@ -445,7 +544,7 @@ impl Workspace {
             let _ = this.update(cx, |ws, cx| {
                 let running: Vec<RecordingSummary> = listed
                     .into_iter()
-                    .filter(|summary| summary.ended_ms.is_none())
+                    .filter(|summary| summary.running())
                     .collect();
                 if ws.recording_actions.running != running {
                     ws.recording_actions.running = running;
@@ -458,7 +557,7 @@ impl Workspace {
 
     /// Tells the detail pane what its recording button offers, reading the running recordings
     /// again when it shows another object.
-    pub(super) fn tell_detail_recording(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn tell_detail_recording(&mut self, cx: &mut Context<Self>) {
         let Some(detail) = self.detail.clone() else {
             self.recording_actions.read_for = None;
             return;
@@ -469,6 +568,7 @@ impl Workspace {
             self.refresh_running_recordings(cx);
         }
         let button = self.record_button(cx);
-        detail.update(cx, |d, cx| d.set_record_button(button, cx));
+        let moved = button.and_then(|_| self.detail_read_moved(cx));
+        detail.update(cx, |d, cx| d.set_record_button(button, moved, cx));
     }
 }

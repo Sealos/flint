@@ -42,17 +42,28 @@ pub fn clock(at_ms: i64, today: Timestamp, zone: &TimeZone) -> String {
     }
 }
 
-/// When a recording ran: "10:02:00 – 10:45:13", or "since 10:02:00" while it still records.
+/// When a recording ran: "10:02:00 – 10:45:13", "since 10:02:00" while it still records, or
+/// "from 10:02:00" when the Flint recording it stopped without ending it.
 pub fn time_range_text(summary: &RecordingSummary, today: Timestamp, zone: &TimeZone) -> String {
     let from = clock(summary.started_ms, today, zone);
     match summary.ended_ms {
         Some(ended) => format!("{from} – {}", clock(ended, today, zone)),
+        None if summary.abandoned => format!("from {from}"),
         None => format!("since {from}"),
     }
 }
 
-/// The state a row or header shows next to the time: still recording, paused, starred, or both.
+/// The state a row or header shows next to the time: still recording, paused, starred, or both;
+/// or interrupted, when the Flint recording it is gone.
 pub fn state_text(summary: &RecordingSummary) -> Option<&'static str> {
+    // Ended at the last it stored once a writer opened, it still says so.
+    if summary.abandoned {
+        return Some(if summary.starred {
+            "Interrupted · Starred"
+        } else {
+            "Interrupted"
+        });
+    }
     match (summary.ended_ms, summary.paused, summary.starred) {
         (None, true, true) => Some("Paused · Starred"),
         (None, true, false) => Some("Paused"),
@@ -126,12 +137,16 @@ pub struct TimeAxis {
 }
 
 impl TimeAxis {
-    /// A recording's whole run, up to `now_ms` while it still records.
+    /// A recording's whole run, up to `now_ms` while it still records. One a Flint that quit
+    /// left unended (interrupted) never reaches now: it ends at its start here, and
+    /// [`Self::spanning`] widens it to the last it stored.
     pub fn of(summary: &RecordingSummary, now_ms: i64) -> Self {
-        let to = summary
-            .ended_ms
-            .unwrap_or(now_ms)
-            .max(summary.started_ms + 1);
+        let to = match summary.ended_ms {
+            Some(ended) => ended,
+            None if summary.abandoned => summary.started_ms,
+            None => now_ms,
+        }
+        .max(summary.started_ms + 1);
         TimeAxis {
             from_ms: summary.started_ms,
             to_ms: to,
@@ -428,6 +443,8 @@ mod tests {
             paused: false,
             bytes: 0,
             server: None,
+            object: None,
+            abandoned: false,
         }
     }
 
@@ -502,6 +519,24 @@ mod tests {
             ..paused
         };
         assert_eq!(state_text(&paused_starred), Some("Paused · Starred"));
+        // Left open by a Flint that is gone: not live, whatever its gap says.
+        let interrupted = RecordingSummary {
+            abandoned: true,
+            ..paused_starred
+        };
+        assert!(!interrupted.running());
+        assert_eq!(state_text(&interrupted), Some("Interrupted · Starred"));
+        assert_eq!(time_range_text(&interrupted, today, &zone), "from 00:01:00");
+        // Ended later at the last it stored, it still says it was interrupted.
+        let ended_interrupted = RecordingSummary {
+            ended_ms: Some(interrupted.started_ms + 1_000),
+            paused: false,
+            ..interrupted.clone()
+        };
+        assert_eq!(
+            state_text(&ended_interrupted),
+            Some("Interrupted · Starred")
+        );
         assert_eq!(
             target_label(&RecordingTarget::Selector {
                 selector: "app=db".into()
@@ -527,6 +562,22 @@ mod tests {
         // A recording that has not run yet still has an axis.
         let empty = TimeAxis::of(&summary(1, "dev", 1_000, Some(1_000)), 0);
         assert!(empty.to_ms > empty.from_ms);
+    }
+
+    // An interrupted recording's run ends at the last it stored, however much later it is
+    // opened, and an empty one still has an axis.
+    #[test]
+    fn an_interrupted_recordings_axis_ends_at_its_last_row() {
+        let interrupted = RecordingSummary {
+            abandoned: true,
+            ..summary(1, "dev", 1_000, None)
+        };
+        let run = TimeAxis::of(&interrupted, 9_000_000);
+        assert!(run.to_ms > run.from_ms);
+        assert!(run.to_ms < 9_000_000, "not up to now");
+        let span = run.spanning(Some((500, 31_000)));
+        assert_eq!((span.from_ms, span.to_ms), (500, 31_001));
+        assert_eq!(run.spanning(None), run);
     }
 
     #[test]

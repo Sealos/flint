@@ -1,14 +1,14 @@
 //! Reading a recording back: its rows in time order, as a timeline or an export takes them.
 // module-tests: store_tests.rs
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, params};
 
 use super::schema;
 use super::store::{
-    DATABASE_FILE, EventKind, GapReason, RecordingError, RecordingId, RecordingTarget, SampleRow,
-    Store,
+    DATABASE_FILE, EventKind, GapReason, OWNERS_DIR, Probe, RecordingError, RecordingId,
+    RecordingTarget, SampleRow, Store, abandoned,
 };
 
 /// A stored log line. Its text is stored redacted, or is a gap marker.
@@ -76,12 +76,27 @@ pub struct RecordingSummary {
     /// While it runs in this app, the server its capture reads from. Never stored: a recording
     /// listed from the file alone, or one that has ended, has none.
     pub server: Option<String>,
+    /// While it runs in this app, the uid of the object it is bound to, once known. Never
+    /// stored, like `server`. `None` for a recording that follows a name rather than one object.
+    pub object: Option<String>,
+    /// Interrupted: the Flint that recorded it went (it crashed or was force-quit) without
+    /// ending it. Still open in the file until a writer opens, which ends it at the last it
+    /// stored and keeps it marked. Nothing records it any more, and it may be deleted. False
+    /// whenever that can't be told, as on a store an older build wrote.
+    pub abandoned: bool,
+}
+
+impl RecordingSummary {
+    /// Whether it records now: still open, and its Flint still running.
+    pub fn running(&self) -> bool {
+        self.ended_ms.is_none() && !self.abandoned
+    }
 }
 
 impl Store {
     /// Every recording, newest first, at most [`MAX_LISTED`]. Reads only.
     pub fn recordings(&self) -> Result<Vec<RecordingSummary>, RecordingError> {
-        recordings(&self.conn)
+        recordings(&self.conn, Some(&self.owners_dir), true)
     }
 
     /// At most `limit` rows (and never more than [`MAX_READ_ROWS`]) of each kind of `id`, from
@@ -98,7 +113,7 @@ impl Store {
 
     /// Answers a [`Query`]. Reads only.
     pub fn query(&self, query: Query) -> Result<Answer, RecordingError> {
-        answer(&self.conn, query)
+        answer(&self.conn, query, Some(&self.owners_dir), true)
     }
 }
 
@@ -106,6 +121,11 @@ impl Store {
 /// never writes, so it never ends or changes what another process records.
 pub struct Reader {
     conn: Connection,
+    /// The writers' lock files, when the store names its recordings' writers: a list tells
+    /// which a gone Flint left open, looking only.
+    owners: Option<PathBuf>,
+    /// The store marks recordings ended for a gone writer ([`RecordingSummary::abandoned`]).
+    interrupted: bool,
 }
 
 impl Reader {
@@ -136,14 +156,18 @@ impl Reader {
             0 => Ok(None),
             // An older version reads the same: later steps add only what writers keep, and the
             // first writer to open it brings it up to date.
-            v if (1..=schema::VERSION).contains(&v) => Ok(Some(Reader { conn })),
+            v if (1..=schema::VERSION).contains(&v) => Ok(Some(Reader {
+                conn,
+                owners: (v >= schema::OWNERS_VERSION).then(|| dir.join(OWNERS_DIR)),
+                interrupted: v >= schema::INTERRUPTED_VERSION,
+            })),
             v => Err(RecordingError::UnknownSchema(v)),
         }
     }
 
     /// Answers a [`Query`].
     pub fn query(&self, query: Query) -> Result<Answer, RecordingError> {
-        answer(&self.conn, query)
+        answer(&self.conn, query, self.owners.as_deref(), self.interrupted)
     }
 }
 
@@ -175,7 +199,8 @@ pub enum Query {
         to_ms: i64,
         slot_ms: i64,
     },
-    /// The first and last time anything of the recording was stored.
+    /// The first and last time anything of the recording was stored, a pause's ends included:
+    /// what an interrupted recording's timeline spans.
     Bounds { id: RecordingId },
 }
 
@@ -212,9 +237,16 @@ pub const MAX_USAGE_SLOTS: usize = 10_000;
 
 const READ_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn answer(conn: &Connection, query: Query) -> Result<Answer, RecordingError> {
+/// `owners` is the writers' lock files, to tell which open recordings a gone Flint left; `None`
+/// where they can't be told.
+fn answer(
+    conn: &Connection,
+    query: Query,
+    owners: Option<&Path>,
+    interrupted: bool,
+) -> Result<Answer, RecordingError> {
     Ok(match query {
-        Query::List => Answer::List(recordings(conn)?),
+        Query::List => Answer::List(recordings(conn, owners, interrupted)?),
         Query::Contents {
             id,
             from_ms,
@@ -318,7 +350,10 @@ fn bounds(conn: &Connection, id: RecordingId) -> Result<Option<(i64, i64)>, Reco
             "SELECT MIN(at_ms), MAX(at_ms) FROM (
                  SELECT at_ms FROM log_lines WHERE recording_id = ?1
                  UNION ALL SELECT at_ms FROM events WHERE recording_id = ?1
-                 UNION ALL SELECT at_ms FROM metric_samples WHERE recording_id = ?1)",
+                 UNION ALL SELECT at_ms FROM metric_samples WHERE recording_id = ?1
+                 UNION ALL SELECT from_ms FROM gaps WHERE recording_id = ?1
+                 UNION ALL SELECT to_ms FROM gaps
+                     WHERE recording_id = ?1 AND to_ms IS NOT NULL)",
         )?
         .query_row([id.0], |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(match found {
@@ -328,16 +363,21 @@ fn bounds(conn: &Connection, id: RecordingId) -> Result<Option<(i64, i64)>, Reco
 }
 
 /// Every recording, newest first, at most [`MAX_LISTED`]. Reads only.
-fn recordings(conn: &Connection) -> Result<Vec<RecordingSummary>, RecordingError> {
-    let listed = conn
-        .prepare_cached(
+fn recordings(
+    conn: &Connection,
+    owners: Option<&Path>,
+    interrupted: bool,
+) -> Result<Vec<RecordingSummary>, RecordingError> {
+    let interrupted = if interrupted { "r.interrupted" } else { "0" };
+    let mut listed: Vec<RecordingSummary> = conn
+        .prepare_cached(&format!(
             "SELECT r.id, c.context, r.namespace, r.target_kind, r.workload_kind, r.target,
                     r.started_ms, r.ended_ms, r.starred, r.bytes,
                     EXISTS (SELECT 1 FROM gaps g WHERE g.recording_id = r.id AND g.to_ms IS NULL),
-                    r.cluster_id
+                    r.cluster_id, {interrupted}
              FROM recordings r JOIN clusters c ON c.id = r.cluster_id
-             ORDER BY r.started_ms DESC, r.id DESC LIMIT ?1",
-        )?
+             ORDER BY r.started_ms DESC, r.id DESC LIMIT ?1"
+        ))?
         .query_map([MAX_LISTED as i64], |row| {
             let kind: String = row.get(3)?;
             let workload_kind: String = row.get(4)?;
@@ -362,9 +402,25 @@ fn recordings(conn: &Connection) -> Result<Vec<RecordingSummary>, RecordingError
                 bytes: row.get::<_, i64>(9)?.max(0) as u64,
                 paused: row.get(10)?,
                 server: None,
+                object: None,
+                abandoned: row.get(12)?,
             })
         })?
         .collect::<Result<_, _>>()?;
+    // Looking only: a list never removes a gone writer's file. One that can't be read leaves
+    // every recording as it is listed, never deletable.
+    let abandoned = match owners {
+        Some(owners) if listed.iter().any(|s| s.ended_ms.is_none()) => {
+            abandoned(conn, owners, Probe::Look).unwrap_or_else(|error| {
+                tracing::debug!(%error, "which recordings a gone Flint left could not be told");
+                Default::default()
+            })
+        }
+        _ => Default::default(),
+    };
+    for summary in &mut listed {
+        summary.abandoned |= summary.ended_ms.is_none() && abandoned.contains(&summary.id.0);
+    }
     Ok(listed)
 }
 
@@ -680,6 +736,12 @@ mod tests {
         assert_eq!(
             store.query(Query::Bounds { id }).unwrap(),
             Answer::Bounds(Some((-500, 25)))
+        );
+        // A pause after the last row, as a recording interrupted while paused leaves it.
+        store.pause(id, GapReason::Disconnected, 40).unwrap();
+        assert_eq!(
+            store.query(Query::Bounds { id }).unwrap(),
+            Answer::Bounds(Some((-500, 40)))
         );
         assert_eq!(
             Answer::without_store(&Query::List).unwrap(),

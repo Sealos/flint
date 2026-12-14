@@ -83,7 +83,8 @@ fn each_target_records_its_own_logs_and_events() {
         watched,
         Watched::Workload {
             kind: "Deployment".into(),
-            name: "web".into()
+            name: "web".into(),
+            uid: None,
         }
     );
     let pod = RecordingTarget::Pod { name: "p".into() };
@@ -194,35 +195,113 @@ async fn starting_a_blank_selector_is_refused() {
     let target = RecordingTarget::Selector {
         selector: "".into(),
     };
-    let server = manager.cluster("dev").unwrap().info.server.clone().unwrap();
-    manager.start_recording("dev".into(), (&server, None), "demo".into(), target, reply);
+    let read = read_now(&manager, None);
+    manager.start_recording("dev".into(), read, "demo".into(), target, reply);
 
     assert!(answer.await.unwrap().is_err());
     assert!(!config.path().join("recordings.sqlite").exists());
 }
 
-// A start for a server or definition the context no longer has is refused and records nothing:
-// the caller read its target from another cluster.
+/// What a start read on `dev` now is bound to, for the object with `uid`.
+fn read_now(manager: &ClusterManager, uid: Option<&str>) -> crate::handle::RecordingRead {
+    let slot = manager.cluster("dev").unwrap();
+    let server = slot.info.server.clone().unwrap();
+    crate::handle::RecordingRead {
+        definition: manager.contexts.shown("dev", Some(&server)).definition,
+        server,
+        fingerprint: slot.fingerprint.expect("a whole definition"),
+        uid: uid.map(str::to_owned),
+    }
+}
+
+// A start for a server, a definition or a whole definition the context no longer has is refused
+// and records nothing: the caller read its target from another cluster, or under another user,
+// token, exec plugin or TLS setting on the same server.
 #[tokio::test]
 async fn a_start_for_another_server_or_definition_is_refused() {
     let plugin = token_plugin();
     let config = tempfile::tempdir().unwrap();
     let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
     select_and_land(&mut manager, "dev").await;
-    let server = manager.cluster("dev").unwrap().info.server.clone().unwrap();
-    let definition = manager.contexts.shown("dev", Some(&server)).definition;
+    let now = read_now(&manager, Some("uid-p"));
     let pod = || RecordingTarget::Pod { name: "p".into() };
 
-    for read in [
-        ("https://elsewhere.invalid", None),
-        (server.as_str(), Some(definition.wrapping_add(1))),
-    ] {
+    let reads = [
+        crate::handle::RecordingRead {
+            server: "https://elsewhere.invalid".into(),
+            ..now.clone()
+        },
+        crate::handle::RecordingRead {
+            definition: now.definition.wrapping_add(1),
+            ..now.clone()
+        },
+        crate::handle::RecordingRead {
+            fingerprint: now.fingerprint.wrapping_add(1),
+            ..now.clone()
+        },
+    ];
+    for read in reads {
         let (reply, answer) = tokio::sync::oneshot::channel();
         manager.start_recording("dev".into(), read, "demo".into(), pod(), reply);
         let refused = answer.await.unwrap().unwrap_err();
         assert!(refused.contains("changed"), "{refused}");
     }
     assert!(!config.path().join("recordings.sqlite").exists());
+}
+
+// A manual start of a workload or pod without the uid it was read with is refused, as is one of
+// a selector with one: a recording by name alone would follow whatever takes the name next.
+#[tokio::test]
+async fn a_start_without_the_objects_uid_is_refused() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    select_and_land(&mut manager, "dev").await;
+    let starts = [
+        (RecordingTarget::Pod { name: "p".into() }, None),
+        (RecordingTarget::Pod { name: "p".into() }, Some(" ")),
+        (
+            RecordingTarget::Workload {
+                kind: "Deployment".into(),
+                name: "web".into(),
+            },
+            None,
+        ),
+        (
+            RecordingTarget::Selector {
+                selector: "app=web".into(),
+            },
+            Some("uid-web"),
+        ),
+    ];
+    for (target, uid) in starts {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let read = read_now(&manager, uid);
+        manager.start_recording("dev".into(), read, "demo".into(), target, reply);
+        assert!(answer.await.unwrap().is_err());
+    }
+    assert!(!config.path().join("recordings.sqlite").exists());
+}
+
+// A pod read with one uid and found with another was replaced under its name: not recorded. The
+// uid it was read with binds the recording's feeds, events and usage from the start.
+#[test]
+fn a_pod_is_bound_to_the_uid_it_was_read_with() {
+    let mut expected = recordings::Expected {
+        uid: Some("uid-a".into()),
+    };
+    let pin = crate::logs::PodPin::default();
+    assert!(expected.pod("p", Some("uid-b".into()), &pin).is_err());
+    assert!(expected.pod("p", None, &pin).is_err());
+    assert_eq!(pin.get(), None, "nothing is bound to a replacement");
+    assert!(expected.pod("p", Some("uid-a".into()), &pin).is_ok());
+    assert_eq!(pin.get(), Some(&Some("uid-a".to_owned())));
+    // An automatic start is bound to the pod found when it starts.
+    let mut automatic = recordings::Expected { uid: None };
+    let found = crate::logs::PodPin::default();
+    assert!(automatic.pod("p", Some("uid-b".into()), &found).is_ok());
+    assert_eq!(found.get(), Some(&Some("uid-b".to_owned())));
+    assert_eq!(automatic.uid.as_deref(), Some("uid-b"));
 }
 
 async fn recorded_earlier(dir: &std::path::Path) -> crate::recordings::RecordingId {
@@ -325,6 +404,7 @@ async fn a_running_recording_is_not_deleted() {
             stop: Some(stop),
             ended: ended_rx,
             server: "https://dev".into(),
+            object: Default::default(),
         },
     );
 
@@ -386,6 +466,7 @@ async fn closing_ends_running_recordings_first() {
             stop: Some(stop),
             ended: ended_rx,
             server: "https://dev".into(),
+            object: Default::default(),
         },
     );
     let capture = Capture {
@@ -413,23 +494,142 @@ async fn closing_ends_running_recordings_first() {
     assert!(recorder.call(|_| ()).await.is_err(), "the store is closed");
 }
 
+// A recording whose core went away ends as interrupted and its capture exits: whether its
+// Stop sender was dropped without a Stop, or its manager no longer answers for a client. It is
+// never left recording with nothing able to stop it, nor ended as if it had been stopped.
+#[tokio::test]
+async fn a_recording_whose_core_is_gone_ends_as_interrupted() {
+    for manager_gone in [false, true] {
+        let config = tempfile::tempdir().unwrap();
+        let shared = RecordingsShared::default();
+        let recorder = shared
+            .recorder(config.path().to_owned(), Retention::default())
+            .await
+            .unwrap();
+        let identity = ConnectionIdentity::for_tests(1);
+        let at = identity.clone();
+        let id = recorder
+            .call(move |s| {
+                s.set_enabled(&at, "dev", true, 0)?;
+                s.start(&at, "demo", &RecordingTarget::Pod { name: "p".into() }, 0)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (ended, mut told) = tokio::sync::watch::channel(None);
+        shared.running().insert(
+            id,
+            recordings::Entry {
+                stop: Some(stop),
+                ended: told.clone(),
+                server: "https://dev".into(),
+                object: Default::default(),
+            },
+        );
+        let clients: crate::recordings::capture::Clients = if manager_gone {
+            Arc::new(|| Box::pin(async { Err(Unavailable::Gone) }))
+        } else {
+            Arc::new(|| Box::pin(async { Err(Unavailable::Disconnected) }))
+        };
+        let capture = Capture {
+            id,
+            identity,
+            namespace: "demo".into(),
+            watched: Watched::Pod("p".into()),
+            recorder: recorder.clone(),
+            clients,
+            every: Duration::from_millis(20),
+            max_pods: usize::MAX,
+            pod_pin: Default::default(),
+        };
+        let running = shared.clone();
+        let task =
+            tokio::spawn(async move { running.run(id, capture, Vec::new(), stopped, ended).await });
+        if !manager_gone {
+            // As the core's own map goes: the entry and its sender, with no Stop sent.
+            let entry = shared.running().remove(&id);
+            drop(entry);
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the capture exits")
+            .unwrap();
+        assert_eq!(
+            *told.wait_for(Option::is_some).await.unwrap(),
+            Some(false),
+            "not ended as stopped ({manager_gone})"
+        );
+        assert!(shared.running().is_empty());
+        let info = recorder.call(move |s| s.info(id)).await.unwrap().unwrap();
+        assert_eq!(
+            info.ended_ms,
+            Some(0),
+            "ended at its last row ({manager_gone})"
+        );
+        let listed = recorder.call(|s| s.recordings()).await.unwrap().unwrap();
+        assert!(
+            listed.iter().any(|r| r.id == id && r.abandoned),
+            "listed as interrupted ({manager_gone})"
+        );
+    }
+}
+
 // No more than the cap of recordings run at once; one that runs already still answers.
 #[test]
 fn recordings_past_the_cap_are_refused() {
     let shared = RecordingsShared::default();
     let mut kept = Vec::new();
     for n in 0..recordings::MAX_RECORDINGS {
-        match shared.claim(RecordingId(n as i64 + 1), "s") {
+        match shared.claim(RecordingId(n as i64 + 1), "s", &Default::default()) {
             recordings::Claim::New(stopped, ended) => kept.push((stopped, ended)),
             _ => panic!("room for recording {n}"),
         }
     }
 
-    let past = shared.claim(RecordingId(100), "s");
-    let again = shared.claim(RecordingId(1), "s");
+    let past = shared.claim(RecordingId(100), "s", &Default::default());
+    let again = shared.claim(RecordingId(1), "s", &Default::default());
 
     assert!(matches!(past, recordings::Claim::Full));
     assert!(matches!(again, recordings::Claim::Running));
+}
+
+// A start is answered with a running recording only when both are bound to the same object: not
+// with one bound to an earlier object of the same name, nor with one bound to none, which
+// follows whatever has the name.
+#[test]
+fn a_running_recording_answers_only_a_start_of_its_own_object() {
+    let shared = RecordingsShared::default();
+    let bound = crate::logs::PodPin::default();
+    let _ = bound.set(Some("uid-a".into()));
+    let unbound = crate::logs::PodPin::default();
+    let _kept = [
+        shared.claim(RecordingId(1), "s", &bound),
+        shared.claim(RecordingId(2), "s", &unbound),
+    ];
+    let read_on = |uid: Option<&str>| recordings::Expected {
+        uid: uid.map(Into::into),
+    };
+
+    assert!(
+        read_on(Some("uid-b"))
+            .same_object(&shared, RecordingId(1))
+            .is_err()
+    );
+    assert!(
+        read_on(Some("uid-a"))
+            .same_object(&shared, RecordingId(1))
+            .is_ok()
+    );
+    assert!(
+        read_on(Some("uid-b"))
+            .same_object(&shared, RecordingId(2))
+            .is_err(),
+        "an unbound recording may record a replacement"
+    );
+    assert!(read_on(None).same_object(&shared, RecordingId(1)).is_err());
+    assert!(read_on(None).same_object(&shared, RecordingId(2)).is_ok());
 }
 
 // A server or proxy that echoes a credential in its error never has it shown.

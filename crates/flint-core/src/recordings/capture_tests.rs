@@ -167,6 +167,104 @@ fn streams_the_feed_dropped_are_forgotten() {
     assert_eq!(streams.runs(), 1);
 }
 
+#[test]
+fn a_bound_recording_holds_a_new_pods_lines_until_it_is_admitted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, id) = open_store(dir.path());
+    let (ours, new, gone) = (
+        tag("web-1", "app"),
+        tag("web-2", "app"),
+        tag("job-1", "app"),
+    );
+    let mut streams = Streams::new(LineSource::new("", ""));
+    streams.bind();
+    let mut rows = Vec::new();
+    streams.admit(Some(&pods_streaming(&[&ours])), &mut rows);
+    let both = pods_streaming(&[&ours, &new]);
+    assert!(
+        streams.unadmitted(Some(&both)),
+        "a pod listed since is not admitted"
+    );
+    let mut buffer = LogBuffer::new(1000);
+    buffer.push(line(&ours, "ours"));
+    buffer.push(line(&new, "first"));
+    // A pod whose stream ended and went before any list named it.
+    buffer.push(line(&gone, "last words"));
+
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
+    assert!(streams.unadmitted(None), "lines wait");
+    let lines = stored(&mut store, id, std::mem::take(&mut rows));
+    assert_eq!(
+        lines,
+        ["web-1/app ours"],
+        "only the admitted pod's line so far"
+    );
+
+    // A check finds the workload unchanged: every stream seen before is admitted, and what
+    // waited is stored in order, before what follows.
+    streams.admit(Some(&both), &mut rows);
+    assert!(!streams.unadmitted(Some(&both)));
+    buffer.push(line(&new, "second"));
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
+    let lines = stored(&mut store, id, rows);
+    for wanted in [
+        "web-2/app first",
+        "web-2/app second",
+        "job-1/app last words",
+    ] {
+        assert!(has(&lines, wanted), "{wanted}: {lines:?}");
+    }
+}
+
+#[test]
+fn what_waits_to_be_admitted_stays_within_its_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, id) = open_store(dir.path());
+    let new = tag("web-2", "app");
+    let mut streams = Streams::new(LineSource::new("", ""));
+    streams.bind();
+    let mut buffer = LogBuffer::new(PARKED_LINES + 10);
+    for n in 0..PARKED_LINES + 5 {
+        buffer.push(line(&new, &format!("l{n}")));
+    }
+    let mut rows = Vec::new();
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
+    assert!(rows.is_empty());
+
+    streams.admit(None, &mut rows);
+    assert_eq!(rows.len(), PARKED_LINES, "no more than the cap waits");
+    let lines = stored(&mut store, id, rows);
+    assert!(has(&lines, "web-2/app l0"), "the first lines are kept");
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains(&format!("l{PARKED_LINES}")))
+    );
+}
+
+// Pods that come and go past the cap, while no check admits them, leave nothing behind once
+// their streams are gone.
+#[test]
+fn gone_streams_past_the_cap_leave_nothing_waiting() {
+    let mut streams = Streams::new(LineSource::new("", ""));
+    streams.bind();
+    let filler = tag("web-0", "app");
+    let mut buffer = LogBuffer::new(PARKED_LINES + 200);
+    for n in 0..PARKED_LINES {
+        buffer.push(line(&filler, &format!("l{n}")));
+    }
+    let churned: Vec<_> = (1..=100).map(|n| tag(&format!("web-{n}"), "app")).collect();
+    for source in &churned {
+        buffer.push(line(source, "over the cap"));
+    }
+    let mut rows = Vec::new();
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
+    assert_eq!(streams.parked_streams(), 101);
+
+    streams.retain(&pods_streaming(&[&filler]));
+    assert_eq!(streams.parked_streams(), 1, "only what was parked stays");
+}
+
 fn pods_streaming(sources: &[&Arc<LineSource>]) -> PodSetStatus {
     PodSetStatus {
         streams: sources
@@ -207,6 +305,7 @@ fn an_event_listed_again_unchanged_is_recorded_once() {
     let watched = Watched::Workload {
         kind: "Deployment".into(),
         name: "web".into(),
+        uid: None,
     };
     let pods = Pods {
         names: HashSet::from(["web-1".to_owned()]),
@@ -404,6 +503,7 @@ async fn a_sign_in_gap_holds_lines_until_the_recording_resumes() {
     )];
     let task = tokio::spawn(run(capture, logs, async {
         let _ = stopped.await;
+        Ending::Stop
     }));
     let source = tag("p", "app");
 
@@ -583,6 +683,7 @@ fn an_event_series_is_recorded_as_it_grows() {
     let watched = Watched::Workload {
         kind: "Deployment".into(),
         name: "web".into(),
+        uid: None,
     };
     let mut seen = Seen::default();
     let pods = Pods::default();
@@ -592,6 +693,35 @@ fn an_event_series_is_recorded_as_it_grows() {
 
     assert_eq!((first[0].count, first[0].at_ms), (2, 100_000));
     assert_eq!((grown[0].count, grown[0].at_ms), (5, 160_000));
+}
+
+// A workload recorded by the uid its start was read with keeps only that object's own events: a
+// replacement of the same name is another object.
+#[test]
+fn a_bound_workload_keeps_only_its_own_objects_events() {
+    let watched = Watched::Workload {
+        kind: "Deployment".into(),
+        name: "web".into(),
+        uid: Some("deploy-a".into()),
+    };
+    let of = |event_uid: &str, object_uid: Option<&str>| {
+        let mut event = event(event_uid, "Deployment", "web", 1);
+        event.involved_object.uid = object_uid.map(Into::into);
+        event
+    };
+    let mut seen = Seen::default();
+    let rows = seen.events(
+        &[
+            of("1", Some("deploy-a")),
+            of("2", Some("deploy-b")),
+            of("3", None),
+        ],
+        &watched,
+        &Pods::default(),
+        true,
+        0,
+    );
+    assert_eq!(rows.len(), 1, "only the bound object's event");
 }
 
 fn pod_event(uid: &str, pod_uid: &str) -> Event {
@@ -676,6 +806,7 @@ fn remembered_events_stay_bounded() {
     let watched = Watched::Workload {
         kind: "Deployment".into(),
         name: "web".into(),
+        uid: None,
     };
     let mut seen = Seen::default();
     for round in 0..5 {
@@ -764,6 +895,7 @@ async fn a_failed_instance_not_read_is_marked_on_the_timeline() {
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(run(capture, logs, async {
         let _ = stopped.await;
+        Ending::Stop
     }));
     let marked = eventually("the markers", async || {
         let c = contents(&recorder, id).await;
@@ -808,7 +940,7 @@ async fn a_stop_stores_the_lines_already_read() {
     )];
 
     // Stopped before the loop ever took a line.
-    assert!(run(capture, logs, async {}).await);
+    assert!(run(capture, logs, async { Ending::Stop }).await);
 
     let stored = contents(&recorder, id).await;
     assert_eq!(texts(&stored), ["one", "two", "three"]);

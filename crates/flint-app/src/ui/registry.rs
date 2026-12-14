@@ -567,17 +567,22 @@ pub struct OpenRecording {
 
 /// Start recording one workload or pod (ADR-0018): its logs, its and its pods' events and its
 /// pods' usage, kept on this computer while Flint runs. Reads only. A row's menu, the detail
-/// pane and a Home problem row open it, bound to the row's cluster as that cluster's `server`
-/// (and, from a list row, its confirmed `definition`) was then; refused once the cluster is on
-/// another.
+/// pane and a Home problem row open it, bound to the row's cluster as it was then (its `server`,
+/// confirmed `definition` and whole-definition `fingerprint`) and to the object's `uid`; refused
+/// once the cluster is on another connection or the name is another object's.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = recordings, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct RecordObject {
     pub cluster: String,
     pub server: String,
-    /// 0 when the row does not know it (a Home problem row): the server alone is compared.
+    /// 0 when the row does not know it: refused.
     pub definition: u64,
+    /// The hash of the context's whole definition (user, token, exec plugin, TLS) the row was
+    /// read on; 0 when the row does not know it: refused.
+    pub fingerprint: u64,
+    /// The object's uid as read; empty when the row does not know it: refused.
+    pub uid: String,
     /// The Kubernetes kind: `Pod`, or a workload kind such as `Deployment`.
     pub kind: String,
     pub namespace: String,
