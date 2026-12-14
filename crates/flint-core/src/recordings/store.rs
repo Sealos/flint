@@ -582,26 +582,6 @@ fn end_interrupted(tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> Result<(), Re
     Ok(())
 }
 
-/// Ends these recordings and closes their open gaps.
-fn end_recordings(
-    tx: &rusqlite::Transaction<'_>,
-    ids: &[i64],
-    now_ms: i64,
-) -> Result<(), RecordingError> {
-    for id in ids {
-        tx.execute(
-            "UPDATE gaps SET to_ms = ?2 WHERE recording_id = ?1 AND to_ms IS NULL",
-            params![id, now_ms],
-        )?;
-        tx.execute(
-            "UPDATE recordings SET ended_ms = MAX(started_ms, ?2)
-             WHERE id = ?1 AND ended_ms IS NULL",
-            params![id, now_ms],
-        )?;
-    }
-    Ok(())
-}
-
 impl Store {
     /// Opens or creates [`DATABASE_FILE`] in `dir`, owner-only, and brings it within `retention`'s
     /// total budget.
@@ -684,6 +664,20 @@ impl Store {
     /// go on.
     pub fn end_abandoned(&mut self) -> Result<(), RecordingError> {
         self.end_running()
+    }
+
+    /// Ends recordings this writer ran whose end it could not store then (the file was full, or
+    /// a write failed): at the last each stored, marked interrupted, as a gone writer's are.
+    pub fn end_unstored(&mut self, ids: &[RecordingId]) -> Result<(), RecordingError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.ensure_wal_room()?;
+        let ids: Vec<i64> = ids.iter().map(|id| id.0).collect();
+        let tx = self.conn.transaction()?;
+        end_interrupted(&tx, &ids)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Ends what a writer that is gone left running ([`abandoned`]). Its streams are gone, and
@@ -815,8 +809,9 @@ impl Store {
             if owner_alive(&self.owners_dir, &owner, Probe::Tidy)? {
                 return Err(RecordingError::RecordedElsewhere);
             }
+            // Ended as a gone writer's always are: at the last it stored, still interrupted.
             let tx = self.conn.transaction()?;
-            end_recordings(&tx, &[other], now_ms)?;
+            end_interrupted(&tx, &[other])?;
             tx.commit()?;
         }
         Err(RecordingError::RecordedElsewhere)

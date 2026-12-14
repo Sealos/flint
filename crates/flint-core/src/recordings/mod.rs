@@ -33,3 +33,18 @@ pub use store::{
     RecordingId, RecordingInfo, RecordingTarget, Retention, SampleRow, Store,
 };
 pub use writer::{FlushError, Recorder, RecorderError, Submitted};
+
+/// A recording this Flint runs now, as [`crate::CoreHandle::running_recordings`] publishes it:
+/// what it records, and the server it reads from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningRecording {
+    pub id: RecordingId,
+    /// The kubeconfig context.
+    pub context: String,
+    pub server: String,
+    pub namespace: String,
+    pub target: RecordingTarget,
+    /// The uid of the object it is bound to, when its start knew it: another object of the
+    /// same name is not the one recorded. `None` for one that follows a name.
+    pub object: Option<String>,
+}

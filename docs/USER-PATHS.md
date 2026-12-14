@@ -1484,7 +1484,8 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** the recording keeps every pod's logs, the workload's events and its pods' CPU and memory, with no gaps
   across restarts, and it survives quitting and relaunching Flint. Record is on a Deployment's, StatefulSet's,
   DaemonSet's, Job's or Pod's row menu, its detail pane and Home's problem rows, and Record Selected Object is in
-  the palette; once recorded, the row menu and the pane offer Stop Recording instead. A start is bound to the
+  the palette; once recorded, the row menu and the pane offer Stop Recording instead, and offer Record again as
+  soon as the recording ends, from any cause. A start is bound to the
   row's cluster as it was read (a cluster set's row, to the server it was admitted on): its server, its confirmed
   definition and its whole definition, so another user, token, exec plugin or TLS setting on the same server and
   proxy refuses it too; and to the object's uid, so a workload or pod deleted and created again under the same name
@@ -1501,8 +1502,9 @@ Deferred until cluster sets are scheduled (#199).
   `ui/recordings_tests.rs`, `cross_cluster_problems_tests.rs` uids and fingerprints), ui (`row_actions_tests.rs`
   menus, `workspace_sets_tests.rs` a moved set row and another user on the same server, before and after Record is
   built), e2e (fake API server with pod churn, a repoint before the screen hears, another user on the same server, an
-  object replaced under its name, a replacement's pod logs and a workload that cannot be read; app `tests/app/recordings.rs`: the row menu, the detail pane, the palette and
-  Home), cluster.
+  object replaced under its name, a replacement's pod logs, a workload that cannot be read and the running recordings
+  published as they start and end; app `tests/app/recordings.rs`: the row menu, the detail pane, the palette,
+  Home, and a recording that ends by itself showing on the pane), cluster.
 
 ### UP-111 Catch trouble I wasn't watching
 - **When** automatic recording is on for a cluster and a pod starts crash-looping.
@@ -1510,9 +1512,12 @@ Deferred until cluster sets are scheduled (#199).
   after the workload is healthy. On clusters where it is off, nothing records. It is turned on per cluster in Settings'
   Cluster overrides (Record trouble), records only while the cluster is kept watching, on the connection it is watched
   on, and ends when that connection's definition changes or it is turned off. At most 4 such recordings run at once.
-  The notification follows the cluster's alert choice; with alerts off, the recording is still made and listed.
+  The notification follows the cluster's alert choice; with alerts off, the recording is still made and listed. It
+  shows at once on the Recordings screen, the detail pane and the row menu.
 - Tests: unit (`recordings/trigger.rs`, `logs/workload.rs` pod cap, `recordings/capture_tests.rs`, `settings.rs`
-  round trip, `notifications.rs`), e2e (planned).
+  round trip, `notifications.rs`, `manager/recordings_tests.rs` published starts and ends), e2e
+  (`tests/recordings.rs`: an automatic start is published), app e2e
+  (`tests/app/recordings.rs`: an automatic recording shows on the open Recordings screen).
 
 ### UP-112 Replay what happened
 - **When** I open Recordings (the sidebar's entry under Home, or Show Recordings in the palette), pick a recording from
@@ -1520,8 +1525,8 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** the logs jump to that moment, with the lines leading up to it above and the CPU and memory tracks showing
   usage around it. The timeline starts on the whole recording; Zoom In, Zoom Out, Earlier and Later (`=`, `-`, the left
   and right arrows) move the stretch shown, so every event, sample and line of a long recording can be reached. A
-  running recording opens on its newest lines and keeps up with its end. The list marks recordings still running, Tab
-  and the up and down arrows move through recordings and events, Return opens or jumps, and Esc goes back.
+  running recording opens on its newest lines and keeps up with its end. The list marks recordings still running, and
+  changes as soon as one starts or ends. Tab and the up and down arrows move through recordings and events, Return opens or jumps, and Esc goes back.
   Everything is read from this computer's store, so it works with every cluster offline, and browsing leaves another
   Flint's running recordings alone. Opening Recordings closes the cluster's list, detail and overview behind it
   (asking first about an unapplied edit or an unsaved set); it gives way once another view opens. The selected
@@ -1529,7 +1534,8 @@ Deferred until cluster sets are scheduled (#199).
   first (Enter cancels) and is refused while it runs. A recording a Flint that crashed or was force-quit left open
   lists as Interrupted, not running, as soon as that Flint is gone, so Delete is offered at once; listing never
   ends or changes it. Its timeline ends at the last it stored or paused, not now; once another Flint writes to the
-  store it is ended there, and still lists as Interrupted. With no recording yet, the screen says how to record one and offers Home's problems and the
+  store it is ended there, and still lists as Interrupted. So does one whose end this Flint could not store (a
+  full disk); Stop ends it there. With no recording yet, the screen says how to record one and offers Home's problems and the
   automatic recording settings.
 - Tests: unit (`recordings_model` an interrupted axis, `recordings/read.rs`, `recordings/store_tests.rs` gone writers,
   `manager/recordings_tests.rs`), ui (`ui/recordings_tests.rs`, leaks too), e2e (`tests/recordings.rs`: a recording a

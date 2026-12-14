@@ -488,6 +488,9 @@ struct OpenedOn {
     detail: Entity<DetailView>,
     object: ObjectRef,
     pin: Option<ReadPin>,
+    /// The server the row was read from, as the detail pane records it: a set's row keeps the
+    /// server it was admitted on even while its member can't run a session.
+    server: Option<String>,
     /// The fingerprint of the cluster's whole definition the row was read on: Record and Stop
     /// Recording are bound to it, so a changed user or credential on the same server is not
     /// what was read.
@@ -500,10 +503,15 @@ impl OpenedOn {
         let object = detail.read(cx).object().clone();
         let pin = ws.row_pin(&object.cluster, cx);
         let fingerprint = detail.read(cx).read_fingerprint();
+        let server = ws
+            .selected_record(cx)
+            .map(|record| record.server)
+            .filter(|server| !server.is_empty());
         Some(OpenedOn {
             detail,
             object,
             pin,
+            server,
             fingerprint,
         })
     }
@@ -543,6 +551,17 @@ fn unlock_tip(context: &str, server: Option<&str>) -> String {
 /// (`workspace_actions`) use the same checks.
 pub fn row_actions(ws: &Workspace, cx: &App) -> Option<RowActions> {
     row_actions_for(ws, &OpenedOn::now(ws, cx)?, cx)
+}
+
+/// The row menu as opened now, read again later as an open menu is: its entries stay on the
+/// row and the connection it was opened on.
+#[cfg(test)]
+pub(in crate::ui) fn row_actions_opened(
+    ws: &Workspace,
+    cx: &App,
+) -> Option<impl Fn(&Workspace, &App) -> Option<RowActions> + use<>> {
+    let opened = OpenedOn::now(ws, cx)?;
+    Some(move |ws: &Workspace, cx: &App| row_actions_on(ws, &opened, cx))
 }
 
 /// Match the structural checks in fleet_view::available even while a running fleet
@@ -641,19 +660,6 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
             ws.cluster_names(cx).exact(&object.cluster)
         )),
     };
-    // The whole definition the row was read on: another user or credential on the same server
-    // keeps the pin but not this.
-    let fingerprint_changed = || {
-        let now = ws
-            .cluster_summary(&object.cluster, cx)
-            .and_then(|summary| summary.fingerprint);
-        (opened.fingerprint.is_none() || now != opened.fingerprint).then(|| {
-            format!(
-                "{} has changed since this row was read",
-                ws.cluster_names(cx).exact(&object.cluster)
-            )
-        })
-    };
     let show_pods = detail.is_workload().then(|| ShowPodsEntry {
         can: match ws.show_pods_blocked(&object.cluster, cx).or_else(moved) {
             Some(why) => Err(first_line(&why, MAX_REASON)),
@@ -669,10 +675,12 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
         },
     });
     let record = recorded_kind(subject).map(|kind| {
+        // Keyed by the server the row was read from, as the detail pane's: a member that
+        // can't run a session now still finds its running recording.
         let record = record_for(
             object,
             kind,
-            pin.as_ref().and_then(|p| p.server.clone()),
+            opened.server.clone(),
             pin.as_ref().map(|p| (p, opened.fingerprint)),
         );
         let at = RecordedAt::new(&record);
@@ -683,11 +691,24 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
             .map(|id| StopRecordingById { id: id.0 });
         let can = match (&stop, state) {
             // A row read before its context moved, or was given another user or credential,
-            // stops nothing on the new connection.
-            (Some(_), _) => match moved().or_else(fingerprint_changed) {
-                Some(why) => Err(first_line(&why, MAX_REASON)),
-                None => Ok(()),
-            },
+            // stops nothing on the new connection. One whose member only can't run a session
+            // now (sign-in, paused, disconnected) still stops, as on the detail pane.
+            (Some(_), _) => {
+                if ws.same_connection(
+                    &object.cluster,
+                    opened.server.as_deref(),
+                    opened.fingerprint,
+                    cx,
+                ) {
+                    Ok(())
+                } else {
+                    let shown = ws.cluster_names(cx).exact(&object.cluster);
+                    Err(first_line(
+                        &format!("{shown} has changed since this row was read"),
+                        MAX_REASON,
+                    ))
+                }
+            }
             (None, Some(RecordButton::Starting)) => Err("starting…".to_owned()),
             (None, _) if detail.is_gone() => Err("it was deleted".to_owned()),
             (None, _) => match blocked.clone().or_else(moved) {
@@ -855,12 +876,6 @@ pub fn row_menu(workspace: WeakEntity<Workspace>) -> RowMenu {
         let Some(opened) = OpenedOn::now(ws.read(cx), cx) else {
             return menu;
         };
-        // Whether the row is recorded, for Record or Stop Recording.
-        // Deferred: the workspace may be the one drawing the menu now.
-        let refresh = ws.downgrade();
-        cx.defer(move |cx| {
-            let _ = refresh.update(cx, |ws, cx| ws.refresh_running_recordings(cx));
-        });
         // The pod a workload's shell opens in, for the Shell entry; a CronJob's latest Job.
         detail.update(cx, |detail, cx| {
             detail.ensure_pods_listed(cx);

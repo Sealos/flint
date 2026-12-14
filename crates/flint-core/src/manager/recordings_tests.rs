@@ -403,7 +403,7 @@ async fn a_running_recording_is_not_deleted() {
         recordings::Entry {
             stop: Some(stop),
             ended: ended_rx,
-            server: "https://dev".into(),
+            recording: running_of(id),
             object: Default::default(),
         },
     );
@@ -465,7 +465,7 @@ async fn closing_ends_running_recordings_first() {
         recordings::Entry {
             stop: Some(stop),
             ended: ended_rx,
-            server: "https://dev".into(),
+            recording: running_of(id),
             object: Default::default(),
         },
     );
@@ -523,7 +523,7 @@ async fn a_recording_whose_core_is_gone_ends_as_interrupted() {
             recordings::Entry {
                 stop: Some(stop),
                 ended: told.clone(),
-                server: "https://dev".into(),
+                recording: running_of(id),
                 object: Default::default(),
             },
         );
@@ -582,14 +582,14 @@ fn recordings_past_the_cap_are_refused() {
     let shared = RecordingsShared::default();
     let mut kept = Vec::new();
     for n in 0..recordings::MAX_RECORDINGS {
-        match shared.claim(RecordingId(n as i64 + 1), "s", &Default::default()) {
+        match shared.claim(running_of(RecordingId(n as i64 + 1)), &Default::default()) {
             recordings::Claim::New(stopped, ended) => kept.push((stopped, ended)),
             _ => panic!("room for recording {n}"),
         }
     }
 
-    let past = shared.claim(RecordingId(100), "s", &Default::default());
-    let again = shared.claim(RecordingId(1), "s", &Default::default());
+    let past = shared.claim(running_of(RecordingId(100)), &Default::default());
+    let again = shared.claim(running_of(RecordingId(1)), &Default::default());
 
     assert!(matches!(past, recordings::Claim::Full));
     assert!(matches!(again, recordings::Claim::Running));
@@ -605,8 +605,8 @@ fn a_running_recording_answers_only_a_start_of_its_own_object() {
     let _ = bound.set(Some("uid-a".into()));
     let unbound = crate::logs::PodPin::default();
     let _kept = [
-        shared.claim(RecordingId(1), "s", &bound),
-        shared.claim(RecordingId(2), "s", &unbound),
+        shared.claim(running_of(RecordingId(1)), &bound),
+        shared.claim(running_of(RecordingId(2)), &unbound),
     ];
     let read_on = |uid: Option<&str>| recordings::Expected {
         uid: uid.map(Into::into),
@@ -778,4 +778,191 @@ fn a_pods_feeds_share_the_recordings_uid_pin() {
     let pods = crate::recordings::capture::single_pod("db-0", &pin, Some(Some("uid-a".into())));
     assert_eq!(pods.uids.len(), 1);
     assert_eq!(plans[1].read.pod_pin.get(), Some(&Some("uid-a".to_owned())));
+}
+
+/// What the running map publishes for recording `id`.
+fn running_of(id: RecordingId) -> crate::recordings::RunningRecording {
+    crate::recordings::RunningRecording {
+        id,
+        context: "dev".into(),
+        server: "s".into(),
+        namespace: "demo".into(),
+        target: RecordingTarget::Pod { name: "p".into() },
+        object: None,
+    }
+}
+
+// #1264: the running recordings are published as soon as one is claimed and as soon as its
+// capture ends, whatever ended it, so every screen shows it without asking.
+#[tokio::test]
+async fn running_recordings_are_published_as_they_start_and_end() {
+    let config = tempfile::tempdir().unwrap();
+    let shared = RecordingsShared::default();
+    let mut published = shared.watch();
+    assert!(published.borrow_and_update().is_empty());
+    let recorder = shared
+        .recorder(config.path().to_owned(), Retention::default())
+        .await
+        .unwrap();
+    let identity = ConnectionIdentity::for_tests(1);
+    let at = identity.clone();
+    let id = recorder
+        .call(move |s| {
+            s.set_enabled(&at, "dev", true, 0)?;
+            s.start(&at, "demo", &RecordingTarget::Pod { name: "p".into() }, 0)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let recordings::Claim::New(stopped, ended) = shared.claim(running_of(id), &Default::default())
+    else {
+        panic!("claimed");
+    };
+    assert!(published.has_changed().unwrap(), "a start is sent at once");
+    assert_eq!(&**published.borrow_and_update(), &[running_of(id)][..]);
+
+    // The capture ends by itself: it cannot reach the cluster, and its context is gone.
+    let capture = Capture {
+        id,
+        identity,
+        namespace: "demo".into(),
+        watched: Watched::Pod("p".into()),
+        recorder: recorder.clone(),
+        clients: Arc::new(|| Box::pin(async { Err(Unavailable::Ended) })),
+        every: Duration::from_millis(20),
+        max_pods: usize::MAX,
+        pod_pin: Default::default(),
+    };
+    let _kept = stopped;
+    let (_stop, never) = tokio::sync::oneshot::channel();
+    shared.run(id, capture, Vec::new(), never, ended).await;
+
+    assert!(published.has_changed().unwrap(), "an end is sent at once");
+    assert!(published.borrow_and_update().is_empty());
+}
+
+// #1264: a recording whose capture ended here while the store could not take its end lists as
+// interrupted, not running, though the file still has it open.
+#[test]
+fn a_recording_whose_end_was_not_stored_lists_as_interrupted() {
+    let shared = RecordingsShared::default();
+    let open = crate::recordings::RecordingSummary {
+        id: RecordingId(7),
+        cluster: 1,
+        context: "dev".into(),
+        namespace: "demo".into(),
+        target: RecordingTarget::Pod { name: "p".into() },
+        started_ms: 0,
+        ended_ms: None,
+        starred: false,
+        paused: false,
+        bytes: 0,
+        server: None,
+        object: None,
+        abandoned: false,
+    };
+    let listed = |shared: &RecordingsShared| match shared
+        .with_servers(crate::recordings::Answer::List(vec![open.clone()]))
+    {
+        crate::recordings::Answer::List(listed) => listed,
+        other => panic!("not a list: {other:?}"),
+    };
+    assert!(
+        listed(&shared)[0].running(),
+        "another Flint's, as far as this one knows"
+    );
+    shared.unstored().insert(RecordingId(7));
+    let summary = &listed(&shared)[0];
+    assert!(summary.abandoned && !summary.running());
+}
+
+// #1264: an end not stored is stored before the next start, Stop or delete, so no start is given
+// the open row back and Delete finds it ended; a recording claimed since is never ended.
+#[test]
+fn an_unstored_end_is_stored_before_the_next_write_but_never_a_running_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = crate::recordings::Store::open(dir.path(), Retention::default()).unwrap();
+    let identity = ConnectionIdentity::for_tests(1);
+    store.set_enabled(&identity, "dev", true, 0).unwrap();
+    let left = store
+        .start(
+            &identity,
+            "demo",
+            &RecordingTarget::Pod { name: "a".into() },
+            5,
+        )
+        .unwrap();
+    let live = store
+        .start(
+            &identity,
+            "demo",
+            &RecordingTarget::Pod { name: "b".into() },
+            5,
+        )
+        .unwrap();
+    let shared = RecordingsShared::default();
+    shared.unstored().extend([left, live]);
+    let recordings::Claim::New(..) = shared.claim(running_of(live), &Default::default()) else {
+        panic!("claimed");
+    };
+
+    shared.end_unstored(&mut store).unwrap();
+    assert_eq!(
+        store.info(left).unwrap().ended_ms,
+        Some(5),
+        "at the last it stored"
+    );
+    assert_eq!(
+        store.info(live).unwrap().ended_ms,
+        None,
+        "a running one goes on"
+    );
+    assert_eq!(*shared.unstored(), [live].into());
+    let again = store
+        .start(
+            &identity,
+            "demo",
+            &RecordingTarget::Pod { name: "a".into() },
+            9,
+        )
+        .unwrap();
+    assert_ne!(again, left, "a new recording, not the open row");
+    store.delete(left).unwrap();
+}
+
+// #1264: a start does not go on when the end left unstored can't be stored first: it could be
+// given that open row back. Once the end is stored, the start is a new recording.
+#[test]
+fn a_start_fails_while_an_unstored_end_cannot_be_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = crate::recordings::Store::open(dir.path(), Retention::default()).unwrap();
+    let identity = ConnectionIdentity::for_tests(1);
+    let target = RecordingTarget::Pod { name: "a".into() };
+    store.set_enabled(&identity, "dev", true, 0).unwrap();
+    let left = store.start(&identity, "demo", &target, 5).unwrap();
+    let shared = RecordingsShared::default();
+    shared.unstored().insert(left);
+    // Ending a recording fails, as when the store can't take the write.
+    let other =
+        rusqlite::Connection::open(dir.path().join(crate::recordings::DATABASE_FILE)).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER no_end BEFORE UPDATE OF ended_ms ON recordings
+             WHEN NEW.ended_ms IS NOT NULL BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+    let refused = shared.start_row(&mut store, &identity, "dev", "demo", &target, 9);
+    assert!(refused.is_err(), "no start: {refused:?}");
+    assert_eq!(store.info(left).unwrap().ended_ms, None);
+    assert_eq!(*shared.unstored(), [left].into(), "tried again later");
+
+    other.execute_batch("DROP TRIGGER no_end;").unwrap();
+    let started = shared
+        .start_row(&mut store, &identity, "dev", "demo", &target, 9)
+        .unwrap();
+    assert_ne!(started, left, "a new recording, not the open row");
+    assert!(store.info(left).unwrap().ended_ms.is_some());
+    assert!(shared.unstored().is_empty());
 }

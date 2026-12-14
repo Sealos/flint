@@ -133,6 +133,9 @@ pub struct RecordingsView {
     pending: Option<RecordingId>,
     /// The open timeline is read again once the list read now brings its state.
     reread: bool,
+    /// Read the open recording's timeline again only if the list read now shows it changed:
+    /// another recording starting or ending leaves an ended one, and its place, as they are.
+    reread_if_changed: bool,
     opened: Option<Opened>,
     list_task: Option<Task<()>>,
     /// Why the last star or delete failed, shown under the header until the next one.
@@ -152,6 +155,7 @@ impl RecordingsView {
             list_scroll: UniformListScrollHandle::new(),
             pending: None,
             reread: false,
+            reread_if_changed: false,
             opened: None,
             list_task: None,
             failed: None,
@@ -383,6 +387,13 @@ impl RecordingsView {
         self.read_list(cx);
     }
 
+    /// Reads the list again for a change of what runs: the open recording's timeline is read
+    /// again only if that recording changed.
+    pub fn refresh_running(&mut self, cx: &mut Context<Self>) {
+        self.reread_if_changed = self.opened.is_some();
+        self.read_list(cx);
+    }
+
     fn read_list(&mut self, cx: &mut Context<Self>) {
         // A list already read stays on screen while it is read again.
         if !matches!(self.list, Load::Ready(_)) {
@@ -405,9 +416,13 @@ impl RecordingsView {
         match result {
             Ok(recordings) => {
                 self.rows = list_rows(&recordings);
+                let only_if_changed = std::mem::take(&mut self.reread_if_changed);
                 if let Some(opened) = &mut self.opened
                     && let Some(now) = recordings.iter().find(|r| r.id == opened.summary.id)
                 {
+                    if only_if_changed && *now != opened.summary {
+                        self.reread = true;
+                    }
                     opened.summary = now.clone();
                 }
                 self.list = Load::Ready(recordings);

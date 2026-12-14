@@ -11,7 +11,7 @@
 //! the recording ends.
 // module-tests: recordings_tests.rs
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,7 +38,7 @@ use crate::recordings::trigger::{
 };
 use crate::recordings::{
     Answer, ConnectionIdentity, Contents, IdentityMaterial, Query, Reader, Recorder, RecordingId,
-    RecordingTarget, Retention,
+    RecordingTarget, Retention, RunningRecording,
 };
 
 /// The key a recording's connection identity is made with.
@@ -68,8 +68,9 @@ pub(super) struct Entry {
     pub(super) stop: Option<oneshot::Sender<()>>,
     /// Set once the capture has ended: whether the store recorded the end.
     pub(super) ended: watch::Receiver<Option<bool>>,
-    /// The server the capture reads from, for [`crate::recordings::RecordingSummary::server`].
-    pub(super) server: String,
+    /// What it records and the server it reads from, as published, and for
+    /// [`crate::recordings::RecordingSummary::server`].
+    pub(super) recording: RunningRecording,
     /// The uid of the object it records, once known: a pod's once found, a workload's when its
     /// start was read with it. A start read on another object of the same name is refused
     /// rather than answered with this recording.
@@ -94,6 +95,22 @@ pub(super) enum Claim {
 pub(crate) struct RecordingsShared {
     recorder: Arc<OnceCell<Arc<Recorder>>>,
     running: Arc<Mutex<HashMap<RecordingId, Entry>>>,
+    /// The running recordings, published whenever one starts or ends, from any cause.
+    published: Published,
+    /// Recordings this process ran whose end the store did not take (it was full, or failed):
+    /// still open in the file, though nothing records them. Listed as interrupted, never as
+    /// running.
+    unstored: Arc<Mutex<HashSet<RecordingId>>>,
+}
+
+/// The running recordings as last published, oldest first.
+#[derive(Clone)]
+struct Published(Arc<watch::Sender<Arc<[RunningRecording]>>>);
+
+impl Default for Published {
+    fn default() -> Self {
+        Published(Arc::new(watch::channel(Arc::from(Vec::new())).0))
+    }
 }
 
 #[derive(Default)]
@@ -109,6 +126,80 @@ pub(super) struct Recordings {
 impl RecordingsShared {
     pub(super) fn running(&self) -> std::sync::MutexGuard<'_, HashMap<RecordingId, Entry>> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ends, in `store`, the recordings whose end it could not take before
+    /// ([`Self::unstored`]), at the last each stored, and forgets them. Only those that no
+    /// capture runs: one claimed since is never ended. Runs on the recorder's thread, before a
+    /// start, a Stop of what runs nowhere, and a delete, so no start is given such a row back
+    /// and Delete finds it ended. A failure leaves them to try again; a start must not go on
+    /// after one ([`Self::start_row`]).
+    pub(super) fn end_unstored(
+        &self,
+        store: &mut crate::recordings::Store,
+    ) -> Result<(), crate::recordings::RecordingError> {
+        let ids: Vec<RecordingId> = {
+            let running = self.running();
+            self.unstored()
+                .iter()
+                .filter(|id| !running.contains_key(id))
+                .copied()
+                .collect()
+        };
+        match store.end_unstored(&ids) {
+            Ok(()) => {
+                let mut left = self.unstored();
+                for id in &ids {
+                    left.remove(id);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                tracing::debug!(%error, "a recording's end is still not stored");
+                Err(error)
+            }
+        }
+    }
+
+    /// Starts a recording's row in `store`, on the recorder's thread. A row left open by an end
+    /// not stored is ended first, and if that fails nothing starts: the start could otherwise
+    /// be given that row back and go on with what it recorded, maybe of a replaced object.
+    pub(super) fn start_row(
+        &self,
+        store: &mut crate::recordings::Store,
+        at: &ConnectionIdentity,
+        context: &str,
+        namespace: &str,
+        target: &RecordingTarget,
+        now_ms: i64,
+    ) -> Result<RecordingId, crate::recordings::RecordingError> {
+        self.end_unstored(store)?;
+        store.set_enabled(at, context, true, now_ms)?;
+        store.start(at, namespace, target, now_ms)
+    }
+
+    pub(super) fn unstored(&self) -> std::sync::MutexGuard<'_, HashSet<RecordingId>> {
+        self.unstored.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The running recordings, as they change: one starting or ending, from any cause (a Stop,
+    /// its workload replaced, its context changed, an automatic recording), is sent at once.
+    pub(crate) fn watch(&self) -> watch::Receiver<Arc<[RunningRecording]>> {
+        self.published.0.subscribe()
+    }
+
+    /// Publishes `running`, if it changed.
+    fn publish(&self, running: &HashMap<RecordingId, Entry>) {
+        let mut now: Vec<RunningRecording> =
+            running.values().map(|e| e.recording.clone()).collect();
+        now.sort_by_key(|r| r.id);
+        self.published.0.send_if_modified(|published| {
+            let changed = **published != *now;
+            if changed {
+                *published = Arc::from(now);
+            }
+            changed
+        });
     }
 
     /// The recorder, opening the store in `config_dir` if it is not open.
@@ -145,12 +236,17 @@ impl RecordingsShared {
     }
 
     /// `answer`, with the server each listed recording running here reads from.
-    fn with_servers(&self, mut answer: Answer) -> Answer {
+    pub(super) fn with_servers(&self, mut answer: Answer) -> Answer {
         if let Answer::List(listed) = &mut answer {
             let running = self.running();
+            let unstored = self.unstored();
             for summary in listed.iter_mut().filter(|s| s.ended_ms.is_none()) {
+                // Its capture ended here, but the store kept it open: nothing records it.
+                if !running.contains_key(&summary.id) && unstored.contains(&summary.id) {
+                    summary.abandoned = true;
+                }
                 let entry = running.get(&summary.id);
-                summary.server = entry.map(|e| e.server.clone());
+                summary.server = entry.map(|e| e.recording.server.clone());
                 summary.object = entry.and_then(|e| e.object.get().cloned().flatten());
             }
         }
@@ -176,12 +272,21 @@ impl RecordingsShared {
             }
         };
         let stored = capture::run(capture, logs, stop).await;
-        self.running().remove(&id);
+        if !stored {
+            self.unstored().insert(id);
+        }
+        {
+            let mut running = self.running();
+            running.remove(&id);
+            self.publish(&running);
+        }
         let _ = ended.send(Some(stored));
     }
 
-    /// Takes recording `id`'s place in the running map, if it has none and there is room.
-    pub(super) fn claim(&self, id: RecordingId, server: &str, object: &PodPin) -> Claim {
+    /// Takes `recording`'s place in the running map, if it has none and there is room, and
+    /// publishes it.
+    pub(super) fn claim(&self, recording: RunningRecording, object: &PodPin) -> Claim {
+        let id = recording.id;
         let mut running = self.running();
         match running.get(&id) {
             Some(entry) if entry.stop.is_some() => Claim::Running,
@@ -195,10 +300,11 @@ impl RecordingsShared {
                     Entry {
                         stop: Some(stop),
                         ended: ended_rx,
-                        server: server.to_owned(),
+                        recording,
                         object: object.clone(),
                     },
                 );
+                self.publish(&running);
                 Claim::New(stopped, ended)
             }
         }
@@ -438,12 +544,19 @@ impl ClusterManager {
             let Some(entry) = running.get_mut(&id) else {
                 // Not running here: a row a Flint that is gone left open is ended now, so it
                 // lists as ended and can be deleted. Another Flint's live one goes on.
+                // So is one of this Flint's whose end the store could not take then.
                 let shared = self.recordings.shared.clone();
                 let config_dir = self.config.config_dir.clone();
                 let retention = self.settings.recording_retention();
                 tokio::spawn(async move {
                     if let Ok(recorder) = shared.recorder(config_dir, retention).await {
-                        let _ = recorder.call(|store| store.end_abandoned()).await;
+                        let _ = recorder
+                            .call(move |store| {
+                                // Tried again at the next write if it fails.
+                                let _ = shared.end_unstored(store);
+                                store.end_abandoned()
+                            })
+                            .await;
                     }
                     let _ = reply.send(false);
                 });
@@ -504,7 +617,11 @@ impl ClusterManager {
             let done = async {
                 let recorder = shared.recorder(config_dir, retention).await?;
                 recorder
-                    .call(move |store| store.delete(id))
+                    .call(move |store| {
+                        // Deleted with its rows either way.
+                        let _ = shared.end_unstored(store);
+                        store.delete(id)
+                    })
                     .await
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())
@@ -1263,16 +1380,24 @@ impl Opening {
                 self.namespace.clone(),
                 self.target.clone(),
             );
+            let shared = self.shared.clone();
             let id = recorder
                 .call(move |s| {
                     let now = Timestamp::now().as_millisecond();
-                    s.set_enabled(&at, &context, true, now)?;
-                    s.start(&at, &namespace, &target, now)
+                    shared.start_row(s, &at, &context, &namespace, &target, now)
                 })
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
-            let mut ending = match self.shared.claim(id, &self.server, &self.object) {
+            let recording = RunningRecording {
+                id,
+                context: self.context.clone(),
+                server: self.server.clone(),
+                namespace: self.namespace.clone(),
+                target: self.target.clone(),
+                object: self.object.get().cloned().flatten(),
+            };
+            let mut ending = match self.shared.claim(recording, &self.object) {
                 Claim::Running => return Ok(Started::Running(id)),
                 Claim::Ending(ending) => ending,
                 Claim::Full => {

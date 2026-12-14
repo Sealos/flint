@@ -1329,6 +1329,26 @@ fn a_crashed_writers_recording_ends_at_its_last_row_and_stays_interrupted() {
     }
 }
 
+// A recording whose end this writer could not store then is ended on request at the last it
+// stored, and lists as interrupted.
+#[test]
+fn a_recording_whose_end_was_not_stored_is_ended_at_its_last_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(dir.path());
+    let id = running(&mut store, "a");
+    store
+        .append(id, &identity(), lines(vec![line(40, "last words")]))
+        .unwrap();
+    store.end_unstored(&[id]).unwrap();
+    assert_eq!(ended_ms(&store, id), Some(40));
+    let listed = store.recordings().unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|s| s.id == id && s.abandoned && !s.running())
+    );
+}
+
 // Opening a store tidies a gone writer's lock file even when nothing is recording.
 #[test]
 fn opening_removes_a_gone_writers_file_with_nothing_running() {
@@ -1373,8 +1393,11 @@ fn a_gone_writers_running_target_is_taken_over() {
     let id = left_running(&mut store, "a", &"3".repeat(32));
     let started = store.start(&identity(), "ns", &pod("a"), 5).unwrap();
     assert_ne!(started, id);
-    assert_eq!(ended_ms(&store, id), Some(5));
+    // At the last it stored (its pause's start), not at the takeover, and still interrupted.
+    assert_eq!(ended_ms(&store, id), Some(1));
     assert_eq!(open_gaps(&store, id), 0);
+    let listed = store.recordings().unwrap();
+    assert!(listed.iter().any(|s| s.id == id && s.abandoned));
 }
 
 #[test]

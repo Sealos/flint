@@ -13,11 +13,12 @@
 
 // module-tests: recordings_tests.rs
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use flint_core::WorkloadKind;
 use flint_core::handle::{ReadPin, RecordingRead};
-use flint_core::recordings::{RecordingId, RecordingSummary, RecordingTarget};
+use flint_core::recordings::{RecordingId, RecordingTarget, RunningRecording};
 use gpui_kit::*;
 
 use super::super::detail::{ObjectRef, Subject};
@@ -65,16 +66,16 @@ impl RecordedAt {
         })
     }
 
-    /// Whether running recording `summary` records this: the same name, read from the same
-    /// server, and the same object when it is bound to one. One running without a server here
-    /// (another Flint's) matches no row. A recording bound to an earlier object of the name,
-    /// such as a pod since recreated, is not this one's: its Stop would end the other's.
-    fn records(&self, summary: &RecordingSummary) -> bool {
-        summary.context == self.cluster
-            && summary.server.as_deref() == Some(self.server.as_str())
-            && summary.namespace == self.namespace
-            && summary.target == self.target
-            && summary
+    /// Whether running recording `running` records this: the same name, read from the same
+    /// server, and the same object when it is bound to one. A recording bound to an earlier
+    /// object of the name, such as a pod since recreated, is not this one's: its Stop would end
+    /// the other's.
+    fn records(&self, running: &RunningRecording) -> bool {
+        running.context == self.cluster
+            && running.server == self.server
+            && running.namespace == self.namespace
+            && running.target == self.target
+            && running
                 .object
                 .as_deref()
                 .is_none_or(|bound| bound == self.uid)
@@ -93,13 +94,12 @@ impl RecordedAt {
 /// The recordings the workspace knows to be running, and the starts and stops on their way.
 #[derive(Default)]
 pub(in crate::ui) struct RecordingActions {
-    running: Vec<RecordingSummary>,
+    /// As the core last published them ([`Workspace::follow_running_recordings`]).
+    running: Arc<[RunningRecording]>,
     starting: Vec<RecordedAt>,
-    /// The object the running list was last read for: another one in the pane reads it again.
-    read_for: Option<ObjectRef>,
     /// "Recording Deployment web in demo", for a few seconds after a start.
     note: Option<String>,
-    _read: Option<Task<()>>,
+    _follow: Option<Task<()>>,
     _note: Option<Task<()>>,
     _calls: Vec<Task<()>>,
 }
@@ -341,15 +341,12 @@ impl Workspace {
         self.recording_actions
             .running
             .iter()
-            .find(|summary| summary.running() && at.records(summary))
-            .map(|summary| summary.id)
+            .find(|running| at.records(running))
+            .map(|running| running.id)
     }
 
     fn is_running(&self, id: RecordingId) -> bool {
-        self.recording_actions
-            .running
-            .iter()
-            .any(|summary| summary.id == id && summary.running())
+        self.recording_actions.running.iter().any(|r| r.id == id)
     }
 
     /// Where the detail pane's object would be recorded, if it can be.
@@ -370,11 +367,12 @@ impl Workspace {
 
     /// What the detail pane's recording button offers for its object, if it can be recorded.
     /// A pane read before its cluster was given another user or credential stops nothing:
-    /// it offers Record, which is refused.
+    /// it offers Record, which is refused. One whose cluster only waits for a sign-in, is
+    /// paused or is disconnected, on the same connection, still stops: stopping is always safe.
     pub(in crate::ui) fn record_button(&self, cx: &App) -> Option<RecordButton> {
         let state = self.record_state(&self.detail_recorded_at(cx)?);
         Some(match state {
-            RecordButton::Stop if !self.detail_read_current(cx) => RecordButton::Record,
+            RecordButton::Stop if !self.detail_same_connection(cx) => RecordButton::Record,
             state => state,
         })
     }
@@ -386,32 +384,59 @@ impl Workspace {
         let Some(at) = self.detail_recorded_at(cx) else {
             return;
         };
-        self.recording_actions.running = vec![RecordingSummary {
+        self.recording_actions.running = Arc::from(vec![RunningRecording {
             id: RecordingId(1),
-            cluster: 1,
             context: at.cluster,
+            server: at.server,
             namespace: at.namespace,
             target: at.target,
-            started_ms: 0,
-            ended_ms: None,
-            starred: false,
-            paused: false,
-            bytes: 0,
-            server: Some(at.server),
             object: Some(bound.map_or(at.uid, str::to_owned)),
-            abandoned: false,
-        }];
+        }]);
     }
 
-    /// Whether the detail pane's object was read on the connection its cluster is on now: the
-    /// same server and confirmed definition, and the same whole definition.
-    fn detail_read_current(&self, cx: &App) -> bool {
-        self.detail_read_moved(cx).is_none()
+    /// Whether the detail pane's object was read on the connection its cluster is defined
+    /// with now: the same server and the same whole definition, whether or not a session can
+    /// run on it now (a set member waiting for a sign-in, paused or disconnected still is).
+    /// What a Stop of its recording needs.
+    fn detail_same_connection(&self, cx: &App) -> bool {
+        let Some(detail) = self.detail.as_ref().map(|d| d.read(cx)) else {
+            return false;
+        };
+        let cluster = &detail.object().cluster;
+        let now = self
+            .cluster_summary(cluster, cx)
+            .and_then(|summary| summary.info.server.clone());
+        let read_on = detail.row_server().map(str::to_owned).or(now);
+        self.same_connection(cluster, read_on.as_deref(), detail.read_fingerprint(), cx)
+    }
+
+    /// Whether something of `cluster` read from `server` on the whole definition `fingerprint`
+    /// is on the connection the cluster is defined with now, whether or not a session can run
+    /// on it now. What a Stop of its recording needs: the detail pane and a row menu both ask.
+    pub(in crate::ui) fn same_connection(
+        &self,
+        cluster: &str,
+        server: Option<&str>,
+        fingerprint: Option<u64>,
+        cx: &App,
+    ) -> bool {
+        let Some(summary) = self.cluster_summary(cluster, cx) else {
+            return false;
+        };
+        let now = summary.info.server.as_deref();
+        now.is_some()
+            && now == server
+            && fingerprint.is_some()
+            && summary.fingerprint == fingerprint
     }
 
     /// Why the detail pane's object is not on the connection it was read on, if it is not
-    /// ([`Self::record_moved`]): its Record is then disabled, saying so.
+    /// ([`Self::record_moved`]): its Record is then disabled, saying so. `None` when it only
+    /// can't run a session now: the pane says why it can't (sign-in, paused, disconnected).
     fn detail_read_moved(&self, cx: &App) -> Option<String> {
+        if self.detail_same_connection(cx) {
+            return None;
+        }
         match self.selected_record(cx) {
             Some(record) => self.record_moved(&record, cx),
             None => Some("It can't be recorded".into()),
@@ -420,7 +445,7 @@ impl Workspace {
 
     /// The recording Stop Recording ends: the one selected on the Recordings screen while it is
     /// open, else the running recording of the object the detail pane shows.
-    fn selected_running(&self, cx: &App) -> Option<RecordingId> {
+    pub(in crate::ui) fn selected_running(&self, cx: &App) -> Option<RecordingId> {
         if let Some(view) = &self.recordings {
             return view
                 .read(cx)
@@ -428,7 +453,7 @@ impl Workspace {
                 .filter(|summary| summary.running())
                 .map(|summary| summary.id);
         }
-        if !self.detail_visible(cx) || !self.detail_read_current(cx) {
+        if !self.detail_visible(cx) || !self.detail_same_connection(cx) {
             return None;
         }
         self.running_recording(&self.detail_recorded_at(cx)?)
@@ -460,20 +485,21 @@ impl Workspace {
             uid: Some(a.uid.clone()),
         };
         let started = core.start_recording(&at.cluster, read, &at.namespace, at.target.clone());
+        let published = core.running_recordings();
         self.recording_actions.starting.push(at.clone());
         self.tell_detail_recording(cx);
         let task = cx.spawn(async move |this, cx| {
             let started = started.await;
             let _ = this.update(cx, |ws, cx| {
+                // The core published the start before answering: take it now, so Starting turns
+                // straight into Stop rather than into Record until the follower catches up.
+                let running = published.borrow().clone();
                 ws.recording_actions.starting.retain(|s| *s != at);
+                ws.set_running_recordings(running, cx);
                 ws.tell_detail_recording(cx);
                 match started {
                     Ok(_) => ws.show_recording_note(format!("Recording {}", at.label()), cx),
                     Err(why) => ws.refuse(format!("Can't record {}: {why}", at.label()), cx),
-                }
-                ws.refresh_running_recordings(cx);
-                if let Some(view) = ws.recordings.clone() {
-                    view.update(cx, |view, cx| view.refresh(cx));
                 }
             });
         });
@@ -484,19 +510,22 @@ impl Workspace {
     /// Ends recording `id`; what it recorded stays.
     pub(in crate::ui) fn stop_recording(&mut self, id: RecordingId, cx: &mut Context<Self>) {
         let core = self.model.read(cx).core().clone();
+        let ran_here = self.is_running(id);
         let stopped = core.stop_recording(id);
         let task = cx.spawn(async move |this, cx| {
             let stopped = stopped.await;
-            // Not running here: say whether it ended or another Flint on this computer runs it.
-            let elsewhere = match stopped {
-                true => false,
+            // Not running here: say whether it ended, another Flint on this computer runs it, or
+            // it ran here and stopped without its end saved (it lists as interrupted).
+            let listed = match stopped {
+                true => None,
                 false => core
                     .list_recordings()
                     .await
                     .ok()
-                    .and_then(|all| all.into_iter().find(|s| s.id == id))
-                    .is_some_and(|s| s.running()),
+                    .and_then(|all| all.into_iter().find(|s| s.id == id)),
             };
+            let elsewhere = listed.as_ref().is_some_and(|s| s.running());
+            let unsaved = ran_here && listed.as_ref().is_some_and(|s| s.abandoned);
             let _ = this.update(cx, |ws, cx| {
                 match (stopped, elsewhere) {
                     (true, _) => {}
@@ -504,12 +533,17 @@ impl Workspace {
                         "The recording runs in another Flint window or app: stop it there".into(),
                         cx,
                     ),
+                    (false, false) if unsaved => ws.refuse(
+                        "The recording stopped, but its end could not be saved: it lists as \
+                         interrupted"
+                            .into(),
+                        cx,
+                    ),
                     (false, false) => ws.refuse("The recording had already ended".into(), cx),
                 }
-                ws.refresh_running_recordings(cx);
-                if let Some(view) = ws.recordings.clone() {
-                    view.update(cx, |view, cx| view.refresh(cx));
-                }
+                // Its end, published before Stop answered, shows at once.
+                let running = core.running_recordings().borrow().clone();
+                ws.set_running_recordings(running, cx);
             });
         });
         self.keep_call(task);
@@ -534,39 +568,47 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Reads which recordings run, from the local store.
-    pub(in crate::ui) fn refresh_running_recordings(&mut self, cx: &mut Context<Self>) {
-        let read = self.model.read(cx).core().list_recordings();
-        self.recording_actions._read = Some(cx.spawn(async move |this, cx| {
-            let Ok(listed) = read.await else {
-                return;
-            };
-            let _ = this.update(cx, |ws, cx| {
-                let running: Vec<RecordingSummary> = listed
-                    .into_iter()
-                    .filter(|summary| summary.running())
-                    .collect();
-                if ws.recording_actions.running != running {
-                    ws.recording_actions.running = running;
-                    ws.tell_detail_recording(cx);
-                    cx.notify();
+    /// Follows the recordings the core runs, as it publishes them: a start or an end from any
+    /// cause (a Stop, an automatic start, a replaced workload, a changed context) shows at once
+    /// on the detail pane, the row menu and the Recordings screen.
+    pub(super) fn follow_running_recordings(&mut self, cx: &mut Context<Self>) {
+        let mut running = self.model.read(cx).core().running_recordings();
+        self.recording_actions._follow = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let now = running.borrow_and_update().clone();
+                if this
+                    .update(cx, |ws, cx| ws.set_running_recordings(now, cx))
+                    .is_err()
+                {
+                    break;
                 }
-            });
+                if running.changed().await.is_err() {
+                    break;
+                }
+            }
         }));
     }
 
-    /// Tells the detail pane what its recording button offers, reading the running recordings
-    /// again when it shows another object.
+    fn set_running_recordings(&mut self, running: Arc<[RunningRecording]>, cx: &mut Context<Self>) {
+        // Every change the channel sent is read again from the store, even when what runs now
+        // looks the same: a recording that started and ended between two reads coalesces into
+        // one unchanged list, yet is a new row on the Recordings screen.
+        if let Some(view) = self.recordings.clone() {
+            view.update(cx, |view, cx| view.refresh_running(cx));
+        }
+        if self.recording_actions.running == running {
+            return;
+        }
+        self.recording_actions.running = running;
+        self.tell_detail_recording(cx);
+        cx.notify();
+    }
+
+    /// Tells the detail pane what its recording button offers.
     pub(in crate::ui) fn tell_detail_recording(&mut self, cx: &mut Context<Self>) {
         let Some(detail) = self.detail.clone() else {
-            self.recording_actions.read_for = None;
             return;
         };
-        let object = detail.read(cx).object().clone();
-        if self.recording_actions.read_for.as_ref() != Some(&object) {
-            self.recording_actions.read_for = Some(object);
-            self.refresh_running_recordings(cx);
-        }
         let button = self.record_button(cx);
         let moved = button.and_then(|_| self.detail_read_moved(cx));
         detail.update(cx, |d, cx| d.set_record_button(button, moved, cx));
