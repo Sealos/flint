@@ -942,6 +942,7 @@ impl DetailView {
                     .children(self.render_logs_button())
                     .children(self.render_shell_button())
                     .children(self.render_record_button())
+                    .children(self.render_unlock_button(theme))
                     .child(
                         Button::new("detail-refresh")
                             .accessibility_label("Fetch again")
@@ -1040,26 +1041,15 @@ impl DetailView {
         if self.subject == Subject::Other {
             return None;
         }
+        let button = Button::new("detail-logs").xsmall().ghost().label("Logs");
         if let Some(why) = &self.sessions_blocked {
-            return Some(
-                Button::new("detail-logs")
-                    .xsmall()
-                    .ghost()
-                    .label("Logs")
-                    .disabled(true)
-                    .tooltip(why.clone())
-                    .into_any_element(),
-            );
+            return Some(disabled_with_reason(button, "Logs", why.clone()).into_any_element());
         }
         let keys = registry::key_hint("secondary-l");
-        let button = Button::new("detail-logs").xsmall().ghost().label("Logs");
         // Logs that cannot open (the pod could not be fetched, say) stay, disabled, saying why.
         if let Err(e) = self.log_plan::<OpenLogs>(None, false) {
             return Some(
-                button
-                    .disabled(true)
-                    .tooltip(actions::reason(&e))
-                    .into_any_element(),
+                disabled_with_reason(button, "Logs", actions::reason(&e)).into_any_element(),
             );
         }
         if let Subject::Workload(_) = self.subject {
@@ -1185,13 +1175,16 @@ impl DetailView {
                 .tooltip("End this recording. What was recorded stays in Recordings.")
                 .on_click(registry::on_click(StopSelectedRecording))
                 .into_any_element(),
-            RecordButton::Starting => button.label("Starting…").disabled(true).into_any_element(),
+            RecordButton::Starting => disabled_with_reason(
+                button.label("Starting…"),
+                "Record",
+                "Starting the recording",
+            )
+            .into_any_element(),
             RecordButton::Record => match self.record_refused() {
-                Some(why) => button
-                    .label("Record")
-                    .disabled(true)
-                    .tooltip(why.clone())
-                    .into_any_element(),
+                Some(why) => {
+                    disabled_with_reason(button.label("Record"), "Record", why).into_any_element()
+                }
                 None => button
                     .label("Record")
                     .tooltip(
@@ -1217,37 +1210,12 @@ impl DetailView {
             .as_ref()
             .or(self.row_writes_paused.as_ref())
         {
-            return Some(
-                button
-                    .disabled(true)
-                    .tooltip(why.clone())
-                    .into_any_element(),
-            );
+            return Some(disabled_with_reason(button, "Shell", why.clone()).into_any_element());
         }
         if self.protected {
-            // Disabled, saying why, with the unlock in place (UP-54).
+            // Disabled, saying why; Unlock… sits apart after the read actions (UP-54).
             let why = protected_reason(&self.cluster_label);
-            return Some(
-                h_flex()
-                    .gap_1()
-                    .child(button.disabled(true).tooltip(why))
-                    .child(
-                        Button::new("detail-unlock")
-                            .xsmall()
-                            .ghost()
-                            .icon(FlintIcon::Lock)
-                            .label("Unlock…")
-                            .tooltip(format!(
-                                "Unlock {} until Flint quits, after a confirmation naming its \
-                                 server",
-                                self.object.cluster
-                            ))
-                            .on_click(registry::on_click(UnlockCluster {
-                                cluster: self.object.cluster.clone(),
-                            })),
-                    )
-                    .into_any_element(),
-            );
+            return Some(disabled_with_reason(button, "Shell", why).into_any_element());
         }
         // A pod whose default container is not running still offers the others.
         let picker = self.shell_picker();
@@ -1255,10 +1223,7 @@ impl DetailView {
             && picker.is_none()
         {
             return Some(
-                button
-                    .disabled(true)
-                    .tooltip(actions::reason(&e))
-                    .into_any_element(),
+                disabled_with_reason(button, "Shell", actions::reason(&e)).into_any_element(),
             );
         }
         let keys = registry::key_hint("secondary-shift-e");
@@ -1571,26 +1536,54 @@ impl DetailView {
         buttons.when(self.protected, |el| el.child(self.render_edit_unlock()))
     }
 
-    fn render_edit_unlock(&self) -> Button {
-        Button::new("yaml-edit-unlock")
+    /// Whether the header offers Unlock…: the same condition under which Shell is blocked by
+    /// cluster protection.
+    fn show_header_unlock(&self) -> bool {
+        self.subject != Subject::Other
+            && self.sessions_blocked.is_none()
+            && self.row_writes_paused.is_none()
+            && self.protected
+    }
+
+    /// An Unlock… button, visually distinct from plain read actions: lock icon, warning outline
+    /// style, and a tooltip saying what unlocking allows and for how long.
+    fn unlock_button(&self, id: &'static str) -> Button {
+        Button::new(id)
             .xsmall()
-            .ghost()
+            .warning()
+            .outline()
             .icon(FlintIcon::Lock)
             .label("Unlock…")
-            .tooltip(format!(
-                "Unlock {} until Flint quits, after a confirmation naming its server",
-                self.object.cluster
-            ))
+            .tooltip(unlock_tooltip(&self.object.cluster))
             .on_click(registry::on_click(UnlockCluster {
                 cluster: self.object.cluster.clone(),
             }))
+    }
+
+    /// Header Unlock…, set apart from the read actions (Logs, Shell, Record) by a vertical rule.
+    fn render_unlock_button(&self, theme: &Theme) -> Option<AnyElement> {
+        if !self.show_header_unlock() {
+            return None;
+        }
+        Some(
+            h_flex()
+                .flex_none()
+                .gap_2()
+                .child(div().w(px(1.)).h(px(14.)).bg(theme.border))
+                .child(self.unlock_button("detail-unlock"))
+                .into_any_element(),
+        )
+    }
+
+    fn render_edit_unlock(&self) -> Button {
+        self.unlock_button("yaml-edit-unlock")
     }
 
     /// Edit, disabled with its reason when it cannot run, and Unlock beside it when that is why.
     fn render_edit_button(&self) -> Div {
         let button = Button::new("yaml-edit").xsmall().ghost().label("Edit");
         let button = match self.edit_blocked() {
-            Some(why) => button.disabled(true).tooltip(why),
+            Some(why) => disabled_with_reason(button, "Edit", why),
             None => button
                 .tooltip("Edit this object's YAML")
                 .on_click(registry::on_click(EditYaml)),
@@ -2119,7 +2112,7 @@ fn usage_ring_block(id: &'static str, ring: usage::UsageRing, theme: &Theme) -> 
         .gap_3()
         .items_center()
         .child(match spec {
-            Some(spec) => self::ring::usage_ring(spec, center, theme).into_any_element(),
+            Some(spec) => self::ring::usage_ring(label, spec, center, theme).into_any_element(),
             None => div()
                 .w(px(88.))
                 .flex_none()
@@ -2399,6 +2392,23 @@ pub(in crate::ui) use pods::TestPodLister;
 #[path = "detail_state.rs"]
 mod state;
 
+/// Marks a button disabled with its reason both on hover and in its accessibility label.
+fn disabled_with_reason(button: Button, name: &str, why: impl Into<String>) -> Button {
+    let why = why.into();
+    button
+        .disabled(true)
+        .accessibility_label(format!("{name}: {why}"))
+        .tooltip(why)
+}
+
+/// Tooltip for Unlock… buttons in the detail pane: what unlocking allows and for how long.
+fn unlock_tooltip(cluster: &str) -> String {
+    format!(
+        "Unlock {cluster} to allow writes (shell, edits and other changes) until Flint quits, \
+         after a confirmation naming its server"
+    )
+}
+
 /// Conditions whose `"True"` status indicates an unhealthy or pressure state, so `"False"` is
 /// healthy and `"True"` is an active problem.
 fn is_negative_condition(condition_type: &str) -> bool {
@@ -2431,7 +2441,10 @@ fn condition_color(condition_type: &str, status: &str, theme: &Theme) -> Hsla {
 
 #[cfg(test)]
 mod tests {
-    use super::{container_label, is_negative_condition, picker_hint, shell_label, timestamp_age};
+    use super::{
+        container_label, is_negative_condition, picker_hint, shell_label, timestamp_age,
+        unlock_tooltip,
+    };
 
     #[test]
     fn negative_polarity_conditions_are_recognized() {
@@ -2477,5 +2490,13 @@ mod tests {
             Some("5m")
         );
         assert_eq!(timestamp_age("not a time", 0), None);
+    }
+
+    #[test]
+    fn unlock_tooltip_says_what_it_allows_and_for_how_long() {
+        let tip = unlock_tooltip("prod-eu");
+        assert!(tip.contains("prod-eu"), "{tip}");
+        assert!(tip.contains("allow writes"), "{tip}");
+        assert!(tip.contains("until Flint quits"), "{tip}");
     }
 }
