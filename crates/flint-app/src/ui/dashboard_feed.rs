@@ -32,8 +32,8 @@ use super::super::clusters::ClustersModel;
 use super::super::list::{CountedObjects, ObjectFilter};
 use super::super::registry::{self, OpenObject};
 use super::{
-    DashboardEvent, DashboardInput, DashboardModel, DashboardView, Missing, WarningRow,
-    failure_label, metrics,
+    DashboardEvent, DashboardInput, DashboardModel, DashboardView, HistoryRange, Missing,
+    WarningRow, failure_label, metrics,
 };
 
 /// How often an open dashboard reads again with no change from the feed.
@@ -120,6 +120,7 @@ impl DashboardView {
         model: Entity<ClustersModel>,
         cluster: ClusterId,
         generation: u64,
+        range: HistoryRange,
         cx: &mut Context<Self>,
     ) -> Self {
         let (waiting, lists) = read(
@@ -130,6 +131,7 @@ impl DashboardView {
             Timestamp::now(),
         );
         let mut view = Self::new(waiting, cx);
+        view.range = range;
         view.lists = lists;
         let mut updates = model.read(cx).core().telemetry_updates();
         let interest = model.read(cx).core().open_overview_on(&cluster, generation);

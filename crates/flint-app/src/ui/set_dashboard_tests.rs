@@ -435,6 +435,16 @@ fn a_short_kind_row_names_the_kind_and_what_is_short() {
     );
 }
 
+#[test]
+fn home_card_note_tooltip_wraps_at_a_capped_width() {
+    use gpui_kit::{Styled as _, WhiteSpace, px};
+
+    let mut tooltip = super::super::cluster_card::home_note_tooltip("A long note ".repeat(20));
+    let style = tooltip.style();
+    assert_eq!(style.max_size.width, Some(px(280.).into()));
+    assert_eq!(style.text.white_space, Some(WhiteSpace::Normal));
+}
+
 // View tests.
 
 #[gpui_kit::test]
@@ -478,6 +488,36 @@ async fn draws_metrics_and_an_unavailable_reason_on_their_own_cards(cx: &mut Tes
         }
     })
     .unwrap();
+}
+
+#[test]
+fn count_link_labels_include_the_count_or_unchecked_state() {
+    use super::super::cluster_card::count_link_label;
+
+    assert_eq!(
+        count_link_label("Crash-looping pods", "3", true),
+        "Crash-looping pods: 3. Open the list"
+    );
+    assert_eq!(
+        count_link_label("Crash-looping pods", "0", false),
+        "Crash-looping pods: 0"
+    );
+    assert_eq!(
+        count_link_label("Crash-looping pods", NO_VALUE, true),
+        "Crash-looping pods: not checked yet. Open the list"
+    );
+    assert_eq!(
+        count_link_label("Crash-looping pods", NO_VALUE, false),
+        "Crash-looping pods: not checked yet"
+    );
+    assert_eq!(
+        count_link_label("Deployments short of replicas", "", true),
+        "Deployments short of replicas. Open the list"
+    );
+    assert_eq!(
+        count_link_label("Deployments short of replicas", "", false),
+        "Deployments short of replicas"
+    );
 }
 
 const OPEN: &str = "cluster_sets::OpenClusterSetDashboard";

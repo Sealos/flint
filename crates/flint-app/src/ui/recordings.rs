@@ -41,6 +41,17 @@ use super::registry::{
 };
 use super::settings_view::{Section, ShowSettingsSection};
 
+/// Colour of a recording's state label in both the list row and the timeline header.
+pub(in crate::ui) fn state_color(state: &str, theme: &Theme) -> Hsla {
+    if state.starts_with("Live") {
+        theme.success
+    } else if state.starts_with("Paused") {
+        theme.warning
+    } else {
+        theme.muted_foreground
+    }
+}
+
 /// The key context of the screen, where Tab, the arrows, Return and Esc move through it.
 pub(in crate::ui) const RECORDINGS_KEYS: &str = "Recordings";
 
@@ -789,12 +800,11 @@ impl RecordingsView {
                             .when(!cursor, |el| el.hover(|el| el.bg(theme.list_hover)))
                             .on_click(registry::on_click(OpenRecording { id: recording.id.0 }))
                             .children(state_text(recording).map(|state| {
-                                let color = match state {
-                                    "Live" => theme.success,
-                                    "Paused" => theme.warning,
-                                    _ => theme.muted_foreground,
-                                };
-                                div().flex_none().text_xs().text_color(color).child(state)
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(state_color(state, &theme))
+                                    .child(state)
                             }))
                             .child(
                                 div()
@@ -1282,11 +1292,7 @@ impl RecordingsView {
                 div()
                     .flex_none()
                     .text_xs()
-                    .text_color(if state == "Live" {
-                        theme.success
-                    } else {
-                        theme.warning
-                    })
+                    .text_color(state_color(state, theme))
                     .child(state)
             }))
             .child(

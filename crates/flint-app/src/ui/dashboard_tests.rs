@@ -1057,7 +1057,9 @@ async fn draws_a_full_dashboard(cx: &mut TestAppContext) {
         );
         assert_eq!(
             cpu.find("sparkline").label(),
-            Some("CPU history, last 1 h. Left and Right read each sample.")
+            Some(
+                "CPU history, last 1 h. Left and Right step through the chart; Home and End jump to the ends."
+            )
         );
     })
     .unwrap();
