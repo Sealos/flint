@@ -480,6 +480,36 @@ async fn draws_metrics_and_an_unavailable_reason_on_their_own_cards(cx: &mut Tes
     .unwrap();
 }
 
+#[test]
+fn count_link_labels_include_the_count_or_unchecked_state() {
+    use super::super::cluster_card::count_link_label;
+
+    assert_eq!(
+        count_link_label("Crash-looping pods", "3", true),
+        "Crash-looping pods: 3. Open the list"
+    );
+    assert_eq!(
+        count_link_label("Crash-looping pods", "0", false),
+        "Crash-looping pods: 0"
+    );
+    assert_eq!(
+        count_link_label("Crash-looping pods", NO_VALUE, true),
+        "Crash-looping pods: not checked yet. Open the list"
+    );
+    assert_eq!(
+        count_link_label("Crash-looping pods", NO_VALUE, false),
+        "Crash-looping pods: not checked yet"
+    );
+    assert_eq!(
+        count_link_label("Deployments short of replicas", "", true),
+        "Deployments short of replicas. Open the list"
+    );
+    assert_eq!(
+        count_link_label("Deployments short of replicas", "", false),
+        "Deployments short of replicas"
+    );
+}
+
 const OPEN: &str = "cluster_sets::OpenClusterSetDashboard";
 const OPEN_PROBLEM: &str = "cluster_sets::OpenSetProblem";
 const OPEN_MEMBER: &str = "cluster_sets::OpenSetMember";
