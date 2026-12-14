@@ -4773,16 +4773,22 @@ pub fn namespace_summary(filter: &[String]) -> String {
     }
 }
 
+/// The prefix that names a single namespace chip.
+const NAMESPACE_PREFIX: &str = "Namespace: ";
+
 /// [`namespace_button_text`] as drawn. A single namespace gets a `"Namespace: "` prefix so the
-/// chip always names what it shows; only a namespace's own name can be long, while the limited
-/// text must stay whole.
+/// chip names what it shows, but only when the prefix and the whole name fit in
+/// [`NAMESPACE_LABEL_MAX_CHARS`]: a longer name is drawn alone, cut to that width, so the chip
+/// never grows past what the header has room for. The limited text must stay whole.
 fn namespace_label(filter: &[String], summary: &str) -> String {
     match filter {
         [one] if one == summary => {
-            format!(
-                "Namespace: {}",
+            let prefixed = NAMESPACE_PREFIX.chars().count() + summary.chars().count();
+            if prefixed <= NAMESPACE_LABEL_MAX_CHARS {
+                format!("{NAMESPACE_PREFIX}{summary}")
+            } else {
                 ellipsize(summary, NAMESPACE_LABEL_MAX_CHARS)
-            )
+            }
         }
         _ => summary.to_owned(),
     }
@@ -5192,10 +5198,10 @@ mod view_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        HANDLE_GUTTER, Layout, LockEntry, MIN_LIST_WIDTH, ServerMove, access_mode_short_text,
-        control_name, copy_path_button_id, layout, lock_label, lock_menu, mode_name,
-        namespace_label, namespace_summary, no_contexts_text, repointed_text, watch_mode_label,
-        window_strip_shown, without_settings_path,
+        HANDLE_GUTTER, Layout, LockEntry, MIN_LIST_WIDTH, NAMESPACE_LABEL_MAX_CHARS, ServerMove,
+        access_mode_short_text, control_name, copy_path_button_id, layout, lock_label, lock_menu,
+        mode_name, namespace_label, namespace_summary, no_contexts_text, repointed_text,
+        watch_mode_label, window_strip_shown, without_settings_path,
     };
     use flint_core::settings::{PaneWidths, TrustState};
     use flint_core::{Protection, WatchMode};
@@ -5544,8 +5550,20 @@ mod tests {
         );
         let long = "a-very-long-namespace-name";
         let drawn = namespace_label(&[long.into()], long);
-        assert!(drawn.starts_with("Namespace: "), "{drawn}");
+        assert!(!drawn.starts_with("Namespace: "), "{drawn}");
         assert!(drawn.ends_with('…'), "{drawn}");
+        assert!(
+            drawn.chars().count() <= NAMESPACE_LABEL_MAX_CHARS,
+            "{drawn}"
+        );
+        // The longest name that still takes the prefix stays within the same width.
+        let fits = "abcdefg";
+        let drawn = namespace_label(&[fits.into()], fits);
+        assert_eq!(drawn, "Namespace: abcdefg");
+        assert!(
+            drawn.chars().count() <= NAMESPACE_LABEL_MAX_CHARS,
+            "{drawn}"
+        );
     }
 
     // The button and the automation state both read this label; it names the mode as the

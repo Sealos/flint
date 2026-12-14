@@ -121,6 +121,27 @@ fn assert_header_on_screen(cx: &mut TestAppContext, t: &TestWorkspace) {
     );
 }
 
+// #1231: a long single namespace does not push the Keep Watching controls off screen.
+#[gpui_kit::test]
+async fn a_long_namespace_keeps_the_keep_watching_controls_on_screen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, ROWS).await;
+    t.dispatch(
+        cx,
+        "workspace::ToggleNamespace",
+        serde_json::json!({"namespace": "a-very-long-namespace-name-for-a-team"}),
+    )
+    .unwrap();
+    resize(cx, &t, 760., 480.);
+    assert_header_on_screen(cx, &t);
+    let at = bounds(cx, &t, "keep-watching-session");
+    assert!(
+        at.origin.x >= px(0.) && at.right() <= px(760.),
+        "the session dropdown is on screen: {at:?}"
+    );
+}
+
 // #432: the access mode stays on screen at the minimum width, over the list and the detail.
 #[gpui_kit::test]
 async fn the_access_mode_fits_the_minimum_width(cx: &mut TestAppContext) {
