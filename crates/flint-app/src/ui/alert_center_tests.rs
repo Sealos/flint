@@ -1101,6 +1101,8 @@ fn keep_view(status: KeepWatching) -> KeepWatchView {
         status,
         may_need_browser: false,
         waiting_turn: false,
+        connect_failure: None,
+        retry_at: None,
         sign_in: BackgroundSignIn::NotNeeded,
         command: None,
         shown_sign_in: None,

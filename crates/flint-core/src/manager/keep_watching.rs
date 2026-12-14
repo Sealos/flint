@@ -35,6 +35,14 @@ use crate::telemetry::{DiscoveryPace, KeptDiscovery, Telemetry};
 
 /// How long a connection that failed for a reason worth retrying waits before the next.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// Why a kept cluster's background connection failed: whether it needs a sign-in, and the
+/// failure as the app may show it ([`cluster::ClusterError::summary`]).
+#[derive(Debug)]
+pub(super) struct KeptConnectError {
+    pub sign_in: bool,
+    pub reason: cluster::SafeErrorText,
+}
+
 /// How many background connections are made at once, so a launch starts no burst of plugins.
 const CONCURRENT_CONNECTS: usize = 4;
 /// How long a quit waits for plugins to be killed: inside GPUI's 200 ms for quit hooks.
@@ -589,6 +597,13 @@ pub(super) struct KeepWatch {
     consent_routes: HashMap<ClusterId, String>,
     grants: KeptGrants,
     retry_at: HashMap<ClusterId, Instant>,
+    /// Why each kept cluster's latest background connection failed, for one that waits to try
+    /// again ([`KeepWatchView::connect_failure`]), with the definition it failed on. Gone once a
+    /// feed is up, or once the definition changes.
+    failures: HashMap<ClusterId, (cluster::SafeErrorText, Option<u64>)>,
+    /// Clusters whose latest kept connection only waited behind other plugin runs until its
+    /// deadline, and that wait for their turn again ([`KeepWatchView::waiting_turn`]).
+    queued_out: HashSet<ClusterId>,
     /// Clusters whose kept connection has had its turn to connect at least once this run. One
     /// still waiting for its first is not yet expected to be readable
     /// ([`KeepWatchView::waiting_turn`]).
@@ -628,6 +643,8 @@ impl Default for KeepWatch {
             consent_routes: HashMap::new(),
             grants: KeptGrants::default(),
             retry_at: HashMap::new(),
+            failures: HashMap::new(),
+            queued_out: HashSet::new(),
             tried: HashSet::new(),
             next_attempt: 1,
             connects: Arc::new(Semaphore::new(CONCURRENT_CONNECTS)),
@@ -960,6 +977,29 @@ impl ClusterManager {
         self.keep
             .stopped
             .retain(|id, _| watched.iter().any(|name| name == id));
+        // A failure, and the wait after it, hold only while the cluster still wants this kept
+        // connection for the definition it failed on. One served by its slot or a set member,
+        // paused or turned off says so by itself; a changed definition, such as a server fixed in
+        // the files, says nothing of the old failure. Either way it is tried at once when it
+        // wants the connection again.
+        let ended: Vec<ClusterId> = self
+            .keep
+            .failures
+            .iter()
+            .filter(|(id, (_, failed_on))| {
+                !watched.contains(*id)
+                    || !self.wants_kept_feed(id)
+                    || self.cluster(id).and_then(|slot| slot.fingerprint) != *failed_on
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ended {
+            self.keep.failures.remove(&id);
+            self.keep.retry_at.remove(&id);
+        }
+        self.keep
+            .queued_out
+            .retain(|id| watched.iter().any(|name| name == id));
         let now = Instant::now();
         for id in &watched {
             let due = self.keep.retry_at.get(id).is_none_or(|at| now >= *at);
@@ -1305,7 +1345,10 @@ impl ClusterManager {
                 ),
             )
             .await
-            .map_err(|error| super::running_set::needs_sign_in(&error));
+            .map_err(|error| KeptConnectError {
+                sign_in: super::running_set::needs_sign_in(&error),
+                reason: error.summary(),
+            });
             let _ = internal.send(Internal::KeepWatchConnected {
                 cluster: name,
                 attempt,
@@ -1350,7 +1393,10 @@ impl ClusterManager {
         &mut self,
         id: &str,
         attempt: u64,
-        result: Result<(kube::Client, Option<crate::recordings::IdentityMaterial>), bool>,
+        result: Result<
+            (kube::Client, Option<crate::recordings::IdentityMaterial>),
+            KeptConnectError,
+        >,
     ) {
         let waits = self.problem_waits(id);
         let current = self.cluster(id).and_then(|slot| slot.fingerprint);
@@ -1364,6 +1410,8 @@ impl ClusterManager {
         kept.connecting = None;
         match result {
             Ok((client, identity)) => {
+                self.keep.failures.remove(id);
+                self.keep.queued_out.remove(id);
                 kept.identity = identity;
                 let target = cluster::Target::of(&self.kubeconfig.merged, id);
                 let requests = self
@@ -1405,10 +1453,10 @@ impl ClusterManager {
                 kept.feed = Some(feed);
             }
             // A sign-in that only waited behind others ran nothing: it is tried again below.
-            Err(sign_in)
+            Err(error)
                 if !kept.interrupted
                     && !kept.access.waited_out()
-                    && (sign_in || kept.runs_plugin) =>
+                    && (error.sign_in || kept.runs_plugin) =>
             {
                 let out_of_time = kept.access.ran_out_of_time();
                 self.stop_kept(id, out_of_time);
@@ -1420,12 +1468,24 @@ impl ClusterManager {
             Err(_) if kept.interrupted => {
                 self.keep.feeds.remove(id);
             }
-            Err(_) => {
+            // Its sign-in waited behind other plugin runs until its deadline and never started:
+            // nothing of the cluster was tried, so it takes its turn again at the next sync, with
+            // no wait. The run still waits in the queue and is checked against its consent right
+            // before it starts, and each such wait lasts the whole deadline, so this never loops.
+            Err(_) if kept.access.waited_out() => {
                 #[cfg(any(test, feature = "test-support"))]
-                if kept.access.waited_out() {
-                    self.keep.grants.note_waited_out(id);
-                }
+                self.keep.grants.note_waited_out(id);
                 self.keep.feeds.remove(id);
+                self.keep.failures.remove(id);
+                self.keep.queued_out.insert(id.to_owned());
+            }
+            Err(error) => {
+                let failed_on = kept.fingerprint;
+                self.keep.feeds.remove(id);
+                self.keep.queued_out.remove(id);
+                self.keep
+                    .failures
+                    .insert(id.to_owned(), (error.reason, failed_on));
                 self.keep
                     .retry_at
                     .insert(id.to_owned(), Instant::now() + RETRY_AFTER);
@@ -1453,12 +1513,26 @@ impl ClusterManager {
     /// Whether `id`'s kept connection is waiting for its first turn to connect this run, behind
     /// others: nothing has tried to reach it yet.
     fn waiting_turn(&self, id: &str) -> bool {
-        !self.keep.tried.contains(id)
-            && self
-                .keep
-                .feeds
-                .get(id)
-                .is_some_and(|kept| kept.connecting.is_some())
+        self.keep.feeds.get(id).is_some_and(|kept| {
+            kept.connecting.is_some()
+                && (!self.keep.tried.contains(id)
+                    // A retry after its sign-in only waited behind others waits again, until its
+                    // program starts.
+                    || (self.keep.queued_out.contains(id) && !kept.access.launched()))
+        })
+    }
+
+    /// Why `id`'s latest background connection failed, while it is kept watching with no feed
+    /// up and waits to try again: a feed that came up since, or a stop, clears it.
+    fn connect_failure(&self, id: &str, status: KeepWatching) -> Option<&cluster::SafeErrorText> {
+        let fed = self
+            .keep
+            .feeds
+            .get(id)
+            .is_some_and(|kept| kept.feed.is_some());
+        (status == KeepWatching::Watching && !fed)
+            .then(|| self.keep.failures.get(id).map(|(why, _)| why))
+            .flatten()
     }
 
     /// The credential of attempt `attempt` failed or was refused. A feed handed over to the
@@ -1510,6 +1584,8 @@ impl ClusterManager {
     /// that access alone, so an older one's says nothing of this failure.
     fn stop_kept(&mut self, id: &str, out_of_time: bool) {
         self.telemetry.hold(id);
+        self.keep.failures.remove(id);
+        self.keep.queued_out.remove(id);
         let fingerprint = self.cluster(id).and_then(|slot| slot.fingerprint);
         self.keep.stopped.insert(id.to_owned(), fingerprint);
         if out_of_time {
@@ -1525,6 +1601,7 @@ impl ClusterManager {
     pub(super) fn keep_watching_acted_on(&mut self, id: &str) {
         self.keep.stopped.remove(id);
         self.keep.retry_at.remove(id);
+        self.keep.failures.remove(id);
     }
 
     /// Turns watching off (`None`), at once and whether or not the settings can be written, or on
@@ -2193,6 +2270,7 @@ impl ClusterManager {
         self.drop_stale_warm_lists(id);
         self.keep.stopped.remove(id);
         self.keep.retry_at.remove(id);
+        self.keep.failures.remove(id);
     }
 
     /// [`Self::offer_keep_watching_at`] for the saved choice, counted now.
@@ -2449,6 +2527,10 @@ impl ClusterManager {
                     may_need_browser: status == KeepWatching::SignInNeeded
                         && self.keep.out_of_time.contains(&id),
                     waiting_turn: self.waiting_turn(&id),
+                    connect_failure: self.connect_failure(&id, status).cloned(),
+                    retry_at: self
+                        .connect_failure(&id, status)
+                        .and(self.keep.retry_at.get(&id).copied()),
                     sign_in,
                     command,
                     shown_sign_in,

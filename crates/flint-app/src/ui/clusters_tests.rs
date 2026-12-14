@@ -538,6 +538,8 @@ fn keep_view(
         refusal: None,
         may_need_browser: false,
         waiting_turn: false,
+        connect_failure: None,
+        retry_at: None,
         route: None,
         grant_route: None,
     }

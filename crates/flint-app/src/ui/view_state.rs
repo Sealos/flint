@@ -781,6 +781,11 @@ pub struct HomeCardState {
     /// What its sign-in waits for, if it waits ("waiting for the sign-in of …"): the card says
     /// so in place of `status`, with a Cancel in place of its Sign in.
     pub sign_in_wait: Option<String>,
+    /// Why it has no feed to read while kept watching ("Can't reach the cluster: … Trying again
+    /// in 40 s."), said in place of its values.
+    pub note: Option<String>,
+    /// Its status dot: `watching`, or `warning` for any other state or no feed it can read.
+    pub dot: &'static str,
 }
 
 /// A cluster not kept watching, in the home screen's list.
