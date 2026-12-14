@@ -1080,9 +1080,16 @@ mod tests {
             json!({"cluster": CONTEXT}),
         )
         .unwrap();
-        let row = ("helm-release", 0usize);
-        t.wait_for_label(cx, row, "shop in demo, revision 1, deployed")
+        // The default fixtures also list demo/podinfo, which sorts before shop.
+        let wait_for_release = async |cx: &mut TestAppContext, expected: &str| {
+            cx.wait_for(t.window, WAIT, |window, _| {
+                (0usize..)
+                    .map_while(|i| window.try_find(("helm-release", i)))
+                    .any(|row| row.label() == Some(expected))
+            })
             .await;
+        };
+        wait_for_release(cx, "shop in demo, revision 1, deployed").await;
 
         cx.wait_for(t.window, WAIT, |_, _| {
             server.open_helm_watches(&secrets) > 0
@@ -1093,8 +1100,7 @@ mod tests {
             .row(&secrets, Some("demo"), "sh.helm.release.v1.shop.v2")
             .unwrap();
         server.send_watch(&secrets, WatchStep::Added(failed));
-        t.wait_for_label(cx, row, "shop in demo, revision 2, failed")
-            .await;
+        wait_for_release(cx, "shop in demo, revision 2, failed").await;
 
         t.dispatch(cx, "dock::ToggleDock", json!(null)).unwrap();
         let mut problem = None;
@@ -1111,8 +1117,7 @@ mod tests {
         // Another failed revision, silently: only opening the problem can reveal it.
         revision(3, "failed");
         t.click(cx, ("dashboard-problem", problem.unwrap()));
-        t.wait_for_label(cx, row, "shop in demo, revision 3, failed")
-            .await;
+        wait_for_release(cx, "shop in demo, revision 3, failed").await;
     }
 
     // A failed read leaves the last list on screen, says when it was read and why the new read
