@@ -712,30 +712,21 @@ async fn an_automatic_start_is_published() {
         }],
         ..flint_core::Settings::default()
     };
+    // The fake cluster's pod `crash-loop` is crash-looping from the start.
     let core = Core::start_with(&server, Some("demo"), settings).await;
     let mut running = core.handle.running_recordings();
-    assert!(running.borrow_and_update().is_empty());
-
-    server.add_pod(
-        FakePod::new("demo", "crashing", &["app"])
-            .restarted("app")
-            .restarted("app")
-            .restarted("app")
-            .restarted("app")
-            .waiting("app", "CrashLoopBackOff"),
-    );
-    let published =
-        tokio::time::timeout(Duration::from_secs(90), running.wait_for(|r| !r.is_empty()))
-            .await
-            .expect("an automatic start is published")
-            .expect("the core runs")
-            .clone();
-    assert_eq!(published[0].context, CONTEXT);
-    assert_eq!(
-        published[0].target,
-        RecordingTarget::Pod {
-            name: "crashing".into()
-        }
-    );
+    let crash_loop = RecordingTarget::Pod {
+        name: "crash-loop".into(),
+    };
+    let published = tokio::time::timeout(
+        Duration::from_secs(90),
+        running.wait_for(|r| r.iter().any(|r| r.target == crash_loop)),
+    )
+    .await
+    .expect("an automatic start is published")
+    .expect("the core runs")
+    .clone();
+    let recording = published.iter().find(|r| r.target == crash_loop).unwrap();
+    assert_eq!(recording.context, CONTEXT);
     assert!(server.writes().is_empty(), "a recording reads only");
 }
