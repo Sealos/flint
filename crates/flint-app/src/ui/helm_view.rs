@@ -13,6 +13,7 @@ use flint_core::helm::{
     HelmDetails, HelmError, HelmOutput, HelmPin, HelmQuery, HelmRelease, HelmRevision, MAX_ROWS,
     ReleaseRef,
 };
+use flint_core::problems::{Problem, ProblemSubject};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
@@ -259,6 +260,7 @@ pub struct HelmView {
     /// answers.
     pin: Option<Result<HelmPin, HelmError>>,
     _pinning: Task<()>,
+    _problem_updates: Task<()>,
     /// What the list shown leaves out: that its read ran out of time ([`TIMED_OUT_NOTE`]), or
     /// that only some namespaces could be read ([`flint_core::helm::LimitedView::note`]).
     limited: Option<String>,
@@ -284,6 +286,12 @@ pub struct HelmView {
     pane_task: Option<Task<()>>,
 }
 
+fn helm_problems(problems: &[Problem]) -> impl Iterator<Item = &Problem> {
+    problems
+        .iter()
+        .filter(|p| matches!(p.id.subject, ProblemSubject::HelmRelease { .. }))
+}
+
 impl HelmView {
     pub fn new(core: CoreHandle, cluster: ClusterId, cx: &mut Context<Self>) -> Self {
         // Asked here, not in the task, so the pin is of the definition the tab opened on.
@@ -295,11 +303,38 @@ impl HelmView {
                 view.refresh(cx);
             });
         });
+        // Subscribe before taking the baseline so a change during the first read isn't lost.
+        let mut updates = core.telemetry_updates();
+        let problems = {
+            let core = core.clone();
+            let cluster = cluster.clone();
+            move || {
+                core.telemetry(&cluster)
+                    .map(|t| t.snapshot.problems.clone())
+                    .unwrap_or_default()
+            }
+        };
+        let mut previous = problems();
+        let _problem_updates = cx.spawn(async move |this, cx| {
+            while updates.changed().await {
+                let current = problems();
+                // The wake-up is shared by all clusters and all kinds of telemetry.
+                if Arc::ptr_eq(&previous, &current) {
+                    continue;
+                }
+                let changed = helm_problems(&previous).ne(helm_problems(&current));
+                previous = current;
+                if changed && this.update(cx, Self::refresh).is_err() {
+                    break;
+                }
+            }
+        });
         Self {
             core,
             cluster,
             pin: None,
             _pinning,
+            _problem_updates,
             limited: None,
             focus: cx.focus_handle(),
             releases: Load::Loading,
@@ -1001,6 +1036,83 @@ mod tests {
         t.workspace
             .read_with(cx, |ws, cx| ws.dock_view().read(cx).active_helm().cloned())
             .unwrap()
+    }
+
+    #[gpui_kit::test]
+    async fn a_problem_updates_an_open_tab_and_clicking_it_reads_again(cx: &mut TestAppContext) {
+        use crate::ui::support_tests::{WAIT, open_workspace_with};
+        use flint_core::ConnectionState;
+        use flint_core::problem_list::MAX_PROBLEM_ROWS;
+        use flint_e2e::fake_api::{
+            CONTEXT, FakeApiServer, Gvr, Options, WatchStep, helm_release_secret,
+        };
+        use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+
+        cx.executor().allow_parking();
+        let server = FakeApiServer::start_blocking(Options::default()).unwrap();
+        let secrets = Gvr::core("secrets");
+        let revision = |version, status: &str| {
+            let record = json!({
+                "name": "shop", "namespace": "demo", "version": version,
+                "info": {"status": status},
+            });
+            server.set_object(
+                &secrets,
+                helm_release_secret("demo", "shop", version, status, &record),
+            );
+        };
+        revision(1, "deployed");
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace_with(cx, dir.path(), |dir, _| {
+            let path = dir.join("kubeconfig");
+            server.write_kubeconfig(&path, Some("demo")).unwrap();
+            vec![path]
+        })
+        .await;
+        t.activate(cx, CONTEXT).await;
+        t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Connected(_)))
+            .await;
+        t.dispatch(cx, "workspace::OpenClusterOverview", json!(null))
+            .unwrap();
+        t.dispatch(
+            cx,
+            "workspace::ShowHelmReleases",
+            json!({"cluster": CONTEXT}),
+        )
+        .unwrap();
+        let row = ("helm-release", 0usize);
+        t.wait_for_label(cx, row, "shop in demo, revision 1, deployed")
+            .await;
+
+        cx.wait_for(t.window, WAIT, |_, _| {
+            server.open_helm_watches(&secrets) > 0
+        })
+        .await;
+        revision(2, "failed");
+        let failed = server
+            .row(&secrets, Some("demo"), "sh.helm.release.v1.shop.v2")
+            .unwrap();
+        server.send_watch(&secrets, WatchStep::Added(failed));
+        t.wait_for_label(cx, row, "shop in demo, revision 2, failed")
+            .await;
+
+        t.dispatch(cx, "dock::ToggleDock", json!(null)).unwrap();
+        let mut problem = None;
+        cx.wait_for(t.window, WAIT, |window, _| {
+            problem = (0..MAX_PROBLEM_ROWS).find(|&i| {
+                window.try_find(("dashboard-problem", i)).is_some_and(|e| {
+                    e.label()
+                        .is_some_and(|label| label.ends_with("Helm release demo/shop"))
+                })
+            });
+            problem.is_some()
+        })
+        .await;
+        // Another failed revision, silently: only opening the problem can reveal it.
+        revision(3, "failed");
+        t.click(cx, ("dashboard-problem", problem.unwrap()));
+        t.wait_for_label(cx, row, "shop in demo, revision 3, failed")
+            .await;
     }
 
     // A failed read leaves the last list on screen, says when it was read and why the new read
