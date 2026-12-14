@@ -233,6 +233,8 @@ pub struct DetailView {
     /// What the Record button offers, as the workspace says it; `None` for an object that
     /// cannot be recorded.
     record_button: Option<RecordButton>,
+    /// Why Record is refused: the cluster is no longer on the connection the object was read on.
+    record_moved: Option<String>,
     /// The object's cluster is protected (ADR-0015), as the workspace says it: Shell is
     /// disabled, saying so, with Unlock beside it. Logs and browsing are not affected.
     protected: bool,
@@ -242,6 +244,9 @@ pub struct DetailView {
     row_cluster: Option<String>,
     /// For a row of a cluster set: the server it was admitted on. Never changes.
     row_server: Option<String>,
+    /// The fingerprint of the cluster's whole definition the object was read on, as the
+    /// workspace says it when it opens the pane: Record is bound to it. Never changes.
+    read_fingerprint: Option<u64>,
     /// For a row of a cluster set: why the core refuses writes on its member now, if it does.
     row_writes_paused: Option<String>,
     /// The server the object's cluster shows, as the workspace says it: what an edit is for.
@@ -392,10 +397,12 @@ impl DetailView {
             pending: None,
             sessions_blocked: None,
             record_button: None,
+            record_moved: None,
             protected: false,
             cluster_label,
             row_cluster: None,
             row_server: None,
+            read_fingerprint: None,
             row_writes_paused: None,
             server: None,
             endpoint: None,
@@ -438,10 +445,12 @@ impl DetailView {
     pub(in crate::ui) fn set_record_button(
         &mut self,
         button: Option<RecordButton>,
+        moved: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.record_button != button {
+        if self.record_button != button || self.record_moved != moved {
             self.record_button = button;
+            self.record_moved = moved;
             cx.notify();
         }
     }
@@ -520,6 +529,16 @@ impl DetailView {
     /// The admitted server of a cluster set's row: its writes go there or nowhere.
     pub(in crate::ui) fn row_server(&self) -> Option<&str> {
         self.row_server.as_deref()
+    }
+
+    /// Binds the pane to the fingerprint of the whole definition its object was read on.
+    pub(in crate::ui) fn set_read_fingerprint(&mut self, fingerprint: Option<u64>) {
+        self.read_fingerprint = fingerprint;
+    }
+
+    /// The fingerprint of the whole definition the object was read on, if known.
+    pub(in crate::ui) fn read_fingerprint(&self) -> Option<u64> {
+        self.read_fingerprint
     }
 
     /// The server a YAML edit started now would be for.
@@ -1157,12 +1176,16 @@ impl DetailView {
     }
 
     /// Why Record is not offered now: the object was deleted (a recording by name would follow
-    /// whatever takes the name next), or the cluster can't run sessions.
-    fn record_refused(&self) -> Option<String> {
+    /// whatever takes the name next), the cluster can't run sessions, or it is no longer on the
+    /// connection the object was read on.
+    pub(in crate::ui) fn record_refused(&self) -> Option<String> {
         if self.gone {
             return Some("It was deleted: a recording would follow whatever takes its name".into());
         }
-        self.sessions_blocked.clone()
+        // Changed since it was read comes first: reconnecting would not make Record work.
+        self.record_moved
+            .clone()
+            .or_else(|| self.sessions_blocked.clone())
     }
 
     /// For pods and workloads: Record, or Stop Recording once it is recorded (ADR-0018). Reads

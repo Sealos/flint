@@ -24,6 +24,7 @@ use tokio::sync::{OnceCell, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::{ClusterManager, Internal};
+use crate::handle::RecordingRead;
 use crate::keep_watching::KeepWatching;
 use crate::keyfile::{DigestKey, load_or_make_key};
 use crate::logs::{
@@ -69,6 +70,10 @@ pub(super) struct Entry {
     pub(super) ended: watch::Receiver<Option<bool>>,
     /// The server the capture reads from, for [`crate::recordings::RecordingSummary::server`].
     pub(super) server: String,
+    /// The uid of the object it records, once known: a pod's once found, a workload's when its
+    /// start was read with it. A start read on another object of the same name is refused
+    /// rather than answered with this recording.
+    pub(super) object: PodPin,
 }
 
 /// What [`RecordingsShared::claim`] found.
@@ -144,7 +149,9 @@ impl RecordingsShared {
         if let Answer::List(listed) = &mut answer {
             let running = self.running();
             for summary in listed.iter_mut().filter(|s| s.ended_ms.is_none()) {
-                summary.server = running.get(&summary.id).map(|e| e.server.clone());
+                let entry = running.get(&summary.id);
+                summary.server = entry.map(|e| e.server.clone());
+                summary.object = entry.and_then(|e| e.object.get().cloned().flatten());
             }
         }
         answer
@@ -160,8 +167,13 @@ impl RecordingsShared {
         stopped: oneshot::Receiver<()>,
         ended: watch::Sender<Option<bool>>,
     ) {
+        // Only a Stop that was sent stores an end as stopped. A sender dropped without one
+        // means the core went away: the recording ends as interrupted.
         let stop = async move {
-            let _ = stopped.await;
+            match stopped.await {
+                Ok(()) => capture::Ending::Stop,
+                Err(_) => capture::Ending::Gone,
+            }
         };
         let stored = capture::run(capture, logs, stop).await;
         self.running().remove(&id);
@@ -169,7 +181,7 @@ impl RecordingsShared {
     }
 
     /// Takes recording `id`'s place in the running map, if it has none and there is room.
-    pub(super) fn claim(&self, id: RecordingId, server: &str) -> Claim {
+    pub(super) fn claim(&self, id: RecordingId, server: &str, object: &PodPin) -> Claim {
         let mut running = self.running();
         match running.get(&id) {
             Some(entry) if entry.stop.is_some() => Claim::Running,
@@ -184,6 +196,7 @@ impl RecordingsShared {
                         stop: Some(stop),
                         ended: ended_rx,
                         server: server.to_owned(),
+                        object: object.clone(),
                     },
                 );
                 Claim::New(stopped, ended)
@@ -224,16 +237,20 @@ impl ClusterManager {
     /// Starts recording `target` in `namespace` on `cluster`, from now on, and turns recording
     /// on for the identity of the cluster's current connection. Answers with the recording,
     /// which is the running one if `target` is recorded already. Needs a connection: starting
-    /// one is not a recording's to do.
+    /// one is not a recording's to do. Refused unless `cluster` is still on what `read` says and
+    /// the object still has its uid.
     pub(super) fn start_recording(
         &mut self,
         cluster: String,
-        (server, definition): (&str, Option<u64>),
+        read: RecordingRead,
         namespace: String,
         target: RecordingTarget,
         reply: oneshot::Sender<Result<RecordingId, String>>,
     ) {
-        if let Some(why) = self.recording_read_changed(&cluster, server, definition) {
+        if let Some(why) = self
+            .recording_read_changed(&cluster, &read)
+            .or_else(|| read_uid_missing(&target, read.uid.as_deref()))
+        {
             let _ = reply.send(Err(why));
             return;
         }
@@ -244,7 +261,8 @@ impl ClusterManager {
             max_pods: usize::MAX,
             previous: Vec::new(),
         };
-        self.begin_recording(cluster, namespace, target, reading, started);
+        let object = Expected { uid: read.uid };
+        self.begin_recording(cluster, namespace, target, (reading, object), started);
         tokio::spawn(async move {
             let answer = answer
                 .await
@@ -253,20 +271,18 @@ impl ClusterManager {
         });
     }
 
-    /// Why `cluster` is no longer on `server` (or `definition`, when given), the identity the
-    /// caller read its target from, if so: a start on a context that moved records nothing.
-    fn recording_read_changed(
-        &self,
-        cluster: &str,
-        server: &str,
-        definition: Option<u64>,
-    ) -> Option<String> {
+    /// Why `cluster` is no longer on what `read` says the caller read its target on, if so: its
+    /// server, its confirmed definition (which another route moves too) and its whole
+    /// definition, so a start on a context that moved, or that another user, token, exec plugin
+    /// or TLS setting changed, records nothing.
+    fn recording_read_changed(&self, cluster: &str, read: &RecordingRead) -> Option<String> {
         let Some(slot) = self.cluster(cluster) else {
             return Some(format!("cluster \"{cluster}\" no longer exists"));
         };
         let now = slot.info.server.as_deref();
-        let same = now == Some(server)
-            && definition.is_none_or(|d| self.contexts.shown(cluster, now).definition == d);
+        let same = now == Some(read.server.as_str())
+            && self.contexts.shown(cluster, now).definition == read.definition
+            && slot.fingerprint == Some(read.fingerprint);
         (!same).then(|| format!("\"{cluster}\" changed since this was read. Try again."))
     }
 
@@ -277,14 +293,14 @@ impl ClusterManager {
         cluster: String,
         namespace: String,
         target: RecordingTarget,
-        reading: Reading,
+        (reading, mut expected): (Reading, Expected),
         reply: StartReply,
     ) {
         if let Err(error) = check_target(&namespace, &target) {
             let _ = reply.send(Err(error));
             return;
         }
-        let Some((subject, watched)) = subject_of(&namespace, &target) else {
+        let Some((mut subject, mut watched)) = subject_of(&namespace, &target) else {
             let _ = reply.send(Err(
                 "only workloads, pods and label selectors can be recorded".into(),
             ));
@@ -329,6 +345,7 @@ impl ClusterManager {
                 .unwrap_or_default(),
             namespace: namespace.clone(),
             target,
+            object: PodPin::default(),
         };
         let asking = Asking {
             internal: self.internal_tx.clone(),
@@ -338,21 +355,51 @@ impl ClusterManager {
         let routes = self.route_changes.subscribe();
         let shared = self.recordings.shared.clone();
         let task = tokio::spawn(async move {
-            // A pod's containers are read first: each is a stream of its own.
-            let containers = match &subject {
+            // A pod's containers are read first: each is a stream of its own. The object a start
+            // was read on must still be there under its uid.
+            let mut opening = opening;
+            let pod_pin = PodPin::default();
+            let containers = match &mut subject {
                 LogSubject::Pod(target) => match containers_of(client, target).await {
-                    Ok(containers) => containers,
+                    Ok((containers, uid)) => match expected.pod(&target.pod, uid, &pod_pin) {
+                        Ok(()) => containers,
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            return;
+                        }
+                    },
                     Err(error) => {
                         let _ = reply.send(Err(error));
                         return;
                     }
                 },
-                LogSubject::Workload(_) => Vec::new(),
+                LogSubject::Workload(target) => {
+                    if let Err(error) = expected.workload(client, target).await {
+                        let _ = reply.send(Err(error));
+                        return;
+                    }
+                    Vec::new()
+                }
             };
+            // What the recording is bound to: the pod's uid as its feeds find it, or the
+            // workload's as read, which the capture checks at every sample.
+            opening.object = match &subject {
+                LogSubject::Pod(_) => pod_pin.clone(),
+                LogSubject::Workload(_) => {
+                    let object = PodPin::default();
+                    if let Some(uid) = &expected.uid {
+                        let _ = object.set(Some(uid.clone()));
+                    }
+                    object
+                }
+            };
+            if let Watched::Workload { uid, .. } = &mut watched {
+                uid.clone_from(&expected.uid);
+            }
             let (opened, id, stopped, ended) = match opening.start().await {
                 Ok(Started::New(opened, id, stopped, ended)) => (opened, id, stopped, ended),
                 Ok(Started::Running(id)) => {
-                    let _ = reply.send(Ok((id, false)));
+                    let _ = reply.send(expected.same_object(&shared, id).map(|()| (id, false)));
                     return;
                 }
                 Err(error) => {
@@ -363,8 +410,8 @@ impl ClusterManager {
             let _ = reply.send(Ok((id, true)));
             let clients = asking.clients(opened.keys, opened.identity.clone());
             let max_pods = reading.max_pods;
-            // A pod's container feeds and its events and usage all follow one uid.
-            let pod_pin = PodPin::default();
+            // A pod's container feeds and its events and usage all follow one uid: the one the
+            // start was read on, when it says.
             let logs = feeds(&subject, &containers, &clients, &routes, &reading, &pod_pin);
             let capture = Capture {
                 id,
@@ -641,7 +688,14 @@ impl ClusterManager {
             max_pods: MAX_AUTO_PODS,
             previous: culprits,
         };
-        self.begin_recording(cluster.clone(), namespace, target, reading, reply);
+        let expected = Expected { uid: None };
+        self.begin_recording(
+            cluster.clone(),
+            namespace,
+            target,
+            (reading, expected),
+            reply,
+        );
         tokio::spawn(async move {
             let result = answer
                 .await
@@ -807,6 +861,7 @@ impl Asking {
     fn clients(self, keys: DigestKey, identity: ConnectionIdentity) -> Clients {
         Arc::new(move || {
             let (reply, answer) = oneshot::channel();
+            // A manager that no longer takes or answers this is gone with its core.
             let _ = self.internal.send(Internal::RecordingClient {
                 cluster: self.cluster.clone(),
                 pin: self.pin.clone(),
@@ -814,7 +869,7 @@ impl Asking {
             });
             let (keys, identity) = (keys.clone(), identity.clone());
             async move {
-                let answer = answer.await.unwrap_or(Err(Unavailable::Ended));
+                let answer = answer.await.unwrap_or(Err(Unavailable::Gone));
                 same_identity(answer, &keys, &identity)
             }
             .boxed()
@@ -845,12 +900,16 @@ pub(super) fn read_error(pod: &str, error: kube::Error) -> String {
     )
 }
 
-/// The names of the containers of the pod `target` names.
-async fn containers_of(client: Client, target: &LogTarget) -> Result<Vec<String>, String> {
+/// The names of the containers of the pod `target` names, and its uid.
+async fn containers_of(
+    client: Client,
+    target: &LogTarget,
+) -> Result<(Vec<String>, Option<String>), String> {
     let pod = Api::<Pod>::namespaced(client, &target.namespace)
         .get(&target.pod)
         .await
         .map_err(|e| read_error(&target.pod, e))?;
+    let uid = pod.metadata.uid.clone();
     let containers: Vec<String> = pod
         .spec
         .map(|spec| spec.containers.into_iter().map(|c| c.name).collect())
@@ -858,7 +917,151 @@ async fn containers_of(client: Client, target: &LogTarget) -> Result<Vec<String>
     if containers.is_empty() {
         return Err(format!("\"{}\" has no containers", target.pod));
     }
-    Ok(containers.into_iter().take(MAX_CONTAINERS).collect())
+    Ok((containers.into_iter().take(MAX_CONTAINERS).collect(), uid))
+}
+
+/// Why a manual start of `target` can't be bound to the object read, if so: a workload or pod
+/// is recorded only with the uid it was read with, and a selector names no one object.
+fn read_uid_missing(target: &RecordingTarget, uid: Option<&str>) -> Option<String> {
+    let given = uid.is_some_and(|uid| !uid.trim().is_empty());
+    match target {
+        RecordingTarget::Selector { .. } if uid.is_some() => {
+            Some("a label selector names no one object to bind to".into())
+        }
+        RecordingTarget::Selector { .. } => None,
+        RecordingTarget::Workload { name, .. } | RecordingTarget::Pod { name } if !given => {
+            Some(format!("\"{name}\" was not read with its uid. Try again."))
+        }
+        _ => None,
+    }
+}
+
+/// The object a start was read on, if it says: its uid. An automatic start says none: it is
+/// bound to the object found under the name when it starts.
+pub(super) struct Expected {
+    pub uid: Option<String>,
+}
+
+impl Expected {
+    /// Whether pod `name`, read with `found` as its uid, is the one the start was read on. `pin`
+    /// binds the recording's feeds, events and usage to that uid from the start, or for an
+    /// automatic start to the uid found, so a pod that later takes the name is never recorded.
+    pub(super) fn pod(
+        &mut self,
+        name: &str,
+        found: Option<String>,
+        pin: &PodPin,
+    ) -> Result<(), String> {
+        match &self.uid {
+            Some(uid) if found.as_deref() != Some(uid.as_str()) => return Err(replaced(name)),
+            Some(_) => {}
+            None => self.uid.clone_from(&found),
+        }
+        if let Some(uid) = &self.uid {
+            let _ = pin.set(Some(uid.clone()));
+        }
+        Ok(())
+    }
+
+    /// Whether the workload `target` names is the one the start was read on. The recording
+    /// follows that workload's own selector, read from it now, rather than whatever takes the
+    /// name later. An automatic start is bound to the workload found now; if it cannot be read
+    /// the start goes on unbound, by name, as the log feed resolves it.
+    async fn workload(
+        &mut self,
+        client: Client,
+        target: &mut WorkloadTarget,
+    ) -> Result<(), String> {
+        let PodSet::Workload { kind, name } = &target.pods else {
+            return match self.uid {
+                Some(_) => Err("a label selector names no one object to bind to".into()),
+                None => Ok(()),
+            };
+        };
+        let (kind, name) = (*kind, name.clone());
+        let object = match workload_object(client, &target.namespace, kind, &name).await {
+            Ok(object) => object,
+            Err(error) if self.uid.is_some() => return Err(error),
+            Err(error) => {
+                tracing::debug!(%error, "an automatic recording's workload was not read");
+                return Ok(());
+            }
+        };
+        let found = object.pointer("/metadata/uid").and_then(|u| u.as_str());
+        match &self.uid {
+            Some(uid) if found != Some(uid.as_str()) => return Err(replaced(&name)),
+            Some(_) => {}
+            None => self.uid = found.map(str::to_owned),
+        }
+        target.pods = PodSet::of_workload(kind, &name, &object);
+        Ok(())
+    }
+
+    /// Whether running recording `id` may answer this start: only when both are bound to the
+    /// same object. One bound to an earlier object of the same name, or to none (it could not be
+    /// read when it started, so it follows whatever has the name), is refused.
+    pub(super) fn same_object(
+        &self,
+        shared: &RecordingsShared,
+        id: RecordingId,
+    ) -> Result<(), String> {
+        let bound = shared
+            .running()
+            .get(&id)
+            .and_then(|entry| entry.object.get().cloned().flatten());
+        match (&self.uid, bound) {
+            (Some(uid), Some(bound)) if bound == *uid => Ok(()),
+            (None, None) => Ok(()),
+            (_, Some(_)) => Err(
+                "an earlier object of that name is still recorded: stop that recording first"
+                    .into(),
+            ),
+            (_, None) => Err(
+                "a recording of that name not bound to one object is running: stop it first".into(),
+            ),
+        }
+    }
+}
+
+fn replaced(name: &str) -> String {
+    format!("\"{name}\" was deleted or replaced since it was read")
+}
+
+/// Workload `name` of `kind` in `namespace`, as read now.
+async fn workload_object(
+    client: Client,
+    namespace: &str,
+    kind: WorkloadKind,
+    name: &str,
+) -> Result<serde_json::Value, String> {
+    use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
+    use k8s_openapi::api::batch::v1::Job;
+    async fn get<K>(
+        client: Client,
+        namespace: &str,
+        name: &str,
+    ) -> Result<serde_json::Value, String>
+    where
+        K: kube::Resource<Scope = k8s_openapi::NamespaceResourceScope>
+            + Clone
+            + std::fmt::Debug
+            + serde::de::DeserializeOwned
+            + serde::Serialize,
+        K::DynamicType: Default,
+    {
+        let object = Api::<K>::namespaced(client, namespace)
+            .get(name)
+            .await
+            .map_err(|e| read_error(name, e))?;
+        serde_json::to_value(object).map_err(|e| format!("\"{name}\" can't be read: {e}"))
+    }
+    match kind {
+        WorkloadKind::Deployment => get::<Deployment>(client, namespace, name).await,
+        WorkloadKind::StatefulSet => get::<StatefulSet>(client, namespace, name).await,
+        WorkloadKind::DaemonSet => get::<DaemonSet>(client, namespace, name).await,
+        WorkloadKind::ReplicaSet => get::<ReplicaSet>(client, namespace, name).await,
+        WorkloadKind::Job => get::<Job>(client, namespace, name).await,
+    }
 }
 
 /// What a recording reads.
@@ -1013,6 +1216,8 @@ struct Opening {
     server: String,
     namespace: String,
     target: RecordingTarget,
+    /// What the recording is bound to ([`Entry::object`]).
+    object: PodPin,
 }
 
 /// The store and identity a recording was started with.
@@ -1067,7 +1272,7 @@ impl Opening {
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
-            let mut ending = match self.shared.claim(id, &self.server) {
+            let mut ending = match self.shared.claim(id, &self.server, &self.object) {
                 Claim::Running => return Ok(Started::Running(id)),
                 Claim::Ending(ending) => ending,
                 Claim::Full => {
@@ -1132,6 +1337,7 @@ pub(super) fn subject_of(
             let watched = Watched::Workload {
                 kind: kind.name().to_owned(),
                 name: name.clone(),
+                uid: None,
             };
             (subject.into(), watched)
         }

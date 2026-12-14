@@ -57,6 +57,7 @@ fn card(cluster: &str, problems: Vec<Problem>, settling: Vec<ProblemId>) -> Clus
     cluster_card::card(
         ClusterRead {
             definition: 7,
+            fingerprint: 7,
             cluster: cluster.into(),
             shown: cluster.into(),
             tag: None,
@@ -378,6 +379,7 @@ fn a_cluster_stays_covered_when_its_last_problem_clears() {
         cluster_card::card(
             ClusterRead {
                 definition: 0,
+                fingerprint: 0,
                 cluster: "east".into(),
                 shown: "east".into(),
                 tag: None,
@@ -646,10 +648,12 @@ fn grouping_a_long_problem_list_is_linear_and_built_once() {
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
 }
 
-// covers UP-110: a row grouping several pods under a Job or a bare ReplicaSet records that owner,
-// bound to the server its card was read from.
+// covers UP-110, #1200: a row grouping several pods under a Job or a bare ReplicaSet names that
+// owner by name only, so it offers no Record: a recording by name would follow whatever takes the
+// name next. A pod alone, whose uid the row says, records that pod, bound to the server, the
+// definition and the whole definition its card was read from, and to its uid.
 #[test]
-fn a_row_grouped_under_a_job_or_replica_set_records_the_owner() {
+fn only_an_object_the_row_read_with_its_uid_is_recorded() {
     let owned = |cluster: &str, pod: &str, group: &str, kind: &str, name: &str| Problem {
         owner: Some(ProblemOwner {
             group: group.into(),
@@ -658,6 +662,16 @@ fn a_row_grouped_under_a_job_or_replica_set_records_the_owner() {
         }),
         ..crash(cluster, pod, 100, None)
     };
+    let with_uid = |pod: &str, uid: Option<&str>| {
+        let mut problem = crash("jobs", pod, 100, None);
+        problem.id.subject = ProblemSubject::Container {
+            namespace: "demo".into(),
+            pod: pod.into(),
+            pod_uid: uid.map(Into::into),
+            container: "app".into(),
+        };
+        problem
+    };
     let jobs = card(
         "jobs",
         vec![
@@ -665,27 +679,30 @@ fn a_row_grouped_under_a_job_or_replica_set_records_the_owner() {
             owned("jobs", "nightly-b", "batch", "Job", "nightly"),
             owned("jobs", "rs-a", "apps", "ReplicaSet", "bare-rs"),
             owned("jobs", "rs-b", "apps", "ReplicaSet", "bare-rs"),
+            with_uid("solo", Some("uid-solo")),
+            with_uid("unknown", None),
         ],
         vec![],
     );
     let list = CrossClusterProblems::build([("jobs", Some(&jobs))], at(180));
 
-    let mut recorded: Vec<(&str, &str, &str)> = list
+    let recorded: Vec<&registry::RecordObject> = list
         .rows
         .iter()
         .filter_map(|row| row.record.as_ref())
-        .map(|r| {
-            assert_eq!(r.definition, 7, "the card's definition");
-            (r.kind.as_str(), r.name.as_str(), r.server.as_str())
-        })
         .collect();
-    recorded.sort_unstable();
     assert_eq!(
         recorded,
-        [
-            ("Job", "nightly", "https://jobs"),
-            ("ReplicaSet", "bare-rs", "https://jobs"),
-        ]
+        [&registry::RecordObject {
+            cluster: "jobs".into(),
+            server: "https://jobs".into(),
+            definition: 7,
+            fingerprint: 7,
+            kind: "Pod".into(),
+            namespace: "demo".into(),
+            name: "solo".into(),
+            uid: "uid-solo".into(),
+        }]
     );
 }
 
@@ -693,8 +710,27 @@ fn a_row_grouped_under_a_job_or_replica_set_records_the_owner() {
 // bound to the connection it was read on.
 #[test]
 fn a_card_of_an_unknown_definition_records_nothing() {
-    let mut west = card("west", vec![crash("west", "solo", 60, None)], vec![]);
-    west.definition = 0;
-    let list = CrossClusterProblems::build([("west", Some(&west))], at(180));
-    assert!(list.rows.iter().all(|row| row.record.is_none()));
+    let solo = || {
+        let mut problem = crash("west", "solo", 60, None);
+        problem.id.subject = ProblemSubject::Container {
+            namespace: "demo".into(),
+            pod: "solo".into(),
+            pod_uid: Some("uid-solo".into()),
+            container: "app".into(),
+        };
+        problem
+    };
+    let known = card("west", vec![solo()], vec![]);
+    let list = CrossClusterProblems::build([("west", Some(&known))], at(180));
+    assert!(list.rows.iter().all(|row| row.record.is_some()));
+    // Neither without the definition, nor without the whole definition's fingerprint.
+    for unknown in [
+        |card: &mut ClusterCard| card.definition = 0,
+        |card: &mut ClusterCard| card.fingerprint = 0,
+    ] {
+        let mut west = card("west", vec![solo()], vec![]);
+        unknown(&mut west);
+        let list = CrossClusterProblems::build([("west", Some(&west))], at(180));
+        assert!(list.rows.iter().all(|row| row.record.is_none()));
+    }
 }

@@ -1,7 +1,7 @@
 //! `recordings.sqlite`: what is recorded, under which budget, and for how long.
 // module-tests: store_tests.rs
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::ops::Range;
@@ -391,7 +391,7 @@ pub struct Store {
     /// The newest row of each [`EVICTABLE`] table when the running pass started: rows written
     /// since are never its to evict.
     evict_floor: Floor,
-    owners_dir: PathBuf,
+    pub(super) owners_dir: PathBuf,
     /// Last, so the database closes before the lock goes.
     owner: Owner,
 }
@@ -451,8 +451,18 @@ fn is_token(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Whether the writer with this token is still open. A gone writer's file is removed.
-fn owner_alive(owners_dir: &Path, token: &str) -> Result<bool, RecordingError> {
+/// What a look at a writer's lock file may do to it once its writer is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Probe {
+    /// Remove the file: what a writer does.
+    Tidy,
+    /// Leave it: a list only looks, and changes nothing another Flint keeps.
+    Look,
+}
+
+/// Whether the writer with this token is still open. With [`Probe::Tidy`], a gone writer's file
+/// is removed.
+fn owner_alive(owners_dir: &Path, token: &str, probe: Probe) -> Result<bool, RecordingError> {
     if !is_token(token) {
         return Ok(false);
     }
@@ -470,7 +480,9 @@ fn owner_alive(owners_dir: &Path, token: &str) -> Result<bool, RecordingError> {
     match file.try_lock() {
         Ok(()) => {
             // Removed while locked: no one else can take it for live meanwhile.
-            let _ = std::fs::remove_file(&path);
+            if probe == Probe::Tidy {
+                let _ = std::fs::remove_file(&path);
+            }
             Ok(false)
         }
         Err(TryLockError::WouldBlock) => Ok(true),
@@ -478,19 +490,45 @@ fn owner_alive(owners_dir: &Path, token: &str) -> Result<bool, RecordingError> {
     }
 }
 
-/// The tokens of writers still open. Removes the files of those gone, rows or not.
-fn live_owners(owners_dir: &Path) -> Result<std::collections::BTreeSet<String>, RecordingError> {
-    let mut live = std::collections::BTreeSet::new();
+/// The tokens of writers still open. With [`Probe::Tidy`], removes the files of those gone, rows
+/// or not.
+fn live_owners(owners_dir: &Path, probe: Probe) -> Result<BTreeSet<String>, RecordingError> {
+    let mut live = BTreeSet::new();
     for entry in std::fs::read_dir(owners_dir)? {
         let name = entry?.file_name();
         let Some(token) = name.to_str().and_then(|n| n.strip_suffix(".lock")) else {
             continue;
         };
-        if owner_alive(owners_dir, token)? {
+        if owner_alive(owners_dir, token, probe)? {
             live.insert(token.to_owned());
         }
     }
     Ok(live)
+}
+
+/// The recordings still open whose writer is gone: a Flint that crashed or was force-quit left
+/// them, and nothing records them any more. What opening a store ends, what Stop on one ends,
+/// and what a list shows as such. The rows are read first: a writer locks its file before it
+/// starts a recording, so an owner not live after these were read is gone for good.
+pub(super) fn abandoned(
+    conn: &Connection,
+    owners_dir: &Path,
+    probe: Probe,
+) -> Result<BTreeSet<i64>, RecordingError> {
+    let running: Vec<(i64, String)> = conn
+        .prepare_cached("SELECT id, owner FROM recordings WHERE ended_ms IS NULL")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    // A writer tidies gone writers' files even when no recording is open; a list need not look.
+    if running.is_empty() && probe == Probe::Look {
+        return Ok(BTreeSet::new());
+    }
+    let live = live_owners(owners_dir, probe)?;
+    Ok(running
+        .into_iter()
+        .filter(|(_, owner)| !live.contains(owner))
+        .map(|(id, _)| id)
+        .collect())
 }
 
 /// Makes the owners folder, owner-only. A link or anything else that is not a folder is refused.
@@ -512,6 +550,36 @@ fn prepare_owners_dir(dir: &Path) -> Result<PathBuf, RecordingError> {
         std::fs::set_permissions(&owners, std::fs::Permissions::from_mode(OWNER_ONLY_DIR))?;
     }
     Ok(owners)
+}
+
+/// Ends these recordings a gone writer left open, and closes their open gaps, at the last each
+/// stored (a row, or a pause's start or end), never before it started: nothing was recorded
+/// after, however much later this runs. They stay marked interrupted.
+fn end_interrupted(tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> Result<(), RecordingError> {
+    for id in ids {
+        let last: i64 = tx.query_row(
+            "SELECT MAX(r.started_ms, COALESCE((SELECT MAX(at_ms) FROM (
+                 SELECT at_ms FROM log_lines WHERE recording_id = ?1
+                 UNION ALL SELECT at_ms FROM events WHERE recording_id = ?1
+                 UNION ALL SELECT at_ms FROM metric_samples WHERE recording_id = ?1
+                 UNION ALL SELECT from_ms FROM gaps WHERE recording_id = ?1
+                 UNION ALL SELECT to_ms FROM gaps
+                     WHERE recording_id = ?1 AND to_ms IS NOT NULL)), r.started_ms))
+             FROM recordings r WHERE r.id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "UPDATE gaps SET to_ms = MAX(from_ms, ?2) WHERE recording_id = ?1 AND to_ms IS NULL",
+            params![id, last],
+        )?;
+        tx.execute(
+            "UPDATE recordings SET ended_ms = ?2, interrupted = 1
+             WHERE id = ?1 AND ended_ms IS NULL",
+            params![id, last],
+        )?;
+    }
+    Ok(())
 }
 
 /// Ends these recordings and closes their open gaps.
@@ -592,7 +660,7 @@ impl Store {
             owners_dir,
             owner,
         };
-        store.end_running(now_ms())?;
+        store.end_running()?;
         while store.used_bytes()? > store.file_budget {
             let before = store.used_bytes()?;
             store.make_room()?;
@@ -615,32 +683,22 @@ impl Store {
     /// that crashed or was force-quit left open can then be deleted. Another Flint's live ones
     /// go on.
     pub fn end_abandoned(&mut self) -> Result<(), RecordingError> {
-        self.end_running(now_ms())
+        self.end_running()
     }
 
-    /// Ends what a writer that is gone left running. Its streams are gone, and so is what was
-    /// known about them, so a stream must not continue the same recording mid-block. Recordings
-    /// of writers still open, in this process or another, go on.
-    fn end_running(&mut self, now_ms: i64) -> Result<(), RecordingError> {
-        // Rows first: a writer locks its file before it starts a recording, so an owner not live
-        // after these were read is gone for good.
-        let running: Vec<(i64, String)> = self
-            .conn
-            .prepare("SELECT id, owner FROM recordings WHERE ended_ms IS NULL")?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<_, _>>()?;
-        let live = live_owners(&self.owners_dir)?;
-        let gone: Vec<i64> = running
+    /// Ends what a writer that is gone left running ([`abandoned`]). Its streams are gone, and
+    /// so is what was known about them, so a stream must not continue the same recording
+    /// mid-block. Recordings of writers still open, in this process or another, go on.
+    fn end_running(&mut self) -> Result<(), RecordingError> {
+        let gone: Vec<i64> = abandoned(&self.conn, &self.owners_dir, Probe::Tidy)?
             .into_iter()
-            .filter(|(_, owner)| !live.contains(owner))
-            .map(|(id, _)| id)
             .collect();
         if gone.is_empty() {
             return Ok(());
         }
         self.ensure_wal_room()?;
         let tx = self.conn.transaction()?;
-        end_recordings(&tx, &gone, now_ms)?;
+        end_interrupted(&tx, &gone)?;
         tx.commit()?;
         Ok(())
     }
@@ -754,7 +812,7 @@ impl Store {
             let Some((other, owner)) = other else {
                 continue;
             };
-            if owner_alive(&self.owners_dir, &owner)? {
+            if owner_alive(&self.owners_dir, &owner, Probe::Tidy)? {
                 return Err(RecordingError::RecordedElsewhere);
             }
             let tx = self.conn.transaction()?;
@@ -780,6 +838,16 @@ impl Store {
         if changed == 0 {
             self.info(id)?;
         }
+        Ok(())
+    }
+
+    /// Ends a recording as interrupted: at the last it stored, as one a gone writer left open.
+    /// For a recording whose core went away without stopping it.
+    pub fn interrupt(&mut self, id: RecordingId) -> Result<(), RecordingError> {
+        self.ensure_wal_room()?;
+        let tx = self.conn.transaction()?;
+        end_interrupted(&tx, &[id.0])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -856,7 +924,7 @@ impl Store {
             )
             .optional()?;
         if let Some(owner) = running
-            && (owner == self.owner.token || owner_alive(&self.owners_dir, &owner)?)
+            && (owner == self.owner.token || owner_alive(&self.owners_dir, &owner, Probe::Tidy)?)
         {
             return Err(RecordingError::StillRecording);
         }
