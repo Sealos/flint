@@ -74,7 +74,7 @@ pub fn status_banner(status: &DashboardStatus, theme: &Theme) -> impl IntoElemen
     let line = match status {
         DashboardStatus::Checked => None,
         DashboardStatus::Starting => {
-            Some(("Checking this cluster…".to_owned(), theme.muted_foreground))
+            Some((super::CHECKING_CLUSTER.to_owned(), theme.muted_foreground))
         }
         DashboardStatus::Partial(text) => Some((text.clone(), theme.warning)),
         DashboardStatus::CannotBeChecked(text) => Some((text.clone(), theme.danger)),

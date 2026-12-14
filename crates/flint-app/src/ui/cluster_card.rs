@@ -199,7 +199,7 @@ impl CardState {
         match self {
             Self::Live => None,
             Self::Partial(why) | Self::Unavailable(why) | Self::Blocked(why) => Some(why.clone()),
-            Self::Waiting => Some(METRICS_WAITING.to_owned()),
+            Self::Waiting => Some(super::CHECKING_CLUSTER.to_owned()),
         }
     }
 }
@@ -305,6 +305,11 @@ impl ClusterCard {
 
     /// The card in one line, for accessibility and tests.
     pub fn description(&self) -> String {
+        if !self.state.counts()
+            && let Some(note) = self.note()
+        {
+            return format!("{}: {note}", self.shown);
+        }
         let counts: Vec<String> = self
             .tiles
             .iter()
@@ -506,8 +511,8 @@ pub(in crate::ui) fn count_link_label(label: &str, value: &str, opens_list: bool
 pub(in crate::ui) fn count_link(
     id: String,
     label: String,
-    value: String,
-    color: Hsla,
+    (value, color): (String, Hsla),
+    tile: Option<&ProblemTile>,
     action: Option<Box<dyn Action>>,
     focus: &FocusHandle,
     theme: &Theme,
@@ -538,6 +543,10 @@ pub(in crate::ui) fn count_link(
         None => div()
             .id(SharedString::from(id))
             .aria_label(accessible_name)
+            .when_some(tile, |el, tile| {
+                let text = tile.description();
+                el.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
+            })
             .px_1()
             .rounded_sm()
             .child(content)
@@ -626,13 +635,12 @@ pub(in crate::ui) fn render_card(
     let rows = card
         .tiles
         .iter()
-        .filter(|tile| !tile.hidden())
+        .filter(|tile| opens && !tile.hidden())
         .flat_map(|tile| {
             let name = category_name(tile.category);
             let links_kinds =
                 tile.category == ProblemCategory::ShortWorkloads && card.short_kinds.len() > 1;
-            let target = (opens
-                && tile.opens_list()
+            let target = (tile.opens_list()
                 && !links_kinds
                 && (tile.category != ProblemCategory::ShortWorkloads
                     || !card.short_kinds.is_empty()))
@@ -646,15 +654,15 @@ pub(in crate::ui) fn render_card(
                 count_link(
                     format!("set-card-{cluster}-{name}"),
                     tile.label.to_owned(),
-                    tile.value(),
-                    level_color(tile.level, theme),
+                    (tile.value(), level_color(tile.level, theme)),
+                    Some(tile),
                     target.and_then(|target| actions(cluster, target)),
                     focus,
                     theme,
                 )
                 .into_any_element(),
             ];
-            if links_kinds && opens {
+            if links_kinds {
                 rows.extend(card.short_kinds.iter().filter_map(|kind| {
                     let label = kind_entry(kind).map_or(*kind, |(_, label)| label);
                     let action = actions(
@@ -668,8 +676,8 @@ pub(in crate::ui) fn render_card(
                         count_link(
                             format!("set-card-{cluster}-{name}-{kind}"),
                             short_kind_label(label),
-                            String::new(),
-                            theme.foreground,
+                            (String::new(), theme.foreground),
+                            None,
                             Some(action),
                             focus,
                             theme,
@@ -702,7 +710,11 @@ pub(in crate::ui) fn render_card(
             .id(SharedString::from(format!("set-card-note-{cluster}")))
             .aria_label(note.clone())
             .text_xs()
-            .text_color(theme.warning)
+            .text_color(if card.state == CardState::Waiting {
+                theme.muted_foreground
+            } else {
+                theme.warning
+            })
             .when(home, |el| {
                 let full = note.clone();
                 el.line_height(rems(1.))

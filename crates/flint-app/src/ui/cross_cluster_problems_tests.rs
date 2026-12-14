@@ -184,6 +184,66 @@ fn caps_rows_shows_the_total_and_excludes_settling_problems() {
     }
 }
 
+#[test]
+fn home_explains_why_no_watched_cluster_has_problem_data() {
+    use crate::ui::home::Coverage;
+
+    let status = |coverage: Coverage| {
+        let clusters = ["west", "east", "north", "south"];
+        CrossClusterProblems::build(
+            clusters
+                .into_iter()
+                .take(coverage.watched)
+                .map(|name| (name, None)),
+            at(180),
+        )
+        .with_home_coverage(coverage)
+        .status()
+    };
+    assert_eq!(
+        status(Coverage {
+            watched: 2,
+            starting: 2,
+            ..Default::default()
+        }),
+        "No watched cluster has been read yet."
+    );
+    assert_eq!(
+        status(Coverage {
+            watched: 4,
+            sign_in: 2,
+            starting: 2,
+            ..Default::default()
+        }),
+        "2 clusters need sign-in, 2 are still starting."
+    );
+    assert_eq!(
+        status(Coverage {
+            watched: 2,
+            sign_in: 1,
+            unavailable: 1,
+            ..Default::default()
+        }),
+        "1 cluster needs sign-in, 1 cluster is unavailable."
+    );
+    assert_eq!(
+        status(Coverage {
+            watched: 2,
+            unavailable: 2,
+            ..Default::default()
+        }),
+        "2 clusters are unavailable."
+    );
+    assert_eq!(
+        status(Coverage {
+            watched: 2,
+            partial: 2,
+            ..Default::default()
+        }),
+        "2 clusters were only partly checked."
+    );
+}
+
 // covers UP-128
 #[gpui_kit::test]
 fn names_uncovered_clusters_and_qualifies_an_empty_list(cx: &mut TestAppContext) {
