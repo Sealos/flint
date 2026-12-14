@@ -252,6 +252,7 @@ impl Cluster {
             generation: self.generation,
             definition: shown.definition,
             endpoint: shown.endpoint,
+            fingerprint: self.fingerprint,
             write_epoch: shown.gate,
             confirmed: shown.confirmed,
             provisional,
@@ -1107,12 +1108,11 @@ impl ClusterManager {
             }
             Request::StartRecording {
                 cluster,
-                server,
-                definition,
+                read,
                 namespace,
                 target,
                 reply,
-            } => self.start_recording(cluster, (&server, definition), namespace, target, reply),
+            } => self.start_recording(cluster, read, namespace, target, reply),
             Request::StopRecording { id, reply } => self.stop_recording(id, reply),
             Request::StarRecording { id, starred, reply } => {
                 self.star_recording(id, starred, reply)

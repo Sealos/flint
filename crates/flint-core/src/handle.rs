@@ -543,10 +543,8 @@ pub(crate) enum Request {
     /// Start recording a target ([`crate::CoreHandle::start_recording`]).
     StartRecording {
         cluster: ClusterId,
-        /// The server the caller read `target` from: another server refuses the start.
-        server: String,
-        /// The definition the caller read `target` under, when it knows it.
-        definition: Option<u64>,
+        /// What the caller read `target` on: anything else refuses the start.
+        read: RecordingRead,
         namespace: String,
         target: crate::recordings::RecordingTarget,
         reply: oneshot::Sender<Result<crate::recordings::RecordingId, String>>,
@@ -717,6 +715,11 @@ pub struct ClusterSummary {
     /// The same for the endpoint: an edit that only adds or drops a trailing slash keeps it, as
     /// it keeps a log session running (a shell, which the write gate checks, ends).
     pub endpoint: u64,
+    /// The hash of the context's whole definition, the slot was built from: its cluster, user,
+    /// exec plugin and TLS settings ([`crate::cluster::context_fingerprint`]). Unlike
+    /// [`Self::definition`], another user or token on the same server changes it. `None` when
+    /// the definition could not be read whole.
+    pub fingerprint: Option<u64>,
     /// Moves when nothing confirmed or reviewed before may be written any more on this context:
     /// a disconnect, or a fallback showing another server. Never goes back.
     pub write_epoch: u64,
@@ -739,6 +742,18 @@ impl ClusterSummary {
             definition: self.definition,
             server: self.info.server.clone(),
         }
+    }
+
+    /// What a manual recording start of the object with `uid` (`None` for a label selector)
+    /// read on this cluster now is bound to; `None` without a server or a whole definition, on
+    /// which nothing is recorded.
+    pub fn recording_read(&self, uid: Option<String>) -> Option<RecordingRead> {
+        Some(RecordingRead {
+            server: self.info.server.clone()?,
+            definition: self.definition,
+            fingerprint: self.fingerprint?,
+            uid,
+        })
     }
 
     /// The slot and definition a view of this cluster shows now.
@@ -793,6 +808,22 @@ pub struct SlotBinding {
 pub struct ReadPin {
     pub definition: u64,
     pub server: Option<String>,
+}
+
+/// What a manual recording start was read on (ADR-0018): the context's exact server, its
+/// confirmed definition, the fingerprint of its whole definition ([`ClusterSummary::fingerprint`])
+/// and the uid of the workload or pod as read. The core refuses the start unless the context is
+/// still on all of them and the object still has that uid, and then records only that object: a
+/// context given another user, token, exec plugin or TLS setting on the same server and proxy,
+/// or a name another object took meanwhile, is not what was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingRead {
+    pub server: String,
+    pub definition: u64,
+    pub fingerprint: u64,
+    /// The uid of the workload or pod. `None` only for a label selector, which names no one
+    /// object; a workload or pod without one is refused.
+    pub uid: Option<String>,
 }
 
 /// Why a read pinned to a context's identity ([`ReadPin`]) was not answered.
@@ -2034,21 +2065,20 @@ impl CoreHandle {
     /// pods' events and its pods' usage, kept in `recordings.sqlite` until retention removes them.
     /// Recording reads only, through the cluster's existing connection, and is turned on for
     /// that exact connection. Answers with the recording, the running one if `target` is
-    /// recorded already. `server` (and `definition`, when given) is what the caller read
-    /// `target` from: a context that has moved since is refused, never recorded on its new server.
+    /// recorded already. `read` is what the caller read `target` on ([`RecordingRead`]): a
+    /// context that has moved or changed since, or an object replaced under the same name, is
+    /// refused, never recorded.
     pub fn start_recording(
         &self,
         cluster: &str,
-        server: &str,
-        definition: Option<u64>,
+        read: RecordingRead,
         namespace: &str,
         target: crate::recordings::RecordingTarget,
     ) -> impl Future<Output = Result<crate::recordings::RecordingId, String>> + Send + 'static {
         let (reply, answer) = oneshot::channel();
         let sent = self.requests.push(Request::StartRecording {
             cluster: cluster.to_owned(),
-            server: server.to_owned(),
-            definition,
+            read,
             namespace: namespace.to_owned(),
             target,
             reply,

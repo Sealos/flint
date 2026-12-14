@@ -38,7 +38,7 @@ impl Workspace {
             ws.recordings.as_ref().is_some_and(|view| {
                 view.read(cx)
                     .selected()
-                    .is_some_and(|summary| summary.ended_ms.is_some())
+                    .is_some_and(|summary| !summary.running())
             })
         }
         fn timeline(ws: &Workspace, cx: &App) -> bool {

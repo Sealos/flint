@@ -332,6 +332,7 @@ impl Workspace {
                         thresholds: model.settings.thresholds_for(cluster, server.as_deref()),
                         server: server.unwrap_or_default(),
                         definition: summary.definition,
+                        fingerprint: summary.fingerprint.unwrap_or(0),
                     },
                     status: *status,
                     latest_alert: alerts.and_then(|alerts| alerts.latest_alert(summary)),

@@ -42,17 +42,27 @@ pub fn clock(at_ms: i64, today: Timestamp, zone: &TimeZone) -> String {
     }
 }
 
-/// When a recording ran: "10:02:00 – 10:45:13", or "since 10:02:00" while it still records.
+/// When a recording ran: "10:02:00 – 10:45:13", "since 10:02:00" while it still records, or
+/// "from 10:02:00" when the Flint recording it stopped without ending it.
 pub fn time_range_text(summary: &RecordingSummary, today: Timestamp, zone: &TimeZone) -> String {
     let from = clock(summary.started_ms, today, zone);
     match summary.ended_ms {
         Some(ended) => format!("{from} – {}", clock(ended, today, zone)),
+        None if summary.abandoned => format!("from {from}"),
         None => format!("since {from}"),
     }
 }
 
-/// The state a row or header shows next to the time: still recording, paused, starred, or both.
+/// The state a row or header shows next to the time: still recording, paused, starred, or both;
+/// or interrupted, when the Flint recording it is gone.
 pub fn state_text(summary: &RecordingSummary) -> Option<&'static str> {
+    if summary.ended_ms.is_none() && summary.abandoned {
+        return Some(if summary.starred {
+            "Interrupted · Starred"
+        } else {
+            "Interrupted"
+        });
+    }
     match (summary.ended_ms, summary.paused, summary.starred) {
         (None, true, true) => Some("Paused · Starred"),
         (None, true, false) => Some("Paused"),
@@ -428,6 +438,7 @@ mod tests {
             paused: false,
             bytes: 0,
             server: None,
+            abandoned: false,
         }
     }
 
@@ -502,6 +513,14 @@ mod tests {
             ..paused
         };
         assert_eq!(state_text(&paused_starred), Some("Paused · Starred"));
+        // Left open by a Flint that is gone: not live, whatever its gap says.
+        let interrupted = RecordingSummary {
+            abandoned: true,
+            ..paused_starred
+        };
+        assert!(!interrupted.running());
+        assert_eq!(state_text(&interrupted), Some("Interrupted · Starred"));
+        assert_eq!(time_range_text(&interrupted, today, &zone), "from 00:01:00");
         assert_eq!(
             target_label(&RecordingTarget::Selector {
                 selector: "app=db".into()

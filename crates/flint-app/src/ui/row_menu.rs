@@ -60,7 +60,7 @@ use super::row_menu_cursor::{CursorEntry, MenuCursor};
 #[cfg(any(test, feature = "automation"))]
 use super::view_state::{MenuEntryState, SubmenuEntryState};
 use super::workspace::Workspace;
-use super::workspace::recording::{RecordButton, RecordedAt, recorded_kind};
+use super::workspace::recording::{RecordButton, RecordedAt, record_for, recorded_kind};
 
 /// The names of gpui-component's menu actions for the arrow keys (its action types are private).
 const SELECT_DOWN: &str = "ui::SelectDown";
@@ -488,6 +488,9 @@ struct OpenedOn {
     detail: Entity<DetailView>,
     object: ObjectRef,
     pin: Option<ReadPin>,
+    /// The fingerprint of the cluster's whole definition then, read with `pin`: Record is bound
+    /// to it, so a changed user or credential on the same server is not what was read.
+    fingerprint: Option<u64>,
 }
 
 impl OpenedOn {
@@ -495,10 +498,14 @@ impl OpenedOn {
         let detail = ws.detail_view()?;
         let object = detail.read(cx).object().clone();
         let pin = ws.row_pin(&object.cluster, cx);
+        let fingerprint = ws
+            .cluster_summary(&object.cluster, cx)
+            .and_then(|summary| summary.fingerprint);
         Some(OpenedOn {
             detail,
             object,
             pin,
+            fingerprint,
         })
     }
 
@@ -650,14 +657,12 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
         },
     });
     let record = recorded_kind(subject).map(|kind| {
-        let record = RecordObject {
-            cluster: object.cluster.clone(),
-            server: server.clone(),
-            definition,
-            kind: kind.to_owned(),
-            namespace: namespace.clone(),
-            name: object.name.clone(),
-        };
+        let record = record_for(
+            object,
+            kind,
+            pin.as_ref().and_then(|p| p.server.clone()),
+            pin.as_ref().map(|p| (p, opened.fingerprint)),
+        );
         let at = RecordedAt::new(&record);
         let state = at.as_ref().map(|at| ws.record_state(at));
         let stop = at

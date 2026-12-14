@@ -1485,14 +1485,20 @@ Deferred until cluster sets are scheduled (#199).
   across restarts, and it survives quitting and relaunching Flint. Record is on a Deployment's, StatefulSet's,
   DaemonSet's, Job's or Pod's row menu, its detail pane and Home's problem rows, and Record Selected Object is in
   the palette; once recorded, the row menu and the pane offer Stop Recording instead. A start is bound to the
-  row's cluster as it was read (a cluster set's row, to the server it was admitted on), and refused, by the app
-  and again by the core, once that cluster points elsewhere; Stop Recording on such a row stops nothing. A Home row
-  grouping several pods under a Job or ReplicaSet records that owner. It records through the cluster's existing
-  connection, reading only. "Recording Deployment web in demo" shows for a moment after it starts.
-- Tests: unit (store, retention, `manager/recordings_tests.rs` star, delete and a moved start,
-  `ui/recordings_tests.rs`, `cross_cluster_problems_tests.rs` grouped owners), ui (`row_actions_tests.rs` menus,
-  `workspace_sets_tests.rs` a moved set row), e2e (fake API server with pod churn and a repoint before the screen
-  hears; app `tests/app/recordings.rs`: the row menu, the detail pane, the palette and Home), cluster.
+  row's cluster as it was read (a cluster set's row, to the server it was admitted on): its server, its confirmed
+  definition and its whole definition, so another user, token, exec plugin or TLS setting on the same server and
+  proxy refuses it too; and to the object's uid, so a workload or pod deleted and created again under the same name
+  is not recorded, and a pod's recording follows only the pod it was read on. The app and again the core refuse a
+  start that no longer holds; Stop Recording on such a row stops nothing. A Home row is recorded only when it says
+  the object's uid: a lone pod or Job, or the workload a row is about, but not an owner several pods are grouped
+  under by name. It records through the cluster's existing connection, reading only. "Recording Deployment web in
+  demo" shows for a moment after it starts.
+- Tests: unit (store, retention, `manager/recordings_tests.rs` star, delete, a moved or changed start and a missing
+  or replaced uid, `ui/recordings_tests.rs`, `cross_cluster_problems_tests.rs` uids and fingerprints), ui
+  (`row_actions_tests.rs` menus, `workspace_sets_tests.rs` a moved set row and another user on the same server),
+  e2e (fake API server with pod churn, a repoint before the screen hears, another user on the same server and an
+  object replaced under its name; app `tests/app/recordings.rs`: the row menu, the detail pane, the palette and
+  Home), cluster.
 
 ### UP-111 Catch trouble I wasn't watching
 - **When** automatic recording is on for a cluster and a pod starts crash-looping.
@@ -1516,10 +1522,13 @@ Deferred until cluster sets are scheduled (#199).
   Flint's running recordings alone. Opening Recordings closes the cluster's list, detail and overview behind it
   (asking first about an unapplied edit or an unsaved set); it gives way once another view opens. The selected
   recording (the one open, or the one the keys are on) has Stop while it runs, Star or Unstar, and Delete, which asks
-  first (Enter cancels) and is refused while it runs. With no recording yet, the screen says how to record one and
-  offers Home's problems and the automatic recording settings.
-- Tests: unit (`recordings_model`, `recordings/read.rs`, `manager/recordings_tests.rs`), ui
-  (`ui/recordings_tests.rs`, leaks too), e2e (planned: open a seeded recording and click an event).
+  first (Enter cancels) and is refused while it runs. A recording a Flint that crashed or was force-quit left open
+  lists as Interrupted, not running, as soon as that Flint is gone, so Delete is offered at once; listing never
+  ends or changes it. With no recording yet, the screen says how to record one and offers Home's problems and the
+  automatic recording settings.
+- Tests: unit (`recordings_model`, `recordings/read.rs`, `recordings/store_tests.rs` gone writers,
+  `manager/recordings_tests.rs`), ui (`ui/recordings_tests.rs`, leaks too), e2e (`tests/recordings.rs`: a recording a
+  gone Flint left; planned: open a seeded recording and click an event).
 
 ### UP-113 Recordings stay within their limits
 - **When** recordings reach their age or size limits.

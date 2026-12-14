@@ -191,8 +191,8 @@ impl Row {
         let workload = ProblemWorkload::of(&row);
         let record = record_of(
             &row,
-            workload.as_ref().map(|(w, _)| w),
-            (&card.server, card.definition),
+            workload.as_ref().map(|(w, uid)| (w, uid.as_deref())),
+            (&card.server, card.definition, card.fingerprint),
         );
         let scope = OpenScope {
             cluster: row.cluster,
@@ -262,14 +262,16 @@ impl Row {
 
 /// Record for what `row` is about: the workload it names; else, for a row grouping several
 /// problems under a Job or ReplicaSet, that owner; else a pod or Job it is about alone. Bound to
-/// `server` and `definition`, what the row's card was read from: a card read before its
-/// definition was known (0) records nothing.
+/// `server`, `definition` and `fingerprint`, what the row's card was read from, and to the uid
+/// the row read the object with: a card read before its definition was known (0), or an object
+/// whose uid the row does not say (an owner seen only by name), records nothing, since a
+/// recording by name would follow whatever takes the name next.
 fn record_of(
     row: &problem_list::ProblemRow,
-    workload: Option<&ProblemWorkload>,
-    (server, definition): (&str, u64),
+    workload: Option<(&ProblemWorkload, Option<&str>)>,
+    (server, definition, fingerprint): (&str, u64, u64),
 ) -> Option<RecordObject> {
-    if definition == 0 {
+    if definition == 0 || fingerprint == 0 {
         return None;
     }
     let (_, shown, namespace, name) = subject_parts(&row.subject);
@@ -278,22 +280,35 @@ fn record_of(
         .as_ref()
         .filter(|_| row.count > 1)
         .and_then(|owner| Some((recorded_owner_kind(&owner.group, &owner.kind)?, &owner.name)));
-    let (kind, namespace, name) = match (workload, grouped_under) {
-        (Some(w), _) => (w.kind_name(), w.namespace.as_str(), w.name.as_str()),
-        (None, Some((kind, owner))) => (kind, namespace, owner.as_str()),
+    let (kind, namespace, name, uid) = match (workload, grouped_under) {
+        (Some((w, uid)), _) => (w.kind_name(), w.namespace.as_str(), w.name.as_str(), uid),
+        // The owner is known by name only.
+        (None, Some(_)) => return None,
         (None, None) if row.count <= 1 && matches!(shown, "Pod" | "Job") => {
-            (shown, namespace, name)
+            (shown, namespace, name, subject_uid(&row.subject))
         }
         (None, None) => return None,
     };
+    let uid = uid.filter(|uid| !uid.is_empty())?;
     (!server.is_empty() && !namespace.is_empty() && !name.is_empty()).then(|| RecordObject {
         cluster: row.cluster.clone(),
         server: server.to_owned(),
         definition,
+        fingerprint,
         kind: kind.to_owned(),
         namespace: namespace.to_owned(),
         name: name.to_owned(),
+        uid: uid.to_owned(),
     })
+}
+
+/// The uid of the pod or Job `subject` is about, when it says.
+fn subject_uid(subject: &ProblemSubject) -> Option<&str> {
+    match subject {
+        ProblemSubject::Container { pod_uid, .. } => pod_uid.as_deref(),
+        ProblemSubject::Pod { uid, .. } | ProblemSubject::Job { uid, .. } => uid.as_deref(),
+        _ => None,
+    }
 }
 
 /// [`CrossClusterProblems::workload_groups`] of `rows`, in one pass: each workload and each of

@@ -564,6 +564,68 @@ async fn a_rows_record_stays_pinned_and_is_refused_once_repointed(cx: &mut TestA
     assert_eq!(replacement.load(Ordering::SeqCst), 0, "the replacement");
 }
 
+// covers UP-110, #1200: Record read on a row is bound to the whole definition and the object's
+// uid: once the context is given another user on the same server (its confirmed definition
+// unchanged), it is refused; and one that does not know the uid is refused too.
+#[gpui_kit::test]
+async fn a_rows_record_is_refused_after_another_user_on_the_same_server(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    let detail = t.detail(cx).expect("the row's detail");
+    let (record, checked) = t.workspace.update(cx, |ws, cx| {
+        ws.detail = Some(detail.clone());
+        let record = ws.selected_record(cx).expect("a workload's Record");
+        let checked = ws.check_record(&record, cx).map(drop);
+        (record, checked)
+    });
+    assert!(
+        checked.is_ok(),
+        "{:?}",
+        checked.map_err(|e| crate::ui::detail::reason(&e))
+    );
+    assert_ne!(record.fingerprint, 0, "bound to the whole definition");
+    assert!(!record.uid.is_empty(), "bound to the object's uid");
+    let no_uid = crate::ui::registry::RecordObject {
+        uid: String::new(),
+        ..record.clone()
+    };
+    let why = t.workspace.read_with(cx, |ws, cx| {
+        crate::ui::detail::reason(&ws.check_record(&no_uid, cx).expect_err("refused"))
+    });
+    assert!(why.contains("uid"), "{why}");
+
+    let contexts = [
+        ("kind-alpha", &*row.alpha_url),
+        ("kind-beta", &*row.beta_url),
+    ];
+    let other_user = kubeconfig_yaml(&contexts).replace("token: t", "token: other");
+    std::fs::write(dir.path().join("kubeconfig"), other_user).unwrap();
+    let core = t.workspace.read_with(cx, |ws, cx| ws.core(cx).clone());
+    core.reload_kubeconfig().await.unwrap();
+    let model = t.model.clone();
+    let before = record.fingerprint;
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model
+            .read(cx)
+            .clusters
+            .iter()
+            .any(|c| c.info.name == "kind-beta" && c.fingerprint.is_some_and(|f| f != before))
+    })
+    .await;
+    let (definition, why) = t.workspace.read_with(cx, |ws, cx| {
+        let summary = ws.cluster_summary("kind-beta", cx).expect("kind-beta");
+        let refused = ws.check_record(&record, cx).expect_err("refused");
+        (summary.definition, crate::ui::detail::reason(&refused))
+    });
+    assert_eq!(
+        definition, record.definition,
+        "the same confirmed definition"
+    );
+    assert!(why.contains("has changed"), "{why}");
+    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 0, "reads only");
+}
+
 // A Scale dialog left open while the context goes away and comes back on the same URL with
 // another user: confirming reaches no server, and the core refuses the row's handle.
 #[gpui_kit::test]
@@ -1003,6 +1065,7 @@ fn a_member_is_refused_unless_it_is_the_pinned_confirmed_cluster() {
         generation: 1,
         definition: 1,
         endpoint: 1,
+        fingerprint: Some(1),
         write_epoch: 0,
         confirmed,
         provisional: !confirmed,
@@ -3719,6 +3782,7 @@ fn home_card(cluster: &str, server: &str) -> crate::ui::home::HomeCard {
             last_read: None,
             read: crate::ui::dashboard::cluster_card::ClusterRead {
                 definition: 0,
+                fingerprint: 0,
                 cluster: cluster.into(),
                 shown: cluster.into(),
                 tag: None,

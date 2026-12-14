@@ -228,6 +228,8 @@ pub struct ClusterRead {
     pub server: String,
     /// The definition of its context on `server` as read, 0 when unknown.
     pub definition: u64,
+    /// The fingerprint of its context's whole definition as read, 0 when unknown.
+    pub fingerprint: u64,
     pub thresholds: Thresholds,
 }
 
@@ -256,6 +258,8 @@ pub struct ClusterCard {
     pub server: String,
     /// The definition of its context on `server` as read, 0 when unknown.
     pub definition: u64,
+    /// The fingerprint of its context's whole definition as read, 0 when unknown.
+    pub fingerprint: u64,
 }
 
 impl ClusterCard {
@@ -460,6 +464,7 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
             }),
         server: member.server,
         definition: member.definition,
+        fingerprint: member.fingerprint,
         cluster: member.cluster,
         shown: member.shown,
         tag: member.tag,

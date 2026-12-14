@@ -194,35 +194,112 @@ async fn starting_a_blank_selector_is_refused() {
     let target = RecordingTarget::Selector {
         selector: "".into(),
     };
-    let server = manager.cluster("dev").unwrap().info.server.clone().unwrap();
-    manager.start_recording("dev".into(), (&server, None), "demo".into(), target, reply);
+    let read = read_now(&manager, None);
+    manager.start_recording("dev".into(), read, "demo".into(), target, reply);
 
     assert!(answer.await.unwrap().is_err());
     assert!(!config.path().join("recordings.sqlite").exists());
 }
 
-// A start for a server or definition the context no longer has is refused and records nothing:
-// the caller read its target from another cluster.
+/// What a start read on `dev` now is bound to, for the object with `uid`.
+fn read_now(manager: &ClusterManager, uid: Option<&str>) -> crate::handle::RecordingRead {
+    let slot = manager.cluster("dev").unwrap();
+    let server = slot.info.server.clone().unwrap();
+    crate::handle::RecordingRead {
+        definition: manager.contexts.shown("dev", Some(&server)).definition,
+        server,
+        fingerprint: slot.fingerprint.expect("a whole definition"),
+        uid: uid.map(str::to_owned),
+    }
+}
+
+// A start for a server, a definition or a whole definition the context no longer has is refused
+// and records nothing: the caller read its target from another cluster, or under another user,
+// token, exec plugin or TLS setting on the same server.
 #[tokio::test]
 async fn a_start_for_another_server_or_definition_is_refused() {
     let plugin = token_plugin();
     let config = tempfile::tempdir().unwrap();
     let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
     select_and_land(&mut manager, "dev").await;
-    let server = manager.cluster("dev").unwrap().info.server.clone().unwrap();
-    let definition = manager.contexts.shown("dev", Some(&server)).definition;
+    let now = read_now(&manager, Some("uid-p"));
     let pod = || RecordingTarget::Pod { name: "p".into() };
 
-    for read in [
-        ("https://elsewhere.invalid", None),
-        (server.as_str(), Some(definition.wrapping_add(1))),
-    ] {
+    let reads = [
+        crate::handle::RecordingRead {
+            server: "https://elsewhere.invalid".into(),
+            ..now.clone()
+        },
+        crate::handle::RecordingRead {
+            definition: now.definition.wrapping_add(1),
+            ..now.clone()
+        },
+        crate::handle::RecordingRead {
+            fingerprint: now.fingerprint.wrapping_add(1),
+            ..now.clone()
+        },
+    ];
+    for read in reads {
         let (reply, answer) = tokio::sync::oneshot::channel();
         manager.start_recording("dev".into(), read, "demo".into(), pod(), reply);
         let refused = answer.await.unwrap().unwrap_err();
         assert!(refused.contains("changed"), "{refused}");
     }
     assert!(!config.path().join("recordings.sqlite").exists());
+}
+
+// A manual start of a workload or pod without the uid it was read with is refused, as is one of
+// a selector with one: a recording by name alone would follow whatever takes the name next.
+#[tokio::test]
+async fn a_start_without_the_objects_uid_is_refused() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    select_and_land(&mut manager, "dev").await;
+    let starts = [
+        (RecordingTarget::Pod { name: "p".into() }, None),
+        (RecordingTarget::Pod { name: "p".into() }, Some(" ")),
+        (
+            RecordingTarget::Workload {
+                kind: "Deployment".into(),
+                name: "web".into(),
+            },
+            None,
+        ),
+        (
+            RecordingTarget::Selector {
+                selector: "app=web".into(),
+            },
+            Some("uid-web"),
+        ),
+    ];
+    for (target, uid) in starts {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let read = read_now(&manager, uid);
+        manager.start_recording("dev".into(), read, "demo".into(), target, reply);
+        assert!(answer.await.unwrap().is_err());
+    }
+    assert!(!config.path().join("recordings.sqlite").exists());
+}
+
+// A pod read with one uid and found with another was replaced under its name: not recorded. The
+// uid it was read with binds the recording's feeds, events and usage from the start.
+#[test]
+fn a_pod_is_bound_to_the_uid_it_was_read_with() {
+    let expected = recordings::Expected {
+        uid: Some("uid-a".into()),
+    };
+    let pin = crate::logs::PodPin::default();
+    assert!(expected.pod("p", Some("uid-b".into()), &pin).is_err());
+    assert!(expected.pod("p", None, &pin).is_err());
+    assert_eq!(pin.get(), None, "nothing is bound to a replacement");
+    assert!(expected.pod("p", Some("uid-a".into()), &pin).is_ok());
+    assert_eq!(pin.get(), Some(&Some("uid-a".to_owned())));
+    // Automatic recording follows by name: the first uid found binds it later.
+    let by_name = recordings::Expected { uid: None };
+    let later = crate::logs::PodPin::default();
+    assert!(by_name.pod("p", Some("uid-b".into()), &later).is_ok());
+    assert_eq!(later.get(), None);
 }
 
 async fn recorded_earlier(dir: &std::path::Path) -> crate::recordings::RecordingId {

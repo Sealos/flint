@@ -1,14 +1,14 @@
 //! Reading a recording back: its rows in time order, as a timeline or an export takes them.
 // module-tests: store_tests.rs
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, params};
 
 use super::schema;
 use super::store::{
-    DATABASE_FILE, EventKind, GapReason, RecordingError, RecordingId, RecordingTarget, SampleRow,
-    Store,
+    DATABASE_FILE, EventKind, GapReason, OWNERS_DIR, Probe, RecordingError, RecordingId,
+    RecordingTarget, SampleRow, Store, abandoned,
 };
 
 /// A stored log line. Its text is stored redacted, or is a gap marker.
@@ -76,12 +76,23 @@ pub struct RecordingSummary {
     /// While it runs in this app, the server its capture reads from. Never stored: a recording
     /// listed from the file alone, or one that has ended, has none.
     pub server: Option<String>,
+    /// Still open in the file, but the Flint that recorded it is gone (it crashed or was
+    /// force-quit): nothing records it any more, and it may be deleted. False whenever that
+    /// can't be told, as on a store an older build wrote.
+    pub abandoned: bool,
+}
+
+impl RecordingSummary {
+    /// Whether it records now: still open, and its Flint still running.
+    pub fn running(&self) -> bool {
+        self.ended_ms.is_none() && !self.abandoned
+    }
 }
 
 impl Store {
     /// Every recording, newest first, at most [`MAX_LISTED`]. Reads only.
     pub fn recordings(&self) -> Result<Vec<RecordingSummary>, RecordingError> {
-        recordings(&self.conn)
+        recordings(&self.conn, Some(&self.owners_dir))
     }
 
     /// At most `limit` rows (and never more than [`MAX_READ_ROWS`]) of each kind of `id`, from
@@ -98,7 +109,7 @@ impl Store {
 
     /// Answers a [`Query`]. Reads only.
     pub fn query(&self, query: Query) -> Result<Answer, RecordingError> {
-        answer(&self.conn, query)
+        answer(&self.conn, query, Some(&self.owners_dir))
     }
 }
 
@@ -106,6 +117,9 @@ impl Store {
 /// never writes, so it never ends or changes what another process records.
 pub struct Reader {
     conn: Connection,
+    /// The writers' lock files, when the store names its recordings' writers: a list tells
+    /// which a gone Flint left open, looking only.
+    owners: Option<PathBuf>,
 }
 
 impl Reader {
@@ -136,14 +150,17 @@ impl Reader {
             0 => Ok(None),
             // An older version reads the same: later steps add only what writers keep, and the
             // first writer to open it brings it up to date.
-            v if (1..=schema::VERSION).contains(&v) => Ok(Some(Reader { conn })),
+            v if (1..=schema::VERSION).contains(&v) => Ok(Some(Reader {
+                conn,
+                owners: (v >= schema::OWNERS_VERSION).then(|| dir.join(OWNERS_DIR)),
+            })),
             v => Err(RecordingError::UnknownSchema(v)),
         }
     }
 
     /// Answers a [`Query`].
     pub fn query(&self, query: Query) -> Result<Answer, RecordingError> {
-        answer(&self.conn, query)
+        answer(&self.conn, query, self.owners.as_deref())
     }
 }
 
@@ -212,9 +229,15 @@ pub const MAX_USAGE_SLOTS: usize = 10_000;
 
 const READ_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn answer(conn: &Connection, query: Query) -> Result<Answer, RecordingError> {
+/// `owners` is the writers' lock files, to tell which open recordings a gone Flint left; `None`
+/// where they can't be told.
+fn answer(
+    conn: &Connection,
+    query: Query,
+    owners: Option<&Path>,
+) -> Result<Answer, RecordingError> {
     Ok(match query {
-        Query::List => Answer::List(recordings(conn)?),
+        Query::List => Answer::List(recordings(conn, owners)?),
         Query::Contents {
             id,
             from_ms,
@@ -328,8 +351,11 @@ fn bounds(conn: &Connection, id: RecordingId) -> Result<Option<(i64, i64)>, Reco
 }
 
 /// Every recording, newest first, at most [`MAX_LISTED`]. Reads only.
-fn recordings(conn: &Connection) -> Result<Vec<RecordingSummary>, RecordingError> {
-    let listed = conn
+fn recordings(
+    conn: &Connection,
+    owners: Option<&Path>,
+) -> Result<Vec<RecordingSummary>, RecordingError> {
+    let mut listed: Vec<RecordingSummary> = conn
         .prepare_cached(
             "SELECT r.id, c.context, r.namespace, r.target_kind, r.workload_kind, r.target,
                     r.started_ms, r.ended_ms, r.starred, r.bytes,
@@ -362,9 +388,24 @@ fn recordings(conn: &Connection) -> Result<Vec<RecordingSummary>, RecordingError
                 bytes: row.get::<_, i64>(9)?.max(0) as u64,
                 paused: row.get(10)?,
                 server: None,
+                abandoned: false,
             })
         })?
         .collect::<Result<_, _>>()?;
+    // Looking only: a list never removes a gone writer's file. One that can't be read leaves
+    // every recording as it is listed, never deletable.
+    let abandoned = match owners {
+        Some(owners) if listed.iter().any(|s| s.ended_ms.is_none()) => {
+            abandoned(conn, owners, Probe::Look).unwrap_or_else(|error| {
+                tracing::debug!(%error, "which recordings a gone Flint left could not be told");
+                Default::default()
+            })
+        }
+        _ => Default::default(),
+    };
+    for summary in &mut listed {
+        summary.abandoned = summary.ended_ms.is_none() && abandoned.contains(&summary.id.0);
+    }
     Ok(listed)
 }
 

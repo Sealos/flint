@@ -224,7 +224,7 @@ impl RecordingsView {
             return;
         };
         let id = selected.id;
-        if selected.ended_ms.is_none() {
+        if selected.running() {
             self.failed = Some("Stop the recording before deleting it.".into());
             cx.notify();
             return;
@@ -295,7 +295,7 @@ impl RecordingsView {
                 context: r.context.clone(),
                 namespace: r.namespace.clone(),
                 target: target_label(&r.target),
-                running: r.ended_ms.is_none(),
+                running: r.running(),
                 starred: r.starred,
             })
             .collect()
@@ -499,7 +499,7 @@ impl RecordingsView {
         let Some(opened) = &mut self.opened else {
             return;
         };
-        if opened.summary.ended_ms.is_some() {
+        if !opened.summary.running() {
             return;
         }
         let id = opened.summary.id;
@@ -512,7 +512,7 @@ impl RecordingsView {
                         let running = view
                             .opened
                             .as_ref()
-                            .is_some_and(|o| o.summary.id == id && o.summary.ended_ms.is_none());
+                            .is_some_and(|o| o.summary.id == id && o.summary.running());
                         if running {
                             view.refresh(cx);
                         }
@@ -535,7 +535,7 @@ impl RecordingsView {
         let ask = StretchAsk {
             id: opened.summary.id,
             run: TimeAxis::of(&opened.summary, Timestamp::now().as_millisecond()),
-            live: opened.summary.ended_ms.is_none(),
+            live: opened.summary.running(),
             span: opened.span,
             view: opened.view,
             moment: opened.moment,
@@ -578,7 +578,7 @@ impl RecordingsView {
                     let lines = stretch.lines;
                     // A live recording opens on its newest lines, and keeps up with them while
                     // the logs are at their end: not once scrolled up, or moved to a moment.
-                    let follows = opened.summary.ended_ms.is_none()
+                    let follows = opened.summary.running()
                         && opened.moment.is_none()
                         && (first || opened.logs_at_end());
                     let last = lines.lines.len().checked_sub(1);
@@ -1151,7 +1151,7 @@ impl RecordingsView {
         let Some(selected) = self.selected() else {
             return Vec::new();
         };
-        let running = selected.ended_ms.is_none();
+        let running = selected.running();
         let mut buttons = Vec::new();
         if running {
             buttons.push(

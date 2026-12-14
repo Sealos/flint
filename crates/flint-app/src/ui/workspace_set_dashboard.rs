@@ -275,6 +275,9 @@ impl Workspace {
         let admitted = run.members.iter().map(|member| {
             let cluster = member.context();
             let blocked = self.set_row_refusal(cluster, cx);
+            let on_admitted = self.cluster_summary(cluster, cx).filter(|c| {
+                c.info.server.as_deref() == Some(member.server()) && member.same_endpoint(c)
+            });
             MemberRead {
                 cluster: cluster.to_owned(),
                 shown: names.exact(cluster),
@@ -283,12 +286,8 @@ impl Workspace {
                 blocked,
                 server: member.server().to_owned(),
                 // Known only while the context is still on the member's server and endpoint.
-                definition: self
-                    .cluster_summary(cluster, cx)
-                    .filter(|c| {
-                        c.info.server.as_deref() == Some(member.server()) && member.same_endpoint(c)
-                    })
-                    .map_or(0, |c| c.definition),
+                definition: on_admitted.map_or(0, |c| c.definition),
+                fingerprint: on_admitted.and_then(|c| c.fingerprint).unwrap_or(0),
                 thresholds: model
                     .settings
                     .thresholds_for(cluster, Some(member.server())),
@@ -302,6 +301,7 @@ impl Workspace {
             telemetry: None,
             server: String::new(),
             definition: 0,
+            fingerprint: 0,
             thresholds: model.settings.thresholds_for(&member.context, None),
         });
         admitted.chain(left_out).collect()

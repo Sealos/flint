@@ -4,6 +4,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
+use flint_core::handle::{Command, Event, RecordingRead};
 use flint_core::recordings::{Contents, EventKind, RecordingId, RecordingTarget};
 use flint_e2e::fake_api::{CONTEXT, ContainerLog, FakeApiServer, FakePod, MetricsTarget};
 
@@ -20,6 +21,37 @@ fn web() -> RecordingTarget {
         kind: "Deployment".into(),
         name: "web".into(),
     }
+}
+
+/// What a start read on the core's context now is bound to, for the object with `uid`: its
+/// server, definition and whole definition, as the cluster list shows them.
+async fn read_on(core: &Core, uid: Option<String>) -> RecordingRead {
+    let events = core.handle.events();
+    core.handle.send(Command::ReloadKubeconfig);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::ClustersChanged(snapshot) = events.recv().await.expect("core running")
+                && let Some(cluster) = snapshot.clusters.iter().find(|c| c.info.name == CONTEXT)
+            {
+                return cluster
+                    .recording_read(uid)
+                    .expect("a server and a whole definition");
+            }
+        }
+    })
+    .await
+    .expect("the clusters in time")
+}
+
+/// The uid of `name` in `demo`, of the resource `plural`, as the server holds it now.
+fn uid_of(server: &FakeApiServer, plural: &str, name: &str) -> Option<String> {
+    let object = server.object(&server.gvr(plural), Some("demo"), name)?;
+    object["metadata"]["uid"].as_str().map(str::to_owned)
+}
+
+/// What a start of Deployment `web`, read now, is bound to.
+async fn web_read(core: &Core, server: &FakeApiServer) -> RecordingRead {
+    read_on(core, uid_of(server, "deployments", "web")).await
 }
 
 fn event(uid: &str, kind: &str, name: &str, reason: &str) -> serde_json::Value {
@@ -103,7 +135,7 @@ async fn a_recording_keeps_a_workloads_logs_events_and_usage() {
 
     let id = core
         .handle
-        .start_recording(CONTEXT, &server.url(), None, "demo", web())
+        .start_recording(CONTEXT, web_read(&core, &server).await, "demo", web())
         .await
         .expect("recording starts");
     server.wait_for_log_streams(2, WAIT).await.unwrap();
@@ -157,7 +189,7 @@ async fn a_recording_keeps_a_workloads_logs_events_and_usage() {
     // Recording the same workload again is the same recording.
     let again = core
         .handle
-        .start_recording(CONTEXT, &server.url(), None, "demo", web())
+        .start_recording(CONTEXT, web_read(&core, &server).await, "demo", web())
         .await;
     assert_eq!(again, Ok(id));
 
@@ -181,9 +213,10 @@ async fn an_unknown_workload_kind_is_not_recorded() {
         name: "nightly".into(),
     };
 
+    let read = read_on(&core, Some("cronjobs-nightly".into())).await;
     let refused = core
         .handle
-        .start_recording(CONTEXT, &server.url(), None, "demo", target)
+        .start_recording(CONTEXT, read, "demo", target)
         .await;
 
     assert!(refused.is_err());
@@ -201,9 +234,10 @@ async fn a_recording_of_a_pod_keeps_every_container() {
         name: "multi".into(),
     };
 
+    let read = read_on(&core, uid_of(&server, "pods", "multi")).await;
     let id = core
         .handle
-        .start_recording(CONTEXT, &server.url(), None, "demo", target)
+        .start_recording(CONTEXT, read, "demo", target)
         .await
         .expect("recording starts");
     server.wait_for_log_streams(2, WAIT).await.unwrap();
@@ -237,7 +271,7 @@ async fn a_blank_selector_is_not_recorded() {
 
     let refused = core
         .handle
-        .start_recording(CONTEXT, &server.url(), None, "demo", target)
+        .start_recording(CONTEXT, read_on(&core, None).await, "demo", target)
         .await;
 
     assert!(refused.is_err());
@@ -252,6 +286,7 @@ async fn a_start_read_before_a_repoint_is_refused() {
     let first = FakeApiServer::start().await.unwrap();
     let second = FakeApiServer::start().await.unwrap();
     let core = Core::start_with(&first, Some("demo"), Default::default()).await;
+    let read = web_read(&core, &first).await;
 
     second
         .write_kubeconfig(&core.dir.path().join("kubeconfig"), Some("demo"))
@@ -259,7 +294,7 @@ async fn a_start_read_before_a_repoint_is_refused() {
     core.handle.reload_kubeconfig().await.unwrap();
     let refused = core
         .handle
-        .start_recording(CONTEXT, &first.url(), None, "demo", web())
+        .start_recording(CONTEXT, read, "demo", web())
         .await;
 
     let why = refused.expect_err("a start read on the old server is refused");
@@ -268,4 +303,155 @@ async fn a_start_read_before_a_repoint_is_refused() {
     assert_eq!(second.open_log_streams(), 0);
     let file = core.dir.path().join("config").join("recordings.sqlite");
     assert!(!file.exists(), "nothing is created for a refused recording");
+}
+
+// covers UP-110, #1200: a Record read before the context was given another user on the same
+// server and proxy is refused, though its server and confirmed definition did not move: it was
+// read on another connection. Nothing is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_read_before_another_user_on_the_same_server_is_refused() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&server, Some("demo"), Default::default()).await;
+    let read = web_read(&core, &server).await;
+
+    let mut config = server.kubeconfig(Some("demo"));
+    for user in &mut config.auth_infos {
+        let auth = user.auth_info.get_or_insert_with(Default::default);
+        auth.token = Some("another-user".to_owned().into());
+    }
+    flint_e2e::fake_api::kubeconfig::write(&core.dir.path().join("kubeconfig"), &config).unwrap();
+    core.handle.reload_kubeconfig().await.unwrap();
+    let now = web_read(&core, &server).await;
+    assert_eq!(
+        (now.server.as_str(), now.definition),
+        (read.server.as_str(), read.definition),
+        "the same server and confirmed definition"
+    );
+    assert_ne!(
+        now.fingerprint, read.fingerprint,
+        "another whole definition"
+    );
+
+    let refused = core
+        .handle
+        .start_recording(CONTEXT, read, "demo", web())
+        .await;
+
+    let why = refused.expect_err("a start read under the old user is refused");
+    assert!(why.contains("changed"), "{why}");
+    assert_eq!(server.open_log_streams(), 0);
+    let file = core.dir.path().join("config").join("recordings.sqlite");
+    assert!(!file.exists(), "nothing is created for a refused recording");
+}
+
+// covers UP-110, #1200: a Record read on a workload or pod that another object of the same name
+// replaced before the start is refused: the uid it was read with is not the one there now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_on_an_object_replaced_under_its_name_is_refused() {
+    let server = FakeApiServer::start().await.unwrap();
+    server.add_pod(FakePod::new("demo", "single", &["app"]));
+    let core = Core::start_with(&server, Some("demo"), Default::default()).await;
+
+    for (plural, target) in [
+        ("deployments", web()),
+        (
+            "pods",
+            RecordingTarget::Pod {
+                name: "single".into(),
+            },
+        ),
+    ] {
+        let name = match &target {
+            RecordingTarget::Workload { name, .. } | RecordingTarget::Pod { name } => name.clone(),
+            RecordingTarget::Selector { .. } => unreachable!(),
+        };
+        let read = read_on(&core, uid_of(&server, plural, &name)).await;
+        // Deleted and created again under the same name: another uid.
+        let gvr = server.gvr(plural);
+        let mut object = server
+            .object(&gvr, Some("demo"), &name)
+            .expect("the object");
+        object["metadata"]["uid"] = serde_json::json!(format!("{name}-replacement"));
+        server.set_object(&gvr, object);
+
+        let refused = core
+            .handle
+            .start_recording(CONTEXT, read, "demo", target)
+            .await;
+
+        let why = refused.expect_err("the replacement is not recorded");
+        assert!(why.contains("replaced"), "{why}");
+    }
+    assert_eq!(server.open_log_streams(), 0);
+    let file = core.dir.path().join("config").join("recordings.sqlite");
+    assert!(!file.exists(), "nothing is created for a refused recording");
+}
+
+// covers UP-112, #1200: a recording another Flint left open lists as running while that Flint
+// runs, and as interrupted (not running, so deletable) as soon as it is gone, before anything
+// ends it; a Flint opened on the same folder lists it so too and deletes it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recording_a_gone_flint_left_lists_as_interrupted_at_once() {
+    use flint_core::recordings::{Answer, Query, Reader, RecordingSummary};
+
+    let server = FakeApiServer::start().await.unwrap();
+    let first = Core::start_with(&server, Some("demo"), Default::default()).await;
+    let id = first
+        .handle
+        .start_recording(CONTEXT, web_read(&first, &server).await, "demo", web())
+        .await
+        .expect("recording starts");
+    let config = first.dir.path().join("config");
+    // Another process's view: a read-only list of the same file.
+    let other = Reader::open(&config).unwrap().expect("a store");
+    let listed = |reader: &Reader| -> RecordingSummary {
+        let Answer::List(all) = reader.query(Query::List).unwrap() else {
+            panic!("a list");
+        };
+        all.into_iter().find(|s| s.id == id).expect("the recording")
+    };
+    let live = listed(&other);
+    assert!(
+        live.running() && !live.abandoned,
+        "its Flint runs: {live:?}"
+    );
+
+    // The first Flint stops without ending what it records, as a crash does: inside a runtime,
+    // dropping the core does not wait for its recordings.
+    let Core { handle, dir } = first;
+    drop(handle);
+    let gone = tokio::time::timeout(WAIT, async {
+        loop {
+            let now = listed(&other);
+            if now.abandoned {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("listed as left by a gone Flint");
+    assert_eq!(gone.ended_ms, None, "nothing ended it");
+    assert!(!gone.running());
+    drop(other);
+
+    let kubeconfig = dir.path().join("kubeconfig");
+    let again = Core::start_on(dir, vec![kubeconfig], Default::default()).await;
+    let summary = again
+        .handle
+        .list_recordings()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == id)
+        .expect("the recording");
+    assert!(summary.abandoned && !summary.running(), "{summary:?}");
+    again
+        .handle
+        .delete_recording(id)
+        .await
+        .expect("a recording a gone Flint left is deleted");
+    let left = again.handle.list_recordings().await.unwrap();
+    assert!(left.iter().all(|s| s.id != id), "deleted");
+    assert!(server.writes().is_empty(), "a recording reads only");
 }

@@ -1227,6 +1227,7 @@ mod tests {
             generation: 1,
             definition: 1,
             endpoint: 1,
+            fingerprint: Some(1),
             write_epoch: 0,
             confirmed: true,
             provisional: false,

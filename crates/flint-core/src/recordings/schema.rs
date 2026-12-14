@@ -11,6 +11,9 @@ pub(super) const VERSION: i64 = MIGRATIONS.len() as i64;
 /// append: a database already at some version has had every step up to it.
 const MIGRATIONS: &[&str] = &[TABLES, OWNERS];
 
+/// The first version whose recordings name their writer ([`OWNERS`]).
+pub(super) const OWNERS_VERSION: i64 = 2;
+
 /// The tables holding a recording's rows, each with `id`, `recording_id`, `at_ms` and `bytes`.
 pub(super) const ROW_TABLES: [&str; 3] = ["log_lines", "events", "metric_samples"];
 
