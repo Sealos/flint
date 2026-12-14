@@ -2003,3 +2003,45 @@ async fn a_failed_kept_connection_says_why_until_its_feed_is_up() {
     assert_eq!(view.connect_failure, None);
     assert_eq!(view.retry_at, None);
 }
+
+// A failure says nothing of a definition changed since, such as a server fixed in the files: the
+// reason goes, and the cluster is tried again at once rather than after the wait.
+#[tokio::test]
+async fn a_changed_definition_drops_the_failure_and_tries_at_once() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    watched_other(&mut manager).await;
+    manager.keep.feeds.remove("other");
+    sync(&mut manager);
+    let attempt = manager.keep.feeds["other"].attempt;
+    manager.kept_connected(
+        "other",
+        attempt,
+        Err(KeptConnectError {
+            sign_in: false,
+            reason: cluster::SafeErrorText::fixed("connection refused"),
+        }),
+    );
+    sync(&mut manager);
+    assert!(
+        manager.keep_watching_views()["other"]
+            .connect_failure
+            .is_some()
+    );
+
+    let slot = manager
+        .clusters
+        .iter_mut()
+        .find(|slot| slot.info.name == "other")
+        .unwrap();
+    slot.fingerprint = slot.fingerprint.map(|print| print.wrapping_add(1));
+    sync(&mut manager);
+    let view = &manager.keep_watching_views()["other"];
+    assert_eq!(view.connect_failure, None);
+    assert_eq!(view.retry_at, None);
+    assert!(
+        manager.keep.feeds.contains_key("other"),
+        "tried again at once"
+    );
+}

@@ -598,8 +598,9 @@ pub(super) struct KeepWatch {
     grants: KeptGrants,
     retry_at: HashMap<ClusterId, Instant>,
     /// Why each kept cluster's latest background connection failed, for one that waits to try
-    /// again ([`KeepWatchView::connect_failure`]). Gone once a feed is up.
-    failures: HashMap<ClusterId, cluster::SafeErrorText>,
+    /// again ([`KeepWatchView::connect_failure`]), with the definition it failed on. Gone once a
+    /// feed is up, or once the definition changes.
+    failures: HashMap<ClusterId, (cluster::SafeErrorText, Option<u64>)>,
     /// Clusters whose latest kept connection only waited behind other plugin runs until its
     /// deadline, and that wait for their turn again ([`KeepWatchView::waiting_turn`]).
     queued_out: HashSet<ClusterId>,
@@ -976,11 +977,24 @@ impl ClusterManager {
         self.keep
             .stopped
             .retain(|id, _| watched.iter().any(|name| name == id));
-        // Kept with its pending retry while it stays watched: a pause shows its own state, and
-        // the failure again if it comes back before the retry.
-        self.keep
+        // Kept with its pending retry while it stays watched with the definition it failed on: a
+        // pause shows its own state, and the failure again if it comes back before the retry. A
+        // changed definition, such as a server fixed in the files, says nothing of the old
+        // failure, and is tried at once.
+        let changed: Vec<ClusterId> = self
+            .keep
             .failures
-            .retain(|id, _| watched.iter().any(|name| name == id));
+            .iter()
+            .filter(|(id, (_, failed_on))| {
+                !watched.contains(*id)
+                    || self.cluster(id).and_then(|slot| slot.fingerprint) != *failed_on
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in changed {
+            self.keep.failures.remove(&id);
+            self.keep.retry_at.remove(&id);
+        }
         self.keep
             .queued_out
             .retain(|id| watched.iter().any(|name| name == id));
@@ -1460,12 +1474,16 @@ impl ClusterManager {
                 #[cfg(any(test, feature = "test-support"))]
                 self.keep.grants.note_waited_out(id);
                 self.keep.feeds.remove(id);
+                self.keep.failures.remove(id);
                 self.keep.queued_out.insert(id.to_owned());
             }
             Err(error) => {
+                let failed_on = kept.fingerprint;
                 self.keep.feeds.remove(id);
                 self.keep.queued_out.remove(id);
-                self.keep.failures.insert(id.to_owned(), error.reason);
+                self.keep
+                    .failures
+                    .insert(id.to_owned(), (error.reason, failed_on));
                 self.keep
                     .retry_at
                     .insert(id.to_owned(), Instant::now() + RETRY_AFTER);
@@ -1511,7 +1529,7 @@ impl ClusterManager {
             .get(id)
             .is_some_and(|kept| kept.feed.is_some());
         (status == KeepWatching::Watching && !fed)
-            .then(|| self.keep.failures.get(id))
+            .then(|| self.keep.failures.get(id).map(|(why, _)| why))
             .flatten()
     }
 

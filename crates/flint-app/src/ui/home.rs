@@ -695,6 +695,14 @@ fn render_watched(
                 div()
                     .id(SharedString::from(format!("home-note-{cluster}")))
                     .text_xs()
+                    // Two lines at most, as a card's note: the reason may be long, and the grid
+                    // keeps its row heights. The whole of it is in the tooltip.
+                    .line_height(rems(1.))
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .when_some(unreachable.clone(), |el, full| {
+                        el.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                    })
                     .text_color(if unreachable.is_some() {
                         theme.warning
                     } else {
