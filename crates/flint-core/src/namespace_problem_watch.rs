@@ -13,7 +13,7 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 use crate::cluster::Target;
-use crate::dashboard::{ProblemCategory, ProblemSnapshot, ProblemSummariser, namespace_problems};
+use crate::dashboard::{ProblemCategory, ProblemSnapshot, ProblemSummariser};
 use crate::namespace_request_watch::idle;
 use crate::problems::{Classifier, ProblemWaits};
 use crate::telemetry::{NamespaceProblemLane, RequestGate, TelemetryTiming};
@@ -304,21 +304,20 @@ pub(crate) fn evaluate<'a>(
             )
         })
         .collect();
-    summariser.summarise(
-        &ProblemSnapshot {
-            problems: &problems,
-            unchecked: &unchecked,
-            warning_events: 0,
-            pending_claims: 0,
-        },
-        now,
-    );
-    let settling: Vec<_> = problems
-        .iter()
-        .filter(|problem| summariser.is_settling(problem, now))
-        .map(|problem| problem.id.clone())
-        .collect();
-    let mut found = namespace_problems(&problems, &settling, &[]).unwrap_or_default();
+    let mut found = summariser
+        .tally(
+            &ProblemSnapshot {
+                problems: &problems,
+                unchecked: &unchecked,
+                warning_events: 0,
+                pending_claims: 0,
+            },
+            now,
+        )
+        .by_namespace(&[
+            ProblemCategory::FailingPods,
+            ProblemCategory::ShortWorkloads,
+        ]);
     NamespaceProblemCounts {
         counts: certified
             .into_iter()

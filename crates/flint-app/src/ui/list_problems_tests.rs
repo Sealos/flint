@@ -75,6 +75,7 @@ fn snapshot_judging(
         settling: Vec::new(),
         checked: Arc::new(checked),
         grouped_external_secrets: Arc::default(),
+        objects: Arc::default(),
         counts: ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), at),
         metrics: Default::default(),
         capacity: None,
