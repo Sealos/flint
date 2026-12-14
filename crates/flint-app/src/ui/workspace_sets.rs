@@ -2645,9 +2645,12 @@ impl Workspace {
                     div()
                         .id("saved-sets-heading")
                         .px_1()
-                        .text_color(theme.muted_foreground)
+                        .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Saved Sets"),
+                        .text_color(theme.muted_foreground)
+                        .aria_label("Saved Sets")
+                        .child("SAVED SETS")
+                        .test_support(),
                 )
             })
             .children(sets.saved.iter().map(|set| {
@@ -2666,7 +2669,7 @@ impl Workspace {
                     .child(
                         Button::new(SharedString::from(format!("open-set-{name}")))
                             .xsmall()
-                            .ghost()
+                            .outline()
                             .w_full()
                             .justify_start()
                             .icon(Icon::new(if open {
@@ -2704,18 +2707,30 @@ impl Workspace {
                 )
             })
             .children(self.render_set_editor(theme, cx))
-            .when(sets.editing.is_none(), |el| el.child(
-                Button::new("toggle-cluster-picking")
-                    .xsmall()
-                    .ghost()
-                    .w_full()
-                    .label(if sets.picking {
-                        "Cancel"
-                    } else {
-                        "Choose Clusters"
-                    })
-                    .on_click(registry::on_click(ToggleClusterPicking)),
-            ))
+            .when(sets.editing.is_none(), |el| {
+                el.child(
+                    Button::new("toggle-cluster-picking")
+                        .xsmall()
+                        .outline()
+                        .w_full()
+                        .icon(Icon::new(if sets.picking {
+                            IconName::Close
+                        } else {
+                            IconName::Plus
+                        }))
+                        .label(if sets.picking {
+                            "Cancel"
+                        } else {
+                            "New Cluster Set"
+                        })
+                        .tooltip(if sets.picking {
+                            "Stop choosing clusters for a set"
+                        } else {
+                            "Choose clusters to open together or save as a set"
+                        })
+                        .on_click(registry::on_click(ToggleClusterPicking)),
+                )
+            })
             .when(sets.picking && sets.editing.is_none(), |el| {
                 el.child(
                     div()
