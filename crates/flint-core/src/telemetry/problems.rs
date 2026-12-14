@@ -169,8 +169,7 @@ fn evaluate(
             _ => unchecked_categories.contains(&ProblemCategory::of_kind(*kind)),
         })
         .collect();
-    let summariser = &mut memory.summariser;
-    let counts = summariser.summarise(
+    let mut objects = memory.summariser.tally(
         &ProblemSnapshot {
             problems: &problems,
             unchecked: &unchecked_categories,
@@ -179,11 +178,7 @@ fn evaluate(
         },
         now,
     );
-    let settling = problems
-        .iter()
-        .filter(|problem| summariser.is_settling(problem, now))
-        .map(|problem| problem.id.clone())
-        .collect();
+    objects.add_grouped(&grouped_external_secrets);
     let mut checked = CheckedObjects::default();
     checked.record(WatchedKind::Pods, stores.pods.current());
     checked.record(WatchedKind::Nodes, stores.nodes.current());
@@ -240,10 +235,11 @@ fn evaluate(
             .iter()
             .map(AlertKey::external_secret_target)
             .collect(),
-        settling,
+        settling: objects.settling().to_vec(),
+        counts: *objects.counts(),
+        objects: Arc::new(objects),
         checked: Arc::new(checked),
         grouped_external_secrets: grouped_external_secrets.into(),
-        counts,
         metrics,
         capacity: capacity_of(stores),
         pods: PodIndex::of(&stores.pods, &stores.replica_sets, &stores.jobs),

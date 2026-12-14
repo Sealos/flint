@@ -1832,6 +1832,8 @@ impl Workspace {
             window,
             cx,
         );
+        // A problem can show an existing tab. A new tab reads when its pin arrives.
+        self.on_helm(cx, HelmView::refresh);
     }
 
     /// Whether the selected object can be compared across clusters now: `Err` says why not.

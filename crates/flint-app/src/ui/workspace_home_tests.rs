@@ -109,6 +109,7 @@ async fn launch_shows_home_with_every_cluster_listed(cx: &mut TestAppContext) {
     assert_eq!(s.active_cluster, None);
     assert!(shown(cx, &t, "home"));
     assert!(shown(cx, &t, "home-no-watched"));
+    assert!(!shown(cx, &t, "cross-cluster-problems"));
     assert!(shown(cx, &t, "home-entry"));
     for cluster in ["kind-alpha", "kind-beta"] {
         assert_eq!(
@@ -120,6 +121,26 @@ async fn launch_shows_home_with_every_cluster_listed(cx: &mut TestAppContext) {
             "disconnected"
         );
     }
+}
+
+#[gpui_kit::test]
+async fn before_the_first_card_read_home_is_checking_the_cluster(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    keep_watching(cx, &t, &[("kind-alpha", KeepWatching::Watching)]);
+    t.workspace
+        .update(cx, |ws, cx| ws.show_home_cards_for_test(vec![], cx));
+    render(cx, &t);
+    cx.update_window(t.window, |_, window, _| {
+        let note = window.try_find("home-note-kind-alpha").unwrap();
+        assert_eq!(note.label(), Some("Checking this cluster…"));
+        let status = window.try_find("cross-cluster-problem-status").unwrap();
+        assert_eq!(
+            status.label(),
+            Some("No watched cluster has been read yet.")
+        );
+    })
+    .unwrap();
 }
 
 // Clusters kept watching get a card, in sidebar order, saying whether they watch or need a
@@ -148,6 +169,9 @@ async fn watched_clusters_get_cards(cx: &mut TestAppContext) {
     };
     assert_eq!(unwatched, [row("kind-alpha", true)]);
     assert_eq!(problems.not_covered, ["kind-beta"]);
+    assert_eq!(problems.status, "1 cluster needs sign-in.");
+    assert!(shown(cx, &t, "cross-cluster-problems"));
+    assert!(!shown(cx, &t, "set-card-kind-beta-failing_pods"));
     assert_eq!(watched.len(), 1);
     let HomeCardState {
         cluster, status, ..
@@ -553,6 +577,8 @@ async fn a_card_whose_route_changed_disables_sign_in(cx: &mut TestAppContext) {
     let card = watched.iter().find(|c| c.cluster == "kind-beta").unwrap();
     assert!(!card.sign_in, "not offered");
     assert_eq!(card.sign_in_disabled, Some(crate::ui::home::ROUTE_CHANGED));
+    let reason = card.card.as_deref().or(card.note.as_deref()).unwrap();
+    assert!(reason.contains(crate::ui::home::ROUTE_CHANGED), "{reason}");
     assert!(shown(cx, &t, "home-sign-in-kind-beta"), "shown disabled");
 }
 
@@ -1173,7 +1199,10 @@ async fn home_states_its_coverage_and_toggles_its_order_and_list(cx: &mut TestAp
     assert!(worst_first);
     assert!(!problems.expanded);
     // Nothing was read in full, so an empty list never says "No problems found."
-    assert_eq!(problems.status, "Problem data is unavailable.");
+    assert_eq!(
+        problems.status,
+        "1 cluster needs sign-in, 1 cluster is still starting."
+    );
     let line = cx
         .update_window(t.window, |_, window, _| {
             window

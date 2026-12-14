@@ -19,7 +19,7 @@ use super::super::super::list::{CountedObjects, ObjectFilter};
 use super::super::super::registry;
 use super::super::super::support_tests::{TestWorkspace, WAIT, objects, open_workspace};
 use super::super::feed::{FeedId, ProblemList, ProblemLists};
-use super::super::{METRICS_WAITING, Missing, NO_VALUE, ProblemTile, category_label};
+use super::super::{Missing, NO_VALUE, ProblemTile, category_label};
 use super::{
     CardState, MemberRead, SetCard, SetDashboardModel, SetDashboardView, TestFeeds, TotalTile,
     assemble, build, card, kind_entry, total_kind,
@@ -249,6 +249,7 @@ fn a_blocked_member_shows_no_values_even_with_a_feed_on_the_board() {
     };
     let card = card_with_read(member);
     assert!(matches!(card.state, CardState::Blocked(_)));
+    assert_eq!(card.description(), "a: a now points at another server");
     assert!(card.tiles.iter().all(|tile| tile.count.is_none()));
     assert_eq!(card.feed, None);
     assert_eq!(card.level, ThresholdLevel::Unknown);
@@ -269,7 +270,8 @@ fn a_member_without_a_feed_is_waiting_for_it() {
     };
     let card = card_with_read(member);
     assert_eq!(card.state, CardState::Waiting);
-    assert_eq!(card.note().as_deref(), Some(METRICS_WAITING));
+    assert_eq!(card.description(), "a: Checking this cluster…");
+    assert_eq!(card.note().as_deref(), Some("Checking this cluster…"));
 }
 
 // #1261: values carried from an earlier feed are shown, but cover no problem across clusters and

@@ -31,6 +31,7 @@ pub(in crate::ui) struct CrossClusterProblems {
     rows: Vec<Row>,
     total: usize,
     covered: usize,
+    home_coverage: Option<crate::ui::home::FleetCoverage>,
     not_covered: Vec<String>,
     /// Clusters with problem data of which some kinds could not be read, in name order.
     partial: Vec<String>,
@@ -389,6 +390,7 @@ impl CrossClusterProblems {
             rows,
             total: list.total,
             covered: list.covered_clusters,
+            home_coverage: None,
             not_covered: list.not_covered,
         }
     }
@@ -487,6 +489,11 @@ impl CrossClusterProblems {
         self.covered > 0 && self.not_covered.is_empty() && self.partial.is_empty()
     }
 
+    pub fn with_home_coverage(mut self, coverage: crate::ui::home::FleetCoverage) -> Self {
+        self.home_coverage = Some(coverage);
+        self
+    }
+
     fn status(&self) -> String {
         let shown = self.shown().len();
         if shown < self.total {
@@ -501,6 +508,8 @@ impl CrossClusterProblems {
             "No problems found.".to_owned()
         } else if self.covered > 0 {
             "No problems in the parts that could be checked.".to_owned()
+        } else if let Some(coverage) = self.home_coverage {
+            coverage.no_problem_data()
         } else {
             "Problem data is unavailable.".to_owned()
         }

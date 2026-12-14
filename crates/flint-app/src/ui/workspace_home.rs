@@ -300,6 +300,37 @@ impl Workspace {
         }))
     }
 
+    /// Use the same route and sign-in eligibility for the card note and its button.
+    fn home_sign_in(
+        &self,
+        cluster: &str,
+        cx: &App,
+    ) -> Option<Result<home::CardSignIn, &'static str>> {
+        let model = self.model.read(cx);
+        let view = model.keep_watching(cluster)?;
+        if !matches!(
+            view.status,
+            KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming
+        ) || model.sign_in_waits_for(cluster).is_some()
+        {
+            return None;
+        }
+        let summary = self.cluster_summary(cluster, cx)?;
+        home::card_sign_in(
+            cluster,
+            Some(view),
+            summary.info.server.as_deref(),
+            home::CardRoute {
+                now: summary.info.grant_server().as_deref(),
+                kept: view.route.as_deref(),
+            },
+            model
+                .active_cluster()
+                .is_some_and(|c| c.info.name == cluster)
+                || self.sets.has_member(Some(cluster)),
+        )
+    }
+
     /// Each watched cluster as it stands now. Reads only what the core already holds, and no
     /// feed of a cluster whose keep-watching state says it may not run.
     fn home_reads(&self, watched: &[(String, KeepWatching)], cx: &App) -> Vec<HomeRead> {
@@ -313,7 +344,11 @@ impl Workspace {
             .filter_map(|(cluster, status)| {
                 let summary = self.cluster_summary(cluster, cx)?;
                 let coverage = model.coverage(summary);
-                let blocked = home::blocked_text(&coverage);
+                let blocked = home::blocked_text(
+                    &coverage,
+                    model.keep_watching(cluster),
+                    self.home_sign_in(cluster, cx).as_ref(),
+                );
                 let server = summary.info.server.clone();
                 Some(HomeRead {
                     last_read: self.home.last_read.get(cluster.as_str()).copied(),
@@ -462,31 +497,15 @@ impl Workspace {
         let model = self.model.read(cx);
         let names = model.names();
         let settings_ok = model.settings_error.is_none();
-        let active = model.active_cluster().map(|c| c.info.name.as_str());
-        let in_set = |cluster: &str| self.sets.has_member(Some(cluster));
         let mut watched: Vec<_> = plan
             .watched
             .into_iter()
             .map(|(cluster, status)| {
                 let summary = self.cluster_summary(&cluster, cx);
-                let server = summary.and_then(|summary| summary.info.server.as_deref());
-                let now = summary.and_then(|summary| summary.info.grant_server());
                 let view = model.keep_watching(&cluster);
-                // The route kept watching for: the session's choice's, else the saved entry's.
-                let route = home::CardRoute {
-                    now: now.as_deref(),
-                    kept: view.and_then(|view| view.route.as_deref()),
-                };
-                let sign_in = home::card_sign_in(
-                    &cluster,
-                    view,
-                    server,
-                    route,
-                    active == Some(cluster.as_str()) || in_set(&cluster),
-                );
+                let sign_in = self.home_sign_in(&cluster, cx);
                 // A connected cluster's refresh waiting is no click to withdraw.
-                let connected = self
-                    .cluster_summary(&cluster, cx)
+                let connected = summary
                     .is_some_and(|c| matches!(c.state, flint_core::ConnectionState::Connected(_)));
                 let coverage =
                     summary.map_or(Coverage::NotWatched, |summary| model.coverage(summary));
@@ -496,16 +515,24 @@ impl Workspace {
                 // Read only as the selected cluster: it may be kept watching from here.
                 let keep =
                     (status == KeepWatching::Off).then(|| home::keep_button(view, settings_ok));
+                // The button can change before the background card read catches up.
+                let blocked = home::blocked_text(&coverage, view, sign_in.as_ref());
+                // With no feed to read, it has no values to show: why stands in their place.
+                // Values carried from an earlier feed stay while its connection waits its turn,
+                // its state saying so.
+                let card = self
+                    .home_card(&cluster, status, cx)
+                    .filter(|card| unreachable.is_none() || card.carried)
+                    .filter(|card| blocked.is_none() || card.card.state.note() == blocked);
                 WatchedCard {
                     coverage,
                     keep,
-                    // With no feed to read, it has no values to show: why stands in their place.
-                    // Values carried from an earlier feed stay while its connection waits its
-                    // turn, its state saying so.
-                    card: self
-                        .home_card(&cluster, status, cx)
-                        .filter(|card| unreachable.is_none() || card.carried),
-                    unreachable,
+                    card,
+                    unreachable: if card.is_none() {
+                        unreachable.or(blocked)
+                    } else {
+                        unreachable
+                    },
                     shown: names.exact(&cluster),
                     cancel: waiting_for.is_some() && !connected,
                     waiting_for,
@@ -536,6 +563,8 @@ impl Workspace {
             )
             .expandable(self.home.problems_expanded)
         };
+        let coverage = home::FleetCoverage::of(&watched);
+        let problems = problems.with_home_coverage(coverage);
         let fleet = super::super::fleet_view::home::offers(self, problems.workload_groups(), cx);
         let sets = home_sets::rank(self.sets.saved(), |cluster| {
             watched
@@ -548,6 +577,7 @@ impl Workspace {
         });
         HomeView {
             worst_first: !self.home.sidebar_order,
+            coverage,
             watched,
             sets,
             fleet,
@@ -721,7 +751,7 @@ impl Workspace {
                     line: set.line.clone(),
                 })
                 .collect(),
-            coverage: home::FleetCoverage::of(&view.watched).line(),
+            coverage: view.coverage.line(),
             worst_first: view.worst_first,
             problems: view.problems.view_state(),
             watched: view
