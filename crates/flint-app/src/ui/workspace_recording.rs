@@ -544,14 +544,17 @@ impl Workspace {
     }
 
     fn set_running_recordings(&mut self, running: Arc<[RunningRecording]>, cx: &mut Context<Self>) {
+        // Every change the channel sent is read again from the store, even when what runs now
+        // looks the same: a recording that started and ended between two reads coalesces into
+        // one unchanged list, yet is a new row on the Recordings screen.
+        if let Some(view) = self.recordings.clone() {
+            view.update(cx, |view, cx| view.refresh(cx));
+        }
         if self.recording_actions.running == running {
             return;
         }
         self.recording_actions.running = running;
         self.tell_detail_recording(cx);
-        if let Some(view) = self.recordings.clone() {
-            view.update(cx, |view, cx| view.refresh(cx));
-        }
         cx.notify();
     }
 
