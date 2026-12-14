@@ -2519,6 +2519,7 @@ impl Workspace {
         // With a custom name, it starts with the real one: the row always says which cluster.
         let host = cluster.info.server.as_deref().map(shown_host);
         let subtitle = names.subtitle(&name, host.as_deref());
+        let shown_subtitle = names.subtitle_fitted(&name, host.as_deref(), subtitle_chars);
         let dot = coverage
             .marker(theme)
             .id(SharedString::from(format!("cluster-dot-{name}")))
@@ -2621,17 +2622,14 @@ impl Workspace {
                     .child(
                         div()
                             .id(SharedString::from(format!("cluster-server-{name}")))
-                            .aria_label(subtitle.clone())
+                            .aria_label(subtitle)
                             .text_xs()
                             .line_height(px(14.))
                             .truncate()
                             .text_color(theme.muted_foreground)
-                            // Cut in the middle, so the port that tells clusters on one host
-                            // apart stays in view; the tooltip has the whole address.
-                            .child(super::narrow_text::fit_end_visible(
-                                &subtitle,
-                                subtitle_chars,
-                            ))
+                            // Fitted by part priority (keeping ARN cluster names and host ports
+                            // visible); the tooltip has the full context and server.
+                            .child(shown_subtitle)
                             .test_support(),
                     )
                     .when_some(keep_badge, |col, badge| {

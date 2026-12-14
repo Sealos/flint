@@ -10,6 +10,7 @@ use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -343,8 +344,6 @@ fn open_dialog(
         } else {
             cx.theme().background
         };
-        #[cfg(feature = "automation")]
-        let alert = alert.entrance(gpui_kit::component::dialog::DialogEntrance::None);
         modal(alert)
             .confirm()
             .title(dialog.title.clone())
@@ -482,8 +481,6 @@ pub fn open_with_alternative(
     window.open_alert_dialog(cx, move |alert, _, _| {
         let (on_ok, on_alternative) = (on_ok.clone(), on_alternative.clone());
         let (live_ok, live_cancel, live_alternative) = (live.clone(), live.clone(), live.clone());
-        #[cfg(feature = "automation")]
-        let alert = alert.entrance(gpui_kit::component::dialog::DialogEntrance::None);
         modal(alert)
             .confirm()
             .title(dialog.title.clone())
@@ -913,12 +910,21 @@ pub fn title_name(name: &str) -> String {
     })
 }
 
+/// How every dialog enters: a fade in place; no animation in automation builds.
+pub(super) fn dialog_entrance() -> DialogEntrance {
+    if cfg!(feature = "automation") {
+        DialogEntrance::None
+    } else {
+        DialogEntrance::Fade
+    }
+}
+
 /// What every confirmation shares: centred in the window, whatever its height, over the dimmed
 /// content behind it.
 fn modal(
     alert: gpui_kit::component::dialog::AlertDialog,
 ) -> gpui_kit::component::dialog::AlertDialog {
-    alert.centered()
+    alert.centered().entrance(dialog_entrance())
 }
 
 /// The lines that stay on show, each on one line, under the marks of the clusters they name,
@@ -1258,9 +1264,22 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        DialogText, escaped_parts, fit_line, open, scrolled_to, shown, split_pinned, title_name,
+        DialogEntrance, DialogText, dialog_entrance, escaped_parts, fit_line, open, scrolled_to,
+        shown, split_pinned, title_name,
     };
     use crate::ui::registry;
+
+    #[cfg(not(feature = "automation"))]
+    #[test]
+    fn dialogs_fade_in_place() {
+        assert_eq!(dialog_entrance(), DialogEntrance::Fade);
+    }
+
+    #[cfg(feature = "automation")]
+    #[test]
+    fn dialogs_open_immediately_in_automation() {
+        assert_eq!(dialog_entrance(), DialogEntrance::None);
+    }
 
     fn text(title: &str) -> DialogText {
         DialogText {

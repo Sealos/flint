@@ -1413,6 +1413,13 @@ impl ClusterManager {
                 let out_of_time = kept.access.ran_out_of_time();
                 self.stop_kept(id, out_of_time);
             }
+            // A kubeconfig change ended its plugin, which says nothing of the sign-in. The next
+            // sync starts it again once the files are read, only if its consent still holds for
+            // what they define now: no wait, so a launch's first read of the files, which the
+            // watcher asks for as it starts, does not keep a watched cluster unread for a minute.
+            Err(_) if kept.interrupted => {
+                self.keep.feeds.remove(id);
+            }
             Err(_) => {
                 #[cfg(any(test, feature = "test-support"))]
                 if kept.access.waited_out() {
