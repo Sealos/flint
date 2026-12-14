@@ -4512,3 +4512,118 @@ async fn compare_in_a_set_offers_only_its_current_members(cx: &mut TestAppContex
         "{refused:?}"
     );
 }
+
+// covers #1213: the bottom-left sidebar controls (Saved Sets, New Cluster Set and Settings)
+// render as labelled buttons, toggle-cluster-picking still opens ToggleClusterPicking, and
+// keyboard focus reaches them in order and activates them with Enter.
+#[gpui_kit::test]
+async fn bottom_sidebar_controls_are_labelled_and_reached_in_focus_order(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    let pins = vec![
+        ClusterPin::new("kind-alpha".to_owned(), "https://alpha.invalid".to_owned()),
+        ClusterPin::new("kind-beta".to_owned(), "https://beta.invalid".to_owned()),
+    ];
+    t.workspace.update(cx, |ws, cx| {
+        ws.sets.saved = vec![
+            ClusterSet::new("prod", pins.clone()).unwrap(),
+            ClusterSet::new("staging", pins).unwrap(),
+        ];
+        cx.notify();
+    });
+
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("saved-sets-heading").label(),
+            Some("Saved Sets")
+        );
+        for id in [
+            "open-set-prod",
+            "open-set-staging",
+            "toggle-cluster-picking",
+            "open-settings",
+        ] {
+            assert_eq!(window.find(id).role(), Some(gpui_kit::Role::Button), "{id}");
+        }
+        assert_eq!(
+            window.find("toggle-cluster-picking").label(),
+            Some("New Cluster Set")
+        );
+        assert_eq!(window.find("open-settings").label(), Some("Settings"));
+    })
+    .unwrap();
+
+    // Clicking "New Cluster Set" opens the same ToggleClusterPicking flow and flips to "Cancel".
+    t.click(cx, "toggle-cluster-picking");
+    assert!(t.workspace.read_with(cx, |ws, _| ws.sets.picking()));
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("toggle-cluster-picking").label(),
+            Some("Cancel")
+        );
+    })
+    .unwrap();
+    t.click(cx, "toggle-cluster-picking");
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.sets.picking()));
+
+    // Keyboard focus reaches the bottom-left controls in order: saved sets, New Cluster Set,
+    // Settings.
+    let targets = [
+        "open-set-prod",
+        "open-set-staging",
+        "toggle-cluster-picking",
+        "open-settings",
+    ];
+    let mut reached = Vec::new();
+    t.focus_workspace(cx);
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        for _ in 0..40 {
+            window.focus_next(cx);
+            window.render_frame(cx);
+            if let Some(&id) = targets
+                .iter()
+                .find(|id| window.find(**id).focused() == Some(true))
+                && reached.last() != Some(&id)
+            {
+                reached.push(id);
+                if reached.len() == targets.len() {
+                    break;
+                }
+            }
+        }
+    })
+    .unwrap();
+    assert_eq!(reached, targets);
+
+    // Focus is now on open-settings: Enter activates Settings instead of connecting to a cluster.
+    t.press(cx, "enter");
+    assert!(t.workspace.read_with(cx, |ws, _| ws.settings_page.open));
+    t.press(cx, "escape");
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.settings_page.open));
+
+    // Focus toggle-cluster-picking and press Enter: enters picking without connecting to a cluster.
+    t.focus_workspace(cx);
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        for _ in 0..40 {
+            window.focus_next(cx);
+            window.render_frame(cx);
+            if window.find("toggle-cluster-picking").focused() == Some(true) {
+                break;
+            }
+        }
+        assert_eq!(window.find("toggle-cluster-picking").focused(), Some(true));
+    })
+    .unwrap();
+    let epoch_before = t.model.read_with(cx, |model, _| model.navigation_epoch);
+    t.press(cx, "enter");
+    assert!(t.workspace.read_with(cx, |ws, _| ws.sets.picking()));
+    assert_eq!(
+        t.model.read_with(cx, |model, _| model.navigation_epoch),
+        epoch_before,
+        "Enter on New Cluster Set did not connect to a cluster"
+    );
+}
