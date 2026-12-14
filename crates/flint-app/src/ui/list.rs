@@ -63,6 +63,19 @@ const SQUEEZED_NAMESPACE_CHARS: usize = 11;
 /// The least a Status column keeps beside an open detail, in characters, before it is left out.
 const SQUEEZED_STATUS_CHARS: usize = 9;
 
+/// Cap on the Name column's drawn width in characters, so one long name does not push Namespace
+/// far away and cramp metric columns. Longer names truncate in the middle with a tooltip.
+const NAME_CAP_CHARS: usize = 36;
+
+/// Approximate advance of one character in narrow numeric columns (Ready, Restarts, Age) and
+/// their compact uppercase headers.
+const NUMERIC_CHAR_WIDTH: f32 = 7.0;
+
+/// Short filter placeholder that fits at the default toolbar width; the full hint lives in its
+/// tooltip.
+const FILTER_PLACEHOLDER: &str = "Filter by name, label…";
+const FILTER_TOOLTIP: &str = "Filter by name, label, managed";
+
 /// The object a list has selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selected {
@@ -426,8 +439,7 @@ impl ResourceList {
                 }
             }
         });
-        let filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name, label, managed…"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(FILTER_PLACEHOLDER));
         let on_filter = cx.subscribe_in(&filter, window, |this, input, event, _, cx| {
             if let InputEvent::Change = event {
                 this.query.text = input.read(cx).value().to_string();
@@ -1557,8 +1569,9 @@ impl ResourceList {
     }
 
     /// Keep the requested columns reachable by horizontal scrolling, with room for usage bars.
-    /// With a row selected its detail is open beside the list: the columns then fit the pane
-    /// instead ([`fit_beside_detail`]).
+    /// Name fits its content up to [`NAME_CAP_CHARS`] and narrow numeric columns are right-sized;
+    /// spare width goes to the metric columns. With a row selected its detail is open beside the
+    /// list: the columns fit the pane ([`fit_beside_detail`]) and stretch to fill its width.
     fn layout(&self, available: Option<f32>) -> Vec<(usize, f32)> {
         let columns = &self.shown_columns;
         let width = |chars: usize| chars as f32 * CHAR_WIDTH + CELL_PADDING;
@@ -1566,12 +1579,7 @@ impl ResourceList {
             .into_iter()
             .map(|i| {
                 let column = &columns[i];
-                let gap = if column.role == ColumnRole::MemoryUsage {
-                    USAGE_GROUP_GAP
-                } else {
-                    0.
-                };
-                (i, width(self.widths.chars(i, column)) + gap)
+                (i, column_width(column, self.widths.chars(i, column)))
             })
             .collect();
         if let Some(room) = available {
@@ -1591,7 +1599,7 @@ impl ResourceList {
                 rules,
                 |i| sort.is_some_and(|s| columns[i].key() == s.column),
             );
-            let room = if self.selected.is_some() {
+            let spare_room = if self.selected.is_some() {
                 let room = room - SCROLLBAR_TRACK;
                 let mins = [name_min, namespace_min, width(SQUEEZED_STATUS_CHARS)];
                 fit_beside_detail(&mut drawn, columns, room, mins, |i| {
@@ -1600,11 +1608,11 @@ impl ResourceList {
                 room
             } else {
                 list_model::squeeze_identity(&mut drawn, columns, room, name_min, namespace_min);
-                room
+                room - SCROLLBAR_TRACK
             };
-            if let Some(name) = columns.iter().position(|c| c.role == ColumnRole::Name) {
-                let wanted = width(self.widths.wanted(name, &columns[name]));
-                list_model::widen_name(&mut drawn, columns, room, wanted);
+            widen_usage(&mut drawn, columns, spare_room);
+            if self.selected.is_some() {
+                stretch_to_room(&mut drawn, spare_room);
             }
         }
         drawn
@@ -1682,8 +1690,13 @@ impl ResourceList {
                 let ready = ready.filter(|_| ready_col == Some(col));
                 let dot = ready.and(ready_health);
                 let usage_column = list_usage::is_usage(column.role);
+                let bar_width = if usage_column {
+                    usage_bar_width(column.role, width, self.usage.slot_chars(column.role))
+                } else {
+                    USAGE_BAR_WIDTH
+                };
                 let bar_room = if usage_column {
-                    list_usage::BAR_ROOM_CHARS as f32 * CHAR_WIDTH
+                    bar_width + USAGE_BAR_GAP + list_usage::MARKER_CHARS as f32 * CHAR_WIDTH
                 } else {
                     0.
                 };
@@ -1761,8 +1774,9 @@ impl ResourceList {
                         el.gap(px(READY_DOT_GAP)).child(ready_dot(health, theme))
                     })
                     .when_some(bar, |el, bar| {
-                        el.child(usage_bar(
+                        el.child(usage_bar_sized(
                             bar,
+                            bar_width,
                             theme,
                             format!("usage-bar-{}-{:?}", row.uid, column.role),
                         ))
@@ -1992,11 +2006,14 @@ impl ResourceList {
             .child(
                 // Shrinks with the pane, down to a usable minimum.
                 div()
+                    .id("list-filter-box")
                     .w(px(240.))
                     .min_w(px(72.))
                     // Far more willing to shrink than the title, so it reaches its minimum first.
                     .flex_shrink(1000.)
                     .overflow_hidden()
+                    .tooltip(list_tooltip(SharedString::new_static(FILTER_TOOLTIP)))
+                    .test_support()
                     .child(
                         Input::new(&self.filter)
                             .id("list-filter")
@@ -2568,9 +2585,90 @@ pub fn find_row(snapshot: &KindSnapshot, namespace: Option<&str>, name: &str) ->
 
 /// Extra space before the right-aligned memory group, outside the bar and value.
 const USAGE_GROUP_GAP: f32 = 12.;
-/// The width of a usage bar, and the gap between it and its value.
+/// The minimum and maximum width of a usage bar, and the gap between it and its value.
 const USAGE_BAR_WIDTH: f32 = 48.;
+const USAGE_BAR_MAX_WIDTH: f32 = 148.;
 const USAGE_BAR_GAP: f32 = 8.;
+
+/// Numeric and replica-count columns (Ready, Restarts, Age, counts): proportional tabular figures
+/// and compact uppercase headers need less width per character than monospace names.
+fn is_narrow_numeric(column: &flint_core::Column) -> bool {
+    !list_usage::is_usage(column.role)
+        && (list_model::is_numeric(column)
+            || column.role == ColumnRole::Ready
+            || (column.role == ColumnRole::Value && column.name.eq_ignore_ascii_case("Ready")))
+}
+
+/// The base drawn pixel width of `column` at `chars` measured characters.
+fn column_width(column: &flint_core::Column, chars: usize) -> f32 {
+    let (chars, char_width) = if column.role == ColumnRole::Name {
+        (chars.min(NAME_CAP_CHARS), CHAR_WIDTH)
+    } else if is_narrow_numeric(column) {
+        (chars, NUMERIC_CHAR_WIDTH)
+    } else {
+        (chars, CHAR_WIDTH)
+    };
+    let gap = if column.role == ColumnRole::MemoryUsage {
+        USAGE_GROUP_GAP
+    } else {
+        0.
+    };
+    chars as f32 * char_width + CELL_PADDING + gap
+}
+
+/// Gives spare list width to the drawn usage columns (CPU, Memory), split evenly up to the bar
+/// width cap so metric bars expand into the room freed by right-sized columns.
+fn widen_usage(drawn: &mut [(usize, f32)], columns: &[flint_core::Column], room: f32) {
+    let total: f32 = drawn.iter().map(|(_, w)| *w).sum();
+    let spare = room - total;
+    if spare <= 0. {
+        return;
+    }
+    let count = drawn
+        .iter()
+        .filter(|&&(i, _)| list_usage::is_usage(columns[i].role))
+        .count();
+    if count == 0 {
+        return;
+    }
+    let max_extra = USAGE_BAR_MAX_WIDTH - USAGE_BAR_WIDTH;
+    let extra = (spare / count as f32).min(max_extra);
+    for (i, width) in drawn.iter_mut() {
+        if list_usage::is_usage(columns[*i].role) {
+            *width += extra;
+        }
+    }
+}
+
+/// Stretches the drawn columns proportionally to fill `room` when the detail pane is open, so no
+/// unused strip sits to the right of the last column.
+fn stretch_to_room(drawn: &mut [(usize, f32)], room: f32) {
+    let total: f32 = drawn.iter().map(|(_, w)| *w).sum();
+    if total <= 0. || total >= room || drawn.is_empty() {
+        return;
+    }
+    let scale = room / total;
+    let mut used = 0.;
+    let last = drawn.len() - 1;
+    for (_, width) in &mut drawn[..last] {
+        *width = (*width * scale).floor();
+        used += *width;
+    }
+    drawn[last].1 = (room - used).max(0.);
+}
+
+/// The width of a usage bar in a column `width` wide, expanding into extra column width up to
+/// [`USAGE_BAR_MAX_WIDTH`] while keeping the group gap and value slot intact.
+fn usage_bar_width(role: ColumnRole, width: f32, slot_chars: usize) -> f32 {
+    let group_gap = if role == ColumnRole::MemoryUsage {
+        USAGE_GROUP_GAP
+    } else {
+        0.
+    };
+    let slot = slot_chars as f32 * CHAR_WIDTH;
+    (width - CELL_PADDING - group_gap - USAGE_BAR_GAP - slot)
+        .clamp(USAGE_BAR_WIDTH, USAGE_BAR_MAX_WIDTH)
+}
 
 /// Keep the bar aligned before the widest value, including room for the over-limit marker.
 fn value_slot(
@@ -2606,13 +2704,23 @@ fn value_slot(
 
 /// A usage bar: the fill is the use, the tick the request, and the end the limit.
 fn usage_bar(bar: list_usage_bar::Bar, theme: &Theme, id: String) -> impl IntoElement {
+    usage_bar_sized(bar, USAGE_BAR_WIDTH, theme, id)
+}
+
+/// A usage bar drawn at `width` points.
+fn usage_bar_sized(
+    bar: list_usage_bar::Bar,
+    width: f32,
+    theme: &Theme,
+    id: String,
+) -> impl IntoElement {
     let colour = bar.level.color(theme);
     div()
         .id(SharedString::from(id))
         .test_support()
         .relative()
         .flex_none()
-        .w(px(USAGE_BAR_WIDTH))
+        .w(px(width))
         .h(px(6.))
         .rounded(theme.radius)
         .bg(theme.muted)
