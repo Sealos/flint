@@ -2412,7 +2412,11 @@ fn column_width_caps_names_and_right_sizes_numeric_columns() {
         super::NAME_CAP_CHARS as f32 * super::CHAR_WIDTH + super::CELL_PADDING
     );
     // Narrow numeric columns use NUMERIC_CHAR_WIDTH.
-    for (col, chars) in [(&ready, 7), (&restarts, 10), (&age, 6)] {
+    assert_eq!(
+        super::column_width(&ready, 7),
+        7. * super::CHAR_WIDTH + super::CELL_PADDING
+    );
+    for (col, chars) in [(&restarts, 10), (&age, 6)] {
         assert_eq!(
             super::column_width(col, chars),
             chars as f32 * super::NUMERIC_CHAR_WIDTH + super::CELL_PADDING,
@@ -2557,7 +2561,7 @@ async fn narrow_numeric_columns_are_right_sized_and_freed_width_goes_to_metric_b
         header_width(cx, window, "Restarts")
     );
     assert!(
-        header_width(cx, window, "Ready") < 7. * super::CHAR_WIDTH + super::CELL_PADDING,
+        header_width(cx, window, "Ready") <= 7. * super::CHAR_WIDTH + super::CELL_PADDING,
         "Ready is {} wide",
         header_width(cx, window, "Ready")
     );

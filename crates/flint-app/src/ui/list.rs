@@ -2590,13 +2590,13 @@ const USAGE_BAR_WIDTH: f32 = 48.;
 const USAGE_BAR_MAX_WIDTH: f32 = 148.;
 const USAGE_BAR_GAP: f32 = 8.;
 
-/// Numeric and replica-count columns (Ready, Restarts, Age, counts): proportional tabular figures
+/// Numeric columns (Restarts, Age, counts; not Ready, whose text can be long): proportional tabular figures
 /// and compact uppercase headers need less width per character than monospace names.
 fn is_narrow_numeric(column: &flint_core::Column) -> bool {
     !list_usage::is_usage(column.role)
-        && (list_model::is_numeric(column)
-            || column.role == ColumnRole::Ready
-            || (column.role == ColumnRole::Value && column.name.eq_ignore_ascii_case("Ready")))
+        && column.role != ColumnRole::Ready
+        && !(column.role == ColumnRole::Value && column.name.eq_ignore_ascii_case("Ready"))
+        && list_model::is_numeric(column)
 }
 
 /// The base drawn pixel width of `column` at `chars` measured characters.
