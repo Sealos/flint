@@ -26,7 +26,7 @@ at=$(date -u -v+15M +%Y-%m-%dT%H:%M:%SZ)
 printf '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","status":{"token":"e2e-token","expirationTimestamp":"%s"}}' "$at"
 "#;
 
-/// Points `cluster`'s only user at a plugin in its scratch directory, which answers at once.
+/// Points `cluster`'s only user at a plugin in its scratch directory, which answers after a second, as `aws eks get-token` does.
 fn sign_in_with_a_plugin(cluster: &TestCluster, dir: &std::path::Path) -> Result<PathBuf> {
     let program = dir.join("flint-e2e-token-plugin");
     std::fs::write(&program, PLUGIN)?;
