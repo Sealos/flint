@@ -71,14 +71,10 @@ pub(super) fn blocked_reason(
     view: Option<&KeepWatchView>,
     sign_in: Option<&Result<CardSignIn, &'static str>>,
 ) -> Option<String> {
-    if let Some(result) = sign_in {
-        return Some(match result {
-            Ok(_) => "Sign-in needed. Sign in here once, or select the cluster to allow background sign-in.".to_owned(),
-            Err(why) => (*why).to_owned(),
-        });
+    if let Some(Err(why)) = sign_in {
+        return Some((*why).to_owned());
     }
     match status {
-        KeepWatching::Watching | KeepWatching::Off => None,
         KeepWatching::SignInNeeded if view.is_some_and(|v| v.may_need_browser) => Some(format!(
             "Sign-in needed: {} Select the cluster to sign in.",
             keep_watching::OUT_OF_TIME
@@ -86,6 +82,11 @@ pub(super) fn blocked_reason(
         KeepWatching::SignInNeeded => {
             Some("Sign-in needed: its sign-in failed. Select the cluster to sign in.".to_owned())
         }
+        _ if matches!(sign_in, Some(Ok(_))) => Some(
+            "Sign-in needed. Sign in here once, or select the cluster to allow background sign-in."
+                .to_owned(),
+        ),
+        KeepWatching::Watching | KeepWatching::Off => None,
         KeepWatching::NeedsConfirming
             if view.is_some_and(|v| v.sign_in == BackgroundSignIn::NotNeeded) =>
         {
@@ -1410,15 +1411,41 @@ mod tests {
         );
         plugin.sign_in = BackgroundSignIn::Off;
         plugin.shown_sign_in = Some(9);
+        assert_eq!(
+            reason(&plugin, server),
+            "Sign-in needed. Sign in here once, or select the cluster to allow background sign-in."
+        );
         for status in [KeepWatching::NeedsConfirming, KeepWatching::SignInNeeded] {
             plugin.status = status;
             assert_eq!(
-                reason(&plugin, server),
-                "Sign-in needed. Sign in here once, or select the cluster to allow background sign-in."
-            );
-            assert_eq!(
                 reason(&plugin, Some("https://old.example.test")),
                 "Its server or proxy changed since Keep Watching was turned on. Turn Keep Watching off and on again."
+            );
+        }
+    }
+
+    #[test]
+    fn an_available_sign_in_button_preserves_the_background_sign_in_failure() {
+        let server = Some("https://example.test");
+        let route = CardRoute {
+            now: server,
+            kept: server,
+        };
+        let mut plugin = view(KeepWatching::SignInNeeded, Some(7));
+        plugin.sign_in = BackgroundSignIn::On;
+        plugin.shown_sign_in = Some(9);
+        let button = card_sign_in("eks", Some(&plugin), server, route, false).expect("shown");
+        assert!(button.is_ok());
+        for (may_need_browser, explanation) in [
+            (true, super::keep_watching::OUT_OF_TIME),
+            (false, "its sign-in failed."),
+        ] {
+            plugin.may_need_browser = may_need_browser;
+            assert_eq!(
+                blocked_reason(plugin.status, Some(&plugin), Some(&button)),
+                Some(format!(
+                    "Sign-in needed: {explanation} Select the cluster to sign in."
+                ))
             );
         }
     }
