@@ -1490,15 +1490,15 @@ mod tests {
         for width in [16, 23] {
             let a = shown.subtitle_fitted(prod, None, width);
             let b = shown.subtitle_fitted(qa, None, width);
-            assert!(a.chars().count() <= width, "{a}");
-            assert!(b.chars().count() <= width, "{b}");
-            assert!(a.matches('…').count() <= 1, "{a}");
-            assert!(b.matches('…').count() <= 1, "{b}");
+            assert!(a.chars().count() <= width);
+            assert!(b.chars().count() <= width);
+            assert!(a.matches('…').count() <= 1);
+            assert!(b.matches('…').count() <= 1);
             assert_ne!(a, b, "width {width}");
-            assert!(a.ends_with("eks-prod"), "{a}");
-            assert!(b.ends_with("eks-qa"), "{b}");
-            assert!(!a.contains("343023"), "{a}");
-            assert!(!b.contains("343023"), "{b}");
+            assert!(a.ends_with("eks-prod"));
+            assert!(b.ends_with("eks-qa"));
+            assert!(!a.contains("343023"));
+            assert!(!b.contains("343023"));
         }
         assert_eq!(fitted_subtitle(prod, None, true, 16), "transie…eks-prod");
         assert_eq!(
@@ -1517,14 +1517,14 @@ mod tests {
             for width in [16, 23] {
                 let a = fitted_subtitle(eu1, None, has_custom, width);
                 let b = fitted_subtitle(eu2, None, has_custom, width);
-                assert!(a.chars().count() <= width, "{a}");
-                assert!(b.chars().count() <= width, "{b}");
-                assert!(a.matches('…').count() <= 1, "{a}");
-                assert!(b.matches('…').count() <= 1, "{b}");
+                assert!(a.chars().count() <= width);
+                assert!(b.chars().count() <= width);
+                assert!(a.matches('…').count() <= 1);
+                assert!(b.matches('…').count() <= 1);
                 assert_ne!(a, b, "custom={has_custom} width={width}");
                 if has_custom {
-                    assert!(a.starts_with("main-qa"), "{a}");
-                    assert!(b.starts_with("main-qa"), "{b}");
+                    assert!(a.starts_with("main-qa"));
+                    assert!(b.starts_with("main-qa"));
                 }
             }
         }
@@ -1546,8 +1546,8 @@ mod tests {
     fn fitted_subtitle_preserves_middle_cut_for_non_arn_hosts() {
         let shown = fitted_subtitle("kind-dev", Some("127.0.0.1:50123"), false, 12);
         assert_eq!(shown.chars().count(), 12);
-        assert!(shown.starts_with("127.0"), "{shown}");
-        assert!(shown.ends_with("50123"), "{shown}");
+        assert!(shown.starts_with("127.0"));
+        assert!(shown.ends_with("50123"));
         assert_ne!(
             shown,
             fitted_subtitle("kind-dev", Some("127.0.0.1:50124"), false, 12)
