@@ -47,10 +47,20 @@ impl ClusterManager {
                 ConnectionState::Disconnected => {}
             }
         }
+        let status = self.keep_status(id);
+        // A running set's member is read by its slot's feed while the set runs, whatever its
+        // background choice: no background state hides that a feed reads it. A slot feed serving
+        // keep watching is said below.
+        if slot.telemetry.is_some()
+            && (status != KeepWatching::Watching || self.kept_off_for_session(id))
+        {
+            return Presence::Watching {
+                source: FeedSource::Slot,
+            };
+        }
         if self.kept_off_for_session(id) {
             return Presence::OffThisSession;
         }
-        let status = self.keep_status(id);
         let failed = match &slot.state {
             ConnectionState::Failed(why) => Some(why.clone()),
             _ => None,
@@ -97,10 +107,6 @@ impl ClusterManager {
             KeepWatching::Paused => Presence::Paused,
             _ => match failed {
                 Some(why) => Presence::Failed(why),
-                // A running set's member is read by its slot's feed while the set runs.
-                None if slot.telemetry.is_some() => Presence::Watching {
-                    source: FeedSource::Slot,
-                },
                 None if matches!(slot.state, ConnectionState::Connected(_)) => Presence::Idle,
                 None => Presence::NotWatched,
             },

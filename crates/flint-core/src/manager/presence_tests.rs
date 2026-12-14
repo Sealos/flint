@@ -206,13 +206,14 @@ async fn a_plugin_cluster_carries_its_values_until_the_kept_feed_reads() {
         .get("dev")
         .expect("its values are carried");
     assert!(carried.carried && !carried.stopped);
+    assert_eq!(carried.snapshot.availability, read, "the values as read");
     assert!(
         matches!(
-            carried.snapshot.availability,
-            crate::telemetry::Availability::CannotBeChecked(_)
+            carried.discovery,
+            crate::telemetry::FeedDiscovery::Kept(coverage)
+                if coverage == crate::telemetry::KeptCoverage::NONE
         ),
-        "last values, never taken for a read: {:?} was {read:?}",
-        carried.snapshot.availability
+        "vouching for no kind, so nothing raises or clears on them"
     );
 
     land_kept(&mut manager, "dev").await;

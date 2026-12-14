@@ -95,6 +95,9 @@ pub(super) struct Feed {
     interest: Option<OverviewInterest>,
     /// The feed the values on screen came from. `None` for the waiting state.
     shown: Option<FeedId>,
+    /// The values on screen are the store's, drawn as the view opened, before a read of its
+    /// own: shown, but nothing acts on their links until that read checks their feed.
+    first_read: bool,
     /// Values taken down since the last frame: their links may still be under the pointer.
     taken_down: Option<DashboardModel>,
     /// Stands in for the core's running feed.
@@ -125,6 +128,7 @@ impl DashboardView {
     ) -> Self {
         let (first, lists) = first_read(&model, &cluster, generation, cx);
         let mut view = Self::new(first, cx);
+        view.feed.first_read = true;
         view.range = range;
         view.lists = lists;
         let mut updates = model.read(cx).core().telemetry_updates();
@@ -169,7 +173,7 @@ impl DashboardView {
 
     /// Whether what is shown came from the feed running now.
     pub(super) fn shows_current_feed(&self, _: &App) -> bool {
-        self.feed.shown == self.current_feed()
+        !self.feed.first_read && self.feed.shown == self.current_feed()
     }
 
     /// Takes down values whose feed has stopped or been replaced.
@@ -207,6 +211,7 @@ impl DashboardView {
             return;
         }
         self.feed.shown = feed;
+        self.feed.first_read = false;
         self.set_data(model, lists, cx);
     }
 
