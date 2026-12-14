@@ -1468,3 +1468,58 @@ fn the_setting_is_typed_and_capped_on_write() {
     let removed = settings::set_watched_cluster(dir.path(), "c0", None).unwrap();
     assert_eq!(removed.watched_clusters.len(), MAX_WATCHED_CLUSTERS - 1);
 }
+
+/// A token that expires in 15 minutes, as `aws eks get-token` gives, after a second's work.
+const FIFTEEN_MINUTES: &str = "sleep 1\n\
+                               at=$(date -u -v+15M +%Y-%m-%dT%H:%M:%SZ)\n\
+                               printf '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\
+                               \"kind\":\"ExecCredential\",\"status\":{\"token\":\"t\",\
+                               \"expirationTimestamp\":\"%s\"}}' \"$at\"\n";
+
+// covers UP-123: after a restart with saved consent and the files watched, as in the app, a kept
+// cluster nobody opened is read at once. The watcher's first read of the files ends the plugin
+// run it overlaps; that is no failed sign-in, so the run starts again as soon as the files are
+// read, not a minute later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_consent_reads_the_cluster_at_once_after_a_restart_with_files_watched() {
+    let f = fixture(FIFTEEN_MINUTES, Settings::default()).await;
+    f.turn_on().await;
+    f.until_read().await;
+    let config = f.core.dir.path().join("config");
+    saved_sign_in(&config).await;
+    let Core { handle, dir: first } = f.core;
+    drop(handle);
+    settle().await;
+
+    let next = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(next.path().join("config")).unwrap();
+    std::fs::copy(
+        config.join("settings.toml"),
+        next.path().join("config").join("settings.toml"),
+    )
+    .unwrap();
+    let saved = settings::load_settings(&config).unwrap();
+    let paths = vec![f.earlier.clone(), f.file.clone()];
+    let core = Core::start_watching_files_with(next, paths, saved, "a").await;
+    let read = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if core.handle.telemetry("b").is_some_and(|t| {
+                matches!(t.snapshot.availability, Availability::Checked)
+                    && t.snapshot.inventory.nodes.is_some()
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    let status = core.handle.keep_watching().await["b"].status;
+    assert!(
+        read.is_ok(),
+        "status {status:?}, runs {:?}",
+        run_lines(&f.runs)
+    );
+    assert_eq!(status, KeepWatching::Watching);
+    assert!(f.b.writes().is_empty(), "{:?}", f.b.writes());
+    drop((first, core));
+}
