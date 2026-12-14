@@ -283,6 +283,22 @@ impl Workspace {
             .map(|_| "it was deleted")
     }
 
+    /// The fingerprint of the whole definition `cluster`'s rows are read on: a set member's
+    /// when it was admitted, the open cluster's for the slot its rows were opened on (a changed
+    /// definition is a new slot). `None` when no row of it is read now.
+    pub(in crate::ui) fn read_fingerprint(&self, cluster: &str, cx: &App) -> Option<u64> {
+        match self.sets.member(cluster) {
+            Some(member) => member.fingerprint(),
+            None => self
+                .cluster_summary(cluster, cx)
+                .filter(|summary| {
+                    self.cluster.as_deref() == Some(cluster)
+                        && self.generation == Some(summary.generation)
+                })
+                .and_then(|summary| summary.fingerprint),
+        }
+    }
+
     /// Record for the workload or pod the detail pane shows, bound to the server it was read
     /// from: a cluster set's row keeps the server it was admitted on, any other the one its
     /// cluster is on now. The definitions are bound only while the cluster is still on that
@@ -300,7 +316,9 @@ impl Workspace {
             .and_then(|p| p.server.clone())
             .or_else(|| summary.and_then(|summary| summary.info.server.clone()));
         let server = detail.row_server().map(str::to_owned).or(now);
-        let fingerprint = summary.and_then(|summary| summary.fingerprint);
+        // The fingerprint the pane's object was read on, not the cluster's now: a token changed
+        // since on the same server is another connection, which the check refuses.
+        let fingerprint = detail.read_fingerprint();
         Some(record_for(
             object,
             kind,

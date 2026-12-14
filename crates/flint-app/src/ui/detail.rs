@@ -242,6 +242,9 @@ pub struct DetailView {
     row_cluster: Option<String>,
     /// For a row of a cluster set: the server it was admitted on. Never changes.
     row_server: Option<String>,
+    /// The fingerprint of the cluster's whole definition the object was read on, as the
+    /// workspace says it when it opens the pane: Record is bound to it. Never changes.
+    read_fingerprint: Option<u64>,
     /// For a row of a cluster set: why the core refuses writes on its member now, if it does.
     row_writes_paused: Option<String>,
     /// The server the object's cluster shows, as the workspace says it: what an edit is for.
@@ -396,6 +399,7 @@ impl DetailView {
             cluster_label,
             row_cluster: None,
             row_server: None,
+            read_fingerprint: None,
             row_writes_paused: None,
             server: None,
             endpoint: None,
@@ -520,6 +524,16 @@ impl DetailView {
     /// The admitted server of a cluster set's row: its writes go there or nowhere.
     pub(in crate::ui) fn row_server(&self) -> Option<&str> {
         self.row_server.as_deref()
+    }
+
+    /// Binds the pane to the fingerprint of the whole definition its object was read on.
+    pub(in crate::ui) fn set_read_fingerprint(&mut self, fingerprint: Option<u64>) {
+        self.read_fingerprint = fingerprint;
+    }
+
+    /// The fingerprint of the whole definition the object was read on, if known.
+    pub(in crate::ui) fn read_fingerprint(&self) -> Option<u64> {
+        self.read_fingerprint
     }
 
     /// The server a YAML edit started now would be for.

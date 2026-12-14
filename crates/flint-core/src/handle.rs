@@ -289,6 +289,13 @@ impl AdmittedMember {
         &self.pin
     }
 
+    /// The fingerprint of the context's whole definition when admitted
+    /// ([`ClusterSummary::fingerprint`]): what the member's rows were read on. `None` when it had
+    /// no confirmed definition.
+    pub fn fingerprint(&self) -> Option<u64> {
+        self.at.definition()
+    }
+
     /// Whether `summary`, if confirmed, still shows the endpoint this member was admitted on. A
     /// context moved and put back has the same URL but another endpoint number.
     pub fn same_endpoint(&self, summary: &ClusterSummary) -> bool {

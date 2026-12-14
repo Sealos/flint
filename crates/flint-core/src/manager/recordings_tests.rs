@@ -287,7 +287,7 @@ async fn a_start_without_the_objects_uid_is_refused() {
 // uid it was read with binds the recording's feeds, events and usage from the start.
 #[test]
 fn a_pod_is_bound_to_the_uid_it_was_read_with() {
-    let expected = recordings::Expected {
+    let mut expected = recordings::Expected {
         uid: Some("uid-a".into()),
     };
     let pin = crate::logs::PodPin::default();
@@ -296,11 +296,12 @@ fn a_pod_is_bound_to_the_uid_it_was_read_with() {
     assert_eq!(pin.get(), None, "nothing is bound to a replacement");
     assert!(expected.pod("p", Some("uid-a".into()), &pin).is_ok());
     assert_eq!(pin.get(), Some(&Some("uid-a".to_owned())));
-    // Automatic recording follows by name: the first uid found binds it later.
-    let by_name = recordings::Expected { uid: None };
-    let later = crate::logs::PodPin::default();
-    assert!(by_name.pod("p", Some("uid-b".into()), &later).is_ok());
-    assert_eq!(later.get(), None);
+    // An automatic start is bound to the pod found when it starts.
+    let mut automatic = recordings::Expected { uid: None };
+    let found = crate::logs::PodPin::default();
+    assert!(automatic.pod("p", Some("uid-b".into()), &found).is_ok());
+    assert_eq!(found.get(), Some(&Some("uid-b".to_owned())));
+    assert_eq!(automatic.uid.as_deref(), Some("uid-b"));
 }
 
 async fn recorded_earlier(dir: &std::path::Path) -> crate::recordings::RecordingId {
@@ -512,8 +513,9 @@ fn recordings_past_the_cap_are_refused() {
     assert!(matches!(again, recordings::Claim::Running));
 }
 
-// A start read on one object is not answered with a running recording bound to an earlier object
-// of the same name; one not bound yet, or a start that names no uid, is.
+// A start is answered with a running recording only when both are bound to the same object: not
+// with one bound to an earlier object of the same name, nor with one bound to none, which
+// follows whatever has the name.
 #[test]
 fn a_running_recording_answers_only_a_start_of_its_own_object() {
     let shared = RecordingsShared::default();
@@ -541,9 +543,11 @@ fn a_running_recording_answers_only_a_start_of_its_own_object() {
     assert!(
         read_on(Some("uid-b"))
             .same_object(&shared, RecordingId(2))
-            .is_ok()
+            .is_err(),
+        "an unbound recording may record a replacement"
     );
-    assert!(read_on(None).same_object(&shared, RecordingId(1)).is_ok());
+    assert!(read_on(None).same_object(&shared, RecordingId(1)).is_err());
+    assert!(read_on(None).same_object(&shared, RecordingId(2)).is_ok());
 }
 
 // A server or proxy that echoes a credential in its error never has it shown.

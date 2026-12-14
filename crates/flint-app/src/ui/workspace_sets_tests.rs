@@ -566,7 +566,8 @@ async fn a_rows_record_stays_pinned_and_is_refused_once_repointed(cx: &mut TestA
 
 // covers UP-110, #1200: Record read on a row is bound to the whole definition and the object's
 // uid: once the context is given another user on the same server (its confirmed definition
-// unchanged), it is refused; and one that does not know the uid is refused too.
+// unchanged), it is refused, even when Record is built after the change; and one that does not
+// know the uid is refused too.
 #[gpui_kit::test]
 async fn a_rows_record_is_refused_after_another_user_on_the_same_server(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -622,6 +623,24 @@ async fn a_rows_record_is_refused_after_another_user_on_the_same_server(cx: &mut
         definition, record.definition,
         "the same confirmed definition"
     );
+    assert!(why.contains("has changed"), "{why}");
+    // Record built only now, from the pane read before the change, the set dashboard's member or
+    // the row menu, is still bound to what the row was read on, and refused.
+    let (rebuilt, admitted, why) = t.workspace.update(cx, |ws, cx| {
+        let rebuilt = ws.selected_record(cx).expect("a workload's Record");
+        let admitted = ws.sets.member("kind-beta").and_then(|m| m.fingerprint());
+        let why = ws
+            .check_record(&rebuilt, cx)
+            .map(drop)
+            .map_err(|e| crate::ui::detail::reason(&e));
+        (rebuilt, admitted, why)
+    });
+    assert_eq!(
+        rebuilt.fingerprint, before,
+        "the fingerprint the row was read on"
+    );
+    assert_eq!(admitted, Some(before), "the member's, as admitted");
+    let why = why.expect_err("refused");
     assert!(why.contains("has changed"), "{why}");
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 0, "reads only");
 }

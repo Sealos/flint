@@ -286,7 +286,7 @@ impl ClusterManager {
         cluster: String,
         namespace: String,
         target: RecordingTarget,
-        (reading, expected): (Reading, Expected),
+        (reading, mut expected): (Reading, Expected),
         reply: StartReply,
     ) {
         if let Err(error) = check_target(&namespace, &target) {
@@ -925,72 +925,90 @@ fn read_uid_missing(target: &RecordingTarget, uid: Option<&str>) -> Option<Strin
     }
 }
 
-/// The object a start was read on, if it says: its uid. Automatic recording follows by name.
+/// The object a start was read on, if it says: its uid. An automatic start says none: it is
+/// bound to the object found under the name when it starts.
 pub(super) struct Expected {
     pub uid: Option<String>,
 }
 
 impl Expected {
-    /// Whether pod `name`, read with `found` as its uid, is the one the start was read on. When
-    /// it says, `pin` binds the recording's feeds, events and usage to that uid from the start,
-    /// so a pod that later takes the name is never recorded.
+    /// Whether pod `name`, read with `found` as its uid, is the one the start was read on. `pin`
+    /// binds the recording's feeds, events and usage to that uid from the start, or for an
+    /// automatic start to the uid found, so a pod that later takes the name is never recorded.
     pub(super) fn pod(
-        &self,
+        &mut self,
         name: &str,
         found: Option<String>,
         pin: &PodPin,
     ) -> Result<(), String> {
-        let Some(uid) = &self.uid else {
-            return Ok(());
-        };
-        if found.as_deref() != Some(uid.as_str()) {
-            return Err(replaced(name));
+        match &self.uid {
+            Some(uid) if found.as_deref() != Some(uid.as_str()) => return Err(replaced(name)),
+            Some(_) => {}
+            None => self.uid.clone_from(&found),
         }
-        let _ = pin.set(Some(uid.clone()));
+        if let Some(uid) = &self.uid {
+            let _ = pin.set(Some(uid.clone()));
+        }
         Ok(())
     }
 
-    /// Whether the workload `target` names is the one the start was read on. When it says, the
-    /// recording follows that workload's own selector, read from it now, rather than whatever
-    /// takes the name later.
-    /// Whether running recording `id` may answer this start: it records the object the start
-    /// was read on, or one not bound to any uid yet (it follows the name, which is that
-    /// object's now). One bound to an earlier object of the same name is refused.
+    /// Whether the workload `target` names is the one the start was read on. The recording
+    /// follows that workload's own selector, read from it now, rather than whatever takes the
+    /// name later. An automatic start is bound to the workload found now; if it cannot be read
+    /// the start goes on unbound, by name, as the log feed resolves it.
+    async fn workload(
+        &mut self,
+        client: Client,
+        target: &mut WorkloadTarget,
+    ) -> Result<(), String> {
+        let PodSet::Workload { kind, name } = &target.pods else {
+            return match self.uid {
+                Some(_) => Err("a label selector names no one object to bind to".into()),
+                None => Ok(()),
+            };
+        };
+        let (kind, name) = (*kind, name.clone());
+        let object = match workload_object(client, &target.namespace, kind, &name).await {
+            Ok(object) => object,
+            Err(error) if self.uid.is_some() => return Err(error),
+            Err(error) => {
+                tracing::debug!(%error, "an automatic recording's workload was not read");
+                return Ok(());
+            }
+        };
+        let found = object.pointer("/metadata/uid").and_then(|u| u.as_str());
+        match &self.uid {
+            Some(uid) if found != Some(uid.as_str()) => return Err(replaced(&name)),
+            Some(_) => {}
+            None => self.uid = found.map(str::to_owned),
+        }
+        target.pods = PodSet::of_workload(kind, &name, &object);
+        Ok(())
+    }
+
+    /// Whether running recording `id` may answer this start: only when both are bound to the
+    /// same object. One bound to an earlier object of the same name, or to none (it could not be
+    /// read when it started, so it follows whatever has the name), is refused.
     pub(super) fn same_object(
         &self,
         shared: &RecordingsShared,
         id: RecordingId,
     ) -> Result<(), String> {
-        let Some(uid) = &self.uid else {
-            return Ok(());
-        };
         let bound = shared
             .running()
             .get(&id)
             .and_then(|entry| entry.object.get().cloned().flatten());
-        match bound {
-            Some(bound) if bound != *uid => Err(
+        match (&self.uid, bound) {
+            (Some(uid), Some(bound)) if bound == *uid => Ok(()),
+            (None, None) => Ok(()),
+            (_, Some(_)) => Err(
                 "an earlier object of that name is still recorded: stop that recording first"
                     .into(),
             ),
-            _ => Ok(()),
+            (_, None) => Err(
+                "a recording of that name not bound to one object is running: stop it first".into(),
+            ),
         }
-    }
-
-    async fn workload(&self, client: Client, target: &mut WorkloadTarget) -> Result<(), String> {
-        let Some(uid) = &self.uid else {
-            return Ok(());
-        };
-        let PodSet::Workload { kind, name } = &target.pods else {
-            return Err("a label selector names no one object to bind to".into());
-        };
-        let (kind, name) = (*kind, name.clone());
-        let object = workload_object(client, &target.namespace, kind, &name).await?;
-        if object.pointer("/metadata/uid").and_then(|u| u.as_str()) != Some(uid.as_str()) {
-            return Err(replaced(&name));
-        }
-        target.pods = PodSet::of_workload(kind, &name, &object);
-        Ok(())
     }
 }
 

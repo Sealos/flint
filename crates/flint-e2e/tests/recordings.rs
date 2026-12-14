@@ -502,3 +502,61 @@ async fn a_recorded_workload_replaced_under_its_name_ends_the_recording() {
     );
     assert!(server.writes().is_empty(), "a recording reads only");
 }
+
+// covers UP-110, #1200: a pod of a workload that took the recorded one's name, with the same
+// selector, never has its lines stored, though it is listed long before the next check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_workloads_pod_logs_are_never_recorded() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&server, Some("demo"), Default::default()).await;
+    let id = core
+        .handle
+        .start_recording(CONTEXT, web_read(&core, &server).await, "demo", web())
+        .await
+        .expect("recording starts");
+    server.wait_for_log_streams(2, WAIT).await.unwrap();
+    server.append_log(&ContainerLog::new("demo", A), "before the replacement\n");
+    until(&core, &server, id, "the recorded pod's line", |c| {
+        texts(c).contains(&format!("{A}/nginx before the replacement"))
+    })
+    .await;
+
+    let gvr = server.gvr("deployments");
+    let mut object = server.object(&gvr, Some("demo"), "web").expect("web");
+    object["metadata"]["uid"] = serde_json::json!("web-replacement");
+    server.set_object(&gvr, object);
+    const NEW: &str = "web-7d9f8c6b5d-zz9kq";
+    let pod = server.pod("demo", A).expect("a pod of web").sibling(NEW);
+    server.add_pod(pod);
+    // Its stream may open before the recording ends; whatever it reads is not the recording's.
+    let _ = server.wait_for_log_streams(3, Duration::from_secs(5)).await;
+    server.append_log(&ContainerLog::new("demo", NEW), "from the replacement\n");
+
+    let ended = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let listed = core.handle.list_recordings().await.unwrap();
+            if listed.iter().any(|s| s.id == id && s.ended_ms.is_some()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the recording ended once its workload was replaced"
+    );
+    let contents = core
+        .handle
+        .read_recording(id, i64::MIN, i64::MAX, 1000)
+        .await
+        .expect("the recording reads back");
+    let lines = texts(&contents);
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("from the replacement") || l.starts_with(NEW)),
+        "no line of the replacement's pod: {lines:?}"
+    );
+    assert!(server.writes().is_empty(), "a recording reads only");
+}

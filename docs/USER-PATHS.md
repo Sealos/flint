@@ -1488,16 +1488,20 @@ Deferred until cluster sets are scheduled (#199).
   row's cluster as it was read (a cluster set's row, to the server it was admitted on): its server, its confirmed
   definition and its whole definition, so another user, token, exec plugin or TLS setting on the same server and
   proxy refuses it too; and to the object's uid, so a workload or pod deleted and created again under the same name
-  is not recorded, and a pod's recording follows only the pod it was read on. The app and again the core refuse a
-  start that no longer holds; Stop Recording on such a row stops nothing. A Home row is recorded only when it says
+  is not recorded, and a pod's recording follows only the pod it was read on. A workload replaced under its name
+  ends its recording, and no line of the replacement's pods is kept. Record built after such a change, from a pane
+  or row read before it, is still bound to what was read. A start is answered with a recording already running only
+  when both are bound to the same object. The app and again the core refuse a start that no longer holds; Stop
+  Recording on such a row stops nothing. A Home row is recorded only when it says
   the object's uid: a lone pod or Job, or the workload a row is about, but not an owner several pods are grouped
   under by name. It records through the cluster's existing connection, reading only. "Recording Deployment web in
   demo" shows for a moment after it starts.
-- Tests: unit (store, retention, `manager/recordings_tests.rs` star, delete, a moved or changed start and a missing
-  or replaced uid, `ui/recordings_tests.rs`, `cross_cluster_problems_tests.rs` uids and fingerprints), ui
-  (`row_actions_tests.rs` menus, `workspace_sets_tests.rs` a moved set row and another user on the same server),
-  e2e (fake API server with pod churn, a repoint before the screen hears, another user on the same server and an
-  object replaced under its name; app `tests/app/recordings.rs`: the row menu, the detail pane, the palette and
+- Tests: unit (store, retention, `manager/recordings_tests.rs` star, delete, a moved or changed start, a missing
+  or replaced uid and reuse only on the same object, `recordings/capture_tests.rs` admitted pods,
+  `ui/recordings_tests.rs`, `cross_cluster_problems_tests.rs` uids and fingerprints), ui (`row_actions_tests.rs`
+  menus, `workspace_sets_tests.rs` a moved set row and another user on the same server, before and after Record is
+  built), e2e (fake API server with pod churn, a repoint before the screen hears, another user on the same server, an
+  object replaced under its name and a replacement's pod logs; app `tests/app/recordings.rs`: the row menu, the detail pane, the palette and
   Home), cluster.
 
 ### UP-111 Catch trouble I wasn't watching
@@ -1524,9 +1528,9 @@ Deferred until cluster sets are scheduled (#199).
   recording (the one open, or the one the keys are on) has Stop while it runs, Star or Unstar, and Delete, which asks
   first (Enter cancels) and is refused while it runs. A recording a Flint that crashed or was force-quit left open
   lists as Interrupted, not running, as soon as that Flint is gone, so Delete is offered at once; listing never
-  ends or changes it. With no recording yet, the screen says how to record one and offers Home's problems and the
+  ends or changes it. Its timeline ends at the last it stored, not now. With no recording yet, the screen says how to record one and offers Home's problems and the
   automatic recording settings.
-- Tests: unit (`recordings_model`, `recordings/read.rs`, `recordings/store_tests.rs` gone writers,
+- Tests: unit (`recordings_model` an interrupted axis, `recordings/read.rs`, `recordings/store_tests.rs` gone writers,
   `manager/recordings_tests.rs`), ui (`ui/recordings_tests.rs`, leaks too), e2e (`tests/recordings.rs`: a recording a
   gone Flint left; planned: open a seeded recording and click an event).
 

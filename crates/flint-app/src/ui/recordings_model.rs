@@ -136,12 +136,16 @@ pub struct TimeAxis {
 }
 
 impl TimeAxis {
-    /// A recording's whole run, up to `now_ms` while it still records.
+    /// A recording's whole run, up to `now_ms` while it still records. One a Flint that quit
+    /// left unended (interrupted) never reaches now: it ends at its start here, and
+    /// [`Self::spanning`] widens it to the last it stored.
     pub fn of(summary: &RecordingSummary, now_ms: i64) -> Self {
-        let to = summary
-            .ended_ms
-            .unwrap_or(now_ms)
-            .max(summary.started_ms + 1);
+        let to = match summary.ended_ms {
+            Some(ended) => ended,
+            None if summary.abandoned => summary.started_ms,
+            None => now_ms,
+        }
+        .max(summary.started_ms + 1);
         TimeAxis {
             from_ms: summary.started_ms,
             to_ms: to,
@@ -546,6 +550,22 @@ mod tests {
         // A recording that has not run yet still has an axis.
         let empty = TimeAxis::of(&summary(1, "dev", 1_000, Some(1_000)), 0);
         assert!(empty.to_ms > empty.from_ms);
+    }
+
+    // An interrupted recording's run ends at the last it stored, however much later it is
+    // opened, and an empty one still has an axis.
+    #[test]
+    fn an_interrupted_recordings_axis_ends_at_its_last_row() {
+        let interrupted = RecordingSummary {
+            abandoned: true,
+            ..summary(1, "dev", 1_000, None)
+        };
+        let run = TimeAxis::of(&interrupted, 9_000_000);
+        assert!(run.to_ms > run.from_ms);
+        assert!(run.to_ms < 9_000_000, "not up to now");
+        let span = run.spanning(Some((500, 31_000)));
+        assert_eq!((span.from_ms, span.to_ms), (500, 31_001));
+        assert_eq!(run.spanning(None), run);
     }
 
     #[test]

@@ -968,11 +968,16 @@ impl RecordingsView {
                         ),
                     ))
                     .children(timeline.gaps.iter().take(MAX_GAP_NOTES).map(|gap| {
-                        let to = gap
-                            .to_ms
-                            .map_or_else(|| "now".to_owned(), |to| clock(to, today, &zone));
+                        // A pause still open on an interrupted recording ended with it, not now.
+                        let to = match gap.to_ms {
+                            Some(to) => format!("to {}", clock(to, today, &zone)),
+                            None if opened.summary.abandoned => {
+                                "until the recording was interrupted".to_owned()
+                            }
+                            None => "to now".to_owned(),
+                        };
                         div().text_xs().text_color(theme.warning).child(format!(
-                            "{} from {} to {to}",
+                            "{} from {} {to}",
                             gap_text(gap),
                             clock(gap.from_ms, today, &zone)
                         ))

@@ -216,6 +216,13 @@ pub(crate) async fn run(
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     }
     let mut selector_known = false;
+    // When the workload could last not be read for a new pod's lines.
+    let mut unread_at: Option<tokio::time::Instant> = None;
+    if capture.bound_workload() {
+        for log in &mut logs {
+            log.streams.bind();
+        }
+    }
     // Markers of failed instances' logs that could not be read, until the store takes rows.
     let mut markers: Vec<EventRow> = Vec::new();
     tokio::pin!(stop);
@@ -259,7 +266,32 @@ pub(crate) async fn run(
                 capture.submit(Batch { lines: held.take(), ..Batch::default() });
             }
             () = ready(&mut logs), if logs.iter().any(|l| !l.ended) => {
+                let mut done = false;
                 for log in &mut logs {
+                    // A new pod's lines are kept only once the workload is found unchanged
+                    // after it was listed: a replacement under the name could match its
+                    // selector. Until then they are dropped.
+                    if let Some(pods) = log.tap.pods().cloned()
+                        && log.streams.unadmitted(&pods)
+                        && unread_at.is_none_or(|at| at.elapsed() >= FLUSH_EVERY)
+                    {
+                        let bound = tokio::select! {
+                            biased;
+                            () = &mut stop => None,
+                            bound = capture.still_bound() => Some(bound),
+                        };
+                        match bound {
+                            None | Some(Some(false)) => {
+                                done = true;
+                                break;
+                            }
+                            Some(Some(true)) => {
+                                unread_at = None;
+                                log.streams.admit(&pods);
+                            }
+                            Some(None) => unread_at = Some(tokio::time::Instant::now()),
+                        }
+                    }
                     // In steps, so what is held never passes its cap: taking a whole buffer at
                     // once could hold several times that.
                     loop {
@@ -303,6 +335,9 @@ pub(crate) async fn run(
                         let events = std::mem::take(&mut markers);
                         capture.submit(Batch { events, ..Batch::default() });
                     }
+                }
+                if done {
+                    break;
                 }
             }
         }
@@ -549,21 +584,52 @@ impl Capture {
         Ok(batch)
     }
 
-    /// Ends the recording once the workload it was started on, by uid, is gone or another object
-    /// took its name: its selector could match the replacement's pods. A read that fails says
-    /// nothing either way.
-    async fn check_workload(&self, client: &kube::Client) -> Result<(), Unavailable> {
+    /// The recording follows a workload by the uid it was started with.
+    fn bound_workload(&self) -> bool {
+        matches!(&self.watched, Watched::Workload { uid: Some(_), .. })
+    }
+
+    /// Whether the workload the recording follows still has its uid: `None` when that could
+    /// not be read in time, so nothing is admitted until it is.
+    async fn still_bound(&self) -> Option<bool> {
+        let read = async {
+            let client = (self.clients)().await.ok()?;
+            match self.check_workload_read(&client).await {
+                Ok(same) => Some(same),
+                Err(error) => {
+                    tracing::debug!(error = %crate::cluster::error_chain(&error), "workload not read");
+                    None
+                }
+            }
+        };
+        tokio::time::timeout(READ_TIMEOUT, read)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Whether the workload is still the one the recording was started on, by uid; `true` when
+    /// it is not bound to one.
+    async fn check_workload_read(&self, client: &kube::Client) -> Result<bool, kube::Error> {
         let Watched::Workload {
             kind,
             name,
             uid: Some(uid),
         } = &self.watched
         else {
-            return Ok(());
+            return Ok(true);
         };
-        match workload_uid(client.clone(), &self.namespace, kind, name).await {
-            Ok(found) if found.as_deref() == Some(uid.as_str()) => Ok(()),
-            Ok(_) => Err(Unavailable::Ended),
+        let found = workload_uid(client.clone(), &self.namespace, kind, name).await?;
+        Ok(found.as_deref() == Some(uid.as_str()))
+    }
+
+    /// Ends the recording once the workload it was started on, by uid, is gone or another object
+    /// took its name: its selector could match the replacement's pods. A read that fails says
+    /// nothing either way.
+    async fn check_workload(&self, client: &kube::Client) -> Result<(), Unavailable> {
+        match self.check_workload_read(client).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Unavailable::Ended),
             Err(error) => {
                 signed_out(&error)?;
                 tracing::debug!(error = %crate::cluster::error_chain(&error), "workload not read");
@@ -758,6 +824,10 @@ pub(super) struct Streams {
     runs: HashMap<usize, (Arc<LineSource>, LogSource)>,
     /// What lines without a source (a single container's) are tagged as.
     untagged: Arc<LineSource>,
+    /// For a recording bound to a workload's uid, the streams whose lines it keeps: those of
+    /// pods listed while the workload still had that uid, by the address of their
+    /// [`LineSource`], held so the address is not reused. `None` keeps every stream's lines.
+    admitted: Option<HashMap<usize, Arc<LineSource>>>,
 }
 
 impl Streams {
@@ -766,6 +836,30 @@ impl Streams {
             next: 0,
             runs: HashMap::new(),
             untagged: Arc::new(untagged),
+            admitted: None,
+        }
+    }
+
+    /// Keeps only the lines of streams [`Self::admit`] admits from now on.
+    pub(super) fn bind(&mut self) {
+        self.admitted.get_or_insert_with(HashMap::new);
+    }
+
+    /// Whether `pods` lists a stream not admitted yet.
+    pub(super) fn unadmitted(&self, pods: &PodSetStatus) -> bool {
+        self.admitted.as_ref().is_some_and(|admitted| {
+            pods.streams
+                .iter()
+                .any(|s| !admitted.contains_key(&(Arc::as_ptr(&s.source) as usize)))
+        })
+    }
+
+    /// Admits every stream `pods` lists: the workload was found unchanged after they were.
+    pub(super) fn admit(&mut self, pods: &PodSetStatus) {
+        if let Some(admitted) = &mut self.admitted {
+            for stream in &pods.streams {
+                admitted.insert(Arc::as_ptr(&stream.source) as usize, stream.source.clone());
+            }
         }
     }
 
@@ -807,6 +901,11 @@ impl Streams {
             }
             taken += 1;
             let tag = line.source.clone().unwrap_or_else(|| self.untagged.clone());
+            if !self.admits(&tag) {
+                // A stream of a pod that may be another workload's: its lines are not kept.
+                self.run(&tag).lose_next();
+                continue;
+            }
             let run = self.run(&tag);
             if line.timestamp.is_none() && &*line.text == RESUME_GAP_NOTICE {
                 run.lose_next();
@@ -824,6 +923,13 @@ impl Streams {
         taken
     }
 
+    fn admits(&self, tag: &Arc<LineSource>) -> bool {
+        let key = Arc::as_ptr(tag) as usize;
+        self.admitted
+            .as_ref()
+            .is_none_or(|admitted| admitted.contains_key(&key) || Arc::ptr_eq(tag, &self.untagged))
+    }
+
     /// Forgets the runs of streams the feed dropped: they send nothing more.
     pub(super) fn retain(&mut self, pods: &PodSetStatus) {
         let live: HashSet<usize> = pods
@@ -834,6 +940,9 @@ impl Streams {
         let untagged = Arc::as_ptr(&self.untagged) as usize;
         self.runs
             .retain(|key, _| live.contains(key) || *key == untagged);
+        if let Some(admitted) = &mut self.admitted {
+            admitted.retain(|key, _| live.contains(key));
+        }
     }
 
     #[cfg(test)]

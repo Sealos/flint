@@ -167,6 +167,38 @@ fn streams_the_feed_dropped_are_forgotten() {
     assert_eq!(streams.runs(), 1);
 }
 
+#[test]
+fn a_bound_recording_keeps_only_the_lines_of_admitted_pods() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, id) = open_store(dir.path());
+    let (ours, replacement) = (tag("web-1", "app"), tag("web-2", "app"));
+    let mut streams = Streams::new(LineSource::new("", ""));
+    streams.bind();
+    streams.admit(&pods_streaming(&[&ours]));
+    let both = pods_streaming(&[&ours, &replacement]);
+    assert!(
+        streams.unadmitted(&both),
+        "a pod listed since is not admitted"
+    );
+    let mut buffer = LogBuffer::new(1000);
+    buffer.push(line(&ours, "ours"));
+    buffer.push(line(&replacement, "theirs"));
+    let mut rows = Vec::new();
+
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
+
+    let lines = stored(&mut store, id, rows);
+    assert_eq!(lines, ["web-1/app ours"], "only the admitted pod's line");
+
+    streams.admit(&both);
+    assert!(!streams.unadmitted(&both));
+    buffer.push(line(&replacement, "later"));
+    let mut rows = Vec::new();
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
+    let lines = stored(&mut store, id, rows);
+    assert!(has(&lines, "web-2/app later"), "{lines:?}");
+}
+
 fn pods_streaming(sources: &[&Arc<LineSource>]) -> PodSetStatus {
     PodSetStatus {
         streams: sources

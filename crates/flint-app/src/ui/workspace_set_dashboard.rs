@@ -287,7 +287,9 @@ impl Workspace {
                 server: member.server().to_owned(),
                 // Known only while the context is still on the member's server and endpoint.
                 definition: on_admitted.map_or(0, |c| c.definition),
-                fingerprint: on_admitted.and_then(|c| c.fingerprint).unwrap_or(0),
+                // The whole definition the member was admitted on, which its rows were read on;
+                // a token changed since is refused when Record checks it.
+                fingerprint: on_admitted.and(member.fingerprint()).unwrap_or(0),
                 thresholds: model
                     .settings
                     .thresholds_for(cluster, Some(member.server())),

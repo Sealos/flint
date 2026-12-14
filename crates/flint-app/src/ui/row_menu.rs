@@ -488,8 +488,9 @@ struct OpenedOn {
     detail: Entity<DetailView>,
     object: ObjectRef,
     pin: Option<ReadPin>,
-    /// The fingerprint of the cluster's whole definition then, read with `pin`: Record is bound
-    /// to it, so a changed user or credential on the same server is not what was read.
+    /// The fingerprint of the cluster's whole definition the row was read on: Record and Stop
+    /// Recording are bound to it, so a changed user or credential on the same server is not
+    /// what was read.
     fingerprint: Option<u64>,
 }
 
@@ -498,9 +499,7 @@ impl OpenedOn {
         let detail = ws.detail_view()?;
         let object = detail.read(cx).object().clone();
         let pin = ws.row_pin(&object.cluster, cx);
-        let fingerprint = ws
-            .cluster_summary(&object.cluster, cx)
-            .and_then(|summary| summary.fingerprint);
+        let fingerprint = detail.read(cx).read_fingerprint();
         Some(OpenedOn {
             detail,
             object,
@@ -642,6 +641,19 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
             ws.cluster_names(cx).exact(&object.cluster)
         )),
     };
+    // The whole definition the row was read on: another user or credential on the same server
+    // keeps the pin but not this.
+    let fingerprint_changed = || {
+        let now = ws
+            .cluster_summary(&object.cluster, cx)
+            .and_then(|summary| summary.fingerprint);
+        (opened.fingerprint.is_none() || now != opened.fingerprint).then(|| {
+            format!(
+                "{} has changed since this row was read",
+                ws.cluster_names(cx).exact(&object.cluster)
+            )
+        })
+    };
     let show_pods = detail.is_workload().then(|| ShowPodsEntry {
         can: match ws.show_pods_blocked(&object.cluster, cx).or_else(moved) {
             Some(why) => Err(first_line(&why, MAX_REASON)),
@@ -670,8 +682,9 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
             .and_then(|at| ws.running_recording(at))
             .map(|id| StopRecordingById { id: id.0 });
         let can = match (&stop, state) {
-            // A row read before its context moved stops nothing on the new server.
-            (Some(_), _) => match moved() {
+            // A row read before its context moved, or was given another user or credential,
+            // stops nothing on the new connection.
+            (Some(_), _) => match moved().or_else(fingerprint_changed) {
                 Some(why) => Err(first_line(&why, MAX_REASON)),
                 None => Ok(()),
             },
