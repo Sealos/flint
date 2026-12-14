@@ -591,10 +591,10 @@ fn coverage_follows_the_running_watch_and_any_sign_in_wait() {
         background(&down, KeepWatching::Off, None, true),
         Coverage::NeedsSignIn
     );
-    assert_eq!(
-        background(&up, KeepWatching::Off, Some(false), false),
-        Coverage::Paused
-    );
+    let off = background(&up, KeepWatching::Off, Some(false), false);
+    assert_eq!(off, Coverage::OffThisSession);
+    assert_eq!(off.label(), "Off · this session");
+    assert_eq!(Coverage::Paused.label(), "Paused");
     let failed = ConnectionState::Failed(flint_core::SafeErrorText::reduced("failed"));
     assert_eq!(
         background(&failed, KeepWatching::Watching, None, false),
