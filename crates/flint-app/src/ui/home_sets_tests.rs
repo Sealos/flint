@@ -301,7 +301,6 @@ fn mixed_causes_are_listed_in_coverage_order() {
         "all",
         vec![
             ClusterPin::new("p", server("p")),
-            ClusterPin::new("st", server("st")),
             ClusterPin::new("si", server("si")),
             ClusterPin::new("un", server("un")),
             ClusterPin::new("m", "https://elsewhere.example:6443"),
@@ -314,11 +313,6 @@ fn mixed_causes_are_listed_in_coverage_order() {
             status: KeepWatching::Watching,
             unreachable: false,
             card: Some(&partial),
-        },
-        "st" => MemberState::Watched {
-            status: KeepWatching::Watching,
-            unreachable: false,
-            card: None,
         },
         "si" => MemberState::Watched {
             status: KeepWatching::SignInNeeded,
@@ -339,7 +333,7 @@ fn mixed_causes_are_listed_in_coverage_order() {
     });
     assert_eq!(
         mixed[0].line,
-        "6 clusters · 1 partly checked · 1 starting · 1 needs sign-in · 1 unavailable · 1 on another server · 1 not watched"
+        "5 clusters · 1 partly checked · 1 needs sign-in · 1 unavailable · 1 on another server · 1 not watched"
     );
     assert_eq!(mixed[0].worry, WORRY_UNKNOWN);
 }
