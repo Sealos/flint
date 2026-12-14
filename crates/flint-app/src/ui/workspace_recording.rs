@@ -510,24 +510,33 @@ impl Workspace {
     /// Ends recording `id`; what it recorded stays.
     pub(in crate::ui) fn stop_recording(&mut self, id: RecordingId, cx: &mut Context<Self>) {
         let core = self.model.read(cx).core().clone();
+        let ran_here = self.is_running(id);
         let stopped = core.stop_recording(id);
         let task = cx.spawn(async move |this, cx| {
             let stopped = stopped.await;
-            // Not running here: say whether it ended or another Flint on this computer runs it.
-            let elsewhere = match stopped {
-                true => false,
+            // Not running here: say whether it ended, another Flint on this computer runs it, or
+            // it ran here and stopped without its end saved (it lists as interrupted).
+            let listed = match stopped {
+                true => None,
                 false => core
                     .list_recordings()
                     .await
                     .ok()
-                    .and_then(|all| all.into_iter().find(|s| s.id == id))
-                    .is_some_and(|s| s.running()),
+                    .and_then(|all| all.into_iter().find(|s| s.id == id)),
             };
+            let elsewhere = listed.as_ref().is_some_and(|s| s.running());
+            let unsaved = ran_here && listed.as_ref().is_some_and(|s| s.abandoned);
             let _ = this.update(cx, |ws, cx| {
                 match (stopped, elsewhere) {
                     (true, _) => {}
                     (false, true) => ws.refuse(
                         "The recording runs in another Flint window or app: stop it there".into(),
+                        cx,
+                    ),
+                    (false, false) if unsaved => ws.refuse(
+                        "The recording stopped, but its end could not be saved: it lists as \
+                         interrupted"
+                            .into(),
                         cx,
                     ),
                     (false, false) => ws.refuse("The recording had already ended".into(), cx),
@@ -585,7 +594,7 @@ impl Workspace {
         // looks the same: a recording that started and ended between two reads coalesces into
         // one unchanged list, yet is a new row on the Recordings screen.
         if let Some(view) = self.recordings.clone() {
-            view.update(cx, |view, cx| view.refresh(cx));
+            view.update(cx, |view, cx| view.refresh_running(cx));
         }
         if self.recording_actions.running == running {
             return;
