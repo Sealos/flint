@@ -523,7 +523,7 @@ async fn a_recording_whose_core_is_gone_ends_as_interrupted() {
             recordings::Entry {
                 stop: Some(stop),
                 ended: told.clone(),
-                server: "https://dev".into(),
+                recording: running_of(id),
                 object: Default::default(),
             },
         );
