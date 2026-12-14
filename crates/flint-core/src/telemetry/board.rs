@@ -147,9 +147,15 @@ impl Carried {
     fn read(&self) -> ClusterTelemetry {
         let stopped = self.carry == CarryAs::Stopped;
         ClusterTelemetry {
-            // As read, so views show them. Their discovery vouches for no kind, so no reader
-            // raises or clears a problem or an alert on them.
-            snapshot: Arc::clone(&self.snapshot),
+            // As read while another feed takes over, so views show them. Stopped, they are aged
+            // as a held feed's are: nothing checks the cluster now, which the views say instead
+            // of showing them as current. Their discovery vouches for no kind either way, so no
+            // reader raises or clears a problem or an alert on them.
+            snapshot: if stopped {
+                aged(&self.snapshot, "kubeconfig paused", Timestamp::now())
+            } else {
+                Arc::clone(&self.snapshot)
+            },
             reads: self.reads.clone(),
             stopped,
             carried: !stopped,

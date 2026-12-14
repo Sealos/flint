@@ -273,6 +273,30 @@ fn a_cluster_that_cannot_be_read_is_unknown_never_zero() {
     );
 }
 
+// #1261: a connected cluster whose kubeconfig definition is paused keeps its last values, aged
+// by the core as a held feed's are. Nothing checks it now, so its overview never says "No
+// problems found." and its tiles count nothing.
+#[test]
+fn a_paused_clusters_last_values_never_read_as_no_problems() {
+    let snapshot = snapshot(
+        Availability::CannotBeChecked(Some(failure(
+            FailureCause::Failed,
+            "kubeconfig paused; showing last values, 2 minutes old",
+        ))),
+        MetricsCheck::Waiting,
+    );
+    let model = build(&snapshot, &TrendStore::new(), None, None);
+    assert!(
+        matches!(model.status, DashboardStatus::CannotBeChecked(_)),
+        "{:?}",
+        model.status
+    );
+    assert!(matches!(model.problems, ProblemsPanel::Unknown));
+    for tile in &model.tiles {
+        assert_eq!(tile.count, None, "{}", tile.label);
+    }
+}
+
 #[test]
 fn events_and_claims_do_not_depend_on_the_watched_kinds() {
     let snapshot = snapshot(Availability::CannotBeChecked(None), MetricsCheck::Waiting);

@@ -487,6 +487,15 @@ async fn a_connected_cluster_paused_keeps_its_values_stopped() {
         .get("other")
         .expect("its last values stay");
     assert!(kept.stopped && !kept.carried, "{kept:?}");
+    // Nothing checks it now: shown as last values, never as a check that found no problems.
+    assert!(
+        matches!(
+            kept.snapshot.availability,
+            crate::telemetry::Availability::CannotBeChecked(Some(_))
+        ),
+        "{:?}",
+        kept.snapshot.availability
+    );
     // Still so on the next publish: a pause is no handover that would end.
     presence(&mut manager, "other");
     assert!(manager.telemetry.get("other").is_some_and(|t| t.stopped));
