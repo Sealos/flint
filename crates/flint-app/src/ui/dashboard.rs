@@ -326,6 +326,8 @@ pub enum DashboardEvent {
     OpenShortWorkloads(&'static str),
     /// A row's object was not opened. Holds why, to show.
     CannotOpen(String),
+    /// Another history range was picked.
+    HistoryRangeChanged(HistoryRange),
 }
 
 /// Why a dashboard read has no current value.
@@ -1433,6 +1435,7 @@ impl DashboardView {
             .bind::<OpenShortWorkloads>(Self::open_short_workloads)
             .bind::<SetHistoryRange>(|this, action, _, cx| {
                 this.range = action.range;
+                cx.emit(DashboardEvent::HistoryRangeChanged(action.range));
                 cx.notify();
             })
             .bind::<FocusNextLink>(|this, _, window, cx| this.move_focus(true, window, cx))
@@ -1503,6 +1506,11 @@ impl DashboardView {
     #[cfg(test)]
     pub fn model(&self) -> &DashboardModel {
         &self.model
+    }
+
+    #[cfg(test)]
+    pub fn history_range(&self) -> HistoryRange {
+        self.range
     }
 
     /// A click may come from a frame older than the model, so the tile is checked again.
