@@ -510,11 +510,7 @@ impl UsageValues {
     ) -> Option<Bar> {
         let (values, scales) = self.of_role(role)?;
         let used = self.known_value(values, row)?;
-        let metric = match role {
-            ColumnRole::CpuUsage => ThresholdMetric::CpuPercent,
-            _ => ThresholdMetric::MemoryPercent,
-        };
-        list_usage_bar::bar(used, *scales.get(row)?, thresholds.get(metric))
+        list_usage_bar::bar(used, *scales.get(row)?, thresholds.get(usage_metric(role)?))
     }
 
     /// What hovering `row`'s cell says, if it has a reading.
@@ -566,7 +562,15 @@ impl UsageValues {
 }
 
 pub(in crate::ui) fn is_usage(role: ColumnRole) -> bool {
-    matches!(role, ColumnRole::CpuUsage | ColumnRole::MemoryUsage)
+    usage_metric(role).is_some()
+}
+
+fn usage_metric(role: ColumnRole) -> Option<ThresholdMetric> {
+    match role {
+        ColumnRole::CpuUsage => Some(ThresholdMetric::CpuPercent),
+        ColumnRole::MemoryUsage => Some(ThresholdMetric::MemoryPercent),
+        _ => None,
+    }
 }
 
 /// A raw amount as its column shows it.
@@ -650,12 +654,20 @@ impl ListUsage {
         std::mem::replace(&mut self.thresholds, thresholds) != thresholds
     }
 
+    pub(in crate::ui) fn legend(&self, role: ColumnRole, kind: &KindId) -> Option<String> {
+        let threshold = self.thresholds.get(usage_metric(role)?);
+        Some(list_usage_bar::legend(
+            threshold,
+            matches!(UsageSubject::of(kind), Some(UsageSubject::Nodes)),
+        ))
+    }
+
     /// The bar of a usage column's cell for the row at `row` of the snapshot drawn.
     pub(in crate::ui) fn bar(&self, role: ColumnRole, row: usize) -> Option<Bar> {
         self.values.bar(role, row, &self.thresholds)
     }
 
-    /// The width, in characters, of the slot a usage column's values are right-aligned in: its
+    /// The width, in characters, reserved for a usage column's values: its
     /// widest value and the marker's room. The bar sits directly before it.
     pub(in crate::ui) fn slot_chars(&self, role: ColumnRole) -> usize {
         self.values.chars(role) + MARKER_CHARS
@@ -930,6 +942,10 @@ mod tests {
         let thresholds = Thresholds::default();
         let cpu = values.bar(ColumnRole::CpuUsage, 0, &thresholds).unwrap();
         assert_eq!((cpu.fill, cpu.tick), (0.5, Some(0.5)));
+        assert_eq!(
+            values.hover(ColumnRole::CpuUsage, 0).unwrap(),
+            "Using 10m\nRequest: 10m (100% used)\nLimit: 20m (50% used)"
+        );
         // A request and no limit: the bar ends at the request, and use past it is over.
         let memory = values.bar(ColumnRole::MemoryUsage, 0, &thresholds).unwrap();
         assert_eq!(memory.fill, 1.);
