@@ -29,7 +29,7 @@ use std::collections::HashMap;
 
 use crate::dashboard::{ProblemCategory, ProblemCounts};
 use crate::external_secrets::{EsKind, health::Subject as EsSubject};
-use crate::problems::{ProblemId, ProblemSeverity, ProblemSubject, Scaler, WorkloadKind};
+use crate::problems::{Problem, ProblemId, ProblemSeverity, ProblemSubject, Scaler, WorkloadKind};
 
 /// The kind of object a problem is counted against: one resource list each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -303,6 +303,20 @@ impl ProblemObjects {
             by_kind: Default::default(),
             settling: Vec::new(),
         }
+    }
+
+    /// The objects of `problems` with every category read, leaving out the `settling` ones. For a
+    /// pass whose hold-downs were already judged elsewhere.
+    pub(crate) fn from_problems(problems: &[Problem], settling: &[ProblemId]) -> Self {
+        let mut objects = ObjectsBuilder::new();
+        for problem in problems {
+            if settling.contains(&problem.id) {
+                objects.settling(&problem.id);
+            } else {
+                objects.add(&problem.id.subject, problem.severity());
+            }
+        }
+        objects.finish(|_| true, 0, 0)
     }
 
     /// The tile counts.

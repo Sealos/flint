@@ -370,8 +370,9 @@ impl TelemetrySnapshot {
     }
 
     /// The objects of `kind` with a counted problem, `None` when this pass could not read every
-    /// kind they come from: a ScaledObject's problems are its own and its HPA's. An add-on's kind
-    /// the cluster does not serve has none. Last values kept from an unreachable cluster are not
+    /// kind they come from: a ScaledObject's problems are its own and its HPA's, and an
+    /// ExternalSecret's depend on every External Secrets kind and its target Secret. An add-on's
+    /// kind the cluster does not serve has none. Last values kept from an unreachable cluster are not
     /// a read.
     pub fn kind_problems(&self, kind: ObjectKind) -> Option<&KindTally> {
         if !matches!(
@@ -387,6 +388,14 @@ impl TelemetrySnapshot {
                 read(WatchedKind::ScaledObjects)
                     && (*self.kind(WatchedKind::ScaledObjects) != KindCheck::Current
                         || *self.kind(WatchedKind::HorizontalPodAutoscalers) == KindCheck::Current)
+            }
+            // Its count waits for every External Secrets kind and every target it checks, as
+            // the category's does: an ExternalSecret whose target could not be verified may be
+            // failing unseen.
+            ObjectKind::ExternalSecrets => {
+                read(WatchedKind::ExternalSecrets)
+                    && self.unverified.is_empty()
+                    && self.counts.get(ProblemCategory::ExternalSecrets).is_some()
             }
             _ => read(watched_of(kind)),
         };
@@ -761,3 +770,7 @@ pub async fn start_for_tests(
         watch::channel(SideDemand::EVERYTHING).1,
     ))
 }
+
+#[cfg(test)]
+#[path = "kind_problems_tests.rs"]
+mod kind_problems_tests;

@@ -601,7 +601,8 @@ fn namespace_problems_count_pods_pending_past_threshold_and_workloads_once() {
         in_namespace(problem(ProblemKind::NodeNotReady, node("n1")), "other"),
         problem(ProblemKind::JobFailed, job("j")),
     ];
-    let by_namespace = namespace_problems(&problems, &[], &[]).unwrap();
+    let by_namespace =
+        namespace_problems(&ProblemObjects::from_problems(&problems, &[]), &[]).unwrap();
     assert_eq!(
         by_namespace.get("ns"),
         Some(&2),
@@ -627,7 +628,8 @@ fn namespace_problems_count_pods_pending_past_threshold_and_workloads_once() {
 fn namespace_problems_leave_out_a_shortfall_still_in_its_hold_down() {
     let held = workload(WorkloadKind::StatefulSet, "held");
     let settling = [held.id.clone()];
-    let counts = namespace_problems(&[held], &settling, &[]).unwrap();
+    let counts =
+        namespace_problems(&ProblemObjects::from_problems(&[held], &settling), &[]).unwrap();
     assert!(counts.is_empty());
 }
 
@@ -640,9 +642,15 @@ fn namespace_problems_are_unavailable_when_pods_or_workloads_could_not_be_checke
         ProblemKind::WorkloadShort,
     ] {
         assert!(
-            namespace_problems(&problems, &[], &[kind]).is_none(),
+            namespace_problems(&ProblemObjects::from_problems(&problems, &[]), &[kind]).is_none(),
             "{kind:?}"
         );
     }
-    assert!(namespace_problems(&problems, &[], &[ProblemKind::JobFailed]).is_some());
+    assert!(
+        namespace_problems(
+            &ProblemObjects::from_problems(&problems, &[]),
+            &[ProblemKind::JobFailed]
+        )
+        .is_some()
+    );
 }

@@ -346,39 +346,27 @@ impl ProblemSummariser {
     }
 }
 
-/// Failing pods and short workloads per namespace, from the problems of one telemetry pass.
+/// Failing pods and short workloads per namespace, from the counted objects of one pass.
 ///
 /// These are the objects the dashboard's two pod and workload counts add up, so a namespace's
-/// count and the cluster's agree: a StatefulSet or DaemonSet shortfall still inside its hold-down
-/// (`settling`) is left out. `None` when the pass could not check either category, because a
-/// count that could not be read must not show as zero.
+/// count and the cluster's agree, and a shortfall still inside its hold-down is left out as it is
+/// there. `None` when the pass could not check either category, because a count that could not
+/// be read must not show as zero.
 pub fn namespace_problems(
-    problems: &[Problem],
-    settling: &[ProblemId],
+    objects: &ProblemObjects,
     unchecked: &[ProblemKind],
 ) -> Option<HashMap<String, u32>> {
-    let in_column = |category| {
-        matches!(
-            category,
-            ProblemCategory::FailingPods | ProblemCategory::ShortWorkloads
-        )
-    };
+    let column = [
+        ProblemCategory::FailingPods,
+        ProblemCategory::ShortWorkloads,
+    ];
     if unchecked
         .iter()
-        .any(|kind| in_column(ProblemCategory::of_kind(*kind)))
+        .any(|kind| column.contains(&ProblemCategory::of_kind(*kind)))
     {
         return None;
     }
-    let mut objects = ObjectsBuilder::new();
-    for problem in problems {
-        if !settling.contains(&problem.id) {
-            objects.add(&problem.id.subject, problem.severity());
-        }
-    }
-    Some(objects.finish(|_| true, 0, 0).by_namespace(&[
-        ProblemCategory::FailingPods,
-        ProblemCategory::ShortWorkloads,
-    ]))
+    Some(objects.by_namespace(&column))
 }
 
 /// How many of `events` are Warnings last seen within [`WARNING_EVENT_WINDOW`] of `now`.

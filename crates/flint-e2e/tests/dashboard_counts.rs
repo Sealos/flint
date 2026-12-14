@@ -413,10 +413,10 @@ async fn up_65_a_short_stateful_set_is_not_counted_while_it_is_held_down() {
     assert!(server.writes().is_empty());
 }
 
-/// What each view counts of one category, from the feed's counted objects: the cluster's badge
-/// (its critical objects), the tile, the names in the list the tile opens and the list kind's own
-/// count, which the navigation badge shows.
-fn views(
+/// What core's tally gives for one category: its badge total, the category's count, the names of
+/// the objects that count holds and the list kind's own count. The app does not read these yet:
+/// they are the counts its views are to share (#1263).
+fn tally(
     snapshot: &TelemetrySnapshot,
     category: ProblemCategory,
     kind: ObjectKind,
@@ -442,15 +442,17 @@ fn views(
     )
 }
 
-// covers #1263: a pod with two crash-looping containers is two problems but one object, so the
-// cluster's badge, the failing-pods tile and the Pods list each count it once; and a short
-// StatefulSet still inside its hold-down is in neither the tile nor the list the tile opens.
+// covers #1263 in core: a pod with two crash-looping containers is two problems but one object,
+// so core's tally counts it once in its badge total, its failing-pods count, that count's objects
+// and its Pods count; and a short StatefulSet still inside its hold-down is in neither the
+// short-workloads count nor its objects. The app's sidebar, tiles and lists still count on their
+// own; checking that they read these counts comes with them.
 #[tokio::test]
-async fn problem_counts_agree_between_the_badge_the_tile_and_the_list() {
+async fn core_tally_counts_each_problem_object_once() {
     let server = FakeApiServer::start().await.unwrap();
     let (before, _, _) = dashboard(&server).await;
     let (badge, tile, listed, kind) =
-        views(&before, ProblemCategory::FailingPods, ObjectKind::Pods);
+        tally(&before, ProblemCategory::FailingPods, ObjectKind::Pods);
 
     let mut twin = FakePod::new("demo", "twin", &["app", "side"]);
     for container in ["app", "side"] {
@@ -477,16 +479,16 @@ async fn problem_counts_agree_between_the_badge_the_tile_and_the_list() {
         "two problems, one per container: {snapshot:#?}"
     );
     let (badge_now, tile_now, listed_now, kind_now) =
-        views(&snapshot, ProblemCategory::FailingPods, ObjectKind::Pods);
-    // One more object on the tile, in its list and on the Pods badge; the cluster's badge also
-    // takes the short Deployment, but not the settling StatefulSet.
+        tally(&snapshot, ProblemCategory::FailingPods, ObjectKind::Pods);
+    // One more object in the failing-pods count, its objects and the Pods count; the badge total
+    // also takes the short Deployment, but not the settling StatefulSet.
     assert_eq!(tile_now, tile + 1, "{snapshot:#?}");
     assert_eq!(kind_now, kind + 1, "{snapshot:#?}");
     assert_eq!(listed_now.len(), listed.len() + 1);
     assert!(listed_now.contains(&"twin".to_owned()), "{listed_now:?}");
     assert_eq!(badge_now, badge + 2, "{snapshot:#?}");
 
-    let (_, short, short_listed, _) = views(
+    let (_, short, short_listed, _) = tally(
         &snapshot,
         ProblemCategory::ShortWorkloads,
         ObjectKind::StatefulSets,
