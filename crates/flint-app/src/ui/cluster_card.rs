@@ -21,6 +21,7 @@ use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck, WatchedKi
 use flint_core::thresholds::{ThresholdLevel, Thresholds};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -559,14 +560,20 @@ fn metric_row(id: String, metric: &MetricTile, theme: &Theme) -> impl IntoElemen
 /// Wraps each control of a card, by a key of its own, so the screen can scroll to it.
 pub(in crate::ui) type CardPart<'a> = dyn FnMut(String, AnyElement) -> AnyElement + 'a;
 
+pub(in crate::ui) enum CardLayout {
+    Dashboard,
+    Home,
+}
+
 /// Draws `card`. A click on its name or a count performs what `actions` names, from `focus`.
 pub(in crate::ui) fn render_card(
     card: &ClusterCard,
     actions: &CardActions,
     focus: &FocusHandle,
     theme: &Theme,
+    layout: CardLayout,
     part: &mut CardPart<'_>,
-) -> impl IntoElement + use<> {
+) -> Stateful<Div> {
     let cluster = &card.cluster;
     let opens = card.state.counts();
     let title = h_flex()
@@ -659,6 +666,40 @@ pub(in crate::ui) fn render_card(
         .enumerate()
         .map(|(at, row)| part(format!("set-card-row-{cluster}-{at}"), row))
         .collect();
+    let home = matches!(layout, CardLayout::Home);
+    // On Home a plain name occupies the same space as the compact button on live cards.
+    let header = if home {
+        v_flex()
+            .h_8()
+            .justify_center()
+            .child(header)
+            .into_any_element()
+    } else {
+        header
+    };
+    let note = card.note().map(|note| {
+        div()
+            .id(SharedString::from(format!("set-card-note-{cluster}")))
+            .aria_label(note.clone())
+            .text_xs()
+            .text_color(theme.warning)
+            .when(home, |el| {
+                let full = note.clone();
+                el.line_height(rems(1.))
+                    .line_clamp(2)
+                    .text_ellipsis()
+                    .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+            })
+            .child(note)
+            .test_support()
+            .into_any_element()
+    });
+    // Reserve both lines even when there is no message.
+    let note = if home {
+        Some(div().h_8().children(note).into_any_element())
+    } else {
+        note
+    };
     v_flex()
         .id(SharedString::from(format!("set-card-{cluster}")))
         .aria_label(card.description())
@@ -670,17 +711,7 @@ pub(in crate::ui) fn render_card(
         .border_1()
         .border_color(card.tone().border(theme))
         .child(header)
-        .when_some(card.note(), |el, note| {
-            el.child(
-                div()
-                    .id(SharedString::from(format!("set-card-note-{cluster}")))
-                    .aria_label(note.clone())
-                    .text_xs()
-                    .text_color(theme.warning)
-                    .child(note)
-                    .test_support(),
-            )
-        })
+        .children(note)
         .children(rows)
         .when(card.cpu.is_some() || card.memory.is_some(), |el| {
             el.child(
@@ -698,5 +729,4 @@ pub(in crate::ui) fn render_card(
                     ),
             )
         })
-        .test_support()
 }
