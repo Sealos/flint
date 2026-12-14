@@ -316,7 +316,8 @@ impl ProblemObjects {
     }
 
     /// The objects `category`'s tile counts, which its list shows. `None` when the category could
-    /// not be read, as its count is.
+    /// not be read, as its count is. Warning events and pending claims are counted by the caller
+    /// and have no objects here, so theirs is always empty.
     pub fn in_category(
         &self,
         category: ProblemCategory,
@@ -350,7 +351,9 @@ impl ProblemObjects {
     }
 
     /// The objects the tiles count, by their worst severity: the same objects as the tile counts,
-    /// over the categories that could be read.
+    /// over the categories that could be read. Like [`ProblemCounts::known_total`], it leaves out
+    /// an unread category even where some of its problems are known, so show such a cluster's
+    /// unknown state beside it, as [`ProblemCounts::attention_rank`] orders it.
     pub fn badge(&self) -> SeverityCounts {
         let mut counts = SeverityCounts::default();
         for object in self.counted() {
@@ -414,13 +417,13 @@ impl ObjectsBuilder {
     /// A counted problem about `subject`.
     pub(crate) fn add(&mut self, subject: &ProblemSubject, severity: ProblemSeverity) {
         let object = ProblemObject::of_subject(subject, severity);
-        match self.index.get(&object.key()) {
-            Some(&at) => {
-                let known = &mut self.objects[at];
+        match self.index.entry(object.key()) {
+            std::collections::hash_map::Entry::Occupied(at) => {
+                let known = &mut self.objects[*at.get()];
                 known.severity = known.severity.max(severity);
             }
-            None => {
-                self.index.insert(object.key(), self.objects.len());
+            std::collections::hash_map::Entry::Vacant(at) => {
+                at.insert(self.objects.len());
                 self.objects.push(object);
             }
         }
