@@ -1272,7 +1272,15 @@ fn up_141_set_totals_keep_unknown_members_and_prefer_a_store_link() {
 async fn coming_back_to_the_overview_draws_what_it_last_showed(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (t, view) = open_set(cx, dir.path()).await;
-    let shown = view.read_with(cx, |view, _| view.model.clone());
+    // Cards of no running feed: the hand-fed feeds of `open_set` are not the core's, so a view
+    // opened without them would take their cards down as stale, rightly.
+    let shown = view.read_with(cx, |view, _| {
+        let mut model = view.model.clone();
+        for card in &mut model.cards {
+            card.feed = None;
+        }
+        model
+    });
     // As a finished build lands.
     cx.update_window(t.window, |_, _, cx| {
         t.workspace
