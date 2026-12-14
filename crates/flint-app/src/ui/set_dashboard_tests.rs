@@ -923,12 +923,12 @@ async fn closing_the_set_closes_its_dashboard(cx: &mut TestAppContext) {
     let (t, _view) = open_set(cx, dir.path()).await;
     t.dispatch(cx, "cluster_sets::CloseClusterSet", Value::Null)
         .unwrap();
-    // An unsaved set asks before it closes.
+    // An unsaved set asks before it closes: Discard.
     cx.wait_for(t.window, WAIT, |window, cx| {
         gpui_kit::component::WindowExt::has_active_dialog(window, cx)
     })
     .await;
-    t.click(cx, "ok");
+    t.click(cx, "alternative");
     cx.run_until_parked();
     assert!(!dashboard_open(cx, &t));
     assert!(!t.workspace.read_with(cx, |ws, _| ws.set_is_open_for_test()));

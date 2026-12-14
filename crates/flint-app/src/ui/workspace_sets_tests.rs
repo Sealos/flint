@@ -1274,7 +1274,7 @@ async fn discarding_keeps_the_left_out_notice(cx: &mut TestAppContext) {
     t.click(cx, "ok");
     // The set it replaces was never saved: that asks as well.
     asked_about_unsaved_set(cx, t).await;
-    t.click(cx, "ok");
+    t.click(cx, "alternative");
     answered(cx, t).await;
     let workspace = t.workspace.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| {
@@ -3141,7 +3141,7 @@ async fn clicking_the_active_non_member_leaves_the_set(cx: &mut TestAppContext) 
     )
     .unwrap();
     asked_about_unsaved_set(cx, &t).await;
-    t.click(cx, "ok");
+    t.click(cx, "alternative");
     answered(cx, &t).await;
     assert!(!set_is_open(cx, &t), "the set closed");
     assert!(t.find(cx, "cluster-set-view").is_none());
@@ -3183,7 +3183,7 @@ async fn leaving_an_unsaved_set_with_an_edit_asks_each_once(cx: &mut TestAppCont
     asked(cx, &t).await;
     t.click(cx, "ok");
     asked_about_unsaved_set(cx, &t).await;
-    t.click(cx, "ok");
+    t.click(cx, "alternative");
     answered(cx, &t).await;
     cx.run_until_parked();
     assert!(!set_is_open(cx, &t), "the set closed");
