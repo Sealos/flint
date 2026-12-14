@@ -692,10 +692,11 @@ async fn a_blocked_members_recording_can_still_be_stopped(cx: &mut TestAppContex
     let row = open_beta_row(cx, dir.path()).await;
     let t = &row.t;
     let detail = t.detail(cx).expect("the row's detail");
-    let (before, after, stops) = t.workspace.update(cx, |ws, cx| {
+    let (before, after, stops, menu_open, menu_after) = t.workspace.update(cx, |ws, cx| {
         ws.detail = Some(detail.clone());
         ws.pretend_detail_recorded(None, cx);
         let before = ws.record_button(cx);
+        let opened = crate::ui::row_menu::row_actions_opened(ws, cx).expect("a row menu");
         ws.sets
             .running
             .as_mut()
@@ -703,8 +704,22 @@ async fn a_blocked_members_recording_can_still_be_stopped(cx: &mut TestAppContex
             .disconnected
             .insert("kind-beta".into());
         ws.tell_detail_sessions_blocked(cx);
-        (before, ws.record_button(cx), ws.selected_running(cx))
+        let record = |actions: Option<crate::ui::row_menu::RowActions>| {
+            let entry = actions.and_then(|a| a.record).expect("a record entry");
+            (entry.stop.is_some(), entry.can)
+        };
+        (
+            before,
+            ws.record_button(cx),
+            ws.selected_running(cx),
+            record(opened(ws, cx)),
+            record(crate::ui::row_menu::row_actions(ws, cx)),
+        )
     });
+    // A row menu, whether open before the member was blocked or opened after, offers Stop
+    // Recording, as the detail pane does.
+    assert_eq!(menu_open, (true, Ok(())), "a menu already open");
+    assert_eq!(menu_after, (true, Ok(())), "a menu opened since");
     assert_eq!(before, Some(RecordButton::Stop));
     assert_eq!(
         after,

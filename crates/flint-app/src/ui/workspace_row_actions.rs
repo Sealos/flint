@@ -91,34 +91,6 @@ impl Workspace {
         })
     }
 
-    /// Why something read on `cluster` with `pin` and the whole definition `fingerprint` is no
-    /// longer on the connection it was read on: the context moved (`pin`), or was given another
-    /// user, token, exec plugin or TLS setting on the same server (`fingerprint`). `None` while
-    /// it still is. Unknown is changed.
-    pub(in crate::ui) fn read_changed(
-        &self,
-        cluster: &str,
-        pin: Option<&ReadPin>,
-        fingerprint: Option<u64>,
-        cx: &App,
-    ) -> Option<String> {
-        let shown = || self.cluster_names(cx).exact(cluster);
-        let Some(pin) = pin else {
-            return Some(format!(
-                "{} is not on the connection this row was read on",
-                shown()
-            ));
-        };
-        if let Some(why) = self.row_pin_changed(cluster, pin, cx) {
-            return Some(why);
-        }
-        let now = self
-            .cluster_summary(cluster, cx)
-            .and_then(|summary| summary.fingerprint);
-        (fingerprint.is_none() || now != fingerprint)
-            .then(|| format!("{} has changed since this row was read", shown()))
-    }
-
     pub(super) fn copy_row_name(
         &mut self,
         a: &CopyRowName,

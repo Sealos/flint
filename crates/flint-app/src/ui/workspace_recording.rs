@@ -402,15 +402,32 @@ impl Workspace {
         let Some(detail) = self.detail.as_ref().map(|d| d.read(cx)) else {
             return false;
         };
-        let Some(summary) = self.cluster_summary(&detail.object().cluster, cx) else {
+        let cluster = &detail.object().cluster;
+        let now = self
+            .cluster_summary(cluster, cx)
+            .and_then(|summary| summary.info.server.clone());
+        let read_on = detail.row_server().map(str::to_owned).or(now);
+        self.same_connection(cluster, read_on.as_deref(), detail.read_fingerprint(), cx)
+    }
+
+    /// Whether something of `cluster` read from `server` on the whole definition `fingerprint`
+    /// is on the connection the cluster is defined with now, whether or not a session can run
+    /// on it now. What a Stop of its recording needs: the detail pane and a row menu both ask.
+    pub(in crate::ui) fn same_connection(
+        &self,
+        cluster: &str,
+        server: Option<&str>,
+        fingerprint: Option<u64>,
+        cx: &App,
+    ) -> bool {
+        let Some(summary) = self.cluster_summary(cluster, cx) else {
             return false;
         };
         let now = summary.info.server.as_deref();
-        let read_on = detail.row_server().or(now);
         now.is_some()
-            && now == read_on
-            && detail.read_fingerprint().is_some()
-            && summary.fingerprint == detail.read_fingerprint()
+            && now == server
+            && fingerprint.is_some()
+            && summary.fingerprint == fingerprint
     }
 
     /// Why the detail pane's object is not on the connection it was read on, if it is not
