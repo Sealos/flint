@@ -1269,15 +1269,16 @@ async fn up_and_down_scroll_home_to_the_focused_control(cx: &mut TestAppContext)
     }
 }
 
-// #1157: a card that needs confirming shows no counts, so Home has nothing polled for it, even
-// while the cluster's own foreground feed runs. Against the fake API server: `b` is selected,
-// but its Keep Watching was turned on for another server, so its card waits for confirmation.
+// #1157 and #1261: a cluster whose Keep Watching needs confirming, selected and read by its own
+// feed, is watching on Home as in the sidebar, and its card shows the counts that feed reads.
+// Against the fake API server: `b` is selected, but its Keep Watching was turned on for another
+// server.
 #[gpui_kit::test]
-async fn a_card_needing_confirmation_has_no_counts_polled(cx: &mut TestAppContext) {
+async fn a_selected_cluster_needing_confirmation_is_watching_with_its_counts(cx: &mut TestAppContext) {
     use std::time::{Duration, Instant};
 
     use flint_core::settings::SETTINGS_FILE;
-    use flint_core::telemetry::{Availability, SideRead};
+    use flint_core::telemetry::Availability;
     use flint_e2e::fake_api::{FakeApiServer, Gvr, Options, RequestRecord, write_kubeconfigs};
 
     fn counts_polled(server: &FakeApiServer) -> usize {
@@ -1337,28 +1338,14 @@ async fn a_card_needing_confirmation_has_no_counts_polled(cx: &mut TestAppContex
             .iter()
             .map(|card| (card.cluster.as_str(), card.status))
             .collect::<Vec<_>>(),
-        [("b", "sign-in needed")]
+        [("b", "watching")]
     );
-    // What an earlier reader had read is forgotten at the end of its interval, only if nobody
-    // reads it now: Home must not.
-    until(cx, "b's counts forgotten", Duration::from_secs(60), &|cx| {
-        model.read_with(cx, |model, _| {
-            model
-                .core()
-                .telemetry("b")
-                .is_some_and(|feed| feed.reads.warning_events == SideRead::Waiting)
-        })
-    });
+    // Its card shows counts, so Home has them read.
     let before = counts_polled(&b);
-    let quiet = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < quiet {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while counts_polled(&b) == before {
+        assert!(Instant::now() < deadline, "timed out on b's counts read");
         render(cx, &t);
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(matches!(state(cx, &t).main, Main::Home { .. }));
-    assert_eq!(
-        counts_polled(&b),
-        before,
-        "no Warning events or claims read for a card that needs confirming"
-    );
 }
