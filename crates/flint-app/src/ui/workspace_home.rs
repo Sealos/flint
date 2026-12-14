@@ -277,7 +277,7 @@ impl Workspace {
     pub(in crate::ui) fn home_shown(&self, cx: &App) -> bool {
         let model = self.model.read(cx);
         // With no context at all, the main area keeps saying where Flint looked.
-        if !model.loaded || model.clusters.is_empty() {
+        if self.recordings.is_some() || !model.loaded || model.clusters.is_empty() {
             return false;
         }
         self.home.open
@@ -668,6 +668,17 @@ impl Workspace {
         ))
     }
 
+    pub(in crate::ui) fn open_home_button(&self, cx: &App) -> Button {
+        Button::new("open-home")
+            .xsmall()
+            .ghost()
+            .w_full()
+            .label("Home")
+            .selected(self.home_shown(cx))
+            .tooltip("Every cluster at a glance. The active cluster stays connected.")
+            .on_click(registry::on_click(OpenHome))
+    }
+
     /// The sidebar's Home entry, at its top.
     pub(super) fn render_home_entry(&self, theme: &Theme, cx: &App) -> impl IntoElement {
         div()
@@ -678,16 +689,7 @@ impl Workspace {
             .pb_1()
             .border_b_1()
             .border_color(theme.sidebar_border)
-            .child(
-                Button::new("open-home")
-                    .xsmall()
-                    .ghost()
-                    .w_full()
-                    .label("Home")
-                    .selected(self.home_shown(cx))
-                    .tooltip("Every cluster at a glance. The active cluster stays connected.")
-                    .on_click(registry::on_click(OpenHome)),
-            )
+            .child(self.open_home_button(cx))
             .test_support()
     }
 
