@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use flint_core::alerts::AlertEvent;
 use flint_core::display::middle_truncate;
+use flint_core::handle::ClusterSummary;
 use flint_core::problems::ProblemSeverity;
 use gpui_kit::base::actions::{Confirm, SelectLeft, SelectRight};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -95,7 +96,47 @@ pub(super) struct Row {
     pub investigate: Result<(), String>,
 }
 
+/// Use the click-time check, but describe the current state in the menu.
+fn open_on(
+    goal: &super::AlertGoal,
+    context: &str,
+    origin: &AlertOrigin,
+    clusters: &[ClusterSummary],
+) -> Result<(), String> {
+    if *goal == super::AlertGoal::Fleet {
+        return Ok(());
+    }
+    super::check_origin(context, origin, clusters, context)
+        .map(drop)
+        .map_err(|_| {
+            match clusters.iter().find(|c| c.info.name == context) {
+                None => "cluster is no longer in kubeconfig",
+                Some(c) if !origin.holds(c) => "cluster changed since this alert was raised",
+                Some(_) => "cluster is paused until its kubeconfig is confirmed",
+            }
+            .to_owned()
+        })
+}
+
 impl Row {
+    /// Recheck when the leaf opens, since the inbox can outlive a kubeconfig change.
+    fn can_open(&self, cx: &App) -> Result<(), String> {
+        let (center, alert) = cx
+            .try_global::<super::Alerts>()
+            .and_then(|alerts| {
+                let center = alerts.0.read(cx);
+                Some((center, center.tracker.find(&self.tag)?))
+            })
+            .ok_or_else(|| "alert is no longer available".to_owned())?;
+        let clusters = &center.model.read(cx).clusters;
+        open_on(
+            &super::AlertGoal::of(&alert.event),
+            &alert.notification.cluster,
+            &alert.origin_now(clusters),
+            clusters,
+        )
+    }
+
     pub(super) fn of(
         alert: &RecentAlert,
         investigate: Result<(), String>,
@@ -114,7 +155,16 @@ impl Row {
                 raised_label(alert.at, now, zone)
             },
             unsent: (alert.delivery == super::Delivery::Off).then(|| alert.delivery.text()),
-            investigate,
+            investigate: if matches!(alert.event, AlertEvent::FleetSummary(_)) {
+                use crate::notifications::investigate_prompt::DisabledReason;
+                Err(DisabledReason::SeveralClusters.message().to_owned())
+            } else {
+                investigate.map_err(|why| {
+                    // A prompt refusal captured before this submenu opened may be stale.
+                    why.trim_end_matches(", so the prompt was not copied.")
+                        .to_owned()
+                })
+            },
         }
     }
 
@@ -515,7 +565,7 @@ fn add_by_level<'a>(
         let parent = parent.clone();
         let label = menu_fit::shorten(&row.label(), menu_fit::submenu_chars(window));
         menu = menu.submenu(label, window, cx, move |sub, window, cx| {
-            let sub = alert_menu(menu_fit::fit_menu(sub, window), &row);
+            let sub = alert_menu(menu_fit::fit_menu(sub, window), &row, cx);
             register_menu(&sub, Some(parent.clone()), MenuKind::Leaf, cx);
             sub
         });
@@ -524,7 +574,7 @@ fn add_by_level<'a>(
 }
 
 /// What can be done with one alert, each entry saying only what it does.
-pub(super) fn alert_menu(mut menu: PopupMenu, row: &Row) -> PopupMenu {
+fn alert_menu(mut menu: PopupMenu, row: &Row, cx: &App) -> PopupMenu {
     let tag = row.tag.clone();
     // The whole alert, which its entry may show cut short, then when it was raised.
     let text = SharedString::from(row.text.clone());
@@ -539,9 +589,13 @@ pub(super) fn alert_menu(mut menu: PopupMenu, row: &Row) -> PopupMenu {
     if let Some(unsent) = &row.unsent {
         menu = menu.label(unsent.clone());
     }
-    menu = menu.item(
-        PopupMenuItem::new("Open").on_click(registry::on_click(OpenAlert { tag: tag.clone() })),
-    );
+    let open = row.can_open(cx);
+    menu = menu.item(match &open {
+        Ok(()) => {
+            PopupMenuItem::new("Open").on_click(registry::on_click(OpenAlert { tag: tag.clone() }))
+        }
+        Err(why) => PopupMenuItem::new(format!("Open unavailable: {why}")).disabled(true),
+    });
     if !row.acknowledged {
         menu = menu.item(
             PopupMenuItem::new("Acknowledge")
@@ -563,11 +617,57 @@ pub(super) fn alert_menu(mut menu: PopupMenu, row: &Row) -> PopupMenu {
             }
         }
     }
-    menu.item(match &row.investigate {
-        Ok(()) => PopupMenuItem::new("Investigate with agent (copies a prompt)")
+    menu.item(match open.as_ref().and(row.investigate.as_ref()) {
+        Ok(_) => PopupMenuItem::new("Investigate with agent (copies a prompt)")
             .on_click(registry::on_click(InvestigateAlert { tag })),
         Err(why) => PopupMenuItem::new(format!("Investigate unavailable: {why}")).disabled(true),
     })
+}
+
+#[cfg(test)]
+mod availability_tests {
+    use super::{AlertOrigin, ClusterSummary, open_on};
+    #[test]
+    fn open_checks_the_raising_identity_unless_it_opens_home() {
+        use super::super::{AlertGoal, ConnectionState};
+        use flint_core::kubeconfig::ContextInfo;
+
+        let mut cluster = ClusterSummary {
+            info: ContextInfo {
+                name: "prod".into(),
+                cluster: None,
+                user: None,
+                namespace: None,
+                server: Some("https://prod.example".into()),
+                proxy_url: None,
+                source: "kubeconfig".into(),
+            },
+            state: ConnectionState::Disconnected,
+            generation: 1,
+            definition: 1,
+            endpoint: 1,
+            write_epoch: 0,
+            confirmed: true,
+            provisional: false,
+            paused: false,
+        };
+        let origin = AlertOrigin::of(&cluster);
+        let open =
+            |clusters: &[ClusterSummary]| open_on(&AlertGoal::Overview, "prod", &origin, clusters);
+        assert_eq!(open(std::slice::from_ref(&cluster)), Ok(()));
+        assert_eq!(open(&[]), Err("cluster is no longer in kubeconfig".into()));
+        assert_eq!(open_on(&AlertGoal::Fleet, "prod", &origin, &[]), Ok(()));
+        cluster.paused = true;
+        assert_eq!(
+            open(std::slice::from_ref(&cluster)),
+            Err("cluster is paused until its kubeconfig is confirmed".into())
+        );
+        cluster.definition += 1;
+        assert_eq!(
+            open(&[cluster]),
+            Err("cluster changed since this alert was raised".into())
+        );
+    }
 }
 
 #[cfg(test)]
