@@ -1478,7 +1478,13 @@ const FIFTEEN_MINUTES: &str = "at=$(date -u -v+15M +%Y-%m-%dT%H:%M:%SZ)\n\
 // Repro: after a restart with saved consent, a kept cluster nobody opened is read in full.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repro_a_kept_plugin_cluster_is_read_after_a_restart() {
-    for body in [LASTING, FIFTEEN_MINUTES] {
+    let slow = format!("sleep 1\n{FIFTEEN_MINUTES}");
+    for (body, watch) in [
+        (LASTING, false),
+        (FIFTEEN_MINUTES, false),
+        (FIFTEEN_MINUTES, true),
+        (slow.as_str(), true),
+    ] {
         let f = fixture(body, Settings::default()).await;
         f.turn_on().await;
         f.until_read().await;
@@ -1486,8 +1492,22 @@ async fn repro_a_kept_plugin_cluster_is_read_after_a_restart() {
         saved_sign_in(&config).await;
         let Core { handle, dir: first } = f.core;
         drop(handle);
-        let core = relaunch(&config, &f.earlier, &f.file).await;
-        let read = tokio::time::timeout(WAIT, async {
+        let core = if watch {
+            let next = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(next.path().join("config")).unwrap();
+            std::fs::copy(
+                config.join("settings.toml"),
+                next.path().join("config").join("settings.toml"),
+            )
+            .unwrap();
+            let saved = settings::load_settings(&config).unwrap();
+            let paths = vec![f.earlier.clone(), f.file.clone()];
+            Core::start_watching_files_with(next, paths, saved, "a").await
+        } else {
+            relaunch(&config, &f.earlier, &f.file).await
+        };
+        let started = std::time::Instant::now();
+        let read = tokio::time::timeout(Duration::from_secs(90), async {
             loop {
                 if let Some(t) = core.handle.telemetry("b")
                     && matches!(t.snapshot.availability, Availability::Checked)
@@ -1505,9 +1525,10 @@ async fn repro_a_kept_plugin_cluster_is_read_after_a_restart() {
                 t.snapshot.availability, t.snapshot.kinds, t.generation
             )
         });
+        eprintln!("watch={watch} read={} after {:?}", read.is_ok(), started.elapsed());
         assert!(
             read.is_ok(),
-            "body {body}: status {status:?}, feed {feed:?}, runs {:?}",
+            "body {body} watch {watch}: status {status:?}, feed {feed:?}, runs {:?}",
             run_lines(&f.runs)
         );
         drop((first, core));
