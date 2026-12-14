@@ -128,7 +128,10 @@ async fn a_recording_keeps_a_workloads_logs_events_and_usage() {
     let server = FakeApiServer::start().await.unwrap();
     let events = server.gvr("events");
     server.set_object(&events, event("e1", "Pod", A, "BackOff"));
-    server.set_object(&events, event("e2", "Deployment", "web", "RecordedScale"));
+    // An event names the object it is about by uid too: the recording keeps only its own.
+    let mut scaled = event("e2", "Deployment", "web", "RecordedScale");
+    scaled["involvedObject"]["uid"] = serde_json::json!(uid_of(&server, "deployments", "web"));
+    server.set_object(&events, scaled);
     server.set_object(&events, event("e3", "Pod", "someone-else", "BackOff"));
     server.set_metrics(&MetricsTarget::pod("demo", A), "250m", "64Mi");
     let core = Core::start_with(&server, Some("demo"), Default::default()).await;
