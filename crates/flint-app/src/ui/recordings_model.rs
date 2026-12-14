@@ -51,13 +51,15 @@ pub fn time_range_text(summary: &RecordingSummary, today: Timestamp, zone: &Time
     }
 }
 
-/// The state a row shows next to the time: still recording, waiting, or starred.
+/// The state a row or header shows next to the time: still recording, paused, starred, or both.
 pub fn state_text(summary: &RecordingSummary) -> Option<&'static str> {
-    match (summary.ended_ms, summary.paused) {
-        (None, true) => Some("Paused"),
-        (None, false) => Some("Live"),
-        (Some(_), _) if summary.starred => Some("Starred"),
-        (Some(_), _) => None,
+    match (summary.ended_ms, summary.paused, summary.starred) {
+        (None, true, true) => Some("Paused · Starred"),
+        (None, true, false) => Some("Paused"),
+        (None, false, true) => Some("Live · Starred"),
+        (None, false, false) => Some("Live"),
+        (Some(_), _, true) => Some("Starred"),
+        (Some(_), _, false) => None,
     }
 }
 
@@ -476,11 +478,30 @@ mod tests {
         let ended = summary(2, "dev", 60_000, Some(120_000));
         assert_eq!(time_range_text(&ended, today, &zone), "00:01:00 – 00:02:00");
         assert_eq!(state_text(&ended), None);
+        let ended_starred = RecordingSummary {
+            starred: true,
+            ..ended
+        };
+        assert_eq!(state_text(&ended_starred), Some("Starred"));
+        let live_starred = RecordingSummary {
+            starred: true,
+            ..live.clone()
+        };
+        assert_eq!(state_text(&live_starred), Some("Live · Starred"));
+        assert_eq!(
+            row_label(&live_starred, today, &zone),
+            "Deployment web-1 in shop on dev, since 00:01:00, live · starred"
+        );
         let paused = RecordingSummary {
             paused: true,
             ..live
         };
         assert_eq!(state_text(&paused), Some("Paused"));
+        let paused_starred = RecordingSummary {
+            starred: true,
+            ..paused
+        };
+        assert_eq!(state_text(&paused_starred), Some("Paused · Starred"));
         assert_eq!(
             target_label(&RecordingTarget::Selector {
                 selector: "app=db".into()

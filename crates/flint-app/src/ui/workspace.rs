@@ -38,7 +38,7 @@ use super::clusters::{
 };
 use super::confirm::{self, DialogText};
 use super::connection_progress;
-use super::dashboard::{DashboardEvent, DashboardView};
+use super::dashboard::{DashboardEvent, DashboardView, HistoryRange};
 use super::detail::{
     DetailEvent, DetailTab, DetailView, ObjectRef, Opening, TakeFocus, protected_reason, refused,
 };
@@ -315,6 +315,8 @@ pub struct Workspace {
     detail: Option<Entity<DetailView>>,
     /// The active cluster's overview, in place of a list.
     dashboard: Option<(Entity<DashboardView>, Subscription)>,
+    /// The history range last chosen on the cluster overview.
+    dashboard_range: HistoryRange,
     /// The active cluster's External Secrets screen, in place of a list.
     external_secrets: Option<Entity<ExternalSecretsView>>,
     /// The Recordings screen, over the main area while it is open.
@@ -601,6 +603,7 @@ impl Workspace {
             problem_feed: Default::default(),
             detail: None,
             dashboard: None,
+            dashboard_range: HistoryRange::default(),
             external_secrets: None,
             recordings: None,
             recordings_over: None,
@@ -1797,7 +1800,8 @@ impl Workspace {
         }
         self.close_list(cx);
         let model = self.model.clone();
-        let view = cx.new(|cx| DashboardView::following(model, cluster, generation, cx));
+        let range = self.dashboard_range;
+        let view = cx.new(|cx| DashboardView::following(model, cluster, generation, range, cx));
         let events = cx.subscribe_in(&view, window, Self::on_dashboard_event);
         if take_focus {
             let focus = view.read(cx).focus_handle(cx);
@@ -1822,6 +1826,10 @@ impl Workspace {
             DashboardEvent::OpenShortWorkloads(kind) => view.read(cx).short_workloads(kind),
             DashboardEvent::CannotOpen(why) => {
                 self.refuse(why.clone(), cx);
+                return;
+            }
+            DashboardEvent::HistoryRangeChanged(range) => {
+                self.dashboard_range = *range;
                 return;
             }
         };

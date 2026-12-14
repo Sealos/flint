@@ -9,7 +9,7 @@ use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use serde_json::json;
 
-use super::recordings::{Load, RecordingsView, Stretch};
+use super::recordings::{Load, RecordingsView, Stretch, state_color};
 use super::recordings_model::{LinesRead, TimeAxis, Timeline};
 use super::registry::Scope;
 use super::registry::tests::assert_binds_scope;
@@ -665,4 +665,14 @@ async fn a_running_recording_opens_on_its_newest_lines_and_follows_them(cx: &mut
     read(cx, 500);
     assert_eq!(at_end(cx), Some(false), "scrolled up, it stays put");
     assert_eq!(offset(cx), 0.0);
+}
+
+#[test]
+fn state_colors_map_live_paused_and_starred() {
+    let theme = gpui_kit::component::Theme::default();
+    assert_eq!(state_color("Live", &theme), theme.success);
+    assert_eq!(state_color("Live · Starred", &theme), theme.success);
+    assert_eq!(state_color("Paused", &theme), theme.warning);
+    assert_eq!(state_color("Paused · Starred", &theme), theme.warning);
+    assert_eq!(state_color("Starred", &theme), theme.muted_foreground);
 }

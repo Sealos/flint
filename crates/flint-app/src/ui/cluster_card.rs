@@ -31,7 +31,8 @@ use super::super::registry;
 use super::feed::{FeedId, ProblemLists, read};
 use super::sparkline::sparkline;
 use super::{
-    DashboardStatus, METRICS_WAITING, MetricTile, MetricsPanel, Missing, ProblemTile, category_name,
+    DashboardStatus, METRICS_WAITING, MetricTile, MetricsPanel, Missing, NO_VALUE, ProblemTile,
+    category_name,
 };
 
 /// [`ClusterCard::worry`], worst highest.
@@ -483,6 +484,23 @@ pub(in crate::ui) fn short_kind_label(kind_label: &str) -> String {
     format!("{kind_label} short of replicas")
 }
 
+/// Accessible name of a card count row or button, carrying the value (or "not checked yet" for
+/// [`NO_VALUE`]) and whether activating it opens the list.
+pub(in crate::ui) fn count_link_label(label: &str, value: &str, opens_list: bool) -> String {
+    let summary = if value.is_empty() {
+        label.to_owned()
+    } else if value == NO_VALUE {
+        format!("{label}: not checked yet")
+    } else {
+        format!("{label}: {value}")
+    };
+    if opens_list {
+        format!("{summary}. Open the list")
+    } else {
+        summary
+    }
+}
+
 pub(in crate::ui) fn count_link(
     id: String,
     label: String,
@@ -492,16 +510,13 @@ pub(in crate::ui) fn count_link(
     focus: &FocusHandle,
     theme: &Theme,
 ) -> impl IntoElement {
+    let accessible_name = count_link_label(&label, &value, action.is_some());
     let content = h_flex()
         .w_full()
         .justify_between()
         .gap_2()
         .text_xs()
-        .child(
-            div()
-                .text_color(theme.muted_foreground)
-                .child(label.clone()),
-        )
+        .child(div().text_color(theme.muted_foreground).child(label))
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -511,7 +526,7 @@ pub(in crate::ui) fn count_link(
     match action {
         // A button, so Tab reaches it and Enter or Space opens it.
         Some(action) => Button::new(SharedString::from(id))
-            .accessibility_label(format!("Open {label}"))
+            .accessibility_label(accessible_name)
             .ghost()
             .compact()
             .w_full()
@@ -520,7 +535,7 @@ pub(in crate::ui) fn count_link(
             .into_any_element(),
         None => div()
             .id(SharedString::from(id))
-            .aria_label(label)
+            .aria_label(accessible_name)
             .px_1()
             .rounded_sm()
             .child(content)
