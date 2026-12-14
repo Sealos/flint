@@ -18,7 +18,9 @@ use std::sync::Arc;
 use flint_core::external_secrets::EsKind;
 use flint_core::problem_objects::{KindTally, ObjectKind};
 use flint_core::problems::Scaler;
-use flint_core::telemetry::{CheckedObjects, TelemetrySnapshot, WatchedKind};
+use flint_core::telemetry::{
+    Availability, CheckedObjects, KindCheck, TelemetrySnapshot, WatchedKind,
+};
 use flint_core::{ClusterId, KindId, Row};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{IconName, Selectable as _, Sizable as _};
@@ -147,6 +149,18 @@ impl ProblemListKind {
         }
     }
 
+    /// Whether `snapshot` read every kind this list's rows are judged from, so the toggle can
+    /// hide the rows it judged healthy: a ScaledObject's problems are its own and its HPA's. An
+    /// add-on's kind the cluster does not serve has none.
+    fn read_in(self, snapshot: &TelemetrySnapshot) -> bool {
+        let check = snapshot.kind(self.watched());
+        if *check != KindCheck::Current {
+            return check.known(self.watched());
+        }
+        self != Self::ScaledObjects
+            || *snapshot.kind(WatchedKind::HorizontalPodAutoscalers) == KindCheck::Current
+    }
+
     /// Whether its objects live in namespaces, so a namespace choice narrows its count.
     const fn namespaced(self) -> bool {
         !matches!(
@@ -185,8 +199,10 @@ impl ProblemListKind {
 struct Findings {
     /// To match rows against.
     objects: CountedObjects,
-    /// Core's count of the same objects, which the badges show.
-    tally: KindTally,
+    /// Core's count of the same objects, which the badges show. `None` while the count is
+    /// unknown though the rows can be judged: an ExternalSecret whose target is not verified yet
+    /// keeps its own row, and the rows judged healthy are still hidden.
+    tally: Option<KindTally>,
     judged: Arc<CheckedObjects>,
 }
 
@@ -221,14 +237,19 @@ impl ClusterProblems {
     /// ([`TelemetrySnapshot::kind_problems`]), with the hold-down the dashboard's tiles use. Last
     /// values kept from an unreachable cluster are not a check.
     pub fn read(snapshot: Option<&TelemetrySnapshot>) -> Self {
-        let Some(snapshot) = snapshot else {
+        let Some(snapshot) = snapshot.filter(|snapshot| {
+            matches!(
+                snapshot.availability,
+                Availability::Checked | Availability::Partial
+            )
+        }) else {
             return Self::unchecked();
         };
         let by_kind = ProblemListKind::ALL.map(|kind| {
             let object_kind = kind.object_kind();
-            let Some(tally) = snapshot.kind_problems(object_kind) else {
+            if !kind.read_in(snapshot) {
                 return KindProblems::Unchecked;
-            };
+            }
             let mut objects = CountedObjects::default();
             for object in snapshot.objects.objects() {
                 if object.kind == object_kind {
@@ -241,7 +262,7 @@ impl ClusterProblems {
             }
             KindProblems::Checked(Arc::new(Findings {
                 objects,
-                tally: tally.clone(),
+                tally: snapshot.kind_problems(object_kind).cloned(),
                 judged: Arc::clone(&snapshot.checked),
             }))
         });
@@ -362,9 +383,10 @@ pub fn nav_badges(
             for cluster in clusters {
                 match cluster.of(kind) {
                     KindProblems::Unchecked => unchecked += 1,
-                    KindProblems::Checked(findings) => {
-                        found += findings.tally.in_namespaces(namespaces) as usize;
-                    }
+                    KindProblems::Checked(findings) => match &findings.tally {
+                        Some(tally) => found += tally.in_namespaces(namespaces) as usize,
+                        None => unchecked += 1,
+                    },
                 }
             }
             let scoped = !namespaces.is_empty() && kind.namespaced();

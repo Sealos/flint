@@ -1331,3 +1331,33 @@ fn up_141_forbidden_external_secrets_lists_keep_rows_and_badge_unknown() {
         );
     }
 }
+
+// An ExternalSecret whose target is not verified yet leaves the kind's count unknown, so its nav
+// badge says so, while the toggle still hides the ExternalSecrets the feed judged healthy.
+#[test]
+fn an_unverified_target_leaves_the_count_unknown_and_the_filter_working() {
+    use flint_core::external_secrets::{EsKind, Subject};
+    let mut read = snapshot(Vec::new(), Availability::Checked, KindCheck::Current);
+    read.counts = flint_core::dashboard::ProblemCounts::from_fn(|_| Some(0));
+    let mut checked = CheckedObjects::default();
+    checked.record_uids(WatchedKind::ExternalSecrets, vec!["uid-healthy".to_owned()]);
+    read.checked = Arc::new(checked);
+    read.unverified = vec![flint_core::alerts::AlertKey::external_secret_target(
+        &Subject {
+            kind: EsKind::ExternalSecret,
+            namespace: Some("default".to_owned()),
+            name: "pending".to_owned(),
+            uid: Some("uid-pending".to_owned()),
+        },
+    )];
+    let problems = ClusterProblems::read(Some(&read));
+    let kind = EsKind::ExternalSecret.id();
+    assert_eq!(
+        nav_badges(std::slice::from_ref(&problems), &[])[&kind].text,
+        "?"
+    );
+    let filter = filter_of("c", problems);
+    assert!(filter.is_checked(&kind, "c"));
+    assert!(filter.hides(&kind, "c", &row("healthy", "uid-healthy")));
+    assert!(!filter.hides(&kind, "c", &row("pending", "uid-pending")));
+}
