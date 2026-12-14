@@ -435,6 +435,16 @@ fn a_short_kind_row_names_the_kind_and_what_is_short() {
     );
 }
 
+#[test]
+fn home_card_note_tooltip_wraps_at_a_capped_width() {
+    use gpui_kit::{Styled as _, WhiteSpace, px};
+
+    let mut tooltip = super::super::cluster_card::home_note_tooltip("A long note ".repeat(20));
+    let style = tooltip.style();
+    assert_eq!(style.max_size.width, Some(px(280.).into()));
+    assert_eq!(style.text.white_space, Some(WhiteSpace::Normal));
+}
+
 // View tests.
 
 #[gpui_kit::test]

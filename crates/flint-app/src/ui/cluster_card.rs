@@ -29,6 +29,7 @@ use jiff::Timestamp;
 
 use super::super::cluster_tag::tag_dot;
 use super::super::registry;
+use super::super::tooltip_text::cap_width;
 use super::feed::{FeedId, ProblemLists, read};
 use super::sparkline::sparkline;
 use super::{
@@ -565,6 +566,10 @@ pub(in crate::ui) enum CardLayout {
     Home,
 }
 
+pub(super) fn home_note_tooltip(note: String) -> Tooltip {
+    cap_width(Tooltip::new(note))
+}
+
 /// Draws `card`. A click on its name or a count performs what `actions` names, from `focus`.
 pub(in crate::ui) fn render_card(
     card: &ClusterCard,
@@ -688,7 +693,7 @@ pub(in crate::ui) fn render_card(
                 el.line_height(rems(1.))
                     .line_clamp(2)
                     .text_ellipsis()
-                    .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                    .tooltip(move |window, cx| home_note_tooltip(full.clone()).build(window, cx))
             })
             .child(note)
             .test_support()
