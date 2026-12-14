@@ -207,6 +207,7 @@ fn an_event_listed_again_unchanged_is_recorded_once() {
     let watched = Watched::Workload {
         kind: "Deployment".into(),
         name: "web".into(),
+        uid: None,
     };
     let pods = Pods {
         names: HashSet::from(["web-1".to_owned()]),
@@ -583,6 +584,7 @@ fn an_event_series_is_recorded_as_it_grows() {
     let watched = Watched::Workload {
         kind: "Deployment".into(),
         name: "web".into(),
+        uid: None,
     };
     let mut seen = Seen::default();
     let pods = Pods::default();
@@ -592,6 +594,35 @@ fn an_event_series_is_recorded_as_it_grows() {
 
     assert_eq!((first[0].count, first[0].at_ms), (2, 100_000));
     assert_eq!((grown[0].count, grown[0].at_ms), (5, 160_000));
+}
+
+// A workload recorded by the uid its start was read with keeps only that object's own events: a
+// replacement of the same name is another object.
+#[test]
+fn a_bound_workload_keeps_only_its_own_objects_events() {
+    let watched = Watched::Workload {
+        kind: "Deployment".into(),
+        name: "web".into(),
+        uid: Some("deploy-a".into()),
+    };
+    let of = |event_uid: &str, object_uid: Option<&str>| {
+        let mut event = event(event_uid, "Deployment", "web", 1);
+        event.involved_object.uid = object_uid.map(Into::into);
+        event
+    };
+    let mut seen = Seen::default();
+    let rows = seen.events(
+        &[
+            of("1", Some("deploy-a")),
+            of("2", Some("deploy-b")),
+            of("3", None),
+        ],
+        &watched,
+        &Pods::default(),
+        true,
+        0,
+    );
+    assert_eq!(rows.len(), 1, "only the bound object's event");
 }
 
 fn pod_event(uid: &str, pod_uid: &str) -> Event {
@@ -676,6 +707,7 @@ fn remembered_events_stay_bounded() {
     let watched = Watched::Workload {
         kind: "Deployment".into(),
         name: "web".into(),
+        uid: None,
     };
     let mut seen = Seen::default();
     for round in 0..5 {

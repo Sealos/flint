@@ -79,7 +79,13 @@ pub(crate) type Clients =
 /// Whose events belong to the recording, besides its pods'.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Watched {
-    Workload { kind: String, name: String },
+    /// A workload by kind and name, and, when a start was read with it, its uid: the recording
+    /// ends once the name is another object's, and keeps only that object's own events.
+    Workload {
+        kind: String,
+        name: String,
+        uid: Option<String>,
+    },
     Pod(String),
     Selector(String),
 }
@@ -513,6 +519,7 @@ impl Capture {
     /// the next check.
     async fn sample(&self, known: Known, seen: &mut Seen) -> Result<Batch, Unavailable> {
         let client = (self.clients)().await?;
+        self.check_workload(&client).await?;
         let mut batch = Batch::default();
         let pods = self.pods(&client, known).await?;
         let now = now_ms();
@@ -540,6 +547,29 @@ impl Capture {
             Err(error) => tracing::debug!(%error, "pod usage not read"),
         }
         Ok(batch)
+    }
+
+    /// Ends the recording once the workload it was started on, by uid, is gone or another object
+    /// took its name: its selector could match the replacement's pods. A read that fails says
+    /// nothing either way.
+    async fn check_workload(&self, client: &kube::Client) -> Result<(), Unavailable> {
+        let Watched::Workload {
+            kind,
+            name,
+            uid: Some(uid),
+        } = &self.watched
+        else {
+            return Ok(());
+        };
+        match workload_uid(client.clone(), &self.namespace, kind, name).await {
+            Ok(found) if found.as_deref() == Some(uid.as_str()) => Ok(()),
+            Ok(_) => Err(Unavailable::Ended),
+            Err(error) => {
+                signed_out(&error)?;
+                tracing::debug!(error = %crate::cluster::error_chain(&error), "workload not read");
+                Ok(())
+            }
+        }
     }
 
     /// The recording's pods now. A single pod is bound to the uid of [`Capture::pod_pin`].
@@ -589,6 +619,43 @@ impl Capture {
                 })
             }
         }
+    }
+}
+
+/// The uid of workload `name` of `kind` in `namespace` now; `None` when there is none.
+async fn workload_uid(
+    client: kube::Client,
+    namespace: &str,
+    kind: &str,
+    name: &str,
+) -> Result<Option<String>, kube::Error> {
+    use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
+    use k8s_openapi::api::batch::v1::Job;
+    async fn of<K>(
+        client: kube::Client,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<String>, kube::Error>
+    where
+        K: kube::Resource<Scope = k8s_openapi::NamespaceResourceScope>
+            + Clone
+            + std::fmt::Debug
+            + serde::de::DeserializeOwned,
+        K::DynamicType: Default,
+    {
+        let meta = Api::<K>::namespaced(client, namespace)
+            .get_metadata_opt(name)
+            .await?;
+        Ok(meta.and_then(|m| m.metadata.uid))
+    }
+    match kind {
+        "Deployment" => of::<Deployment>(client, namespace, name).await,
+        "StatefulSet" => of::<StatefulSet>(client, namespace, name).await,
+        "DaemonSet" => of::<DaemonSet>(client, namespace, name).await,
+        "ReplicaSet" => of::<ReplicaSet>(client, namespace, name).await,
+        "Job" => of::<Job>(client, namespace, name).await,
+        // Not a kind a recording follows: nothing to tell.
+        _ => Ok(None),
     }
 }
 
@@ -814,7 +881,17 @@ impl Seen {
                 continue;
             };
             let ours = match watched {
-                Watched::Workload { kind: k, name: n } => kind == k && name == n,
+                Watched::Workload {
+                    kind: k,
+                    name: n,
+                    uid: bound,
+                } => {
+                    kind == k
+                        && name == n
+                        && bound
+                            .as_deref()
+                            .is_none_or(|bound| object.uid.as_deref() == Some(bound))
+                }
                 Watched::Pod(_) | Watched::Selector(_) => false,
             } || (kind == "Pod"
                 && match object.uid.as_deref() {

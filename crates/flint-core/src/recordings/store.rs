@@ -519,7 +519,8 @@ pub(super) fn abandoned(
         .prepare_cached("SELECT id, owner FROM recordings WHERE ended_ms IS NULL")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    if running.is_empty() {
+    // A writer tidies gone writers' files even when no recording is open; a list need not look.
+    if running.is_empty() && probe == Probe::Look {
         return Ok(BTreeSet::new());
     }
     let live = live_owners(owners_dir, probe)?;

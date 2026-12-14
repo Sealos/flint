@@ -1295,6 +1295,20 @@ fn a_list_marks_what_a_gone_writer_left_and_only_looks() {
     assert!(listed.iter().any(|s| s.id == theirs && s.abandoned));
 }
 
+// Opening a store tidies a gone writer's lock file even when nothing is recording.
+#[test]
+fn opening_removes_a_gone_writers_file_with_nothing_running() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open(dir.path()));
+    let lock = dir
+        .path()
+        .join(OWNERS_DIR)
+        .join(format!("{}.lock", "5".repeat(32)));
+    std::fs::write(&lock, "").unwrap();
+    let _store = open(dir.path());
+    assert!(!lock.exists(), "a gone writer's lock file is removed");
+}
+
 // A store an older build wrote names no writers: nothing in it lists as left by a gone one.
 #[test]
 fn an_older_store_lists_nothing_as_left() {

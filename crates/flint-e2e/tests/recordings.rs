@@ -455,3 +455,47 @@ async fn a_recording_a_gone_flint_left_lists_as_interrupted_at_once() {
     assert!(left.iter().all(|s| s.id != id), "deleted");
     assert!(server.writes().is_empty(), "a recording reads only");
 }
+
+// covers UP-110, #1200: a workload recorded from a start read with its uid stops being recorded
+// once another object takes its name: the recording ends at its next check instead of following
+// the replacement's pods.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_workload_replaced_under_its_name_ends_the_recording() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start_with(&server, Some("demo"), Default::default()).await;
+    let id = core
+        .handle
+        .start_recording(CONTEXT, web_read(&core, &server).await, "demo", web())
+        .await
+        .expect("recording starts");
+    server.wait_for_log_streams(2, WAIT).await.unwrap();
+
+    let gvr = server.gvr("deployments");
+    let mut object = server.object(&gvr, Some("demo"), "web").expect("web");
+    object["metadata"]["uid"] = serde_json::json!("web-replacement");
+    server.set_object(&gvr, object);
+
+    let ended = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let listed = core.handle.list_recordings().await.unwrap();
+            if let Some(ended) = listed
+                .into_iter()
+                .find(|s| s.id == id)
+                .and_then(|s| s.ended_ms)
+            {
+                return ended;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the recording ended once its workload was replaced"
+    );
+    assert!(
+        !core.handle.stop_recording(id).await,
+        "nothing left to stop"
+    );
+    assert!(server.writes().is_empty(), "a recording reads only");
+}

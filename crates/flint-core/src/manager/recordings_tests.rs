@@ -83,7 +83,8 @@ fn each_target_records_its_own_logs_and_events() {
         watched,
         Watched::Workload {
             kind: "Deployment".into(),
-            name: "web".into()
+            name: "web".into(),
+            uid: None,
         }
     );
     let pod = RecordingTarget::Pod { name: "p".into() };
@@ -402,6 +403,7 @@ async fn a_running_recording_is_not_deleted() {
             stop: Some(stop),
             ended: ended_rx,
             server: "https://dev".into(),
+            object: Default::default(),
         },
     );
 
@@ -463,6 +465,7 @@ async fn closing_ends_running_recordings_first() {
             stop: Some(stop),
             ended: ended_rx,
             server: "https://dev".into(),
+            object: Default::default(),
         },
     );
     let capture = Capture {
@@ -496,17 +499,51 @@ fn recordings_past_the_cap_are_refused() {
     let shared = RecordingsShared::default();
     let mut kept = Vec::new();
     for n in 0..recordings::MAX_RECORDINGS {
-        match shared.claim(RecordingId(n as i64 + 1), "s") {
+        match shared.claim(RecordingId(n as i64 + 1), "s", &Default::default()) {
             recordings::Claim::New(stopped, ended) => kept.push((stopped, ended)),
             _ => panic!("room for recording {n}"),
         }
     }
 
-    let past = shared.claim(RecordingId(100), "s");
-    let again = shared.claim(RecordingId(1), "s");
+    let past = shared.claim(RecordingId(100), "s", &Default::default());
+    let again = shared.claim(RecordingId(1), "s", &Default::default());
 
     assert!(matches!(past, recordings::Claim::Full));
     assert!(matches!(again, recordings::Claim::Running));
+}
+
+// A start read on one object is not answered with a running recording bound to an earlier object
+// of the same name; one not bound yet, or a start that names no uid, is.
+#[test]
+fn a_running_recording_answers_only_a_start_of_its_own_object() {
+    let shared = RecordingsShared::default();
+    let bound = crate::logs::PodPin::default();
+    let _ = bound.set(Some("uid-a".into()));
+    let unbound = crate::logs::PodPin::default();
+    let _kept = [
+        shared.claim(RecordingId(1), "s", &bound),
+        shared.claim(RecordingId(2), "s", &unbound),
+    ];
+    let read_on = |uid: Option<&str>| recordings::Expected {
+        uid: uid.map(Into::into),
+    };
+
+    assert!(
+        read_on(Some("uid-b"))
+            .same_object(&shared, RecordingId(1))
+            .is_err()
+    );
+    assert!(
+        read_on(Some("uid-a"))
+            .same_object(&shared, RecordingId(1))
+            .is_ok()
+    );
+    assert!(
+        read_on(Some("uid-b"))
+            .same_object(&shared, RecordingId(2))
+            .is_ok()
+    );
+    assert!(read_on(None).same_object(&shared, RecordingId(1)).is_ok());
 }
 
 // A server or proxy that echoes a credential in its error never has it shown.
