@@ -403,7 +403,7 @@ async fn a_running_recording_is_not_deleted() {
         recordings::Entry {
             stop: Some(stop),
             ended: ended_rx,
-            server: "https://dev".into(),
+            recording: running_of(id),
             object: Default::default(),
         },
     );
@@ -465,7 +465,7 @@ async fn closing_ends_running_recordings_first() {
         recordings::Entry {
             stop: Some(stop),
             ended: ended_rx,
-            server: "https://dev".into(),
+            recording: running_of(id),
             object: Default::default(),
         },
     );
@@ -500,14 +500,14 @@ fn recordings_past_the_cap_are_refused() {
     let shared = RecordingsShared::default();
     let mut kept = Vec::new();
     for n in 0..recordings::MAX_RECORDINGS {
-        match shared.claim(RecordingId(n as i64 + 1), "s", &Default::default()) {
+        match shared.claim(running_of(RecordingId(n as i64 + 1)), &Default::default()) {
             recordings::Claim::New(stopped, ended) => kept.push((stopped, ended)),
             _ => panic!("room for recording {n}"),
         }
     }
 
-    let past = shared.claim(RecordingId(100), "s", &Default::default());
-    let again = shared.claim(RecordingId(1), "s", &Default::default());
+    let past = shared.claim(running_of(RecordingId(100)), &Default::default());
+    let again = shared.claim(running_of(RecordingId(1)), &Default::default());
 
     assert!(matches!(past, recordings::Claim::Full));
     assert!(matches!(again, recordings::Claim::Running));
@@ -523,8 +523,8 @@ fn a_running_recording_answers_only_a_start_of_its_own_object() {
     let _ = bound.set(Some("uid-a".into()));
     let unbound = crate::logs::PodPin::default();
     let _kept = [
-        shared.claim(RecordingId(1), "s", &bound),
-        shared.claim(RecordingId(2), "s", &unbound),
+        shared.claim(running_of(RecordingId(1)), &bound),
+        shared.claim(running_of(RecordingId(2)), &unbound),
     ];
     let read_on = |uid: Option<&str>| recordings::Expected {
         uid: uid.map(Into::into),
@@ -696,4 +696,66 @@ fn a_pods_feeds_share_the_recordings_uid_pin() {
     let pods = crate::recordings::capture::single_pod("db-0", &pin, Some(Some("uid-a".into())));
     assert_eq!(pods.uids.len(), 1);
     assert_eq!(plans[1].read.pod_pin.get(), Some(&Some("uid-a".to_owned())));
+}
+
+/// What the running map publishes for recording `id`.
+fn running_of(id: RecordingId) -> crate::recordings::RunningRecording {
+    crate::recordings::RunningRecording {
+        id,
+        context: "dev".into(),
+        server: "s".into(),
+        namespace: "demo".into(),
+        target: RecordingTarget::Pod { name: "p".into() },
+        object: None,
+    }
+}
+
+// #1264: the running recordings are published as soon as one is claimed and as soon as its
+// capture ends, whatever ended it, so every screen shows it without asking.
+#[tokio::test]
+async fn running_recordings_are_published_as_they_start_and_end() {
+    let config = tempfile::tempdir().unwrap();
+    let shared = RecordingsShared::default();
+    let mut published = shared.watch();
+    assert!(published.borrow_and_update().is_empty());
+    let recorder = shared
+        .recorder(config.path().to_owned(), Retention::default())
+        .await
+        .unwrap();
+    let identity = ConnectionIdentity::for_tests(1);
+    let at = identity.clone();
+    let id = recorder
+        .call(move |s| {
+            s.set_enabled(&at, "dev", true, 0)?;
+            s.start(&at, "demo", &RecordingTarget::Pod { name: "p".into() }, 0)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let recordings::Claim::New(stopped, ended) = shared.claim(running_of(id), &Default::default())
+    else {
+        panic!("claimed");
+    };
+    assert!(published.has_changed().unwrap(), "a start is sent at once");
+    assert_eq!(&**published.borrow_and_update(), &[running_of(id)][..]);
+
+    // The capture ends by itself: it cannot reach the cluster, and its context is gone.
+    let capture = Capture {
+        id,
+        identity,
+        namespace: "demo".into(),
+        watched: Watched::Pod("p".into()),
+        recorder: recorder.clone(),
+        clients: Arc::new(|| Box::pin(async { Err(Unavailable::Ended) })),
+        every: Duration::from_millis(20),
+        max_pods: usize::MAX,
+        pod_pin: Default::default(),
+    };
+    let _kept = stopped;
+    let (_stop, never) = tokio::sync::oneshot::channel();
+    shared.run(id, capture, Vec::new(), never, ended).await;
+
+    assert!(published.has_changed().unwrap(), "an end is sent at once");
+    assert!(published.borrow_and_update().is_empty());
 }

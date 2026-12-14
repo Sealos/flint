@@ -677,6 +677,7 @@ impl Workspace {
         this.show_appearance(window, cx);
         this.load_saved_sets(cx);
         this.watch_home_feeds(cx);
+        this.follow_running_recordings(cx);
         if let Some(alerts) = cx.try_global::<super::alert_center::Alerts>() {
             let center = alerts.0.clone();
             this._subscriptions

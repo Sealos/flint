@@ -2164,6 +2164,15 @@ impl CoreHandle {
         }
     }
 
+    /// The recordings this Flint runs now, oldest first, as they change: a recording starting
+    /// or ending from any cause (a Stop, an automatic start, its workload replaced, its context
+    /// changed) is sent at once. What the screens read for whether an object is recorded.
+    pub fn running_recordings(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Arc<[crate::recordings::RunningRecording]>> {
+        self._runtime.1.watch()
+    }
+
     /// Every recording, newest first ([`Self::query_recordings`]).
     pub fn list_recordings(
         &self,

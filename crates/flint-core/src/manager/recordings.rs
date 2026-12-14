@@ -38,7 +38,7 @@ use crate::recordings::trigger::{
 };
 use crate::recordings::{
     Answer, ConnectionIdentity, Contents, IdentityMaterial, Query, Reader, Recorder, RecordingId,
-    RecordingTarget, Retention,
+    RecordingTarget, Retention, RunningRecording,
 };
 
 /// The key a recording's connection identity is made with.
@@ -68,8 +68,9 @@ pub(super) struct Entry {
     pub(super) stop: Option<oneshot::Sender<()>>,
     /// Set once the capture has ended: whether the store recorded the end.
     pub(super) ended: watch::Receiver<Option<bool>>,
-    /// The server the capture reads from, for [`crate::recordings::RecordingSummary::server`].
-    pub(super) server: String,
+    /// What it records and the server it reads from, as published, and for
+    /// [`crate::recordings::RecordingSummary::server`].
+    pub(super) recording: RunningRecording,
     /// The uid of the object it records, once known: a pod's once found, a workload's when its
     /// start was read with it. A start read on another object of the same name is refused
     /// rather than answered with this recording.
@@ -94,6 +95,18 @@ pub(super) enum Claim {
 pub(crate) struct RecordingsShared {
     recorder: Arc<OnceCell<Arc<Recorder>>>,
     running: Arc<Mutex<HashMap<RecordingId, Entry>>>,
+    /// The running recordings, published whenever one starts or ends, from any cause.
+    published: Published,
+}
+
+/// The running recordings as last published, oldest first.
+#[derive(Clone)]
+struct Published(Arc<watch::Sender<Arc<[RunningRecording]>>>);
+
+impl Default for Published {
+    fn default() -> Self {
+        Published(Arc::new(watch::channel(Arc::from(Vec::new())).0))
+    }
 }
 
 #[derive(Default)]
@@ -109,6 +122,26 @@ pub(super) struct Recordings {
 impl RecordingsShared {
     pub(super) fn running(&self) -> std::sync::MutexGuard<'_, HashMap<RecordingId, Entry>> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The running recordings, as they change: one starting or ending, from any cause (a Stop,
+    /// its workload replaced, its context changed, an automatic recording), is sent at once.
+    pub(crate) fn watch(&self) -> watch::Receiver<Arc<[RunningRecording]>> {
+        self.published.0.subscribe()
+    }
+
+    /// Publishes `running`, if it changed.
+    fn publish(&self, running: &HashMap<RecordingId, Entry>) {
+        let mut now: Vec<RunningRecording> =
+            running.values().map(|e| e.recording.clone()).collect();
+        now.sort_by_key(|r| r.id);
+        self.published.0.send_if_modified(|published| {
+            let changed = **published != *now;
+            if changed {
+                *published = Arc::from(now);
+            }
+            changed
+        });
     }
 
     /// The recorder, opening the store in `config_dir` if it is not open.
@@ -150,7 +183,7 @@ impl RecordingsShared {
             let running = self.running();
             for summary in listed.iter_mut().filter(|s| s.ended_ms.is_none()) {
                 let entry = running.get(&summary.id);
-                summary.server = entry.map(|e| e.server.clone());
+                summary.server = entry.map(|e| e.recording.server.clone());
                 summary.object = entry.and_then(|e| e.object.get().cloned().flatten());
             }
         }
@@ -171,12 +204,18 @@ impl RecordingsShared {
             let _ = stopped.await;
         };
         let stored = capture::run(capture, logs, stop).await;
-        self.running().remove(&id);
+        {
+            let mut running = self.running();
+            running.remove(&id);
+            self.publish(&running);
+        }
         let _ = ended.send(Some(stored));
     }
 
-    /// Takes recording `id`'s place in the running map, if it has none and there is room.
-    pub(super) fn claim(&self, id: RecordingId, server: &str, object: &PodPin) -> Claim {
+    /// Takes `recording`'s place in the running map, if it has none and there is room, and
+    /// publishes it.
+    pub(super) fn claim(&self, recording: RunningRecording, object: &PodPin) -> Claim {
+        let id = recording.id;
         let mut running = self.running();
         match running.get(&id) {
             Some(entry) if entry.stop.is_some() => Claim::Running,
@@ -190,10 +229,11 @@ impl RecordingsShared {
                     Entry {
                         stop: Some(stop),
                         ended: ended_rx,
-                        server: server.to_owned(),
+                        recording,
                         object: object.clone(),
                     },
                 );
+                self.publish(&running);
                 Claim::New(stopped, ended)
             }
         }
@@ -1263,7 +1303,15 @@ impl Opening {
                 .await
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
-            let mut ending = match self.shared.claim(id, &self.server, &self.object) {
+            let recording = RunningRecording {
+                id,
+                context: self.context.clone(),
+                server: self.server.clone(),
+                namespace: self.namespace.clone(),
+                target: self.target.clone(),
+                object: self.object.get().cloned().flatten(),
+            };
+            let mut ending = match self.shared.claim(recording, &self.object) {
                 Claim::Running => return Ok(Started::Running(id)),
                 Claim::Ending(ending) => ending,
                 Claim::Full => {
