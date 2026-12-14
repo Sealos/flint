@@ -1295,6 +1295,40 @@ fn a_list_marks_what_a_gone_writer_left_and_only_looks() {
     assert!(listed.iter().any(|s| s.id == theirs && s.abandoned));
 }
 
+// A recording a crashed writer left open, once a writer opens, ends at the last it stored (its
+// pause's start here, the line before it otherwise), not when the writer opened, however much
+// later; and it still lists as interrupted, from the store and from a reader.
+#[test]
+fn a_crashed_writers_recording_ends_at_its_last_row_and_stays_interrupted() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = {
+        let mut store = open(dir.path());
+        let id = running(&mut store, "a");
+        store
+            .append(id, &identity(), lines(vec![line(40, "last words")]))
+            .unwrap();
+        id
+    };
+    let paused = {
+        let mut store = open(dir.path());
+        left_running(&mut store, "b", &"5".repeat(32))
+    };
+    let store = open(dir.path());
+    assert_eq!(ended_ms(&store, id), Some(40), "its last line");
+    assert_eq!(ended_ms(&store, paused), Some(1), "its pause's start");
+    assert_eq!(open_gaps(&store, paused), 0);
+    let reader = super::Reader::open(dir.path()).unwrap().unwrap();
+    let super::Answer::List(read) = reader.query(super::Query::List).unwrap() else {
+        panic!("a list");
+    };
+    for listed in [store.recordings().unwrap(), read] {
+        for id in [id, paused] {
+            let summary = listed.iter().find(|s| s.id == id).unwrap();
+            assert!(summary.abandoned && !summary.running());
+        }
+    }
+}
+
 // Opening a store tidies a gone writer's lock file even when nothing is recording.
 #[test]
 fn opening_removes_a_gone_writers_file_with_nothing_running() {

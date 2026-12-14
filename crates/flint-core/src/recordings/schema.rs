@@ -9,10 +9,13 @@ pub(super) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// Each schema change, in order. Version `n` is the database after the first `n`. Only ever
 /// append: a database already at some version has had every step up to it.
-const MIGRATIONS: &[&str] = &[TABLES, OWNERS];
+const MIGRATIONS: &[&str] = &[TABLES, OWNERS, INTERRUPTED];
 
 /// The first version whose recordings name their writer ([`OWNERS`]).
 pub(super) const OWNERS_VERSION: i64 = 2;
+
+/// The first version that marks recordings a gone writer left open ([`INTERRUPTED`]).
+pub(super) const INTERRUPTED_VERSION: i64 = 3;
 
 /// The tables holding a recording's rows, each with `id`, `recording_id`, `at_ms` and `bytes`.
 pub(super) const ROW_TABLES: [&str; 3] = ["log_lines", "events", "metric_samples"];
@@ -94,6 +97,11 @@ CREATE INDEX gaps_by_time ON gaps (recording_id, from_ms);
 /// Which writer runs a recording: the token of the store that started it. Empty on rows from
 /// before owners, which no writer runs.
 const OWNERS: &str = "ALTER TABLE recordings ADD COLUMN owner TEXT NOT NULL DEFAULT '';";
+
+/// Whether a recording was ended for a writer that had gone (crashed or force-quit) rather
+/// than by its own: it then ends at the last it stored, and still lists as interrupted.
+const INTERRUPTED: &str = "ALTER TABLE recordings
+    ADD COLUMN interrupted INTEGER NOT NULL DEFAULT 0 CHECK (interrupted IN (0, 1));";
 
 /// Brings a database up to the newest version, each step in a savepoint of its own with its
 /// version, so a step that fails leaves the database at the version before it. A database of a

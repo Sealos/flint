@@ -38,6 +38,7 @@ fn summary(
         paused: false,
         bytes: 0,
         server: None,
+        object: None,
         abandoned: false,
     }
 }

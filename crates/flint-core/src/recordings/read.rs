@@ -76,9 +76,13 @@ pub struct RecordingSummary {
     /// While it runs in this app, the server its capture reads from. Never stored: a recording
     /// listed from the file alone, or one that has ended, has none.
     pub server: Option<String>,
-    /// Still open in the file, but the Flint that recorded it is gone (it crashed or was
-    /// force-quit): nothing records it any more, and it may be deleted. False whenever that
-    /// can't be told, as on a store an older build wrote.
+    /// While it runs in this app, the uid of the object it is bound to, once known. Never
+    /// stored, like `server`. `None` for a recording that follows a name rather than one object.
+    pub object: Option<String>,
+    /// Interrupted: the Flint that recorded it went (it crashed or was force-quit) without
+    /// ending it. Still open in the file until a writer opens, which ends it at the last it
+    /// stored and keeps it marked. Nothing records it any more, and it may be deleted. False
+    /// whenever that can't be told, as on a store an older build wrote.
     pub abandoned: bool,
 }
 
@@ -92,7 +96,7 @@ impl RecordingSummary {
 impl Store {
     /// Every recording, newest first, at most [`MAX_LISTED`]. Reads only.
     pub fn recordings(&self) -> Result<Vec<RecordingSummary>, RecordingError> {
-        recordings(&self.conn, Some(&self.owners_dir))
+        recordings(&self.conn, Some(&self.owners_dir), true)
     }
 
     /// At most `limit` rows (and never more than [`MAX_READ_ROWS`]) of each kind of `id`, from
@@ -109,7 +113,7 @@ impl Store {
 
     /// Answers a [`Query`]. Reads only.
     pub fn query(&self, query: Query) -> Result<Answer, RecordingError> {
-        answer(&self.conn, query, Some(&self.owners_dir))
+        answer(&self.conn, query, Some(&self.owners_dir), true)
     }
 }
 
@@ -120,6 +124,8 @@ pub struct Reader {
     /// The writers' lock files, when the store names its recordings' writers: a list tells
     /// which a gone Flint left open, looking only.
     owners: Option<PathBuf>,
+    /// The store marks recordings ended for a gone writer ([`RecordingSummary::abandoned`]).
+    interrupted: bool,
 }
 
 impl Reader {
@@ -153,6 +159,7 @@ impl Reader {
             v if (1..=schema::VERSION).contains(&v) => Ok(Some(Reader {
                 conn,
                 owners: (v >= schema::OWNERS_VERSION).then(|| dir.join(OWNERS_DIR)),
+                interrupted: v >= schema::INTERRUPTED_VERSION,
             })),
             v => Err(RecordingError::UnknownSchema(v)),
         }
@@ -160,7 +167,7 @@ impl Reader {
 
     /// Answers a [`Query`].
     pub fn query(&self, query: Query) -> Result<Answer, RecordingError> {
-        answer(&self.conn, query, self.owners.as_deref())
+        answer(&self.conn, query, self.owners.as_deref(), self.interrupted)
     }
 }
 
@@ -236,9 +243,10 @@ fn answer(
     conn: &Connection,
     query: Query,
     owners: Option<&Path>,
+    interrupted: bool,
 ) -> Result<Answer, RecordingError> {
     Ok(match query {
-        Query::List => Answer::List(recordings(conn, owners)?),
+        Query::List => Answer::List(recordings(conn, owners, interrupted)?),
         Query::Contents {
             id,
             from_ms,
@@ -358,16 +366,18 @@ fn bounds(conn: &Connection, id: RecordingId) -> Result<Option<(i64, i64)>, Reco
 fn recordings(
     conn: &Connection,
     owners: Option<&Path>,
+    interrupted: bool,
 ) -> Result<Vec<RecordingSummary>, RecordingError> {
+    let interrupted = if interrupted { "r.interrupted" } else { "0" };
     let mut listed: Vec<RecordingSummary> = conn
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT r.id, c.context, r.namespace, r.target_kind, r.workload_kind, r.target,
                     r.started_ms, r.ended_ms, r.starred, r.bytes,
                     EXISTS (SELECT 1 FROM gaps g WHERE g.recording_id = r.id AND g.to_ms IS NULL),
-                    r.cluster_id
+                    r.cluster_id, {interrupted}
              FROM recordings r JOIN clusters c ON c.id = r.cluster_id
-             ORDER BY r.started_ms DESC, r.id DESC LIMIT ?1",
-        )?
+             ORDER BY r.started_ms DESC, r.id DESC LIMIT ?1"
+        ))?
         .query_map([MAX_LISTED as i64], |row| {
             let kind: String = row.get(3)?;
             let workload_kind: String = row.get(4)?;
@@ -392,7 +402,8 @@ fn recordings(
                 bytes: row.get::<_, i64>(9)?.max(0) as u64,
                 paused: row.get(10)?,
                 server: None,
-                abandoned: false,
+                object: None,
+                abandoned: row.get(12)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -408,7 +419,7 @@ fn recordings(
         _ => Default::default(),
     };
     for summary in &mut listed {
-        summary.abandoned = summary.ended_ms.is_none() && abandoned.contains(&summary.id.0);
+        summary.abandoned |= summary.ended_ms.is_none() && abandoned.contains(&summary.id.0);
     }
     Ok(listed)
 }

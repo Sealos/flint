@@ -1488,8 +1488,8 @@ Deferred until cluster sets are scheduled (#199).
   row's cluster as it was read (a cluster set's row, to the server it was admitted on): its server, its confirmed
   definition and its whole definition, so another user, token, exec plugin or TLS setting on the same server and
   proxy refuses it too; and to the object's uid, so a workload or pod deleted and created again under the same name
-  is not recorded, and a pod's recording follows only the pod it was read on. A workload replaced under its name
-  ends its recording, and no line of the replacement's pods is kept: a new pod's lines wait until the workload is found unchanged. Record built after such a change, from a pane
+  is not recorded, and a pod's recording follows only the pod it was read on. A workload or pod replaced under its
+  name ends its recording, and the replacement's row offers Record, never Stop for the earlier one's, and no line of the replacement's pods is kept: a new pod's lines wait until the workload is found unchanged. Record built after such a change, from a pane
   or row read before it, is still bound to what was read. A start is answered with a recording already running only
   when both are bound to the same object. The app and again the core refuse a start that no longer holds; Stop
   Recording on such a row stops nothing. A Home row is recorded only when it says
@@ -1528,7 +1528,8 @@ Deferred until cluster sets are scheduled (#199).
   recording (the one open, or the one the keys are on) has Stop while it runs, Star or Unstar, and Delete, which asks
   first (Enter cancels) and is refused while it runs. A recording a Flint that crashed or was force-quit left open
   lists as Interrupted, not running, as soon as that Flint is gone, so Delete is offered at once; listing never
-  ends or changes it. Its timeline ends at the last it stored or paused, not now. With no recording yet, the screen says how to record one and offers Home's problems and the
+  ends or changes it. Its timeline ends at the last it stored or paused, not now; once another Flint writes to the
+  store it is ended there, and still lists as Interrupted. With no recording yet, the screen says how to record one and offers Home's problems and the
   automatic recording settings.
 - Tests: unit (`recordings_model` an interrupted axis, `recordings/read.rs`, `recordings/store_tests.rs` gone writers,
   `manager/recordings_tests.rs`), ui (`ui/recordings_tests.rs`, leaks too), e2e (`tests/recordings.rs`: a recording a

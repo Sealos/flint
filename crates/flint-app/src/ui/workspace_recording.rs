@@ -49,6 +49,8 @@ pub(in crate::ui) struct RecordedAt {
     pub server: String,
     pub namespace: String,
     pub target: RecordingTarget,
+    /// The uid of the object read: another of the same name is not this one.
+    pub uid: String,
 }
 
 impl RecordedAt {
@@ -59,18 +61,23 @@ impl RecordedAt {
             server: a.server.clone(),
             namespace: a.namespace.clone(),
             target: target_of(&a.kind, &a.name)?,
+            uid: a.uid.clone(),
         })
     }
 
-    /// Where running recording `summary` is; `None` without the server it reads from, which
-    /// then matches no row.
-    fn of(summary: &RecordingSummary) -> Option<Self> {
-        Some(Self {
-            cluster: summary.context.clone(),
-            server: summary.server.clone()?,
-            namespace: summary.namespace.clone(),
-            target: summary.target.clone(),
-        })
+    /// Whether running recording `summary` records this: the same name, read from the same
+    /// server, and the same object when it is bound to one. One running without a server here
+    /// (another Flint's) matches no row. A recording bound to an earlier object of the name,
+    /// such as a pod since recreated, is not this one's: its Stop would end the other's.
+    fn records(&self, summary: &RecordingSummary) -> bool {
+        summary.context == self.cluster
+            && summary.server.as_deref() == Some(self.server.as_str())
+            && summary.namespace == self.namespace
+            && summary.target == self.target
+            && summary
+                .object
+                .as_deref()
+                .is_none_or(|bound| bound == self.uid)
     }
 
     /// "Deployment web in demo".
@@ -211,31 +218,8 @@ impl Workspace {
                 "it was deleted: a recording would follow whatever takes its name",
             ));
         }
-        let shown = self.cluster_names(cx).exact(&a.cluster);
-        let Some(summary) = self.cluster_summary(&a.cluster, cx) else {
-            return Err(ActionError::rejected::<RecordObject>(format!(
-                "no kubeconfig context named {shown}"
-            )));
-        };
-        let Some(server) = summary.info.server.as_deref() else {
-            return Err(ActionError::rejected::<RecordObject>(format!(
-                "{shown} has no server to record from"
-            )));
-        };
-        // Another user, token, exec plugin or TLS setting on the same server keeps the
-        // definition but not the fingerprint: it is another connection.
-        let moved = server != a.server
-            || (a.definition != 0 && summary.definition != a.definition)
-            || (a.fingerprint != 0 && summary.fingerprint != Some(a.fingerprint));
-        if moved {
-            return Err(ActionError::rejected::<RecordObject>(format!(
-                "{shown} has changed since this row was read"
-            )));
-        }
-        if a.definition == 0 || a.fingerprint == 0 {
-            return Err(ActionError::rejected::<RecordObject>(format!(
-                "{shown} is not on the connection this was read on"
-            )));
+        if let Some(why) = self.record_moved(a, cx) {
+            return Err(ActionError::rejected::<RecordObject>(why));
         }
         if a.uid.trim().is_empty() {
             return Err(ActionError::rejected::<RecordObject>(
@@ -249,7 +233,31 @@ impl Workspace {
             server: a.server.clone(),
             namespace: a.namespace.clone(),
             target,
+            uid: a.uid.clone(),
         })
+    }
+
+    /// Why `a` can't be recorded on the connection it was read on: its cluster is gone, has no
+    /// server, or was re-pointed or given another user or credential since. `None` while it
+    /// still is that connection.
+    fn record_moved(&self, a: &RecordObject, cx: &App) -> Option<String> {
+        let shown = self.cluster_names(cx).exact(&a.cluster);
+        let Some(summary) = self.cluster_summary(&a.cluster, cx) else {
+            return Some(format!("no kubeconfig context named {shown}"));
+        };
+        let Some(server) = summary.info.server.as_deref() else {
+            return Some(format!("{shown} has no server to record from"));
+        };
+        // Another user, token, exec plugin or TLS setting on the same server keeps the
+        // definition but not the fingerprint: it is another connection.
+        let moved = server != a.server
+            || (a.definition != 0 && summary.definition != a.definition)
+            || (a.fingerprint != 0 && summary.fingerprint != Some(a.fingerprint));
+        if moved {
+            return Some(format!("{shown} has changed since this row was read"));
+        }
+        (a.definition == 0 || a.fingerprint == 0)
+            .then(|| format!("{shown} is not on the connection this was read on"))
     }
 
     /// Whether the detail pane shows what `a` names, marked deleted.
@@ -333,7 +341,7 @@ impl Workspace {
         self.recording_actions
             .running
             .iter()
-            .find(|summary| summary.running() && RecordedAt::of(summary).as_ref() == Some(at))
+            .find(|summary| summary.running() && at.records(summary))
             .map(|summary| summary.id)
     }
 
@@ -371,9 +379,10 @@ impl Workspace {
         })
     }
 
-    /// Says the detail pane's object is being recorded, as a running recording read now would.
+    /// Says the detail pane's object's name is being recorded, as a running recording read now
+    /// would: bound to the object's uid, or to `bound` in its place.
     #[cfg(test)]
-    pub(in crate::ui) fn pretend_detail_recorded(&mut self, cx: &App) {
+    pub(in crate::ui) fn pretend_detail_recorded(&mut self, bound: Option<&str>, cx: &App) {
         let Some(at) = self.detail_recorded_at(cx) else {
             return;
         };
@@ -389,6 +398,7 @@ impl Workspace {
             paused: false,
             bytes: 0,
             server: Some(at.server),
+            object: Some(bound.map_or(at.uid, str::to_owned)),
             abandoned: false,
         }];
     }
@@ -396,16 +406,16 @@ impl Workspace {
     /// Whether the detail pane's object was read on the connection its cluster is on now: the
     /// same server and confirmed definition, and the same whole definition.
     fn detail_read_current(&self, cx: &App) -> bool {
-        self.selected_record(cx).is_some_and(|record| {
-            let summary = self.cluster_summary(&record.cluster, cx);
-            record.definition != 0
-                && record.fingerprint != 0
-                && summary.is_some_and(|summary| {
-                    summary.info.server.as_deref() == Some(record.server.as_str())
-                        && summary.definition == record.definition
-                        && summary.fingerprint == Some(record.fingerprint)
-                })
-        })
+        self.detail_read_moved(cx).is_none()
+    }
+
+    /// Why the detail pane's object is not on the connection it was read on, if it is not
+    /// ([`Self::record_moved`]): its Record is then disabled, saying so.
+    fn detail_read_moved(&self, cx: &App) -> Option<String> {
+        match self.selected_record(cx) {
+            Some(record) => self.record_moved(&record, cx),
+            None => Some("It can't be recorded".into()),
+        }
     }
 
     /// The recording Stop Recording ends: the one selected on the Recordings screen while it is
@@ -547,7 +557,7 @@ impl Workspace {
 
     /// Tells the detail pane what its recording button offers, reading the running recordings
     /// again when it shows another object.
-    pub(super) fn tell_detail_recording(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn tell_detail_recording(&mut self, cx: &mut Context<Self>) {
         let Some(detail) = self.detail.clone() else {
             self.recording_actions.read_for = None;
             return;
@@ -558,6 +568,7 @@ impl Workspace {
             self.refresh_running_recordings(cx);
         }
         let button = self.record_button(cx);
-        detail.update(cx, |d, cx| d.set_record_button(button, cx));
+        let moved = button.and_then(|_| self.detail_read_moved(cx));
+        detail.update(cx, |d, cx| d.set_record_button(button, moved, cx));
     }
 }

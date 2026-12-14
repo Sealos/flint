@@ -242,6 +242,29 @@ fn what_waits_to_be_admitted_stays_within_its_cap() {
     );
 }
 
+// Pods that come and go past the cap, while no check admits them, leave nothing behind once
+// their streams are gone.
+#[test]
+fn gone_streams_past_the_cap_leave_nothing_waiting() {
+    let mut streams = Streams::new(LineSource::new("", ""));
+    streams.bind();
+    let filler = tag("web-0", "app");
+    let mut buffer = LogBuffer::new(PARKED_LINES + 200);
+    for n in 0..PARKED_LINES {
+        buffer.push(line(&filler, &format!("l{n}")));
+    }
+    let churned: Vec<_> = (1..=100).map(|n| tag(&format!("web-{n}"), "app")).collect();
+    for source in &churned {
+        buffer.push(line(source, "over the cap"));
+    }
+    let mut rows = Vec::new();
+    streams.take(&buffer.view(), &mut rows, 0, Room::ANY);
+    assert_eq!(streams.parked_streams(), 101);
+
+    streams.retain(&pods_streaming(&[&filler]));
+    assert_eq!(streams.parked_streams(), 1, "only what was parked stays");
+}
+
 fn pods_streaming(sources: &[&Arc<LineSource>]) -> PodSetStatus {
     PodSetStatus {
         streams: sources

@@ -233,6 +233,8 @@ pub struct DetailView {
     /// What the Record button offers, as the workspace says it; `None` for an object that
     /// cannot be recorded.
     record_button: Option<RecordButton>,
+    /// Why Record is refused: the cluster is no longer on the connection the object was read on.
+    record_moved: Option<String>,
     /// The object's cluster is protected (ADR-0015), as the workspace says it: Shell is
     /// disabled, saying so, with Unlock beside it. Logs and browsing are not affected.
     protected: bool,
@@ -395,6 +397,7 @@ impl DetailView {
             pending: None,
             sessions_blocked: None,
             record_button: None,
+            record_moved: None,
             protected: false,
             cluster_label,
             row_cluster: None,
@@ -442,10 +445,12 @@ impl DetailView {
     pub(in crate::ui) fn set_record_button(
         &mut self,
         button: Option<RecordButton>,
+        moved: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.record_button != button {
+        if self.record_button != button || self.record_moved != moved {
             self.record_button = button;
+            self.record_moved = moved;
             cx.notify();
         }
     }
@@ -1171,12 +1176,15 @@ impl DetailView {
     }
 
     /// Why Record is not offered now: the object was deleted (a recording by name would follow
-    /// whatever takes the name next), or the cluster can't run sessions.
-    fn record_refused(&self) -> Option<String> {
+    /// whatever takes the name next), the cluster can't run sessions, or it is no longer on the
+    /// connection the object was read on.
+    pub(in crate::ui) fn record_refused(&self) -> Option<String> {
         if self.gone {
             return Some("It was deleted: a recording would follow whatever takes its name".into());
         }
-        self.sessions_blocked.clone()
+        self.sessions_blocked
+            .clone()
+            .or_else(|| self.record_moved.clone())
     }
 
     /// For pods and workloads: Record, or Stop Recording once it is recorded (ADR-0018). Reads

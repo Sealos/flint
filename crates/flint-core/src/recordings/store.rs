@@ -552,6 +552,36 @@ fn prepare_owners_dir(dir: &Path) -> Result<PathBuf, RecordingError> {
     Ok(owners)
 }
 
+/// Ends these recordings a gone writer left open, and closes their open gaps, at the last each
+/// stored (a row, or a pause's start or end), never before it started: nothing was recorded
+/// after, however much later this runs. They stay marked interrupted.
+fn end_interrupted(tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> Result<(), RecordingError> {
+    for id in ids {
+        let last: i64 = tx.query_row(
+            "SELECT MAX(r.started_ms, COALESCE((SELECT MAX(at_ms) FROM (
+                 SELECT at_ms FROM log_lines WHERE recording_id = ?1
+                 UNION ALL SELECT at_ms FROM events WHERE recording_id = ?1
+                 UNION ALL SELECT at_ms FROM metric_samples WHERE recording_id = ?1
+                 UNION ALL SELECT from_ms FROM gaps WHERE recording_id = ?1
+                 UNION ALL SELECT to_ms FROM gaps
+                     WHERE recording_id = ?1 AND to_ms IS NOT NULL)), r.started_ms))
+             FROM recordings r WHERE r.id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "UPDATE gaps SET to_ms = MAX(from_ms, ?2) WHERE recording_id = ?1 AND to_ms IS NULL",
+            params![id, last],
+        )?;
+        tx.execute(
+            "UPDATE recordings SET ended_ms = ?2, interrupted = 1
+             WHERE id = ?1 AND ended_ms IS NULL",
+            params![id, last],
+        )?;
+    }
+    Ok(())
+}
+
 /// Ends these recordings and closes their open gaps.
 fn end_recordings(
     tx: &rusqlite::Transaction<'_>,
@@ -630,7 +660,7 @@ impl Store {
             owners_dir,
             owner,
         };
-        store.end_running(now_ms())?;
+        store.end_running()?;
         while store.used_bytes()? > store.file_budget {
             let before = store.used_bytes()?;
             store.make_room()?;
@@ -653,13 +683,13 @@ impl Store {
     /// that crashed or was force-quit left open can then be deleted. Another Flint's live ones
     /// go on.
     pub fn end_abandoned(&mut self) -> Result<(), RecordingError> {
-        self.end_running(now_ms())
+        self.end_running()
     }
 
     /// Ends what a writer that is gone left running ([`abandoned`]). Its streams are gone, and
     /// so is what was known about them, so a stream must not continue the same recording
     /// mid-block. Recordings of writers still open, in this process or another, go on.
-    fn end_running(&mut self, now_ms: i64) -> Result<(), RecordingError> {
+    fn end_running(&mut self) -> Result<(), RecordingError> {
         let gone: Vec<i64> = abandoned(&self.conn, &self.owners_dir, Probe::Tidy)?
             .into_iter()
             .collect();
@@ -668,7 +698,7 @@ impl Store {
         }
         self.ensure_wal_room()?;
         let tx = self.conn.transaction()?;
-        end_recordings(&tx, &gone, now_ms)?;
+        end_interrupted(&tx, &gone)?;
         tx.commit()?;
         Ok(())
     }

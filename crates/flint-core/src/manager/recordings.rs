@@ -149,7 +149,9 @@ impl RecordingsShared {
         if let Answer::List(listed) = &mut answer {
             let running = self.running();
             for summary in listed.iter_mut().filter(|s| s.ended_ms.is_none()) {
-                summary.server = running.get(&summary.id).map(|e| e.server.clone());
+                let entry = running.get(&summary.id);
+                summary.server = entry.map(|e| e.server.clone());
+                summary.object = entry.and_then(|e| e.object.get().cloned().flatten());
             }
         }
         answer

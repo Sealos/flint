@@ -704,7 +704,8 @@ impl Capture {
         }
     }
 
-    /// The recording's pods now. A single pod is bound to the uid of [`Capture::pod_pin`].
+    /// The recording's pods now. A single pod is bound to the uid of [`Capture::pod_pin`], and
+    /// [`Unavailable::Ended`] once that pod is gone or replaced.
     async fn pods(&self, client: &kube::Client, known: Known) -> Result<Pods, Unavailable> {
         let selector = match &self.watched {
             Watched::Pod(name) => {
@@ -717,7 +718,16 @@ impl Capture {
                         None
                     }
                 };
-                return Ok(single_pod(name, &self.pod_pin, found));
+                let pods = single_pod(name, &self.pod_pin, found.clone());
+                // The pod it was bound to is gone, or another took its name: it ends, as a
+                // workload's recording does. Not read says nothing either way.
+                let bound = self.pod_pin.get().cloned().flatten();
+                if let (Some(bound), Some(now)) = (bound, found)
+                    && now.as_deref() != Some(bound.as_str())
+                {
+                    return Err(Unavailable::Ended);
+                }
+                return Ok(pods);
             }
             Watched::Selector(selector) => Some(selector.clone()),
             Watched::Workload { .. } => known.selector,
@@ -1118,11 +1128,21 @@ impl Streams {
         if let Some(admitted) = &mut self.admitted {
             admitted.retain(|key, _| live.contains(key));
         }
+        // A gone stream's mark of lost lines means nothing more: it sends no line it would come
+        // before. What it parked stays, for an admission to keep, and is within the caps: so at
+        // most one entry a parked line, and one a live stream.
+        self.parked
+            .retain(|key, parked| live.contains(key) || !parked.lines.is_empty());
     }
 
     #[cfg(test)]
     pub(super) fn runs(&self) -> usize {
         self.runs.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn parked_streams(&self) -> usize {
+        self.parked.len()
     }
 }
 

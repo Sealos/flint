@@ -587,8 +587,19 @@ async fn a_rows_record_is_refused_after_another_user_on_the_same_server(cx: &mut
         checked.map_err(|e| crate::ui::detail::reason(&e))
     );
     assert_ne!(record.fingerprint, 0, "bound to the whole definition");
+    // A recording of the name bound to an earlier object, such as a pod since recreated, is
+    // not this one's: the pane offers Record, not Stop for the other.
     let shown = t.workspace.update(cx, |ws, cx| {
-        ws.pretend_detail_recorded(cx);
+        ws.pretend_detail_recorded(Some("an-earlier-uid"), cx);
+        ws.record_button(cx)
+    });
+    assert_eq!(
+        shown,
+        Some(RecordButton::Record),
+        "another object's recording"
+    );
+    let shown = t.workspace.update(cx, |ws, cx| {
+        ws.pretend_detail_recorded(None, cx);
         ws.record_button(cx)
     });
     assert_eq!(
@@ -655,6 +666,16 @@ async fn a_rows_record_is_refused_after_another_user_on_the_same_server(cx: &mut
         shown,
         Some(RecordButton::Record),
         "a pane read before the change stops nothing"
+    );
+    // And its Record is disabled, saying why, as the row menu's is.
+    let refused = t.workspace.update(cx, |ws, cx| {
+        ws.tell_detail_recording(cx);
+        detail.read(cx).record_refused()
+    });
+    let refused = refused.expect("Record is disabled");
+    assert!(
+        refused.contains("has changed since this row was read"),
+        "{refused}"
     );
     let why = why.expect_err("refused");
     assert!(why.contains("has changed"), "{why}");

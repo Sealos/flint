@@ -503,6 +503,49 @@ async fn a_recorded_workload_replaced_under_its_name_ends_the_recording() {
     assert!(server.writes().is_empty(), "a recording reads only");
 }
 
+// covers UP-110, #1200: a pod recorded from a start read with its uid stops being recorded once
+// another pod takes its name, as a workload's recording does, and lists it as running no more:
+// the new pod's Record is then free to start its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_pod_replaced_under_its_name_ends_the_recording() {
+    let server = FakeApiServer::start().await.unwrap();
+    server.add_pod(FakePod::new("demo", "single", &["app"]));
+    let core = Core::start_with(&server, Some("demo"), Default::default()).await;
+    let target = RecordingTarget::Pod {
+        name: "single".into(),
+    };
+    let read = read_on(&core, uid_of(&server, "pods", "single")).await;
+    let id = core
+        .handle
+        .start_recording(CONTEXT, read, "demo", target)
+        .await
+        .expect("recording starts");
+    // Listed with the pod it is bound to, so a row of another pod of the name stops nothing.
+    let listed = core.handle.list_recordings().await.unwrap();
+    let summary = listed.iter().find(|s| s.id == id).expect("listed");
+    assert_eq!(summary.object, uid_of(&server, "pods", "single"));
+
+    let gvr = server.gvr("pods");
+    let mut object = server.object(&gvr, Some("demo"), "single").expect("single");
+    object["metadata"]["uid"] = serde_json::json!("single-replacement");
+    server.set_object(&gvr, object);
+    let ended = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let listed = core.handle.list_recordings().await.unwrap();
+            if listed.iter().any(|s| s.id == id && s.ended_ms.is_some()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "the recording ended once its pod was replaced"
+    );
+    assert!(server.writes().is_empty(), "a recording reads only");
+}
+
 // covers UP-110, #1200: a pod of a workload that took the recorded one's name, with the same
 // selector, never has its lines stored, though it is listed long before the next check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

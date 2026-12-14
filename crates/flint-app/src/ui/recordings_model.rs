@@ -56,7 +56,8 @@ pub fn time_range_text(summary: &RecordingSummary, today: Timestamp, zone: &Time
 /// The state a row or header shows next to the time: still recording, paused, starred, or both;
 /// or interrupted, when the Flint recording it is gone.
 pub fn state_text(summary: &RecordingSummary) -> Option<&'static str> {
-    if summary.ended_ms.is_none() && summary.abandoned {
+    // Ended at the last it stored once a writer opened, it still says so.
+    if summary.abandoned {
         return Some(if summary.starred {
             "Interrupted · Starred"
         } else {
@@ -442,6 +443,7 @@ mod tests {
             paused: false,
             bytes: 0,
             server: None,
+            object: None,
             abandoned: false,
         }
     }
@@ -525,6 +527,16 @@ mod tests {
         assert!(!interrupted.running());
         assert_eq!(state_text(&interrupted), Some("Interrupted · Starred"));
         assert_eq!(time_range_text(&interrupted, today, &zone), "from 00:01:00");
+        // Ended later at the last it stored, it still says it was interrupted.
+        let ended_interrupted = RecordingSummary {
+            ended_ms: Some(interrupted.started_ms + 1_000),
+            paused: false,
+            ..interrupted.clone()
+        };
+        assert_eq!(
+            state_text(&ended_interrupted),
+            Some("Interrupted · Starred")
+        );
         assert_eq!(
             target_label(&RecordingTarget::Selector {
                 selector: "app=db".into()
