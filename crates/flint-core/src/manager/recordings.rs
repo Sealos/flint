@@ -167,8 +167,13 @@ impl RecordingsShared {
         stopped: oneshot::Receiver<()>,
         ended: watch::Sender<Option<bool>>,
     ) {
+        // Only a Stop that was sent stores an end as stopped. A sender dropped without one
+        // means the core went away: the recording ends as interrupted.
         let stop = async move {
-            let _ = stopped.await;
+            match stopped.await {
+                Ok(()) => capture::Ending::Stop,
+                Err(_) => capture::Ending::Gone,
+            }
         };
         let stored = capture::run(capture, logs, stop).await;
         self.running().remove(&id);
@@ -853,6 +858,7 @@ impl Asking {
     fn clients(self, keys: DigestKey, identity: ConnectionIdentity) -> Clients {
         Arc::new(move || {
             let (reply, answer) = oneshot::channel();
+            // A manager that no longer takes or answers this is gone with its core.
             let _ = self.internal.send(Internal::RecordingClient {
                 cluster: self.cluster.clone(),
                 pin: self.pin.clone(),
@@ -860,7 +866,7 @@ impl Asking {
             });
             let (keys, identity) = (keys.clone(), identity.clone());
             async move {
-                let answer = answer.await.unwrap_or(Err(Unavailable::Ended));
+                let answer = answer.await.unwrap_or(Err(Unavailable::Gone));
                 same_identity(answer, &keys, &identity)
             }
             .boxed()

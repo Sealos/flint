@@ -494,6 +494,88 @@ async fn closing_ends_running_recordings_first() {
     assert!(recorder.call(|_| ()).await.is_err(), "the store is closed");
 }
 
+// A recording whose core went away ends as interrupted and its capture exits: whether its
+// Stop sender was dropped without a Stop, or its manager no longer answers for a client. It is
+// never left recording with nothing able to stop it, nor ended as if it had been stopped.
+#[tokio::test]
+async fn a_recording_whose_core_is_gone_ends_as_interrupted() {
+    for manager_gone in [false, true] {
+        let config = tempfile::tempdir().unwrap();
+        let shared = RecordingsShared::default();
+        let recorder = shared
+            .recorder(config.path().to_owned(), Retention::default())
+            .await
+            .unwrap();
+        let identity = ConnectionIdentity::for_tests(1);
+        let at = identity.clone();
+        let id = recorder
+            .call(move |s| {
+                s.set_enabled(&at, "dev", true, 0)?;
+                s.start(&at, "demo", &RecordingTarget::Pod { name: "p".into() }, 0)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (ended, mut told) = tokio::sync::watch::channel(None);
+        shared.running().insert(
+            id,
+            recordings::Entry {
+                stop: Some(stop),
+                ended: told.clone(),
+                server: "https://dev".into(),
+                object: Default::default(),
+            },
+        );
+        let clients: crate::recordings::capture::Clients = if manager_gone {
+            Arc::new(|| Box::pin(async { Err(Unavailable::Gone) }))
+        } else {
+            Arc::new(|| Box::pin(async { Err(Unavailable::Disconnected) }))
+        };
+        let capture = Capture {
+            id,
+            identity,
+            namespace: "demo".into(),
+            watched: Watched::Pod("p".into()),
+            recorder: recorder.clone(),
+            clients,
+            every: Duration::from_millis(20),
+            max_pods: usize::MAX,
+            pod_pin: Default::default(),
+        };
+        let running = shared.clone();
+        let task =
+            tokio::spawn(async move { running.run(id, capture, Vec::new(), stopped, ended).await });
+        if !manager_gone {
+            // As the core's own map goes: the entry and its sender, with no Stop sent.
+            let entry = shared.running().remove(&id);
+            drop(entry);
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the capture exits")
+            .unwrap();
+        assert_eq!(
+            *told.wait_for(Option::is_some).await.unwrap(),
+            Some(false),
+            "not ended as stopped ({manager_gone})"
+        );
+        assert!(shared.running().is_empty());
+        let info = recorder.call(move |s| s.info(id)).await.unwrap().unwrap();
+        assert_eq!(
+            info.ended_ms,
+            Some(0),
+            "ended at its last row ({manager_gone})"
+        );
+        let listed = recorder.call(|s| s.recordings()).await.unwrap().unwrap();
+        assert!(
+            listed.iter().any(|r| r.id == id && r.abandoned),
+            "listed as interrupted ({manager_gone})"
+        );
+    }
+}
+
 // No more than the cap of recordings run at once; one that runs already still answers.
 #[test]
 fn recordings_past_the_cap_are_refused() {

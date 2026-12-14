@@ -503,6 +503,7 @@ async fn a_sign_in_gap_holds_lines_until_the_recording_resumes() {
     )];
     let task = tokio::spawn(run(capture, logs, async {
         let _ = stopped.await;
+        Ending::Stop
     }));
     let source = tag("p", "app");
 
@@ -894,6 +895,7 @@ async fn a_failed_instance_not_read_is_marked_on_the_timeline() {
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(run(capture, logs, async {
         let _ = stopped.await;
+        Ending::Stop
     }));
     let marked = eventually("the markers", async || {
         let c = contents(&recorder, id).await;
@@ -938,7 +940,7 @@ async fn a_stop_stores_the_lines_already_read() {
     )];
 
     // Stopped before the loop ever took a line.
-    assert!(run(capture, logs, async {}).await);
+    assert!(run(capture, logs, async { Ending::Stop }).await);
 
     let stored = contents(&recorder, id).await;
     assert_eq!(texts(&stored), ["one", "two", "three"]);

@@ -71,6 +71,18 @@ pub(crate) enum Unavailable {
     /// The context changed or is gone, or the connection is another identity: the recording can
     /// never go on.
     Ended,
+    /// The core that runs the recording is gone (its manager no longer answers): the recording
+    /// ends as interrupted, as after a crash, never as if it had been stopped.
+    Gone,
+}
+
+/// Why a capture's `stop` resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// Stop was sent: the end is stored, with what waits.
+    Stop,
+    /// What could send Stop is gone without sending one: the recording ends as interrupted.
+    Gone,
 }
 
 /// The current client of the recording's cluster, asked for at every check. It answers only
@@ -203,11 +215,13 @@ fn row_bytes(row: &LogRow) -> usize {
 }
 
 /// Runs `capture` until `stop` resolves or the recording can never go on, then ends the
-/// recording. `logs` read its log streams. Says whether the store recorded the end.
+/// recording. `logs` read its log streams. Says whether the store recorded the end as a stop.
+/// When the core is gone ([`Ending::Gone`], [`Unavailable::Gone`]) it is ended as interrupted
+/// instead, and this says false.
 pub(crate) async fn run(
     capture: Capture,
     mut logs: Vec<Logs>,
-    stop: impl Future<Output = ()>,
+    stop: impl Future<Output = Ending>,
 ) -> bool {
     let mut seen = Seen::default();
     let mut gap: Option<GapReason> = None;
@@ -222,6 +236,8 @@ pub(crate) async fn run(
     let mut retry = Retry::default();
     // Ended by Stop, not because the recording can never go on.
     let mut stopped = false;
+    // Ended because the core that ran it is gone.
+    let mut gone = false;
     if capture.bound_workload() {
         for log in &mut logs {
             log.streams.bind();
@@ -234,8 +250,9 @@ pub(crate) async fn run(
         // Stop and the timers come before the logs, so a busy feed never holds a check back.
         tokio::select! {
             biased;
-            () = &mut stop => {
-                stopped = true;
+            ending = &mut stop => {
+                stopped = ending == Ending::Stop;
+                gone = !stopped;
                 break;
             }
             _ = check.tick() => {
@@ -244,8 +261,9 @@ pub(crate) async fn run(
                 let mut next = seen.clone();
                 let sampled = tokio::select! {
                     biased;
-                    () = &mut stop => {
-                        stopped = true;
+                    ending = &mut stop => {
+                        stopped = ending == Ending::Stop;
+                        gone = !stopped;
                         break;
                     }
                     sampled = tokio::time::timeout(
@@ -256,6 +274,10 @@ pub(crate) async fn run(
                 match sampled {
                     Err(_) => tracing::debug!("a recording's check timed out"),
                     Ok(Err(Unavailable::Ended)) => break,
+                    Ok(Err(Unavailable::Gone)) => {
+                        gone = true;
+                        break;
+                    }
                     Ok(Err(reason)) => capture.pause(&mut gap, gap_reason(reason)).await,
                     // The workload could not be checked: nothing of this check is the
                     // recording's, and it is read again next time.
@@ -333,8 +355,9 @@ pub(crate) async fn run(
                 if waiting(&logs) && retry.due() {
                     let bound = tokio::select! {
                         biased;
-                        () = &mut stop => {
-                            stopped = true;
+                        ending = &mut stop => {
+                            stopped = ending == Ending::Stop;
+                            gone = !stopped;
                             break;
                         }
                         bound = capture.still_bound() => bound,
@@ -350,6 +373,12 @@ pub(crate) async fn run(
                 }
             }
         }
+    }
+    if gone {
+        // Nothing is checked or kept any more: what waits is lost, as in a crash.
+        held.lose();
+        capture.interrupt().await;
+        return false;
     }
     // What the feeds already read goes too, not only what was taken from them: on a Stop, what
     // waits is kept if the workload is still the one recorded.
@@ -577,6 +606,17 @@ impl Capture {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         false
+    }
+
+    /// Ends the recording as interrupted, once: the core that ran it is gone, so there is no
+    /// waiting for a busy writer.
+    async fn interrupt(&self) {
+        let id = self.id;
+        match self.recorder.call(move |s| s.interrupt(id)).await {
+            Ok(Ok(())) | Err(super::RecorderError::Closed) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "a recording could not be ended"),
+            Err(error) => tracing::debug!(%error, "a recording could not be ended"),
+        }
     }
 
     /// Opens a gap, unless one is open.

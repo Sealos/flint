@@ -841,6 +841,16 @@ impl Store {
         Ok(())
     }
 
+    /// Ends a recording as interrupted: at the last it stored, as one a gone writer left open.
+    /// For a recording whose core went away without stopping it.
+    pub fn interrupt(&mut self, id: RecordingId) -> Result<(), RecordingError> {
+        self.ensure_wal_room()?;
+        let tx = self.conn.transaction()?;
+        end_interrupted(&tx, &[id.0])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Opens a gap: appends are refused until [`Self::resume`]. A second pause changes nothing.
     pub fn pause(
         &mut self,
