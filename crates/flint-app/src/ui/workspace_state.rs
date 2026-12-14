@@ -7,7 +7,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestQueryExt as _;
 use gpui_kit::*;
 
-use super::super::clusters::state_name;
+use super::super::clusters::{Coverage, state_name};
 use super::super::confirm;
 use super::super::menu_record;
 use super::super::row_menu;
@@ -41,7 +41,6 @@ impl Workspace {
         let model = self.model.read(cx);
         let active = model.active.clone();
         let names = model.names();
-        let states = self.nav.read(cx).states();
 
         let clusters = self
             .sidebar_rows(&names, cx)
@@ -58,7 +57,7 @@ impl Workspace {
                     active: is_active,
                     pinned: model.is_pinned(&cluster.info.name),
                     connection: state_name(&cluster.state),
-                    presence: model.coverage(cluster, states).name(&cluster.state),
+                    presence: crate::ui::clusters::CoverageView::name(&model.coverage(cluster)),
                     error,
                     protection: model.protection(cluster).name(),
                     kubeconfig_unreadable: model.writes_paused(cluster),
@@ -113,25 +112,35 @@ impl Workspace {
             .filter(|_| !covered)
             .map(|d| d.read(cx));
         let active_cluster = model.active_cluster();
-        let main = match active_cluster.map(|c| &c.state) {
-            None if model.loaded && model.clusters.is_empty() => Main::NoContexts,
-            None => self.home_state(cx),
-            Some(ConnectionState::Failed(e)) => Main::Failed {
+        // The main area's state, as the store names it: the same as the sidebar's and Home's.
+        let coverage = model.active_coverage();
+        let main = match (active_cluster, &coverage) {
+            (None, _) if model.loaded && model.clusters.is_empty() => Main::NoContexts,
+            (None, _) | (_, None) => self.home_state(cx),
+            (Some(_), Some(Coverage::Failed(e))) => Main::Failed {
                 error: connection_error_text(e),
             },
-            Some(ConnectionState::AwaitingConfirmation) => Main::AwaitingConfirmation,
-            Some(_) if list.is_some() => Main::List,
-            Some(ConnectionState::Connected(v)) => Main::Connected {
-                version: v.git_version.clone(),
-            },
-            Some(_) => Main::Connecting,
+            (Some(_), Some(Coverage::Paused { connected: false })) => Main::AwaitingConfirmation,
+            (Some(_), _) if list.is_some() => Main::List,
+            // Paused with its connection up: its views stay, as connected.
+            (Some(cluster), Some(coverage))
+                if coverage.watching() || coverage.paused_connected() =>
+            {
+                Main::Connected {
+                    version: match &cluster.state {
+                        ConnectionState::Connected(v) => v.git_version.clone(),
+                        _ => String::new(),
+                    },
+                }
+            }
+            (Some(_), _) => Main::Connecting,
         };
         let main = if covered { self.home_state(cx) } else { main };
         let main = self.recordings_state(cx).unwrap_or(main);
         let header = active_cluster.filter(|_| !covered).map(|cluster| {
             let name = &cluster.info.name;
             let filter = self.ui_state.namespace_filter(name).to_vec();
-            let controls = header_controls(cluster, list);
+            let controls = header_controls(&model.coverage(cluster), list);
             let mut breadcrumb = vec![names.of(name)];
             if let Some(list) = list {
                 breadcrumb.push(list.label().to_owned());

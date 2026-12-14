@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use flint_core::{ConnectionState, Event, KindId, ServerVersion, Settings, SyncState};
+use flint_core::{ConnectionState, Event, ServerVersion, Settings};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{
@@ -28,7 +28,110 @@ use crate::ui::workspace::Workspace;
 /// Test hook: feeds an event in as the core's event stream does (`support_tests.rs`).
 impl ClustersModel {
     pub(in crate::ui) fn feed(&mut self, event: Event, cx: &mut Context<Self>) {
+        // A state fed in place of the core's is not in the core's store either.
+        if matches!(
+            event,
+            Event::ConnectionChanged { .. }
+                | Event::KeepWatchingChanged(_)
+                | Event::SignInWaits(_)
+                | Event::ActiveChanged(_)
+        ) {
+            self.fed_for_test = true;
+        }
         self.apply(event, cx);
+    }
+
+    /// A stand-in for the core's store (`manager/presence.rs`) for tests that feed the model
+    /// states the core never had: what the core would say of `cluster` from them. The core's
+    /// own tests cover the core's rules; this only lets the views be tested from fed states.
+    pub(in crate::ui) fn stand_in_presence(
+        &self,
+        cluster: &flint_core::ClusterSummary,
+    ) -> super::Coverage {
+        use super::Coverage;
+        use flint_core::cluster_status::FeedSource;
+        use flint_core::keep_watching::KeepWatching;
+        let name = cluster.info.name.as_str();
+        let view = self.keep_watching(name);
+        let waiting_for = self.sign_in_waits.get(name).cloned();
+        let kept_up = view.is_some_and(|view| {
+            view.feed_up && view.status == KeepWatching::Watching && view.session != Some(false)
+        });
+        if self.active.as_deref() == Some(name) {
+            match &cluster.state {
+                ConnectionState::Connecting if kept_up => {
+                    return Coverage::Watching {
+                        source: FeedSource::Kept,
+                    };
+                }
+                ConnectionState::Connecting => return Coverage::Connecting { waiting_for },
+                // Paused, its connection stays up but nothing reads it.
+                ConnectionState::Connected(_) if self.writes_paused(cluster) => {
+                    return Coverage::Paused { connected: true };
+                }
+                ConnectionState::Connected(_) => {
+                    return Coverage::Watching {
+                        source: FeedSource::Slot,
+                    };
+                }
+                ConnectionState::AwaitingConfirmation => {
+                    return Coverage::Paused { connected: false };
+                }
+                ConnectionState::Failed(why) => return Coverage::Failed(why.clone()),
+                ConnectionState::Disconnected => {}
+            }
+        }
+        if view.is_some_and(|view| view.session == Some(false)) {
+            return Coverage::OffThisSession;
+        }
+        let failed = match &cluster.state {
+            ConnectionState::Failed(why) => Some(why.clone()),
+            _ => None,
+        };
+        match view {
+            Some(view)
+                if view.status == KeepWatching::Watching && (failed.is_none() || kept_up) =>
+            {
+                if let Some(reason) = view.connect_failure.clone().filter(|_| !view.feed_up) {
+                    Coverage::Unreachable {
+                        reason,
+                        retry_at: view.retry_at,
+                    }
+                } else if view.waiting_turn {
+                    Coverage::WaitingTurn
+                } else {
+                    Coverage::Watching {
+                        source: FeedSource::Kept,
+                    }
+                }
+            }
+            _ if waiting_for.is_some() => Coverage::NeedsSignIn {
+                may_need_browser: false,
+                confirming: false,
+                waiting_for,
+            },
+            Some(view)
+                if matches!(
+                    view.status,
+                    KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming
+                ) =>
+            {
+                Coverage::NeedsSignIn {
+                    may_need_browser: view.status == KeepWatching::SignInNeeded
+                        && view.may_need_browser,
+                    confirming: view.status == KeepWatching::NeedsConfirming,
+                    waiting_for: None,
+                }
+            }
+            Some(view) if view.status == KeepWatching::Paused => {
+                Coverage::Paused { connected: false }
+            }
+            _ => match (failed, &cluster.state) {
+                (Some(why), _) => Coverage::Failed(why),
+                (None, ConnectionState::Connected(_)) => Coverage::Idle,
+                (None, _) => Coverage::NotWatched,
+            },
+        }
     }
 }
 
@@ -363,7 +466,7 @@ fn tooltip_label(cx: &mut TestAppContext, handle: AnyWindowHandle) -> Option<Str
 async fn an_open_tooltip_follows_the_clusters_presence(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("configs/team/prod/kubeconfig");
-    let (handle, workspace, model) = open_tooltip_workspace(cx, dir.path(), &source).await;
+    let (handle, _workspace, model) = open_tooltip_workspace(cx, dir.path(), &source).await;
     model.update(cx, |model, cx| {
         model.feed(Event::ActiveChanged(Some("kind-alpha".into())), cx);
         model.feed(
@@ -408,10 +511,11 @@ async fn an_open_tooltip_follows_the_clusters_presence(cx: &mut TestAppContext) 
     })
     .unwrap();
 
-    let nav = workspace.read_with(cx, |w, _| w.nav_view());
-    let mut shows = |state: SyncState, wanted: &str| {
-        nav.update(cx, |nav, cx| {
-            nav.set_states(vec![(KindId::pods(), state)], Vec::new(), cx);
+    // The core's store says what its watches say (`cluster_status.rs` tests which do).
+    let mut shows = |presence: super::Coverage, wanted: &str| {
+        model.update(cx, |model, cx| {
+            model.set_presence_for_test("kind-alpha", presence);
+            cx.notify();
         });
         cx.run_until_parked();
         let tip = tooltip_label(cx, handle).unwrap();
@@ -427,13 +531,16 @@ async fn an_open_tooltip_follows_the_clusters_presence(cx: &mut TestAppContext) 
             .unwrap();
         assert_eq!(tip, row, "the tooltip and the row's description agree");
     };
-    let trouble = SyncState::Reconnecting {
-        error: Some("timed out".into()),
-    };
-    shows(trouble, "\nReconnecting: timed out\n");
-    shows(SyncState::Synced, "\nConnected, Kubernetes v1.33.1\n");
     shows(
-        SyncState::Reconnecting { error: None },
+        super::Coverage::Reconnecting {
+            error: "timed out".into(),
+        },
+        "\nReconnecting: timed out\n",
+    );
+    shows(
+        super::Coverage::Watching {
+            source: flint_core::cluster_status::FeedSource::Slot,
+        },
         "\nConnected, Kubernetes v1.33.1\n",
     );
 
@@ -538,6 +645,7 @@ fn keep_view(
         refusal: None,
         may_need_browser: false,
         waiting_turn: false,
+        feed_up: false,
         connect_failure: None,
         retry_at: None,
         route: None,
@@ -553,59 +661,23 @@ fn connected() -> ConnectionState {
 }
 
 #[test]
-fn coverage_follows_the_running_watch_and_any_sign_in_wait() {
-    use super::Coverage;
+fn a_watching_cluster_keeps_its_badge_and_never_reads_not_watched() {
+    use super::{Coverage, CoverageView as _};
+    use flint_core::cluster_status::FeedSource;
     use flint_core::keep_watching::KeepWatching;
-    let states = [(
-        KindId::pods(),
-        SyncState::Reconnecting {
-            error: Some("retrying".into()),
+    let off = keep_view(KeepWatching::Off, Some(false));
+    assert_eq!(Coverage::OffThisSession.label(), "Off · this session");
+    assert_eq!(Coverage::Paused { connected: false }.label(), "Paused");
+    for coverage in [
+        Coverage::Reconnecting {
+            error: "retrying".into(),
         },
-    )]
-    .into();
-    let background = |state: &ConnectionState, status, session, waiting| {
-        Coverage::of(
-            state,
-            false,
-            &states,
-            Some(&keep_view(status, session)),
-            waiting,
-        )
-    };
-    let up = connected();
-    let down = ConnectionState::Disconnected;
-    for (status, expected) in [
-        (KeepWatching::Watching, Coverage::Watching),
-        (KeepWatching::Off, Coverage::NotWatched),
-        (KeepWatching::NeedsConfirming, Coverage::NeedsSignIn),
-        (KeepWatching::SignInNeeded, Coverage::NeedsSignIn),
-        (KeepWatching::Paused, Coverage::Paused),
+        Coverage::Watching {
+            source: FeedSource::Kept,
+        },
     ] {
-        assert_eq!(background(&up, status, None, false), expected);
-    }
-    assert_eq!(
-        background(&down, KeepWatching::Watching, None, false),
-        Coverage::Watching
-    );
-    assert_eq!(
-        background(&down, KeepWatching::Off, None, true),
-        Coverage::NeedsSignIn
-    );
-    let off = background(&up, KeepWatching::Off, Some(false), false);
-    assert_eq!(off, Coverage::OffThisSession);
-    assert_eq!(off.label(), "Off · this session");
-    assert_eq!(Coverage::Paused.label(), "Paused");
-    let failed = ConnectionState::Failed(flint_core::SafeErrorText::reduced("failed"));
-    assert_eq!(
-        background(&failed, KeepWatching::Watching, None, false),
-        Coverage::Unavailable
-    );
-    let paused = keep_view(KeepWatching::Off, Some(false));
-    let active = Coverage::of(&up, true, &states, Some(&paused), false);
-    assert_eq!(active, Coverage::Reconnecting { error: "retrying" });
-    for coverage in [active, Coverage::Watching] {
         assert_eq!(coverage.label(), "Watching");
-        assert!(coverage.keep_badge(&paused).is_none());
+        assert!(coverage.keep_badge(&off).is_none());
         let background = keep_view(KeepWatching::Watching, Some(true));
         let text = format!(
             "{} {}",
@@ -614,6 +686,27 @@ fn coverage_follows_the_running_watch_and_any_sign_in_wait() {
         );
         assert!(!text.to_lowercase().contains("not watched"), "{text}");
     }
+}
+
+// #1261: a kept cluster its background connection can't read yet never says "watching" in its
+// badge: it says what that connection does, as its row and Home do.
+#[test]
+fn a_kept_cluster_not_read_yet_says_why_in_its_badge() {
+    use super::{Coverage, CoverageView as _};
+    use flint_core::keep_watching::KeepWatching;
+    let kept = keep_view(KeepWatching::Watching, None);
+    assert_eq!(
+        Coverage::WaitingTurn.keep_badge(&kept).as_deref(),
+        Some("waiting to connect")
+    );
+    let unreachable = Coverage::Unreachable {
+        reason: flint_core::SafeErrorText::reduced("refused"),
+        retry_at: None,
+    };
+    assert_eq!(
+        unreachable.keep_badge(&kept).as_deref(),
+        Some("can't reach")
+    );
 }
 
 #[gpui_kit::test]

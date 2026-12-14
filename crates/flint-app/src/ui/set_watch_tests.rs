@@ -11,6 +11,7 @@ fn off(sign_in: BackgroundSignIn) -> KeepWatchView {
         status: KeepWatching::Off,
         may_need_browser: false,
         waiting_turn: false,
+        feed_up: false,
         connect_failure: None,
         retry_at: None,
         sign_in,
@@ -261,31 +262,54 @@ fn the_note_goes_stale_when_a_member_is_turned_off_paused_or_changed() {
 
 #[test]
 fn a_members_state_names_alerts_only_while_it_is_watched() {
-    assert_eq!(member_state(None, false), "not watched");
+    use super::Coverage;
+    use flint_core::cluster_status::FeedSource;
+    let watching = Coverage::Watching {
+        source: FeedSource::Kept,
+    };
     assert_eq!(
-        member_state(Some(&off(BackgroundSignIn::NotNeeded)), true),
+        member_state(&Coverage::NotWatched, None, false, false),
+        "not watched"
+    );
+    assert_eq!(
+        member_state(&Coverage::Idle, None, false, true),
         "not watched",
         "alerts on for an unwatched member says nothing"
     );
     assert_eq!(
-        member_state(Some(&watching()), true),
+        member_state(&watching, None, false, true),
         "watching · alerts on"
     );
-    let signed = KeepWatchView {
-        sign_in: BackgroundSignIn::On,
-        ..watching()
-    };
     assert_eq!(
-        member_state(Some(&signed), true),
+        member_state(&watching, None, true, true),
         "watching · background sign-in on · alerts on"
     );
-    let confirm = KeepWatchView {
-        status: KeepWatching::NeedsConfirming,
-        sign_in: BackgroundSignIn::Off,
-        ..watching()
+    let confirm = Coverage::NeedsSignIn {
+        may_need_browser: false,
+        confirming: true,
+        waiting_for: None,
     };
     assert_eq!(
-        member_state(Some(&confirm), true),
+        member_state(&confirm, None, false, true),
         "sign-in needed · alerts on"
+    );
+}
+
+// #1261: a member the sidebar and Home say can't be reached, or that waits its turn, says so on
+// the set bar too, never "watching".
+#[test]
+fn a_members_state_is_the_stores() {
+    use super::Coverage;
+    let unreachable = Coverage::Unreachable {
+        reason: flint_core::SafeErrorText::reduced("refused"),
+        retry_at: None,
+    };
+    assert_eq!(
+        member_state(&unreachable, None, false, true),
+        "can't reach · alerts on"
+    );
+    assert_eq!(
+        member_state(&Coverage::WaitingTurn, Some(true), false, false),
+        "waiting to connect · this session · alerts off"
     );
 }

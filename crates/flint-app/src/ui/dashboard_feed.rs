@@ -95,6 +95,9 @@ pub(super) struct Feed {
     interest: Option<OverviewInterest>,
     /// The feed the values on screen came from. `None` for the waiting state.
     shown: Option<FeedId>,
+    /// The values on screen are the store's, drawn as the view opened, before a read of its
+    /// own: shown, but nothing acts on their links until that read checks their feed.
+    first_read: bool,
     /// Values taken down since the last frame: their links may still be under the pointer.
     taken_down: Option<DashboardModel>,
     /// Stands in for the core's running feed.
@@ -121,16 +124,27 @@ impl DashboardView {
         cluster: ClusterId,
         generation: u64,
         range: HistoryRange,
+        last: Option<LastOverview>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (waiting, lists) = read(
-            None,
-            &cluster,
-            None,
-            &Thresholds::default(),
-            Timestamp::now(),
-        );
-        let mut view = Self::new(waiting, cx);
+        // What it last showed of this slot, drawn at once (#1261); else the waiting state. The
+        // full read runs off the UI thread, once the core has registered this view's feed.
+        let (first, lists, shown) =
+            match last.filter(|last| last.cluster == cluster && last.generation == generation) {
+                Some(last) => (last.model, last.lists, true),
+                None => {
+                    let (waiting, lists) = read(
+                        None,
+                        &cluster,
+                        None,
+                        &Thresholds::default(),
+                        Timestamp::now(),
+                    );
+                    (waiting, lists, false)
+                }
+            };
+        let mut view = Self::new(first, cx);
+        view.feed.first_read = shown;
         view.range = range;
         view.lists = lists;
         let mut updates = model.read(cx).core().telemetry_updates();
@@ -175,7 +189,7 @@ impl DashboardView {
 
     /// Whether what is shown came from the feed running now.
     pub(super) fn shows_current_feed(&self, _: &App) -> bool {
-        self.feed.shown == self.current_feed()
+        !self.feed.first_read && self.feed.shown == self.current_feed()
     }
 
     /// Takes down values whose feed has stopped or been replaced.
@@ -213,6 +227,7 @@ impl DashboardView {
             return;
         }
         self.feed.shown = feed;
+        self.feed.first_read = false;
         self.set_data(model, lists, cx);
     }
 
@@ -527,6 +542,30 @@ impl DashboardView {
 }
 
 /// The active cluster's summary, if it describes the slot this view follows.
+/// What an overview last showed of one slot, kept while it is closed so that coming back to it
+/// draws those values at once (#1261).
+pub(in crate::ui) struct LastOverview {
+    cluster: ClusterId,
+    generation: u64,
+    model: DashboardModel,
+    lists: ProblemLists,
+}
+
+impl DashboardView {
+    /// What it shows now, to draw when an overview of the same slot opens again. `None` while
+    /// it shows the waiting state.
+    pub(in crate::ui) fn last_overview(&self) -> Option<LastOverview> {
+        let (_, cluster) = self.feed.source.as_ref()?;
+        self.feed.shown.as_ref()?;
+        Some(LastOverview {
+            cluster: cluster.clone(),
+            generation: self.feed.generation,
+            model: self.model.clone(),
+            lists: self.lists.clone(),
+        })
+    }
+}
+
 pub(in crate::ui) fn slot_to_read<'a>(
     active: Option<&'a ClusterSummary>,
     cluster: &str,

@@ -53,6 +53,7 @@ fn view(status: KeepWatching) -> KeepWatchView {
         refusal: None,
         may_need_browser: false,
         waiting_turn: false,
+        feed_up: false,
         connect_failure: None,
         retry_at: None,
         session: None,
@@ -322,6 +323,91 @@ async fn home_keeps_the_active_cluster(cx: &mut TestAppContext) {
     assert!(!matches!(s.main, Main::Home { .. }), "{:?}", s.main);
     assert_eq!(s.active_cluster.as_deref(), Some("kind-alpha"));
     assert!(!shown(cx, &t, "home"));
+}
+
+// #1261: the selected cluster the sidebar calls watching is watching on Home too, with a card
+// read from its own feed's board entry, not a "not watched" row. Selecting another cluster puts
+// it back in the list.
+#[gpui_kit::test]
+async fn the_selected_cluster_is_watching_on_home_as_in_the_sidebar(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    keep_watching(
+        cx,
+        &t,
+        &[
+            ("kind-alpha", KeepWatching::Off),
+            ("kind-beta", KeepWatching::Off),
+        ],
+    );
+    dispatch(
+        cx,
+        &t,
+        "workspace::SelectCluster",
+        json!({"cluster": "kind-alpha"}),
+    );
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).cluster.as_deref() == Some("kind-alpha")
+    })
+    .await;
+    // The core's store says its feed reads it, as once its slot connects.
+    t.model.update(cx, |model, _| {
+        model.set_presence_for_test(
+            "kind-alpha",
+            flint_core::cluster_status::Presence::Watching {
+                source: flint_core::cluster_status::FeedSource::Slot,
+            },
+        )
+    });
+    dispatch(cx, &t, "workspace::OpenHome", json!(null));
+    render(cx, &t);
+    let s = state(cx, &t);
+    let presence = s
+        .clusters
+        .iter()
+        .find(|c| c.name == "kind-alpha")
+        .unwrap()
+        .presence;
+    assert_eq!(presence, "live");
+    let Main::Home {
+        watched, unwatched, ..
+    } = s.main
+    else {
+        panic!("not the home screen");
+    };
+    assert_eq!(
+        watched
+            .iter()
+            .map(|card| (card.cluster.as_str(), card.status))
+            .collect::<Vec<_>>(),
+        [("kind-alpha", "watching")]
+    );
+    assert_eq!(unwatched, [row("kind-beta", true)]);
+
+    dispatch(
+        cx,
+        &t,
+        "workspace::SelectCluster",
+        json!({"cluster": "kind-beta"}),
+    );
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).cluster.as_deref() == Some("kind-beta")
+    })
+    .await;
+    t.model.update(cx, |model, _| {
+        model.set_presence_for_test("kind-alpha", flint_core::cluster_status::Presence::Idle)
+    });
+    dispatch(cx, &t, "workspace::OpenHome", json!(null));
+    render(cx, &t);
+    let Main::Home { unwatched, .. } = state(cx, &t).main else {
+        panic!("not the home screen");
+    };
+    assert!(
+        unwatched.iter().any(|row| row.cluster == "kind-alpha"),
+        "{unwatched:?}"
+    );
 }
 
 // Choosing another cluster while Home shows over the active one leaves Home for it.
@@ -1212,15 +1298,18 @@ async fn up_and_down_scroll_home_to_the_focused_control(cx: &mut TestAppContext)
     }
 }
 
-// #1157: a card that needs confirming shows no counts, so Home has nothing polled for it, even
-// while the cluster's own foreground feed runs. Against the fake API server: `b` is selected,
-// but its Keep Watching was turned on for another server, so its card waits for confirmation.
+// #1157 and #1261: a cluster whose Keep Watching needs confirming, selected and read by its own
+// feed, is watching on Home as in the sidebar, and its card shows the counts that feed reads.
+// Against the fake API server: `b` is selected, but its Keep Watching was turned on for another
+// server.
 #[gpui_kit::test]
-async fn a_card_needing_confirmation_has_no_counts_polled(cx: &mut TestAppContext) {
+async fn a_selected_cluster_needing_confirmation_is_watching_with_its_counts(
+    cx: &mut TestAppContext,
+) {
     use std::time::{Duration, Instant};
 
     use flint_core::settings::SETTINGS_FILE;
-    use flint_core::telemetry::{Availability, SideRead};
+    use flint_core::telemetry::Availability;
     use flint_e2e::fake_api::{FakeApiServer, Gvr, Options, RequestRecord, write_kubeconfigs};
 
     fn counts_polled(server: &FakeApiServer) -> usize {
@@ -1280,28 +1369,14 @@ async fn a_card_needing_confirmation_has_no_counts_polled(cx: &mut TestAppContex
             .iter()
             .map(|card| (card.cluster.as_str(), card.status))
             .collect::<Vec<_>>(),
-        [("b", "sign-in needed")]
+        [("b", "watching")]
     );
-    // What an earlier reader had read is forgotten at the end of its interval, only if nobody
-    // reads it now: Home must not.
-    until(cx, "b's counts forgotten", Duration::from_secs(60), &|cx| {
-        model.read_with(cx, |model, _| {
-            model
-                .core()
-                .telemetry("b")
-                .is_some_and(|feed| feed.reads.warning_events == SideRead::Waiting)
-        })
-    });
+    // Its card shows counts, so Home has them read.
     let before = counts_polled(&b);
-    let quiet = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < quiet {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while counts_polled(&b) == before {
+        assert!(Instant::now() < deadline, "timed out on b's counts read");
         render(cx, &t);
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(matches!(state(cx, &t).main, Main::Home { .. }));
-    assert_eq!(
-        counts_polled(&b),
-        before,
-        "no Warning events or claims read for a card that needs confirming"
-    );
 }

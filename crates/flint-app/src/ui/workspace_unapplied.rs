@@ -142,8 +142,8 @@ impl Workspace {
         let stopped = self
             .model
             .read(cx)
-            .active_cluster()
-            .is_none_or(|c| connection_stopped(&c.state));
+            .active_coverage()
+            .is_none_or(|coverage| connection_stopped(&coverage));
         (self.list.is_none() || stopped).then_some(detail)
     }
 

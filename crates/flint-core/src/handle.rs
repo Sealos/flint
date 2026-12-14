@@ -941,6 +941,8 @@ pub enum Event {
         Arc<std::collections::BTreeMap<ClusterId, crate::keep_watching::KeepWatchView>>,
     ),
     ActiveChanged(Option<ClusterId>),
+    /// Some cluster's state changed ([`CoreHandle::cluster_status`]).
+    ClusterStatusChanged,
     ConnectionChanged {
         cluster: ClusterId,
         state: ConnectionState,
@@ -1016,6 +1018,7 @@ pub struct CoreHandle {
     holds: crate::recheck::DefinitionHolds,
     log_budget: Arc<crate::logs::LogBudget>,
     telemetry: crate::telemetry::TelemetryBoard,
+    statuses: crate::cluster_status::ClusterStore,
     kept: crate::manager::KeptGrants,
     disconnects: crate::manager::DisconnectCount,
     forwards: crate::manager::ForwardSignals,
@@ -1060,6 +1063,7 @@ impl CoreHandle {
         let manager = ClusterManager::new(config, event_tx, hubs.clone(), unlocks.clone());
         let log_budget = manager.log_budget();
         let telemetry = manager.telemetry_board();
+        let statuses = manager.cluster_store();
         let holds = manager.definition_holds();
         let kept = manager.kept_grants();
         let disconnects = manager.disconnect_count();
@@ -1075,6 +1079,7 @@ impl CoreHandle {
             holds,
             log_budget,
             telemetry,
+            statuses,
             kept,
             disconnects,
             forwards,
@@ -1245,6 +1250,39 @@ impl CoreHandle {
     /// [`Self::telemetry`] of every cluster with a running feed, by cluster name.
     pub fn all_telemetry(&self) -> Vec<crate::telemetry::ClusterTelemetry> {
         self.telemetry.all()
+    }
+
+    /// `cluster`'s state and latest values: what the sidebar, the home screen and the cluster's
+    /// own screens show, under one name. `None` for a cluster the core has no slot for. Never
+    /// blocks.
+    pub fn cluster_status(&self, cluster: &str) -> Option<crate::cluster_status::ClusterStatus> {
+        let (generation, presence) = self.cluster_presence(cluster)?;
+        let telemetry = self
+            .telemetry
+            .get(cluster)
+            .filter(|telemetry| telemetry.generation == generation);
+        Some(crate::cluster_status::ClusterStatus {
+            generation,
+            presence,
+            telemetry,
+        })
+    }
+
+    /// [`Self::cluster_status`]'s state alone, with the slot generation it describes: cheap
+    /// enough for every row of every frame, since it reads no values.
+    pub fn cluster_presence(
+        &self,
+        cluster: &str,
+    ) -> Option<(u64, crate::cluster_status::Presence)> {
+        let written = self.statuses.get(cluster)?;
+        let states = if written.selected {
+            self.hubs.states(cluster)
+        } else {
+            Vec::new()
+        };
+        let presence =
+            crate::cluster_status::with_watches(written.presence, written.selected, &states);
+        Some((written.generation, presence))
     }
 
     /// Wakes when any cluster's telemetry changes, or a feed starts or stops.
@@ -1895,6 +1933,16 @@ impl CoreHandle {
             hubs.stored(&cluster, STORED_WAIT).await
         });
         async move { task.await.unwrap_or_default() }
+    }
+
+    /// Whether anyone holds an interest in `cluster`'s `need` now, for front-end tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn side_reads_wanted_for_tests(
+        &self,
+        cluster: &str,
+        need: crate::telemetry::SideNeed,
+    ) -> bool {
+        self.telemetry.side_demand(cluster).borrow().wants(need)
     }
 
     /// How many unattended plugin runs hold a turn in the app's queue, and how many wait for

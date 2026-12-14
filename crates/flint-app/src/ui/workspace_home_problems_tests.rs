@@ -71,6 +71,7 @@ async fn home_with_a_row(cx: &mut TestAppContext, dir: &std::path::Path) -> Test
             refusal: None,
             may_need_browser: false,
             waiting_turn: false,
+            feed_up: false,
             connect_failure: None,
             retry_at: None,
             session: None,

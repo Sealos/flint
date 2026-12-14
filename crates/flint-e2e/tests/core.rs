@@ -2328,9 +2328,9 @@ async fn an_unread_event_queue_stays_bounded_through_reloads_and_discoveries() {
         .await
         .expect("rediscovered");
     }
-    // The list, the active cluster, its connection (both phases), its discovery and settings at
-    // most: not one per run.
-    assert!(events.len() <= 6, "{} events queued", events.len());
+    // The list, the active cluster, its connection (both phases), its discovery, settings and
+    // the cluster store's state at most: not one per run.
+    assert!(events.len() <= 7, "{} events queued", events.len());
     let mut generation = None;
     let mut discovered = None;
     while !events.is_empty() {

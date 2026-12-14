@@ -62,7 +62,7 @@ mod state;
 mod tiles;
 
 use feed::DrawnLinks;
-pub(in crate::ui) use feed::FeedId;
+pub(in crate::ui) use feed::{FeedId, LastOverview};
 pub use feed::{ProblemList, ProblemLists};
 #[cfg(test)]
 pub(in crate::ui) use feed::{lists_of, slot_to_read};

@@ -31,7 +31,7 @@ pub(in crate::ui) struct CrossClusterProblems {
     rows: Vec<Row>,
     total: usize,
     covered: usize,
-    home_coverage: Option<crate::ui::home::Coverage>,
+    home_coverage: Option<crate::ui::home::FleetCoverage>,
     not_covered: Vec<String>,
     /// Clusters with problem data of which some kinds could not be read, in name order.
     partial: Vec<String>,
@@ -489,7 +489,7 @@ impl CrossClusterProblems {
         self.covered > 0 && self.not_covered.is_empty() && self.partial.is_empty()
     }
 
-    pub fn with_home_coverage(mut self, coverage: crate::ui::home::Coverage) -> Self {
+    pub fn with_home_coverage(mut self, coverage: crate::ui::home::FleetCoverage) -> Self {
         self.home_coverage = Some(coverage);
         self
     }

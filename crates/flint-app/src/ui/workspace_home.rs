@@ -18,7 +18,7 @@ use gpui_kit::component::{Selectable as _, Sizable as _, Theme};
 use gpui_kit::*;
 use jiff::Timestamp;
 
-use super::super::clusters::PickedCluster;
+use super::super::clusters::{Coverage, PickedCluster};
 use super::super::dashboard::FeedId;
 use super::super::dashboard::cluster_card::{
     CardActions, CardTarget, ClusterRead, unreadable_state,
@@ -296,7 +296,7 @@ impl Workspace {
             let status = model
                 .keep_watching(name)
                 .map_or(KeepWatching::Off, |view| view.status);
-            (name, status)
+            (name, status, model.coverage(cluster))
         }))
     }
 
@@ -343,8 +343,9 @@ impl Workspace {
             .iter()
             .filter_map(|(cluster, status)| {
                 let summary = self.cluster_summary(cluster, cx)?;
-                let blocked = home::blocked_reason(
-                    *status,
+                let coverage = model.coverage(summary);
+                let blocked = home::blocked_text(
+                    &coverage,
                     model.keep_watching(cluster),
                     self.home_sign_in(cluster, cx).as_ref(),
                 );
@@ -357,9 +358,10 @@ impl Workspace {
                         tag: model.cluster_tag(summary),
                         telemetry: blocked
                             .is_none()
-                            .then(|| model.core().telemetry(cluster))
+                            .then(|| model.core().cluster_status(cluster))
                             .flatten()
-                            .filter(|telemetry| telemetry.generation == summary.generation),
+                            .filter(|status| status.generation == summary.generation)
+                            .and_then(|status| status.telemetry),
                         blocked,
                         thresholds: model.settings.thresholds_for(cluster, server.as_deref()),
                         server: server.unwrap_or_default(),
@@ -380,6 +382,8 @@ impl Workspace {
         }
         if !self.home_shown(cx) {
             self.home.current = false;
+            // Kept clusters' counts are held by the core while a feed reads them for keep
+            // watching: Home's own interest covers only what it shows.
             self.home.counts.clear();
             return;
         }
@@ -503,27 +507,36 @@ impl Workspace {
                 // A connected cluster's refresh waiting is no click to withdraw.
                 let connected = summary
                     .is_some_and(|c| matches!(c.state, flint_core::ConnectionState::Connected(_)));
-                let waiting_for = model.sign_in_waits_for(&cluster);
-                let unreachable =
-                    view.and_then(|view| home::unreachable_reason(view, std::time::Instant::now()));
+                let coverage =
+                    summary.map_or(Coverage::NotWatched, |summary| model.coverage(summary));
+                let waiting_for =
+                    summary.and_then(|summary| model.waiting_phrase(summary, &coverage));
+                let unreachable = home::unreachable_text(&coverage, std::time::Instant::now());
+                // Read only as the selected cluster: it may be kept watching from here.
+                let keep =
+                    (status == KeepWatching::Off).then(|| home::keep_button(view, settings_ok));
                 // The button can change before the background card read catches up.
-                let blocked = home::blocked_reason(status, view, sign_in.as_ref());
+                let blocked = home::blocked_text(&coverage, view, sign_in.as_ref());
+                // With no feed to read, it has no values to show: why stands in their place.
+                // Values carried from an earlier feed stay while its connection waits its turn,
+                // its state saying so.
                 let card = self
                     .home_card(&cluster, status, cx)
-                    .filter(|_| unreachable.is_none())
+                    .filter(|card| unreachable.is_none() || card.carried)
                     .filter(|card| blocked.is_none() || card.card.state.note() == blocked);
                 WatchedCard {
+                    coverage,
+                    keep,
                     card,
                     unreachable: if card.is_none() {
                         unreachable.or(blocked)
                     } else {
-                        None
+                        unreachable
                     },
                     shown: names.exact(&cluster),
                     cancel: waiting_for.is_some() && !connected,
                     waiting_for,
                     cluster,
-                    status,
                     session: view.and_then(|view| view.session),
                     session_tip: view.and_then(keep_watching::session_tip),
                     sign_in,
@@ -550,7 +563,7 @@ impl Workspace {
             )
             .expandable(self.home.problems_expanded)
         };
-        let coverage = home::Coverage::of(&watched);
+        let coverage = home::FleetCoverage::of(&watched);
         let problems = problems.with_home_coverage(coverage);
         let fleet = super::super::fleet_view::home::offers(self, problems.workload_groups(), cx);
         let sets = home_sets::rank(self.sets.saved(), |cluster| {
@@ -575,7 +588,11 @@ impl Workspace {
                 .into_iter()
                 .map(|cluster| {
                     let view = model.keep_watching(&cluster);
-                    let (state, state_tip) = home::row_state(view);
+                    let coverage = self
+                        .cluster_summary(&cluster, cx)
+                        .map_or(Coverage::NotWatched, |summary| model.coverage(summary));
+                    let state = home::state_word(&coverage, None);
+                    let state_tip = view.and_then(keep_watching::session_tip);
                     HomeRow {
                         label: names.of(&cluster),
                         tag: self
@@ -742,10 +759,10 @@ impl Workspace {
                 .iter()
                 .map(|watched| HomeCardState {
                     cluster: watched.cluster.clone(),
-                    status: home::status_word(watched.status),
+                    status: super::super::clusters::CoverageView::word(&watched.coverage),
                     sign_in_wait: watched.waiting_for.clone(),
                     note: watched.unreachable.clone(),
-                    dot: if home::dot_warns(watched.status, watched.unreachable.is_some()) {
+                    dot: if !watched.coverage.watching() {
                         "warning"
                     } else {
                         "watching"

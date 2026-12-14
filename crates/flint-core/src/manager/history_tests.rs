@@ -144,34 +144,32 @@ async fn a_history_window_follows_the_settings() {
     assert_eq!(values(&cpu(&manager, "other", start())), [100]);
 }
 
-// Opened before its kept feed was up, the slot's feed records the history. Leaving the cluster
-// stops that feed, and the kept feed that takes over goes on with the same series, with a gap
-// for the time no poll ran.
+// Opened before its kept feed was up, the slot's feed records the history. Leaving a cluster
+// whose sign-in runs a program stops that feed, since its slot is not read in the background,
+// and the kept feed that takes over under its consent goes on with the same series, with a gap
+// for the time no poll ran. (A slot that may be read in the background keeps its feed: #1261.)
 #[tokio::test]
 async fn the_kept_feed_continues_the_slots_history() {
     let plugin = token_plugin();
     let config = tempfile::tempdir().unwrap();
-    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
-    select_and_land(&mut manager, "other").await;
-    assert!(manager.cluster("other").unwrap().telemetry.is_some());
-    sample(&manager, "other", start(), 100);
-    let definition = manager.keep_watching_views()["other"].definition;
-    manager
-        .set_keep_watching("other".to_owned(), definition)
-        .await;
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    select_and_land(&mut manager, "dev").await;
+    assert!(manager.cluster("dev").unwrap().telemetry.is_some());
+    sample(&manager, "dev", start(), 100);
+    allow(&mut manager).await;
     sync(&mut manager);
 
-    manager.activate("dev".to_owned());
+    manager.activate("other".to_owned());
     sync(&mut manager);
-    land_kept(&mut manager, "other").await;
+    land_kept(&mut manager, "dev").await;
     sync(&mut manager);
-    assert!(manager.cluster("other").unwrap().telemetry.is_none());
-    sample(&manager, "other", after(3), 200);
+    assert!(manager.cluster("dev").unwrap().telemetry.is_none());
+    sample(&manager, "dev", after(3), 200);
 
-    let series = cpu(&manager, "other", after(3));
+    let series = cpu(&manager, "dev", after(3));
     assert_eq!(values(&series), [100, 200]);
     assert!(resumes_after_a_gap(&series));
-    feed_reads_history(&manager, "other", after(3));
+    feed_reads_history(&manager, "dev", after(3));
 }
 
 // A set member's feed served keep watching. Leaving the set hands its history to the kept feed.

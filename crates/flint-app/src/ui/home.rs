@@ -22,6 +22,7 @@ use gpui_kit::*;
 use jiff::Timestamp;
 
 use super::cluster_tag::tag_dot;
+use super::clusters::{Coverage, CoverageView as _};
 use super::dashboard::cluster_card::{
     self, CARD_WIDTH, CardActions, CardLayout, CardState, ClusterCard, ClusterRead, render_card,
 };
@@ -40,100 +41,105 @@ pub(super) struct HomePlan {
     pub unwatched: Vec<String>,
 }
 
-/// Splits `clusters` (in sidebar order, with their keep-watching state) into cards and rows.
-pub(super) fn plan<'a>(clusters: impl IntoIterator<Item = (&'a str, KeepWatching)>) -> HomePlan {
+/// Splits `clusters` (in sidebar order, with their keep-watching state and their state in the
+/// store) into cards and rows: a card for each cluster kept watching, and for one a feed reads,
+/// as the selected cluster, which the sidebar calls watching too.
+pub(super) fn plan<'a>(
+    clusters: impl IntoIterator<Item = (&'a str, KeepWatching, Coverage)>,
+) -> HomePlan {
     let mut plan = HomePlan::default();
-    for (cluster, status) in clusters {
-        match status {
-            KeepWatching::Off => plan.unwatched.push(cluster.to_owned()),
-            status => plan.watched.push((cluster.to_owned(), status)),
+    for (cluster, status, coverage) in clusters {
+        if status == KeepWatching::Off && !coverage.watching() {
+            plan.unwatched.push(cluster.to_owned());
+        } else {
+            plan.watched.push((cluster.to_owned(), status));
         }
     }
     plan
 }
 
-/// The card's word for a watched cluster's state.
-pub(super) fn status_word(status: KeepWatching) -> &'static str {
-    keep_watching::badge(status).unwrap_or(match status {
-        KeepWatching::Paused => "paused",
-        _ => "not watched",
-    })
-}
-
-/// [`status_word`], marked when the state is the session's choice alone (#962).
-pub(super) fn card_status(status: KeepWatching, session: Option<bool>) -> String {
-    keep_watching::for_session(status_word(status), session)
+/// The word for `coverage` on a card or row, lowercase, marked when the state is the session's
+/// choice alone (#962).
+pub(super) fn state_word(coverage: &Coverage, session: Option<bool>) -> String {
+    match coverage {
+        // Its word says so already.
+        Coverage::OffThisSession => coverage.word().to_owned(),
+        // Turned off for the session but read anyway, as the selected cluster or a running set's
+        // member: its state is not the session's choice, which turned watching off.
+        _ if session == Some(false) => coverage.word().to_owned(),
+        _ => keep_watching::for_session(coverage.word(), session),
+    }
 }
 
 /// Why a watched cluster's feed may not be read now, if so: its card then shows no values.
-pub(super) fn blocked_reason(
-    status: KeepWatching,
+pub(super) fn blocked_text(
+    coverage: &Coverage,
     view: Option<&KeepWatchView>,
     sign_in: Option<&Result<CardSignIn, &'static str>>,
 ) -> Option<String> {
     if let Some(Err(why)) = sign_in {
         return Some((*why).to_owned());
     }
-    match status {
-        KeepWatching::SignInNeeded if view.is_some_and(|v| v.may_need_browser) => Some(format!(
+    match coverage {
+        Coverage::NeedsSignIn {
+            may_need_browser: true,
+            confirming: false,
+            ..
+        } => Some(format!(
             "Sign-in needed: {} Select the cluster to sign in.",
             keep_watching::OUT_OF_TIME
         )),
-        KeepWatching::SignInNeeded => {
-            Some("Sign-in needed: its sign-in failed. Select the cluster to sign in.".to_owned())
-        }
+        Coverage::NeedsSignIn {
+            confirming: false, ..
+        } => Some("Sign-in needed: its sign-in failed. Select the cluster to sign in.".to_owned()),
         _ if matches!(sign_in, Some(Ok(_))) => Some(
             "Sign-in needed. Sign in here once, or select the cluster to allow background sign-in."
                 .to_owned(),
         ),
-        KeepWatching::Watching | KeepWatching::Off => None,
-        KeepWatching::NeedsConfirming
+        Coverage::NeedsSignIn { .. }
             if view.is_some_and(|v| v.sign_in == BackgroundSignIn::NotNeeded) =>
         {
             Some("Its server changed since Keep Watching was turned on.".to_owned())
         }
-        KeepWatching::NeedsConfirming
+        Coverage::NeedsSignIn { .. }
             if view.is_some_and(|v| v.sign_in == BackgroundSignIn::Unavailable) =>
         {
             Some("Sign-in needed. Select the cluster to sign in.".to_owned())
         }
-        KeepWatching::NeedsConfirming => {
+        Coverage::NeedsSignIn { .. } => {
             Some("Sign-in needed: select the cluster and allow its background sign-in.".to_owned())
         }
-        KeepWatching::Paused => {
+        Coverage::Paused { .. } => {
             Some("Paused: a kubeconfig file defining it can't be read.".to_owned())
         }
+        _ => None,
     }
 }
 
 /// Why a cluster kept watching has no feed to read while it should, if so, as of `now`: its
-/// background connection failed and waits to try again, or it waits behind other clusters'
-/// connections for its turn. Its card then says so with a warning, and counts as unavailable.
-pub(super) fn unreachable_reason(view: &KeepWatchView, now: std::time::Instant) -> Option<String> {
-    if view.status != KeepWatching::Watching {
-        return None;
-    }
-    if let Some(why) = &view.connect_failure {
-        let why = why.as_str().trim().trim_end_matches('.');
-        let next = match view.retry_at.map(|at| at.saturating_duration_since(now)) {
-            Some(left) if !left.is_zero() => {
-                format!(
+/// connection failed, its background connection failed and waits to try again, or it waits
+/// behind other clusters' connections for its turn. Its card then says so with a warning in place
+/// of its values, unless it shows values carried from an earlier feed, and counts as unavailable.
+pub(super) fn unreachable_text(coverage: &Coverage, now: std::time::Instant) -> Option<String> {
+    match coverage {
+        Coverage::Unreachable { reason, retry_at } => {
+            let why = reason.as_str().trim().trim_end_matches('.');
+            let next = match retry_at.map(|at| at.saturating_duration_since(now)) {
+                Some(left) if !left.is_zero() => format!(
                     "Trying again in {} s.",
                     left.as_secs() + u64::from(left.subsec_nanos() > 0)
-                )
-            }
-            _ => "Trying again now.".to_owned(),
-        };
-        return Some(format!("Can't reach the cluster: {why}. {next}"));
+                ),
+                _ => "Trying again now.".to_owned(),
+            };
+            Some(format!("Can't reach the cluster: {why}. {next}"))
+        }
+        Coverage::WaitingTurn => Some("Waiting for its turn to connect.".to_owned()),
+        Coverage::Failed(why) => Some(format!(
+            "Can't connect: {}.",
+            why.as_str().trim().trim_end_matches('.')
+        )),
+        _ => None,
     }
-    view.waiting_turn
-        .then(|| "Waiting for its turn to connect.".to_owned())
-}
-
-/// Whether a watched card's status dot is drawn in the warning colour rather than as watching:
-/// any state but watching, or watching with no feed it can read ([`unreachable_reason`]).
-pub(super) fn dot_warns(status: KeepWatching, unreachable: bool) -> bool {
-    status != KeepWatching::Watching || unreachable
 }
 
 /// What a card's Sign in was drawn for. The click is the consent to run that cluster's sign-in
@@ -256,6 +262,8 @@ pub(super) fn keep_button(view: Option<&KeepWatchView>, settings_ok: bool) -> Ke
 /// Whether a feed reads its cluster now: it passes every few seconds, and what it holds is current.
 pub(super) fn is_reading(telemetry: &flint_core::telemetry::ClusterTelemetry) -> bool {
     !telemetry.stopped
+        // Values an earlier feed read are no read now: their age runs on.
+        && !telemetry.carried
         && matches!(
             telemetry.snapshot.availability,
             Availability::Checked | Availability::Partial
@@ -283,6 +291,9 @@ pub(super) struct HomeCard {
     pub latest_alert: Option<String>,
     /// Seconds since its feed last read the cluster, when it has read it at all.
     pub age: Option<u64>,
+    /// Its values were read by an earlier feed, and the one serving it now has not read yet:
+    /// shown, but no check of the cluster now ([`flint_core::telemetry::ClusterTelemetry::carried`]).
+    pub carried: bool,
 }
 
 /// A card's values older than this are drawn as stale. A feed that reads its cluster refreshes
@@ -360,6 +371,7 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
                     Some(now.duration_since(seen).as_secs().max(0).unsigned_abs())
                 }
             });
+            let carried = telemetry.is_some_and(|t| t.carried);
             let card = cluster_card::card(home.read, now);
             let live = card.state.counts();
             HomeCard {
@@ -369,6 +381,7 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
                 inventory: inventory.filter(|_| live),
                 latest_alert: home.latest_alert,
                 age,
+                carried,
             }
         })
         .collect()
@@ -386,10 +399,46 @@ pub(super) fn order_worst_first(watched: &mut [WatchedCard<'_>]) {
     });
 }
 
+/// How one watched cluster stands: the one rule Home's line and its set cards both count by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Standing {
+    Checked,
+    Partial,
+    SignIn,
+    Starting,
+    Unavailable,
+}
+
+/// The [`Standing`] of a watched cluster. `sign_in`: it needs a sign-in; `stopped`: paused or
+/// failed; `unreachable`: no feed can read it now ([`unreachable_text`]); `carried`: its card
+/// shows values carried from an earlier feed, which check nothing now.
+pub(super) fn standing(
+    sign_in: bool,
+    stopped: bool,
+    unreachable: bool,
+    carried: bool,
+    card: Option<&ClusterCard>,
+) -> Standing {
+    match card.map(|card| &card.state) {
+        _ if sign_in => Standing::SignIn,
+        _ if stopped => Standing::Unavailable,
+        // Shown from an earlier feed, a connection waiting its turn included: the one serving it
+        // now has checked nothing yet.
+        _ if carried => Standing::Starting,
+        _ if unreachable => Standing::Unavailable,
+        Some(CardState::Live) if card.is_some_and(ClusterCard::checked_in_full) => {
+            Standing::Checked
+        }
+        Some(CardState::Live | CardState::Partial(_)) => Standing::Partial,
+        Some(CardState::Unavailable(_) | CardState::Blocked(_)) => Standing::Unavailable,
+        Some(CardState::Waiting) | None => Standing::Starting,
+    }
+}
+
 /// How the watched clusters stand, for the line on top of Home. Every watched cluster counts in
 /// exactly one of them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Coverage {
+pub(super) struct FleetCoverage {
     pub watched: usize,
     /// Every kind could be read.
     pub checked: usize,
@@ -400,32 +449,32 @@ pub(super) struct Coverage {
     /// Its feed shows nothing yet.
     pub starting: usize,
     /// Paused, its feed can't read it now, or it has no feed it can read
-    /// ([`unreachable_reason`]).
+    /// ([`unreachable_text`]).
     pub unavailable: usize,
 }
 
-impl Coverage {
+impl FleetCoverage {
     pub fn of(watched: &[WatchedCard<'_>]) -> Self {
         let mut coverage = Self {
             watched: watched.len(),
             ..Self::default()
         };
         for watched in watched {
-            let count = match (watched.status, watched.card.map(|card| &card.card.state)) {
-                (KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming, _) => {
-                    &mut coverage.sign_in
-                }
-                (KeepWatching::Paused, _) => &mut coverage.unavailable,
-                _ if watched.unreachable.is_some() => &mut coverage.unavailable,
-                (_, Some(CardState::Live)) if watched.card.is_some_and(|c| c.card.complete) => {
-                    &mut coverage.checked
-                }
-                (_, Some(CardState::Live)) => &mut coverage.partial,
-                (_, Some(CardState::Partial(_))) => &mut coverage.partial,
-                (_, Some(CardState::Unavailable(_) | CardState::Blocked(_))) => {
-                    &mut coverage.unavailable
-                }
-                (_, Some(CardState::Waiting) | None) => &mut coverage.starting,
+            let count = match standing(
+                matches!(watched.coverage, Coverage::NeedsSignIn { .. }),
+                matches!(
+                    watched.coverage,
+                    Coverage::Paused { .. } | Coverage::Failed(_)
+                ),
+                watched.unreachable.is_some(),
+                watched.card.is_some_and(|card| card.carried),
+                watched.card.map(|card| &card.card),
+            ) {
+                Standing::Checked => &mut coverage.checked,
+                Standing::Partial => &mut coverage.partial,
+                Standing::SignIn => &mut coverage.sign_in,
+                Standing::Starting => &mut coverage.starting,
+                Standing::Unavailable => &mut coverage.unavailable,
             };
             *count += 1;
         }
@@ -497,22 +546,16 @@ pub(super) struct HomeRow {
     pub state_tip: Option<&'static str>,
 }
 
-/// A row's state and its tooltip ([`HomeRow::state`]): a cluster turned off for the session alone
-/// says so, and what a restart goes back to.
-pub(super) fn row_state(view: Option<&KeepWatchView>) -> (String, Option<&'static str>) {
-    let tip = view.and_then(keep_watching::session_tip);
-    match view.and_then(|view| view.session) {
-        Some(false) => (keep_watching::for_session("off", Some(false)), tip),
-        _ => ("not watched".to_owned(), tip),
-    }
-}
-
 /// A watched cluster on the home screen.
 pub(super) struct WatchedCard<'a> {
     pub cluster: String,
     /// Its name as shown.
     pub shown: String,
-    pub status: KeepWatching,
+    /// Its state, as the store says it.
+    pub coverage: Coverage,
+    /// Its Keep Watching button, while it is read only as the selected cluster: once left, it
+    /// would no longer be.
+    pub keep: Option<KeepButton>,
     /// Its choice for this session, if one is set ([`KeepWatchView::session`]).
     pub session: Option<bool>,
     /// What a restart goes back to while that choice is set ([`keep_watching::session_tip`]).
@@ -525,8 +568,8 @@ pub(super) struct WatchedCard<'a> {
     pub waiting_for: Option<String>,
     /// Whether its waiting Sign in click can be withdrawn here: a Cancel in place of Sign in.
     pub cancel: bool,
-    /// Why the placeholder shows a warning instead of checking: a connection issue or
-    /// a blocked cluster whose current card has not arrived yet.
+    /// Why its card shows no values, or a note beside carried ones: a connection issue
+    /// ([`unreachable_text`]) or a blocked cluster whose current card has not arrived yet.
     pub unreachable: Option<String>,
 }
 
@@ -534,7 +577,7 @@ pub(super) struct WatchedCard<'a> {
 pub(super) struct HomeView<'a> {
     /// One per watched cluster, in sidebar order.
     pub watched: Vec<WatchedCard<'a>>,
-    pub coverage: Coverage,
+    pub coverage: FleetCoverage,
     /// The saved cluster sets, worst first.
     pub sets: Vec<HomeSet>,
     pub unwatched: Vec<HomeRow>,
@@ -641,7 +684,8 @@ fn render_watched(
     let WatchedCard {
         cluster,
         shown,
-        status,
+        coverage,
+        keep,
         session,
         session_tip,
         card,
@@ -652,13 +696,13 @@ fn render_watched(
     } = watched;
     let status_text = SharedString::from(match waiting_for {
         Some(wait) => keep_watching::for_session(wait, *session),
-        None => card_status(*status, *session),
+        None => state_word(coverage, *session),
     });
     let status_tip = match session_tip {
         Some(tip) => format!("{status_text}. {tip}"),
         None => status_text.to_string(),
     };
-    let status_color = if dot_warns(*status, unreachable.is_some()) {
+    let status_color = if !coverage.watching() {
         theme.warning
     } else {
         theme.success
@@ -790,10 +834,7 @@ fn render_watched(
                         h_flex()
                             .gap_1()
                             .min_w_0()
-                            .child(super::theme::status_dot(
-                                status_color,
-                                *status == KeepWatching::Watching,
-                            ))
+                            .child(super::theme::status_dot(status_color, coverage.watching()))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("home-status-{cluster}")))
@@ -827,7 +868,10 @@ fn render_watched(
                                     }
                                 },
                             )
-                            .child(open_button(format!("home-open-{cluster}"), cluster, shown)),
+                            .child(open_button(format!("home-open-{cluster}"), cluster, shown))
+                            .when_some(keep.as_ref(), |el, keep| {
+                                el.child(keep_button_element(cluster, shown, keep))
+                            }),
                     ),
                 cx,
             ),
@@ -871,19 +915,22 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
             cluster,
             &row.label,
         ))
-        .child(
-            Button::new(SharedString::from(format!("home-keep-{cluster}")))
-                .xsmall()
-                .ghost()
-                .label(row.keep.label)
-                .accessibility_label(format!("{}: {}", row.keep.label, row.label))
-                .disabled(!row.keep.enabled)
-                .tooltip(row.keep.tip.clone())
-                .on_click(registry::on_click(ToggleKeepWatching {
-                    cluster: cluster.clone(),
-                })),
-        )
+        .child(keep_button_element(cluster, &row.label, &row.keep))
         .test_support()
+}
+
+/// A cluster's Keep Watching button on Home, on its row or its card.
+fn keep_button_element(cluster: &str, label: &str, keep: &KeepButton) -> Button {
+    Button::new(SharedString::from(format!("home-keep-{cluster}")))
+        .xsmall()
+        .ghost()
+        .label(keep.label)
+        .accessibility_label(format!("{}: {label}", keep.label))
+        .disabled(!keep.enabled)
+        .tooltip(keep.tip.clone())
+        .on_click(registry::on_click(ToggleKeepWatching {
+            cluster: cluster.to_owned(),
+        }))
 }
 
 /// One fleet action's button on a workload of [`render_fleet`]: what a click performs, or
@@ -1190,10 +1237,36 @@ mod tests {
 
     use super::super::dashboard::cluster_card::{CardState, ClusterRead};
     use super::{
-        CardRoute, CardSignIn, Coverage, HomeCard, HomeRead, ROUTE_CHANGED, STALE_AFTER_SECS,
-        WatchedCard, age_text, blocked_reason, build, card_sign_in, card_status, dot_warns,
-        keep_button, order_worst_first, plan, status_word, unreachable_reason,
+        CardRoute, CardSignIn, Coverage, FleetCoverage, HomeCard, HomeRead, ROUTE_CHANGED,
+        STALE_AFTER_SECS, WatchedCard, age_text, blocked_text, build, card_sign_in, keep_button,
+        order_worst_first, plan, state_word, unreachable_text,
     };
+    use flint_core::cluster_status::FeedSource;
+
+    fn watching() -> Coverage {
+        Coverage::Watching {
+            source: FeedSource::Kept,
+        }
+    }
+
+    fn sign_in(may_need_browser: bool, confirming: bool) -> Coverage {
+        Coverage::NeedsSignIn {
+            may_need_browser,
+            confirming,
+            waiting_for: None,
+        }
+    }
+
+    /// The store's word for a cluster kept watching in `status`, with its feed up.
+    fn kept(status: KeepWatching) -> Coverage {
+        match status {
+            KeepWatching::Watching => watching(),
+            KeepWatching::NeedsConfirming => sign_in(false, true),
+            KeepWatching::SignInNeeded => sign_in(false, false),
+            KeepWatching::Paused => Coverage::Paused { connected: false },
+            KeepWatching::Off => Coverage::NotWatched,
+        }
+    }
 
     fn view(status: KeepWatching, definition: Option<u64>) -> KeepWatchView {
         KeepWatchView {
@@ -1205,6 +1278,7 @@ mod tests {
             refusal: None,
             may_need_browser: false,
             waiting_turn: false,
+            feed_up: false,
             connect_failure: None,
             retry_at: None,
             session: None,
@@ -1216,36 +1290,40 @@ mod tests {
 
     #[test]
     fn a_row_turned_off_for_the_session_says_off() {
-        let mut off = view(KeepWatching::Off, None);
-        assert_eq!(super::row_state(Some(&off)).0, "not watched");
-        off.session = Some(false);
-        assert_eq!(super::row_state(Some(&off)).0, "off · this session");
+        assert_eq!(state_word(&Coverage::NotWatched, None), "not watched");
+        assert_eq!(
+            state_word(&Coverage::OffThisSession, Some(false)),
+            "off · this session"
+        );
     }
 
     // covers UP-139: a card whose state is the session's choice alone says so.
     #[test]
     fn a_card_kept_for_the_session_says_this_session() {
         assert_eq!(
-            card_status(KeepWatching::Watching, Some(true)),
+            state_word(&watching(), Some(true)),
             "watching · this session"
         );
-        assert_eq!(card_status(KeepWatching::Watching, None), "watching");
+        assert_eq!(state_word(&watching(), None), "watching");
         assert_eq!(
-            card_status(KeepWatching::NeedsConfirming, Some(true)),
+            state_word(&sign_in(false, true), Some(true)),
             "sign-in needed · this session"
         );
     }
 
     #[test]
     fn watched_clusters_get_cards_and_the_rest_rows_in_sidebar_order() {
-        let plan = plan([
-            ("pinned", KeepWatching::Off),
-            ("prod", KeepWatching::Watching),
-            ("dev", KeepWatching::Off),
-            ("eks", KeepWatching::NeedsConfirming),
-            ("gke", KeepWatching::SignInNeeded),
-            ("moved", KeepWatching::Paused),
-        ]);
+        let plan = plan(
+            [
+                ("pinned", KeepWatching::Off),
+                ("prod", KeepWatching::Watching),
+                ("dev", KeepWatching::Off),
+                ("eks", KeepWatching::NeedsConfirming),
+                ("gke", KeepWatching::SignInNeeded),
+                ("moved", KeepWatching::Paused),
+            ]
+            .map(|(name, status)| (name, status, kept(status))),
+        );
         assert_eq!(
             plan.watched,
             [
@@ -1260,29 +1338,67 @@ mod tests {
 
     #[test]
     fn with_nothing_watched_every_cluster_is_a_row() {
-        let plan = plan([("a", KeepWatching::Off), ("b", KeepWatching::Off)]);
+        let plan = plan([
+            ("a", KeepWatching::Off, Coverage::NotWatched),
+            ("b", KeepWatching::Off, Coverage::Idle),
+        ]);
         assert!(plan.watched.is_empty());
         assert_eq!(plan.unwatched, ["a", "b"]);
     }
 
+    // #1261: a cluster turned off for the session but read as the selected cluster or a set's
+    // member says it is watching, never "watching · this session", which would say the session
+    // turned watching on.
+    #[test]
+    fn a_cluster_off_for_the_session_but_read_is_plainly_watching() {
+        assert_eq!(state_word(&watching(), Some(false)), "watching");
+        assert_eq!(
+            state_word(&watching(), Some(true)),
+            "watching · this session"
+        );
+    }
+
     #[test]
     fn the_card_says_watching_or_sign_in_needed() {
-        assert_eq!(status_word(KeepWatching::Watching), "watching");
-        assert_eq!(status_word(KeepWatching::SignInNeeded), "sign-in needed");
-        assert_eq!(status_word(KeepWatching::NeedsConfirming), "sign-in needed");
-        assert_eq!(status_word(KeepWatching::Paused), "paused");
-        assert_eq!(blocked_reason(KeepWatching::Watching, None, None), None);
-        for status in [
-            KeepWatching::SignInNeeded,
-            KeepWatching::NeedsConfirming,
-            KeepWatching::Paused,
+        assert_eq!(state_word(&watching(), None), "watching");
+        assert_eq!(state_word(&sign_in(false, false), None), "sign-in needed");
+        assert_eq!(state_word(&sign_in(false, true), None), "sign-in needed");
+        assert_eq!(
+            state_word(&Coverage::Paused { connected: false }, None),
+            "paused"
+        );
+        assert_eq!(blocked_text(&watching(), None, None), None);
+        for coverage in [
+            sign_in(false, false),
+            sign_in(false, true),
+            Coverage::Paused { connected: false },
         ] {
-            assert!(blocked_reason(status, None, None).is_some(), "{status:?}");
+            assert!(
+                blocked_text(&coverage, None, None).is_some(),
+                "{coverage:?}"
+            );
         }
-        let mut timed_out = view(KeepWatching::SignInNeeded, None);
-        timed_out.may_need_browser = true;
-        let out_of_time = blocked_reason(timed_out.status, Some(&timed_out), None).unwrap();
+        let out_of_time = blocked_text(&sign_in(true, false), None, None).unwrap();
         assert!(out_of_time.contains("may need a browser"), "{out_of_time}");
+    }
+
+    // #1261: the selected cluster, read as it is selected, is a watching card on Home as it is
+    // in the sidebar, with Keep Watching offered on it; a cluster connected but not selected is
+    // a row.
+    #[test]
+    fn the_selected_cluster_is_a_watching_card() {
+        let plan = plan([
+            (
+                "selected",
+                KeepWatching::Off,
+                Coverage::Watching {
+                    source: FeedSource::Slot,
+                },
+            ),
+            ("left", KeepWatching::Off, Coverage::Idle),
+        ]);
+        assert_eq!(plan.watched, [("selected".to_owned(), KeepWatching::Off)]);
+        assert_eq!(plan.unwatched, ["left"]);
     }
 
     // The card says what the tooltip and the core say: select the cluster to sign in.
@@ -1293,10 +1409,11 @@ mod tests {
             (KeepWatching::SignInNeeded, false),
             (KeepWatching::NeedsConfirming, false),
         ] {
-            let mut plugin = view(status, None);
-            plugin.sign_in = BackgroundSignIn::Off;
-            plugin.may_need_browser = may_need_browser;
-            let reason = blocked_reason(status, Some(&plugin), None).unwrap();
+            let coverage = match status {
+                KeepWatching::NeedsConfirming => sign_in(may_need_browser, true),
+                _ => sign_in(may_need_browser, false),
+            };
+            let reason = blocked_text(&coverage, None, None).unwrap();
             assert!(
                 reason.to_lowercase().contains("select the cluster"),
                 "{reason}"
@@ -1373,10 +1490,7 @@ mod tests {
                     last_read: None,
                 },
                 HomeRead {
-                    read: read(
-                        "eks",
-                        blocked_reason(KeepWatching::NeedsConfirming, None, None),
-                    ),
+                    read: read("eks", blocked_text(&sign_in(false, true), None, None)),
                     status: KeepWatching::NeedsConfirming,
                     latest_alert: None,
                     last_read: None,
@@ -1399,13 +1513,23 @@ mod tests {
         );
     }
 
+    /// The store's state of a cluster whose keep watching stands as `view` says.
+    fn coverage_for(view: &KeepWatchView) -> Coverage {
+        match view.status {
+            KeepWatching::NeedsConfirming => sign_in(false, true),
+            KeepWatching::SignInNeeded => sign_in(view.may_need_browser, false),
+            KeepWatching::Paused => Coverage::Paused { connected: false },
+            _ => watching(),
+        }
+    }
+
     #[test]
     fn the_blocked_note_matches_the_sign_in_on_the_card() {
         let server = Some("https://example.test");
         let reason = |view: &KeepWatchView, kept| {
             let route = CardRoute { now: server, kept };
             let button = card_sign_in("eks", Some(view), server, route, false);
-            blocked_reason(view.status, Some(view), button.as_ref()).unwrap()
+            blocked_text(&coverage_for(view), Some(view), button.as_ref()).unwrap()
         };
         let mut plugin = view(KeepWatching::NeedsConfirming, Some(7));
         assert_eq!(
@@ -1450,7 +1574,7 @@ mod tests {
         ] {
             plugin.may_need_browser = may_need_browser;
             assert_eq!(
-                blocked_reason(plugin.status, Some(&plugin), Some(&button)),
+                blocked_text(&coverage_for(&plugin), Some(&plugin), Some(&button)),
                 Some(format!(
                     "Sign-in needed: {explanation} Select the cluster to sign in."
                 ))
@@ -1595,7 +1719,8 @@ mod tests {
             .map(|card| WatchedCard {
                 cluster: card.cluster().to_owned(),
                 shown: card.cluster().to_owned(),
-                status: card.status,
+                coverage: kept(card.status),
+                keep: None,
                 session: None,
                 session_tip: None,
                 card: Some(card),
@@ -1641,7 +1766,7 @@ mod tests {
                 let focus = cx.focus_handle();
                 super::render(
                     &HomeView {
-                        coverage: Coverage::of(&watched),
+                        coverage: FleetCoverage::of(&watched),
                         watched,
                         sets,
                         unwatched: vec![],
@@ -1671,7 +1796,7 @@ mod tests {
             spec(
                 "east",
                 status,
-                CardState::Blocked(blocked_reason(status, None, None).unwrap()),
+                CardState::Blocked(blocked_text(&sign_in(false, true), None, None).unwrap()),
                 None,
             ),
             spec("north", KeepWatching::Watching, CardState::Live, None),
@@ -1816,9 +1941,9 @@ mod tests {
                 None,
             ),
         ]);
-        assert!(!Coverage::of(&views(&cards[..1])).warns());
-        assert!(!Coverage::of(&views(&cards[..2])).warns());
-        assert!(Coverage::of(&views(&cards)).warns());
+        assert!(!FleetCoverage::of(&views(&cards[..1])).warns());
+        assert!(!FleetCoverage::of(&views(&cards[..2])).warns());
+        assert!(FleetCoverage::of(&views(&cards)).warns());
     }
 
     #[test]
@@ -1858,10 +1983,10 @@ mod tests {
             ),
             spec("new", KeepWatching::Watching, CardState::Waiting, None),
         ]);
-        let coverage = Coverage::of(&views(&cards));
+        let coverage = FleetCoverage::of(&views(&cards));
         assert_eq!(
             coverage,
-            Coverage {
+            FleetCoverage {
                 watched: 8,
                 checked: 2,
                 partial: 1,
@@ -1883,42 +2008,38 @@ mod tests {
     #[test]
     fn a_watched_cluster_with_no_feed_says_why_and_counts_as_unavailable() {
         let now = std::time::Instant::now();
-        let mut failed = view(KeepWatching::Watching, Some(7));
-        failed.connect_failure = Some(flint_core::SafeErrorText::reduced("connection refused."));
-        failed.retry_at = Some(now + std::time::Duration::from_millis(39_200));
+        let failed = |retry_at| Coverage::Unreachable {
+            reason: flint_core::SafeErrorText::reduced("connection refused."),
+            retry_at,
+        };
         assert_eq!(
-            unreachable_reason(&failed, now).as_deref(),
+            unreachable_text(
+                &failed(Some(now + std::time::Duration::from_millis(39_200))),
+                now
+            )
+            .as_deref(),
             Some("Can't reach the cluster: connection refused. Trying again in 40 s.")
         );
-        failed.retry_at = None;
         assert!(
-            unreachable_reason(&failed, now)
+            unreachable_text(&failed(None), now)
                 .unwrap()
                 .ends_with("Trying again now.")
         );
-        let mut queued = view(KeepWatching::Watching, Some(7));
-        queued.waiting_turn = true;
         assert_eq!(
-            unreachable_reason(&queued, now).as_deref(),
+            unreachable_text(&Coverage::WaitingTurn, now).as_deref(),
             Some("Waiting for its turn to connect.")
         );
-        assert_eq!(
-            unreachable_reason(&view(KeepWatching::Watching, None), now),
-            None
-        );
+        assert_eq!(unreachable_text(&watching(), now), None);
         // A stopped or paused cluster says why on its own.
-        let mut stopped = failed.clone();
-        stopped.status = KeepWatching::SignInNeeded;
-        assert_eq!(unreachable_reason(&stopped, now), None);
-
-        assert!(dot_warns(KeepWatching::Watching, true));
-        assert!(!dot_warns(KeepWatching::Watching, false));
-        assert!(dot_warns(KeepWatching::Paused, false));
+        assert_eq!(unreachable_text(&sign_in(false, false), now), None);
+        assert!(!failed(None).watching());
+        assert!(!Coverage::WaitingTurn.watching());
 
         let card = |cluster: &str, unreachable: Option<&str>| WatchedCard {
             cluster: cluster.to_owned(),
             shown: cluster.to_owned(),
-            status: KeepWatching::Watching,
+            coverage: watching(),
+            keep: None,
             session: None,
             session_tip: None,
             card: None,
@@ -1927,7 +2048,7 @@ mod tests {
             cancel: false,
             unreachable: unreachable.map(str::to_owned),
         };
-        let coverage = Coverage::of(&[
+        let coverage = FleetCoverage::of(&[
             card(
                 "down",
                 Some("Can't reach the cluster: refused. Trying again now."),
@@ -1942,6 +2063,34 @@ mod tests {
         );
     }
 
+    // #1261: a card showing values carried from an earlier feed is starting, not fully checked:
+    // the feed serving it now has checked nothing yet.
+    #[test]
+    fn a_card_with_carried_values_is_starting() {
+        let mut cards = cards(&[spec("a", KeepWatching::Watching, CardState::Live, None)]);
+        assert_eq!(FleetCoverage::of(&views(&cards)).checked, 1);
+        cards[0].carried = true;
+        let coverage = FleetCoverage::of(&views(&cards));
+        assert_eq!((coverage.checked, coverage.starting), (0, 1));
+        // Its connection waiting its turn: still starting, its values shown.
+        let mut waiting = views(&cards);
+        waiting[0].coverage = Coverage::WaitingTurn;
+        waiting[0].unreachable =
+            unreachable_text(&Coverage::WaitingTurn, std::time::Instant::now());
+        let coverage = FleetCoverage::of(&waiting);
+        assert_eq!((coverage.starting, coverage.unavailable), (1, 0));
+    }
+
+    // #1261: a kept cluster whose connection failed says why on its card.
+    #[test]
+    fn a_failed_cluster_says_why() {
+        let failed = Coverage::Failed(flint_core::SafeErrorText::reduced("connection refused."));
+        assert_eq!(
+            unreachable_text(&failed, std::time::Instant::now()).as_deref(),
+            Some("Can't connect: connection refused.")
+        );
+    }
+
     #[test]
     fn the_coverage_line_keeps_its_four_counts_when_nothing_is_partial() {
         let cards = cards(&[
@@ -1953,12 +2102,12 @@ mod tests {
                 None,
             ),
         ]);
-        let coverage = Coverage::of(&views(&cards));
+        let coverage = FleetCoverage::of(&views(&cards));
         assert_eq!(
             coverage.line(),
             "2 watched · 1 fully checked · 1 need sign-in · 0 unavailable"
         );
-        assert!(!Coverage::of(&views(&cards[..1])).warns());
+        assert!(!FleetCoverage::of(&views(&cards[..1])).warns());
     }
 
     #[test]

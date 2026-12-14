@@ -59,6 +59,7 @@ async fn an_inactive_connected_cluster_with_background_watching_off_is_idle(
                 });
             }
             model.active = active;
+            model.fed_for_test = true;
             cx.notify();
         });
     };

@@ -15,7 +15,7 @@ use flint_core::keep_watching::{
     BackgroundSignIn, KeepWatchView, KeepWatching, MAX_WATCHED_CLUSTERS, SetWatchOutcome,
 };
 
-use super::keep_watching;
+use super::clusters::Coverage;
 
 /// What "Watch Set" asks for each member.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -216,15 +216,21 @@ fn kept(standing: &BTreeMap<ClusterId, Standing>) -> BTreeSet<ClusterId> {
 /// The set bar's words for a member no longer the context the set admitted.
 pub(super) const MEMBER_CHANGED: &str = "changed since the set opened";
 
-/// The set bar's words for a member: its watch state, then, while it is watched, its background
-/// sign-in when that is on and whether it posts alerts. `alerts` is whether it posts desktop
-/// alerts now.
-pub(super) fn member_state(view: Option<&KeepWatchView>, alerts: bool) -> String {
-    let Some(watch) = view.and_then(keep_watching::session_badge) else {
+/// The set bar's words for a member: its state as the core's store says it, as the sidebar and
+/// Home say it, then, while it is followed, its background sign-in when that is on and whether it
+/// posts alerts. `session` is its choice for this session, if one is set; `alerts` is whether it
+/// posts desktop alerts now.
+pub(super) fn member_state(
+    coverage: &Coverage,
+    session: Option<bool>,
+    sign_in_on: bool,
+    alerts: bool,
+) -> String {
+    if matches!(coverage, Coverage::NotWatched | Coverage::Idle) {
         return "not watched".to_owned();
-    };
-    let mut parts = vec![watch];
-    if view.is_some_and(|view| view.sign_in == BackgroundSignIn::On) {
+    }
+    let mut parts = vec![super::home::state_word(coverage, session)];
+    if sign_in_on {
         parts.push("background sign-in on".to_owned());
     }
     parts.push(if alerts { "alerts on" } else { "alerts off" }.to_owned());

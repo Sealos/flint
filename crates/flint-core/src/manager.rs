@@ -44,6 +44,7 @@ mod keep_watching;
 mod keep_watching_lists;
 mod keep_watching_set;
 mod member_sign_in;
+mod presence;
 mod proxy_change;
 mod recordings;
 #[cfg(test)]
@@ -647,6 +648,12 @@ pub(crate) struct ClusterManager {
     holds: DefinitionHolds,
     /// Clusters watched in the background, on connections of their own.
     keep: keep_watching::KeepWatch,
+    /// Each cluster's state, as [`Self::publish_cluster_status`] last wrote it.
+    statuses: crate::cluster_status::ClusterStore,
+    /// The sign-in waits the run queue last reported.
+    sign_in_waits: Arc<crate::auth_plugin::SignInWaits>,
+    /// The Warning-event and claim reads of each cluster read for keep watching.
+    kept_counts: crate::telemetry::SideInterests,
     forwards: forwards::Forwards,
     /// The last proxy change saved from Settings, and what it still waits for.
     proxy_change: proxy_change::ProxyChange,
@@ -661,6 +668,11 @@ impl ClusterManager {
     /// The running telemetry feeds, for [`crate::CoreHandle::telemetry`].
     pub(crate) fn telemetry_board(&self) -> crate::telemetry::TelemetryBoard {
         self.telemetry.clone()
+    }
+
+    /// Each cluster's state, for [`crate::CoreHandle::cluster_status`].
+    pub(crate) fn cluster_store(&self) -> crate::cluster_status::ClusterStore {
+        self.statuses.clone()
     }
 
     /// The published holds, for [`crate::CoreHandle::definition_holds`].
@@ -721,6 +733,9 @@ impl ClusterManager {
             settled: SettledDefinitions::default(),
             holds: DefinitionHolds::default(),
             keep: Default::default(),
+            statuses: Default::default(),
+            sign_in_waits: Arc::default(),
+            kept_counts: Default::default(),
             forwards: Default::default(),
             proxy_change: Default::default(),
             reader: KubeconfigReader::default(),
@@ -753,11 +768,14 @@ impl ClusterManager {
         self.sync_saved_sign_ins().await;
         let mut sign_in_waits = self.kept_grants().runs().queue().sign_in_waits();
         self.start_auto_ticker();
+        // Every loaded cluster's state, before the first message, so no view waits for one.
+        self.publish_cluster_status();
         loop {
             tokio::select! {
                 Ok(()) = sign_in_waits.changed() => {
-                    let waits = sign_in_waits.borrow_and_update().clone();
-                    self.emit(Event::SignInWaits(Arc::new(waits)));
+                    let waits = Arc::new(sign_in_waits.borrow_and_update().clone());
+                    self.sign_in_waits = Arc::clone(&waits);
+                    self.emit(Event::SignInWaits(waits));
                 }
                 command = commands.recv() => match command {
                     Ok(command) => self.handle_command(command).await,
@@ -776,6 +794,7 @@ impl ClusterManager {
             self.sync_namespace_problems();
             self.sync_proxy_report();
             self.sync_auto_ticker();
+            self.publish_cluster_status();
         }
     }
 

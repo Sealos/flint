@@ -73,6 +73,7 @@ use crate::problem_objects::{KindTally, ObjectKind, ProblemObjects};
 use crate::problems::{Problem, ProblemId, ProblemKind, ProblemWaits};
 use crate::rollout::Rollout;
 
+pub(crate) use board::CarryAs;
 pub(crate) use board::TelemetryBoard;
 pub use board::{ClusterTelemetry, FeedDiscovery, TelemetryUpdates};
 pub use capacity::{Allocatable, ClusterCapacity, Inventory, NodeCapacity, Reserved};

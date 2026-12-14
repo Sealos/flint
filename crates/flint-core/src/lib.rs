@@ -16,6 +16,7 @@ pub mod bootstrap;
 pub mod cache;
 pub mod cluster;
 pub mod cluster_sets;
+pub mod cluster_status;
 pub mod combined;
 pub mod compare;
 mod connection;

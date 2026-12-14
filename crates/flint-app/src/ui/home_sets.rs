@@ -19,9 +19,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, Theme};
 use gpui_kit::*;
 
-use super::dashboard::cluster_card::{
-    CardState, CardTone, ClusterCard, WORRY_CRITICAL, WORRY_UNKNOWN,
-};
+use super::dashboard::cluster_card::{CardTone, ClusterCard, WORRY_CRITICAL, WORRY_UNKNOWN};
 use super::home::WatchedCard;
 use super::registry::{self, OpenClusterSet};
 
@@ -50,6 +48,9 @@ pub(super) enum MemberState<'a> {
         status: KeepWatching,
         unreachable: bool,
         card: Option<&'a ClusterCard>,
+        /// Its card shows values carried from an earlier feed: the one serving it now has
+        /// checked nothing yet.
+        carried: bool,
     },
 }
 
@@ -57,10 +58,26 @@ impl<'a> MemberState<'a> {
     /// Reads a member's state from its Home [`WatchedCard`].
     pub(super) fn from_watched(watched: &WatchedCard<'a>) -> Self {
         Self::Watched {
-            status: watched.status,
+            status: keep_state(&watched.coverage),
             unreachable: watched.unreachable.is_some(),
             card: watched.card.map(|home| &home.card),
+            carried: watched.card.is_some_and(|home| home.carried),
         }
+    }
+}
+
+/// The store's state of a member, in the terms a set's summary counts.
+fn keep_state(coverage: &super::clusters::Coverage) -> KeepWatching {
+    use super::clusters::Coverage;
+    match coverage {
+        Coverage::NeedsSignIn { .. } => KeepWatching::SignInNeeded,
+        Coverage::Paused { .. } | Coverage::Failed(_) => KeepWatching::Paused,
+        Coverage::Watching { .. }
+        | Coverage::Reconnecting { .. }
+        | Coverage::Unreachable { .. }
+        | Coverage::WaitingTurn
+        | Coverage::Connecting { .. } => KeepWatching::Watching,
+        Coverage::NotWatched | Coverage::Idle | Coverage::OffThisSession => KeepWatching::Off,
     }
 }
 
@@ -155,6 +172,7 @@ fn classify_member<'a>(
         status,
         unreachable,
         card,
+        carried,
     } = state
     else {
         return (None, Some(UncheckedCause::NotWatched));
@@ -165,18 +183,21 @@ fn classify_member<'a>(
     if card.is_some_and(|card| !pin.matches(&card.cluster, &card.server)) {
         return (None, Some(UncheckedCause::AnotherServer));
     }
-    let cause = match (status, card.map(|card| &card.state)) {
-        (KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming, _) => {
-            Some(UncheckedCause::SignIn)
-        }
-        (KeepWatching::Paused, _) => Some(UncheckedCause::Unavailable),
-        _ if unreachable => Some(UncheckedCause::Unavailable),
-        (_, Some(CardState::Live)) if card.is_some_and(ClusterCard::checked_in_full) => None,
-        (_, Some(CardState::Live | CardState::Partial(_))) => Some(UncheckedCause::Partial),
-        (_, Some(CardState::Unavailable(_) | CardState::Blocked(_))) => {
-            Some(UncheckedCause::Unavailable)
-        }
-        (_, Some(CardState::Waiting) | None) => Some(UncheckedCause::Starting),
+    let cause = match super::home::standing(
+        matches!(
+            status,
+            KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming
+        ),
+        status == KeepWatching::Paused,
+        unreachable,
+        carried,
+        card,
+    ) {
+        super::home::Standing::Checked => None,
+        super::home::Standing::Partial => Some(UncheckedCause::Partial),
+        super::home::Standing::SignIn => Some(UncheckedCause::SignIn),
+        super::home::Standing::Starting => Some(UncheckedCause::Starting),
+        super::home::Standing::Unavailable => Some(UncheckedCause::Unavailable),
     };
     let usable_card = card.filter(|_| status == KeepWatching::Watching && !unreachable);
     (usable_card, cause)

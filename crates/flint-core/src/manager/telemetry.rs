@@ -22,7 +22,7 @@ use crate::telemetry::{SideInterest, SideNeed, Telemetry};
 
 /// A running feed and the connection attempt it follows.
 pub(super) struct SlotFeed {
-    attempt: u64,
+    pub(super) attempt: u64,
     /// Held to keep it running: dropping it stops its tasks.
     feed: Telemetry,
 }
@@ -91,7 +91,24 @@ impl ClusterManager {
     /// connection the cluster already has. It never connects, so a cluster neither selected nor
     /// in the running set gets a feed only by keep watching.
     pub(super) fn wants_telemetry(&self, id: &str) -> bool {
-        self.wants_watches(id) && !self.kept_feed_handed_over(id) && self.can_read_slot(id)
+        (self.wants_watches(id) || self.slot_feed_serves_keep(id))
+            && !self.kept_feed_handed_over(id)
+            && self.can_read_slot(id)
+    }
+
+    /// Whether `id`'s slot feed, still running on the connection it was started on, goes on
+    /// serving keep watching after the cluster was left: its board entry and values stay, and no
+    /// kept connection is made while it reads. It only carries a running feed over, never
+    /// starts one: [`Self::can_read_slot`] still decides whether the slot may be read in the
+    /// background, so a credential that runs a program without background consent is not read
+    /// here, and its kept feed takes over under that consent instead.
+    fn slot_feed_serves_keep(&self, id: &str) -> bool {
+        self.kept_feed_allowed(id)
+            && self.cluster(id).is_some_and(|slot| {
+                slot.telemetry
+                    .as_ref()
+                    .is_some_and(|feed| feed.attempt == slot.attempt)
+            })
     }
 
     fn can_read_slot(&self, id: &str) -> bool {
@@ -208,6 +225,8 @@ impl ClusterManager {
                 .as_ref()
                 .is_some_and(|feed| !wanted || feed.attempt != slot.attempt)
             {
+                // Its last values stay on the board, carried, until the next feed of the slot
+                // reads, as long as the cluster is still followed ([`Self::publish_cluster_status`]).
                 slot.telemetry = None;
             }
         }

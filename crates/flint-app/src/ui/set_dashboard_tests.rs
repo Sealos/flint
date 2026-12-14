@@ -274,6 +274,31 @@ fn a_member_without_a_feed_is_waiting_for_it() {
     assert_eq!(card.note().as_deref(), Some("Checking this cluster…"));
 }
 
+// #1261: values carried from an earlier feed are shown, but cover no problem across clusters and
+// make no card complete until the feed serving it now reads.
+#[test]
+fn a_card_from_carried_values_covers_nothing() {
+    use flint_core::telemetry::{KindCheck, WatchedKind};
+    let read = |carried: bool| {
+        let mut member = member_with_metrics("a", MetricsCheck::default(), None);
+        let telemetry = member.telemetry.as_mut().unwrap();
+        telemetry.carried = carried;
+        let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+        for (kind, check) in snapshot.kinds.iter_mut() {
+            if *kind == WatchedKind::Pods {
+                *check = KindCheck::Current;
+            }
+        }
+        card_with_read(member)
+    };
+    let current = read(false);
+    assert!(current.problems.is_some());
+    let carried = read(true);
+    assert!(carried.problems.is_none());
+    assert!(!carried.complete);
+    assert!(carried.state.counts(), "its values are still shown");
+}
+
 fn card_with_read(member: MemberRead) -> SetCard {
     card(member, Timestamp::now())
 }
@@ -1241,4 +1266,51 @@ fn up_141_set_totals_keep_unknown_members_and_prefer_a_store_link() {
     assert_eq!(total(&model, ProblemCategory::Karpenter).known, 0);
     assert!(total(&assemble(vec![member("d", Some(0), None)]), category).hidden());
     assert!(!total(&assemble(vec![member("c", None, None)]), category).hidden());
+}
+
+// #1261: coming back to a set's overview draws what it last showed at once, in the same update
+// that opens it, while its build runs off the UI thread; it never starts from blank tiles.
+#[gpui_kit::test]
+async fn coming_back_to_the_overview_draws_what_it_last_showed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path()).await;
+    // Cards of no running feed: the hand-fed feeds of `open_set` are not the core's, so a view
+    // opened without them would take their cards down as stale, rightly.
+    let shown = view.read_with(cx, |view, _| {
+        let mut model = view.model.clone();
+        for card in &mut model.cards {
+            card.feed = None;
+        }
+        model
+    });
+    // As a finished build lands.
+    cx.update_window(t.window, |_, _, cx| {
+        t.workspace
+            .update(cx, |ws, cx| ws.finish_set_read(&view, shown.clone(), cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    t.dispatch(cx, "cluster_sets::ShowClusterSetList", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!dashboard_open(cx, &t));
+    let drawn = cx
+        .update_window(t.window, |_, window, cx| {
+            registry::dispatch(OPEN, Value::Null, window, cx).unwrap();
+            let view = t.workspace.read(cx).set_dashboard().expect("open again");
+            view.read(cx).model.clone()
+        })
+        .unwrap();
+    let cards = |model: &SetDashboardModel| -> Vec<(String, CardState, Vec<Option<u32>>)> {
+        model
+            .cards
+            .iter()
+            .map(|card| {
+                let counts = card.tiles.iter().map(|tile| tile.count).collect();
+                (card.cluster.clone(), card.state.clone(), counts)
+            })
+            .collect()
+    };
+    assert_eq!(cards(&drawn), cards(&shown));
+    assert!(drawn.cards.iter().any(|card| card.state == CardState::Live));
 }

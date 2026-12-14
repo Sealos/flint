@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use flint_core::ClusterId;
 use flint_core::handle::AdmittedMember;
-use flint_core::keep_watching::SetWatchOutcome;
+use flint_core::keep_watching::{BackgroundSignIn, SetWatchOutcome};
 use gpui_kit::*;
 
 use super::super::super::registry::{Bind, WatchClusterSet};
@@ -187,6 +187,12 @@ impl Workspace {
                 Some(member.server()),
                 model.any_kept_watching(),
             );
-        set_watch::member_state(model.keep_watching(cluster), alerts)
+        let view = model.keep_watching(cluster);
+        set_watch::member_state(
+            &model.coverage_of(cluster),
+            view.and_then(|view| view.session),
+            view.is_some_and(|view| view.sign_in == BackgroundSignIn::On),
+            alerts,
+        )
     }
 }

@@ -186,7 +186,7 @@ fn caps_rows_shows_the_total_and_excludes_settling_problems() {
 
 #[test]
 fn home_explains_why_no_watched_cluster_has_problem_data() {
-    use crate::ui::home::Coverage;
+    use crate::ui::home::FleetCoverage as Coverage;
 
     let status = |coverage: Coverage| {
         let clusters = ["west", "east", "north", "south"];
