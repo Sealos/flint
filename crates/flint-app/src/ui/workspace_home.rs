@@ -553,7 +553,7 @@ impl Workspace {
             self.home.problems.clone()
         } else {
             // A card disappeared or a newly watched cluster has not been read yet.
-            CrossClusterProblems::build(
+            CrossClusterProblems::build_with_names(
                 watched.iter().map(|watched| {
                     (
                         watched.cluster.as_str(),
@@ -561,6 +561,7 @@ impl Workspace {
                     )
                 }),
                 Timestamp::now(),
+                &names,
             )
             .expandable(self.home.problems_expanded)
         };

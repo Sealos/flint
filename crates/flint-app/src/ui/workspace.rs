@@ -4877,10 +4877,9 @@ impl Workspace {
     /// Builds the menu bar again once this render is over, when the active cluster, the clusters
     /// listed or what an action can do changed (the guards read the workspace, which is being
     /// updated now).
-    fn sync_menus(&self, cx: &mut Context<Self>) {
+    fn sync_menus(&self, names: &ClusterNames, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
         let cluster = model.active_cluster().map(|c| c.info.name.clone());
-        let names = model.names();
         let clusters: Vec<(String, String)> = model
             .clusters
             .iter()
@@ -4920,7 +4919,11 @@ impl Render for Workspace {
         let window_height = f32::from(window.viewport_size().height);
         self.sync_narrow_layout(window_width, window, cx);
         self.two_row_header = self.header_has_two_rows(window_width, cx);
-        self.sync_menus(cx);
+        let names = self.cluster_names(cx);
+        self.sync_menus(&names, cx);
+        if let Some(view) = &self.recordings {
+            view.update(cx, |view, cx| view.set_names(names, cx));
+        }
         let cx: &Context<Self> = cx;
         let theme = cx.theme();
         // With Home shown there is no header either.
