@@ -1600,7 +1600,7 @@ async fn tab_reaches_the_sign_in_switch_and_space_works_it(cx: &mut TestAppConte
         .focus
     };
     t.focus_workspace(cx);
-    for _ in 0..4 {
+    for _ in 0..12 {
         t.press(cx, "tab");
         if focus(cx) == Focus::SignInSwitch {
             break;

@@ -2342,6 +2342,7 @@ impl Workspace {
                 let copied = self.copied_path.as_deref();
                 list = list.child(
                     v_flex()
+                        .key_context(registry::SIDEBAR_BUTTON)
                         .px_2()
                         .pt_2()
                         .gap_1()
@@ -4423,6 +4424,7 @@ fn empty_state(
         None => "(not set)".to_owned(),
     };
     v_flex()
+        .key_context(registry::SIDEBAR_BUTTON)
         .px_2()
         .gap_1()
         .text_sm()

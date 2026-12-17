@@ -11,7 +11,7 @@ use flint_core::{KindId, NavEntry, WatchMode};
 use gpui_kit::*;
 
 use super::super::dashboard::HELM_RELEASES_KIND;
-use super::super::focus::{cycle_focus_within, release_unfocused_input};
+use super::super::focus::{cycle_focus_within, release_unfocused_input, tab_stops_within};
 use super::super::keep_watching;
 use super::super::palette::{CommandPalette, Mode, SwitcherScope};
 use super::super::registry::{
@@ -286,25 +286,15 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Enter in the sidebar: the cluster under the cursor becomes the active one, as a click
-    /// on it does. Focus stays in the sidebar.
+    /// Enter in the sidebar (or Connect to Selected Cluster from anywhere in the sidebar): the
+    /// cluster under the cursor becomes the active one, as a click on it does. Focus stays in
+    /// the sidebar.
     fn activate_sidebar_cursor(
         &mut self,
         _: &ActivateSelectedCluster,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A focused button in the sidebar (saved set, New Cluster Set, Settings) takes Enter for
-        // itself; Enter in the cluster filter still connects to the selected cluster.
-        let filter_focused = self
-            .cluster_filter
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window);
-        if !self.sidebar_focus.is_focused(window) && !filter_focused {
-            cx.propagate();
-            return;
-        }
         // While choosing, Enter must not connect to a cluster the user is only picking.
         if self.sets.picking() {
             return;
@@ -322,11 +312,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A focused button in the sidebar (Open Together) takes Space for itself.
-        if !self.sidebar_focus.is_focused(window) {
-            cx.propagate();
-            return;
-        }
         if !self.sets.picking() {
             return;
         }
@@ -353,15 +338,21 @@ impl Workspace {
                 })
     }
 
-    /// The panes shown now, in Tab order, with their focus.
-    fn panes(&self, cx: &App) -> Vec<(Pane, FocusHandle)> {
+    /// The panes and sidebar controls shown now, in Tab order, with their focus.
+    fn panes(&self, window: &mut Window, cx: &mut App) -> Vec<(Pane, FocusHandle)> {
         let mut panes = vec![(Pane::Sidebar, self.sidebar_focus.clone())];
         // The filter is a stop of its own, right after the rows it narrows.
-        if !self.panes.clusters_collapsed && !self.sets.picking() {
-            panes.push((
-                Pane::ClusterFilter,
-                self.cluster_filter.read(cx).focus_handle(cx),
-            ));
+        let filter = (!self.panes.clusters_collapsed && !self.sets.picking())
+            .then(|| self.cluster_filter.read(cx).focus_handle(cx));
+        if let Some(filter) = &filter {
+            panes.push((Pane::ClusterFilter, filter.clone()));
+        }
+        // The sidebar's buttons (Home, Recordings, saved sets, New Cluster Set, Settings) in
+        // visual order, before moving on to the next pane.
+        for stop in tab_stops_within(&self.sidebar_focus, window, cx) {
+            if filter.as_ref() != Some(&stop) {
+                panes.push((Pane::Sidebar, stop));
+            }
         }
         if !self.panes.navigation_collapsed && self.nav_shown(cx) {
             panes.push((Pane::Navigation, self.nav.read(cx).focus_handle().clone()));
@@ -409,10 +400,10 @@ impl Workspace {
     /// wrapping around. From outside every pane, Tab starts at the sidebar and Shift-Tab at
     /// the last pane.
     pub(super) fn focus_pane(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let panes = self.panes(cx);
+        let panes = self.panes(window, cx);
         let at = panes
             .iter()
-            // The last one that holds focus: the filter sits inside the sidebar.
+            // The last one that holds focus: the filter and buttons sit inside the sidebar.
             .rposition(|(_, focus)| focus.contains_focused(window, cx));
         let next = match at {
             Some(at) => (at as isize + step).rem_euclid(panes.len() as isize) as usize,

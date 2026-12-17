@@ -192,6 +192,7 @@ impl Workspace {
     pub(super) fn render_recordings_entry(&self, theme: &Theme) -> impl IntoElement {
         div()
             .id("recordings-entry")
+            .key_context(registry::SIDEBAR_BUTTON)
             .flex_none()
             .w_full()
             .px_2()

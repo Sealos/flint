@@ -1151,10 +1151,16 @@ async fn tab_reaches_the_overview_and_a_lost_focus_returns_to_it(cx: &mut TestAp
         window.focus(&focus, cx);
     })
     .unwrap();
-    // Sidebar, its filter, navigation, then the overview.
-    t.press(cx, "tab");
-    t.press(cx, "tab");
-    t.press(cx, "tab");
+    // Sidebar, its filter, its buttons, navigation, then the overview.
+    for _ in 0..12 {
+        t.press(cx, "tab");
+        if cx
+            .update_window(t.window, |_, window, _| overview.is_focused(window))
+            .unwrap()
+        {
+            break;
+        }
+    }
     let held = overview.clone();
     cx.update_window(t.window, move |_, window, _| {
         assert!(held.is_focused(window), "Tab reaches the overview");

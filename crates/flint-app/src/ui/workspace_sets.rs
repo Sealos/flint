@@ -81,7 +81,7 @@ pub(super) struct ClusterSets {
     picked: Vec<ClusterPin>,
     /// The saved set whose members are being chosen, while picking.
     editing: Option<edit::Editing>,
-    saved: Vec<ClusterSet>,
+    pub(super) saved: Vec<ClusterSet>,
     name_input: Entity<InputState>,
     /// The set bar's own name field, for saving the set that is open.
     bar_name_input: Entity<InputState>,
@@ -2617,11 +2617,16 @@ impl Workspace {
     /// A cluster row's checkbox, while choosing clusters.
     pub(super) fn render_pick_box(&self, cluster: &str) -> Option<impl IntoElement> {
         self.sets.picking.then(|| {
-            Checkbox::new(SharedString::from(format!("pick-{cluster}")))
-                .checked(self.sets.is_picked(cluster))
-                .on_click(registry::on_click_contained(TogglePickedCluster {
-                    cluster: cluster.to_owned(),
-                }))
+            div()
+                .key_context(registry::SIDEBAR_BUTTON)
+                .flex_none()
+                .child(
+                    Checkbox::new(SharedString::from(format!("pick-{cluster}")))
+                        .checked(self.sets.is_picked(cluster))
+                        .on_click(registry::on_click_contained(TogglePickedCluster {
+                            cluster: cluster.to_owned(),
+                        })),
+                )
         })
     }
 
@@ -2639,6 +2644,7 @@ impl Workspace {
         let typed = sets.name_input.read(cx).value().trim().to_string();
         v_flex()
             .id("cluster-sets")
+            .key_context(registry::SIDEBAR_BUTTON)
             .flex_none()
             .gap_1()
             .px_2()

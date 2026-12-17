@@ -1239,10 +1239,25 @@ async fn tab_reaches_the_home_screen(cx: &mut TestAppContext) {
     let t = open_workspace(cx, dir.path()).await;
     keep_watching(cx, &t, &[("kind-beta", KeepWatching::Watching)]);
     t.focus_workspace(cx);
-    for wanted in [Focus::Sidebar, Focus::ClusterFilter, Focus::Home] {
+    for wanted in [Focus::Sidebar, Focus::ClusterFilter] {
         t.press(cx, "tab");
         assert_eq!(focus(cx, &t), wanted);
     }
+    for id in [
+        "open-home",
+        "open-recordings",
+        "toggle-cluster-picking",
+        "open-settings",
+    ] {
+        t.press(cx, "tab");
+        assert_eq!(
+            t.find(cx, id).unwrap().focused(),
+            Some(true),
+            "Tab reaches {id}"
+        );
+    }
+    t.press(cx, "tab");
+    assert_eq!(focus(cx, &t), Focus::Home);
     assert!(shown(cx, &t, "home-focus-ring"));
     t.press(cx, "down");
     assert_eq!(focus(cx, &t), Focus::Home);

@@ -727,6 +727,7 @@ impl Workspace {
     pub(super) fn render_home_entry(&self, theme: &Theme, cx: &App) -> impl IntoElement {
         div()
             .id("home-entry")
+            .key_context(registry::SIDEBAR_BUTTON)
             .flex_none()
             .w_full()
             .px_2()

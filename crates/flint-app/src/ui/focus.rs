@@ -146,6 +146,41 @@ fn reveal(scroll: &ScrollHandle, bounds: Bounds<Pixels>, at: Point<Pixels>, wind
     }
 }
 
+/// The tab stops inside `scope` (excluding `scope` itself), in the window's tab order.
+///
+/// Reads the last drawn frame, so a `scope` opened in this frame has no stops yet.
+/// Leaves focus where it was.
+pub fn tab_stops_within(
+    scope: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<FocusHandle> {
+    let start = window.focused(cx);
+    window.blur(cx);
+    let mut stops = Vec::new();
+    let mut first = None;
+    loop {
+        window.focus_next(cx);
+        let Some(now) = window.focused(cx) else {
+            break;
+        };
+        if first.as_ref() == Some(&now) {
+            break;
+        }
+        if first.is_none() {
+            first = Some(now.clone());
+        }
+        if now != *scope && scope.contains_focused(window, cx) {
+            stops.push(now);
+        }
+    }
+    match start {
+        Some(start) => window.focus(&start, cx),
+        None => window.blur(cx),
+    }
+    stops
+}
+
 /// Moves focus to the next (or previous) tab stop inside `scope`, wrapping around: the window's
 /// tab order is walked until it comes back inside. With no tab stop inside, focus stays.
 ///
@@ -201,11 +236,12 @@ mod tests {
     use gpui_kit::component::input::{Input, InputState};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AppContext as _, Context, Entity, FocusHandle, Focusable as _, IntoElement,
-        ParentElement as _, Render, ScrollHandle, TestAppContext, Window, WindowOptions, div,
+        AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
+        IntoElement, ParentElement as _, Render, ScrollHandle, TestAppContext, Window,
+        WindowOptions, div,
     };
 
-    use super::{RevealBlocks, Reveals, release_unfocused_input};
+    use super::{RevealBlocks, Reveals, release_unfocused_input, tab_stops_within};
 
     // A block keeps its focus handle while it is drawn frame after frame; one no longer drawn
     // leaves nothing behind.
@@ -291,5 +327,61 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         weak.assert_released();
+    }
+
+    struct ScopedStops {
+        scope: FocusHandle,
+        first: FocusHandle,
+        second: FocusHandle,
+        outside: FocusHandle,
+    }
+
+    impl Render for ScopedStops {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .child(
+                    div()
+                        .track_focus(&self.scope)
+                        .child(div().track_focus(&self.first))
+                        .child(div().track_focus(&self.second)),
+                )
+                .child(div().track_focus(&self.outside))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn tab_stops_within_lists_stops_in_order_and_keeps_focus(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| ScopedStops {
+                    scope: cx.focus_handle(),
+                    first: cx.focus_handle().tab_stop(true),
+                    second: cx.focus_handle().tab_stop(true),
+                    outside: cx.focus_handle().tab_stop(true),
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let (scope, first, second, outside) = view.read_with(cx, |v, _| {
+            (
+                v.scope.clone(),
+                v.first.clone(),
+                v.second.clone(),
+                v.outside.clone(),
+            )
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.focus(&second, cx);
+            let stops = tab_stops_within(&scope, window, cx);
+            assert_eq!(stops, vec![first.clone(), second.clone()]);
+            assert!(second.is_focused(window), "leaves focus where it was");
+            assert!(!stops.contains(&outside));
+            assert!(!stops.contains(&scope));
+        })
+        .unwrap();
     }
 }
