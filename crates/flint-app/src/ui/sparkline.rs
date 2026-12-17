@@ -321,9 +321,9 @@ fn step_cursor(cursor: Option<usize>, key: CursorKey, buckets: usize) -> Option<
 }
 
 /// `shape` painted in `color`, filling the element's bounds, with a readout under the pointer.
-pub fn sparkline(shape: Arc<SparklineShape>, color: Hsla) -> impl IntoElement {
+pub fn sparkline(shape: SparklineShape, color: Hsla) -> impl IntoElement {
     Sparkline {
-        shape,
+        shape: Arc::new(shape),
         color,
         keyboard_label: None,
     }

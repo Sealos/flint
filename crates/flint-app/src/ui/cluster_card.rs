@@ -33,8 +33,8 @@ use super::super::tooltip_text::cap_width;
 use super::feed::{FeedId, ProblemLists, read};
 use super::sparkline::sparkline;
 use super::{
-    DashboardStatus, METRICS_WAITING, MetricTile, MetricsPanel, Missing, NO_VALUE, ProblemTile,
-    category_name,
+    DashboardStatus, HistoryRange, METRICS_WAITING, MetricTile, MetricsPanel, Missing, NO_VALUE,
+    ProblemTile, category_name, history_span,
 };
 
 /// [`ClusterCard::worry`], worst highest.
@@ -496,6 +496,27 @@ pub(in crate::ui) fn level_color(level: ThresholdLevel, theme: &Theme) -> Hsla {
     }
 }
 
+/// The history window drawn on compact cluster cards.
+pub(in crate::ui) const CARD_HISTORY_RANGE: HistoryRange = HistoryRange::OneHour;
+
+/// The sparkline stroke colour for `level`: the theme's primary colour while healthy, otherwise
+/// the same colour as the reading ([`level_color`]).
+pub(in crate::ui) fn sparkline_color(level: ThresholdLevel, theme: &Theme) -> Hsla {
+    if level == ThresholdLevel::Healthy {
+        theme.primary
+    } else {
+        level_color(level, theme)
+    }
+}
+
+/// The visible span label for `metric` at `range`, e.g. `last 1 h`.
+pub(in crate::ui) fn metric_span_label(metric: &MetricTile, range: HistoryRange) -> String {
+    format!(
+        "last {}",
+        history_span(range.steps().min(metric.kept_steps))
+    )
+}
+
 /// The visible label of a short-workloads row for one kind, such as `Deployments short of replicas`.
 pub(in crate::ui) fn short_kind_label(kind_label: &str) -> String {
     format!("{kind_label} short of replicas")
@@ -566,9 +587,12 @@ pub(in crate::ui) fn count_link(
 }
 
 fn metric_row(id: String, metric: &MetricTile, theme: &Theme) -> impl IntoElement {
+    let span = metric_span_label(metric, CARD_HISTORY_RANGE);
+    let shape = metric.history(CARD_HISTORY_RANGE);
+    let line = sparkline_color(metric.level, theme);
     v_flex()
         .id(SharedString::from(id))
-        .aria_label(metric.current_description())
+        .aria_label(format!("{}, {span}", metric.current_description()))
         .flex_1()
         .min_w_0()
         .gap_0p5()
@@ -585,9 +609,18 @@ fn metric_row(id: String, metric: &MetricTile, theme: &Theme) -> impl IntoElemen
         )
         .child(
             div()
+                .id("history-window")
+                .aria_label(span.clone())
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(span)
+                .test_support(),
+        )
+        .child(
+            div()
                 .h(px(SPARKLINE_HEIGHT))
                 .w_full()
-                .child(sparkline(metric.shape.clone(), theme.primary)),
+                .child(sparkline(shape, line)),
         )
         .test_support()
 }

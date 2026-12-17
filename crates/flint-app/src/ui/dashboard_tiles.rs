@@ -8,7 +8,7 @@ use gpui_kit::component::{Selectable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::cluster_card::level_color;
+use super::cluster_card::{level_color, metric_span_label, sparkline_color};
 use super::overview::{
     CAPACITY_UNKNOWN, CapacityCard, CapacityPanel, InventoryCount, InventoryPanel, MAX_NODE_ROWS,
     MAX_PROBLEM_ROWS, NO_PROBLEMS, NO_PROBLEMS_SO_FAR, NodeRow, PROBLEMS_UNKNOWN, ProblemRow,
@@ -19,14 +19,13 @@ use super::{
     DashboardModel, DashboardStatus, DrawnLinks, HistoryRange, INSTALL_HINT, INSTALL_NEEDS_RENAME,
     MAX_WARNING_ROWS, METRICS_WAITING, MetricTile, MetricsPanel, NO_WARNINGS, OpenProblemList,
     OpenShortWorkloads, ProblemList, ProblemLists, ProblemTile, SetHistoryRange, WarningRow,
-    WarningsPanel, history_note, history_span,
+    WarningsPanel, history_note,
 };
 use crate::ui::list_usage_bar::BarLevel;
 use crate::ui::registry;
 use flint_core::dashboard::ProblemCategory;
 use flint_core::problems::ProblemSeverity;
 use flint_core::rollout::RolloutState;
-use flint_core::thresholds::ThresholdLevel;
 
 /// The narrowest a tile gets before the row wraps.
 const TILE_MIN_WIDTH: f32 = 132.;
@@ -299,13 +298,9 @@ fn metric_tile(
     theme: &Theme,
 ) -> impl IntoElement {
     let color = level_color(tile.level, theme);
-    let line = if tile.level == ThresholdLevel::Healthy {
-        theme.primary
-    } else {
-        color
-    };
+    let line = sparkline_color(tile.level, theme);
     let shape = tile.history(range);
-    let span = format!("last {}", history_span(range.steps().min(tile.kept_steps)));
+    let span = metric_span_label(tile, range);
     let chart_label = format!(
         "{} history, {span}. Left and Right step through the chart; Home and End jump to the ends.",
         tile.label
