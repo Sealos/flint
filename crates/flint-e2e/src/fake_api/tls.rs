@@ -46,6 +46,9 @@ pub fn generate() -> Result<Tls> {
     let key = KeyPair::generate()?;
     let cert = params.signed_by(&key, &ca)?;
 
+    // Test-only loopback TLS: ring is fine here. rustls 0.23.48 deprecated it
+    // for lacking post-quantum key exchange.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -75,6 +78,9 @@ mod tests {
     async fn handshake(tls: &Tls, name: ServerName<'static>) -> std::io::Result<String> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(tls.ca_der.clone()).unwrap();
+        // Test-only loopback TLS: ring is fine here. rustls 0.23.48 deprecated it
+        // for lacking post-quantum key exchange.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let client = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
