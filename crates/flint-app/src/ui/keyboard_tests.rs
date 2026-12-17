@@ -149,7 +149,7 @@ async fn tab_and_shift_tab_cycle_the_panes(cx: &mut TestAppContext) {
     assert_ne!(focus(cx, &t), Focus::Sidebar);
 }
 
-// covers UP-33: from the list's filter, Esc, Enter and Down each move focus back to the rows,
+// covers UP-33: from the list's filter, Enter and Down each move focus back to the rows,
 // and the filter keeps its text.
 #[gpui_kit::test]
 async fn keys_in_the_filter_return_to_the_rows(cx: &mut TestAppContext) {
@@ -163,7 +163,7 @@ async fn keys_in_the_filter_return_to_the_rows(cx: &mut TestAppContext) {
     let shown = list.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| shown.read(cx).shown().1 == 1)
         .await;
-    for key in ["escape", "enter", "down"] {
+    for key in ["enter", "down"] {
         t.press_key_of(cx, "resource_list::FocusFilter");
         assert_eq!(
             focus(cx, &t),
@@ -181,6 +181,31 @@ async fn keys_in_the_filter_return_to_the_rows(cx: &mut TestAppContext) {
     // Back in the rows, the list's own keys work again.
     t.press(cx, "down");
     assert_eq!(t.selected(cx).as_deref(), Some("web"));
+}
+
+#[gpui_kit::test]
+async fn escape_clears_the_filter_before_returning_to_the_rows(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "api", 0), ("demo", "web", 0)])
+        .await;
+    let list = t.list(cx).unwrap();
+    t.press(cx, "/");
+    assert_eq!(focus(cx, &t), Focus::ListFilter);
+    t.type_text(cx, "web");
+    cx.wait_for(t.window, WAIT, |_, cx| {
+        list.read(cx).row_count().text == "1 of 2"
+    })
+    .await;
+    t.press(cx, "escape");
+    assert_eq!(focus(cx, &t), Focus::ListFilter);
+    cx.wait_for(t.window, WAIT, |_, cx| {
+        list.read(cx).row_count().text == "2"
+    })
+    .await;
+    assert!(list.read_with(cx, |l, _| l.view_state().filter.is_empty()));
+    t.press(cx, "escape");
+    assert_eq!(focus(cx, &t), Focus::List);
 }
 
 // covers UP-33: Enter on the rows opens the selected row and nothing else: with no selection,

@@ -414,21 +414,34 @@ pub fn missing_namespaces_text(namespaces: &[String]) -> String {
 /// The toolbar's row count and its tooltip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowCount {
-    /// "7", or "2 of 7" when the text filter hides some: counted within the namespace filter,
-    /// which the header already names.
+    /// "7", or "2 of 7" while filtering.
     pub text: String,
     /// Each count spelled out: what matches the text filter, what is in the selected
     /// namespaces, and what the cluster has.
     pub tip: String,
 }
 
-/// The count for a list of `total` rows, `scoped` of them in the selected `namespaces` (empty:
-/// all), and `shown` of those passing the text filter.
-pub fn row_count(shown: usize, scoped: usize, total: usize, namespaces: &[String]) -> RowCount {
-    let text = if shown == scoped {
-        scoped.to_string()
+pub fn count_text(shown: usize, total: usize, filtered: bool) -> String {
+    if filtered || shown != total {
+        format!("{shown} of {total}")
     } else {
-        format!("{shown} of {scoped}")
+        total.to_string()
+    }
+}
+
+/// Text searches count within the chosen namespaces. A namespace selection alone
+/// shows how many of the cluster's rows it includes.
+pub fn row_count(
+    shown: usize,
+    scoped: usize,
+    total: usize,
+    namespaces: &[String],
+    filtering_rows: bool,
+) -> RowCount {
+    let text = if filtering_rows || shown != scoped {
+        count_text(shown, scoped, true)
+    } else {
+        count_text(shown, total, !namespaces.is_empty())
     };
     let mut tip = Vec::new();
     if shown != scoped {
@@ -1360,15 +1373,6 @@ pub mod combined {
         } else {
             EmptyState::NoRows
         })
-    }
-
-    /// The toolbar's count: "7", or "2 of 7" when filters hide some.
-    pub fn count_text(matched: usize, total: usize) -> String {
-        if matched == total {
-            total.to_string()
-        } else {
-            format!("{matched} of {total}")
-        }
     }
 }
 
@@ -2387,7 +2391,7 @@ mod tests {
         let two = ["demo".to_owned(), "kube-system".to_owned()];
         // All namespaces, no text filter.
         assert_eq!(
-            row_count(17, 17, 17, &none),
+            row_count(17, 17, 17, &none, false),
             RowCount {
                 text: "17".into(),
                 tip: "17 in the cluster".into()
@@ -2395,26 +2399,28 @@ mod tests {
         );
         // One namespace selected: 7 of the cluster's 17 are in it.
         assert_eq!(
-            row_count(7, 7, 17, &demo),
+            row_count(7, 7, 17, &demo, false),
             RowCount {
-                text: "7".into(),
+                text: "7 of 17".into(),
                 tip: "7 in demo\n17 in all namespaces".into()
             }
         );
         // And a text filter: counted against the namespace, not the cluster (was "2 of 17").
         assert_eq!(
-            row_count(2, 7, 17, &demo),
+            row_count(2, 7, 17, &demo, true),
             RowCount {
                 text: "2 of 7".into(),
                 tip: "2 match the filter\n7 in demo\n17 in all namespaces".into()
             }
         );
         assert_eq!(
-            row_count(3, 9, 17, &two).tip,
+            row_count(3, 9, 17, &two, true).tip,
             "3 match the filter\n9 in 2 namespaces\n17 in all namespaces"
         );
+        assert_eq!(row_count(17, 17, 17, &none, true).text, "17 of 17");
+        assert_eq!(row_count(7, 7, 17, &demo, true).text, "7 of 7");
         // A text filter on all namespaces.
-        assert_eq!(row_count(2, 17, 17, &none).text, "2 of 17");
+        assert_eq!(row_count(2, 17, 17, &none, true).text, "2 of 17");
     }
 
     // covers UP-21

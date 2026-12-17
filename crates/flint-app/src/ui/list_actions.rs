@@ -6,9 +6,9 @@ use flint_core::Column;
 use gpui_kit::*;
 
 use super::super::registry::{
-    ActionError, Bind, CloseDetail, FocusFilter, FocusRows, OnView, OpenSelectedRow, SelectFirst,
-    SelectFromFilter, SelectLast, SelectNext, SelectPrev, SelectRow, ShowRowMenu, SortBy,
-    SortByAscending, SortByDescending, ToggleOldRevisions, ToggleProblemsOnly, ToggleWide,
+    ActionError, Bind, CloseDetail, EscapeFilter, FocusFilter, FocusRows, OnView, OpenSelectedRow,
+    SelectFirst, SelectFromFilter, SelectLast, SelectNext, SelectPrev, SelectRow, ShowRowMenu,
+    SortBy, SortByAscending, SortByDescending, ToggleOldRevisions, ToggleProblemsOnly, ToggleWide,
 };
 use super::{ResourceList, find_row, list_model};
 
@@ -28,6 +28,7 @@ impl ResourceList {
             .bind::<ToggleOldRevisions>(Self::toggle_old_revisions)
             .bind::<ToggleProblemsOnly>(Self::toggle_problems)
             .bind::<FocusFilter>(Self::focus_filter)
+            .bind::<EscapeFilter>(Self::escape_filter)
             .bind::<FocusRows>(Self::focus_rows)
             .bind::<SelectFromFilter>(Self::select_from_filter)
             .bind::<OpenSelectedRow>(Self::open_selected_row)
@@ -237,6 +238,12 @@ impl ResourceList {
         self.select_first_in = None;
         let focus = self.filter.focus_handle(cx);
         window.focus(&focus, cx);
+    }
+
+    fn escape_filter(&mut self, _: &EscapeFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_first_in = None;
+        super::escape_filter(&self.filter, &self.focus, window, cx);
+        cx.notify();
     }
 
     /// Back to the rows from the filter; the filter keeps its text.

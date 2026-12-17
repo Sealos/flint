@@ -73,8 +73,39 @@ const NUMERIC_CHAR_WIDTH: f32 = 7.0;
 
 /// Short filter placeholder that fits at the default toolbar width; the full hint lives in its
 /// tooltip.
-const FILTER_PLACEHOLDER: &str = "Filter by name, label…";
+const FILTER_PLACEHOLDER: &str = "(/) Filter by name, label…";
 const FILTER_TOOLTIP: &str = "Filter by name, label, managed";
+
+fn namespace_button(namespaces: &[String]) -> impl IntoElement {
+    // Sits after the filter in its box and is clipped first when the box is narrow, so a narrow
+    // list beside an open detail still shows its filter.
+    div().flex_shrink(10.).min_w_0().overflow_hidden().child(
+        Button::new("list-namespace-filter")
+            .xsmall()
+            .outline()
+            .label("Namespaces")
+            .selected(!namespaces.is_empty())
+            .tooltip(format!(
+                "Filter by namespace · {}",
+                super::workspace::namespace_summary(namespaces)
+            ))
+            .on_click(registry::on_click(registry::OpenNamespaceFilter)),
+    )
+}
+
+fn escape_filter(
+    filter: &Entity<InputState>,
+    rows: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if filter.read(cx).value().is_empty() {
+        window.focus(rows, cx);
+    } else {
+        // Emit the same Change event as typing so the list recomputes through its subscription.
+        filter.update(cx, |input, cx| input.replace_all("", window, cx));
+    }
+}
 
 /// The object a list has selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2014,7 +2045,7 @@ impl ResourceList {
                 // Shrinks with the pane, down to a usable minimum.
                 div()
                     .id("list-filter-box")
-                    .w(px(240.))
+                    .w(px(if self.namespaced { 340. } else { 240. }))
                     .min_w(px(72.))
                     // Far more willing to shrink than the title, so it reaches its minimum first.
                     .flex_shrink(1000.)
@@ -2022,11 +2053,20 @@ impl ResourceList {
                     .tooltip(list_tooltip(SharedString::new_static(FILTER_TOOLTIP)))
                     .test_support()
                     .child(
-                        Input::new(&self.filter)
-                            .id("list-filter")
-                            .small()
-                            .cleanable(true)
-                            .prefix(Icon::new(IconName::Search).small()),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div().flex_1().min_w(px(72.)).child(
+                                    Input::new(&self.filter)
+                                        .id("list-filter")
+                                        .small()
+                                        .cleanable(true)
+                                        .prefix(Icon::new(IconName::Search).small()),
+                                ),
+                            )
+                            .when(self.namespaced, |el| {
+                                el.child(namespace_button(&self.query.namespaces))
+                            }),
                     ),
             )
     }
@@ -2044,6 +2084,7 @@ impl ResourceList {
             self.scoped - self.old_revisions.hidden_in_scope,
             self.shown.rows.len() - self.old_revisions.hidden_total,
             namespaces,
+            !self.rows_text.trim().is_empty() || self.problems.is_on(),
         )
     }
 

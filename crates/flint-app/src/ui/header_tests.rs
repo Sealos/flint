@@ -59,6 +59,12 @@ async fn the_namespace_filter_narrows_the_list_and_is_remembered(cx: &mut TestAp
     )
     .unwrap();
     wait_for_rows(cx, &t, 2).await;
+    assert_eq!(
+        t.list(cx)
+            .unwrap()
+            .read_with(cx, |list, _| list.row_count().text),
+        "2 of 4"
+    );
     t.wait_for_label(cx, "namespace-filter-button", "demo")
         .await;
     t.dispatch(
@@ -74,7 +80,7 @@ async fn the_namespace_filter_narrows_the_list_and_is_remembered(cx: &mut TestAp
 
     // The popover: "All namespaces" is a checkbox, a name typed in its field is added with
     // Enter, and each filtered namespace has a checkbox.
-    t.click(cx, "namespace-filter-button");
+    t.click(cx, "list-namespace-filter");
     t.wait_for_element(cx, "ns-all").await;
     t.click(cx, "ns-all");
     wait_for_rows(cx, &t, 4).await;
@@ -144,6 +150,7 @@ async fn cluster_scoped_kinds_have_no_namespace_filter(cx: &mut TestAppContext) 
     )
     .await;
     let ns = t.find(cx, "namespace-filter-button").unwrap();
+    assert!(t.find(cx, "list-namespace-filter").is_none());
     assert_eq!(ns.disabled(), Some(true));
     assert_eq!(ns.bounds().origin.x, ns_x, "the filter does not move");
     t.open_kind(cx, "pods", pods(ROWS)).await;

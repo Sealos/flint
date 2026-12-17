@@ -239,7 +239,7 @@ async fn the_set_has_a_namespace_filter_of_its_own(cx: &mut TestAppContext) {
     let offered = t.workspace.read_with(cx, |ws, _| ws.namespace_names());
     assert_eq!(offered, ["default", "demo"]);
 
-    t.click(cx, "namespace-filter-button");
+    t.click(cx, "list-namespace-filter");
     t.wait_for_element(cx, "ns-demo").await;
     t.click(cx, "ns-demo");
     cx.run_until_parked();
@@ -279,6 +279,7 @@ async fn the_set_filter_is_off_where_nothing_shown_has_namespaces(cx: &mut TestA
     cx.run_until_parked();
     assert!(!shown(cx));
     let button = t.find(cx, "namespace-filter-button").unwrap();
+    assert!(t.find(cx, "list-namespace-filter").is_none());
     assert_eq!(button.disabled(), Some(true));
 
     t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
