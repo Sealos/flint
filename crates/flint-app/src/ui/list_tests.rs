@@ -2271,7 +2271,7 @@ fn usage_headers_keep_the_description_and_show_the_metric_specific_threshold() {
     ] {
         let mut metric = column(name, role, ColumnType::Number, 0);
         metric.description = "Current usage".into();
-        let tip = super::header_tooltip(&metric, &usage, &KindId::pods());
+        let tip = super::header_tooltip(&metric, &usage, &KindId::pods(), None);
         assert_eq!(
             tip,
             format!(
@@ -2279,7 +2279,7 @@ fn usage_headers_keep_the_description_and_show_the_metric_specific_threshold() {
                 super::list_usage_bar::legend(threshold, false)
             )
         );
-        let node_tip = super::header_tooltip(&metric, &usage, &KindId::new("", "nodes"));
+        let node_tip = super::header_tooltip(&metric, &usage, &KindId::new("", "nodes"), None);
         assert!(
             node_tip.contains(&super::list_usage_bar::legend(threshold, true)),
             "{node_tip}"
@@ -2659,5 +2659,143 @@ async fn the_filter_placeholder_fits_and_its_tooltip_holds_the_full_hint(cx: &mu
     assert!(
         tips.iter().any(|tip| tip == super::FILTER_TOOLTIP),
         "expected full filter hint in tooltip, got {tips:?}"
+    );
+}
+
+// covers #1210: Status header tooltip explains the health-based sort order and tie-breaker,
+// updating its heading for the active sort direction; other columns are unaffected.
+#[test]
+fn status_header_tooltip_explains_order_and_direction() {
+    let usage = super::ListUsage::default();
+    let kind = KindId::pods();
+    let mut status = column("Status", ColumnRole::Value, ColumnType::String, 0);
+    assert_eq!(
+        super::header_tooltip(&status, &usage, &kind, None),
+        format!("Status\n{}", super::STATUS_SORT_ORDER),
+    );
+    assert_eq!(
+        super::header_tooltip(&status, &usage, &kind, Some(false)),
+        format!("Status: problems first\n{}", super::STATUS_SORT_ORDER),
+    );
+    assert_eq!(
+        super::header_tooltip(&status, &usage, &kind, Some(true)),
+        format!("Status: problems last\n{}", super::STATUS_SORT_ORDER),
+    );
+
+    status.description = "The aggregate status of the pod".into();
+    assert_eq!(
+        super::header_tooltip(&status, &usage, &kind, Some(false)),
+        format!(
+            "Status: problems first\nThe aggregate status of the pod\n{}",
+            super::STATUS_SORT_ORDER
+        ),
+    );
+
+    let name = column("Name", ColumnRole::Name, ColumnType::String, 0);
+    assert_eq!(
+        super::header_tooltip(&name, &usage, &kind, Some(false)),
+        "Name"
+    );
+
+    let problems = column(
+        "Problems",
+        ColumnRole::NamespaceProblems,
+        ColumnType::Integer,
+        0,
+    );
+    assert_eq!(
+        super::header_tooltip(&problems, &usage, &kind, Some(false)),
+        "Problems"
+    );
+}
+
+// covers #1210: hovering the Status header explains problems-first sorting and reflects clicks
+// cycling ascending then descending; non-Status headers get no such line.
+#[gpui_kit::test]
+async fn hovering_the_status_header_explains_its_sort_order(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open_sized(cx, core, "Pods", 900.);
+    list.update(cx, |list, cx| {
+        list.set_snapshot(pod_like("pods", "api", "Running"), cx);
+    });
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("sort-Status").is_some()
+    })
+    .await;
+
+    let clear_hover = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.simulate_mouse_move(Point::new(px(5000.), px(5000.)), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    };
+
+    let name_tips = hover_tooltip(cx, window, |window| {
+        window.find("sort-Name").bounds().center()
+    });
+    assert!(
+        name_tips.iter().any(|tip| tip == "Name"),
+        "expected plain Name tooltip, got {name_tips:?}"
+    );
+    assert!(
+        name_tips
+            .iter()
+            .all(|tip| !tip.contains(super::STATUS_SORT_ORDER)),
+        "Name tooltip should not mention Status sort order: {name_tips:?}"
+    );
+
+    let unsorted_tips = hover_tooltip(cx, window, |window| {
+        window.find("sort-Status").bounds().center()
+    });
+    assert!(
+        unsorted_tips
+            .iter()
+            .any(|tip| tip == &format!("Status\n{}", super::STATUS_SORT_ORDER)),
+        "expected Status sort-order tooltip when unsorted, got {unsorted_tips:?}"
+    );
+
+    // First click sorts Status ascending (problems first).
+    cx.update_window(window, |_, window, cx| window.click("sort-Status", cx))
+        .unwrap();
+    cx.wait_for(window, WAIT, |_, cx| {
+        list.read(cx)
+            .view_state()
+            .sort
+            .is_some_and(|s| s.column == "Status" && !s.descending)
+    })
+    .await;
+    clear_hover(cx);
+    let asc_tips = hover_tooltip(cx, window, |window| {
+        window.find("sort-Status").bounds().center()
+    });
+    assert!(
+        asc_tips
+            .iter()
+            .any(|tip| tip == &format!("Status: problems first\n{}", super::STATUS_SORT_ORDER)),
+        "expected problems-first Status tooltip when sorted ascending, got {asc_tips:?}"
+    );
+
+    // Second click sorts Status descending (problems last).
+    cx.update_window(window, |_, window, cx| window.click("sort-Status", cx))
+        .unwrap();
+    cx.wait_for(window, WAIT, |_, cx| {
+        list.read(cx)
+            .view_state()
+            .sort
+            .is_some_and(|s| s.column == "Status" && s.descending)
+    })
+    .await;
+    clear_hover(cx);
+    let desc_tips = hover_tooltip(cx, window, |window| {
+        window.find("sort-Status").bounds().center()
+    });
+    assert!(
+        desc_tips
+            .iter()
+            .any(|tip| tip == &format!("Status: problems last\n{}", super::STATUS_SORT_ORDER)),
+        "expected healthy-first Status tooltip when sorted descending, got {desc_tips:?}"
     );
 }
