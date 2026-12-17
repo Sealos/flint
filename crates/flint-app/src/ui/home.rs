@@ -540,8 +540,8 @@ pub(super) struct HomeRow {
     pub label: String,
     pub tag: Option<ClusterTag>,
     pub keep: KeepButton,
-    /// Its state: "not watched", or "paused · this session" while the session turned it off.
-    pub state: String,
+    /// Omitted when the NOT WATCHED heading already says it.
+    pub state: Option<&'static str>,
     /// What a restart goes back to while a choice for the session is set.
     pub state_tip: Option<&'static str>,
 }
@@ -879,17 +879,35 @@ fn render_watched(
         .test_support()
 }
 
+pub(super) fn row_state(coverage: &Coverage) -> Option<&'static str> {
+    match coverage {
+        Coverage::NotWatched | Coverage::Idle => None,
+        _ => Some(coverage.word()),
+    }
+}
+
+fn order_label(worst_first: bool) -> &'static str {
+    if worst_first {
+        "Card order: worst first. Activate for sidebar order."
+    } else {
+        "Card order: sidebar order. Activate for worst first."
+    }
+}
+
 fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
     let cluster = &row.cluster;
+    let label = match row.state {
+        Some(state) => format!("{}: {state}", row.label),
+        None => row.label.clone(),
+    };
     h_flex()
         .id(SharedString::from(format!("home-row-{cluster}")))
-        .aria_label(format!("{}: {}", row.label, row.state))
+        .aria_label(label)
         .w_full()
         .gap_2()
         .px_2()
         .py_1()
         .rounded_sm()
-        .hover(|el| el.bg(theme.table_hover))
         .child(
             h_flex()
                 .flex_1()
@@ -899,17 +917,19 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
                 .when_some(row.tag, |el, tag| el.child(tag_dot(cluster, tag, theme)))
                 .child(div().truncate().child(row.label.clone())),
         )
-        .child(
-            div()
-                .id(SharedString::from(format!("home-row-state-{cluster}")))
-                .flex_none()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(row.state.clone())
-                .when_some(row.state_tip, |el, tip| {
-                    el.tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                }),
-        )
+        .when_some(row.state, |el, state| {
+            el.child(
+                div()
+                    .id(SharedString::from(format!("home-row-state-{cluster}")))
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(state)
+                    .when_some(row.state_tip, |el, tip| {
+                        el.tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    }),
+            )
+        })
         .child(open_button(
             format!("home-open-{cluster}"),
             cluster,
@@ -1136,6 +1156,7 @@ pub(super) fn render(
                                     } else {
                                         "Sidebar order"
                                     })
+                                    .accessibility_label(order_label(view.worst_first))
                                     .tooltip(if view.worst_first {
                                         "Cards with the worst problems come first. Click for the \
                                      sidebar's order."
@@ -1239,7 +1260,7 @@ mod tests {
     use super::{
         CardRoute, CardSignIn, Coverage, FleetCoverage, HomeCard, HomeRead, ROUTE_CHANGED,
         STALE_AFTER_SECS, WatchedCard, age_text, blocked_text, build, card_sign_in, keep_button,
-        order_worst_first, plan, state_word, unreachable_text,
+        order_label, order_worst_first, plan, row_state, state_word, unreachable_text,
     };
     use flint_core::cluster_status::FeedSource;
 
@@ -1289,7 +1310,33 @@ mod tests {
     }
 
     #[test]
+    fn a_row_omits_the_state_already_in_the_heading() {
+        assert_eq!(row_state(&Coverage::NotWatched), None);
+        assert_eq!(row_state(&Coverage::Idle), None);
+    }
+
+    #[test]
     fn a_row_turned_off_for_the_session_says_off() {
+        assert_eq!(
+            row_state(&Coverage::OffThisSession),
+            Some("off · this session")
+        );
+    }
+
+    #[test]
+    fn the_order_label_names_the_current_and_next_order() {
+        assert_eq!(
+            order_label(true),
+            "Card order: worst first. Activate for sidebar order."
+        );
+        assert_eq!(
+            order_label(false),
+            "Card order: sidebar order. Activate for worst first."
+        );
+    }
+
+    #[test]
+    fn cards_keep_the_full_state_word() {
         assert_eq!(state_word(&Coverage::NotWatched, None), "not watched");
         assert_eq!(
             state_word(&Coverage::OffThisSession, Some(false)),

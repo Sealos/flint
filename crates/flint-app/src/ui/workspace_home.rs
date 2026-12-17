@@ -592,7 +592,7 @@ impl Workspace {
                     let coverage = self
                         .cluster_summary(&cluster, cx)
                         .map_or(Coverage::NotWatched, |summary| model.coverage(summary));
-                    let state = home::state_word(&coverage, None);
+                    let state = home::row_state(&coverage);
                     let state_tip = view.and_then(keep_watching::session_tip);
                     HomeRow {
                         label: names.of(&cluster),
