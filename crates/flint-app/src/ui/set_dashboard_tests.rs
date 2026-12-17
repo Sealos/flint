@@ -479,6 +479,79 @@ fn home_card_note_tooltip_wraps_at_a_capped_width() {
     assert_eq!(style.text.white_space, Some(WhiteSpace::Normal));
 }
 
+#[test]
+fn sparkline_color_uses_primary_when_healthy_and_level_color_otherwise() {
+    use super::super::cluster_card::{level_color, sparkline_color};
+
+    let theme = gpui_kit::component::Theme::default();
+    assert_eq!(
+        sparkline_color(ThresholdLevel::Healthy, &theme),
+        theme.primary
+    );
+    assert_eq!(
+        sparkline_color(ThresholdLevel::Warning, &theme),
+        level_color(ThresholdLevel::Warning, &theme)
+    );
+    assert_eq!(
+        sparkline_color(ThresholdLevel::Warning, &theme),
+        theme.warning
+    );
+    assert_eq!(
+        sparkline_color(ThresholdLevel::Unknown, &theme),
+        level_color(ThresholdLevel::Unknown, &theme)
+    );
+}
+
+#[test]
+fn card_sparkline_uses_one_hour_window_span_label_and_threshold() {
+    use super::super::cluster_card::{CARD_HISTORY_RANGE, metric_span_label};
+    use flint_core::metrics_trend::STEPS_PER_HOUR;
+    use flint_core::telemetry::{Allocatable, ClusterCapacity, NodeCapacity};
+
+    let now = Timestamp::from_second(1_800_000_000).unwrap();
+    let mut member = member_with_metrics(
+        "a",
+        MetricsCheck::Current { nodes: 1 },
+        Some((now, 900, 64)),
+    );
+    let telemetry = member.telemetry.as_mut().unwrap();
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    snapshot.capacity = Some(ClusterCapacity {
+        nodes: Arc::from([NodeCapacity {
+            name: "node".into(),
+            allocatable: Allocatable {
+                cpu: Some(Cpu::from_nanos(1_000_000_000)),
+                memory: Some(Memory::from_bytes(1024 * 1024 * 1024)),
+                pods: Some(110),
+            },
+            requests: Default::default(),
+            limits: Default::default(),
+            pods: Some(0),
+        }]),
+    });
+    let card = card(member, now);
+    let cpu = card.cpu.unwrap();
+    let memory = card.memory.unwrap();
+
+    // Retained series spans 6 h, while the card draws the last 1 h with its threshold guide.
+    assert!(cpu.shape.values().len() > STEPS_PER_HOUR);
+    let cpu_shape = cpu.history(CARD_HISTORY_RANGE);
+    assert_eq!(cpu_shape.values().len(), STEPS_PER_HOUR);
+    assert!(cpu_shape.plot(1).threshold.is_some());
+    assert_eq!(cpu.level, ThresholdLevel::Warning);
+    assert_eq!(metric_span_label(&cpu, CARD_HISTORY_RANGE), "last 1 h");
+
+    let mem_shape = memory.history(CARD_HISTORY_RANGE);
+    assert_eq!(mem_shape.values().len(), STEPS_PER_HOUR);
+    assert!(mem_shape.plot(1).threshold.is_some());
+    assert_eq!(memory.level, ThresholdLevel::Healthy);
+    assert_eq!(metric_span_label(&memory, CARD_HISTORY_RANGE), "last 1 h");
+
+    let mut short = cpu;
+    short.kept_steps = STEPS_PER_HOUR / 2;
+    assert_eq!(metric_span_label(&short, CARD_HISTORY_RANGE), "last 30 min");
+}
+
 // View tests.
 
 #[gpui_kit::test]
@@ -514,11 +587,17 @@ async fn draws_metrics_and_an_unavailable_reason_on_their_own_cards(cx: &mut Tes
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         for (id, label) in [
-            ("set-card-cpu-a", "CPU: 250m"),
-            ("set-card-memory-a", "Memory: 64 MiB"),
+            ("set-card-cpu-a", "CPU: 250m, last 1 h"),
+            ("set-card-memory-a", "Memory: 64 MiB, last 1 h"),
             ("set-card-note-b", "No metrics-server installed."),
         ] {
             assert_eq!(window.try_find(id).unwrap().label(), Some(label));
+        }
+        for id in ["set-card-cpu-a", "set-card-memory-a"] {
+            assert_eq!(
+                window.within(id).find("history-window").label(),
+                Some("last 1 h")
+            );
         }
     })
     .unwrap();

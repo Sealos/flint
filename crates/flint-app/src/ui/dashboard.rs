@@ -221,7 +221,7 @@ impl HistoryRange {
         Self::OneDay,
     ];
 
-    fn steps(self) -> usize {
+    pub(in crate::ui) fn steps(self) -> usize {
         match self {
             Self::FifteenMinutes => STEPS_PER_HOUR / 4,
             Self::OneHour => STEPS_PER_HOUR,
@@ -499,7 +499,7 @@ impl MetricTile {
         )
     }
 
-    fn history(&self, range: HistoryRange) -> SparklineShape {
+    pub(in crate::ui) fn history(&self, range: HistoryRange) -> SparklineShape {
         self.shape
             .tail(range.steps().min(self.kept_steps))
             .with_threshold(self.threshold)
@@ -507,7 +507,7 @@ impl MetricTile {
 }
 
 /// Duration covered by a number of poll slots. Keep sub-minute collections readable.
-fn history_span(steps: usize) -> String {
+pub(in crate::ui) fn history_span(steps: usize) -> String {
     if steps == 0 {
         return "0 min".into();
     }
