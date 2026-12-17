@@ -43,8 +43,8 @@ use super::super::list_model::combined::{
 use super::super::list_model::{self, CELL_PADDING, CHAR_WIDTH, ColumnWidths, OldRevisionColumns};
 use super::super::list_usage;
 use super::super::registry::{
-    self, CancelSignIn, CloseDetail, FocusFilter, FocusRows, OpenSelectedRow, SelectFirst,
-    SelectFromFilter, SelectLast, SelectNext, SelectPrev, ShowRowMenu,
+    self, CancelSignIn, CloseDetail, EscapeFilter, FocusFilter, FocusRows, OpenSelectedRow,
+    SelectFirst, SelectFromFilter, SelectLast, SelectNext, SelectPrev, ShowRowMenu,
 };
 use super::super::row_menu::{self, RowMenu, RowMenuHost, RowMenus};
 use super::super::set_members;
@@ -55,6 +55,8 @@ use super::{
     ready_dot, ready_room, ready_tooltip, row_menu_anchor, sign_in_chip, state_chip,
     tabular_figures, unlisted_text,
 };
+
+const FILTER_PLACEHOLDER: &str = "(/) Filter by name, cluster…";
 
 /// Selects a row by its cluster and uid, as clicking it does.
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, Action)]
@@ -240,8 +242,7 @@ impl CombinedResourceList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name, cluster…"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(FILTER_PLACEHOLDER));
         let on_filter = cx.subscribe_in(&filter, window, |this, input, event, _, cx| {
             if let InputEvent::Change = event {
                 this.suspended_text = None;
@@ -1096,6 +1097,12 @@ impl CombinedResourceList {
         window.focus(&focus, cx);
     }
 
+    fn escape_filter(&mut self, _: &EscapeFilter, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_first_in = None;
+        super::escape_filter(&self.filter, &self.focus, window, cx);
+        cx.notify();
+    }
+
     /// Back to the rows from the filter; the filter keeps its text.
     fn on_focus_rows(&mut self, _: &FocusRows, window: &mut Window, cx: &mut Context<Self>) {
         self.select_first_in = None;
@@ -1588,6 +1595,14 @@ impl CombinedResourceList {
         header.child(div().flex_1())
     }
 
+    fn namespaced(&self) -> bool {
+        self.shown
+            .list
+            .members()
+            .iter()
+            .any(|member| member.snapshot().namespaced)
+    }
+
     fn render_toolbar(&self, theme: &Theme) -> impl IntoElement {
         let wide = list_model::has_wide_columns(&self.shown.columns);
         h_flex()
@@ -1656,6 +1671,9 @@ impl CombinedResourceList {
                             ToggleCombinedWide,
                         )),
                 )
+            })
+            .when(self.namespaced(), |el| {
+                el.child(super::namespace_button(self.namespaces()))
             })
             .child(
                 div()
@@ -1870,7 +1888,11 @@ impl CombinedResourceList {
         } else {
             total
         };
-        model::count_text(matched, total)
+        let filtered = !self.query.text.trim().is_empty()
+            || (self.namespaced() && !self.namespaces().is_empty())
+            || !self.query.clusters.is_empty()
+            || self.problems.is_on();
+        list_model::count_text(matched, total, filtered)
     }
 
     /// What replaces the rows, if anything. Loading until the first view lands, since the
@@ -2184,6 +2206,7 @@ impl Render for CombinedResourceList {
             .on_action(cx.listener(Self::on_last))
             .on_action(cx.listener(Self::on_close))
             .on_action(cx.listener(Self::on_focus_filter))
+            .on_action(cx.listener(Self::escape_filter))
             .on_action(cx.listener(Self::on_focus_rows))
             .on_action(cx.listener(Self::on_select_from_filter))
             .on_action(cx.listener(Self::on_select_row))

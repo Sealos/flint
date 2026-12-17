@@ -289,7 +289,7 @@ async fn opening_an_old_revision_by_name_reveals_only_that_row(cx: &mut TestAppC
     assert_eq!(state.filter, "active");
     assert_eq!(state.show_old_revisions, Some(false));
     assert_eq!(state.old_revisions_hidden, Some(1));
-    assert_eq!(state.count, "2");
+    assert_eq!(state.count, "2 of 2");
     assert_eq!(state.rows.len(), 2);
     assert!(
         state
@@ -304,7 +304,7 @@ async fn opening_an_old_revision_by_name_reveals_only_that_row(cx: &mut TestAppC
     })
     .await;
     let state = list.read_with(cx, |list, _| list.view_state());
-    assert_eq!(state.count, "1");
+    assert_eq!(state.count, "1 of 1");
     assert_eq!(state.old_revisions_hidden, Some(2));
     assert_eq!(changes.get(), 0);
     assert!(

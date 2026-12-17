@@ -73,8 +73,35 @@ const NUMERIC_CHAR_WIDTH: f32 = 7.0;
 
 /// Short filter placeholder that fits at the default toolbar width; the full hint lives in its
 /// tooltip.
-const FILTER_PLACEHOLDER: &str = "Filter by name, label…";
+const FILTER_PLACEHOLDER: &str = "(/) Filter by name, label…";
 const FILTER_TOOLTIP: &str = "Filter by name, label, managed";
+
+fn namespace_button(namespaces: &[String]) -> impl IntoElement {
+    Button::new("list-namespace-filter")
+        .xsmall()
+        .outline()
+        .label("Namespaces")
+        .selected(!namespaces.is_empty())
+        .tooltip(format!(
+            "Filter by namespace · {}",
+            super::workspace::namespace_summary(namespaces)
+        ))
+        .on_click(registry::on_click(registry::OpenNamespaceFilter))
+}
+
+fn escape_filter(
+    filter: &Entity<InputState>,
+    rows: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if filter.read(cx).value().is_empty() {
+        window.focus(rows, cx);
+    } else {
+        // Emit the same Change event as typing so the list recomputes through its subscription.
+        filter.update(cx, |input, cx| input.replace_all("", window, cx));
+    }
+}
 
 /// The object a list has selected.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2010,6 +2037,9 @@ impl ResourceList {
                         .on_click(registry::on_click(ToggleWide)),
                 )
             })
+            .when(self.namespaced, |el| {
+                el.child(namespace_button(&self.query.namespaces))
+            })
             .child(
                 // Shrinks with the pane, down to a usable minimum.
                 div()
@@ -2044,6 +2074,7 @@ impl ResourceList {
             self.scoped - self.old_revisions.hidden_in_scope,
             self.shown.rows.len() - self.old_revisions.hidden_total,
             namespaces,
+            !self.rows_text.trim().is_empty() || self.problems.is_on(),
         )
     }
 

@@ -1987,7 +1987,7 @@ async fn keys_drive_the_list_in_the_main_window(cx: &mut TestAppContext) {
 }
 
 // covers UP-21 (#406): with nothing selected, Down from the filter selects the first row left
-// by the filter and opens it. Esc and Enter only move focus back to the rows.
+// by the filter and opens it. Enter only moves focus back to the rows.
 #[gpui_kit::test]
 async fn down_from_the_filter_selects_the_first_row(cx: &mut TestAppContext) {
     use crate::ui::support_tests::open_workspace;
@@ -2010,11 +2010,9 @@ async fn down_from_the_filter_selects_the_first_row(cx: &mut TestAppContext) {
     let list = t.list(cx).unwrap();
     cx.wait_for(t.window, WAIT, move |_, cx| list.read(cx).shown().1 == 2)
         .await;
-    for key in ["escape", "enter"] {
-        t.press(cx, key);
-        assert_eq!(t.selected(cx), None, "{key} selects nothing");
-        t.press_key_of(cx, "resource_list::FocusFilter");
-    }
+    t.press(cx, "enter");
+    assert_eq!(t.selected(cx), None, "Enter selects nothing");
+    t.press_key_of(cx, "resource_list::FocusFilter");
 
     t.press(cx, "down");
     assert_eq!(t.selected(cx).as_deref(), Some("web-a"));
@@ -2644,6 +2642,13 @@ async fn the_filter_placeholder_fits_and_its_tooltip_holds_the_full_hint(cx: &mu
         window.try_find("list-filter-box").is_some()
     })
     .await;
+    assert!(list.read_with(cx, |list, cx| {
+        list.filter
+            .read(cx)
+            .presentation()
+            .placeholder()
+            .contains('/')
+    }));
     assert!(
         super::FILTER_PLACEHOLDER.len() < super::FILTER_TOOLTIP.len(),
         "placeholder should be shorter than the full tooltip"

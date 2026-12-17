@@ -230,7 +230,9 @@ actions!(
         ToggleProblemsOnly,
         /// Move focus to the list's text filter.
         FocusFilter,
-        /// Move focus from the list's text filter back to its rows (Esc or Enter there).
+        /// Clear the list filter, or return to the rows if already empty.
+        EscapeFilter,
+        /// Move focus from the list's text filter back to its rows.
         FocusRows,
         /// Down in the list's text filter: back to the rows, selecting the first if none is.
         SelectFromFilter,
@@ -2102,6 +2104,9 @@ pub fn init(cx: &mut App) {
         NoAction,
         Some(super::settings_view::SIGN_IN_SWITCH_KEYS),
     ));
+    // The shortcut shown in both list headers works from the rows in either keymap.
+    // Keep the workspace-wide Find shortcut and the terminal keymap's wider alias.
+    bindings.push(KeyBinding::new("/", FocusFilter, Some(LIST_ALONE)));
     // The optional terminal-style keys come last, so they are the latest bindings of their actions.
     super::keymap::bind(&mut bindings, cx);
     super::confirm::init(cx);
@@ -3995,12 +4000,19 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<FocusFilter>("Focus Filter", "Move focus to the list's text filter.")
             .of(C::List, S::List)
             .keys(&["secondary-f"], Some(WORKSPACE)),
+        Spec::unit::<EscapeFilter>(
+            "Clear List Filter",
+            "Clear the list's text filter, or return to the rows if it is empty.",
+        )
+        .of(C::List, S::List)
+        .keys(&["escape"], Some(LIST_FILTER))
+        .hidden(),
         Spec::unit::<FocusRows>(
             "Focus Rows",
             "Move focus from the filter back to the rows, keeping the filter text.",
         )
         .of(C::List, S::List)
-        .keys(&["escape", "enter"], Some(LIST_FILTER))
+        .keys(&["enter"], Some(LIST_FILTER))
         .hidden(),
         Spec::unit::<SelectFromFilter>(
             "Select From Filter",
@@ -5351,7 +5363,7 @@ pub mod tests {
         // The palette's search field gives its arrows, Enter and Esc to the palette.
         assert!(plain_key_allowed("enter", Some(super::PALETTE_INPUT)));
         assert!(!plain_key_allowed("enter", Some(super::PALETTE)));
-        // The list's filter hands Esc, Enter and Down back to the rows, and keeps the rest.
+        // The list's filter handles Esc, Enter and Down, and keeps the rest.
         assert!(plain_key_allowed("down", Some(super::LIST_FILTER)));
         assert!(!plain_key_allowed("t", Some(super::LIST_FILTER)));
     }

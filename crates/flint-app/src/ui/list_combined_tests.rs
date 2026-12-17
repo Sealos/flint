@@ -837,9 +837,14 @@ async fn a_selected_revision_that_becomes_old_stays_listed(cx: &mut TestAppConte
 #[gpui_kit::test]
 async fn a_namespace_filter_with_no_rows_says_so(cx: &mut TestAppContext) {
     let (_window, list) = open(cx, fixture());
+    list.update(cx, |list, cx| {
+        list.set_namespaces(vec!["default".into()], cx)
+    });
+    assert_eq!(state(cx, &list).count, "4 of 4");
     list.update(cx, |list, cx| list.set_namespaces(vec!["other".into()], cx));
     let shown = state(cx, &list);
     assert_eq!(shown.shown, 0);
+    assert_eq!(shown.count, "0 of 4");
     assert_eq!(shown.placeholder, Some("no_match"));
 }
 
@@ -1090,6 +1095,13 @@ async fn the_filter_keys_move_between_filter_and_rows(cx: &mut TestAppContext) {
     assert!(!in_filter(cx));
     assert!(list.read_with(cx, |list, _| list.selected().is_some()));
 
+    assert!(list.read_with(cx, |list, cx| {
+        list.filter
+            .read(cx)
+            .presentation()
+            .placeholder()
+            .contains('/')
+    }));
     // The registry's keys reach them from inside the filter's input.
     let press = |cx: &mut TestAppContext, key: &'static str| {
         cx.update_window(window, |_, window, cx| {
@@ -1099,6 +1111,19 @@ async fn the_filter_keys_move_between_filter_and_rows(cx: &mut TestAppContext) {
         .unwrap();
         cx.run_until_parked();
     };
+    press(cx, "/");
+    assert!(in_filter(cx));
+    cx.update_window(window, |_, window, cx| window.input("web", cx))
+        .unwrap();
+    assert_eq!(state(cx, &list).count, "1 of 4");
+    press(cx, "enter");
+    assert_eq!(state(cx, &list).filter, "web");
+    dispatch(cx, Box::new(FocusFilter));
+    press(cx, "escape");
+    assert!(in_filter(cx));
+    let cleared = state(cx, &list);
+    assert!(cleared.filter.is_empty());
+    assert_eq!(cleared.count, "4");
     for key in ["escape", "enter", "down"] {
         dispatch(cx, Box::new(FocusFilter));
         assert!(in_filter(cx));
