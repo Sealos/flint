@@ -1005,3 +1005,63 @@ fn a_start_refused_for_capacity_leaves_no_row() {
     assert!(matches!(again, Ok((id, recordings::Claim::Running)) if id == kept[0].0));
     assert_eq!(shared.running().len(), recordings::MAX_RECORDINGS);
 }
+
+// #1271: a refused start whose row the store can't end leaves it as one whose end is not
+// stored: listed as interrupted, never as recording, and ended before the next start, which is
+// never given it back.
+#[test]
+fn a_refused_start_whose_row_cannot_be_ended_is_left_unstored() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = crate::recordings::Store::open(dir.path(), Retention::default()).unwrap();
+    let shared = RecordingsShared::default();
+    let starting = |name: &str| recordings::Starting {
+        identity: ConnectionIdentity::for_tests(1),
+        recording: crate::recordings::RunningRecording {
+            target: RecordingTarget::Pod { name: name.into() },
+            ..running_of(RecordingId(0))
+        },
+        object: Default::default(),
+    };
+    let _kept: Vec<_> = (0..recordings::MAX_RECORDINGS)
+        .map(|n| {
+            shared.claim(
+                running_of(RecordingId(1000 + n as i64)),
+                &Default::default(),
+            )
+        })
+        .collect();
+    // Ending a recording fails, as when the store can't take the write.
+    let other =
+        rusqlite::Connection::open(dir.path().join(crate::recordings::DATABASE_FILE)).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER no_end BEFORE UPDATE OF ended_ms ON recordings
+             WHEN NEW.ended_ms IS NOT NULL BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+    let Ok((left, recordings::Claim::Full)) = shared.start_claim(&mut store, &starting("a"), 1)
+    else {
+        panic!("refused for capacity");
+    };
+    assert_eq!(*shared.unstored(), [left].into());
+    let listed = shared.with_servers(crate::recordings::Answer::List(store.recordings().unwrap()));
+    let crate::recordings::Answer::List(listed) = listed else {
+        panic!("a list");
+    };
+    assert!(
+        listed.iter().all(|r| r.id != left || r.abandoned),
+        "interrupted"
+    );
+
+    other.execute_batch("DROP TRIGGER no_end;").unwrap();
+    let again = shared.start_claim(&mut store, &starting("a"), 2);
+    assert!(matches!(again, Ok((id, recordings::Claim::Full)) if id != left));
+    assert!(
+        store.info(left).unwrap().ended_ms.is_some(),
+        "ended before the start"
+    );
+    assert!(shared.unstored().is_empty());
+    let ids: Vec<_> = store.recordings().unwrap().iter().map(|r| r.id).collect();
+    assert_eq!(ids, [left], "the new start left no row");
+}

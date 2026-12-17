@@ -181,7 +181,8 @@ impl RecordingsShared {
     /// Starts a recording's row in `store` ([`Self::start_row`]) and claims its place in the
     /// running map ([`Self::claim`]), both on the recorder's thread, so no other start comes
     /// between them. A start refused because as many recordings as may run are running leaves
-    /// no row: the one it opened is ended and deleted. That row is always new: every other
+    /// no row: the one it opened is ended and deleted, or, if its end can't be stored, left to
+    /// [`Self::end_unstored`]. That row is always new: every other
     /// open row of this store is running, and an unstored one was ended first.
     pub(super) fn start_claim(
         &self,
@@ -204,9 +205,18 @@ impl RecordingsShared {
         };
         let claim = self.claim(recording, &start.object);
         if matches!(claim, Claim::Full) {
-            let discarded = store.stop(id, now_ms).and_then(|()| store.delete(id));
-            if let Err(error) = discarded {
-                tracing::debug!(%error, "a recording refused for capacity kept its row");
+            // A row whose end the store did not take is left as one whose end is not stored:
+            // listed as interrupted, and ended before the next start, so none is given it back.
+            match store.stop(id, now_ms) {
+                Ok(()) => {
+                    if let Err(error) = store.delete(id) {
+                        tracing::debug!(%error, "a recording refused for capacity kept its row");
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "a recording refused for capacity was not ended");
+                    self.unstored().insert(id);
+                }
             }
         }
         Ok((id, claim))
