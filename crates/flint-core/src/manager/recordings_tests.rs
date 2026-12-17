@@ -966,3 +966,102 @@ fn a_start_fails_while_an_unstored_end_cannot_be_stored() {
     assert!(store.info(left).unwrap().ended_ms.is_some());
     assert!(shared.unstored().is_empty());
 }
+
+// #1271: a start refused because as many recordings as may run are running leaves no row, so
+// Recordings lists what it listed before. One that runs already still answers.
+#[test]
+fn a_start_refused_for_capacity_leaves_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = crate::recordings::Store::open(dir.path(), Retention::default()).unwrap();
+    let shared = RecordingsShared::default();
+    let starting = |name: String| recordings::Starting {
+        identity: ConnectionIdentity::for_tests(1),
+        recording: crate::recordings::RunningRecording {
+            target: RecordingTarget::Pod { name },
+            ..running_of(RecordingId(0))
+        },
+        object: Default::default(),
+    };
+    let mut kept = Vec::new();
+    for n in 0..recordings::MAX_RECORDINGS {
+        match shared.start_claim(&mut store, &starting(format!("p{n}")), 1) {
+            Ok((id, recordings::Claim::New(stopped, ended))) => kept.push((id, stopped, ended)),
+            _ => panic!("room for recording {n}"),
+        }
+    }
+    let ids = |store: &crate::recordings::Store| {
+        let listed = store.recordings().unwrap();
+        assert!(listed.iter().all(|r| r.ended_ms.is_none()), "all running");
+        listed.iter().map(|r| r.id).collect::<Vec<_>>()
+    };
+    let before = ids(&store);
+    assert_eq!(before.len(), recordings::MAX_RECORDINGS);
+
+    let ninth = shared.start_claim(&mut store, &starting("ninth".into()), 2);
+    let again = shared.start_claim(&mut store, &starting("p0".into()), 2);
+
+    assert!(matches!(ninth, Ok((_, recordings::Claim::Full))));
+    assert_eq!(ids(&store), before, "no row left by the refused start");
+    assert!(matches!(again, Ok((id, recordings::Claim::Running)) if id == kept[0].0));
+    assert_eq!(shared.running().len(), recordings::MAX_RECORDINGS);
+}
+
+// #1271: a refused start whose row the store can't end leaves it as one whose end is not
+// stored: listed as interrupted, never as recording, and ended before the next start, which is
+// never given it back.
+#[test]
+fn a_refused_start_whose_row_cannot_be_ended_is_left_unstored() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = crate::recordings::Store::open(dir.path(), Retention::default()).unwrap();
+    let shared = RecordingsShared::default();
+    let starting = |name: &str| recordings::Starting {
+        identity: ConnectionIdentity::for_tests(1),
+        recording: crate::recordings::RunningRecording {
+            target: RecordingTarget::Pod { name: name.into() },
+            ..running_of(RecordingId(0))
+        },
+        object: Default::default(),
+    };
+    let _kept: Vec<_> = (0..recordings::MAX_RECORDINGS)
+        .map(|n| {
+            shared.claim(
+                running_of(RecordingId(1000 + n as i64)),
+                &Default::default(),
+            )
+        })
+        .collect();
+    // Ending a recording fails, as when the store can't take the write.
+    let other =
+        rusqlite::Connection::open(dir.path().join(crate::recordings::DATABASE_FILE)).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER no_end BEFORE UPDATE OF ended_ms ON recordings
+             WHEN NEW.ended_ms IS NOT NULL BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+    let Ok((left, recordings::Claim::Full)) = shared.start_claim(&mut store, &starting("a"), 1)
+    else {
+        panic!("refused for capacity");
+    };
+    assert_eq!(*shared.unstored(), [left].into());
+    let listed = shared.with_servers(crate::recordings::Answer::List(store.recordings().unwrap()));
+    let crate::recordings::Answer::List(listed) = listed else {
+        panic!("a list");
+    };
+    assert!(
+        listed.iter().all(|r| r.id != left || r.abandoned),
+        "interrupted"
+    );
+
+    other.execute_batch("DROP TRIGGER no_end;").unwrap();
+    let again = shared.start_claim(&mut store, &starting("a"), 2);
+    assert!(matches!(again, Ok((id, recordings::Claim::Full)) if id != left));
+    assert!(
+        store.info(left).unwrap().ended_ms.is_some(),
+        "ended before the start"
+    );
+    assert!(shared.unstored().is_empty());
+    let ids: Vec<_> = store.recordings().unwrap().iter().map(|r| r.id).collect();
+    assert_eq!(ids, [left], "the new start left no row");
+}
