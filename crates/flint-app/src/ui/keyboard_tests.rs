@@ -1216,12 +1216,12 @@ async fn tab_reaches_sidebar_buttons_and_activate_selected_cluster_works_there(
         t.press(cx, "tab");
     }
     assert_eq!(t.find(cx, "open-settings").unwrap().focused(), Some(true));
-    let epoch_before = t.model.read_with(cx, |m, _| m.navigation_epoch);
     t.press(cx, "enter");
     assert!(t.workspace.read_with(cx, |ws, _| ws.settings_page.open));
     assert_eq!(
-        t.model.read_with(cx, |m, _| m.navigation_epoch),
-        epoch_before,
+        t.workspace
+            .read_with(cx, |ws, _| ws.shown_cluster().map(str::to_owned)),
+        None,
         "Enter on Settings did not connect to a cluster"
     );
     t.press(cx, "escape");
