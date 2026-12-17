@@ -1259,9 +1259,10 @@ impl CombinedResourceList {
     fn render_lines(
         &mut self,
         range: Range<usize>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let focused = self.focus.is_focused(window);
         let this = cx.weak_entity();
         let cx: &Context<Self> = cx;
         let theme = cx.theme();
@@ -1274,7 +1275,7 @@ impl CombinedResourceList {
                     elements.push(self.render_group(group, theme));
                 }
                 Some(CombinedLine::Row(at)) => {
-                    elements.push(self.render_row(&this, ix, at, ready_col, now, theme));
+                    elements.push(self.render_row(&this, ix, at, ready_col, now, focused, theme));
                 }
                 None => break,
             }
@@ -1327,6 +1328,7 @@ impl CombinedResourceList {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_row(
         &self,
         list_entity: &WeakEntity<Self>,
@@ -1334,6 +1336,7 @@ impl CombinedResourceList {
         at: RowRef,
         ready_col: Option<usize>,
         now: i64,
+        focused: bool,
         theme: &Theme,
     ) -> AnyElement {
         let list = &self.shown.list;
@@ -1369,11 +1372,17 @@ impl CombinedResourceList {
             .when(ix % 2 == 1, |el| el.bg(theme.table_even))
             .relative()
             .when(is_selected, |el| {
-                el.bg(theme.table_active)
-                    .child(super::super::theme::selection_edge(
-                        theme.table_active_border,
+                let style = super::super::theme::selected_row_style(theme, focused);
+                el.bg(style.fill)
+                    .hover(move |el| el.bg(style.hover_fill))
+                    .child(super::super::theme::selection_edge_with_width(
+                        style.edge_color,
                         px(0.),
+                        style.edge_width,
                     ))
+                    .when_some(style.focus_ring, |el, ring| {
+                        el.child(super::super::theme::selected_row_focus_ring(ring))
+                    })
             })
             .when(!is_selected, |el| el.hover(|el| el.bg(theme.table_hover)))
             .when(muted, |el| el.text_color(theme.muted_foreground))
