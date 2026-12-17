@@ -2418,7 +2418,7 @@ async fn in_on_view_problems_are_found_with_no_overview_open() {
     // has been Pending that long.
     let threshold = flint_core::ThresholdMetric::PendingPodSeconds.default_value();
     let server = FakeApiServer::start_with(Options {
-        now: std::time::SystemTime::now() - Duration::from_secs(u64::from(threshold) + 60),
+        now: Some(std::time::SystemTime::now() - Duration::from_secs(u64::from(threshold) + 60)),
         ..Options::default()
     })
     .await

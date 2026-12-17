@@ -97,6 +97,35 @@ async fn followed_logs_stream_appended_lines_until_the_container_stops() {
 }
 
 #[tokio::test]
+async fn slow_startup_does_not_put_followed_lines_behind_since_time() {
+    // The clock reads wall time when the server starts, not when the options were built.
+    let server = FakeApiServer::start_with(Options::default()).await.unwrap();
+    server.add_pod(FakePod::new("demo", "multi", &["app", "side"]));
+    let api = pods(&server).await;
+    let since = Timestamp::try_from(std::time::SystemTime::now()).unwrap();
+    let mut streams = Vec::new();
+    for name in ["app", "side"] {
+        let params = LogParams {
+            container: Some(name.into()),
+            since_time: Some(since),
+            ..follow()
+        };
+        streams.push((name, open(&api, "multi", &params).await.unwrap()));
+    }
+    server.wait_for_log_streams(2, WAIT).await.unwrap();
+    for (name, _) in &streams {
+        server.append_log(&ContainerLog::new("demo", "multi").container(name), name);
+    }
+    for (name, mut lines) in streams {
+        server.end_log_streams(&ContainerLog::new("demo", "multi").container(name));
+        let line = next(&mut lines).await.expect("a live line").unwrap();
+        let (stamp, text) = line.split_once(' ').unwrap();
+        assert_eq!(text, name);
+        assert!(stamp.parse::<Timestamp>().unwrap() >= since);
+    }
+}
+
+#[tokio::test]
 async fn clients_that_go_away_close_their_stream_and_drops_break_it() {
     let server = FakeApiServer::start().await.unwrap();
     let api = pods(&server).await;
