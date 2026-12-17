@@ -872,19 +872,52 @@ pub struct ProblemBadge {
     pub incomplete: bool,
 }
 
+pub(super) fn problem_count_label(count: usize) -> String {
+    let noun = if count == 1 { "problem" } else { "problems" };
+    format!("{count} {noun}")
+}
+
+/// Cluster and kind counts share a pill. Totals and unknown counts stay plain.
+pub(super) fn problem_pill(
+    id: String,
+    text: String,
+    label: String,
+    tooltip: String,
+    color: Hsla,
+) -> impl IntoElement + Styled {
+    div()
+        .id(SharedString::from(id))
+        .aria_label(label)
+        .flex_none()
+        .text_xs()
+        .font_features(super::list::tabular_figures())
+        .px_1()
+        .rounded_sm()
+        .bg(color.opacity(0.14))
+        .text_color(color)
+        .child(text)
+        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .test_support()
+}
+
 impl ProblemBadge {
     pub fn element(self, name: &str, theme: &Theme) -> impl IntoElement + Styled + use<> {
-        div()
-            .id(SharedString::from(format!("cluster-problems-{name}")))
-            .aria_label(self.label())
-            .flex_none()
-            .text_xs()
-            .px_1()
-            .rounded_sm()
-            .bg(self.color(theme).opacity(0.14))
-            .text_color(self.color(theme))
-            .child(self.text())
-            .test_support()
+        problem_pill(
+            format!("cluster-problems-{name}"),
+            self.text(),
+            self.label(),
+            self.tooltip(),
+            self.color(theme),
+        )
+    }
+
+    pub(super) fn from_counts(badge: flint_core::problem_objects::SeverityCounts) -> Option<Self> {
+        let counts = Self {
+            critical: badge.critical as usize,
+            warning: badge.warning as usize,
+            incomplete: badge.incomplete,
+        };
+        (counts.count() > 0).then_some(counts)
     }
 
     pub fn count(self) -> usize {
@@ -895,6 +928,14 @@ impl ProblemBadge {
     pub fn text(self) -> String {
         let marker = if self.incomplete { "+" } else { "" };
         format!("{}{marker}", self.count())
+    }
+
+    pub fn tooltip(self) -> String {
+        let mut tip = problem_count_label(self.count());
+        if self.incomplete {
+            tip.push_str(", some checks couldn't run");
+        }
+        tip
     }
 
     pub fn label(self) -> String {
@@ -917,9 +958,11 @@ impl ProblemBadge {
     }
 
     fn counted(self) -> String {
-        let count = self.count();
-        let noun = if count == 1 { "problem" } else { "problems" };
-        format!("{count} {noun}, {} critical", self.critical)
+        format!(
+            "{}, {} critical",
+            problem_count_label(self.count()),
+            self.critical
+        )
     }
 
     fn color(self, theme: &Theme) -> Hsla {
@@ -938,13 +981,7 @@ impl ProblemBadge {
 pub fn sidebar_problem_counts(
     snapshot: &flint_core::telemetry::TelemetrySnapshot,
 ) -> Option<ProblemBadge> {
-    let badge = snapshot.problem_badge()?;
-    let counts = ProblemBadge {
-        critical: badge.critical as usize,
-        warning: badge.warning as usize,
-        incomplete: badge.incomplete,
-    };
-    (counts.count() > 0).then_some(counts)
+    snapshot.problem_badge().and_then(ProblemBadge::from_counts)
 }
 
 /// One slow breath of the reconnecting dot. The app has no reduced-motion setting to follow, so

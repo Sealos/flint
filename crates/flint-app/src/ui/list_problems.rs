@@ -336,36 +336,29 @@ impl ProblemBadge {
         } else {
             ""
         };
-        let objects = |n: usize| {
-            if n == 1 {
-                "1 object".to_owned()
-            } else {
-                format!("{n} objects")
-            }
-        };
-        match (found, unchecked) {
-            _ if clusters == 0 => None,
-            (0, 0) => None,
-            (found, 0) => Some(Self {
-                text: found.to_string(),
-                detail: format!("{} with problems{where_}", objects(found)),
-            }),
-            (0, unchecked) => Some(Self {
-                text: "?".to_owned(),
-                detail: if clusters == 1 {
-                    "Problems cannot be checked".to_owned()
-                } else {
-                    format!("Problems cannot be checked on {unchecked} of {clusters} clusters")
-                },
-            }),
-            (found, unchecked) => Some(Self {
-                text: format!("{found}+"),
-                detail: format!(
-                    "{} with problems{where_}; {unchecked} of {clusters} clusters cannot be checked",
-                    objects(found)
-                ),
-            }),
+        if clusters == 0 || (found == 0 && unchecked == 0) {
+            return None;
         }
+        if found == 0 {
+            let mut detail = format!("Problems cannot be checked{where_}");
+            if clusters > 1 {
+                detail.push_str(&format!(" on {unchecked} of {clusters} clusters"));
+            }
+            return Some(Self {
+                text: "?".to_owned(),
+                detail,
+            });
+        }
+        let mut text = found.to_string();
+        let mut detail = crate::ui::clusters::problem_count_label(found);
+        detail.push_str(where_);
+        if unchecked > 0 {
+            text.push('+');
+            detail.push_str(&format!(
+                ", some checks couldn't run ({unchecked} of {clusters} clusters)"
+            ));
+        }
+        Some(Self { text, detail })
     }
 }
 

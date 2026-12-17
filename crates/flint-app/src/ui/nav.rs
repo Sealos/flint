@@ -240,6 +240,38 @@ pub struct NavPanel {
 
 impl EventEmitter<NavEvent> for NavPanel {}
 
+fn kind_count_label(count: usize) -> String {
+    let noun = if count == 1 { "kind" } else { "kinds" };
+    format!("{count} {noun}")
+}
+
+fn section_total(index: usize, count: usize, theme: &Theme) -> impl IntoElement + Styled + use<> {
+    plain_badge(
+        ("nav-section-count", index).into(),
+        count.to_string(),
+        kind_count_label(count),
+        theme,
+    )
+}
+
+fn plain_badge(
+    id: ElementId,
+    text: String,
+    detail: String,
+    theme: &Theme,
+) -> impl IntoElement + Styled + use<> {
+    div()
+        .id(id)
+        .flex_none()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .font_features(super::list::tabular_figures())
+        .aria_label(detail.clone())
+        .child(text)
+        .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+        .test_support()
+}
+
 impl NavPanel {
     /// The list's scrollbar, to fill a column beside the panel.
     pub fn scrollbar(&self) -> impl IntoElement {
@@ -1015,13 +1047,7 @@ impl NavPanel {
                     })
                     .test_support(),
             )
-            .when(collapsed, |el| {
-                el.child(
-                    div()
-                        .font_features(super::list::tabular_figures())
-                        .child(count.to_string()),
-                )
-            })
+            .when(collapsed, |el| el.child(section_total(index, count, theme)))
             .on_click(registry::on_click(ToggleNavSection {
                 section: section.title.clone(),
                 ..Default::default()
@@ -1094,7 +1120,7 @@ impl NavPanel {
         let listable = entry.listable;
         let denied = self.folding && state.is_some_and(SyncState::is_no_access);
         let coverage = self.set.as_ref().and_then(|s| s.coverage(&entry.id));
-        let badge = coverage.and_then(|c| c.badge());
+        let badge = coverage.and_then(|c| c.badge().map(|text| (text, c.detail())));
         let tip = format!(
             "{}\n{} {}{}\n{}{}",
             entry.label,
@@ -1112,9 +1138,9 @@ impl NavPanel {
             } else {
                 "cannot be listed".to_owned()
             },
-            coverage
-                .filter(|c| c.badge().is_some())
-                .map_or_else(String::new, |c| format!("\n{}", c.detail())),
+            badge
+                .as_ref()
+                .map_or_else(String::new, |(_, detail)| format!("\n{detail}")),
         );
         let problems = self.problems.get(&entry.id).cloned();
         let tip = match &problems {
@@ -1168,30 +1194,34 @@ impl NavPanel {
                     .child(entry.label.clone())
                     .test_support(),
             )
-            .children(badge.map(|badge| {
-                div()
-                    .id(SharedString::from(format!("nav-coverage-{}", entry.id)))
-                    .flex_none()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .font_features(super::list::tabular_figures())
-                    .child(badge)
-                    .test_support()
+            .children(badge.map(|(badge, detail)| {
+                plain_badge(
+                    SharedString::from(format!("nav-coverage-{}", entry.id)).into(),
+                    badge,
+                    detail,
+                    theme,
+                )
             }))
             .children(problems.map(|problems| {
-                div()
-                    .id(SharedString::from(format!("nav-problems-{}", entry.id)))
-                    .flex_none()
-                    .text_xs()
-                    .text_color(if problems.text == "?" {
-                        theme.muted_foreground
-                    } else {
-                        theme.danger
-                    })
-                    .font_features(super::list::tabular_figures())
-                    .aria_label(problems.detail)
-                    .child(problems.text)
-                    .test_support()
+                let id = format!("nav-problems-{}", entry.id);
+                if problems.text == "?" {
+                    plain_badge(
+                        SharedString::from(id).into(),
+                        problems.text,
+                        problems.detail,
+                        theme,
+                    )
+                    .into_any_element()
+                } else {
+                    super::clusters::problem_pill(
+                        id,
+                        problems.text,
+                        problems.detail.clone(),
+                        problems.detail,
+                        theme.danger,
+                    )
+                    .into_any_element()
+                }
             }))
             .children(mark.map(|m| match m {
                 // Static, not a spinner: dozens of kinds load at once after activation, and
@@ -1447,6 +1477,18 @@ mod state;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn collapsed_totals_name_the_kinds_and_stay_muted() {
+        use gpui_kit::Styled as _;
+        let theme = crate::ui::theme::tests::resolved(
+            crate::ui::theme::themes(&crate::ui::accent::CANDIDATES[0]).0,
+        );
+        assert_eq!(super::kind_count_label(1), "1 kind");
+        assert_eq!(super::kind_count_label(5), "5 kinds");
+        let mut total = super::section_total(0, 5, &theme);
+        assert_eq!(total.text_style().color, Some(theme.muted_foreground));
+    }
+
     #[test]
     fn one_empty_group_is_not_plural() {
         assert_eq!(super::empty_groups_label(1), "1 empty group");

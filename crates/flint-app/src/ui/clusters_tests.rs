@@ -883,6 +883,13 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
             incomplete: false,
         }
     );
+    assert_eq!(both.tooltip(), "2 problems");
+    let partial = ProblemBadge {
+        incomplete: true,
+        ..both
+    };
+    assert_eq!(partial.text(), "2+");
+    assert_eq!(partial.tooltip(), "2 problems, some checks couldn't run");
     assert_eq!(both.label(), "2 problems, 1 critical");
     use gpui_kit::Styled as _;
     assert_eq!(
@@ -892,6 +899,7 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
     snapshot.settling.push(crit.id);
     snapshot.recount_problems();
     let remaining = sidebar_problem_counts(&snapshot).unwrap();
+    assert_eq!(remaining.tooltip(), "1 problem");
     assert_eq!(remaining.label(), "1 problem, 0 critical");
     assert_eq!(
         remaining.element("demo", &theme).text_style().color,
