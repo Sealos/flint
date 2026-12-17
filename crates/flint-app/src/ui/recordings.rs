@@ -12,6 +12,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+use flint_core::display::ClusterNames;
 use flint_core::handle::CoreHandle;
 use flint_core::recordings::{
     Answer, Contents, MAX_LISTED, MAX_READ_ROWS, Query, RecordingId, RecordingSummary, StoredEvent,
@@ -31,7 +32,8 @@ use super::confirm::{self, DialogText};
 use super::list_usage::{cpu_amount, memory_amount};
 use super::recordings_model::{
     LinesRead, ListRow, MAX_GAP_NOTES, TimeAxis, Timeline, bars, clock, event_text, gap_text,
-    line_at, line_text, list_rows, row_label, state_text, target_label, time_range_text,
+    header_detail, line_at, line_text, list_rows, row_label, state_text, target_label,
+    time_range_text,
 };
 use super::registry::{
     self, ActivateRecordingItem, BackToRecordings, Bind, CloseRecordings, DeleteSelectedRecording,
@@ -123,6 +125,7 @@ struct Opened {
 
 pub struct RecordingsView {
     core: CoreHandle,
+    names: ClusterNames,
     focus: FocusHandle,
     list: Load<Vec<RecordingSummary>>,
     rows: Vec<ListRow>,
@@ -145,9 +148,10 @@ pub struct RecordingsView {
 }
 
 impl RecordingsView {
-    pub fn new(core: CoreHandle, cx: &mut Context<Self>) -> Self {
+    pub fn new(core: CoreHandle, names: ClusterNames, cx: &mut Context<Self>) -> Self {
         let mut view = Self {
             core,
+            names,
             focus: cx.focus_handle(),
             list: Load::Loading,
             rows: Vec::new(),
@@ -163,6 +167,16 @@ impl RecordingsView {
         };
         view.read_list(cx);
         view
+    }
+
+    pub fn set_names(&mut self, names: ClusterNames, cx: &mut Context<Self>) {
+        if self.names != names {
+            self.names = names;
+            if let Load::Ready(recordings) = &self.list {
+                self.rows = list_rows(recordings, &self.names);
+            }
+            cx.notify();
+        }
     }
 
     pub fn focus_handle(&self) -> FocusHandle {
@@ -415,7 +429,7 @@ impl RecordingsView {
     ) {
         match result {
             Ok(recordings) => {
-                self.rows = list_rows(&recordings);
+                self.rows = list_rows(&recordings, &self.names);
                 let only_if_changed = std::mem::take(&mut self.reread_if_changed);
                 if let Some(opened) = &mut self.opened
                     && let Some(now) = recordings.iter().find(|r| r.id == opened.summary.id)
@@ -803,7 +817,7 @@ impl RecordingsView {
                         h_flex()
                             .id(("recording-row", ix))
                             .role(gpui_kit::accesskit::Role::Button)
-                            .aria_label(row_label(recording, today, &zone))
+                            .aria_label(row_label(recording, &self.names, today, &zone))
                             .h(px(ROW_HEIGHT))
                             .px_3()
                             .gap_2()
@@ -1260,12 +1274,7 @@ impl RecordingsView {
                 let s = &opened.summary;
                 (
                     target_label(&s.target),
-                    format!(
-                        "{} on {} · {}",
-                        s.namespace,
-                        s.context,
-                        time_range_text(s, today, &zone)
-                    ),
+                    header_detail(s, &self.names, today, &zone),
                     state_text(s),
                 )
             }

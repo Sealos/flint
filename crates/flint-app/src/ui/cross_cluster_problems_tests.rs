@@ -425,9 +425,31 @@ fn no_problems_found_only_when_every_cluster_was_fully_checked() {
 }
 
 // covers UP-128
+#[test]
+fn coverage_uses_card_names_and_the_watched_name_until_a_card_arrives() {
+    let prod = "arn:aws:eks:eu-west-1:123456789012:cluster/payments";
+    let qa = "arn:aws:eks:eu-west-1:123456789012:cluster/qa";
+    let names = flint_core::display::ClusterNames::new([prod, qa], &Default::default());
+    let mut missing = card(prod, vec![], vec![]);
+    missing.shown = "t-prod".into();
+    missing.problems = None;
+    let problems = CrossClusterProblems::build_with_names(
+        [(prod, Some(&missing)), (qa, None)],
+        at(180),
+        &names,
+    );
+    assert_eq!(
+        problems.not_covered.text.as_deref(),
+        Some("Not covered: t-prod, qa")
+    );
+    assert_eq!(problems.view_state().not_covered, [prod, qa]);
+}
+
+// covers UP-128
 #[gpui_kit::test]
 fn a_partly_read_cluster_is_named_beside_the_list(cx: &mut TestAppContext) {
     let mut partial = card("east", vec![], vec![]);
+    partial.shown = "t-qa".into();
     partial.state = cluster_card::CardState::Partial("Pods could not be read.".into());
     let west = card("west", vec![crash("west", "web", 100, None)], vec![]);
     let problems =
@@ -437,7 +459,7 @@ fn a_partly_read_cluster_is_named_beside_the_list(cx: &mut TestAppContext) {
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         let partly = window.try_find("cross-cluster-problem-partial").unwrap();
-        assert_eq!(partly.label(), Some("Partly checked: east"));
+        assert_eq!(partly.label(), Some("Partly checked: t-qa"));
     })
     .unwrap();
 }

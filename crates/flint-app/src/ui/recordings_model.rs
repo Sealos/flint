@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use flint_core::display::ClusterNames;
 use flint_core::recordings::{
     Contents, EventKind, Gap, GapReason, MAX_READ_ROWS, RecordingSummary, RecordingTarget,
     StoredEvent, StoredLine, UsageSlot,
@@ -74,13 +75,43 @@ pub fn state_text(summary: &RecordingSummary) -> Option<&'static str> {
     }
 }
 
+/// What a recording's context is called: its display name while it is in kubeconfig, else the
+/// whole context on one line, as a short form could read as another cluster's.
+fn shown_name(names: &ClusterNames, context: &str) -> String {
+    if names.is_known(context) {
+        names.of(context)
+    } else {
+        names.exact(context)
+    }
+}
+
+/// Put the time first so a long location cannot push it out of the header.
+pub fn header_detail(
+    summary: &RecordingSummary,
+    names: &ClusterNames,
+    today: Timestamp,
+    zone: &TimeZone,
+) -> String {
+    format!(
+        "{} · {} on {}",
+        time_range_text(summary, today, zone),
+        summary.namespace,
+        shown_name(names, &summary.context)
+    )
+}
+
 /// A row's name for assistive technology: what, where, when and its state.
-pub fn row_label(summary: &RecordingSummary, today: Timestamp, zone: &TimeZone) -> String {
+pub fn row_label(
+    summary: &RecordingSummary,
+    names: &ClusterNames,
+    today: Timestamp,
+    zone: &TimeZone,
+) -> String {
     let mut label = format!(
         "{} in {} on {}, {}",
         target_label(&summary.target),
         summary.namespace,
-        summary.context,
+        shown_name(names, &summary.context),
         time_range_text(summary, today, zone)
     );
     if let Some(state) = state_text(summary) {
@@ -100,7 +131,7 @@ pub enum ListRow {
 /// The recordings under their clusters, clusters by name, each cluster's newest first. A
 /// context re-pointed at another cluster is another connection, so it gets a heading of its own,
 /// numbered after the first.
-pub fn list_rows(recordings: &[RecordingSummary]) -> Vec<ListRow> {
+pub fn list_rows(recordings: &[RecordingSummary], names: &ClusterNames) -> Vec<ListRow> {
     let mut by_cluster: BTreeMap<(&str, i64), Vec<&RecordingSummary>> = BTreeMap::new();
     for recording in recordings {
         by_cluster
@@ -119,10 +150,11 @@ pub fn list_rows(recordings: &[RecordingSummary]) -> Vec<ListRow> {
         };
         previous = Some(context);
         recordings.sort_by_key(|r| (std::cmp::Reverse(r.started_ms), std::cmp::Reverse(r.id)));
+        let shown = shown_name(names, context);
         rows.push(ListRow::Cluster(if nth == 1 {
-            context.to_owned()
+            shown
         } else {
-            format!("{context} (connection {nth})")
+            format!("{shown} (connection {nth})")
         }));
         rows.extend(recordings.into_iter().cloned().map(ListRow::Recording));
     }
@@ -468,11 +500,14 @@ mod tests {
 
     #[test]
     fn recordings_group_under_their_clusters_newest_first() {
-        let rows = list_rows(&[
-            summary(1, "prod", 10, Some(20)),
-            summary(2, "dev", 5, None),
-            summary(3, "prod", 30, None),
-        ]);
+        let rows = list_rows(
+            &[
+                summary(1, "prod", 10, Some(20)),
+                summary(2, "dev", 5, None),
+                summary(3, "prod", 30, None),
+            ],
+            &ClusterNames::default(),
+        );
         let shape: Vec<String> = rows
             .iter()
             .map(|row| match row {
@@ -484,12 +519,59 @@ mod tests {
     }
 
     #[test]
+    fn removed_contexts_with_one_short_name_stay_apart() {
+        let eu = "arn:aws:eks:eu-west-1:123456789012:cluster/payments";
+        let us = "arn:aws:eks:us-east-1:123456789012:cluster/payments";
+        let names = ClusterNames::default();
+        let rows = list_rows(&[summary(1, eu, 0, None), summary(2, us, 0, None)], &names);
+        let headings: Vec<_> = rows
+            .iter()
+            .filter_map(|r| match r {
+                ListRow::Cluster(name) => Some(name.as_str()),
+                ListRow::Recording(_) => None,
+            })
+            .collect();
+        assert_eq!(headings, [eu, us]);
+        let today = Timestamp::from_millisecond(0).unwrap();
+        let zone = TimeZone::UTC;
+        assert!(header_detail(&summary(1, eu, 0, None), &names, today, &zone).ends_with(eu));
+        assert!(row_label(&summary(2, us, 0, None), &names, today, &zone).contains(us));
+    }
+
+    #[test]
+    fn recordings_show_cluster_names_but_keep_the_context() {
+        let context = "arn:aws:eks:eu-west-1:123456789012:cluster/payments";
+        let names = ClusterNames::new(
+            [context],
+            &BTreeMap::from([(context.into(), "blue".into())]),
+        );
+        let recording = summary(1, context, 60_000, Some(120_000));
+        let today = Timestamp::from_millisecond(0).unwrap();
+        let zone = TimeZone::UTC;
+        let rows = list_rows(std::slice::from_ref(&recording), &names);
+        assert_eq!(rows[0], ListRow::Cluster("blue".into()));
+        assert_eq!(rows[1], ListRow::Recording(recording.clone()));
+        assert_eq!(
+            row_label(&recording, &names, today, &zone),
+            "Deployment web-1 in shop on blue, 00:01:00 – 00:02:00"
+        );
+        assert_eq!(
+            header_detail(&recording, &names, today, &zone),
+            "00:01:00 – 00:02:00 · shop on blue"
+        );
+        assert_eq!(
+            header_detail(&recording, &ClusterNames::default(), today, &zone),
+            format!("00:01:00 – 00:02:00 · shop on {context}")
+        );
+    }
+
+    #[test]
     fn rows_say_what_where_when_and_whether_live() {
         let zone = TimeZone::UTC;
         let today = Timestamp::from_millisecond(0).unwrap();
         let live = summary(1, "dev", 60_000, None);
         assert_eq!(
-            row_label(&live, today, &zone),
+            row_label(&live, &ClusterNames::default(), today, &zone),
             "Deployment web-1 in shop on dev, since 00:01:00, live"
         );
         let ended = summary(2, "dev", 60_000, Some(120_000));
@@ -506,7 +588,7 @@ mod tests {
         };
         assert_eq!(state_text(&live_starred), Some("Live · Starred"));
         assert_eq!(
-            row_label(&live_starred, today, &zone),
+            row_label(&live_starred, &ClusterNames::default(), today, &zone),
             "Deployment web-1 in shop on dev, since 00:01:00, live · starred"
         );
         let paused = RecordingSummary {
@@ -703,11 +785,16 @@ mod tests {
 
     #[test]
     fn a_repointed_context_gets_its_own_heading() {
-        let mut other = summary(2, "dev", 5, None);
+        let context = "arn:aws:eks:eu-west-1:123456789012:cluster/payments";
+        let names = ClusterNames::new(
+            [context],
+            &BTreeMap::from([(context.into(), "blue".into())]),
+        );
+        let mut other = summary(2, context, 5, None);
         other.cluster = 2;
-        let rows = list_rows(&[summary(1, "dev", 0, None), other]);
-        assert_eq!(rows[0], ListRow::Cluster("dev".into()));
-        assert_eq!(rows[2], ListRow::Cluster("dev (connection 2)".into()));
+        let rows = list_rows(&[summary(1, context, 0, None), other], &names);
+        assert_eq!(rows[0], ListRow::Cluster("blue".into()));
+        assert_eq!(rows[2], ListRow::Cluster("blue (connection 2)".into()));
     }
 
     #[test]

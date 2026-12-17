@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use flint_core::display::ClusterNames;
 use flint_core::problem_list::{self, ClusterInput, MAX_PROBLEM_ROWS};
 use flint_core::problems::{
     ProblemKind, ProblemReason, ProblemSeverity, ProblemSubject, WorkloadKind,
@@ -32,9 +33,9 @@ pub(in crate::ui) struct CrossClusterProblems {
     total: usize,
     covered: usize,
     home_coverage: Option<crate::ui::home::FleetCoverage>,
-    not_covered: Vec<String>,
+    not_covered: CoverageNote,
     /// Clusters with problem data of which some kinds could not be read, in name order.
-    partial: Vec<String>,
+    partial: CoverageNote,
     /// Whether the list offers to show every row, as Home does, and not only the top
     /// [`MAX_PROBLEM_ROWS`].
     expandable: bool,
@@ -365,10 +366,26 @@ fn age(age: SignedDuration) -> String {
     }
 }
 
+/// Keep the context keys for view state and the card labels for display.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct CoverageNote {
+    contexts: Vec<String>,
+    text: Option<String>,
+}
+
 impl CrossClusterProblems {
     pub fn build<'a>(
         cards: impl IntoIterator<Item = (&'a str, Option<&'a ClusterCard>)>,
         now: Timestamp,
+    ) -> Self {
+        Self::build_with_names(cards, now, &ClusterNames::default())
+    }
+
+    /// Home can be waiting for a watched cluster's first card.
+    pub fn build_with_names<'a>(
+        cards: impl IntoIterator<Item = (&'a str, Option<&'a ClusterCard>)>,
+        now: Timestamp,
+        names: &ClusterNames,
     ) -> Self {
         let cards: HashMap<_, _> = cards.into_iter().collect();
         let inputs = cards.iter().map(|(&cluster, card)| {
@@ -388,6 +405,19 @@ impl CrossClusterProblems {
             .collect();
         partial.sort_unstable();
         let list = problem_list::build_capped(inputs, now, usize::MAX);
+        let note = |label: &str, contexts: Vec<String>| {
+            let text = (!contexts.is_empty()).then(|| {
+                let shown: Vec<_> = contexts
+                    .iter()
+                    .map(|cluster| match cards[cluster.as_str()] {
+                        Some(card) => cleaned(&card.shown),
+                        None => cleaned(&names.exact(cluster)),
+                    })
+                    .collect();
+                format!("{label}: {}", shown.join(", "))
+            });
+            CoverageNote { contexts, text }
+        };
         let rows: Vec<Row> = list
             .rows
             .into_iter()
@@ -397,7 +427,7 @@ impl CrossClusterProblems {
             })
             .collect();
         Self {
-            partial,
+            partial: note("Partly checked", partial),
             expandable: false,
             expanded: false,
             view_all_handle: None,
@@ -406,7 +436,7 @@ impl CrossClusterProblems {
             total: list.total,
             covered: list.covered_clusters,
             home_coverage: None,
-            not_covered: list.not_covered,
+            not_covered: note("Not covered", list.not_covered),
         }
     }
 
@@ -501,7 +531,7 @@ impl CrossClusterProblems {
 
     /// Whether every cluster in scope was read in full, so an empty list means none.
     fn fully_checked(&self) -> bool {
-        self.covered > 0 && self.not_covered.is_empty() && self.partial.is_empty()
+        self.covered > 0 && self.not_covered.contexts.is_empty() && self.partial.contexts.is_empty()
     }
 
     pub fn with_home_coverage(mut self, coverage: crate::ui::home::FleetCoverage) -> Self {
@@ -528,21 +558,6 @@ impl CrossClusterProblems {
         } else {
             "Problem data is unavailable.".to_owned()
         }
-    }
-
-    fn coverage(&self) -> Option<String> {
-        (!self.not_covered.is_empty()).then(|| {
-            let names: Vec<_> = self.not_covered.iter().map(|name| cleaned(name)).collect();
-            format!("Not covered: {}", names.join(", "))
-        })
-    }
-
-    /// The clusters read in part only, whose rows may miss problems.
-    fn partly_checked(&self) -> Option<String> {
-        (!self.partial.is_empty()).then(|| {
-            let names: Vec<_> = self.partial.iter().map(|name| cleaned(name)).collect();
-            format!("Partly checked: {}", names.join(", "))
-        })
     }
 
     /// The button that shows every row or only the top ones, when there are more than the top.
@@ -630,14 +645,14 @@ impl CrossClusterProblems {
                 self.status(),
                 theme.muted_foreground,
             ))
-            .when_some(self.coverage(), |el, coverage| {
+            .when_some(self.not_covered.text.clone(), |el, coverage| {
                 el.child(note(
                     "cross-cluster-problem-coverage",
                     coverage,
                     theme.warning,
                 ))
             })
-            .when_some(self.partly_checked(), |el, partly| {
+            .when_some(self.partial.text.clone(), |el, partly| {
                 el.child(note("cross-cluster-problem-partial", partly, theme.warning))
             })
             .children(rows)
@@ -773,8 +788,8 @@ impl CrossClusterProblems {
                 })
                 .collect(),
             total: self.total,
-            not_covered: self.not_covered.clone(),
-            partial: self.partial.clone(),
+            not_covered: self.not_covered.contexts.clone(),
+            partial: self.partial.contexts.clone(),
             expanded: self.expanded,
             status: self.status(),
         }

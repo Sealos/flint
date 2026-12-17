@@ -119,7 +119,8 @@ impl Workspace {
             Some(view) => view.clone(),
             None => {
                 let core = self.model.read(cx).core().clone();
-                let view = cx.new(|cx| RecordingsView::new(core, cx));
+                let names = self.cluster_names(cx);
+                let view = cx.new(|cx| RecordingsView::new(core, names, cx));
                 self.recordings = Some(view.clone());
                 view
             }
