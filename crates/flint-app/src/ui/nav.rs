@@ -1218,7 +1218,7 @@ impl NavPanel {
                         problems.text,
                         problems.detail.clone(),
                         problems.detail,
-                        theme.danger,
+                        super::theme::severity_color(problems.severity, theme),
                     )
                     .into_any_element()
                 }

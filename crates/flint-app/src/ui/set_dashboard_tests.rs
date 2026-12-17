@@ -130,6 +130,19 @@ fn cards_rank_by_worst_severity_before_the_count() {
     assert_eq!(order(&model), ["c-critical", "a-warnings", "b-one-warning"]);
 }
 
+#[test]
+fn only_warning_level_problem_counts_turn_red_on_a_critical_card() {
+    use ThresholdLevel::{Healthy, Unknown, Warning};
+
+    let theme = gpui_kit::component::Theme::default();
+    let mut card = card_with("c", CardState::Live, Some(1), "c");
+    assert_eq!(card.problem_color(Warning, &theme), theme.warning);
+    card.badge.as_mut().unwrap().critical = 1;
+    assert_eq!(card.problem_color(Warning, &theme), theme.danger);
+    assert_eq!(card.problem_color(Healthy, &theme), theme.foreground);
+    assert_eq!(card.problem_color(Unknown, &theme), theme.muted_foreground);
+}
+
 // covers #1167: a card with a critical problem is drawn as Home's saved-set card draws one.
 #[test]
 fn a_card_with_a_critical_problem_is_drawn_critical_as_a_saved_set_card_is() {

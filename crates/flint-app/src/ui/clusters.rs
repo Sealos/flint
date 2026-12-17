@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use flint_core::handle::{ActivationRefused, ReadPin};
 use flint_core::keep_watching::{KeepWatchView, KeepWatching, SessionKeepWatching};
+use flint_core::problems::ProblemSeverity;
 use flint_core::settings::{ClusterTag, TrustState};
 use flint_core::{
     Appearance, ClusterDiscovery, ClusterId, ClusterSummary, Command, ConnectionState, CoreHandle,
@@ -966,11 +967,12 @@ impl ProblemBadge {
     }
 
     fn color(self, theme: &Theme) -> Hsla {
-        if self.critical > 0 {
-            theme.danger
+        let severity = if self.critical > 0 {
+            ProblemSeverity::Critical
         } else {
-            theme.warning
-        }
+            ProblemSeverity::Warning
+        };
+        super::theme::severity_color(Some(severity), theme)
     }
 }
 

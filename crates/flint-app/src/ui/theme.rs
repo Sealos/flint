@@ -8,6 +8,7 @@
 use std::rc::Rc;
 
 use flint_core::Appearance;
+use flint_core::problems::ProblemSeverity;
 use flint_core::settings::ClusterTag;
 use gpui_kit::base::TooltipDefaults;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -21,6 +22,15 @@ use gpui_kit::{
 
 use super::accent::{ACCENT, Accent, Shades};
 use super::registry;
+
+/// Colour of the worst counted problem, muted when the severity is unknown.
+pub(in crate::ui) fn severity_color(severity: Option<ProblemSeverity>, theme: &Theme) -> Hsla {
+    match severity {
+        Some(ProblemSeverity::Critical) => theme.danger,
+        Some(ProblemSeverity::Warning) => theme.warning,
+        None => theme.muted_foreground,
+    }
+}
 
 /// The width of the macOS traffic lights and the space around them.
 const MAC_TRAFFIC_LIGHTS_WIDTH: f32 = 76.;
@@ -373,6 +383,16 @@ pub(super) mod tests {
     use gpui_kit::component::{Theme, ThemeConfig, ThemeConfigColors, ThemeMode, try_parse_color};
     use gpui_kit::{Hsla, InteractiveElement as _, Rgba, Styled as _, WindowAppearance, div, hsla};
     use std::rc::Rc;
+
+    #[test]
+    fn problem_colours_follow_severity() {
+        use flint_core::problems::ProblemSeverity::{Critical, Warning};
+
+        let theme = Theme::default();
+        assert_eq!(super::severity_color(Some(Critical), &theme), theme.danger);
+        assert_eq!(super::severity_color(Some(Warning), &theme), theme.warning);
+        assert_eq!(super::severity_color(None, &theme), theme.muted_foreground);
+    }
 
     // The keyboard cursor's border is the focus ring, and invisible off the cursor (UP-33).
     #[test]

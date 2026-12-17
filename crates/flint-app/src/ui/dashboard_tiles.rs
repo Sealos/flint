@@ -451,10 +451,7 @@ fn problem_row(
     links: &DrawnLinks,
     theme: &Theme,
 ) -> impl IntoElement {
-    let color = match row.severity {
-        ProblemSeverity::Critical => theme.danger,
-        ProblemSeverity::Warning => theme.warning,
-    };
+    let color = crate::ui::theme::severity_color(Some(row.severity), theme);
     let severity = match row.severity {
         ProblemSeverity::Critical => "Critical",
         ProblemSeverity::Warning => "Warning",

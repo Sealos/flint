@@ -177,6 +177,40 @@ fn a_badge_counts_only_the_namespaces_shown() {
     assert_eq!(all[&KindId::pods()].text, "1");
 }
 
+#[test]
+fn nav_badges_use_the_worst_severity_among_counted_objects() {
+    use flint_core::problems::ProblemSeverity::{Critical, Warning};
+
+    let mut warning = crash_loop("web", "uid-web");
+    warning.id.kind = ProblemKind::OomKilled;
+    let mut critical = crash_loop("worker", "uid-worker");
+    if let ProblemSubject::Container { namespace, .. } = &mut critical.id.subject {
+        *namespace = "other".to_owned();
+    }
+    let read = |problems| {
+        ClusterProblems::read(Some(&snapshot(
+            problems,
+            Availability::Checked,
+            KindCheck::Current,
+        )))
+    };
+    let clusters = [
+        read(vec![critical, warning.clone()]),
+        read(vec![warning]),
+        ClusterProblems::unchecked(),
+    ];
+    let pods = KindId::pods();
+    let scoped = nav_badges(&clusters, &["default".to_owned()]);
+    assert_eq!(scoped[&pods].text, "2+");
+    assert_eq!(scoped[&pods].severity, Some(Warning));
+    let all = nav_badges(&clusters, &[]);
+    assert_eq!(all[&pods].text, "3+");
+    assert_eq!(all[&pods].severity, Some(Critical));
+    let unknown = nav_badges(&clusters, &["empty".to_owned()]);
+    assert_eq!(unknown[&pods].text, "?");
+    assert_eq!(unknown[&pods].severity, None);
+}
+
 // covers #1206: a badge counting only the chosen namespaces says so, so that it is not read
 // against the cluster's own count in the sidebar or on its tiles.
 #[test]
@@ -460,7 +494,7 @@ fn a_set_counts_what_it_could_check_and_says_the_rest_is_unknown() {
         KindCheck::Current,
     )));
     let badges = nav_badges(&[found.clone(), ClusterProblems::unchecked()], &[]);
-    let ProblemBadge { text, detail } = &badges[&KindId::pods()];
+    let ProblemBadge { text, detail, .. } = &badges[&KindId::pods()];
     assert_eq!(text, "2+");
     assert_eq!(
         detail,

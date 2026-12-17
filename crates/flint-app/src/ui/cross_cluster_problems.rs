@@ -699,10 +699,7 @@ impl Row {
 impl Row {
     fn render(&self, focus: &FocusHandle, theme: &Theme, anchor: ScrollAnchor) -> impl IntoElement {
         let details = self.details();
-        let color = match self.severity {
-            ProblemSeverity::Critical => theme.danger,
-            ProblemSeverity::Warning => theme.warning,
-        };
+        let color = crate::ui::theme::severity_color(Some(self.severity), theme);
         let id = self.id();
         let mut button = Button::new(id.clone());
         if let Some(handle) = &self.handle {
