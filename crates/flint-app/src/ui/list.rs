@@ -77,16 +77,20 @@ const FILTER_PLACEHOLDER: &str = "(/) Filter by name, label…";
 const FILTER_TOOLTIP: &str = "Filter by name, label, managed";
 
 fn namespace_button(namespaces: &[String]) -> impl IntoElement {
-    Button::new("list-namespace-filter")
-        .xsmall()
-        .outline()
-        .label("Namespaces")
-        .selected(!namespaces.is_empty())
-        .tooltip(format!(
-            "Filter by namespace · {}",
-            super::workspace::namespace_summary(namespaces)
-        ))
-        .on_click(registry::on_click(registry::OpenNamespaceFilter))
+    // Shrinks (and clips) before the filter beside it and the kind's name give up any width, so a
+    // narrow list beside an open detail still shows its filter.
+    div().flex_shrink(10.).min_w_0().overflow_hidden().child(
+        Button::new("list-namespace-filter")
+            .xsmall()
+            .outline()
+            .label("Namespaces")
+            .selected(!namespaces.is_empty())
+            .tooltip(format!(
+                "Filter by namespace · {}",
+                super::workspace::namespace_summary(namespaces)
+            ))
+            .on_click(registry::on_click(registry::OpenNamespaceFilter)),
+    )
 }
 
 fn escape_filter(
