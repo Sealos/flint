@@ -178,8 +178,9 @@ fn up_123_home_alone_reads_a_kept_plugin_cluster_after_a_restart() -> Result<()>
     Ok(())
 }
 
-// A kept cluster whose server can't be reached is not shown as starting: its Home card says why
-// and when it tries again, with a warning dot, and the line on top counts it as unavailable.
+// A kept cluster whose server can't be reached is not shown as starting or watching: its Home card
+// says so, why and when it tries again, with a warning dot, and the line on top counts it as
+// unavailable.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn home_says_why_a_kept_cluster_cannot_be_reached() -> Result<()> {
@@ -212,7 +213,7 @@ fn home_says_why_a_kept_cluster_cannot_be_reached() -> Result<()> {
     let card = &state["main"]["watched"][0];
     let note = card["note"].as_str().unwrap_or_default();
     assert!(note.contains("Trying again "), "{note}");
-    assert_eq!(card["status"], "watching", "{card}");
+    assert_eq!(card["status"], "can't reach", "{card}");
     assert_eq!(card["dot"], "warning", "{card}");
     assert_eq!(card["card"], Value::Null, "no values to show: {card}");
     app.wait_for(
