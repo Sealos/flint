@@ -1881,7 +1881,7 @@ impl ResourceList {
                 .flatten();
             let numeric = list_model::is_numeric(column);
             let sortable = !self.is_masked(&self.shown_columns, col);
-            let tip = header_tooltip(column, &self.usage, &self.kind);
+            let tip = header_tooltip(column, &self.usage, &self.kind, sorted);
             // By key: a header shared by two columns sorts the one clicked.
             let click = SortBy {
                 column: name.clone(),
@@ -2588,11 +2588,37 @@ fn ready_tooltip(
     tooltip
 }
 
-fn header_tooltip(column: &flint_core::Column, usage: &ListUsage, kind: &KindId) -> String {
-    let mut tip = column.name.to_string();
+/// Explains how the Status column sorts (by health, not alphabetically).
+const STATUS_SORT_ORDER: &str = "Ascending: problems first, then healthy. Descending: healthy first. Ties: namespace, then name.";
+
+/// Title and sort-order explanation for a Status column header tooltip.
+fn status_header_tooltip(name: &str, sorted: Option<bool>) -> (String, &'static str) {
+    let title = match sorted {
+        Some(false) => format!("{name}: problems first"),
+        Some(true) => format!("{name}: healthy first"),
+        None => name.to_owned(),
+    };
+    (title, STATUS_SORT_ORDER)
+}
+
+fn header_tooltip(
+    column: &flint_core::Column,
+    usage: &ListUsage,
+    kind: &KindId,
+    sorted: Option<bool>,
+) -> String {
+    let status = is_status_column(column).then(|| status_header_tooltip(&column.name, sorted));
+    let mut tip = match &status {
+        Some((title, _)) => title.clone(),
+        None => column.name.to_string(),
+    };
     if !column.description.is_empty() {
         tip.push('\n');
         tip.push_str(&column.description);
+    }
+    if let Some((_, order)) = status {
+        tip.push('\n');
+        tip.push_str(order);
     }
     if let Some(legend) = usage.legend(column.role, kind) {
         tip.push('\n');
@@ -2903,10 +2929,15 @@ impl RowMenuHost for ResourceList {
     }
 }
 
+/// Whether the column is the Status column that sorts by health (matches
+/// `flint_core::Column::is_status`).
+fn is_status_column(column: &flint_core::Column) -> bool {
+    column.role == ColumnRole::Value && column.name.eq_ignore_ascii_case("Status")
+}
+
 /// Whether the column is the one that says how the object is doing.
 fn is_status(column: &flint_core::Column) -> bool {
-    column.role == ColumnRole::NamespaceProblems
-        || column.role == ColumnRole::Value && column.name.eq_ignore_ascii_case("Status")
+    column.role == ColumnRole::NamespaceProblems || is_status_column(column)
 }
 
 /// How long a column stays as the pane narrows, lowest left out first. `None` always stays: the
