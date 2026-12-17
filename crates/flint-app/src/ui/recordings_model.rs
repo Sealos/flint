@@ -75,6 +75,16 @@ pub fn state_text(summary: &RecordingSummary) -> Option<&'static str> {
     }
 }
 
+/// What a recording's context is called: its display name while it is in kubeconfig, else the
+/// whole context on one line, as a short form could read as another cluster's.
+fn shown_name(names: &ClusterNames, context: &str) -> String {
+    if names.is_known(context) {
+        names.of(context)
+    } else {
+        names.exact(context)
+    }
+}
+
 /// Put the time first so a long location cannot push it out of the header.
 pub fn header_detail(
     summary: &RecordingSummary,
@@ -86,7 +96,7 @@ pub fn header_detail(
         "{} · {} on {}",
         time_range_text(summary, today, zone),
         summary.namespace,
-        names.of(&summary.context)
+        shown_name(names, &summary.context)
     )
 }
 
@@ -101,7 +111,7 @@ pub fn row_label(
         "{} in {} on {}, {}",
         target_label(&summary.target),
         summary.namespace,
-        names.of(&summary.context),
+        shown_name(names, &summary.context),
         time_range_text(summary, today, zone)
     );
     if let Some(state) = state_text(summary) {
@@ -140,7 +150,7 @@ pub fn list_rows(recordings: &[RecordingSummary], names: &ClusterNames) -> Vec<L
         };
         previous = Some(context);
         recordings.sort_by_key(|r| (std::cmp::Reverse(r.started_ms), std::cmp::Reverse(r.id)));
-        let shown = names.of(context);
+        let shown = shown_name(names, context);
         rows.push(ListRow::Cluster(if nth == 1 {
             shown
         } else {
@@ -509,6 +519,26 @@ mod tests {
     }
 
     #[test]
+    fn removed_contexts_with_one_short_name_stay_apart() {
+        let eu = "arn:aws:eks:eu-west-1:123456789012:cluster/payments";
+        let us = "arn:aws:eks:us-east-1:123456789012:cluster/payments";
+        let names = ClusterNames::default();
+        let rows = list_rows(&[summary(1, eu, 0, None), summary(2, us, 0, None)], &names);
+        let headings: Vec<_> = rows
+            .iter()
+            .filter_map(|r| match r {
+                ListRow::Cluster(name) => Some(name.as_str()),
+                ListRow::Recording(_) => None,
+            })
+            .collect();
+        assert_eq!(headings, [eu, us]);
+        let today = Timestamp::from_millisecond(0).unwrap();
+        let zone = TimeZone::UTC;
+        assert!(header_detail(&summary(1, eu, 0, None), &names, today, &zone).ends_with(eu));
+        assert!(row_label(&summary(2, us, 0, None), &names, today, &zone).contains(us));
+    }
+
+    #[test]
     fn recordings_show_cluster_names_but_keep_the_context() {
         let context = "arn:aws:eks:eu-west-1:123456789012:cluster/payments";
         let names = ClusterNames::new(
@@ -531,7 +561,7 @@ mod tests {
         );
         assert_eq!(
             header_detail(&recording, &ClusterNames::default(), today, &zone),
-            "00:01:00 – 00:02:00 · shop on payments"
+            format!("00:01:00 – 00:02:00 · shop on {context}")
         );
     }
 
