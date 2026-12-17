@@ -77,8 +77,8 @@ const FILTER_PLACEHOLDER: &str = "(/) Filter by name, label…";
 const FILTER_TOOLTIP: &str = "Filter by name, label, managed";
 
 fn namespace_button(namespaces: &[String]) -> impl IntoElement {
-    // Shrinks (and clips) before the filter beside it and the kind's name give up any width, so a
-    // narrow list beside an open detail still shows its filter.
+    // Sits after the filter in its box and is clipped first when the box is narrow, so a narrow
+    // list beside an open detail still shows its filter.
     div().flex_shrink(10.).min_w_0().overflow_hidden().child(
         Button::new("list-namespace-filter")
             .xsmall()
@@ -2041,14 +2041,11 @@ impl ResourceList {
                         .on_click(registry::on_click(ToggleWide)),
                 )
             })
-            .when(self.namespaced, |el| {
-                el.child(namespace_button(&self.query.namespaces))
-            })
             .child(
                 // Shrinks with the pane, down to a usable minimum.
                 div()
                     .id("list-filter-box")
-                    .w(px(240.))
+                    .w(px(if self.namespaced { 340. } else { 240. }))
                     .min_w(px(72.))
                     // Far more willing to shrink than the title, so it reaches its minimum first.
                     .flex_shrink(1000.)
@@ -2056,11 +2053,20 @@ impl ResourceList {
                     .tooltip(list_tooltip(SharedString::new_static(FILTER_TOOLTIP)))
                     .test_support()
                     .child(
-                        Input::new(&self.filter)
-                            .id("list-filter")
-                            .small()
-                            .cleanable(true)
-                            .prefix(Icon::new(IconName::Search).small()),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div().flex_1().min_w(px(72.)).child(
+                                    Input::new(&self.filter)
+                                        .id("list-filter")
+                                        .small()
+                                        .cleanable(true)
+                                        .prefix(Icon::new(IconName::Search).small()),
+                                ),
+                            )
+                            .when(self.namespaced, |el| {
+                                el.child(namespace_button(&self.query.namespaces))
+                            }),
                     ),
             )
     }
