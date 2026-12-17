@@ -966,3 +966,42 @@ fn a_start_fails_while_an_unstored_end_cannot_be_stored() {
     assert!(store.info(left).unwrap().ended_ms.is_some());
     assert!(shared.unstored().is_empty());
 }
+
+// #1271: a start refused because as many recordings as may run are running leaves no row, so
+// Recordings lists what it listed before. One that runs already still answers.
+#[test]
+fn a_start_refused_for_capacity_leaves_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = crate::recordings::Store::open(dir.path(), Retention::default()).unwrap();
+    let shared = RecordingsShared::default();
+    let starting = |name: String| recordings::Starting {
+        identity: ConnectionIdentity::for_tests(1),
+        recording: crate::recordings::RunningRecording {
+            target: RecordingTarget::Pod { name },
+            ..running_of(RecordingId(0))
+        },
+        object: Default::default(),
+    };
+    let mut kept = Vec::new();
+    for n in 0..recordings::MAX_RECORDINGS {
+        match shared.start_claim(&mut store, &starting(format!("p{n}")), 1) {
+            Ok((id, recordings::Claim::New(stopped, ended))) => kept.push((id, stopped, ended)),
+            _ => panic!("room for recording {n}"),
+        }
+    }
+    let ids = |store: &crate::recordings::Store| {
+        let listed = store.recordings().unwrap();
+        assert!(listed.iter().all(|r| r.ended_ms.is_none()), "all running");
+        listed.iter().map(|r| r.id).collect::<Vec<_>>()
+    };
+    let before = ids(&store);
+    assert_eq!(before.len(), recordings::MAX_RECORDINGS);
+
+    let ninth = shared.start_claim(&mut store, &starting("ninth".into()), 2);
+    let again = shared.start_claim(&mut store, &starting("p0".into()), 2);
+
+    assert!(matches!(ninth, Ok((_, recordings::Claim::Full))));
+    assert_eq!(ids(&store), before, "no row left by the refused start");
+    assert!(matches!(again, Ok((id, recordings::Claim::Running)) if id == kept[0].0));
+    assert_eq!(shared.running().len(), recordings::MAX_RECORDINGS);
+}

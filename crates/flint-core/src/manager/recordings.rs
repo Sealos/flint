@@ -178,6 +178,40 @@ impl RecordingsShared {
         store.start(at, namespace, target, now_ms)
     }
 
+    /// Starts a recording's row in `store` ([`Self::start_row`]) and claims its place in the
+    /// running map ([`Self::claim`]), both on the recorder's thread, so no other start comes
+    /// between them. A start refused because as many recordings as may run are running leaves
+    /// no row: the one it opened is ended and deleted. That row is always new: every other
+    /// open row of this store is running, and an unstored one was ended first.
+    pub(super) fn start_claim(
+        &self,
+        store: &mut crate::recordings::Store,
+        start: &Starting,
+        now_ms: i64,
+    ) -> Result<(RecordingId, Claim), crate::recordings::RecordingError> {
+        let id = self.start_row(
+            store,
+            &start.identity,
+            &start.recording.context,
+            &start.recording.namespace,
+            &start.recording.target,
+            now_ms,
+        )?;
+        let recording = RunningRecording {
+            id,
+            object: start.object.get().cloned().flatten(),
+            ..start.recording.clone()
+        };
+        let claim = self.claim(recording, &start.object);
+        if matches!(claim, Claim::Full) {
+            let discarded = store.stop(id, now_ms).and_then(|()| store.delete(id));
+            if let Err(error) = discarded {
+                tracing::debug!(%error, "a recording refused for capacity kept its row");
+            }
+        }
+        Ok((id, claim))
+    }
+
     pub(super) fn unstored(&self) -> std::sync::MutexGuard<'_, HashSet<RecordingId>> {
         self.unstored.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1337,6 +1371,15 @@ struct Opening {
     object: PodPin,
 }
 
+/// What a start claims: the recording, but for its id, which its row gives, and the object it
+/// is bound to, read as it is claimed ([`RecordingsShared::start_claim`]).
+pub(super) struct Starting {
+    pub(super) identity: ConnectionIdentity,
+    pub(super) recording: RunningRecording,
+    /// What the recording is bound to ([`Entry::object`]).
+    pub(super) object: PodPin,
+}
+
 /// The store and identity a recording was started with.
 struct Opened {
     recorder: Arc<Recorder>,
@@ -1373,39 +1416,29 @@ impl Opening {
             .ok_or("the recording identity key could not be read")?;
         let identity = ConnectionIdentity::from_material(&keys, &self.material)
             .ok_or("the recording identity key could not be read")?;
-        for _ in 0..START_TRIES {
-            let (at, context, namespace, target) = (
-                identity.clone(),
-                self.context.clone(),
-                self.namespace.clone(),
-                self.target.clone(),
-            );
-            let shared = self.shared.clone();
-            let id = recorder
-                .call(move |s| {
-                    let now = Timestamp::now().as_millisecond();
-                    shared.start_row(s, &at, &context, &namespace, &target, now)
-                })
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-            let recording = RunningRecording {
-                id,
+        let starting = Arc::new(Starting {
+            identity: identity.clone(),
+            recording: RunningRecording {
+                id: RecordingId(0),
                 context: self.context.clone(),
                 server: self.server.clone(),
                 namespace: self.namespace.clone(),
                 target: self.target.clone(),
-                object: self.object.get().cloned().flatten(),
-            };
-            let mut ending = match self.shared.claim(recording, &self.object) {
+                object: None,
+            },
+            object: self.object.clone(),
+        });
+        for _ in 0..START_TRIES {
+            let (shared, start) = (self.shared.clone(), starting.clone());
+            let (id, claim) = recorder
+                .call(move |s| shared.start_claim(s, &start, Timestamp::now().as_millisecond()))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            let mut ending = match claim {
                 Claim::Running => return Ok(Started::Running(id)),
                 Claim::Ending(ending) => ending,
                 Claim::Full => {
-                    // The start turned recording on and may have opened a recording row: it
-                    // ends at once.
-                    let stop =
-                        recorder.call(move |s| s.stop(id, Timestamp::now().as_millisecond()));
-                    let _ = stop.await;
                     return Err(format!(
                         "at most {MAX_RECORDINGS} recordings can run at once; stop one first"
                     ));
