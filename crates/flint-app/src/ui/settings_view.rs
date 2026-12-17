@@ -471,6 +471,7 @@ pub const INVALID: &str =
 pub fn render_entry(page: &SettingsPage, theme: &Theme) -> impl IntoElement {
     h_flex()
         .id("settings-entry")
+        .key_context(registry::SIDEBAR_BUTTON)
         .flex_none()
         .w_full()
         .px_2()

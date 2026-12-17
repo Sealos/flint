@@ -3435,7 +3435,7 @@ fn tab_until(
     t: &TestWorkspace,
     mut done: impl FnMut(&mut TestAppContext) -> bool,
 ) -> bool {
-    (0..6).any(|_| {
+    (0..16).any(|_| {
         t.press(cx, "tab");
         done(cx)
     })

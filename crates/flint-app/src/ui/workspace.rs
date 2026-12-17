@@ -46,7 +46,7 @@ use super::detail::{
 use super::dock::{self, Dock, DockEvent, DockItem as _, DockTab, TabKey};
 use super::dock_model::{self, LiveBadge, LiveSessions, TabCluster, confirmed_servers};
 use super::external_secrets::ExternalSecretsView;
-use super::focus::{cycle_focus_within, release_unfocused_input};
+use super::focus::{RevealBlocks, Reveals, cycle_focus_within, release_unfocused_input};
 use super::icons::FlintIcon;
 use super::keep_watching;
 use super::list::combined::SelectCombinedRow;
@@ -367,6 +367,8 @@ pub struct Workspace {
     sidebar_focus: FocusHandle,
     /// Scrolls the cluster rows, so the keyboard cursor's row is brought into view.
     sidebar_scroll: ScrollHandle,
+    /// Focusable rows inside `cluster-list`, revealed when Tab or Shift-Tab lands inside one.
+    sidebar_blocks: RevealBlocks,
     /// The sidebar's keyboard cursor, once the arrows (or a click) moved it
     /// ([`Workspace::sidebar_cursor`]).
     sidebar_cursor: Option<String>,
@@ -635,6 +637,7 @@ impl Workspace {
             sidebar_cursor: None,
             cluster_filter,
             sidebar_scroll: ScrollHandle::new(),
+            sidebar_blocks: RevealBlocks::default(),
             history: keys::History::default(),
             namespaces: Vec::new(),
             namespaces_state: SyncState::Idle,
@@ -2205,6 +2208,7 @@ impl Workspace {
 
         // Scrolls by itself, so the keyboard cursor can bring a cluster row into view
         // (`Workspace::move_sidebar_cursor`): its rows are its children.
+        let mut reveals = Reveals::new(&self.sidebar_blocks, &self.sidebar_scroll);
         let mut list = v_flex()
             .id("cluster-list")
             .flex_1()
@@ -2314,6 +2318,13 @@ impl Workspace {
                 ),
                 theme,
             );
+            let row = if self.sets.picking() {
+                reveals
+                    .block(format!("pick-{}", cluster.info.name), row, cx)
+                    .into_any_element()
+            } else {
+                row
+            };
             list = if pinned && index == 0 && !self.sets.picking() {
                 list.child(
                     v_flex()
@@ -2342,13 +2353,28 @@ impl Workspace {
                 let copied = self.copied_path.as_deref();
                 list = list.child(
                     v_flex()
+                        .key_context(registry::SIDEBAR_BUTTON)
                         .px_2()
                         .pt_2()
                         .gap_1()
                         .children(missing.enumerate().map(|(i, (path, _))| {
-                            searched_path_row(i, path, false, copied == Some(path.as_path()), theme)
+                            reveals.block(
+                                format!("missing-path-{i}"),
+                                searched_path_row(
+                                    i,
+                                    path,
+                                    false,
+                                    copied == Some(path.as_path()),
+                                    theme,
+                                ),
+                                cx,
+                            )
                         }))
-                        .child(open_paths_settings_button()),
+                        .child(reveals.block(
+                            "open-paths-settings",
+                            open_paths_settings_button(),
+                            cx,
+                        )),
                 );
             }
         }
@@ -4423,6 +4449,7 @@ fn empty_state(
         None => "(not set)".to_owned(),
     };
     v_flex()
+        .key_context(registry::SIDEBAR_BUTTON)
         .px_2()
         .gap_1()
         .text_sm()

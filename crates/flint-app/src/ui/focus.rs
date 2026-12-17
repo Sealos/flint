@@ -43,15 +43,24 @@ pub fn link_focus_then<E: InteractiveElement>(
 }
 
 /// A focus handle for each block of a long screen made of buttons, kept from one frame to the
-/// next while the block is drawn, so the block Up or Down moved into can be scrolled into view.
+/// next while the block is drawn, so the block focus moved into can be scrolled into view.
 #[derive(Default)]
-pub struct RevealBlocks(RefCell<HashMap<SharedString, FocusHandle>>);
+pub struct RevealBlocks {
+    handles: RefCell<HashMap<SharedString, FocusHandle>>,
+    drawn: RefCell<Vec<(FocusHandle, DrawnAt)>>,
+}
 
 impl RevealBlocks {
     /// How many blocks the last frame drew, for tests.
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.0.borrow().len()
+        self.handles.borrow().len()
+    }
+
+    /// Scrolls `scroll` so the block holding focus, if any, is inside its view.
+    pub fn reveal_focused(&self, scroll: &ScrollHandle, window: &mut Window, cx: &App) {
+        let drawn = self.drawn.borrow().clone();
+        reveal_focused(&drawn, scroll, window, cx);
     }
 }
 
@@ -64,16 +73,15 @@ pub struct Reveals<'a> {
     scroll: &'a ScrollHandle,
     /// The last frame's handles; those of blocks not drawn again are dropped with this.
     previous: HashMap<SharedString, FocusHandle>,
-    drawn: Vec<(FocusHandle, DrawnAt)>,
 }
 
 impl<'a> Reveals<'a> {
     pub fn new(blocks: &'a RevealBlocks, scroll: &'a ScrollHandle) -> Self {
+        blocks.drawn.borrow_mut().clear();
         Self {
             blocks,
             scroll,
-            previous: blocks.0.take(),
-            drawn: Vec::new(),
+            previous: blocks.handles.take(),
         }
     }
 
@@ -92,11 +100,14 @@ impl<'a> Reveals<'a> {
             .remove(&key)
             .unwrap_or_else(|| cx.focus_handle());
         self.blocks
-            .0
+            .handles
             .borrow_mut()
             .insert(key.clone(), handle.clone());
         let drawn = DrawnAt::default();
-        self.drawn.push((handle.clone(), drawn.clone()));
+        self.blocks
+            .drawn
+            .borrow_mut()
+            .push((handle.clone(), drawn.clone()));
         let scroll = self.scroll.clone();
         div()
             .flex()
@@ -112,17 +123,27 @@ impl<'a> Reveals<'a> {
 
     /// What to run after Up or Down: `then`, and the block that took focus scrolls into view.
     pub fn after_move(self, then: AfterMove) -> AfterMove {
-        let (drawn, scroll) = (self.drawn, self.scroll.clone());
+        let drawn = self.blocks.drawn.borrow().clone();
+        let scroll = self.scroll.clone();
         Rc::new(move |window, cx| {
             then(window, cx);
-            for (handle, at) in &drawn {
-                if handle.contains_focused(window, cx)
-                    && let Some((bounds, offset)) = at.get()
-                {
-                    reveal(&scroll, bounds, offset, window);
-                }
-            }
+            reveal_focused(&drawn, &scroll, window, cx);
         })
+    }
+}
+
+fn reveal_focused(
+    drawn: &[(FocusHandle, DrawnAt)],
+    scroll: &ScrollHandle,
+    window: &mut Window,
+    cx: &App,
+) {
+    for (handle, at) in drawn {
+        if handle.contains_focused(window, cx)
+            && let Some((bounds, offset)) = at.get()
+        {
+            reveal(scroll, bounds, offset, window);
+        }
     }
 }
 
@@ -144,6 +165,41 @@ fn reveal(scroll: &ScrollHandle, bounds: Bounds<Pixels>, at: Point<Pixels>, wind
         scroll.set_offset(target);
         window.refresh();
     }
+}
+
+/// The tab stops inside `scope` (excluding `scope` itself), in the window's tab order.
+///
+/// Reads the last drawn frame, so a `scope` opened in this frame has no stops yet.
+/// Leaves focus where it was.
+pub fn tab_stops_within(
+    scope: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<FocusHandle> {
+    let start = window.focused(cx);
+    window.blur(cx);
+    let mut stops = Vec::new();
+    let mut first = None;
+    loop {
+        window.focus_next(cx);
+        let Some(now) = window.focused(cx) else {
+            break;
+        };
+        if first.as_ref() == Some(&now) {
+            break;
+        }
+        if first.is_none() {
+            first = Some(now.clone());
+        }
+        if now != *scope && scope.contains_focused(window, cx) {
+            stops.push(now);
+        }
+    }
+    match start {
+        Some(start) => window.focus(&start, cx),
+        None => window.blur(cx),
+    }
+    stops
 }
 
 /// Moves focus to the next (or previous) tab stop inside `scope`, wrapping around: the window's
@@ -201,11 +257,12 @@ mod tests {
     use gpui_kit::component::input::{Input, InputState};
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
-        AppContext as _, Context, Entity, FocusHandle, Focusable as _, IntoElement,
-        ParentElement as _, Render, ScrollHandle, TestAppContext, Window, WindowOptions, div,
+        AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
+        IntoElement, ParentElement as _, Render, ScrollHandle, TestAppContext, Window,
+        WindowOptions, div,
     };
 
-    use super::{RevealBlocks, Reveals, release_unfocused_input};
+    use super::{RevealBlocks, Reveals, release_unfocused_input, tab_stops_within};
 
     // A block keeps its focus handle while it is drawn frame after frame; one no longer drawn
     // leaves nothing behind.
@@ -218,8 +275,12 @@ mod tests {
                 for key in keys {
                     drop(reveals.block(*key, div(), cx));
                 }
-                let handles = reveals.drawn.iter().map(|(handle, _)| handle.clone());
-                handles.collect::<Vec<_>>()
+                blocks
+                    .drawn
+                    .borrow()
+                    .iter()
+                    .map(|(handle, _)| handle.clone())
+                    .collect::<Vec<_>>()
             };
             let first = frame(&["a", "b"]);
             let second = frame(&["b", "c"]);
@@ -291,5 +352,61 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         weak.assert_released();
+    }
+
+    struct ScopedStops {
+        scope: FocusHandle,
+        first: FocusHandle,
+        second: FocusHandle,
+        outside: FocusHandle,
+    }
+
+    impl Render for ScopedStops {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .child(
+                    div()
+                        .track_focus(&self.scope)
+                        .child(div().track_focus(&self.first))
+                        .child(div().track_focus(&self.second)),
+                )
+                .child(div().track_focus(&self.outside))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn tab_stops_within_lists_stops_in_order_and_keeps_focus(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| ScopedStops {
+                    scope: cx.focus_handle(),
+                    first: cx.focus_handle().tab_stop(true),
+                    second: cx.focus_handle().tab_stop(true),
+                    outside: cx.focus_handle().tab_stop(true),
+                })
+            })
+            .unwrap()
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let (scope, first, second, outside) = view.read_with(cx, |v, _| {
+            (
+                v.scope.clone(),
+                v.first.clone(),
+                v.second.clone(),
+                v.outside.clone(),
+            )
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.focus(&second, cx);
+            let stops = tab_stops_within(&scope, window, cx);
+            assert_eq!(stops, vec![first.clone(), second.clone()]);
+            assert!(second.is_focused(window), "leaves focus where it was");
+            assert!(!stops.contains(&outside));
+            assert!(!stops.contains(&scope));
+        })
+        .unwrap();
     }
 }

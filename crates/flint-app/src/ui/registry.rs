@@ -2404,15 +2404,18 @@ const NAMESPACE_PICKER_KEYS: &str = "NamespacePicker || (NamespacePicker > Input
 const TEXT_FIELD: &str = "Input";
 /// The cluster sidebar's key context, while it has focus.
 pub const SIDEBAR: &str = "ClusterSidebar";
+/// A button or checkbox inside the cluster sidebar: Enter and Space belong to it, not the rows.
+pub const SIDEBAR_BUTTON: &str = "SidebarButton";
 /// The search field hands its arrows and Enter to the visible cluster rows.
 pub const CLUSTER_FILTER: &str = "ClusterFilter";
 /// The Recordings screen, outside a text field.
 const RECORDINGS_PLAIN: &str = "Recordings && !Input";
 /// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
 const PANE_KEYS: &str = "(Workspace && !Input) || (ClusterFilter > Input)";
-/// The sidebar's rows without its filter, where Space types a space.
-const SIDEBAR_ROW_KEYS: &str = "ClusterSidebar && !Input";
-const SIDEBAR_KEYS: &str = "(ClusterSidebar && !Input) || (ClusterFilter > Input)";
+/// The sidebar's rows without its filter or buttons, where Space types a space or clicks a button.
+const SIDEBAR_ROW_KEYS: &str = "ClusterSidebar && !Input && !SidebarButton";
+const SIDEBAR_KEYS: &str =
+    "(ClusterSidebar && !Input && !SidebarButton) || (ClusterFilter > Input)";
 /// The navigation's key context, while it has focus.
 pub const NAVIGATION: &str = "Navigation";
 /// Plain keys in the navigation: deeper than the workspace's, so they win there.
@@ -3932,14 +3935,16 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         // controls, and a shell tab sends them to the shell.
         Spec::unit::<FocusNextPane>(
             "Focus Next Pane",
-            "Move focus to the next pane: clusters, navigation, the main view (Home, a cluster \
-             set, the sign-in switch, overview or list), detail, dock.",
+            "Move focus to the next stop: clusters, the sidebar's filter and buttons, navigation, \
+             the main view (Home, a cluster set, the sign-in switch, overview or list), detail, \
+             dock.",
         )
         .of(C::View, S::Workspace)
         .keys(&["tab"], Some(PANE_KEYS)),
         Spec::unit::<FocusPreviousPane>(
             "Focus Previous Pane",
-            "Move focus to the previous pane: dock, detail, the main view, navigation, clusters.",
+            "Move focus to the previous stop: dock, detail, the main view, navigation, the \
+             sidebar's buttons and filter, clusters.",
         )
         .of(C::View, S::Workspace)
         .keys(&["shift-tab"], Some(PANE_KEYS)),

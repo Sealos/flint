@@ -70,8 +70,20 @@ fn start_history_here(cx: &mut TestAppContext, t: &TestWorkspace) {
     t.workspace.update(cx, |ws, _| ws.forget_places());
 }
 
-// covers UP-33: Tab moves focus sidebar, navigation, list, detail and around again; Shift-Tab
-// goes the other way. From nowhere in particular, Tab starts at the sidebar.
+/// Presses Tab until `focus(cx, t)` reaches `wanted`.
+fn tab_to(cx: &mut TestAppContext, t: &TestWorkspace, wanted: Focus) {
+    for _ in 0..16 {
+        t.press(cx, "tab");
+        if focus(cx, t) == wanted {
+            return;
+        }
+    }
+    panic!("Tab did not reach {wanted:?}; landed on {:?}", focus(cx, t));
+}
+
+// covers UP-33 (#1259): Tab moves focus through the sidebar (rows, filter, buttons in visual
+// order), navigation, list, detail and around again; Shift-Tab goes the other way. From nowhere
+// in particular, Tab starts at the sidebar.
 #[gpui_kit::test]
 async fn tab_and_shift_tab_cycle_the_panes(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -79,25 +91,46 @@ async fn tab_and_shift_tab_cycle_the_panes(cx: &mut TestAppContext) {
     pods_with_detail(cx, &t).await;
     t.focus_workspace(cx);
     assert_eq!(focus(cx, &t), Focus::Workspace);
-    let order = [
-        Focus::Sidebar,
-        Focus::ClusterFilter,
-        Focus::Navigation,
-        Focus::List,
-        Focus::Detail,
-        Focus::Sidebar,
+    let buttons = [
+        "open-home",
+        "open-recordings",
+        "toggle-cluster-picking",
+        "open-settings",
     ];
-    for wanted in order {
+    for wanted in [Focus::Sidebar, Focus::ClusterFilter] {
         t.press(cx, "tab");
         assert_eq!(focus(cx, &t), wanted);
     }
+    for id in buttons {
+        t.press(cx, "tab");
+        assert_eq!(
+            t.find(cx, id).unwrap().focused(),
+            Some(true),
+            "Tab reaches {id}"
+        );
+    }
     for wanted in [
-        Focus::Detail,
-        Focus::List,
         Focus::Navigation,
-        Focus::ClusterFilter,
+        Focus::List,
+        Focus::Detail,
         Focus::Sidebar,
     ] {
+        t.press(cx, "tab");
+        assert_eq!(focus(cx, &t), wanted);
+    }
+    for wanted in [Focus::Detail, Focus::List, Focus::Navigation] {
+        t.press(cx, "shift-tab");
+        assert_eq!(focus(cx, &t), wanted);
+    }
+    for id in buttons.into_iter().rev() {
+        t.press(cx, "shift-tab");
+        assert_eq!(
+            t.find(cx, id).unwrap().focused(),
+            Some(true),
+            "Shift-Tab returns to {id}"
+        );
+    }
+    for wanted in [Focus::ClusterFilter, Focus::Sidebar] {
         t.press(cx, "shift-tab");
         assert_eq!(focus(cx, &t), wanted);
     }
@@ -206,9 +239,7 @@ async fn tab_reaches_the_dock(cx: &mut TestAppContext) {
     t.press(cx, "shift-tab");
     assert_eq!(focus(cx, &t), Focus::Shell);
     t.focus_workspace(cx);
-    for _ in 0..5 {
-        t.press(cx, "tab");
-    }
+    tab_to(cx, &t, Focus::Detail);
     assert_eq!(focus(cx, &t), Focus::Detail);
     t.press(cx, "tab");
     assert_eq!(focus(cx, &t), Focus::Shell);
@@ -259,9 +290,7 @@ async fn the_navigation_moves_opens_expands_and_collapses(cx: &mut TestAppContex
     let t = open_workspace(cx, dir.path()).await;
     t.connect_alpha(cx, standard_sections()).await;
     t.focus_workspace(cx);
-    t.press(cx, "tab");
-    t.press(cx, "tab");
-    t.press(cx, "tab");
+    tab_to(cx, &t, Focus::Navigation);
     assert_eq!(focus(cx, &t), Focus::Navigation);
     assert_eq!(
         nav_cursor(&nav(cx, &t)).as_deref(),
@@ -556,8 +585,7 @@ async fn the_cursor_ring_shifts_nothing(cx: &mut TestAppContext) {
     t.press(cx, "tab");
     assert_eq!(sidebar_cursor(cx, &t).as_deref(), Some("kind-alpha"));
     assert_eq!(origin(cx, "cluster-dot-kind-alpha"), dot);
-    t.press(cx, "tab");
-    t.press(cx, "tab");
+    tab_to(cx, &t, Focus::Navigation);
     assert_eq!(
         nav_cursor(&nav(cx, &t)).as_deref(),
         Some("section:Workloads")
@@ -1052,9 +1080,7 @@ async fn enter_on_the_open_kind_focuses_its_list(cx: &mut TestAppContext) {
     let t = open_workspace(cx, dir.path()).await;
     t.open_pods(cx, &[("demo", "api", 0)]).await;
     t.focus_workspace(cx);
-    t.press(cx, "tab");
-    t.press(cx, "tab");
-    t.press(cx, "tab");
+    tab_to(cx, &t, Focus::Navigation);
     assert_eq!(focus(cx, &t), Focus::Navigation);
     assert_eq!(nav_cursor(&nav(cx, &t)).as_deref(), Some("kind:pods"));
     t.press(cx, "enter");
@@ -1114,10 +1140,7 @@ async fn the_list_and_the_detail_pane_show_focus(cx: &mut TestAppContext) {
     };
     t.focus_workspace(cx);
     assert_eq!(rings(cx), (false, false));
-    t.press(cx, "tab");
-    t.press(cx, "tab");
-    t.press(cx, "tab");
-    t.press(cx, "tab");
+    tab_to(cx, &t, Focus::List);
     assert_eq!(focus(cx, &t), Focus::List);
     assert_eq!(rings(cx), (true, false));
     t.press(cx, "tab");
@@ -1131,4 +1154,204 @@ async fn the_list_and_the_detail_pane_show_focus(cx: &mut TestAppContext) {
     assert_eq!(rings(cx), (true, false));
     t.click(cx, "row-uid-api");
     assert_eq!(t.selected(cx).as_deref(), Some("api"));
+}
+
+// covers #1259: Tab steps through saved sets alongside the other sidebar buttons in visual order,
+// Shift-Tab walks back the same way, Enter still activates the focused button, and Connect to
+// Selected Cluster works from a focused sidebar button.
+#[gpui_kit::test]
+async fn tab_reaches_sidebar_buttons_and_activate_selected_cluster_works_there(
+    cx: &mut TestAppContext,
+) {
+    use flint_core::cluster_sets::ClusterSet;
+    use flint_core::settings::ClusterPin;
+    use gpui_kit::test::TestWindowExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let pins = vec![
+        ClusterPin::new("kind-alpha".to_owned(), "https://alpha.invalid".to_owned()),
+        ClusterPin::new("kind-beta".to_owned(), "https://beta.invalid".to_owned()),
+    ];
+    t.workspace.update(cx, |ws, cx| {
+        ws.sets.saved = vec![ClusterSet::new("prod", pins).unwrap()];
+        cx.notify();
+    });
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    t.focus_workspace(cx);
+
+    let buttons = [
+        "open-home",
+        "open-recordings",
+        "open-set-prod",
+        "toggle-cluster-picking",
+        "open-settings",
+    ];
+    t.press(cx, "tab");
+    assert_eq!(focus(cx, &t), Focus::Sidebar);
+    t.press(cx, "tab");
+    assert_eq!(focus(cx, &t), Focus::ClusterFilter);
+    for id in buttons {
+        t.press(cx, "tab");
+        assert_eq!(
+            t.find(cx, id).unwrap().focused(),
+            Some(true),
+            "Tab reaches {id}"
+        );
+    }
+    // Shift-Tab steps back through the same buttons in reverse.
+    for id in buttons.into_iter().rev().skip(1) {
+        t.press(cx, "shift-tab");
+        assert_eq!(
+            t.find(cx, id).unwrap().focused(),
+            Some(true),
+            "Shift-Tab returns to {id}"
+        );
+    }
+
+    // Focus open-settings via Tab: Enter opens Settings (not a cluster), and
+    // ActivateSelectedCluster connects to the selected cluster.
+    for _ in 0..4 {
+        t.press(cx, "tab");
+    }
+    assert_eq!(t.find(cx, "open-settings").unwrap().focused(), Some(true));
+    t.press(cx, "enter");
+    assert!(t.workspace.read_with(cx, |ws, _| ws.settings_page.open));
+    assert_eq!(
+        t.workspace
+            .read_with(cx, |ws, _| ws.shown_cluster().map(str::to_owned)),
+        None,
+        "Enter on Settings did not connect to a cluster"
+    );
+    t.press(cx, "escape");
+    assert!(!t.workspace.read_with(cx, |ws, _| ws.settings_page.open));
+
+    // Tab back to open-settings and invoke Connect to Selected Cluster.
+    t.focus_workspace(cx);
+    for _ in 0..7 {
+        t.press(cx, "tab");
+    }
+    assert_eq!(t.find(cx, "open-settings").unwrap().focused(), Some(true));
+    assert_eq!(sidebar_cursor(cx, &t).as_deref(), Some("kind-alpha"));
+    t.dispatch(
+        cx,
+        "sidebar::ActivateSelectedCluster",
+        serde_json::Value::Null,
+    )
+    .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).shown_cluster() == Some("kind-alpha")
+    })
+    .await;
+}
+
+// covers #1259: while picking clusters for a set, Tab and Shift-Tab scroll the sidebar's cluster
+// list so the focused checkbox is always visible, including when wrapping around to the first or
+// last checkbox.
+#[gpui_kit::test]
+async fn tab_scrolls_sidebar_list_to_focused_pick_checkbox(cx: &mut TestAppContext) {
+    use gpui_kit::px;
+
+    use crate::ui::support_tests::{kubeconfig_yaml, open_workspace_with};
+
+    const CLUSTERS: usize = 25;
+    let names: Vec<String> = (0..CLUSTERS).map(|i| format!("cluster-{i:02}")).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), {
+        let names = names.clone();
+        move |dir, servers| {
+            let kubeconfig = dir.join("kubeconfig");
+            let entries: Vec<(&str, &str)> = names
+                .iter()
+                .map(|name| (name.as_str(), servers.silent.as_str()))
+                .collect();
+            std::fs::write(&kubeconfig, kubeconfig_yaml(&entries)).unwrap();
+            vec![kubeconfig]
+        }
+    })
+    .await;
+
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", json!(null))
+        .unwrap();
+    let first_id = format!("pick-{}", names[0]);
+    let last_id = format!("pick-{}", names[CLUSTERS - 1]);
+
+    // Confirm the cluster list actually overflows before Tabbing.
+    let list_view = |cx: &mut TestAppContext| {
+        t.workspace
+            .read_with(cx, |ws, _| ws.sidebar_scroll.bounds())
+    };
+    let scroll_y = |cx: &mut TestAppContext| {
+        t.workspace
+            .read_with(cx, |ws, _| ws.sidebar_scroll.offset().y)
+    };
+    let initial_last = t.find(cx, last_id.clone()).unwrap().bounds();
+    let view = list_view(cx);
+    assert!(
+        initial_last.bottom() > view.bottom(),
+        "expected {last_id} ({initial_last:?}) to start below {view:?}"
+    );
+    assert_eq!(scroll_y(cx), px(0.));
+
+    let assert_visible = |cx: &mut TestAppContext, id: &str| {
+        let box_el = t.find(cx, id.to_owned()).unwrap();
+        assert_eq!(box_el.focused(), Some(true), "expected focus on {id}");
+        let at = box_el.bounds();
+        let view = list_view(cx);
+        assert!(
+            at.top() >= view.top() - px(1.) && at.bottom() <= view.bottom() + px(1.),
+            "{id} at {at:?} is outside {view:?}"
+        );
+    };
+
+    // Tab into the sidebar and through every pick checkbox down to the last one below the fold.
+    t.focus_workspace(cx);
+    for _ in 0..3 {
+        t.press(cx, "tab");
+    }
+    for name in &names {
+        t.press(cx, "tab");
+        assert_visible(cx, &format!("pick-{name}"));
+    }
+    let scrolled_down = scroll_y(cx);
+    assert!(
+        scrolled_down < px(0.),
+        "sidebar list should have scrolled down; offset is {scrolled_down:?}"
+    );
+
+    // Continue Tabbing until focus wraps around back to the first checkbox: it scrolls back up.
+    let mut wrapped_to_first = false;
+    for _ in 0..30 {
+        t.press(cx, "tab");
+        if t.find(cx, first_id.clone()).unwrap().focused() == Some(true) {
+            wrapped_to_first = true;
+            break;
+        }
+    }
+    assert!(wrapped_to_first, "Tab did not wrap back to {first_id}");
+    assert_visible(cx, &first_id);
+    assert!(
+        scroll_y(cx) > scrolled_down,
+        "sidebar list should have scrolled back up; offset is {:?} (was {scrolled_down:?})",
+        scroll_y(cx)
+    );
+
+    // Shift-Tab backwards until focus wraps to the last checkbox: it scrolls back down.
+    let mut wrapped_to_last = false;
+    for _ in 0..30 {
+        t.press(cx, "shift-tab");
+        if t.find(cx, last_id.clone()).unwrap().focused() == Some(true) {
+            wrapped_to_last = true;
+            break;
+        }
+    }
+    assert!(wrapped_to_last, "Shift-Tab did not wrap to {last_id}");
+    assert_visible(cx, &last_id);
+    assert!(
+        scroll_y(cx) < px(0.),
+        "sidebar list should have scrolled down on Shift-Tab wrap; offset is {:?}",
+        scroll_y(cx)
+    );
 }

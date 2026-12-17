@@ -980,6 +980,13 @@ async fn the_cluster_filter_has_a_shortcut_a_tab_stop_and_esc_leaves_it(cx: &mut
     t.dispatch(cx, "workspace::FocusNextPane", json!(null))
         .unwrap();
     assert_eq!(in_filter(cx), (true, false));
+    // From the filter, Tab steps into the sidebar's buttons and Shift-Tab returns to the filter.
+    t.dispatch(cx, "workspace::FocusNextPane", json!(null))
+        .unwrap();
+    assert_eq!(t.find(cx, "open-home").unwrap().focused(), Some(true));
+    t.dispatch(cx, "workspace::FocusPreviousPane", json!(null))
+        .unwrap();
+    assert_eq!(in_filter(cx), (true, false));
     t.dispatch(cx, "workspace::FocusPreviousPane", json!(null))
         .unwrap();
     assert_eq!(in_filter(cx), (false, true));
