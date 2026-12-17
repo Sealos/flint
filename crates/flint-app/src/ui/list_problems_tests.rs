@@ -185,10 +185,21 @@ fn a_scoped_badge_says_it_counts_only_the_selected_namespaces() {
     let scoped = nav_badges(std::slice::from_ref(&problems), &["default".to_owned()]);
     assert_eq!(
         scoped[&KindId::pods()].detail,
-        "1 object with problems in the selected namespaces"
+        "1 problem in the selected namespaces"
     );
     let all = nav_badges(&[problems], &[]);
-    assert_eq!(all[&KindId::pods()].detail, "1 object with problems");
+    assert_eq!(all[&KindId::pods()].detail, "1 problem");
+}
+
+#[test]
+fn an_unknown_badge_still_names_the_namespace_scope() {
+    let badges = nav_badges(&[ClusterProblems::unchecked()], &["default".to_owned()]);
+    let badge = &badges[&KindId::pods()];
+    assert_eq!(badge.text, "?");
+    assert_eq!(
+        badge.detail,
+        "Problems cannot be checked in the selected namespaces"
+    );
 }
 
 #[test]
@@ -451,7 +462,10 @@ fn a_set_counts_what_it_could_check_and_says_the_rest_is_unknown() {
     let badges = nav_badges(&[found.clone(), ClusterProblems::unchecked()], &[]);
     let ProblemBadge { text, detail } = &badges[&KindId::pods()];
     assert_eq!(text, "2+");
-    assert!(detail.contains("1 of 2 clusters"));
+    assert_eq!(
+        detail,
+        "2 problems, some checks couldn't run (1 of 2 clusters)"
+    );
 
     let mut filter = ProblemFilter::default();
     filter.toggle();
