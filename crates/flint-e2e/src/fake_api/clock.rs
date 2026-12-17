@@ -139,12 +139,20 @@ pub struct Clock {
 impl Clock {
     /// A clock on which fixture time [`FIXTURE_NOW`] is `now`.
     pub fn new(now: SystemTime) -> Self {
+        Self::from_override(Some(now))
+    }
+
+    pub(super) fn from_override(now: Option<SystemTime>) -> Self {
+        // Count elapsed time before sampling wall time. A delay between the two
+        // reads must not put live log lines behind a client's sinceTime.
+        let running_since = Instant::now();
+        let now = now.unwrap_or_else(SystemTime::now);
         let now_at_start = unix(now);
         Clock {
             shift: now_at_start - FIXTURE_NOW_SECONDS,
             elapsed: Arc::new(Mutex::new(Elapsed {
                 counted: Duration::ZERO,
-                running_since: Some(Instant::now()),
+                running_since: Some(running_since),
             })),
             now_at_start,
             start_precise: Timestamp::try_from(now).unwrap_or(Timestamp::UNIX_EPOCH),

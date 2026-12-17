@@ -561,7 +561,7 @@ mod tests {
     async fn the_clock_moves_ages_and_new_timestamps() {
         let start: i64 = 1_900_000_000;
         let server = FakeApiServer::start_with(Options {
-            now: UNIX_EPOCH + Duration::from_secs(start.unsigned_abs()),
+            now: Some(UNIX_EPOCH + Duration::from_secs(start.unsigned_abs())),
             ..Options::default()
         })
         .await

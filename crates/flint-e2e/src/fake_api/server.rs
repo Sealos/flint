@@ -49,8 +49,9 @@ pub struct Options {
     /// rejected the way a server without the WatchList feature rejects them, so clients fall
     /// back to list and watch.
     pub streaming_lists: bool,
-    /// The server's "now": fixture timestamps are shifted so the recording instant is this.
-    pub now: SystemTime,
+    /// Override the instant to which fixture time is shifted. By default the clock reads
+    /// wall time when it starts, after fixture loading and TLS setup.
+    pub now: Option<SystemTime>,
     /// Resources answered without Tables (plain lists and plain watch events), as aggregated
     /// API servers that ignore `as=Table` do.
     pub plain_only: Vec<Gvr>,
@@ -117,7 +118,7 @@ impl Default for Options {
         Options {
             fixtures: PathBuf::from(FIXTURES_DIR),
             streaming_lists: true,
-            now: SystemTime::now(),
+            now: None,
             plain_only: Vec::new(),
             kubelet_websockets: true,
             accept_creates: false,
@@ -461,7 +462,7 @@ impl FakeApiServer {
             .context("binding the fake API server")?;
         let addr = listener.local_addr()?;
         let (shutdown_tx, shutdown) = watch::channel(());
-        let clock = Clock::new(options.now);
+        let clock = Clock::from_override(options.now);
         let mut state = State::new(&fixtures);
         variants::remove_hidden_crds(&mut state, &fixtures, &options.hidden);
         variants::declare_scale(&mut state, &fixtures, &options.scaled)?;
