@@ -177,8 +177,19 @@ fn up_03_connect_to_a_cluster() -> Result<()> {
         assert_eq!(app.state()?["main"]["view"], "connecting");
     }
     let state = app.wait_for("/main/view", Equals("connected".into()))?;
-    assert_eq!(cluster_conn(&state, &cluster.context), "connected");
+    // The main area and the sidebar row read one store, so they agree in the same state.
+    assert_eq!(
+        sidebar(&state, &cluster.context)["presence"],
+        "live",
+        "{state}"
+    );
     assert_eq!(sidebar(&state, &cluster.context)["active"], true);
+    // The connection's own event, which carries the server version, follows the store's update.
+    let state = app.wait_for(
+        "/clusters",
+        Any(json!({"name": cluster.context, "connection": "connected"})),
+    )?;
+    assert_eq!(cluster_conn(&state, &cluster.context), "connected");
     let version = state["main"]["version"].as_str().unwrap_or_default();
     assert!(version.starts_with('v'), "server version: {state}");
     app.screenshot_themes("up03-connected")?;

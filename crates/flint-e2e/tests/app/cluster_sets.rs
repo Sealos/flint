@@ -1258,10 +1258,19 @@ fn up_85_watch_a_set_as_one_unit() -> Result<()> {
     let app = App::launch(AppOptions::new(two.kubeconfig()))?;
     connect(&app, A)?;
     open_together(&app, &[A, B])?;
-    app.wait_for(
-        "/sets/open/members",
-        Any(json!({"cluster": B, "watch": "not watched"})),
-    )?;
+    // A running set reads each member, so each is watching; none is kept, so none posts alerts.
+    for cluster in [A, B] {
+        app.wait_for(
+            "/sets/open/members",
+            Any(json!({"cluster": cluster, "watch": "watching · alerts off"})),
+        )?;
+    }
+    ensure!(
+        !std::fs::read_to_string(app.config_dir().join("settings.toml"))
+            .unwrap_or_default()
+            .contains("[[watched_clusters]]"),
+        "nothing kept watching before Watch Set"
+    );
 
     app.dispatch("cluster_sets::WatchClusterSet", Value::Null)?;
     app.wait_for(
@@ -1393,7 +1402,7 @@ fn up_85_home_ranks_saved_sets_worst_first() -> Result<()> {
         },
     )?;
     assert!(
-        text(&state["main"]["sets"][1]["line"]).contains("not fully checked"),
+        text(&state["main"]["sets"][1]["line"]).ends_with(" · 1 not watched"),
         "{}",
         state["main"]["sets"]
     );
@@ -1461,7 +1470,7 @@ fn set_row_pods_metrics_and_logs_stay_on_the_rows_member() -> Result<()> {
     app.wait_for(ROWS, Any(json!({"name": POD, "cells_by_column": {"Cluster": B, "CPU": "250m", "Memory": "64Mi"}})))?;
     app.wait_for(
         ROWS,
-        Any(json!({"name": POD, "cells_by_column": {"Cluster": A, "CPU": "", "Memory": ""}})),
+        Any(json!({"name": POD, "cells_by_column": {"Cluster": A, "CPU": "—", "Memory": "—"}})),
     )?;
 
     app.open_view("statefulsets.apps")?;

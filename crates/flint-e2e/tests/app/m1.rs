@@ -100,10 +100,10 @@ fn up_20_browse_pods_with_live_updates() -> Result<()> {
     assert!(row(&state, "scaled-up").is_null());
     eprintln!("add, modify and delete shown in {:?}", start.elapsed());
 
-    // Age keeps counting.
+    // Age keeps counting. Past a minute a list age is in whole minutes, so it moves within one.
     let age = |s: &Value| row(s, "crash-loop")["cells_by_column"]["Age"].clone();
     let before = age(&app.state()?);
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + Duration::from_secs(60) + WAIT;
     while age(&app.state()?) == before {
         assert!(Instant::now() < deadline, "Age stayed at {before}");
         std::thread::sleep(Duration::from_millis(250));
