@@ -72,7 +72,7 @@ base64 = "0.23.1"
 # Helm release records are gzipped JSON (`flint_core::helm`); already in the tree.
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 # The recordings store (ADR-0018), with SQLite compiled in (github.com/rusqlite/rusqlite).
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 # The server side of the fake exec WebSocket: the same tokio-tungstenite kube's client uses.
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 # Generates the fake server's throwaway CA and certificate at test time (github.com/rustls/rcgen).
