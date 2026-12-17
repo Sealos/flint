@@ -183,14 +183,68 @@ pub fn copy_error_button(id: impl Into<ElementId>) -> Button {
 /// faint to tell selected apart. Put it in a `relative()` element; `inset` keeps it off the
 /// element's top and bottom, so it sits clear of rounded corners.
 pub fn selection_edge(color: Hsla, inset: Pixels) -> Div {
+    selection_edge_with_width(color, inset, px(2.))
+}
+
+/// Like [`selection_edge`], with an explicit bar width (for example, a thicker bar on a
+/// keyboard-focused selected row).
+pub fn selection_edge_with_width(color: Hsla, inset: Pixels, width: Pixels) -> Div {
     div()
         .absolute()
         .left_0()
         .top(inset)
         .bottom(inset)
-        .w(px(2.))
+        .w(width)
         .rounded_full()
         .bg(color)
+}
+
+/// The visual treatment of a selected row in a resource list, split by whether the list has
+/// keyboard focus (#1211).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelectedRowStyle {
+    /// Accent-tinted row fill, distinct from the neutral `theme.table_hover`.
+    pub fill: Hsla,
+    /// Accent-tinted fill while the pointer hovers over the selected row.
+    pub hover_fill: Hsla,
+    /// Left accent bar colour.
+    pub edge_color: Hsla,
+    /// Left accent bar width.
+    pub edge_width: Pixels,
+    /// Optional 1 px inset focus ring around the row when the list has keyboard focus.
+    pub focus_ring: Option<Hsla>,
+}
+
+/// The style of a selected row in a resource list (`list.rs` and `list_combined.rs`), depending on
+/// whether the list currently holds keyboard focus.
+///
+/// An unfocused selected row stays clearly distinct from a hovered grey row (`theme.table_hover`),
+/// while a focused selected row adds a stronger accent fill, a thicker full-strength accent edge,
+/// and a 1 px focus ring so keyboard focus is unmistakable without a mouse.
+pub fn selected_row_style(theme: &Theme, list_focused: bool) -> SelectedRowStyle {
+    if list_focused {
+        SelectedRowStyle {
+            fill: theme.table_active_border.opacity(0.17),
+            hover_fill: theme.table_active_border.opacity(0.20),
+            edge_color: theme.table_active_border,
+            edge_width: px(3.),
+            focus_ring: Some(theme.ring),
+        }
+    } else {
+        SelectedRowStyle {
+            fill: theme.table_active,
+            hover_fill: theme.table_active_border.opacity(0.17),
+            edge_color: theme.table_active_border.opacity(0.6),
+            edge_width: px(2.),
+            focus_ring: None,
+        }
+    }
+}
+
+/// A 1 px inset focus ring drawn over a keyboard-focused selected row, without shifting layout or
+/// intercepting clicks. Put it inside a `relative()` row element.
+pub fn selected_row_focus_ring(color: Hsla) -> Div {
+    div().absolute().inset_0().border_1().border_color(color)
 }
 
 /// A small status dot: filled with `color`, or a ring of it where `filled` is false (the nav's
@@ -312,7 +366,7 @@ pub(super) mod tests {
     // Not `super::*`: that brings in `gpui_kit::test`, which shadows the std `#[test]`.
     use super::{
         THEMES, chrome, cursor_ring, log_current_line, log_current_match, log_match,
-        log_source_colors, resolve, status_dot, themes,
+        log_source_colors, resolve, selected_row_style, status_dot, themes,
     };
     use crate::ui::accent::{ACCENT, CANDIDATES};
     use flint_core::Appearance;
@@ -1129,6 +1183,171 @@ pub(super) mod tests {
         // Symmetric.
         let (a, b) = (hex("#1f5fbf"), hex("#266b0e"));
         assert!((delta_e(a, b) - delta_e(b, a)).abs() < 0.01);
+    }
+
+    /// Composites a possibly translucent colour over an opaque base into an opaque `Hsla`.
+    fn composite(top: Hsla, base: Hsla) -> Hsla {
+        let [r, g, b] = over(top, base);
+        Hsla::from(Rgba { r, g, b, a: 1. })
+    }
+
+    // covers #1211: hovered rows (neutral grey) and selected rows (accent-tinted) must be clearly
+    // distinct in both light and dark themes, whether or not the list has keyboard focus.
+    #[test]
+    fn selected_row_fill_differs_from_hover_in_both_themes() {
+        const MIN_UNFOCUSED_APART: f32 = 6.0;
+        const MIN_FOCUSED_APART: f32 = 8.0;
+        let mut failures = Vec::new();
+        for accent in CANDIDATES {
+            let (light, dark) = themes(&accent);
+            for t in [resolved(light), resolved(dark)] {
+                let hover = composite(t.table_hover, t.background);
+                let unfocused = selected_row_style(&t, false);
+                let focused = selected_row_style(&t, true);
+                let unfocused_fill = composite(unfocused.fill, t.background);
+                let focused_fill = composite(focused.fill, t.background);
+                let unfocused_hover = composite(unfocused.hover_fill, t.background);
+                let focused_hover = composite(focused.hover_fill, t.background);
+
+                let d_unfocused = delta_e(unfocused_fill, hover);
+                if d_unfocused < MIN_UNFOCUSED_APART {
+                    failures.push(format!(
+                        "{} / {}: unfocused selected vs hover differs by {d_unfocused:.1}, needs {MIN_UNFOCUSED_APART}",
+                        t.theme_name(),
+                        accent.name
+                    ));
+                }
+                let d_focused = delta_e(focused_fill, hover);
+                if d_focused < MIN_FOCUSED_APART {
+                    failures.push(format!(
+                        "{} / {}: focused selected vs hover differs by {d_focused:.1}, needs {MIN_FOCUSED_APART}",
+                        t.theme_name(),
+                        accent.name
+                    ));
+                }
+                if d_focused <= d_unfocused {
+                    failures.push(format!(
+                        "{} / {}: focused fill ({d_focused:.1}) should stand further from hover than unfocused ({d_unfocused:.1})",
+                        t.theme_name(),
+                        accent.name
+                    ));
+                }
+                if delta_e(unfocused_hover, hover) < MIN_UNFOCUSED_APART
+                    || delta_e(focused_hover, hover) < MIN_FOCUSED_APART
+                {
+                    failures.push(format!(
+                        "{} / {}: hovered selected row should stay distinct from plain hover",
+                        t.theme_name(),
+                        accent.name
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    // covers #1211: a keyboard-focused selected row is visibly stronger than an unfocused one.
+    #[test]
+    fn focused_selected_row_is_visibly_stronger_than_unfocused() {
+        let mut failures = Vec::new();
+        for accent in CANDIDATES {
+            let (light, dark) = themes(&accent);
+            for t in [resolved(light), resolved(dark)] {
+                let unfocused = selected_row_style(&t, false);
+                let focused = selected_row_style(&t, true);
+                assert_ne!(focused, unfocused);
+                assert!(
+                    focused.fill.a > unfocused.fill.a,
+                    "{} / {}: focused fill should be stronger than unfocused",
+                    t.theme_name(),
+                    accent.name
+                );
+                assert!(
+                    focused.hover_fill.a > focused.fill.a
+                        && unfocused.hover_fill.a > unfocused.fill.a,
+                    "{} / {}: hovering a selected row should strengthen its tint",
+                    t.theme_name(),
+                    accent.name
+                );
+                assert!(
+                    focused.edge_width > unfocused.edge_width,
+                    "{} / {}: focused edge should be wider than unfocused",
+                    t.theme_name(),
+                    accent.name
+                );
+                assert!(
+                    focused.edge_color.a > unfocused.edge_color.a,
+                    "{} / {}: focused edge should be brighter than unfocused",
+                    t.theme_name(),
+                    accent.name
+                );
+                assert!(unfocused.focus_ring.is_none());
+                let Some(ring) = focused.focus_ring else {
+                    failures.push(format!(
+                        "{} / {}: focused selected row needs a focus ring",
+                        t.theme_name(),
+                        accent.name
+                    ));
+                    continue;
+                };
+                for (what, color) in [("focused edge", focused.edge_color), ("focus ring", ring)] {
+                    let ratio = contrast(color, t.background, t.background);
+                    if ratio < UI {
+                        failures.push(format!(
+                            "{} / {}: {what} is {ratio:.2}:1 on background, needs {UI}:1",
+                            t.theme_name(),
+                            accent.name
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    // covers #1211: text and status cells stay readable on both unfocused and focused selected fills.
+    #[test]
+    fn selected_row_text_and_status_colors_stay_readable() {
+        let mut failures = Vec::new();
+        for accent in CANDIDATES {
+            let (light, dark) = themes(&accent);
+            for t in [resolved(light), resolved(dark)] {
+                let base = t.background;
+                for (state, style) in [
+                    ("unfocused selected", selected_row_style(&t, false)),
+                    ("focused selected", selected_row_style(&t, true)),
+                ] {
+                    for (name, fg) in [
+                        ("text", t.foreground),
+                        ("muted text", t.muted_foreground),
+                        ("success", t.success),
+                        ("warning", t.warning),
+                        ("danger", t.danger),
+                        ("info", t.info),
+                    ] {
+                        let ratio = contrast(fg, style.fill, base);
+                        if ratio < BODY {
+                            failures.push(format!(
+                                "{} / {}: {name} on {state} is {ratio:.2}:1, needs {BODY}:1",
+                                t.theme_name(),
+                                accent.name
+                            ));
+                        }
+                    }
+                    for (name, fg) in [("text", t.foreground), ("muted text", t.muted_foreground)] {
+                        let ratio = contrast(fg, style.hover_fill, base);
+                        if ratio < BODY {
+                            failures.push(format!(
+                                "{} / {}: {name} on {state} hover is {ratio:.2}:1, needs {BODY}:1",
+                                t.theme_name(),
+                                accent.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]

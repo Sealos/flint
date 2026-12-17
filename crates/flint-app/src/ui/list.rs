@@ -1621,9 +1621,10 @@ impl ResourceList {
     fn render_rows(
         &mut self,
         range: Range<usize>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let focused = self.focus.is_focused(window);
         let cx: &Context<Self> = cx;
         let theme = cx.theme();
         let now = unix_now();
@@ -1663,11 +1664,17 @@ impl ResourceList {
                 .when(ix % 2 == 1, |el| el.bg(theme.table_even))
                 .relative()
                 .when(is_selected, |el| {
-                    el.bg(theme.table_active)
-                        .child(super::theme::selection_edge(
-                            theme.table_active_border,
+                    let style = super::theme::selected_row_style(theme, focused);
+                    el.bg(style.fill)
+                        .hover(move |el| el.bg(style.hover_fill))
+                        .child(super::theme::selection_edge_with_width(
+                            style.edge_color,
                             px(0.),
+                            style.edge_width,
                         ))
+                        .when_some(style.focus_ring, |el, ring| {
+                            el.child(super::theme::selected_row_focus_ring(ring))
+                        })
                 })
                 .when(!is_selected, |el| el.hover(|el| el.bg(theme.table_hover)))
                 .when(muted, |el| el.text_color(theme.muted_foreground))
