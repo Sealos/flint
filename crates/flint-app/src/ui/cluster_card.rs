@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use flint_core::KindId;
 use flint_core::dashboard::{ProblemCategory, ProblemCounts};
-use flint_core::problem_objects::SeverityCounts;
-use flint_core::problems::Problem;
+use flint_core::problem_objects::{ProblemObject, SeverityCounts};
+use flint_core::problems::{Problem, ProblemSeverity};
 use flint_core::settings::ClusterTag;
 use flint_core::telemetry::{Availability, ClusterTelemetry};
 use flint_core::thresholds::{ThresholdLevel, Thresholds};
@@ -29,6 +29,7 @@ use jiff::Timestamp;
 
 use super::super::cluster_tag::tag_dot;
 use super::super::registry;
+use super::super::theme::severity_color;
 use super::super::tooltip_text::cap_width;
 use super::feed::{FeedId, ProblemLists, read};
 use super::sparkline::sparkline;
@@ -83,8 +84,8 @@ impl CardTone {
 
     pub(in crate::ui) fn border(self, theme: &Theme) -> Hsla {
         match self {
-            CardTone::Critical => theme.danger,
-            CardTone::Warning => theme.warning,
+            CardTone::Critical => severity_color(Some(ProblemSeverity::Critical), theme),
+            CardTone::Warning => severity_color(Some(ProblemSeverity::Warning), theme),
             CardTone::Plain => theme.border,
         }
     }
@@ -277,6 +278,23 @@ impl ClusterCard {
     /// How its border is drawn: [`CardTone::of`] its worry and level.
     pub(in crate::ui) fn tone(&self) -> CardTone {
         CardTone::of(self.worry(), self.level)
+    }
+
+    /// A warning count turns red only for a critical problem in its own category.
+    pub(in crate::ui) fn problem_color(&self, tile: &ProblemTile, theme: &Theme) -> Hsla {
+        let problems = self.problems.as_deref().unwrap_or_default();
+        if tile.level == ThresholdLevel::Warning
+            && problems.iter().any(|problem| {
+                let severity = problem.severity();
+                severity == ProblemSeverity::Critical
+                    && ProblemObject::of_subject(&problem.id.subject, severity).category()
+                        == tile.category
+            })
+        {
+            severity_color(Some(ProblemSeverity::Critical), theme)
+        } else {
+            level_color(tile.level, theme)
+        }
     }
 
     /// How bad its cluster looks, for ordering worst first: the worst problem's severity (a
@@ -490,8 +508,8 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
 
 pub(in crate::ui) fn level_color(level: ThresholdLevel, theme: &Theme) -> Hsla {
     match level {
-        ThresholdLevel::Warning => theme.warning,
-        ThresholdLevel::Unknown => theme.muted_foreground,
+        ThresholdLevel::Warning => severity_color(Some(ProblemSeverity::Warning), theme),
+        ThresholdLevel::Unknown => severity_color(None, theme),
         ThresholdLevel::Healthy => theme.foreground,
     }
 }
@@ -697,7 +715,7 @@ pub(in crate::ui) fn render_card(
                 count_link(
                     format!("set-card-{cluster}-{name}"),
                     tile.label.to_owned(),
-                    (tile.value(), level_color(tile.level, theme)),
+                    (tile.value(), card.problem_color(tile, theme)),
                     Some(tile),
                     target.and_then(|target| actions(cluster, target)),
                     focus,

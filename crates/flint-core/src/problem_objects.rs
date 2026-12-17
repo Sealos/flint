@@ -236,7 +236,8 @@ struct ObjectKey {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KindTally {
     count: u32,
-    by_namespace: HashMap<String, u32>,
+    worst: Option<ProblemSeverity>,
+    by_namespace: HashMap<String, (u32, ProblemSeverity)>,
 }
 
 impl KindTally {
@@ -247,26 +248,40 @@ impl KindTally {
 
     /// How many are in `namespace`. Zero for a cluster-scoped kind.
     pub fn in_namespace(&self, namespace: &str) -> u32 {
-        self.by_namespace.get(namespace).copied().unwrap_or(0)
+        self.by_namespace
+            .get(namespace)
+            .map_or(0, |&(count, _)| count)
     }
 
     /// How many are in `namespaces`; all of them when none is chosen or the kind is
     /// cluster-scoped.
     pub fn in_namespaces(&self, namespaces: &[String]) -> u32 {
+        self.summary_in_namespaces(namespaces).0
+    }
+
+    /// The count and worst severity in the same scope as [`Self::in_namespaces`].
+    pub fn summary_in_namespaces(&self, namespaces: &[String]) -> (u32, Option<ProblemSeverity>) {
         if namespaces.is_empty() || self.by_namespace.is_empty() {
-            return self.count;
+            return (self.count, self.worst);
         }
         namespaces
             .iter()
-            .map(|namespace| self.in_namespace(namespace))
-            .fold(0, u32::saturating_add)
+            .filter_map(|namespace| self.by_namespace.get(namespace))
+            .fold((0u32, None), |(total, worst), &(count, severity)| {
+                (total.saturating_add(count), worst.max(Some(severity)))
+            })
     }
 
     fn add(&mut self, object: &ProblemObject) {
         self.count = self.count.saturating_add(1);
+        self.worst = self.worst.max(Some(object.severity));
         if let Some(namespace) = &object.namespace {
-            let count = self.by_namespace.entry(namespace.clone()).or_default();
+            let (count, worst) = self
+                .by_namespace
+                .entry(namespace.clone())
+                .or_insert((0, object.severity));
             *count = count.saturating_add(1);
+            *worst = (*worst).max(object.severity);
         }
     }
 }

@@ -130,27 +130,80 @@ fn cards_rank_by_worst_severity_before_the_count() {
     assert_eq!(order(&model), ["c-critical", "a-warnings", "b-one-warning"]);
 }
 
-// covers #1167: a card with a critical problem is drawn as Home's saved-set card draws one.
-#[test]
-fn a_card_with_a_critical_problem_is_drawn_critical_as_a_saved_set_card_is() {
-    use super::super::cluster_card::{CardTone, WORRY_CRITICAL, WORRY_WARNING};
-    let mut critical = card_with("c", CardState::Live, Some(1), "c");
-    critical.problems = Some(Arc::from([Problem {
+fn card_problem(kind: ProblemKind, subject: ProblemSubject) -> Problem {
+    Problem {
         id: ProblemId {
             cluster: "c".into(),
-            kind: ProblemKind::CrashLoop,
-            subject: ProblemSubject::Pod {
-                namespace: "demo".into(),
-                name: "web".into(),
-                uid: None,
-            },
+            kind,
+            subject,
         },
         owner: None,
         owner_known: true,
         affected: 0,
         reason: None,
         since: None,
-    }]));
+    }
+}
+
+#[test]
+fn problem_counts_use_the_worst_severity_in_their_own_category() {
+    use super::super::cluster_card::WORRY_CRITICAL;
+    use ProblemCategory::{FailedJobs, FailingPods, PendingClaims, WarningEvents};
+    use ThresholdLevel::{Healthy, Unknown, Warning};
+
+    let theme = gpui_kit::component::Theme::default();
+    let pod = |name: &str| ProblemSubject::Pod {
+        namespace: "demo".into(),
+        name: name.into(),
+        uid: None,
+    };
+    let mut card = card_with("c", CardState::Live, Some(2), "c");
+    card.problems = Some(Arc::from([
+        card_problem(ProblemKind::OomKilled, pod("worker")),
+        card_problem(ProblemKind::CrashLoop, pod("web")),
+        card_problem(
+            ProblemKind::JobFailed,
+            ProblemSubject::Job {
+                namespace: "demo".into(),
+                name: "backup".into(),
+                uid: None,
+            },
+        ),
+    ]));
+    card.recount_badge();
+    assert_eq!(card.worry(), WORRY_CRITICAL);
+
+    let color = |category, level| {
+        let tile = ProblemTile {
+            category,
+            label: category_label(category),
+            count: Some(1),
+            missing: Missing::Loading,
+            level,
+        };
+        card.problem_color(&tile, &theme)
+    };
+    assert_eq!(color(FailingPods, Warning), theme.danger);
+    for category in [FailedJobs, WarningEvents, PendingClaims] {
+        assert_eq!(color(category, Warning), theme.warning);
+    }
+    assert_eq!(color(FailingPods, Healthy), theme.foreground);
+    assert_eq!(color(FailingPods, Unknown), theme.muted_foreground);
+}
+
+// covers #1167: a card with a critical problem is drawn as Home's saved-set card draws one.
+#[test]
+fn a_card_with_a_critical_problem_is_drawn_critical_as_a_saved_set_card_is() {
+    use super::super::cluster_card::{CardTone, WORRY_CRITICAL, WORRY_WARNING};
+    let mut critical = card_with("c", CardState::Live, Some(1), "c");
+    critical.problems = Some(Arc::from([card_problem(
+        ProblemKind::CrashLoop,
+        ProblemSubject::Pod {
+            namespace: "demo".into(),
+            name: "web".into(),
+            uid: None,
+        },
+    )]));
     critical.recount_badge();
     let healthy = card_with("h", CardState::Live, Some(0), "h");
     let mut hot = card_with("m", CardState::Live, Some(0), "m");

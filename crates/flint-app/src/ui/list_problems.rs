@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use flint_core::external_secrets::EsKind;
 use flint_core::problem_objects::{KindTally, ObjectKind};
-use flint_core::problems::Scaler;
+use flint_core::problems::{ProblemSeverity, Scaler};
 use flint_core::telemetry::{
     Availability, CheckedObjects, KindCheck, TelemetrySnapshot, WatchedKind,
 };
@@ -324,13 +324,21 @@ pub struct ProblemBadge {
     pub text: String,
     /// The same in words, for the tooltip and assistive technology.
     pub detail: String,
+    /// Worst among the counted objects, unknown for `?`.
+    pub severity: Option<ProblemSeverity>,
 }
 
 impl ProblemBadge {
     /// `None` when every cluster was checked and has no problem of this kind. `scoped`: only the
     /// selected namespaces are counted, which the detail says, so that it is not read against the
     /// cluster's own count (#1206).
-    fn new(found: usize, unchecked: usize, clusters: usize, scoped: bool) -> Option<Self> {
+    fn new(
+        found: usize,
+        severity: Option<ProblemSeverity>,
+        unchecked: usize,
+        clusters: usize,
+        scoped: bool,
+    ) -> Option<Self> {
         let where_ = if scoped {
             " in the selected namespaces"
         } else {
@@ -347,6 +355,7 @@ impl ProblemBadge {
             return Some(Self {
                 text: "?".to_owned(),
                 detail,
+                severity: None,
             });
         }
         let mut text = found.to_string();
@@ -358,7 +367,11 @@ impl ProblemBadge {
                 ", some checks couldn't run ({unchecked} of {clusters} clusters)"
             ));
         }
-        Some(Self { text, detail })
+        Some(Self {
+            text,
+            detail,
+            severity,
+        })
     }
 }
 
@@ -372,18 +385,23 @@ pub fn nav_badges(
         .into_iter()
         .filter_map(|kind| {
             let mut found = 0;
+            let mut severity = None;
             let mut unchecked = 0;
             for cluster in clusters {
                 match cluster.of(kind) {
                     KindProblems::Unchecked => unchecked += 1,
                     KindProblems::Checked(findings) => match &findings.tally {
-                        Some(tally) => found += tally.in_namespaces(namespaces) as usize,
+                        Some(tally) => {
+                            let (count, worst) = tally.summary_in_namespaces(namespaces);
+                            found += count as usize;
+                            severity = severity.max(worst);
+                        }
                         None => unchecked += 1,
                     },
                 }
             }
             let scoped = !namespaces.is_empty() && kind.namespaced();
-            let badge = ProblemBadge::new(found, unchecked, clusters.len(), scoped)?;
+            let badge = ProblemBadge::new(found, severity, unchecked, clusters.len(), scoped)?;
             Some((kind.kind_id(), badge))
         })
         .collect()

@@ -209,6 +209,28 @@ fn grouped_external_secrets_are_rows_of_their_kind_but_not_counted() {
 }
 
 #[test]
+fn kind_summary_uses_the_worst_severity_in_scope() {
+    use ProblemSeverity::{Critical, Warning};
+
+    let objects = tally(&[
+        problem(ProblemKind::CrashLoop, container("a", "p1", "c")),
+        problem(ProblemKind::OomKilled, container("a", "p2", "c")),
+        problem(ProblemKind::OomKilled, container("b", "p3", "c")),
+    ]);
+    let pods = objects.of_kind(ObjectKind::Pods);
+    assert_eq!(pods.summary_in_namespaces(&[]), (3, Some(Critical)));
+    assert_eq!(
+        pods.summary_in_namespaces(&["a".into()]),
+        (2, Some(Critical))
+    );
+    assert_eq!(
+        pods.summary_in_namespaces(&["b".into()]),
+        (1, Some(Warning))
+    );
+    assert_eq!(pods.summary_in_namespaces(&["c".into()]), (0, None));
+}
+
+#[test]
 fn per_namespace_counts_add_up_to_the_tiles() {
     let objects = tally(&[
         problem(ProblemKind::CrashLoop, container("a", "p1", "c")),
