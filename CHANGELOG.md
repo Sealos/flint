@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.12.1](https://github.com/Sealos/flint/compare/v0.12.0...v0.12.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **app:** draw Home card sparklines over the last hour with span label and threshold ([#1287](https://github.com/Sealos/flint/issues/1287)) ([9da93b9](https://github.com/Sealos/flint/commit/9da93b98fa81eddc7b572765546cf8a39c089be5))
+* **app:** make the selected and focused list row distinct from hover ([#1278](https://github.com/Sealos/flint/issues/1278)) ([e9c1214](https://github.com/Sealos/flint/commit/e9c121444862111449bfaff343d1cffba861f6cf))
+* **app:** show display names in Home coverage notes and Recordings ([#1283](https://github.com/Sealos/flint/issues/1283)) ([893705e](https://github.com/Sealos/flint/commit/893705ea7d6ba53dab015871269744a03cfaa250))
+* **app:** tell problem counts from totals in count badges ([#1289](https://github.com/Sealos/flint/issues/1289)) ([b9b38a3](https://github.com/Sealos/flint/commit/b9b38a3344fcd0b4bbbb1238f895b3d9fd841910))
+* **app:** visible list filter with shortcut, namespace button and N of M count ([#1286](https://github.com/Sealos/flint/issues/1286)) ([5ac1238](https://github.com/Sealos/flint/commit/5ac12382c94d1951fe1014ce8fd36f45ea6a4e7a))
+* **home:** drop the repeated not-watched state and dead hover on Home rows ([#1279](https://github.com/Sealos/flint/issues/1279)) ([2ec93d8](https://github.com/Sealos/flint/commit/2ec93d8b4d43c60a0784f0a1b8e36b4921f5dc2d))
+* **lists:** explain the Status sort order in its header tooltip ([#1288](https://github.com/Sealos/flint/issues/1288)) ([35b8904](https://github.com/Sealos/flint/commit/35b8904601ecb47796dd6ff8bd6670ff49d927b5))
+* **recordings:** leave no row when a start is refused for capacity ([#1276](https://github.com/Sealos/flint/issues/1276)) ([a217e42](https://github.com/Sealos/flint/commit/a217e4240b9eb859a807ed3999f7a229073bd67a))
+* **sidebar:** let the tab key reach the sidebar's buttons ([#1282](https://github.com/Sealos/flint/issues/1282)) ([928d280](https://github.com/Sealos/flint/commit/928d280b79292e0494823c4b88bafd6c5e083e66))
+* **ui:** one severity colour scheme across sidebar, nav, Home cards and problem list ([#1290](https://github.com/Sealos/flint/issues/1290)) ([c86f8f9](https://github.com/Sealos/flint/commit/c86f8f9a449a1ed82b14bd6cb65c2db567b8d8ec))
+
 ## [0.12.0](https://github.com/Sealos/flint/compare/v0.11.0...v0.12.0) (2026-12-14)
 
 
