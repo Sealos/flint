@@ -2679,7 +2679,7 @@ fn status_header_tooltip_explains_order_and_direction() {
     );
     assert_eq!(
         super::header_tooltip(&status, &usage, &kind, Some(true)),
-        format!("Status: healthy first\n{}", super::STATUS_SORT_ORDER),
+        format!("Status: problems last\n{}", super::STATUS_SORT_ORDER),
     );
 
     status.description = "The aggregate status of the pod".into();
@@ -2778,7 +2778,7 @@ async fn hovering_the_status_header_explains_its_sort_order(cx: &mut TestAppCont
         "expected problems-first Status tooltip when sorted ascending, got {asc_tips:?}"
     );
 
-    // Second click sorts Status descending (healthy first).
+    // Second click sorts Status descending (problems last).
     cx.update_window(window, |_, window, cx| window.click("sort-Status", cx))
         .unwrap();
     cx.wait_for(window, WAIT, |_, cx| {
@@ -2795,7 +2795,7 @@ async fn hovering_the_status_header_explains_its_sort_order(cx: &mut TestAppCont
     assert!(
         desc_tips
             .iter()
-            .any(|tip| tip == &format!("Status: healthy first\n{}", super::STATUS_SORT_ORDER)),
+            .any(|tip| tip == &format!("Status: problems last\n{}", super::STATUS_SORT_ORDER)),
         "expected healthy-first Status tooltip when sorted descending, got {desc_tips:?}"
     );
 }

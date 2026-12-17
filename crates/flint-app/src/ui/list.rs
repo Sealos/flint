@@ -2589,13 +2589,13 @@ fn ready_tooltip(
 }
 
 /// Explains how the Status column sorts (by health, not alphabetically).
-const STATUS_SORT_ORDER: &str = "Ascending: problems first, then healthy. Descending: healthy first. Ties: namespace, then name.";
+const STATUS_SORT_ORDER: &str = "Ascending: problems, waiting, healthy, then other statuses A to Z, blank last. Descending: the reverse. Ties: namespace, then name.";
 
 /// Title and sort-order explanation for a Status column header tooltip.
 fn status_header_tooltip(name: &str, sorted: Option<bool>) -> (String, &'static str) {
     let title = match sorted {
         Some(false) => format!("{name}: problems first"),
-        Some(true) => format!("{name}: healthy first"),
+        Some(true) => format!("{name}: problems last"),
         None => name.to_owned(),
     };
     (title, STATUS_SORT_ORDER)
