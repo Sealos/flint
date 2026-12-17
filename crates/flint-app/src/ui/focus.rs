@@ -43,15 +43,24 @@ pub fn link_focus_then<E: InteractiveElement>(
 }
 
 /// A focus handle for each block of a long screen made of buttons, kept from one frame to the
-/// next while the block is drawn, so the block Up or Down moved into can be scrolled into view.
+/// next while the block is drawn, so the block focus moved into can be scrolled into view.
 #[derive(Default)]
-pub struct RevealBlocks(RefCell<HashMap<SharedString, FocusHandle>>);
+pub struct RevealBlocks {
+    handles: RefCell<HashMap<SharedString, FocusHandle>>,
+    drawn: RefCell<Vec<(FocusHandle, DrawnAt)>>,
+}
 
 impl RevealBlocks {
     /// How many blocks the last frame drew, for tests.
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.0.borrow().len()
+        self.handles.borrow().len()
+    }
+
+    /// Scrolls `scroll` so the block holding focus, if any, is inside its view.
+    pub fn reveal_focused(&self, scroll: &ScrollHandle, window: &mut Window, cx: &App) {
+        let drawn = self.drawn.borrow().clone();
+        reveal_focused(&drawn, scroll, window, cx);
     }
 }
 
@@ -64,16 +73,15 @@ pub struct Reveals<'a> {
     scroll: &'a ScrollHandle,
     /// The last frame's handles; those of blocks not drawn again are dropped with this.
     previous: HashMap<SharedString, FocusHandle>,
-    drawn: Vec<(FocusHandle, DrawnAt)>,
 }
 
 impl<'a> Reveals<'a> {
     pub fn new(blocks: &'a RevealBlocks, scroll: &'a ScrollHandle) -> Self {
+        blocks.drawn.borrow_mut().clear();
         Self {
             blocks,
             scroll,
-            previous: blocks.0.take(),
-            drawn: Vec::new(),
+            previous: blocks.handles.take(),
         }
     }
 
@@ -92,11 +100,14 @@ impl<'a> Reveals<'a> {
             .remove(&key)
             .unwrap_or_else(|| cx.focus_handle());
         self.blocks
-            .0
+            .handles
             .borrow_mut()
             .insert(key.clone(), handle.clone());
         let drawn = DrawnAt::default();
-        self.drawn.push((handle.clone(), drawn.clone()));
+        self.blocks
+            .drawn
+            .borrow_mut()
+            .push((handle.clone(), drawn.clone()));
         let scroll = self.scroll.clone();
         div()
             .flex()
@@ -112,17 +123,27 @@ impl<'a> Reveals<'a> {
 
     /// What to run after Up or Down: `then`, and the block that took focus scrolls into view.
     pub fn after_move(self, then: AfterMove) -> AfterMove {
-        let (drawn, scroll) = (self.drawn, self.scroll.clone());
+        let drawn = self.blocks.drawn.borrow().clone();
+        let scroll = self.scroll.clone();
         Rc::new(move |window, cx| {
             then(window, cx);
-            for (handle, at) in &drawn {
-                if handle.contains_focused(window, cx)
-                    && let Some((bounds, offset)) = at.get()
-                {
-                    reveal(&scroll, bounds, offset, window);
-                }
-            }
+            reveal_focused(&drawn, &scroll, window, cx);
         })
+    }
+}
+
+fn reveal_focused(
+    drawn: &[(FocusHandle, DrawnAt)],
+    scroll: &ScrollHandle,
+    window: &mut Window,
+    cx: &App,
+) {
+    for (handle, at) in drawn {
+        if handle.contains_focused(window, cx)
+            && let Some((bounds, offset)) = at.get()
+        {
+            reveal(scroll, bounds, offset, window);
+        }
     }
 }
 
@@ -254,8 +275,12 @@ mod tests {
                 for key in keys {
                     drop(reveals.block(*key, div(), cx));
                 }
-                let handles = reveals.drawn.iter().map(|(handle, _)| handle.clone());
-                handles.collect::<Vec<_>>()
+                blocks
+                    .drawn
+                    .borrow()
+                    .iter()
+                    .map(|(handle, _)| handle.clone())
+                    .collect::<Vec<_>>()
             };
             let first = frame(&["a", "b"]);
             let second = frame(&["b", "c"]);

@@ -419,6 +419,10 @@ impl Workspace {
             _ => {}
         }
         window.focus(&panes[next].1, cx);
+        if panes[next].0 == Pane::Sidebar {
+            self.sidebar_blocks
+                .reveal_focused(&self.sidebar_scroll, window, cx);
+        }
         // The switch itself takes focus, so Space and Enter work it as they do any switch.
         if panes[next].0 == Pane::SignIn {
             cycle_focus_within(&panes[next].1, true, window, cx);

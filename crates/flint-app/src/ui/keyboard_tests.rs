@@ -1246,3 +1246,112 @@ async fn tab_reaches_sidebar_buttons_and_activate_selected_cluster_works_there(
     })
     .await;
 }
+
+// covers #1259: while picking clusters for a set, Tab and Shift-Tab scroll the sidebar's cluster
+// list so the focused checkbox is always visible, including when wrapping around to the first or
+// last checkbox.
+#[gpui_kit::test]
+async fn tab_scrolls_sidebar_list_to_focused_pick_checkbox(cx: &mut TestAppContext) {
+    use gpui_kit::px;
+
+    use crate::ui::support_tests::{kubeconfig_yaml, open_workspace_with};
+
+    const CLUSTERS: usize = 25;
+    let names: Vec<String> = (0..CLUSTERS).map(|i| format!("cluster-{i:02}")).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), {
+        let names = names.clone();
+        move |dir, servers| {
+            let kubeconfig = dir.join("kubeconfig");
+            let entries: Vec<(&str, &str)> = names
+                .iter()
+                .map(|name| (name.as_str(), servers.silent.as_str()))
+                .collect();
+            std::fs::write(&kubeconfig, kubeconfig_yaml(&entries)).unwrap();
+            vec![kubeconfig]
+        }
+    })
+    .await;
+
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", json!(null))
+        .unwrap();
+    let first_id = format!("pick-{}", names[0]);
+    let last_id = format!("pick-{}", names[CLUSTERS - 1]);
+
+    // Confirm the cluster list actually overflows before Tabbing.
+    let list_view = |cx: &mut TestAppContext| {
+        t.workspace
+            .read_with(cx, |ws, _| ws.sidebar_scroll.bounds())
+    };
+    let scroll_y = |cx: &mut TestAppContext| {
+        t.workspace
+            .read_with(cx, |ws, _| ws.sidebar_scroll.offset().y)
+    };
+    let initial_last = t.find(cx, last_id.clone()).unwrap().bounds();
+    let view = list_view(cx);
+    assert!(
+        initial_last.bottom() > view.bottom(),
+        "expected {last_id} ({initial_last:?}) to start below {view:?}"
+    );
+    assert_eq!(scroll_y(cx), px(0.));
+
+    let assert_visible = |cx: &mut TestAppContext, id: &str| {
+        let box_el = t.find(cx, id.to_owned()).unwrap();
+        assert_eq!(box_el.focused(), Some(true), "expected focus on {id}");
+        let at = box_el.bounds();
+        let view = list_view(cx);
+        assert!(
+            at.top() >= view.top() - px(1.) && at.bottom() <= view.bottom() + px(1.),
+            "{id} at {at:?} is outside {view:?}"
+        );
+    };
+
+    // Tab into the sidebar and through every pick checkbox down to the last one below the fold.
+    t.focus_workspace(cx);
+    for _ in 0..3 {
+        t.press(cx, "tab");
+    }
+    for name in &names {
+        t.press(cx, "tab");
+        assert_visible(cx, &format!("pick-{name}"));
+    }
+    let scrolled_down = scroll_y(cx);
+    assert!(
+        scrolled_down < px(0.),
+        "sidebar list should have scrolled down; offset is {scrolled_down:?}"
+    );
+
+    // Continue Tabbing until focus wraps around back to the first checkbox: it scrolls back up.
+    let mut wrapped_to_first = false;
+    for _ in 0..30 {
+        t.press(cx, "tab");
+        if t.find(cx, first_id.clone()).unwrap().focused() == Some(true) {
+            wrapped_to_first = true;
+            break;
+        }
+    }
+    assert!(wrapped_to_first, "Tab did not wrap back to {first_id}");
+    assert_visible(cx, &first_id);
+    assert!(
+        scroll_y(cx) > scrolled_down,
+        "sidebar list should have scrolled back up; offset is {:?} (was {scrolled_down:?})",
+        scroll_y(cx)
+    );
+
+    // Shift-Tab backwards until focus wraps to the last checkbox: it scrolls back down.
+    let mut wrapped_to_last = false;
+    for _ in 0..30 {
+        t.press(cx, "shift-tab");
+        if t.find(cx, last_id.clone()).unwrap().focused() == Some(true) {
+            wrapped_to_last = true;
+            break;
+        }
+    }
+    assert!(wrapped_to_last, "Shift-Tab did not wrap to {last_id}");
+    assert_visible(cx, &last_id);
+    assert!(
+        scroll_y(cx) < px(0.),
+        "sidebar list should have scrolled down on Shift-Tab wrap; offset is {:?}",
+        scroll_y(cx)
+    );
+}
