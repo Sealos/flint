@@ -134,6 +134,7 @@ pub(super) fn open_kind_remembered(
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::ui::text_size::use_default_for_test(cx);
         crate::ui::registry::init(cx);
     });
     cx.update(|cx| {

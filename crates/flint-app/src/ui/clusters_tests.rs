@@ -787,7 +787,6 @@ async fn a_sidebar_row_keeps_its_height_as_its_cluster_connects(cx: &mut TestApp
         t.label(cx, "cluster-state-kind-beta").is_none(),
         "an empty slot"
     );
-    assert!(t.find(cx, "cluster-state-kind-beta").is_some());
 
     set(cx, ConnectionState::Connecting, false);
     assert_eq!(

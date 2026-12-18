@@ -536,6 +536,7 @@ mod tests {
         use gpui_kit::{Bounds, Point, WindowBounds, WindowOptions, px, size};
         cx.update(|cx| {
             gpui_kit::init(cx);
+            crate::ui::text_size::use_default_for_test(cx);
             crate::ui::registry::init(cx);
         });
         let discovery = Arc::new(ClusterDiscovery {

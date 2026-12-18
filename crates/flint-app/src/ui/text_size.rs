@@ -60,6 +60,14 @@ pub fn zoom(window: &Window) -> f32 {
     f32::from(window.rem_size()) / BASE
 }
 
+/// Sets the app's default base size on a theme `theme::init` did not install (gpui-component's
+/// own is 16 px), as views drawn without Flint's themes in tests need: lengths written for
+/// [`at_base`] then come out at the sizes they are written at.
+#[cfg(test)]
+pub fn use_default_for_test(cx: &mut App) {
+    Theme::update(cx, |theme| theme.font_size = px(BASE));
+}
+
 /// Draws every window at `size` (kept within [`TEXT_SIZE_RANGE`]), in both themes, so a later
 /// appearance change keeps it. Does nothing when it already shows, so it is cheap to call on
 /// every settings change.

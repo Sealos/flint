@@ -34,6 +34,7 @@ fn open_dock(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Dock>) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::ui::text_size::use_default_for_test(cx);
         registry::init(cx);
     });
     let (window, dock) = cx.update(|cx| {
