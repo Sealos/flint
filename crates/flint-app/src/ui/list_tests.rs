@@ -2281,6 +2281,28 @@ async fn a_missing_namespace_keeps_its_way_out_with_problems_on(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+async fn problems_reports_no_problems_for_a_healthy_pod_in_the_selected_namespace(
+    cx: &mut TestAppContext,
+) {
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    list.update(cx, |list, cx| {
+        list.set_namespaces(vec!["default".to_owned()], cx)
+    });
+    show_pod_with_problems_on(cx, &list, "healthy");
+    cx.wait_for(window, WAIT, |window, _| {
+        let texts = gpui_kit::base::test_support::texts(window);
+        texts
+            .iter()
+            .any(|text| text.text() == "No problems found in Pods")
+            && texts
+                .iter()
+                .any(|text| text.text() == "Turn off Problems to see every row.")
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn problems_alone_reports_no_problems_for_a_healthy_pod(cx: &mut TestAppContext) {
     let (core, _dir) = core();
     let (window, list) = open(cx, core);
