@@ -9,7 +9,7 @@
 //!   the disk, and none fails because the log could not be written. What could not be saved is
 //!   tried again with the next entry, and a read says how much is still unsaved.
 //! - **No content.** An entry holds names, counts and Flint's own words: no manifest, no Secret
-//!   value, and no text from a server, which may quote either (`why`).
+//!   value, and no message from a server, which may quote either (`why`).
 //! - **Append-only.** Lines are added and never changed. At `MAX_FILE_BYTES` the file becomes
 //!   [`OLD_FILE`], in place of the one before, so the log keeps between one and two files of it.
 //! - **Local.** It is this computer's record of this user's Flint, not an audit log: the user can
@@ -339,10 +339,12 @@ enum Line {
 pub struct ActionLogRead {
     /// Newest first.
     pub entries: Vec<Entry>,
-    /// Lines that are not entries this version of Flint reads, left out.
+    /// Lines that are not entries this version of Flint reads, or were cut short: left out.
     pub unreadable: usize,
-    /// Entries of this run that could not be saved yet.
+    /// Lines of this run that could not be saved yet, and are tried again with the next one.
     pub unsaved: usize,
+    /// Lines of this run given up on, so never in the log.
+    pub lost: usize,
 }
 
 /// What a running write did so far, noted as it goes: what its error alone does not tell.
@@ -490,6 +492,10 @@ impl Pending {
             Err(error) => failed(error, &noted),
             Ok(outcome) => {
                 outcome.entry = Some(entry.id.clone());
+                // A created object has its uid only now. (A trigger's is its Job's.)
+                if matches!(entry.action, Action::Apply { .. }) && entry.uid.is_none() {
+                    entry.uid.clone_from(&outcome.uid);
+                }
                 if let Some(report) = &outcome.drain {
                     let drain = DrainCounts {
                         evicted: report.evicted.len(),
@@ -634,11 +640,13 @@ struct Status {
     /// Moves after each line handed to the log was tried, saved or not.
     changed: watch::Sender<u64>,
     unsaved: AtomicUsize,
+    lost: AtomicUsize,
 }
 
 enum Job {
     Append(String),
     Read(oneshot::Sender<io::Result<ActionLogRead>>),
+    Flush(oneshot::Sender<()>),
 }
 
 impl ActionLog {
@@ -649,6 +657,7 @@ impl ActionLog {
             status: Arc::new(Status {
                 changed: watch::channel(0).0,
                 unsaved: AtomicUsize::new(0),
+                lost: AtomicUsize::new(0),
             }),
         }))
     }
@@ -732,7 +741,7 @@ impl ActionLog {
         match serde_json::to_string(&record) {
             Ok(text) => {
                 if self.send(Job::Append(text)).is_err() {
-                    self.0.status.unsaved.fetch_add(1, Ordering::Relaxed);
+                    self.0.status.lost.fetch_add(1, Ordering::Relaxed);
                 }
             }
             Err(error) => tracing::warn!("an action could not be logged: {error}"),
@@ -769,6 +778,19 @@ impl ActionLog {
         }
     }
 
+    /// Waits until everything appended before this call was tried, for a quit: the process ends
+    /// without waiting for the log's thread.
+    pub(crate) fn flush(&self) -> impl Future<Output = ()> + Send + use<> {
+        let (done, flushed) = oneshot::channel();
+        // Nothing to wait for if nothing was ever logged or read.
+        if self.0.jobs.get().is_some() {
+            let _ = self.send(Job::Flush(done));
+        }
+        async move {
+            let _ = flushed.await;
+        }
+    }
+
     pub(crate) fn changes(&self) -> watch::Receiver<u64> {
         self.0.status.changed.subscribe()
     }
@@ -777,30 +799,33 @@ impl ActionLog {
 /// The log's thread: one job at a time, until every [`ActionLog`] is gone.
 fn run(dir: &Path, jobs: &mpsc::Receiver<Job>, status: &Status) {
     let mut unsaved: Vec<String> = Vec::new();
-    let mut lost = 0;
     while let Ok(job) = jobs.recv() {
         match job {
             Job::Append(line) => {
                 if unsaved.len() == MAX_UNSAVED {
                     unsaved.remove(0);
-                    lost += 1;
+                    status.lost.fetch_add(1, Ordering::Relaxed);
                 }
                 unsaved.push(line);
                 match append(dir, &unsaved, MAX_FILE_BYTES) {
                     Ok(()) => unsaved.clear(),
                     Err(error) => tracing::warn!("the action log was not written: {error}"),
                 }
-                status
-                    .unsaved
-                    .store(lost + unsaved.len(), Ordering::Relaxed);
+                status.unsaved.store(unsaved.len(), Ordering::Relaxed);
                 status.changed.send_modify(|n| *n += 1);
             }
+            // Nobody waits for it any more.
+            Job::Read(reply) if reply.is_closed() => {}
             Job::Read(reply) => {
                 let read = read(dir).map(|read| ActionLogRead {
                     unsaved: status.unsaved.load(Ordering::Relaxed),
+                    lost: status.lost.load(Ordering::Relaxed),
                     ..read
                 });
                 let _ = reply.send(read);
+            }
+            Job::Flush(done) => {
+                let _ = done.send(());
             }
         }
     }
@@ -817,8 +842,12 @@ fn append(dir: &Path, lines: &[String], max_bytes: u64) -> io::Result<()> {
     let lock = lock_file(&path)
         .inspect_err(|error| tracing::warn!("appending to the action log unlocked: {error}"))
         .ok();
-    if lock.is_some() && std::fs::metadata(&path).is_ok_and(|file| file.len() >= max_bytes) {
-        std::fs::rename(&path, dir.join(OLD_FILE))?;
+    if lock.is_some()
+        && std::fs::metadata(&path).is_ok_and(|file| file.len() >= max_bytes)
+        && let Err(error) = std::fs::rename(&path, dir.join(OLD_FILE))
+    {
+        // It grows on: better than recording nothing more.
+        tracing::warn!("the action log could not be moved away: {error}");
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -901,6 +930,7 @@ fn read(dir: &Path) -> io::Result<ActionLogRead> {
         entries,
         unreadable,
         unsaved: 0,
+        lost: 0,
     })
 }
 
@@ -914,9 +944,12 @@ fn read_lines(path: &Path) -> io::Result<Vec<u8>> {
         Err(error) => return Err(error),
     }
     // A file appended to without its lock can pass the limit.
-    std::fs::File::open(path)?
-        .take(2 * MAX_FILE_BYTES)
-        .read_to_end(&mut bytes)?;
+    let file = match std::fs::File::open(path) {
+        // Moved away since.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(bytes),
+        file => file?,
+    };
+    file.take(2 * MAX_FILE_BYTES).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 

@@ -267,8 +267,11 @@ pub fn run(boot: Bootstrap) {
             if let Some(file) = &instance_file {
                 file.remove();
             }
+            // Asked for now, so it is written while the plugins end.
+            let logged = quitting.flush_action_log();
             async move {
                 plugins.await;
+                logged.await;
                 flush.finish().await;
             }
         })

@@ -313,6 +313,54 @@ fn a_full_file_makes_way_for_a_new_one_and_both_are_read() {
 }
 
 #[test]
+fn a_file_that_cannot_be_moved_away_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    append(dir.path(), &[line(&entry("one"))], 1).unwrap();
+    std::fs::create_dir(dir.path().join(OLD_FILE)).unwrap();
+    append(dir.path(), &[line(&entry("two"))], 1).unwrap();
+    let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+    assert_eq!(text.lines().count(), 2);
+}
+
+#[tokio::test]
+async fn a_flush_waits_for_what_was_logged_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = ActionLog::new(dir.path());
+    log.flush().await;
+    for _ in 0..20 {
+        drop(pending(&log, "web"));
+    }
+    log.flush().await;
+    let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+    assert_eq!(text.lines().count(), 20);
+}
+
+#[test]
+fn lines_given_up_on_are_lost_not_unsaved() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    std::fs::write(&config, "").unwrap();
+    let status = Status {
+        changed: watch::channel(0).0,
+        unsaved: AtomicUsize::new(0),
+        lost: AtomicUsize::new(0),
+    };
+    let counts = || {
+        (
+            status.unsaved.load(Ordering::Relaxed),
+            status.lost.load(Ordering::Relaxed),
+        )
+    };
+    let (jobs, queue) = mpsc::channel();
+    for _ in 0..MAX_UNSAVED + 2 {
+        jobs.send(Job::Append(line(&entry("web")))).unwrap();
+    }
+    drop(jobs);
+    run(&config, &queue, &status);
+    assert_eq!(counts(), (MAX_UNSAVED, 2));
+}
+
+#[test]
 fn the_file_is_its_owners_alone() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();

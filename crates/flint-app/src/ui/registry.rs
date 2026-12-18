@@ -2698,6 +2698,8 @@ pub const CLUSTER_FILTER: &str = "ClusterFilter";
 const RECORDINGS_PLAIN: &str = "Recordings && !Input";
 /// The Action Log screen's key context, while it has focus.
 pub const ACTION_LOG: &str = "ActionLog";
+/// The Action Log screen, outside a text field.
+const ACTION_LOG_PLAIN: &str = "ActionLog && !Input";
 /// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
 const PANE_KEYS: &str = "(Workspace && !Input) || (ClusterFilter > Input)";
 /// The sidebar's rows without its filter or buttons, where Space types a space or clicks a button.
@@ -4302,13 +4304,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Move to the next entry of the action log, an older one.",
         )
         .of(C::View, S::ActionLog)
-        .keys(&["down"], Some(ACTION_LOG)),
+        .keys(&["down"], Some(ACTION_LOG_PLAIN)),
         Spec::unit::<SelectPreviousActionLogEntry>(
             "Select Previous Action Log Entry",
             "Move to the previous entry of the action log, a newer one.",
         )
         .of(C::View, S::ActionLog)
-        .keys(&["up"], Some(ACTION_LOG)),
+        .keys(&["up"], Some(ACTION_LOG_PLAIN)),
         Spec::unit::<RefreshActionLog>("Refresh Action Log", "Read the action log again.")
             .of(C::View, S::ActionLog),
         Spec::unit::<ExportActionLog>(
@@ -4318,7 +4320,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::View, S::ActionLog),
         Spec::unit::<CloseActionLog>("Close Action Log", "Close the Action Log screen.")
             .of(C::View, S::ActionLog)
-            .keys(&["escape"], Some(ACTION_LOG)),
+            .keys(&["escape"], Some(ACTION_LOG_PLAIN)),
         Spec::with_args::<UnlockCluster>(
             "Unlock Cluster…",
             "Let Flint change a protected cluster and open shells in it until Flint quits, after \

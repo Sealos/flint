@@ -53,8 +53,7 @@ fn entry(name: &str) -> Entry {
 fn read_of(entries: Vec<Entry>) -> ActionLogRead {
     ActionLogRead {
         entries,
-        unreadable: 0,
-        unsaved: 0,
+        ..ActionLogRead::default()
     }
 }
 
@@ -161,21 +160,30 @@ async fn the_screen_says_what_it_leaves_out(cx: &mut TestAppContext) {
     let log = ActionLogRead {
         unreadable: 1,
         unsaved: 2,
+        lost: 3,
         ..read_of(vec![entry("web")])
     };
     view.update(cx, |view, cx| view.set_log(Ok(log), cx));
     cx.run_until_parked();
     let unsaved = t.label(cx, "action-log-unsaved").unwrap();
     assert!(unsaved.contains("2 entries"), "{unsaved}");
+    let lost = t.label(cx, "action-log-lost").unwrap();
+    assert!(lost.contains("3 entries"), "{lost}");
     let unreadable = t.label(cx, "action-log-unreadable").unwrap();
     assert!(unreadable.contains("1 entry"), "{unreadable}");
 
     // A read that fails keeps the list and says it may be behind.
     view.update(cx, |view, cx| view.set_log(Err("no disk".to_owned()), cx));
     cx.run_until_parked();
-    let note = t.label(cx, "action-log-note").unwrap();
-    assert!(note.contains("no disk"), "{note}");
+    let stale = t.label(cx, "action-log-stale").unwrap();
+    assert!(stale.contains("no disk"), "{stale}");
     assert_eq!(selected(cx, &view).as_deref(), Some("web"));
+    // The next good read takes the warning away.
+    view.update(cx, |view, cx| {
+        view.set_log(Ok(read_of(vec![entry("web")])), cx)
+    });
+    cx.run_until_parked();
+    assert!(t.find(cx, "action-log-stale").is_none());
 }
 
 // covers UP-166

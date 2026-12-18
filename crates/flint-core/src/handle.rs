@@ -1163,6 +1163,12 @@ impl CoreHandle {
         self.action_log.read()
     }
 
+    /// Waits until the action log has written everything logged before this call. Call it on the
+    /// way out, which does not wait for the log's thread.
+    pub fn flush_action_log(&self) -> impl Future<Output = ()> + Send + use<> {
+        self.action_log.flush()
+    }
+
     /// Moves each time this Flint adds to the action log.
     pub fn action_log_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.action_log.changes()

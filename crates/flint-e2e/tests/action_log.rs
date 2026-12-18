@@ -86,6 +86,7 @@ fn target(server: &FakeApiServer, gvr: &Gvr, namespace: Option<&str>, name: &str
 /// A core on a server with one object, and the write that changes it.
 struct Case {
     server: FakeApiServer,
+    gvr: Gvr,
     core: Core,
     target: WriteTarget,
 }
@@ -100,9 +101,21 @@ impl Case {
         let target = target(&server, &gvr, namespace.as_deref(), &name);
         Case {
             server,
+            gvr,
             core,
             target,
         }
+    }
+
+    /// The object as the cluster has it now, as an editor opens it.
+    fn live(&self) -> Value {
+        self.server
+            .object(
+                &self.gvr,
+                self.target.namespace.as_deref(),
+                &self.target.name,
+            )
+            .expect("the object")
     }
 
     async fn deployment() -> Case {
@@ -208,7 +221,7 @@ async fn cron_job() -> Case {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_edit_is_logged_without_its_manifest() {
     let case = Case::deployment().await;
-    let mut edited = deployment();
+    let mut edited = case.live();
     edited["spec"]["replicas"] = json!(3);
     edited["metadata"]["annotations"]["other"] = json!(PRIVATE);
     let entry = case
@@ -256,6 +269,11 @@ async fn a_create_is_logged_as_one() {
             Outcome::Done
         )
     );
+    let created = case
+        .server
+        .object(&deployments(), Some(NAMESPACE), "new")
+        .unwrap();
+    assert_eq!(entry.uid.as_deref(), created["metadata"]["uid"].as_str());
 }
 
 // covers UP-166: a Secret's edit, whose values are in no line of the file.
@@ -268,8 +286,8 @@ async fn a_secrets_edit_is_logged_without_its_values() {
         "db",
         json!({"type": "Opaque", "data": {"password": "b2xk"}}),
     );
-    let case = Case::new(Options::default(), Gvr::core("secrets"), secret.clone()).await;
-    let mut edited = secret;
+    let case = Case::new(Options::default(), Gvr::core("secrets"), secret).await;
+    let mut edited = case.live();
     edited["data"]["password"] = json!(PRIVATE);
     let entry = case
         .logs(WriteProposal::ApplyYaml {
@@ -668,6 +686,7 @@ async fn the_log_survives_a_restart() {
     let first = entries(&case.core).await;
     let Case {
         server,
+        gvr,
         core,
         target,
     } = case;
@@ -690,6 +709,7 @@ async fn the_log_survives_a_restart() {
     assert_eq!(entries(&core).await, first);
     let case = Case {
         server,
+        gvr,
         core,
         target,
     };

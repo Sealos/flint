@@ -1252,7 +1252,7 @@ async fn tab_reaches_sidebar_buttons_and_activate_selected_cluster_works_there(
 
     // Focus open-settings via Tab: Enter opens Settings (not a cluster), and
     // ActivateSelectedCluster connects to the selected cluster.
-    for _ in 0..4 {
+    for _ in 0..5 {
         t.press(cx, "tab");
     }
     assert_eq!(t.find(cx, "open-settings").unwrap().focused(), Some(true));
@@ -1269,7 +1269,7 @@ async fn tab_reaches_sidebar_buttons_and_activate_selected_cluster_works_there(
 
     // Tab back to open-settings and invoke Connect to Selected Cluster.
     t.focus_workspace(cx);
-    for _ in 0..7 {
+    for _ in 0..8 {
         t.press(cx, "tab");
     }
     assert_eq!(t.find(cx, "open-settings").unwrap().focused(), Some(true));
@@ -1348,7 +1348,7 @@ async fn tab_scrolls_sidebar_list_to_focused_pick_checkbox(cx: &mut TestAppConte
 
     // Tab into the sidebar and through every pick checkbox down to the last one below the fold.
     t.focus_workspace(cx);
-    for _ in 0..3 {
+    for _ in 0..4 {
         t.press(cx, "tab");
     }
     for name in &names {

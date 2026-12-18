@@ -7,6 +7,7 @@
 
 use std::io::Write as _;
 use std::ops::Range;
+use std::time::Duration;
 
 use flint_core::action_log::{ActionLogRead, Entry, EntryId, export};
 use flint_core::display::ClusterNames;
@@ -35,6 +36,8 @@ use super::registry::{
     SelectActionLogEntry, SelectNextActionLogEntry, SelectPreviousActionLogEntry,
 };
 
+/// The least time between two readings of a log that keeps growing.
+const FOLLOW_EVERY: Duration = Duration::from_millis(250);
 const ROW_HEIGHT: f32 = 26.;
 const DETAILS_HEIGHT: f32 = 240.;
 const DETAIL_LABEL_WIDTH: f32 = 110.;
@@ -55,7 +58,9 @@ pub struct ActionLogView {
     /// The entry the details show.
     cursor: Option<EntryId>,
     scroll: UniformListScrollHandle,
-    /// How the last export or a failed reading again ended.
+    /// Why the log shown may be behind: the last read failed.
+    stale: Option<String>,
+    /// How the last export ended.
     note: Option<(Tone, String)>,
     /// An export's save dialog is open, or its file is being written.
     exporting: bool,
@@ -73,6 +78,7 @@ impl ActionLogView {
             log: Load::Loading,
             cursor: None,
             scroll: UniformListScrollHandle::new(),
+            stale: None,
             note: None,
             exporting: false,
             read: None,
@@ -81,6 +87,8 @@ impl ActionLogView {
                     if this.update(cx, |view, cx| view.read_log(cx)).is_err() {
                         return;
                     }
+                    // A fleet run adds many at once: one reading again for all of them.
+                    cx.background_executor().timer(FOLLOW_EVERY).await;
                 }
             }),
         };
@@ -150,10 +158,13 @@ impl ActionLogView {
     /// Takes a read of the log: the selection stays on its entry while that is there.
     pub fn set_log(&mut self, result: Result<ActionLogRead, String>, cx: &mut Context<Self>) {
         match result {
-            Ok(log) => self.log = Load::Ready(log),
+            Ok(log) => {
+                self.log = Load::Ready(log);
+                self.stale = None;
+            }
             // The log last read stays on screen.
             Err(error) if matches!(self.log, Load::Ready(_)) => {
-                self.note = Some((Tone::Failed, format!("Not up to date: {error}")));
+                self.stale = Some(format!("Not up to date: {error}"));
             }
             Err(error) => self.log = Load::Failed(error),
         }
@@ -445,11 +456,21 @@ impl ActionLogView {
                 theme.warning,
             ));
         }
+        if log.lost > 0 {
+            gaps.push(Self::text(
+                "action-log-lost",
+                format!(
+                    "Could not be saved, so missing from this log: {}.",
+                    entry_count(log.lost)
+                ),
+                theme.danger,
+            ));
+        }
         if log.unreadable > 0 {
             gaps.push(Self::text(
                 "action-log-unreadable",
                 format!(
-                    "Left out, as this version of Flint cannot read them: {}.",
+                    "Left out, as they were cut short or are from another version of Flint: {}.",
                     entry_count(log.unreadable)
                 ),
                 theme.warning,
@@ -492,6 +513,11 @@ impl Render for ActionLogView {
                     theme.muted_foreground,
                 ))
                 .children(self.render_gaps(&theme))
+                .children(
+                    self.stale
+                        .clone()
+                        .map(|why| Self::text("action-log-stale", why, theme.danger)),
+                )
                 .children((self.note.clone()).map(|(tone, text)| {
                     Self::text("action-log-note", text, tone_color(tone, &theme))
                 }))
