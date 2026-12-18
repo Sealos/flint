@@ -30,7 +30,7 @@
 // module-tests: alert_webhook_tests.rs
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -183,6 +183,15 @@ pub fn check_url(url: &str) -> Result<http::Uri, String> {
     };
     if authority.as_str().contains('@') {
         return Err("Put no user name or password in the URL.".into());
+    }
+    // A port that is not a number from 1 to 65535 reads as none, and the default port would be
+    // used instead of the one named.
+    let after_host = authority
+        .as_str()
+        .rsplit_once(']')
+        .map_or(authority.as_str(), |(_, rest)| rest);
+    if after_host.contains(':') && authority.port_u16().is_none_or(|port| port == 0) {
+        return Err("The URL's port is not a number from 1 to 65535.".into());
     }
     let host = authority.host();
     match uri.scheme_str() {
@@ -519,13 +528,21 @@ pub struct WebhookSender {
 impl WebhookSender {
     /// Starts the sending thread. `on_change` is called, from that thread, after each status
     /// change.
-    pub fn start(on_change: impl Fn() + Send + Sync + 'static) -> std::io::Result<Self> {
-        Self::start_with(DeliveryConfig::default(), on_change)
+    ///
+    /// With `store`, the directory the destinations are saved in, each attempt first checks that
+    /// the file still holds consent for its URL: one another Flint removed is not sent to, even
+    /// if it was queued here before.
+    pub fn start(
+        store: Option<PathBuf>,
+        on_change: impl Fn() + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        Self::start_with(DeliveryConfig::default(), store, on_change)
     }
 
     /// [`Self::start`] with `config`'s timing.
     pub fn start_with(
         config: DeliveryConfig,
+        store: Option<PathBuf>,
         on_change: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
         let (jobs, queue) = async_channel::bounded(QUEUE_LIMIT);
@@ -544,6 +561,7 @@ impl WebhookSender {
                 runtime.block_on(run(
                     queue,
                     config,
+                    store,
                     thread_statuses,
                     thread_revocations,
                     thread_change,
@@ -653,6 +671,7 @@ fn client() -> Result<Client, String> {
 async fn run(
     queue: async_channel::Receiver<Job>,
     config: DeliveryConfig,
+    store: Option<PathBuf>,
     statuses: Statuses,
     revocations: Revocations,
     on_change: OnChange,
@@ -677,6 +696,7 @@ async fn run(
         let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
             return;
         };
+        let store = store.clone();
         let (client, statuses, revocations, on_change) = (
             client.clone(),
             Arc::clone(&statuses),
@@ -684,8 +704,13 @@ async fn run(
             Arc::clone(&on_change),
         );
         tokio::spawn(async move {
-            let live = || generation(&revocations, &job.destination.url) == job.generation;
-            let result = deliver(&client, &job, config, live).await;
+            let live = || {
+                generation(&revocations, &job.destination.url) == job.generation
+                    && store
+                        .as_deref()
+                        .is_none_or(|dir| still_consented(dir, &job.destination))
+            };
+            let result = deliver(&client, &job, config, &live).await;
             let at = now_text();
             let status = match result {
                 // Its consent was withdrawn: nothing to say, and no status to bring back.
@@ -703,8 +728,11 @@ async fn run(
                     DeliveryStatus::Failed { at, why }
                 }
             };
-            set_status(&statuses, &job.destination.url, status);
-            on_change();
+            // Removed while it was being sent: no status to bring back.
+            if live() {
+                set_status(&statuses, &job.destination.url, status);
+                on_change();
+            }
             drop(slot);
         });
     }
@@ -737,6 +765,16 @@ impl Failure {
             Failure::Status(code) => format!("the destination answered HTTP {code}"),
         }
     }
+}
+
+/// Whether the destinations saved in `dir` still hold consent for `destination`'s exact URL. A
+/// file that can't be read holds none.
+fn still_consented(dir: &Path, destination: &Destination) -> bool {
+    load(dir).is_ok_and(|saved| {
+        saved
+            .iter()
+            .any(|d| d.url == destination.url && d.may_send())
+    })
 }
 
 /// Sends `job`, with one retry if allowed. `None` if `live` says its consent was withdrawn

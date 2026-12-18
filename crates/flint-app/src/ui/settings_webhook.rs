@@ -125,7 +125,7 @@ pub fn stops(saved: usize) -> Vec<Stop> {
 pub const ADD_TEXT: &str = "Slack: an incoming webhook URL. ntfy: a topic URL. Webhook: any https:// URL that takes \
     a JSON POST. http:// only to this machine. Each one asks for consent first. The URL is \
     kept in alert-webhooks.toml beside settings.toml, readable only by you, and never \
-    shown or logged past its host.";
+    shown or logged past its host. Webhooks connect directly, not through the Network proxy.";
 
 /// The consent dialog's title.
 pub const CONSENT_TITLE: &str = "Send alerts to this webhook?";

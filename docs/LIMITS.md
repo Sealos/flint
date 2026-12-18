@@ -45,7 +45,9 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
   Settings > Alerts shows why and nothing is delivered.
 - **Webhook alerts are sent by this machine.** Flint is a companion to team paging, not a replacement: a webhook
   (Slack, ntfy or your own) gets an alert only while Flint runs and can reach it. A closed lid, sleep or Quit sends
-  nothing, and nothing is resent later. Webhooks connect directly, without the Network proxy.
+  nothing, and nothing is resent later. Webhooks connect directly, without the Network proxy. A Remove
+  that can't be saved stops this Flint at once, but another Flint window or a restart still sends there
+  until the file no longer names it.
 - **Alerts can fire for Pending pods.** A pod that stays Pending for over five minutes counts as a problem, like in the
   dashboard.
 - **On view still watches the seventeen problem kinds.** The selected cluster and open set members run the problem feed

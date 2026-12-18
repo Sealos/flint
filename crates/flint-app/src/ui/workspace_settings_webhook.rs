@@ -168,15 +168,29 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let added = Destination::consented(preset, &url, Timestamp::now())
-            .and_then(|destination| alert_webhook::add(destination, cx));
-        self.settings_page.webhook.note = Some(match added {
-            Ok(()) => {
-                self.set_webhook_url(String::new(), window, cx);
-                format!("Added {}: alerts go there from now on.", shown_url(&url))
+        let destination = match Destination::consented(preset, &url, Timestamp::now()) {
+            Ok(destination) => destination,
+            Err(why) => {
+                self.settings_page.webhook.note = Some(format!("Not added: {why}"));
+                cx.notify();
+                return;
             }
-            Err(why) => format!("Not added: {why}"),
-        });
+        };
+        // The field is cleared at once: the URL is on its way to the file.
+        self.set_webhook_url(String::new(), window, cx);
+        self.settings_page.webhook.note = Some("Adding…".into());
+        let saving = alert_webhook::add(destination, cx);
+        cx.spawn(async move |this, cx| {
+            let added = saving.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.settings_page.webhook.note = Some(match added {
+                    Ok(()) => format!("Added {}: alerts go there from now on.", shown_url(&url)),
+                    Err(why) => format!("Not added: {why} Type the URL again to retry."),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -187,21 +201,34 @@ impl Workspace {
         else {
             return;
         };
-        self.settings_page.webhook.note = Some(match alert_webhook::remove(index, &url, cx) {
-            Ok(()) => format!(
-                "Removed {}: nothing is sent there any more.",
-                shown_url(&url)
-            ),
-            Err(why) => format!("Not removed: {why}"),
-        });
+        let saving = alert_webhook::remove(index, &url, cx);
+        cx.spawn(async move |this, cx| {
+            let removed = saving.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.settings_page.webhook.note = Some(match removed {
+                    Ok(()) => format!(
+                        "Removed {}: nothing is sent there any more.",
+                        shown_url(&url)
+                    ),
+                    Err(why) => format!(
+                        "Withdrawn here, but not removed from the file: {why} This Flint sends \
+                         nothing more to {}; another Flint window or a restart would, until it is \
+                         removed from alert-webhooks.toml.",
+                        shown_url(&url)
+                    ),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
     fn send_test_webhook(&mut self, index: usize, cx: &mut Context<Self>) {
-        if !alert_webhook::send_test(index, cx) {
-            self.settings_page.webhook.note =
-                Some("No test sent: this webhook has no consent.".into());
-        }
+        self.settings_page.webhook.note = match alert_webhook::send_test(index, cx) {
+            Ok(()) => None,
+            Err(why) => Some(format!("No test sent: {why}")),
+        };
         cx.notify();
     }
 }

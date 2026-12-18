@@ -11,6 +11,7 @@
 
 // module-tests: alert_webhook_tests.rs
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use flint_core::alert_webhook::{self, DeliveryStatus, Destination, Payload, WebhookSender};
@@ -28,6 +29,10 @@ pub struct AlertWebhooks {
     pub error: Option<String>,
     unreadable: bool,
     sender: Option<WebhookSender>,
+    /// URLs whose consent was withdrawn here this run. They are never taken from the file again,
+    /// even when the file still names them because the removal could not be saved, until they
+    /// are added again.
+    withdrawn: HashSet<String>,
 }
 
 impl Global for AlertWebhooks {}
@@ -48,7 +53,7 @@ pub(in crate::ui) fn install_in(dir: Option<PathBuf>, cx: &mut App) {
         None => (Vec::new(), None),
     };
     let (changed, changes) = async_channel::bounded::<()>(1);
-    let sender = match WebhookSender::start(move || {
+    let sender = match WebhookSender::start(dir.clone(), move || {
         let _ = changed.try_send(());
     }) {
         Ok(sender) => Some(sender),
@@ -74,6 +79,7 @@ pub(in crate::ui) fn install_in(dir: Option<PathBuf>, cx: &mut App) {
         unreadable: error.is_some(),
         error,
         sender,
+        withdrawn: HashSet::new(),
     });
 }
 
@@ -110,10 +116,7 @@ pub fn forward(events: &[AlertEvent], at: Timestamp, cx: &mut App) {
         return;
     }
     let hooks = cx.global_mut::<AlertWebhooks>();
-    if let Some(dir) = hooks.dir.clone() {
-        let read = alert_webhook::load(&dir);
-        adopt(hooks, read);
-    }
+    refresh(hooks);
     let Some(sender) = &hooks.sender else {
         return;
     };
@@ -125,10 +128,19 @@ pub fn forward(events: &[AlertEvent], at: Timestamp, cx: &mut App) {
     }
 }
 
-/// Takes what the file holds: a webhook no longer in it has its consent withdrawn here too.
+/// Reads the saved file again, if there is one.
+fn refresh(hooks: &mut AlertWebhooks) {
+    if let Some(dir) = hooks.dir.clone() {
+        adopt(hooks, alert_webhook::load(&dir));
+    }
+}
+
+/// Takes what the file holds, less what was withdrawn here: a webhook no longer in it has its
+/// consent withdrawn here too.
 fn adopt(hooks: &mut AlertWebhooks, read: Result<Vec<Destination>, String>) {
     match read {
-        Ok(destinations) => {
+        Ok(mut destinations) => {
+            destinations.retain(|d| !hooks.withdrawn.contains(&d.url));
             if let Some(sender) = &hooks.sender {
                 for gone in (hooks.destinations.iter())
                     .filter(|old| !destinations.iter().any(|new| new.url == old.url))
@@ -147,97 +159,140 @@ fn adopt(hooks: &mut AlertWebhooks, read: Result<Vec<Destination>, String>) {
     }
 }
 
-/// Adds `destination`, which carries consent for its URL, and saves. Refused for a URL already
-/// added, beyond [`alert_webhook::MAX_DESTINATIONS`], or while the file can't be read.
-pub fn add(destination: Destination, cx: &mut App) -> Result<(), String> {
+/// Adds `destination`, which carries consent for its URL, and saves, off the UI thread. Refused
+/// for a URL already added, beyond [`alert_webhook::MAX_DESTINATIONS`], or while the file can't
+/// be read.
+pub fn add(destination: Destination, cx: &mut App) -> Task<Result<(), String>> {
     if !destination.may_send() {
-        return Err("Consent is needed for this URL.".into());
+        return Task::ready(Err("Consent is needed for this URL.".into()));
     }
-    change(cx, move |list| {
-        if list.iter().any(|d| d.url == destination.url) {
-            return Err("This URL is already added.".into());
-        }
-        if list.len() >= alert_webhook::MAX_DESTINATIONS {
-            return Err(format!(
-                "At most {} webhooks: remove one first.",
-                alert_webhook::MAX_DESTINATIONS
-            ));
-        }
-        list.push(destination);
-        Ok(())
-    })
+    let url = destination.url.clone();
+    change(
+        cx,
+        move |list| {
+            if list.iter().any(|d| d.url == destination.url) {
+                return Err("This URL is already added.".into());
+            }
+            if list.len() >= alert_webhook::MAX_DESTINATIONS {
+                return Err(format!(
+                    "At most {} webhooks: remove one first.",
+                    alert_webhook::MAX_DESTINATIONS
+                ));
+            }
+            list.push(destination);
+            Ok(())
+        },
+        // Consent is given again: it may be sent to once more.
+        move |hooks| {
+            hooks.withdrawn.remove(&url);
+        },
+    )
 }
 
-/// Removes the destination at `index`, withdrawing its consent, if it still holds `url`. It is
-/// removed from the file wherever it stands there now.
-pub fn remove(index: usize, url: &str, cx: &mut App) -> Result<(), String> {
+/// Removes the destination at `index`, withdrawing its consent, if it still holds `url`. Withdrawn
+/// here at once, and for the rest of this run even if the file can't be written; removed from the
+/// file off the UI thread, wherever it stands there now.
+pub fn remove(index: usize, url: &str, cx: &mut App) -> Task<Result<(), String>> {
     let hooks = cx.global_mut::<AlertWebhooks>();
     if hooks.destinations.get(index).is_none_or(|d| d.url != url) {
-        return Err("The webhooks changed: look again.".into());
+        return Task::ready(Err("The webhooks changed: look again.".into()));
     }
-    // Withdrawn at once, even if the file can't be written: nothing more is sent this run.
+    hooks.withdrawn.insert(url.to_owned());
+    hooks.destinations.retain(|d| d.url != url);
     if let Some(sender) = &hooks.sender {
         sender.revoke(url);
     }
-    let removed = change(cx, |list| {
-        list.retain(|d| d.url != url);
-        Ok(())
-    });
-    if removed.is_err() {
-        // Not sent to again by this process, though the file still names it.
-        cx.global_mut::<AlertWebhooks>()
-            .destinations
-            .retain(|d| d.url != url);
-    }
-    removed
+    let url = url.to_owned();
+    change(
+        cx,
+        move |list| {
+            list.retain(|d| d.url != url);
+            Ok(())
+        },
+        |_| {},
+    )
 }
 
-/// Applies `change` to the saved list under the save lock, and takes the result.
+/// Why a test message could not be queued.
+pub fn send_test(index: usize, cx: &mut App) -> Result<(), String> {
+    if !cx.has_global::<AlertWebhooks>() {
+        return Err("Webhooks are not set up.".into());
+    }
+    let hooks = cx.global_mut::<AlertWebhooks>();
+    refresh(hooks);
+    if hooks.unreadable {
+        return Err("the saved webhooks can't be read.".into());
+    }
+    let Some(destination) = hooks.destinations.get(index) else {
+        return Err("this webhook is no longer saved.".into());
+    };
+    if !destination.may_send() {
+        return Err("this webhook has no consent for its exact URL.".into());
+    }
+    let Some(sender) = &hooks.sender else {
+        return Err("Flint could not start sending to webhooks.".into());
+    };
+    match sender.send(
+        std::slice::from_ref(destination),
+        &Payload::test(Timestamp::now()),
+    ) {
+        1 => Ok(()),
+        _ => Err("too many alerts are waiting to be sent; try again shortly.".into()),
+    }
+}
+
+/// Applies `change` to the saved list under the save lock, off the UI thread, then runs `then`
+/// and takes the result. Without a directory the list is changed in memory.
 fn change(
     cx: &mut App,
-    change: impl FnOnce(&mut Vec<Destination>) -> Result<(), String>,
-) -> Result<(), String> {
+    change: impl FnOnce(&mut Vec<Destination>) -> Result<(), String> + Send + 'static,
+    then: impl FnOnce(&mut AlertWebhooks) + 'static,
+) -> Task<Result<(), String>> {
     let hooks = cx.global_mut::<AlertWebhooks>();
     let Some(dir) = hooks.dir.clone() else {
         let mut next = hooks.destinations.clone();
-        change(&mut next)?;
+        if let Err(why) = change(&mut next) {
+            return Task::ready(Err(why));
+        }
+        then(hooks);
         hooks.destinations = next;
-        return Ok(());
+        return Task::ready(Ok(()));
     };
     if hooks.unreadable {
         // Read again: it may have been fixed.
-        adopt(hooks, alert_webhook::load(&dir));
+        refresh(hooks);
         if hooks.unreadable {
-            return Err("The saved webhooks can't be read: fix or remove the file first.".into());
+            return Task::ready(Err(
+                "The saved webhooks can't be read: fix or remove the file first.".into(),
+            ));
         }
     }
-    let mut refused = None;
-    let saved = alert_webhook::update(&dir, |list| {
-        change(list).inspect_err(|why| refused = Some(why.clone()))
+    let saving = cx.background_spawn(async move {
+        let mut refused = None;
+        let saved = alert_webhook::update(&dir, |list| {
+            change(list).inspect_err(|why| refused = Some(why.clone()))
+        });
+        saved.map_err(|why| match refused {
+            Some(refused) => (true, refused),
+            None => (false, why),
+        })
     });
-    match saved {
-        Ok(destinations) => {
-            adopt(hooks, Ok(destinations));
-            Ok(())
-        }
-        Err(_) if let Some(why) = refused => Err(why),
-        Err(why) => {
-            hooks.error = Some(why.clone());
-            Err(why)
-        }
-    }
-}
-
-/// Sends the test message to the destination at `index`, if it has consent.
-pub fn send_test(index: usize, cx: &App) -> bool {
-    let Some(hooks) = cx.try_global::<AlertWebhooks>() else {
-        return false;
-    };
-    let (Some(sender), Some(destination)) = (&hooks.sender, hooks.destinations.get(index)) else {
-        return false;
-    };
-    sender.send(
-        std::slice::from_ref(destination),
-        &Payload::test(Timestamp::now()),
-    ) == 1
+    cx.spawn(async move |cx| {
+        let saved = saving.await;
+        cx.update(|cx| {
+            let hooks = cx.global_mut::<AlertWebhooks>();
+            match saved {
+                Ok(destinations) => {
+                    then(hooks);
+                    adopt(hooks, Ok(destinations));
+                    Ok(())
+                }
+                Err((true, why)) => Err(why),
+                Err((false, why)) => {
+                    hooks.error = Some(why.clone());
+                    Err(why)
+                }
+            }
+        })
+    })
 }

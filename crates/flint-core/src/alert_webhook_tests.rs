@@ -99,7 +99,7 @@ fn fast() -> DeliveryConfig {
 fn sender() -> (WebhookSender, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = Mutex::new(tx);
-    let sender = WebhookSender::start_with(fast(), move || {
+    let sender = WebhookSender::start_with(fast(), None, move || {
         let _ = tx.lock().unwrap().send(());
     })
     .unwrap();
@@ -142,6 +142,15 @@ fn accepts_https_and_http_only_to_this_machine() {
         let why = check_url(refused).expect_err(refused);
         assert!(!why.contains("example.com"), "{why} quotes the URL");
     }
+    for port in ["99999", "0", "", "x"] {
+        assert!(
+            check_url(&format!("https://example.com:{port}/x")).is_err(),
+            "port {port:?}"
+        );
+    }
+    assert!(check_url("https://example.com:8443/x").is_ok());
+    assert!(check_url("https://[2001:db8::1]/x").is_ok());
+    assert!(check_url("https://[2001:db8::1]:99999/x").is_err());
     let long = format!("https://example.com/{}", "a".repeat(MAX_URL_BYTES));
     assert!(check_url(&long).is_err());
 }
@@ -513,6 +522,7 @@ fn a_revoked_destination_is_not_retried() {
             attempt_timeout: Duration::from_millis(300),
             retry_after: Duration::from_millis(500),
         },
+        None,
         move || {
             let _ = tx.lock().unwrap().send(());
         },
@@ -584,5 +594,39 @@ fn update_keeps_what_another_process_saved_and_never_restores_a_removed_one() {
     assert_eq!(
         std::fs::read_to_string(dir.path().join(STORE_FILE)).unwrap(),
         "not = [toml"
+    );
+}
+
+#[test]
+fn a_destination_another_flint_removed_is_not_retried() {
+    let receiver = receiver(vec![Some(503), Some(200)]);
+    let dir = tempfile::tempdir().unwrap();
+    let destination = consented(Preset::Generic, &receiver.url);
+    save(dir.path(), std::slice::from_ref(&destination)).unwrap();
+    let sender = WebhookSender::start_with(
+        DeliveryConfig {
+            attempt_timeout: Duration::from_millis(300),
+            retry_after: Duration::from_millis(500),
+        },
+        Some(dir.path().to_owned()),
+        || {},
+    )
+    .unwrap();
+    sender.send(std::slice::from_ref(&destination), &Payload::test(at()));
+    receiver
+        .requests
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    // Another process removes it while the retry waits.
+    save(dir.path(), &[]).unwrap();
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(receiver.requests.try_recv().is_err(), "never retried");
+    // Queued after the file lost it: never sent.
+    sender.send(std::slice::from_ref(&destination), &Payload::test(at()));
+    assert!(
+        receiver
+            .requests
+            .recv_timeout(Duration::from_millis(500))
+            .is_err()
     );
 }
