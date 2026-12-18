@@ -687,11 +687,10 @@ pub(in crate::ui) fn home_header(
     focus: &FocusHandle,
     action: Box<dyn Action>,
 ) -> AnyElement {
-    Button::new(SharedString::from(format!("home-open-{cluster}")))
+    let button = Button::new(SharedString::from(format!("home-open-{cluster}")))
         .accessibility_label(format!("Open {shown}"))
         .link()
         .w_full()
-        .h_8()
         .child(
             h_flex()
                 .w_full()
@@ -700,7 +699,12 @@ pub(in crate::ui) fn home_header(
                 .child(title)
                 .child(div().flex_none().text_xs().child("Open")),
         )
-        .on_click(registry::on_click_dyn_in(focus.clone(), action))
+        .on_click(registry::on_click_dyn_in(focus.clone(), action));
+    // Fixed height, as a plain name had, so cards line up whatever their header holds.
+    v_flex()
+        .h_8()
+        .justify_center()
+        .child(button)
         .into_any_element()
 }
 
