@@ -111,26 +111,36 @@ impl KindFeed {
         let mut recover_by: Option<Instant> = None;
         let recovery = self.timing.relist_recovery;
         loop {
+            let mut api_version = None;
             if let Some(add_on) = K::ADD_ON {
                 let served = add_on
                     .served(&self.client, &self.requests, self.timing.list_timeout)
                     .await;
-                if served == Served::Unknown && K::REQUIRE_DISCOVERY {
-                    self.invalidate::<K>(KindCheck::Failed(CheckFailure {
-                        cause: FailureCause::Failed,
-                        detail: SafeErrorText::reduced("GitOps discovery could not be checked"),
-                    }));
-                    tokio::time::sleep(backoff.next()).await;
-                    continue;
-                }
-                if served == Served::No {
-                    self.invalidate::<K>(KindCheck::Failed(not_served()));
-                    tokio::time::sleep(NOT_SERVED_RECHECK).await;
-                    continue;
+                match served {
+                    Served::Yes(version) => api_version = Some(version.to_owned()),
+                    Served::Unknown if K::REQUIRE_DISCOVERY => {
+                        self.invalidate::<K>(KindCheck::Failed(CheckFailure {
+                            cause: FailureCause::Failed,
+                            detail: SafeErrorText::reduced("GitOps discovery could not be checked"),
+                        }));
+                        tokio::time::sleep(backoff.next()).await;
+                        continue;
+                    }
+                    Served::Unknown => {}
+                    Served::No | Served::OtherVersion => {
+                        let failure = if served == Served::No {
+                            not_served()
+                        } else {
+                            other_version()
+                        };
+                        self.invalidate::<K>(KindCheck::Failed(failure));
+                        tokio::time::sleep(NOT_SERVED_RECHECK).await;
+                        continue;
+                    }
                 }
             }
-            let api_version = if let Some(kind) = K::EXTERNAL_SECRETS {
-                match self
+            if let Some(kind) = K::EXTERNAL_SECRETS {
+                api_version = match self
                     .shared
                     .external_secrets_discovery
                     .discover(&self.client, &self.requests, self.timing.list_timeout)
@@ -156,10 +166,8 @@ impl KindFeed {
                         tokio::time::sleep(backoff.next()).await;
                         continue;
                     }
-                }
-            } else {
-                None
-            };
+                };
+            }
             let api = K::api(self.client.clone(), api_version.as_deref());
             let mut version = match self.list_within(&api, recover_by).await {
                 Ok((items, version)) => {
@@ -332,13 +340,14 @@ impl KindFeed {
         }
     }
 
-    /// Only discovery can confirm the absence of an External Secrets kind.
+    /// Only discovery can confirm the absence of an External Secrets or GitOps kind.
     fn read_failure<K: Tracked>(&self, err: &kube::Error) -> CheckFailure {
         let mut failure = failure_of(err, &self.target);
+        let discovered = K::EXTERNAL_SECRETS.is_some() || K::REQUIRE_DISCOVERY;
+        if discovered && failure.cause == FailureCause::NotServed {
+            failure.cause = FailureCause::Failed;
+        }
         if K::EXTERNAL_SECRETS.is_some() {
-            if failure.cause == FailureCause::NotServed {
-                failure.cause = FailureCause::Failed;
-            }
             failure.detail = SafeErrorText::reduced(match failure.cause {
                 FailureCause::Forbidden => "permission denied",
                 FailureCause::LoginFailed => "sign-in failed",
@@ -513,6 +522,17 @@ fn not_served() -> CheckFailure {
     CheckFailure {
         cause: FailureCause::NotServed,
         detail: SafeErrorText::reduced("the cluster does not serve it"),
+    }
+}
+
+/// An add-on's kind that the cluster serves only at versions the feed does not read. Its objects
+/// exist unseen, so unlike [`not_served`] this does not count as none.
+fn other_version() -> CheckFailure {
+    CheckFailure {
+        cause: FailureCause::Failed,
+        detail: SafeErrorText::reduced(
+            "the cluster serves it only at an API version not read here",
+        ),
     }
 }
 

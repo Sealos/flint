@@ -25,7 +25,7 @@ use super::external_secrets::{
     WatchedSecretStore,
 };
 use super::pods::{ControllerCache, ControllerSlot, PodRead, PodSlot, PodTotals};
-use super::served::AddOnKind;
+use super::served::{AddOnKind, Served};
 use super::{KindCheck, WatchedKind};
 use crate::helm::{Driver, OWNER_SELECTOR};
 use crate::problems::gitops::{ArgoApplication, FluxHelmRelease, FluxKustomization, GitOpsKind};
@@ -319,7 +319,8 @@ pub(super) trait Tracked:
     /// Set for a kind an add-on serves, which the feed lists only where discovery says it is
     /// served.
     const ADD_ON: Option<AddOnKind> = None;
-    /// Skip even a probing list when discovery is inconclusive.
+    /// Only discovery can say whether the kind is served: skip even a probing list when it is
+    /// inconclusive, and take a list that is not found as a failure.
     const REQUIRE_DISCOVERY: bool = false;
 
     const EXTERNAL_SECRETS: Option<crate::external_secrets::EsKind> = None;
@@ -663,11 +664,10 @@ macro_rules! track_gitops {
             type Totals = ();
             type TallySlot = ();
             const REQUIRE_DISCOVERY: bool = true;
-            const ADD_ON: Option<AddOnKind> = Some(AddOnKind {
-                group: GitOpsKind::$kind.group(),
-                version: GitOpsKind::$kind.version(),
-                resource: GitOpsKind::$kind.resource(),
-            });
+            const ADD_ON: Option<AddOnKind> = Some(AddOnKind::gitops(GitOpsKind::$kind));
+            fn api(client: Client, version: Option<&str>) -> Api<Self> {
+                Api::all_with(client, &version.expect("a discovered version").to_owned())
+            }
             fn store(stores: &mut Stores) -> &mut KindStore<Self> {
                 &mut stores.$store
             }
@@ -687,8 +687,9 @@ impl Tracked for ScaledObject {
 
     const ADD_ON: Option<AddOnKind> = Some(AddOnKind {
         group: Scaler::Keda.group(),
-        version: "v1alpha1",
+        versions: &["v1alpha1"],
         resource: Scaler::Keda.resource(),
+        other_version: Served::No,
     });
 
     fn store(stores: &mut Stores) -> &mut KindStore<Self> {
@@ -724,8 +725,9 @@ impl Tracked for NodePool {
 
     const ADD_ON: Option<AddOnKind> = Some(AddOnKind {
         group: Scaler::NodePool.group(),
-        version: crate::problems::KARPENTER_VERSION,
+        versions: &[crate::problems::KARPENTER_VERSION],
         resource: Scaler::NodePool.resource(),
+        other_version: Served::No,
     });
 
     fn store(stores: &mut Stores) -> &mut KindStore<Self> {
@@ -750,8 +752,9 @@ impl Tracked for NodeClaim {
 
     const ADD_ON: Option<AddOnKind> = Some(AddOnKind {
         group: Scaler::NodeClaim.group(),
-        version: crate::problems::KARPENTER_VERSION,
+        versions: &[crate::problems::KARPENTER_VERSION],
         resource: Scaler::NodeClaim.resource(),
+        other_version: Served::No,
     });
 
     fn store(stores: &mut Stores) -> &mut KindStore<Self> {

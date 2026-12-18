@@ -20,7 +20,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
 use super::RequestGate;
-use super::served::{ExternalSecretsDiscovery, external_secrets_preferred};
+use super::served::{AddOnKind, ExternalSecretsDiscovery, Served, external_secrets_preferred};
 use crate::auth_plugin::HeldTokenOnly;
 use crate::cluster;
 use crate::connection::policy::{CredentialGrant, CredentialLease};
@@ -38,10 +38,10 @@ const COVERAGE_LIFETIME: Duration = Duration::from_secs(55);
 const ROUND_TIMEOUT: Duration = Duration::from_secs(25);
 /// The shortest time between two discovery requests of any feeds.
 const REQUEST_GAP: Duration = Duration::from_millis(50);
-/// Two aggregated requests, then one per pinned group and up to two for the operator's
-/// preferred version on a server without aggregated discovery.
+/// Two aggregated requests, then one per pinned group and GitOps kind, and up to two for the
+/// operator's preferred version on a server without aggregated discovery.
 #[cfg(test)]
-const MAX_REQUESTS_PER_ROUND: usize = 4 + GROUPS.len();
+const MAX_REQUESTS_PER_ROUND: usize = 4 + GROUPS.len() + GITOPS.len();
 
 const PODS: u32 = 1 << 0;
 const NODES: u32 = 1 << 1;
@@ -80,7 +80,7 @@ impl Group {
     }
 }
 
-const GROUPS: [Group; 9] = [
+const GROUPS: [Group; 6] = [
     Group {
         name: "",
         version: "v1",
@@ -127,27 +127,23 @@ const GROUPS: [Group; 9] = [
         resources: &[("nodepools", NODE_POOLS), ("nodeclaims", NODE_CLAIMS)],
         optional: true,
     },
-    Group {
-        name: GitOpsKind::ArgoApplication.group(),
-        version: GitOpsKind::ArgoApplication.version(),
-        resources: &[(GitOpsKind::ArgoApplication.resource(), ARGO_APPLICATIONS)],
-        optional: true,
-    },
-    Group {
-        name: GitOpsKind::FluxKustomization.group(),
-        version: GitOpsKind::FluxKustomization.version(),
-        resources: &[(
-            GitOpsKind::FluxKustomization.resource(),
-            FLUX_KUSTOMIZATIONS,
-        )],
-        optional: true,
-    },
-    Group {
-        name: GitOpsKind::FluxHelmRelease.group(),
-        version: GitOpsKind::FluxHelmRelease.version(),
-        resources: &[(GitOpsKind::FluxHelmRelease.resource(), FLUX_HELM_RELEASES)],
-        optional: true,
-    },
+];
+
+/// The GitOps kinds, each in a group of its own, and read at one of several versions. A kind's
+/// bit says it is served at a version the feed reads, or confirmed missing.
+const GITOPS: [(AddOnKind, u32); 3] = [
+    (
+        AddOnKind::gitops(GitOpsKind::ArgoApplication),
+        ARGO_APPLICATIONS,
+    ),
+    (
+        AddOnKind::gitops(GitOpsKind::FluxKustomization),
+        FLUX_KUSTOMIZATIONS,
+    ),
+    (
+        AddOnKind::gitops(GitOpsKind::FluxHelmRelease),
+        FLUX_HELM_RELEASES,
+    ),
 ];
 
 /// The resources `kind` is read from. A pod's owner is read through its ReplicaSet.
@@ -471,6 +467,14 @@ impl KeptDiscovery {
                 }
             }
         }
+        for (kind, bit) in GITOPS {
+            let answer = self
+                .ask(async { Ok(kind.served_by_group(client).await) })
+                .await;
+            if let Some(Ok(Served::Yes(_) | Served::No)) = answer {
+                *served |= bit;
+            }
+        }
         // This group follows the preferred version instead of pinning one version.
         if let Some(Ok(groups)) = self.ask(client.list_api_groups()).await {
             match external_secrets_preferred(groups) {
@@ -537,6 +541,11 @@ fn served_in_apis(apis: &APIGroupDiscoveryList) -> u32 {
             // The list names every group served: an add-on missing from it is not installed.
             None if group.optional => served |= group.all(),
             None => {}
+        }
+    }
+    for (kind, bit) in GITOPS {
+        if let Some(Served::Yes(_) | Served::No) = kind.in_aggregated(apis) {
+            served |= bit;
         }
     }
     let eso = apis.items.iter().find(|listed| {

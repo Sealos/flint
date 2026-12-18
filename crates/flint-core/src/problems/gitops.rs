@@ -34,11 +34,14 @@ impl GitOpsKind {
         }
     }
 
-    pub const fn version(self) -> &'static str {
+    /// The API versions this kind is read at, newest first. Every field read here means the same
+    /// in each. `HelmRelease` `v2` dropped `status.lastAppliedRevision` for `status.history`,
+    /// which early `v2beta1` lacks, so both are read.
+    pub const fn versions(self) -> &'static [&'static str] {
         match self {
-            Self::ArgoApplication => "v1alpha1",
-            Self::FluxKustomization => "v1",
-            Self::FluxHelmRelease => "v2",
+            Self::ArgoApplication => &["v1alpha1"],
+            Self::FluxKustomization => &["v1", "v1beta2", "v1beta1"],
+            Self::FluxHelmRelease => &["v2", "v2beta2", "v2beta1"],
         }
     }
 
@@ -127,18 +130,19 @@ macro_rules! resource {
             }
         }
         impl kube::Resource for $kind {
-            type DynamicType = ();
+            /// The API version, which discovery chooses.
+            type DynamicType = String;
             type Scope = NamespaceResourceScope;
-            fn kind(_: &()) -> Cow<'_, str> {
+            fn kind(_: &String) -> Cow<'_, str> {
                 GitOpsKind::$kind.kind().into()
             }
-            fn group(_: &()) -> Cow<'_, str> {
+            fn group(_: &String) -> Cow<'_, str> {
                 GitOpsKind::$kind.group().into()
             }
-            fn version(_: &()) -> Cow<'_, str> {
-                GitOpsKind::$kind.version().into()
+            fn version(version: &String) -> Cow<'_, str> {
+                version.as_str().into()
             }
-            fn plural(_: &()) -> Cow<'_, str> {
+            fn plural(_: &String) -> Cow<'_, str> {
                 GitOpsKind::$kind.resource().into()
             }
             fn meta(&self) -> &ObjectMeta {
@@ -219,51 +223,63 @@ impl Raw {
                 None
             }
         });
-        // Argo usually omits status on active conditions. A comparison can fail before
-        // a sync starts, leaving the previous successful operation in place.
-        let active = |kind: &str| {
-            self.conditions().find(|c| {
+        let failed = matches!(text(&op["phase"]), Some("Failed" | "Error"));
+        let op_message = text(&op["message"]).filter(|_| failed);
+        // Automated sync repeats a failed operation's message in a SyncError.
+        let repeats = |c: &Value| {
+            c["type"] == "SyncError"
+                && op_message
+                    .zip(text(&c["message"]))
+                    .is_some_and(|(failure, message)| message.contains(failure))
+        };
+        let at = |c: &Value| time(&c["lastTransitionTime"]);
+        // Argo usually omits status on active conditions.
+        let active = |kind: &'static str| {
+            self.conditions().filter(move |c| {
                 c["type"] == kind && c.get("status").is_none_or(|status| status == "True")
             })
         };
-        let sync_error = active("SyncError").or_else(|| active("ComparisonError"));
-        let error_message = sync_error.and_then(|c| text(&c["message"]));
+        let condition = active("SyncError")
+            .chain(active("ComparisonError"))
+            .filter(|c| !repeats(c))
+            .reduce(|newest, c| if at(c) > at(newest) { c } else { newest });
+        let condition_message = condition.and_then(|c| text(&c["message"]));
+        // The operation is kept until the next one starts, and a comparison can fail before
+        // that. A failed operation is the cause unless a condition is known to be newer.
+        let finished = time(&op["finishedAt"]);
+        let ended = finished.or_else(|| time(&op["startedAt"]));
+        let newer = condition
+            .and_then(at)
+            .is_some_and(|at| ended.is_none_or(|end| at > end));
+        let sync_failure = if failed && !newer {
+            Some((finished, op_message.or(condition_message)))
+        } else {
+            condition.map(|c| (at(c), condition_message))
+        };
         let mut add = |issue, since, message: Option<&str>| {
             out.push(Finding::new(
                 issue,
                 since,
                 desired.as_deref(),
                 applied,
-                message.or(error_message),
+                message,
             ));
         };
         if health["status"] == "Degraded" {
             add(
                 GitOpsIssue::Degraded,
                 time(&health["lastTransitionTime"]),
-                text(&health["message"]),
+                text(&health["message"]).or(condition_message),
             );
         }
-        if matches!(text(&op["phase"]), Some("Failed" | "Error")) {
-            add(
-                GitOpsIssue::SyncFailed,
-                time(&op["finishedAt"]),
-                text(&op["message"]),
-            );
-        } else if let Some(error) = sync_error {
-            add(
-                GitOpsIssue::SyncFailed,
-                time(&error["lastTransitionTime"]),
-                error_message,
-            );
+        if let Some((since, message)) = sync_failure {
+            add(GitOpsIssue::SyncFailed, since, message);
         }
         if sync["status"] == "OutOfSync" {
             add(
                 GitOpsIssue::OutOfSync,
                 time(&sync["lastTransitionTime"]),
-                text(&sync["message"])
-                    .or(error_message)
-                    .or_else(|| text(&op["message"])),
+                text(&sync["message"]).or(sync_failure.and_then(|(_, message)| message)),
             );
         }
     }

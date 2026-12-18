@@ -7,23 +7,26 @@
 
 use std::time::Duration;
 
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{APIGroupList, APIResourceList};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{APIGroup, APIGroupList, APIResourceList};
 use kube::core::discovery::v2::{
-    ACCEPT_AGGREGATED_DISCOVERY_V2, APIGroupDiscovery, APIGroupDiscoveryList,
+    ACCEPT_AGGREGATED_DISCOVERY_V2, APIGroupDiscovery, APIGroupDiscoveryList, APIVersionDiscovery,
 };
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use super::RequestGate;
 use crate::external_secrets::{EsKind, GROUP as EXTERNAL_SECRETS_GROUP};
+use crate::problems::GitOpsKind;
 
 /// What discovery says of a kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Served {
-    /// The cluster serves it: list it.
-    Yes,
+    /// The cluster serves it at this version: list it.
+    Yes(&'static str),
     /// The cluster does not serve it: it has no objects.
     No,
+    /// The cluster serves it only at versions the feed does not read: its objects are unknown.
+    OtherVersion,
     /// Discovery could not tell: list it, and let the list say.
     Unknown,
 }
@@ -32,11 +35,23 @@ pub(super) enum Served {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct AddOnKind {
     pub(super) group: &'static str,
-    pub(super) version: &'static str,
+    /// The versions the feed can read, most wanted first.
+    pub(super) versions: &'static [&'static str],
     pub(super) resource: &'static str,
+    /// What to say where only another version is served.
+    pub(super) other_version: Served,
 }
 
 impl AddOnKind {
+    pub(super) const fn gitops(kind: GitOpsKind) -> Self {
+        Self {
+            group: kind.group(),
+            versions: kind.versions(),
+            resource: kind.resource(),
+            other_version: Served::OtherVersion,
+        }
+    }
+
     /// Asks aggregated discovery, or the group's own discovery on a server without it. At most
     /// two requests, each within `timeout`.
     pub(super) async fn served(
@@ -60,16 +75,31 @@ impl AddOnKind {
         if let Some(served) = answer {
             return served;
         }
-        let group_version = format!("{}/{}", self.group, self.version);
-        let by_group = requests.run(client.list_api_group_resources(&group_version));
-        match tokio::time::timeout(timeout, by_group).await {
-            Ok(answer) => self.in_group(answer),
-            Err(_) => Served::Unknown,
+        tokio::time::timeout(timeout, requests.run(self.served_by_group(client)))
+            .await
+            .unwrap_or(Served::Unknown)
+    }
+
+    /// What the group's own discovery says, for a server without aggregated discovery. One
+    /// request: for a kind read at one version, that version's resources, and for one read at
+    /// several, the group's versions. The second is enough for Flux, whose groups hold one kind
+    /// each.
+    pub(super) async fn served_by_group(self, client: &kube::Client) -> Served {
+        if let [version] = self.versions {
+            let group_version = format!("{}/{version}", self.group);
+            return self.in_group(
+                version,
+                client.list_api_group_resources(&group_version).await,
+            );
         }
+        let request = http::Request::get(format!("/apis/{}", self.group))
+            .body(Vec::new())
+            .expect("valid group discovery request");
+        self.in_group_versions(client.request(request).await)
     }
 
     /// What an aggregated `/apis` list says, or `None` if it is not one.
-    fn in_aggregated(self, list: &APIGroupDiscoveryList) -> Option<Served> {
+    pub(super) fn in_aggregated(self, list: &APIGroupDiscoveryList) -> Option<Served> {
         // Every server serves some group: an empty list is not an answer.
         if list.items.is_empty() {
             return None;
@@ -79,29 +109,62 @@ impl AddOnKind {
         }) else {
             return Some(Served::No);
         };
-        let Some(version) = group
+        let stale = |version: &APIVersionDiscovery| {
+            version.freshness.as_deref().is_some_and(|f| f != "Current")
+        };
+        let lists = |version: &APIVersionDiscovery| {
+            version
+                .resources
+                .iter()
+                .any(|found| found.resource.as_deref() == Some(self.resource))
+        };
+        for wanted in self.versions {
+            let listed = group
+                .versions
+                .iter()
+                .find(|version| version.version.as_deref() == Some(*wanted));
+            match listed {
+                // A stale group may lack what it serves.
+                Some(version) if stale(version) => return Some(Served::Unknown),
+                Some(version) if lists(version) => return Some(Served::Yes(wanted)),
+                _ => {}
+            }
+        }
+        let elsewhere = group
             .versions
             .iter()
-            .find(|version| version.version.as_deref() == Some(self.version))
-        else {
-            return Some(Served::No);
-        };
-        // A stale group may lack what it serves.
-        if version.freshness.as_deref().is_some_and(|f| f != "Current") {
-            return Some(Served::Unknown);
-        }
-        let listed = version
-            .resources
-            .iter()
-            .any(|found| found.resource.as_deref() == Some(self.resource));
-        Some(if listed { Served::Yes } else { Served::No })
+            .any(|version| stale(version) || lists(version));
+        Some(if elsewhere {
+            self.other_version
+        } else {
+            Served::No
+        })
     }
 
-    /// What the group's own discovery says.
-    fn in_group(self, answer: Result<APIResourceList, kube::Error>) -> Served {
+    /// What the resources of the group at `version` say.
+    fn in_group(
+        self,
+        version: &'static str,
+        answer: Result<APIResourceList, kube::Error>,
+    ) -> Served {
         match answer {
-            Ok(list) if list.resources.iter().any(|r| r.name == self.resource) => Served::Yes,
+            Ok(list) if list.resources.iter().any(|r| r.name == self.resource) => {
+                Served::Yes(version)
+            }
             Ok(_) => Served::No,
+            Err(kube::Error::Api(status)) if status.code == 404 => Served::No,
+            Err(_) => Served::Unknown,
+        }
+    }
+
+    /// What the group's versions say.
+    fn in_group_versions(self, answer: Result<APIGroup, kube::Error>) -> Served {
+        match answer {
+            Ok(group) => self
+                .versions
+                .iter()
+                .find(|wanted| group.versions.iter().any(|v| v.version == **wanted))
+                .map_or(self.other_version, |version| Served::Yes(version)),
             Err(kube::Error::Api(status)) if status.code == 404 => Served::No,
             Err(_) => Served::Unknown,
         }
@@ -290,8 +353,9 @@ mod tests {
 
     const KEDA: AddOnKind = AddOnKind {
         group: "keda.sh",
-        version: "v1alpha1",
+        versions: &["v1alpha1"],
         resource: "scaledobjects",
+        other_version: Served::No,
     };
 
     fn group(name: &str, version: &str, resources: &[&str], freshness: &str) -> Value {
@@ -318,7 +382,7 @@ mod tests {
         };
         assert_eq!(
             keda("v1alpha1", &["scaledobjects", "scaledjobs"], "Current"),
-            Some(Served::Yes)
+            Some(Served::Yes("v1alpha1"))
         );
         assert_eq!(
             keda("v1alpha1", &["scaledjobs"], "Current"),
@@ -351,11 +415,17 @@ mod tests {
                 ..kube::core::Status::default()
             }))
         };
-        assert_eq!(KEDA.in_group(Ok(list(&["scaledobjects"]))), Served::Yes);
-        assert_eq!(KEDA.in_group(Ok(list(&["scaledjobs"]))), Served::No);
-        assert_eq!(KEDA.in_group(Err(status(404))), Served::No);
-        assert_eq!(KEDA.in_group(Err(status(403))), Served::Unknown);
-        assert_eq!(KEDA.in_group(Err(status(500))), Served::Unknown);
+        assert_eq!(
+            KEDA.in_group("v1alpha1", Ok(list(&["scaledobjects"]))),
+            Served::Yes("v1alpha1")
+        );
+        assert_eq!(
+            KEDA.in_group("v1alpha1", Ok(list(&["scaledjobs"]))),
+            Served::No
+        );
+        assert_eq!(KEDA.in_group("v1alpha1", Err(status(404))), Served::No);
+        assert_eq!(KEDA.in_group("v1alpha1", Err(status(403))), Served::Unknown);
+        assert_eq!(KEDA.in_group("v1alpha1", Err(status(500))), Served::Unknown);
     }
 
     // covers UP-141

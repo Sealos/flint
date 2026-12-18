@@ -4,7 +4,7 @@ use serde_json::json;
 
 fn object(kind: GitOpsKind, spec: Value, status: Value) -> Object {
     let input = json!({
-        "apiVersion": format!("{}/{}", kind.group(), kind.version()), "kind": kind.kind(),
+        "apiVersion": format!("{}/{}", kind.group(), kind.versions()[0]), "kind": kind.kind(),
         "metadata": {"namespace": "ops", "name": "shop", "uid": "one", "generation": 2,
                      "creationTimestamp": "2020-01-01T00:00:00Z"},
         "spec": spec, "status": status
