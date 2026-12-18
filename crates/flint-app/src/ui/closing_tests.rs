@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::closing::{Ending, Losses, Quits, dialog};
 use super::dock_model::LiveSessions;
-use super::quit_prompt::{SHOWN_FOR, is_repeat};
+use super::quit_prompt::{Held, SHOWN_FOR};
 use super::registry::{self, key_hint};
 use super::support_tests::{TestWorkspace, WAIT, open_fake_shell_in, open_workspace};
 use super::view_state::DialogState;
@@ -693,9 +693,17 @@ async fn holding_the_quit_key_does_not_quit(cx: &mut TestAppContext) {
 
     // On Linux a press with no release since the first one is a repeat.
     if cfg!(target_os = "linux") {
+        quit_key_down(cx, &t, false);
+        // Rolled over from W, let go while Q stays down.
+        cx.update_window(t.window, |_, window, cx| {
+            use gpui_kit::{InputEvent as _, KeyUpEvent, Keystroke};
+            let keystroke = Keystroke::parse("ctrl-w").unwrap();
+            window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
+        })
+        .unwrap();
         for _ in 0..5 {
-            quit_key_down(cx, &t, false);
             cx.executor().advance_clock(step);
+            quit_key_down(cx, &t, false);
         }
         assert_eq!(quits(cx), 0);
         cx.executor().advance_clock(SHOWN_FOR);
@@ -779,16 +787,42 @@ async fn the_quit_message_names_the_bound_key(cx: &mut TestAppContext) {
 }
 
 // covers UP-42: which unmarked presses under the message are a held key repeating. GPUI drops the
-// releases X11 makes up, so on Linux no release means a repeat; macOS reports none with Cmd down.
+// releases X11 makes up, so on Linux only a release of the quit key itself, used up by the next
+// press, makes that a new press; macOS reports none with Cmd down.
 #[test]
-fn a_press_without_a_release_is_a_repeat_on_linux_only() {
+fn only_a_release_of_the_quit_key_ends_a_repeat() {
     use gpui_kit::OperatingSystem::{Linux, Mac};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    assert!(is_repeat(None, Linux));
-    assert!(!is_repeat(None, Mac));
-    for os in [Linux, Mac] {
-        assert!(is_repeat(Some(Duration::from_millis(5)), os));
-        assert!(!is_repeat(Some(Duration::from_millis(80)), os));
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let pressed = || {
+        let mut held = Held::default();
+        held.pressed("q");
+        held
+    };
+
+    assert!(!pressed().repeats(at(500), Mac));
+    assert!(pressed().repeats(at(500), Linux));
+
+    // Rolled over from W, whose release is not Q's.
+    let mut held = pressed();
+    held.let_go("w", at(50));
+    for ms in [500, 530, 560] {
+        assert!(held.repeats(at(ms), Linux), "{ms}");
     }
+
+    for os in [Linux, Mac] {
+        let mut held = pressed();
+        held.let_go("q", at(100));
+        assert!(held.repeats(at(105), os), "too soon after it");
+        let mut held = pressed();
+        held.let_go("q", at(100));
+        assert!(!held.repeats(at(200), os));
+    }
+    // Used up: a repeat after one that came too soon is a repeat still.
+    let mut held = pressed();
+    held.let_go("q", at(100));
+    assert!(held.repeats(at(105), Linux));
+    assert!(held.repeats(at(500), Linux));
 }

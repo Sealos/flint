@@ -363,6 +363,56 @@ async fn the_quit_key_asks_about_watching_it_did_not_mention(cx: &mut TestAppCon
     assert_eq!(quits(cx), 0);
 }
 
+fn explicit_quit(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.dispatch_action(&super::registry::Quit));
+    cx.run_until_parked();
+}
+
+// covers UP-42, UP-159: while Quit's question is open the shortcut does nothing: no message over
+// it, and no way past it.
+#[gpui_kit::test]
+async fn the_quit_key_does_nothing_over_the_quit_question(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = installed(cx, dir.path(), &[("kind-alpha", KeepWatching::Watching)]).await;
+    explicit_quit(cx);
+    quit_question(cx, &t).await;
+    for _ in 0..3 {
+        t.press_key_of(cx, "flint::Quit");
+        assert_eq!(quit_message(cx, &t), None);
+        pass_a_moment(cx);
+    }
+    assert_eq!(quits(cx), 0);
+    t.dispatch(cx, "ui::Cancel", serde_json::Value::Null)
+        .unwrap();
+    t.wait_for_no_confirmation(cx).await;
+    assert!(!t.has_dialog(cx), "one question, answered once");
+}
+
+// covers UP-42, UP-159: Quit's question takes the shortcut's message away, so after Cancel the
+// shortcut starts over.
+#[gpui_kit::test]
+async fn cancelling_quit_starts_the_quit_key_over(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = installed(cx, dir.path(), &[("kind-alpha", KeepWatching::Watching)]).await;
+    t.press_key_of(cx, "flint::Quit");
+    assert!(quit_message(cx, &t).is_some());
+    explicit_quit(cx);
+    quit_question(cx, &t).await;
+    assert_eq!(quit_message(cx, &t), None);
+    t.dispatch(cx, "ui::Cancel", serde_json::Value::Null)
+        .unwrap();
+    t.wait_for_no_confirmation(cx).await;
+
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    t.press_key_of(cx, "flint::Quit");
+    assert_eq!(quits(cx), 0, "a first press again");
+    assert!(quit_message(cx, &t).is_some());
+    pass_a_moment(cx);
+    t.press_key_of(cx, "flint::Quit");
+    assert_eq!(quits(cx), 1);
+}
+
 // Closing one of two windows is not closing the last.
 #[gpui_kit::test]
 async fn closing_another_window_neither_quits_nor_notices(cx: &mut TestAppContext) {

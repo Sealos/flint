@@ -34,12 +34,44 @@ const PRIORITY: usize = 1000;
 struct QuitKey {
     press: Press,
     shown: Option<Shown>,
-    /// When a key was last let go since the press that brought the message. macOS reports no
-    /// release while Cmd is down.
-    released: Option<Instant>,
+    held: Held,
 }
 
 impl Global for QuitKey {}
+
+/// Tells a held quit key repeating from the key pressed again, where presses are not marked as
+/// held. X11 does not mark them, but reports every real release, so a press without a release of
+/// the same key since the last one is a repeat. macOS reports no release while Cmd is down, and
+/// marks its repeats.
+#[derive(Default)]
+pub(super) struct Held {
+    /// The key pressed last, without its modifiers: one of them may be let go first.
+    key: String,
+    /// When that key was let go, until the next press.
+    released: Option<Instant>,
+}
+
+impl Held {
+    pub(super) fn pressed(&mut self, key: &str) {
+        key.clone_into(&mut self.key);
+        self.released = None;
+    }
+
+    pub(super) fn let_go(&mut self, key: &str, now: Instant) {
+        if key == self.key {
+            self.released = Some(now);
+        }
+    }
+
+    /// Whether a press at `now` is a repeat. Uses up the release before it.
+    pub(super) fn repeats(&mut self, now: Instant, os: OperatingSystem) -> bool {
+        self.released
+            .take()
+            .map_or(os == OperatingSystem::Linux, |at| {
+                now.duration_since(at) < REPEAT_GAP
+            })
+    }
+}
 
 /// The keystroke being dispatched, as far as Quit is concerned. Back to `Other` once it ends.
 #[derive(Default)]
@@ -95,39 +127,24 @@ pub(super) fn listen(el: Div) -> Div {
         let keys = keys.clone();
         // Handled: otherwise macOS would offer the key to the menu bar, whose Quit quits at once.
         cx.stop_propagation();
-        if event.is_held || repeats(cx) {
+        let (now, os) = (cx.background_executor().now(), cx.platform_info().os);
+        let state = cx.global_mut::<QuitKey>();
+        if event.is_held || (state.shown.is_some() && state.held.repeats(now, os)) {
             return;
         }
-        cx.global_mut::<QuitKey>().released = None;
+        state.held.pressed(&event.keystroke.key);
         let window = window.window_handle();
         cx.defer(move |cx| closing::quit_key_pressed(window, keys, cx));
     })
-    .capture_key_up(|_, _, cx| {
-        // Any key: the modifier may be up already, so the keystroke need not be the shortcut.
+    .capture_key_up(|event, _, cx| {
         // The message comes once the press has been handled, which may be after this.
-        let key = cx.global::<QuitKey>();
-        if key.shown.is_some() || matches!(key.press, Press::Quits(_)) {
+        let state = cx.global::<QuitKey>();
+        if state.shown.is_some() || matches!(state.press, Press::Quits(_)) {
             let now = cx.background_executor().now();
-            cx.global_mut::<QuitKey>().released = Some(now);
+            let state = cx.global_mut::<QuitKey>();
+            state.held.let_go(&event.keystroke.key, now);
         }
     })
-}
-
-/// Whether a press now, not marked as held, is still a held key repeating under the message.
-fn repeats(cx: &App) -> bool {
-    let key = cx.global::<QuitKey>();
-    if key.shown.is_none() {
-        return false;
-    }
-    let now = cx.background_executor().now();
-    let since_release = key.released.map(|at| now.duration_since(at));
-    is_repeat(since_release, cx.platform_info().os)
-}
-
-/// [`repeats`], given how long ago a key was let go, if one was since the message came. Linux
-/// reports every real release, so a press without one is a repeat; macOS marks its repeats.
-pub(super) fn is_repeat(since_release: Option<Duration>, os: OperatingSystem) -> bool {
-    since_release.map_or(os == OperatingSystem::Linux, |since| since < REPEAT_GAP)
 }
 
 /// `keystroke` as the OS writes it, if it is bound to Quit.
@@ -170,6 +187,16 @@ pub(super) fn take_shown(window: AnyWindowHandle, cx: &mut App) -> Option<usize>
         .shown
         .take_if(|shown| shown.window == window)
         .map(|shown| shown.watching)
+}
+
+/// Takes the message away, wherever it shows.
+pub(super) fn clear(cx: &mut App) {
+    if cx
+        .try_global::<QuitKey>()
+        .is_some_and(|key| key.shown.is_some())
+    {
+        cx.global_mut::<QuitKey>().shown = None;
+    }
 }
 
 /// Draws the view of `cx` again whenever the message comes or goes.

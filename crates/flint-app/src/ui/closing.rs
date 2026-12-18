@@ -95,6 +95,7 @@ fn closes_now(window: &mut Window, cx: &mut App) -> bool {
 
 /// Quits, asking first (over the front window) while a session in any window would end.
 fn quit(cx: &mut App) {
+    quit_prompt::clear(cx);
     if !asks_before_quitting(0, cx) {
         quit_now(cx);
     }
@@ -141,10 +142,16 @@ fn asks_before_quitting(told: usize, cx: &mut App) -> bool {
     }
     // Asked about over a window only: with none open, the notice already said Quit stops them.
     losses.watching = super::background::watching(cx);
-    if losses.only_watching() && losses.watching <= told {
-        return false;
-    }
     let front = cx.active_window().or_else(|| cx.windows().first().copied());
+    if losses.only_watching() && losses.watching <= told {
+        // As [`ask`]: a confirmation already open (Quit's own, say) is answered first.
+        return losses.watching > 0
+            && front.is_some_and(|front| {
+                front
+                    .update(cx, |_, window, cx| confirm::any_open(window, cx))
+                    .unwrap_or(false)
+            });
+    }
     // An edit with more to lose: one question for all of it.
     if losses.edits > 0
         && losses.ends_more()

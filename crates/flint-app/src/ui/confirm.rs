@@ -561,6 +561,8 @@ struct LiveDialog(Rc<Guards>);
 
 impl LiveDialog {
     fn open(window: &Window, guards: Guards, cx: &mut App) -> Self {
+        // Its question replaces the quit shortcut's message.
+        super::quit_prompt::clear(cx);
         let dialog = Self(Rc::new(guards));
         let live = cx.default_global::<LiveDialogs>();
         live.0.retain(|_, stack| {
