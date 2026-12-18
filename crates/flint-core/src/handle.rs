@@ -532,6 +532,8 @@ pub(crate) enum Request {
         server: Option<Option<String>>,
         /// Set for a running set's tab: the session is pinned to what was admitted.
         member: Option<AdmittedMember>,
+        /// What the tab's object was read on, when the session must be on exactly that.
+        read_on: Option<ReadOn>,
         /// How many times `cluster` had been disconnected when the tab asked.
         disconnects: u64,
         subject: LogSubject,
@@ -815,6 +817,18 @@ pub struct SlotBinding {
 pub struct ReadPin {
     pub definition: u64,
     pub server: Option<String>,
+}
+
+/// What a log session's object was read on: the context's exact server, its confirmed definition
+/// and the fingerprint of its whole definition ([`ClusterSummary::fingerprint`]). A session opened
+/// on it ([`CoreHandle::open_logs_read`]) ends at once, reading nothing, unless the context is
+/// still on all three when the core takes the request, in the same step that pins the session:
+/// another user, token, exec plugin or TLS setting on the same server is not what was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadOn {
+    pub server: String,
+    pub definition: u64,
+    pub fingerprint: u64,
 }
 
 /// What a manual recording start was read on (ADR-0018): the context's exact server, its
@@ -2064,11 +2078,31 @@ impl CoreHandle {
         )
     }
 
-    /// Reopens the same log tab at a new range, retaining its server and pod identity.
+    /// As [`CoreHandle::open_logs_at`], at `read_on`'s server, and only while the context is
+    /// still on the whole definition `read_on` names ([`ReadOn`]).
+    pub fn open_logs_read(
+        &self,
+        cluster: &str,
+        read_on: ReadOn,
+        subject: impl Into<LogSubject>,
+        options: LogOptions,
+    ) -> LogSession {
+        self.open_logs_on(
+            cluster,
+            Some(Some(read_on.server.clone())),
+            Some(read_on),
+            subject.into(),
+            options.into(),
+        )
+    }
+
+    /// Reopens the same log tab at a new range, retaining its server, the definition it was
+    /// bound to and its pod identity.
     pub fn reopen_log_range(&self, session: &LogSession, range: crate::LogRange) -> LogSession {
-        self.open_logs_with(
+        self.open_logs_on(
             session.cluster(),
             session.server.clone(),
+            session.read_on.clone(),
             session.subject.clone(),
             session.read.with_range(range),
         )
@@ -2078,6 +2112,17 @@ impl CoreHandle {
         &self,
         cluster: &str,
         server: Option<Option<String>>,
+        subject: LogSubject,
+        read: crate::logs::SessionRead,
+    ) -> LogSession {
+        self.open_logs_on(cluster, server, None, subject, read)
+    }
+
+    fn open_logs_on(
+        &self,
+        cluster: &str,
+        server: Option<Option<String>>,
+        read_on: Option<ReadOn>,
         subject: LogSubject,
         read: crate::logs::SessionRead,
     ) -> LogSession {
@@ -2093,6 +2138,7 @@ impl CoreHandle {
             cluster: cluster.to_owned(),
             server: server.clone(),
             member: self.bound.as_deref().cloned(),
+            read_on: read_on.clone(),
             disconnects: self.disconnects.of(cluster),
             subject: subject.clone(),
             read: read.clone(),
@@ -2107,6 +2153,7 @@ impl CoreHandle {
             cluster: cluster.to_owned(),
             subject,
             server,
+            read_on,
             read,
             rx,
             paused,
@@ -3012,6 +3059,7 @@ pub struct LogSession {
     cluster: ClusterId,
     subject: LogSubject,
     server: Option<Option<String>>,
+    read_on: Option<ReadOn>,
     read: crate::logs::SessionRead,
     rx: watch::Receiver<Arc<LogSnapshot>>,
     paused: watch::Sender<bool>,

@@ -347,11 +347,8 @@ fn logs_of(row: &problem_list::ProblemRow) -> Result<LogSubject, &'static str> {
             pod: pod.clone(),
             container: Some(container.clone()),
         })),
-        ProblemSubject::Pod { name, .. } => Ok(LogSubject::Pod(LogTarget {
-            namespace: namespace.to_owned(),
-            pod: name.clone(),
-            container: None,
-        })),
+        // A pod's log needs one container; the row does not say which, so its detail picks.
+        ProblemSubject::Pod { .. } => Err("open the pod to pick one of its containers"),
         ProblemSubject::Workload { kind, name, .. } => Ok(workload(
             namespace,
             match kind {

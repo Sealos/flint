@@ -423,6 +423,8 @@ pub struct Workspace {
     pub(super) problem_menus: super::row_menu::RowMenus<String>,
     /// The problem rows drawn while that menu is open, so it closes once its row is gone.
     pub(super) problem_rows_drawn: Option<Vec<String>>,
+    /// What the open problem row menu's row was read on when it opened.
+    pub(super) problem_menu_read: Option<super::dashboard::cross_cluster::RowRead>,
     /// Lists the pods Show Pods opens a list of.
     pub(super) _show_pods: Task<()>,
     /// The review a resource action is waiting for.
@@ -673,6 +675,7 @@ impl Workspace {
             _copied_name: Task::ready(()),
             problem_menus: Default::default(),
             problem_rows_drawn: None,
+            problem_menu_read: None,
             _show_pods: Task::ready(()),
             _write_review: Task::ready(()),
             fleet_run: None,
@@ -899,12 +902,52 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let core = self.session_core(member.as_ref(), cx);
+        self.open_log_tab(
+            request,
+            member,
+            |request, window, cx| LogView::at(core, request, server, window, cx),
+            focus,
+            window,
+            cx,
+        );
+    }
+
+    /// As [`Self::open_logs_bound`], the session bound to what its object was read on too
+    /// ([`flint_core::handle::ReadOn`]).
+    pub(in crate::ui) fn open_logs_read(
+        &mut self,
+        request: LogRequest,
+        member: Option<flint_core::handle::AdmittedMember>,
+        read_on: flint_core::handle::ReadOn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.session_core(member.as_ref(), cx);
+        self.open_log_tab(
+            request,
+            member,
+            |request, window, cx| LogView::read_on(core, request, read_on, window, cx),
+            true,
+            window,
+            cx,
+        );
+    }
+
+    fn open_log_tab(
+        &mut self,
+        request: LogRequest,
+        member: Option<flint_core::handle::AdmittedMember>,
+        view: impl FnOnce(LogRequest, &mut Window, &mut Context<LogView>) -> LogView,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = TabKey::Logs(request.clone());
         let cluster = self.tab_cluster(&key, cx);
         let id = self.open_tab(
             key,
             cluster,
-            |window, cx| DockTab::Logs(cx.new(|cx| LogView::at(core, request, server, window, cx))),
+            |window, cx| DockTab::Logs(cx.new(|cx| view(request, window, cx))),
             focus,
             window,
             cx,

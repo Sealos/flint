@@ -1063,6 +1063,7 @@ impl ClusterManager {
                 cluster,
                 server,
                 member,
+                read_on,
                 disconnects,
                 subject,
                 read,
@@ -1071,6 +1072,10 @@ impl ClusterManager {
                 budget,
                 retries,
             } => {
+                // Checked in the step that takes the pin below, so nothing can change between.
+                let changed = read_on.as_ref().and_then(|on| {
+                    self.read_changed(&cluster, &on.server, on.definition, on.fingerprint)
+                });
                 let internal = self.internal_tx.clone();
                 let context = cluster.clone();
                 // Pinned now, to the server shown (the tab's): a reconnect must never read logs
@@ -1090,6 +1095,10 @@ impl ClusterManager {
                     (None, None) => self.session_pin(&cluster),
                 };
                 let lookup: logs::ClientLookup = Arc::new(move || {
+                    if let Some(changed) = &changed {
+                        let error = LogError::fatal(changed.clone());
+                        return Box::pin(async move { Err(error) });
+                    }
                     let (reply, rx) = oneshot::channel();
                     let _ = internal.send(Internal::LogClient {
                         cluster: cluster.clone(),
@@ -9336,6 +9345,7 @@ users:
             cluster: "dev".into(),
             server: taken_late.then_some(shown),
             member: None,
+            read_on: None,
             disconnects: 0,
             subject: LogSubject::Pod(target),
             read: LogOptions::default().into(),
@@ -9369,6 +9379,71 @@ users:
         .await
         .expect("the session ends rather than read from dev");
         error.expect("with why")
+    }
+
+    // #1332: logs opened on what a row was read on end at once, reading nothing, once the
+    // context's whole definition is another than the row's (another user or token on the same
+    // server and definition).
+    #[tokio::test]
+    async fn logs_bound_to_a_read_end_once_the_definition_is_another() {
+        use crate::handle::ReadOn;
+        use crate::logs::{LogOptions, LogSnapshot, LogState, LogSubject, LogTarget};
+        let dir = tempfile::tempdir().unwrap();
+        let first = kubeconfig_with("https://dev");
+        let second = kubeconfig_with("https://prod");
+        let mut manager = manager_reading_two(dir.path(), &first, &second).await;
+        let mut internal = manager.internal_rx.take().unwrap();
+        let slot = manager.cluster("dev").expect("dev");
+        let server = slot.info.server.clone().expect("a server");
+        let fingerprint = slot.fingerprint.expect("a fingerprint");
+        let definition = manager.contexts.shown("dev", Some(&server)).definition;
+        assert!(
+            manager
+                .read_changed("dev", &server, definition, fingerprint)
+                .is_none(),
+            "what it was read on"
+        );
+        let (snapshots, mut rx) = watch::channel(Arc::new(LogSnapshot::connecting()));
+        let (_paused, paused) = watch::channel(false);
+        manager.handle_request(Request::OpenLogs {
+            id: 1,
+            cluster: "dev".into(),
+            server: Some(Some(server.clone())),
+            member: None,
+            read_on: Some(ReadOn {
+                server,
+                definition,
+                fingerprint: fingerprint.wrapping_add(1),
+            }),
+            disconnects: 0,
+            subject: LogSubject::Pod(LogTarget {
+                namespace: "ns".into(),
+                pod: "web".into(),
+                container: None,
+            }),
+            read: LogOptions::default().into(),
+            snapshots,
+            paused,
+            budget: crate::logs::Budgeted::new(manager.log_budget(), 1),
+            retries: tokio::sync::mpsc::unbounded_channel().1,
+        });
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    Some(msg) = internal.recv() => manager.handle_internal(msg).await,
+                    changed = rx.changed() => {
+                        assert!(changed.is_ok(), "session running");
+                        if let LogState::Ended { error, .. } = &rx.borrow().state {
+                            return error.clone();
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the session ends");
+        let error = error.expect("with why");
+        assert!(error.contains("changed since this was read"), "{error}");
     }
 
     // covers UP-04: selecting or reconnecting a cluster while its exec auth plugin still runs

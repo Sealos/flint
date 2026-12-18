@@ -21,6 +21,7 @@
 
 use std::rc::Rc;
 
+use flint_core::handle::ReadOn;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
 
@@ -98,12 +99,21 @@ impl Workspace {
 
     /// Notes the problem rows drawn while a row's menu is open, so the menu closes once its row
     /// is no longer drawn.
+    /// The open menu's row counts as drawn only while it is still on what it was read on when
+    /// the menu opened: a row read again on another connection closes it.
     pub(super) fn follow_problem_rows(&mut self, cx: &App) {
-        self.problem_rows_drawn = self
-            .problem_menus
-            .is_open()
-            .then(|| self.shown_problems(cx).map(|problems| problems.row_ids()))
-            .flatten();
+        let open = self.problem_menus.open_row().cloned();
+        self.problem_rows_drawn = open.and_then(|open| {
+            let problems = self.shown_problems(cx)?;
+            let same = problems
+                .row_target(&open)
+                .is_some_and(|row| row.read == self.problem_menu_read);
+            let mut ids = problems.row_ids();
+            if !same {
+                ids.retain(|id| *id != open);
+            }
+            Some(ids)
+        });
     }
 
     /// The problem list drawn now: Home's, else the open set dashboard's.
@@ -130,7 +140,9 @@ impl Workspace {
         let Some(read) = &row.read else {
             return Some(format!("{shown} is not on the connection this was read on"));
         };
-        let summary = self.cluster_summary(&row.cluster, cx)?;
+        let Some(summary) = self.cluster_summary(&row.cluster, cx) else {
+            return Some(format!("no kubeconfig context named {shown}"));
+        };
         let moved = summary.info.server.as_deref() != Some(read.server.as_str())
             || summary.definition != read.definition
             || summary.fingerprint != Some(read.fingerprint);
@@ -147,7 +159,7 @@ impl Workspace {
         (
             LogRequest,
             Option<flint_core::handle::AdmittedMember>,
-            String,
+            ReadOn,
         ),
         ActionError,
     > {
@@ -169,16 +181,25 @@ impl Workspace {
         let member = self
             .session_member(&row.cluster, cx)
             .map_err(|why| rejected(&why))?;
-        let server = match &member {
-            Some(member) => member.server().to_owned(),
-            None => row.read.as_ref().expect("checked above").server.clone(),
+        let read = row.read.expect("checked above");
+        if member
+            .as_ref()
+            .is_some_and(|member| member.server() != read.server)
+        {
+            return Err(rejected("the set was admitted on another server"));
+        }
+        // The core checks this again in the step that pins the session.
+        let read_on = ReadOn {
+            server: read.server,
+            definition: read.definition,
+            fingerprint: read.fingerprint,
         };
         let request = LogRequest {
             cluster: row.cluster,
             subject,
             previous: a.previous,
         };
-        Ok((request, member, server))
+        Ok((request, member, read_on))
     }
 
     fn open_problem_logs(
@@ -188,8 +209,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match self.check_problem_logs(a, cx) {
-            Ok((request, member, server)) => {
-                self.open_logs_bound(request, member, Some(server), true, window, cx)
+            Ok((request, member, read_on)) => {
+                self.open_logs_read(request, member, read_on, window, cx)
             }
             Err(e) => {
                 let opening = match a.previous {
@@ -249,6 +270,7 @@ impl Workspace {
             |bounds| point(bounds.left() + px(32.), bounds.bottom()),
         );
         self.problem_rows_drawn = self.shown_problems(cx).map(|problems| problems.row_ids());
+        self.problem_menu_read = row.read.clone();
         let build = problem_menu(entries);
         row_menu::show_row_menu_with(self, row.id.clone(), position, build, window, cx);
     }
