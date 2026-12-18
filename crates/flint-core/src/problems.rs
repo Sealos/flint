@@ -936,6 +936,8 @@ pub struct Problem {
     /// complete read: `owner` then names that ReplicaSet, though a Deployment may control it, and
     /// must not be used as an identity. The alert engine treats the kind as unchecked.
     pub owner_known: bool,
+    /// Per-cluster wait for an undated problem. See [`Problem::hold_down`].
+    pub configured_hold_down: Option<SignedDuration>,
     /// Failing ExternalSecrets grouped under this resource.
     pub affected: usize,
     /// The known reason code, if the object gave one.
@@ -1052,6 +1054,7 @@ impl Problem {
             }
         )
         .then_some(WORKLOAD_HOLD_DOWN)
+        .or(self.configured_hold_down)
     }
 
     /// Flint's description of the problem. Never contains server-supplied text.
@@ -1788,6 +1791,7 @@ impl Classifier {
             },
             owner,
             owner_known: true,
+            configured_hold_down: None,
             affected: 0,
             reason,
             since,

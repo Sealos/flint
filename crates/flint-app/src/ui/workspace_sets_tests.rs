@@ -3882,6 +3882,7 @@ fn home_card(cluster: &str, server: &str) -> crate::ui::home::HomeCard {
         },
         owner: None,
         owner_known: true,
+        configured_hold_down: None,
         affected: 0,
         reason: None,
         since: None,

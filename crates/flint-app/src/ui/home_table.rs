@@ -1121,6 +1121,7 @@ mod tests {
             },
             owner: None,
             owner_known: true,
+            configured_hold_down: None,
             affected: 0,
             reason: Some(ProblemReason::CrashLoopBackOff),
             detail: None,

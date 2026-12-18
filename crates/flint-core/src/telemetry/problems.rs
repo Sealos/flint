@@ -78,7 +78,6 @@ pub(super) async fn run(
 pub(super) struct PassMemory {
     suppressions: crate::suppressions::Feed,
     summariser: ProblemSummariser,
-    gitops: crate::problems::gitops::History,
     /// One per autoscaler, by [`Scaler::index`].
     scalers: [ScalerHistory; Scaler::ALL.len()],
 }
@@ -141,15 +140,14 @@ fn evaluate(
         problems.extend(classifier.node_claims(claims, claim_history));
     }
 
-    let previous = std::mem::take(&mut memory.gitops);
     for item in stores.argo_applications.current().into_iter().flatten() {
-        classifier.gitops(&item.0, &previous, &mut memory.gitops, &mut problems);
+        classifier.gitops(&item.0, &mut problems);
     }
     for item in stores.flux_kustomizations.current().into_iter().flatten() {
-        classifier.gitops(&item.0, &previous, &mut memory.gitops, &mut problems);
+        classifier.gitops(&item.0, &mut problems);
     }
     for item in stores.flux_helm_releases.current().into_iter().flatten() {
-        classifier.gitops(&item.0, &previous, &mut memory.gitops, &mut problems);
+        classifier.gitops(&item.0, &mut problems);
     }
     let (external_secrets, unverified_targets) = stores.external_secrets_inventory(now);
     let targets_unchecked = !unverified_targets.is_empty();

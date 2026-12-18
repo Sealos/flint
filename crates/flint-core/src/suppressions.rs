@@ -208,6 +208,7 @@ mod tests {
             },
             owner: None,
             owner_known: true,
+            configured_hold_down: None,
             affected: 1,
             reason: None,
             since: None,

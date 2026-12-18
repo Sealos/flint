@@ -3,7 +3,7 @@
 
 // module-tests: gitops_tests.rs
 
-use std::{borrow::Cow, collections::HashMap};
+use std::borrow::Cow;
 
 use jiff::Timestamp;
 use k8s_openapi::{NamespaceResourceScope, apimachinery::pkg::apis::meta::v1::ObjectMeta};
@@ -219,10 +219,15 @@ impl Raw {
                 None
             }
         });
-        let sync_error = self.conditions().find(|c| c["type"] == "SyncError");
-        let error_message = sync_error
-            .or_else(|| self.conditions().find(|c| c["type"] == "ComparisonError"))
-            .and_then(|c| text(&c["message"]));
+        // Argo usually omits status on active conditions. A comparison can fail before
+        // a sync starts, leaving the previous successful operation in place.
+        let active = |kind: &str| {
+            self.conditions().find(|c| {
+                c["type"] == kind && c.get("status").is_none_or(|status| status == "True")
+            })
+        };
+        let sync_error = active("SyncError").or_else(|| active("ComparisonError"));
+        let error_message = sync_error.and_then(|c| text(&c["message"]));
         let mut add = |issue, since, message: Option<&str>| {
             out.push(Finding::new(
                 issue,
@@ -361,18 +366,8 @@ impl Finding {
     }
 }
 
-/// Only continuous observations count. Rebuild on every pass to forget missing, unreadable,
-/// recovered or recreated objects. Neither creation nor the latest refresh dates a transition.
-pub(crate) type History = HashMap<ProblemSubject, Timestamp>;
-
 impl Classifier {
-    pub(crate) fn gitops(
-        &self,
-        object: &Object,
-        previous: &History,
-        next: &mut History,
-        out: &mut Vec<Problem>,
-    ) {
+    pub(crate) fn gitops(&self, object: &Object, out: &mut Vec<Problem>) {
         let meta = &object.metadata;
         let (Some(namespace), Some(name)) = (&meta.namespace, &meta.name) else {
             return;
@@ -384,27 +379,28 @@ impl Classifier {
                 name: name.clone(),
                 uid: meta.uid.clone(),
             };
-            let mut since = finding.since;
-            if matches!(
+            let waits = matches!(
                 finding.issue,
                 GitOpsIssue::OutOfSync | GitOpsIssue::Suspended
-            ) {
-                let start = since
-                    .or_else(|| previous.get(&subject).copied())
-                    .unwrap_or(self.now);
-                next.insert(subject.clone(), start);
-                if self.now.duration_since(start) <= self.gitops_after {
-                    continue;
-                }
-                since = Some(start);
+            );
+            if waits
+                && finding
+                    .since
+                    .is_some_and(|start| self.now.duration_since(start) <= self.gitops_after)
+            {
+                continue;
             }
             let mut problem = self.problem(
                 ProblemKind::GitOps(object.kind, finding.issue),
                 subject,
                 None,
                 None,
-                since,
+                finding.since,
             );
+            // Undated drift and suspension must be visible to the first alert baseline.
+            if waits && finding.since.is_none() {
+                problem.configured_hold_down = Some(self.gitops_after);
+            }
             problem.detail = finding.detail.clone();
             out.push(problem);
         }

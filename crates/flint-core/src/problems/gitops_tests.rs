@@ -20,14 +20,15 @@ fn object(kind: GitOpsKind, spec: Value, status: Value) -> Object {
     }
 }
 
-fn pass(item: &Object, seconds: i64, history: &mut History) -> Vec<Problem> {
-    let now = Timestamp::from_second(1_800_000_000 + seconds).unwrap();
+fn pass(item: &Object, seconds: i64) -> Vec<Problem> {
+    let start: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+    let now = start + jiff::SignedDuration::from_secs(seconds);
     let classifier = Classifier::new("one", now).with_waits(ProblemWaits {
         gitops_after: 60,
         ..Default::default()
     });
     let mut found = Vec::new();
-    classifier.gitops(item, &std::mem::take(history), history, &mut found);
+    classifier.gitops(item, &mut found);
     found
 }
 
@@ -40,14 +41,16 @@ fn argo_reports_degradation_and_failed_sync_with_the_last_deployment() {
         "history":[{"revision":"old"},{"revision":"live"}],
         "health":{"status":"Degraded","message":"pods unavailable"},
         "sync":{"status":"OutOfSync","revision":"target"},
+        "conditions":[{"type":"ComparisonError","message":"hook failed"}],
         "operationState":{"phase":"Failed","message":"hook failed Bearer confidential"}
         }),
     );
-    let found = pass(&item, 0, &mut History::new());
-    assert_eq!(found.len(), 2);
+    let found = pass(&item, 0);
+    assert_eq!(found.len(), 3);
     for (p, (issue, message)) in found.iter().zip([
         (GitOpsIssue::Degraded, "pods unavailable"),
         (GitOpsIssue::SyncFailed, "hook failed"),
+        (GitOpsIssue::OutOfSync, "hook failed"),
     ]) {
         assert_eq!(p.kind(), ProblemKind::GitOps(item.kind, issue));
         assert!(
@@ -88,7 +91,7 @@ fn flux_reports_ready_false_and_failed_reconciliation() {
             } else {
                 status["lastAppliedRevision"] = json!("old");
             }
-            let found = pass(&object(kind, json!({}), status), 0, &mut History::new());
+            let found = pass(&object(kind, json!({}), status), 0);
             assert_eq!(found.len(), 1);
             assert_eq!(found[0].kind(), ProblemKind::GitOps(kind, issue));
             assert!(
@@ -101,7 +104,7 @@ fn flux_reports_ready_false_and_failed_reconciliation() {
 }
 
 #[test]
-fn drift_and_suspension_require_continuous_observation_past_the_configured_wait() {
+fn undated_drift_and_suspension_have_the_configured_hold_down() {
     for kind in [GitOpsKind::ArgoApplication, FLUX[0], FLUX[1]] {
         let (item, issue) = if kind == GitOpsKind::ArgoApplication {
             (
@@ -118,19 +121,20 @@ fn drift_and_suspension_require_continuous_observation_past_the_configured_wait(
                 GitOpsIssue::Suspended,
             )
         };
-        let mut history = History::new();
-        assert!(pass(&item, 0, &mut history).is_empty());
-        assert!(pass(&item, 60, &mut history).is_empty());
-        let found = pass(&item, 61, &mut history);
+        let found = pass(&item, 0);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].kind(), ProblemKind::GitOps(kind, issue));
+        assert_eq!(found[0].since, None);
+        assert_eq!(
+            found[0].hold_down(),
+            Some(jiff::SignedDuration::from_secs(60))
+        );
         let healthy = object(
             kind,
             json!({}),
             json!({"sync":{"status":"Synced"},"conditions":[{"type":"Ready","status":"True"}]}),
         );
-        assert!(pass(&healthy, 62, &mut history).is_empty());
-        assert!(pass(&item, 63, &mut history).is_empty());
+        assert!(pass(&healthy, 0).is_empty());
     }
 }
 
@@ -141,19 +145,65 @@ fn a_reported_transition_can_establish_age_on_the_first_pass() {
         json!({}),
         json!({"sync":{"status":"OutOfSync","lastTransitionTime":"2026-01-01T00:00:00Z"}}),
     );
-    assert_eq!(pass(&item, 0, &mut History::new()).len(), 1);
+    assert!(pass(&item, 30).is_empty());
+    let found = pass(&item, 61);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].hold_down(), None);
     for kind in FLUX {
         let item = object(
             kind,
             json!({"suspend":true}),
             json!({"conditions":[{"type":"Suspended","status":"True","message":"paused","lastTransitionTime":"2026-01-01T00:00:00Z"}]}),
         );
+        assert!(pass(&item, 30).is_empty());
+        let found = pass(&item, 61);
+        assert_eq!(found[0].hold_down(), None);
+        assert!(found[0].description().contains("paused"));
+    }
+}
+
+#[test]
+fn argo_unknown_sync_requires_an_active_comparison_error() {
+    let classify = |conditions: Value| {
+        let item = object(
+            GitOpsKind::ArgoApplication,
+            json!({}),
+            json!({
+                "sync": {"status": "Unknown"},
+                "health": {"status": "Healthy"},
+                "operationState": {"phase": "Succeeded"},
+                "conditions": conditions
+            }),
+        );
+        pass(&item, 0)
+    };
+    assert!(classify(json!([])).is_empty());
+    let mut error = json!({
+        "type": "ComparisonError", "message": "manifest generation failed",
+        "lastTransitionTime": "2026-01-01T00:00:00Z"
+    });
+    for status in [None, Some("True")] {
+        if let Some(status) = status {
+            error["status"] = json!(status);
+        }
+        let found = classify(json!([error]));
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].kind(),
+            ProblemKind::GitOps(GitOpsKind::ArgoApplication, GitOpsIssue::SyncFailed)
+        );
+        assert_eq!(
+            found[0].since,
+            Some("2026-01-01T00:00:00Z".parse().unwrap())
+        );
         assert!(
-            pass(&item, 0, &mut History::new())[0]
+            found[0]
                 .description()
-                .contains("paused")
+                .contains("manifest generation failed")
         );
     }
+    error["status"] = json!("False");
+    assert!(classify(json!([error])).is_empty());
 }
 
 #[test]
@@ -168,7 +218,7 @@ fn argo_sync_error_uses_the_current_condition_and_multi_source_revisions() {
             "conditions": [{"type": "ComparisonError"}, {"type": "SyncError", "message": "denied"}]
         }),
     );
-    let found = pass(&item, 0, &mut History::new());
+    let found = pass(&item, 0);
     assert_eq!(found.len(), 1);
     assert_eq!(
         found[0].kind(),
@@ -192,6 +242,6 @@ fn flux_ignores_failures_from_a_previous_generation() {
                 {"type": "Stalled", "status": "True", "observedGeneration": 1}
             ]}),
         );
-        assert!(pass(&item, 0, &mut History::new()).is_empty());
+        assert!(pass(&item, 0).is_empty());
     }
 }

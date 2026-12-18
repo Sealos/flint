@@ -18,9 +18,9 @@
 //!
 //! # Hold-down
 //!
-//! A StatefulSet or DaemonSet shortfall only counts once it has lasted [`Problem::hold_down`], so
-//! the summariser keeps one per cluster across passes. A pass that could not check workloads does
-//! not restart that wait.
+//! StatefulSet and DaemonSet shortfalls and undated GitOps drift or suspension count only
+//! after [`Problem::hold_down`]. Keep one summariser per cluster across passes. A pass that
+//! could not check the category leaves the wait running.
 
 // module-tests: dashboard_tests.rs
 

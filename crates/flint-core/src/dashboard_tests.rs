@@ -26,6 +26,7 @@ fn problem(kind: ProblemKind, subject: ProblemSubject) -> Problem {
         },
         owner: None,
         owner_known: true,
+        configured_hold_down: None,
         affected: 0,
         reason: None,
         since: None,
