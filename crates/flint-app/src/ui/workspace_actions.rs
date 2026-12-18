@@ -58,12 +58,12 @@ use super::super::registry::{
     SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
     ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy, SortByAscending,
     SortByDescending, ToggleAnnotations, ToggleClusterSidebar, ToggleClusterSwitcher,
-    ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleHomeOrder, ToggleHomeProblems,
-    ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace,
-    ToggleNavSection, ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemsOnly,
-    ToggleResourceSwitcher, ToggleSecretValue, ToggleSources, ToggleTabErrorDetails,
-    ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds,
-    WatchOpenViewsOnly,
+    ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleHomeHealthy, ToggleHomeLayout,
+    ToggleHomeOrder, ToggleHomeProblems, ToggleLabels, ToggleLogRegex, ToggleManagedFields,
+    ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation, ToggleOldRevisions,
+    TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
+    ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
+    WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{
     ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, FleetFromHomeProblem,
@@ -76,6 +76,10 @@ use super::super::registry::{
 use super::super::registry::{
     ClearClusterTag, LockCluster, RenameCluster, SetClusterPinned, SetClusterTag, TrustCluster,
     UnlockCluster, UntrustCluster,
+};
+use super::super::registry::{
+    ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter, CycleHomeSeverityFilter,
+    SortHomeTable,
 };
 use super::super::registry::{
     CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
@@ -162,6 +166,13 @@ impl Workspace {
         .bind::<About>(Self::about)
         .bind::<OpenHome>(|ws, _, window, cx| ws.open_home(window, cx))
         .bind::<ToggleHomeOrder>(|ws, _, _, cx| ws.toggle_home_order(cx))
+        .bind::<ToggleHomeLayout>(|ws, _, _, cx| ws.toggle_home_layout(cx))
+        .bind::<ToggleHomeHealthy>(|ws, _, _, cx| ws.toggle_home_healthy(cx))
+        .bind::<CycleHomeSeverityFilter>(|ws, _, _, cx| ws.cycle_home_severity_filter(cx))
+        .bind::<CycleHomeCoverageFilter>(|ws, _, _, cx| ws.cycle_home_coverage_filter(cx))
+        .bind::<CycleHomeSetFilter>(|ws, _, _, cx| ws.cycle_home_set_filter(cx))
+        .bind::<ClearHomeFilters>(|ws, _, _, cx| ws.clear_home_filters(cx))
+        .bind::<SortHomeTable>(|ws, a, _, cx| ws.sort_home_table(&a.column, cx))
         .bind::<ToggleHomeProblems>(|ws, _, _, cx| ws.toggle_home_problems(cx))
         .bind::<SelectCluster>(Self::select_cluster)
         .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)

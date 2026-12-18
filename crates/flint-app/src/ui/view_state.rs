@@ -708,6 +708,12 @@ pub enum Main {
         coverage: String,
         /// The cards are ordered worst first, and not in the sidebar's order.
         worst_first: bool,
+        /// Whether Home is showing the compact table instead of cards.
+        compact: bool,
+        /// Whether healthy, fully checked clusters are expanded instead of folded.
+        healthy_expanded: bool,
+        /// How many healthy, fully checked clusters are currently folded into the summary line.
+        folded_healthy: usize,
         /// The saved cluster sets, worst first.
         sets: Vec<HomeSetState>,
         /// The clusters kept watching, in sidebar order, each with its card.

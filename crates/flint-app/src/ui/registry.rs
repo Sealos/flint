@@ -111,8 +111,20 @@ actions!(
         OpenHome,
         /// Order the home screen's cluster cards worst first, or in the sidebar's order.
         ToggleHomeOrder,
+        /// Switch the home screen between compact table and cards, saving the choice.
+        ToggleHomeLayout,
+        /// Expand or fold healthy, fully checked clusters on the home screen.
+        ToggleHomeHealthy,
         /// Show every row of the home screen's problem list, or only its top rows.
         ToggleHomeProblems,
+        /// Cycle the home screen's severity filter: all, critical, warning, healthy.
+        CycleHomeSeverityFilter,
+        /// Cycle the home screen's coverage filter.
+        CycleHomeCoverageFilter,
+        /// Cycle the home screen's cluster set filter.
+        CycleHomeSetFilter,
+        /// Clear the home screen's severity, coverage and set filters.
+        ClearHomeFilters,
         /// Collapse the cluster sidebar to its status markers or expand it.
         ToggleClusterSidebar,
         /// Hide or show the navigation pane.
@@ -497,6 +509,16 @@ pub struct StopFollowingRollout {
 #[serde(deny_unknown_fields)]
 pub struct SelectCluster {
     pub cluster: String,
+}
+
+/// Sort the home screen's compact table by a column, flipping the direction when it is already
+/// the sorted one.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct SortHomeTable {
+    /// `health`, `name`, `coverage`, `problems`, `cpu`, `memory` or `updated`.
+    pub column: String,
 }
 
 /// Turn keeping a cluster watched in the background on or off. This never lets a sign-in command
@@ -2580,6 +2602,13 @@ const fn arg(name: &'static str, description: &'static str, kind: ArgKind) -> Ar
     }
 }
 
+const HOME_COLUMN: &[Arg] = &[arg(
+    "column",
+    "health, name, coverage, problems, cpu, memory or updated",
+    ArgKind::Choice(&[
+        "health", "name", "coverage", "problems", "cpu", "memory", "updated",
+    ]),
+)];
 const CLUSTER: &[Arg] = &[arg("cluster", "kubeconfig context name", ArgKind::Cluster)];
 const SIDEBAR_PIN: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
@@ -3551,9 +3580,45 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Order the home screen's cluster cards worst problem first, or in the sidebar's order.",
         )
         .of(C::Cluster, S::Workspace),
+        Spec::unit::<ToggleHomeLayout>(
+            "Toggle Home Layout",
+            "Switch the home screen between compact table and cards, saving the choice.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<ToggleHomeHealthy>(
+            "Toggle Healthy Home Clusters",
+            "Expand or fold healthy, fully checked clusters on the home screen.",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::unit::<ToggleHomeProblems>(
             "Toggle All Home Problems",
             "Show every row of the home screen's problem list, or only its top rows.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<CycleHomeSeverityFilter>(
+            "Cycle Home Severity Filter",
+            "Cycle the home screen's severity filter.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<CycleHomeCoverageFilter>(
+            "Cycle Home Coverage Filter",
+            "Cycle the home screen's coverage filter.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<CycleHomeSetFilter>(
+            "Cycle Home Set Filter",
+            "Cycle the home screen's cluster set filter.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<ClearHomeFilters>(
+            "Clear Home Filters",
+            "Clear the home screen's severity, coverage and set filters.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::with_args::<SortHomeTable>(
+            "Sort Home Table…",
+            "Sort the home screen's compact table by a column.",
+            HOME_COLUMN,
         )
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<SelectCluster>(

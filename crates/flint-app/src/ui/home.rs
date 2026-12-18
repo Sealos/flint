@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::problems::ProblemSeverity;
-use flint_core::settings::ClusterTag;
+use flint_core::settings::{ClusterTag, HomeLayout};
 use flint_core::telemetry::{Availability, VersionCheck};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -31,10 +31,12 @@ use super::dashboard::cross_cluster::CrossClusterProblems;
 use super::fleet_view::home::HomeFleet;
 use super::focus::{AfterMove, RevealBlocks, Reveals, cycle_focus_within, link_focus_then};
 use super::home_sets::{self, HomeSet};
+use super::home_table::{self, CoverageFilter, HomeFilter, SeverityFilter, TableRow, TableSort};
 use super::keep_watching;
 use super::registry::{
-    self, CancelSignIn, FocusHomeProblems, FocusNextHomeCard, FocusPreviousHomeCard, SelectCluster,
-    ToggleHomeOrder, ToggleKeepWatching,
+    self, CancelSignIn, ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter,
+    CycleHomeSeverityFilter, FocusHomeProblems, FocusNextHomeCard, FocusPreviousHomeCard,
+    SelectCluster, ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder, ToggleKeepWatching,
 };
 
 /// Which clusters get a card and which a row, each in sidebar order.
@@ -568,17 +570,93 @@ impl FleetCoverage {
     }
 }
 
-/// The watched clusters in the order Home draws them: the Needs attention rows first, then the
-/// cards, each group in `watched`'s order, with each row's reason ([`WatchedCard::needs_attention`]).
-pub(super) fn drawn_order<'a, 'b>(
-    watched: &'a [WatchedCard<'b>],
-) -> Vec<(&'a WatchedCard<'b>, Option<String>)> {
-    let (mut drawn, healthy): (Vec<_>, Vec<_>) = watched
-        .iter()
-        .map(|watched| (watched, watched.needs_attention()))
-        .partition(|(_, reason)| reason.is_some());
-    drawn.extend(healthy);
-    drawn
+/// Where Home draws its watched clusters, as indices into `watched`: the Needs attention rows
+/// first (sign-in needed, paused or unreachable, in `watched`'s order, with each row's reason from
+/// [`WatchedCard::needs_attention`]), then the cards or the compact table's rows. Healthy, fully
+/// checked clusters may fold into one line.
+pub(super) struct DrawnOrder {
+    pub reasons: Vec<Option<String>>,
+    /// The Needs attention rows.
+    pub rows: Vec<usize>,
+    /// The cards drawn, in `watched`'s order (cards layout only).
+    pub grid: Vec<usize>,
+    /// The table's rows with something to show, then its healthy rows, each sorted (compact only).
+    pub table_attention: Vec<usize>,
+    pub table_healthy: Vec<usize>,
+    /// Every healthy, fully checked cluster, drawn or folded.
+    pub healthy: Vec<usize>,
+    /// The healthy clusters fold into one line.
+    pub fold: bool,
+    /// One table row per watched cluster (compact only).
+    pub table_rows: Vec<TableRow>,
+}
+
+impl DrawnOrder {
+    /// `may_fold` is [`home_table::should_fold_healthy`] for the current filter.
+    pub(super) fn new(
+        watched: &[WatchedCard<'_>],
+        compact: bool,
+        sort: home_table::TableSort,
+        may_fold: bool,
+    ) -> Self {
+        let reasons: Vec<Option<String>> =
+            watched.iter().map(WatchedCard::needs_attention).collect();
+        let rows: Vec<usize> = (0..watched.len())
+            .filter(|&i| reasons[i].is_some())
+            .collect();
+        let (attention, healthy) = home_table::partition_healthy(watched);
+        let attention: Vec<usize> = attention
+            .into_iter()
+            .filter(|&i| reasons[i].is_none())
+            .collect();
+        let healthy: Vec<usize> = healthy
+            .into_iter()
+            .filter(|&i| reasons[i].is_none())
+            .collect();
+        let fold = !healthy.is_empty() && may_fold;
+        let table_rows: Vec<TableRow> = if compact {
+            watched.iter().map(TableRow::from_watched).collect()
+        } else {
+            Vec::new()
+        };
+        // The table sorts each group on its own; the cards keep `watched`'s order.
+        let sorted = |indices: &[usize]| -> Vec<usize> {
+            let group: Vec<TableRow> = indices.iter().map(|&i| table_rows[i].clone()).collect();
+            home_table::sorted_indices(&group, sort)
+                .into_iter()
+                .map(|pos| indices[pos])
+                .collect()
+        };
+        let (grid, table_attention, table_healthy) = if compact {
+            (Vec::new(), sorted(&attention), sorted(&healthy))
+        } else {
+            let grid = (0..watched.len())
+                .filter(|&i| reasons[i].is_none())
+                .filter(|i| !(fold && healthy.contains(i)))
+                .collect();
+            (grid, Vec::new(), Vec::new())
+        };
+        Self {
+            reasons,
+            rows,
+            grid,
+            table_attention,
+            table_healthy,
+            healthy,
+            fold,
+            table_rows,
+        }
+    }
+
+    /// Every drawn cluster, in the order drawn; folded healthy clusters are left out.
+    pub(super) fn drawn(&self) -> impl Iterator<Item = usize> + '_ {
+        self.rows
+            .iter()
+            .chain(&self.grid)
+            .chain(&self.table_attention)
+            .chain(self.table_healthy.iter().filter(|_| !self.fold))
+            .copied()
+    }
 }
 
 /// The first of `drawn` (in drawn order) that a summary link to `filter` jumps to.
@@ -590,7 +668,7 @@ fn first_drawn<T>(drawn: &[(Standing, T)], filter: Option<Standing>) -> Option<&
 }
 
 impl WatchedCard<'_> {
-    fn standing(&self) -> Standing {
+    pub(super) fn standing(&self) -> Standing {
         standing(
             matches!(self.coverage, Coverage::NeedsSignIn { .. }),
             matches!(self.coverage, Coverage::Paused { .. } | Coverage::Failed(_)),
@@ -756,17 +834,29 @@ impl WatchedCard<'_> {
 
 /// What the home screen draws.
 pub(super) struct HomeView<'a> {
-    /// One per watched cluster, in sidebar order.
+    /// Watched clusters matching the active filter, in display order.
     pub watched: Vec<WatchedCard<'a>>,
+    /// Total watched clusters before filtering.
+    pub total_watched: usize,
     pub coverage: FleetCoverage,
     /// The saved cluster sets, worst first.
     pub sets: Vec<HomeSet>,
+    /// Names of saved cluster sets, for the Set filter control.
+    pub set_names: Vec<String>,
     pub unwatched: Vec<HomeRow>,
     pub problems: CrossClusterProblems,
     /// The workloads with a problem on several clusters, and the fleet actions on each.
     pub fleet: Vec<HomeFleet>,
     /// The cards are ordered worst first, and not in the sidebar's order.
     pub worst_first: bool,
+    /// Active layout (cards or compact table).
+    pub layout: HomeLayout,
+    /// Active sort for compact table mode.
+    pub sort: TableSort,
+    /// Whether healthy, fully checked clusters are expanded instead of folded.
+    pub healthy_expanded: bool,
+    /// Active Home filter (name follows the sidebar filter; set/severity/coverage are local).
+    pub filter: HomeFilter,
     /// Why the last Sign in was refused.
     pub error: Option<String>,
 }
@@ -795,7 +885,7 @@ fn open_button(id: String, cluster: &str, shown: &str) -> Button {
 
 /// A card's Sign in. Deliberately not a registered action: no command palette entry, key
 /// binding or automation `dispatch` reaches it, only a click (or Enter or Space on it).
-fn sign_in_button(target: &CardSignIn, shown: &str, on_sign_in: &OnSignIn) -> Button {
+pub(super) fn sign_in_button(target: &CardSignIn, shown: &str, on_sign_in: &OnSignIn) -> Button {
     let (target, on_sign_in) = (target.clone(), Rc::clone(on_sign_in));
     Button::new(SharedString::from(format!(
         "home-sign-in-{}",
@@ -816,7 +906,7 @@ fn sign_in_button(target: &CardSignIn, shown: &str, on_sign_in: &OnSignIn) -> Bu
 }
 
 /// A card's Sign in that can't be used now, saying why ([`card_sign_in`]).
-fn disabled_sign_in_button(cluster: &str, shown: &str, why: &'static str) -> Button {
+pub(super) fn disabled_sign_in_button(cluster: &str, shown: &str, why: &'static str) -> Button {
     Button::new(SharedString::from(format!("home-sign-in-{cluster}")))
         .xsmall()
         .outline()
@@ -828,7 +918,7 @@ fn disabled_sign_in_button(cluster: &str, shown: &str, why: &'static str) -> But
 
 /// The Cancel of a card whose Sign in click waits for the sign-in slot: it withdraws the click,
 /// and nothing runs.
-fn cancel_sign_in_button(cluster: &str, shown: &str) -> Button {
+pub(super) fn cancel_sign_in_button(cluster: &str, shown: &str) -> Button {
     Button::new(SharedString::from(format!("home-cancel-sign-in-{cluster}")))
         .xsmall()
         .ghost()
@@ -1244,7 +1334,7 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
 }
 
 /// A cluster's Keep Watching button on Home, on its row or its card.
-fn keep_button_element(cluster: &str, label: &str, keep: &KeepButton) -> Button {
+pub(super) fn keep_button_element(cluster: &str, label: &str, keep: &KeepButton) -> Button {
     Button::new(SharedString::from(format!("home-keep-{cluster}")))
         .xsmall()
         .ghost()
@@ -1351,6 +1441,8 @@ struct SummaryLinks {
     critical: ScrollAnchor,
     warning: ScrollAnchor,
     expand_warnings: bool,
+    expand_healthy: bool,
+    healthy_anchor: Option<ScrollAnchor>,
     cards: Vec<(Standing, ScrollAnchor)>,
 }
 
@@ -1366,7 +1458,12 @@ impl SummaryLinks {
         match target {
             Target::Problems(ProblemSeverity::Critical) => Some(self.critical.clone()),
             Target::Problems(ProblemSeverity::Warning) => Some(self.warning.clone()),
-            Target::Cards(filter) => first_drawn(&self.cards, filter).cloned(),
+            Target::Cards(filter) => first_drawn(&self.cards, filter).cloned().or_else(|| {
+                // Healthy clusters folded into one line: the link lands on that line.
+                (filter == Some(Standing::Checked) || filter.is_none())
+                    .then(|| self.healthy_anchor.clone())
+                    .flatten()
+            }),
         }
     }
 
@@ -1392,8 +1489,10 @@ impl SummaryLinks {
                 row = row.child(segment.text);
                 continue;
             };
-            let expand = self.expand_warnings
+            let expand_warnings = self.expand_warnings
                 && segment.target == Some(Target::Problems(ProblemSeverity::Warning));
+            let expand_healthy = self.expand_healthy
+                && segment.target == Some(Target::Cards(Some(Standing::Checked)));
             row = row.child(
                 div()
                     .id((id, index))
@@ -1403,9 +1502,13 @@ impl SummaryLinks {
                     .hover(|el| el.underline())
                     .child(segment.text)
                     .on_click(move |event, window, cx| {
-                        if expand {
+                        if expand_warnings {
                             registry::on_click(registry::ToggleHomeProblems)(event, window, cx);
                             // Let the expanded rows lay out before reading the warning's position.
+                            let anchor = anchor.clone();
+                            window.on_next_frame(move |window, cx| Self::jump(&anchor, window, cx));
+                        } else if expand_healthy {
+                            registry::on_click(ToggleHomeHealthy)(event, window, cx);
                             let anchor = anchor.clone();
                             window.on_next_frame(move |window, cx| Self::jump(&anchor, window, cx));
                         } else {
@@ -1493,15 +1596,30 @@ pub(super) fn render(
 ) -> AnyElement {
     let theme = cx.theme();
     let mut reveals = Reveals::new(blocks, scroll);
-    // Summary links jump to the first cluster in the order drawn, rows before cards.
-    let drawn = drawn_order(&view.watched);
+    let compact = view.layout == HomeLayout::Compact;
+    let order = DrawnOrder::new(
+        &view.watched,
+        compact,
+        view.sort,
+        home_table::should_fold_healthy(&view.filter, view.healthy_expanded),
+    );
+    let fold_healthy = order.fold;
+    let fold_anchor = (!order.healthy.is_empty()).then(|| ScrollAnchor::for_handle(scroll.clone()));
+    let anchors: Vec<ScrollAnchor> = view
+        .watched
+        .iter()
+        .map(|_| ScrollAnchor::for_handle(scroll.clone()))
+        .collect();
     let links = SummaryLinks {
         critical: ScrollAnchor::for_handle(scroll.clone()),
         warning: warning_anchor,
         expand_warnings: view.problems.warnings_hidden(),
-        cards: drawn
-            .iter()
-            .map(|(card, _)| (card.standing(), ScrollAnchor::for_handle(scroll.clone())))
+        expand_healthy: fold_healthy,
+        healthy_anchor: fold_anchor.clone(),
+        // Summary links jump to the first cluster in the order drawn.
+        cards: order
+            .drawn()
+            .map(|i| (view.watched[i].standing(), anchors[i].clone()))
             .collect(),
     };
     let mut content = v_flex()
@@ -1524,7 +1642,7 @@ pub(super) fn render(
                 cx,
             ),
         )
-        .when(!view.watched.is_empty(), |el| {
+        .when(view.total_watched > 0, |el| {
             el.child(
                 v_flex()
                     .gap_1()
@@ -1547,7 +1665,7 @@ pub(super) fn render(
                     .test_support(),
             )
         });
-    let (problems_handle, reveal): (Option<FocusHandle>, AfterMove) = if !view.watched.is_empty() {
+    let (problems_handle, reveal): (Option<FocusHandle>, AfterMove) = if view.total_watched > 0 {
         let handle = reveals.handle("problems-section", cx);
         let (problems, reveal) = view.problems.render_with_anchors(
             scope,
@@ -1569,7 +1687,7 @@ pub(super) fn render(
         );
     }
     let mut card_handles = Vec::with_capacity(view.watched.len());
-    if view.watched.is_empty() {
+    if view.total_watched == 0 {
         content = content.child(
             div()
                 .id("home-no-watched")
@@ -1582,42 +1700,148 @@ pub(super) fn render(
                 .test_support(),
         );
     } else {
-        // Those that need attention are compact rows above the cards, in the cards' order.
-        let (attention, healthy): (Vec<_>, Vec<_>) = drawn
-            .into_iter()
-            .zip(links.cards)
-            .map(|((watched, reason), (_, anchor))| (watched, anchor, reason))
-            .partition(|(_, _, reason)| reason.is_some());
-        let order = reveals.block(
-            "order",
-            h_flex()
-                .gap_2()
-                .child(section_title("WATCHED", theme))
-                .child(order_button(view.worst_first)),
-            cx,
-        );
-        let mut section = v_flex().gap_2().child(order);
-        if !attention.is_empty() {
-            let rows: Vec<_> = attention
-                .into_iter()
-                .map(|(watched, anchor, reason)| {
+        let severity_btn = {
+            let active = view.filter.severity != SeverityFilter::All;
+            let btn = Button::new("home-filter-severity")
+                .xsmall()
+                .label(view.filter.severity.label())
+                .accessibility_label(format!(
+                    "Filter by severity: {}. Activate to cycle.",
+                    view.filter.severity.label()
+                ))
+                .tooltip("Filter watched clusters by health severity.")
+                .on_click(registry::on_click(CycleHomeSeverityFilter));
+            if active { btn.outline() } else { btn.ghost() }
+        };
+        let coverage_btn = {
+            let active = view.filter.coverage != CoverageFilter::All;
+            let btn = Button::new("home-filter-coverage")
+                .xsmall()
+                .label(view.filter.coverage.label())
+                .accessibility_label(format!(
+                    "Filter by coverage: {}. Activate to cycle.",
+                    view.filter.coverage.label()
+                ))
+                .tooltip("Filter watched clusters by telemetry coverage.")
+                .on_click(registry::on_click(CycleHomeCoverageFilter));
+            if active { btn.outline() } else { btn.ghost() }
+        };
+        let toolbar = h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(section_title("WATCHED", theme))
+            // The table sorts by its column headers instead.
+            .when(!compact, |el| el.child(order_button(view.worst_first)))
+            .child(
+                Button::new("home-layout")
+                    .xsmall()
+                    .ghost()
+                    .label(if compact { "Compact table" } else { "Cards" })
+                    .accessibility_label(if compact {
+                        "Layout: compact table. Activate for cards."
+                    } else {
+                        "Layout: cards. Activate for compact table."
+                    })
+                    .tooltip(if compact {
+                        "Showing compact table. Click to switch to cluster cards."
+                    } else {
+                        "Showing cluster cards. Click to switch to compact table."
+                    })
+                    .on_click(registry::on_click(ToggleHomeLayout)),
+            )
+            .child(severity_btn)
+            .child(coverage_btn)
+            .when(!view.set_names.is_empty(), |el| {
+                let active = view.filter.set.is_some();
+                let label = match &view.filter.set {
+                    Some(name) => format!("Set: {name}"),
+                    None => "All sets".to_owned(),
+                };
+                let btn = Button::new("home-filter-set")
+                    .xsmall()
+                    .label(label.clone())
+                    .accessibility_label(format!(
+                        "Filter by cluster set: {label}. Activate to cycle."
+                    ))
+                    .tooltip("Filter watched clusters to a saved cluster set.")
+                    .on_click(registry::on_click(CycleHomeSetFilter));
+                el.child(if active { btn.outline() } else { btn.ghost() })
+            })
+            .when(!view.filter.query.trim().is_empty(), |el| {
+                let query = view.filter.query.trim().to_owned();
+                el.child(
+                    div()
+                        .id("home-filter-query")
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Sidebar filter: {query}"))
+                        .test_support(),
+                )
+            })
+            .when(view.filter.has_local_filters(), |el| {
+                el.child(
+                    Button::new("home-filter-clear")
+                        .xsmall()
+                        .ghost()
+                        .label("Clear filters")
+                        .accessibility_label("Clear Home filters")
+                        .tooltip("Reset Home severity, coverage, and set filters.")
+                        .on_click(registry::on_click(ClearHomeFilters)),
+                )
+            })
+            .when(view.filter.is_active(), |el| {
+                el.child(
+                    div()
+                        .id("home-filter-count")
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!(
+                            "Showing {} of {}",
+                            view.watched.len(),
+                            view.total_watched
+                        ))
+                        .test_support(),
+                )
+            });
+
+        let mut watched_section = v_flex().gap_2().child(reveals.block("order", toolbar, cx));
+
+        if view.watched.is_empty() {
+            watched_section = watched_section.child(
+                div()
+                    .id("home-filter-empty")
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("No watched clusters match the current filter.")
+                    .test_support(),
+            );
+        }
+        // Those that need attention are compact rows above the cards or table, in the view's
+        // order, and Home's filters apply to them as to the rest.
+        if !order.rows.is_empty() {
+            let rows: Vec<_> = order
+                .rows
+                .iter()
+                .map(|&idx| {
+                    let watched = &view.watched[idx];
                     let handle = reveals.handle(format!("attention-{}", watched.cluster), cx);
                     // Left and Right move across these rows too, before the cards.
                     card_handles.push(handle.clone());
                     let row = render_attention(
                         watched,
-                        reason.unwrap_or_default(),
+                        order.reasons[idx].clone().unwrap_or_default(),
                         on_sign_in,
                         &handle,
                         theme,
                     )
                     // A summary link to its standing scrolls here.
-                    .anchor_scroll(Some(anchor))
+                    .anchor_scroll(Some(anchors[idx].clone()))
                     .test_support();
                     reveals.block(format!("attention-row-{}", watched.cluster), row, cx)
                 })
                 .collect();
-            section = section.child(
+            watched_section = watched_section.child(
                 v_flex()
                     .gap_1()
                     .max_w(px(720.))
@@ -1631,28 +1855,73 @@ pub(super) fn render(
                     ),
             );
         }
-        let cards: Vec<_> = healthy
-            .into_iter()
-            .map(|(watched, anchor, _)| {
-                let card_handle = reveals.handle(format!("card-{}", watched.cluster), cx);
-                card_handles.push(card_handle.clone());
-                render_watched(
-                    watched,
-                    actions,
-                    on_sign_in,
-                    focus,
-                    &card_handle,
-                    &mut reveals,
+        if compact && !(order.table_attention.is_empty() && order.table_healthy.is_empty()) {
+            let group = |indices: &[usize]| -> Vec<(&WatchedCard<'_>, TableRow, ScrollAnchor)> {
+                indices
+                    .iter()
+                    .map(|&idx| {
+                        (
+                            &view.watched[idx],
+                            order.table_rows[idx].clone(),
+                            anchors[idx].clone(),
+                        )
+                    })
+                    .collect()
+            };
+            let attention_rows = group(&order.table_attention);
+            let healthy_rows = group(&order.table_healthy);
+            watched_section = watched_section.child(home_table::render_table(
+                &attention_rows,
+                &healthy_rows,
+                fold_healthy,
+                view.healthy_expanded,
+                fold_anchor,
+                view.sort,
+                on_sign_in,
+                &mut card_handles,
+                &mut reveals,
+                theme,
+                cx,
+            ));
+        } else if !compact {
+            if !order.grid.is_empty() {
+                let cards: Vec<_> = order
+                    .grid
+                    .iter()
+                    .map(|&idx| {
+                        let watched = &view.watched[idx];
+                        let card_handle = reveals.handle(format!("card-{}", watched.cluster), cx);
+                        card_handles.push(card_handle.clone());
+                        render_watched(
+                            watched,
+                            actions,
+                            on_sign_in,
+                            focus,
+                            &card_handle,
+                            &mut reveals,
+                            cx,
+                        )
+                        .anchor_scroll(Some(anchors[idx].clone()))
+                        .test_support()
+                    })
+                    .collect();
+                watched_section = watched_section
+                    .child(card_grid().id("home-cards").children(cards).test_support());
+            }
+            if !order.healthy.is_empty() && (fold_healthy || view.healthy_expanded) {
+                watched_section = watched_section.child(reveals.block(
+                    "healthy-fold",
+                    home_table::render_healthy_fold(
+                        order.healthy.len(),
+                        !fold_healthy,
+                        fold_anchor,
+                        theme,
+                    ),
                     cx,
-                )
-                .anchor_scroll(Some(anchor))
-                .test_support()
-            })
-            .collect();
-        if !cards.is_empty() {
-            section = section.child(card_grid().id("home-cards").children(cards).test_support());
+                ));
+            }
         }
-        content = content.child(section);
+        content = content.child(watched_section);
     }
     if !view.fleet.is_empty() {
         content = content.child(render_fleet(&view.fleet, focus, &mut reveals, theme, cx));
@@ -2312,15 +2581,22 @@ mod tests {
                     runs.set(runs.get() + 1);
                 });
                 let focus = cx.focus_handle();
+                let total_watched = watched.len();
                 super::render(
                     &HomeView {
                         coverage: FleetCoverage::of(&watched),
                         watched,
+                        total_watched,
                         sets: vec![],
+                        set_names: vec![],
                         unwatched: vec![],
                         problems: Default::default(),
                         fleet: vec![],
                         worst_first: false,
+                        layout: super::HomeLayout::Cards,
+                        sort: Default::default(),
+                        healthy_expanded: true,
+                        filter: Default::default(),
                         error: None,
                     },
                     &actions,
@@ -2465,7 +2741,9 @@ mod tests {
 
     #[gpui_kit::test]
     fn home_aligns_mixed_cards_and_wraps_both_grids_together(cx: &mut gpui_kit::TestAppContext) {
-        use super::{CardActions, HomeScroll, HomeSet, HomeView, OnSignIn, cluster_card, registry};
+        use super::{
+            CardActions, HomeLayout, HomeScroll, HomeSet, HomeView, cluster_card, registry,
+        };
         use gpui_kit::test::TestWindowExt as _;
         use gpui_kit::*;
         use std::rc::Rc;
@@ -2492,21 +2770,28 @@ mod tests {
                     })),
                     _ => None,
                 });
-                let sign_in: OnSignIn = Rc::new(|_, _| {});
+                let on_sign_in: super::OnSignIn = Rc::new(|_, _| {});
                 let focus = cx.focus_handle();
+                let total_watched = watched.len();
                 super::render(
                     &HomeView {
                         coverage: FleetCoverage::of(&watched),
                         watched,
+                        total_watched,
                         sets,
+                        set_names: vec![],
                         unwatched: vec![],
                         problems: Default::default(),
                         fleet: vec![],
                         worst_first: false,
+                        layout: HomeLayout::Cards,
+                        sort: Default::default(),
+                        healthy_expanded: true,
+                        filter: Default::default(),
                         error: None,
                     },
                     &actions,
-                    &sign_in,
+                    &on_sign_in,
                     &focus,
                     HomeScroll {
                         scope: &focus,
@@ -2598,7 +2883,7 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use super::{
-            CardActions, CrossClusterProblems, HomeScroll, HomeSet, HomeView, OnSignIn,
+            CardActions, CrossClusterProblems, HomeLayout, HomeScroll, HomeSet, HomeView,
             RevealBlocks, cluster_card, registry,
         };
         use gpui_kit::test::TestWindowExt as _;
@@ -2629,20 +2914,27 @@ mod tests {
                     })),
                     _ => None,
                 });
-                let sign_in: OnSignIn = Rc::new(|_, _| {});
+                let on_sign_in: super::OnSignIn = Rc::new(|_, _| {});
+                let total_watched = watched.len();
                 super::render(
                     &HomeView {
                         coverage: FleetCoverage::of(&watched),
                         watched,
+                        total_watched,
                         sets,
+                        set_names: vec![],
                         unwatched: vec![],
                         problems: self.problems.clone(),
                         fleet: vec![],
                         worst_first: false,
+                        layout: HomeLayout::Cards,
+                        sort: Default::default(),
+                        healthy_expanded: true,
+                        filter: Default::default(),
                         error: None,
                     },
                     &actions,
-                    &sign_in,
+                    &on_sign_in,
                     &self.focus,
                     HomeScroll {
                         scope: &self.focus,
@@ -2750,7 +3042,7 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use super::{
-            CardActions, CrossClusterProblems, HomeScroll, HomeView, OnSignIn, RevealBlocks,
+            CardActions, CrossClusterProblems, HomeLayout, HomeScroll, HomeView, RevealBlocks,
             cluster_card, registry,
         };
         use gpui_kit::test::TestWindowExt as _;
@@ -2782,20 +3074,27 @@ mod tests {
                         }))
                     }
                 });
-                let sign_in: OnSignIn = Rc::new(|_, _| {});
+                let on_sign_in: super::OnSignIn = Rc::new(|_, _| {});
+                let total_watched = watched.len();
                 super::render(
                     &HomeView {
                         coverage: FleetCoverage::of(&watched),
                         watched,
+                        total_watched,
                         sets: vec![],
+                        set_names: vec![],
                         unwatched: vec![],
                         problems: self.problems.clone(),
                         fleet: vec![],
                         worst_first: false,
+                        layout: HomeLayout::Cards,
+                        sort: Default::default(),
+                        healthy_expanded: true,
+                        filter: Default::default(),
                         error: None,
                     },
                     &actions,
-                    &sign_in,
+                    &on_sign_in,
                     &self.focus,
                     HomeScroll {
                         scope: &self.focus,
@@ -3165,11 +3464,11 @@ mod tests {
     // cards, not in sidebar order.
     #[test]
     fn summary_links_follow_the_drawn_order() {
-        use super::{Standing, drawn_order, first_drawn};
+        use super::{DrawnOrder, Standing, first_drawn};
         let jump = |watched: &[WatchedCard<'_>], filter| {
-            let drawn: Vec<_> = drawn_order(watched)
-                .into_iter()
-                .map(|(card, _)| (card.standing(), card.cluster.clone()))
+            let drawn: Vec<_> = DrawnOrder::new(watched, false, Default::default(), false)
+                .drawn()
+                .map(|i| (watched[i].standing(), watched[i].cluster.clone()))
                 .collect();
             first_drawn(&drawn, filter).cloned()
         };
