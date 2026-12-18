@@ -1409,7 +1409,9 @@ impl ClusterManager {
                         .and_then(|d| d.kind(&kind).cloned());
                     (client, info)
                 });
-                let Some((client, info)) = slot.or_else(kept) else {
+                // The kept feed's own read client comes first. The slot's read client is for a
+                // cluster whose slot serves the watch. Neither connects nor signs in here.
+                let Some((client, info)) = kept().or(slot) else {
                     let _ = reply.send(Err(format!("\"{cluster}\" is not connected")));
                     return;
                 };

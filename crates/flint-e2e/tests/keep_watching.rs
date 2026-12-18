@@ -7,7 +7,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use flint_core::cluster_status::Presence;
+use flint_core::cluster_status::{FeedSource, Presence};
+use flint_core::compare::CompareTarget;
 use flint_core::handle::{Command, Event, MemberStatus};
 use flint_core::keep_watching::{
     BackgroundSignIn, KeepWatching, MAX_WATCHED_CLUSTERS, PluginOffer, WatchedCluster,
@@ -16,7 +17,7 @@ use flint_core::metrics_trend::{TrendResource, TrendScope};
 use flint_core::problems::ProblemKind;
 use flint_core::telemetry::{Availability, FeedDiscovery};
 use flint_core::write::{WriteError, WriteProposal, WriteTarget};
-use flint_core::{KindId, Settings, WriteRefusal, settings};
+use flint_core::{ConnectionState, KindId, Settings, WriteRefusal, settings};
 use flint_e2e::fake_api::{FakeApiServer, Fault, Gvr, MetricsTarget, Verb, WatchStep};
 
 #[allow(dead_code)]
@@ -1642,4 +1643,70 @@ async fn an_unreachable_kept_cluster_says_why_and_when_it_tries_again() {
     assert!(f.core.handle.telemetry("b").is_none());
     assert!(run_lines(&f.runs).is_empty(), "a static token runs nothing");
     assert!(f.a.writes().is_empty());
+}
+
+// covers #1309: comparing a problem with a kept cluster reads it through its kept feed's
+// connection alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_problem_comparison_reads_a_kept_cluster_without_connecting_it() {
+    const OBJECT: &str = "/apis/apps/v1/namespaces/demo/deployments/web";
+    let f = fixture(TOKEN, Settings::default()).await;
+    f.turn_on().await;
+    f.until_read().await;
+    let events = f.core.handle.events();
+    f.core.handle.send(Command::ReloadKubeconfig);
+    let pin = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::ClustersChanged(snapshot) = events.recv().await.expect("core running")
+                && let Some(cluster) = snapshot.clusters.iter().find(|c| c.info.name == "b")
+            {
+                assert!(matches!(cluster.state, ConnectionState::Disconnected));
+                break cluster.read_pin();
+            }
+        }
+    })
+    .await
+    .expect("the cluster list");
+    let runs = run_lines(&f.runs).len();
+    let read = |kind: KindId, name: &str, kept| {
+        let target = CompareTarget {
+            kind,
+            namespace: Some("demo".to_owned()),
+            name: name.to_owned(),
+        };
+        f.core.handle.fetch_compare_object("b", &pin, target, kept)
+    };
+    let web = || KindId::new("apps", "deployments");
+
+    let detail = read(web(), "web", true).await.unwrap();
+    assert_eq!(detail.object["kind"], "Deployment");
+    let refused = read(web(), "web", false).await.unwrap_err();
+    assert!(refused.contains("not connected"), "{refused}");
+    let refused = read(KindId::new("", "secrets"), "web", true)
+        .await
+        .unwrap_err();
+    assert!(refused.contains("not connected"), "{refused}");
+
+    settle().await;
+    let requests = f.b.requests();
+    assert_eq!(requests.iter().filter(|r| r.path == OBJECT).count(), 1);
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.path.contains("/namespaces/demo/secrets/"))
+    );
+    assert_eq!(run_lines(&f.runs).len(), runs, "no new sign-in");
+    let state = f.core.handle.cluster_presence("b");
+    assert!(
+        matches!(
+            state,
+            Some((
+                _,
+                Presence::Watching {
+                    source: FeedSource::Kept
+                }
+            ))
+        ),
+        "{state:?}"
+    );
 }

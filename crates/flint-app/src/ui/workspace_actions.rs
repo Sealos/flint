@@ -103,6 +103,7 @@ use super::super::resource_actions::{self, ResourceAction};
 use super::super::terminal_view::TerminalView;
 use super::super::ui_state;
 use super::forwards::{Confirmed, STOP_WATCHING_QUESTION, SWITCH_QUESTION};
+use super::recording::RecordingOffer;
 use super::{MainPanes, Pane, Workspace, confirm_trust, confirm_unlock};
 
 /// A guard: the view `$view` returns (`log`, `shell`, `detail` or `list_wide`) is open and,
@@ -1798,29 +1799,53 @@ impl Workspace {
             self.recording_actions.offer = self
                 .pinnable::<ToggleKeepWatching>(&cluster, cx)
                 .ok()
-                .map(|server| (cluster.clone(), server));
+                .map(|server| RecordingOffer {
+                    cluster: cluster.clone(),
+                    server,
+                    definition,
+                });
             self.model
                 .update(cx, |m, _| m.set_keep_watching(cluster, Some(definition)));
         }
     }
 
+    /// Whether `offer` still names the server and definition its click was made on.
+    fn recording_offer_holds(&self, offer: &RecordingOffer, cx: &App) -> bool {
+        let view = self.model.read(cx).keep_watching(&offer.cluster);
+        view.is_some_and(|view| view.definition == Some(offer.definition))
+            && self
+                .pinnable::<ToggleKeepWatching>(&offer.cluster, cx)
+                .is_ok_and(|server| server == offer.server)
+    }
+
     /// Offer only after the saved watch lands. Session-only watches never write a preference.
+    /// A refused click or a changed target drops the offer, so a later watch never shows it.
     pub(super) fn offer_auto_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((cluster, server)) = &self.recording_actions.offer else {
+        let Some(offer) = self.recording_actions.offer.take() else {
             return;
         };
-        let settings = &self.model.read(cx).settings;
-        if !settings
-            .watched_cluster(cluster)
-            .is_some_and(|watch| watch.server == *server)
-        {
+        let model = self.model.read(cx);
+        // The click cleared the last error and the core reports a refusal as one. An unrelated
+        // error drops the offer too: it can still be turned on in Settings.
+        if model.last_error.is_some() || !self.recording_offer_holds(&offer, cx) {
             return;
         }
-        let (cluster, server) = self.recording_actions.offer.take().unwrap();
-        if settings.auto_record(&cluster, Some(&server)) {
+        let settings = &model.settings;
+        // An entry from before the click can already name this server: wait for the click's own.
+        let landed = model
+            .keep_watching(&offer.cluster)
+            .is_some_and(|view| !keep_watching::saves_on(view))
+            && settings
+                .watched_cluster(&offer.cluster)
+                .is_some_and(|watch| watch.server == offer.server);
+        if !landed {
+            self.recording_actions.offer = Some(offer);
             return;
         }
-        let shown = self.cluster_names(cx).with_real(&cluster);
+        if settings.auto_record(&offer.cluster, Some(&offer.server)) {
+            return;
+        }
+        let shown = self.cluster_names(cx).with_real(&offer.cluster);
         let retention = settings.recording_retention();
         let days = retention.max_age.as_secs() / 86400;
         let per_recording = retention.max_recording_bytes / 1_000_000;
@@ -1839,15 +1864,11 @@ impl Workspace {
         confirm::open(window, cx, dialog, move |_, cx| {
             let _ = workspace.update(cx, |ws, cx| {
                 let model = ws.model.read(cx);
-                if ws
-                    .pinnable::<ToggleKeepWatching>(&cluster, cx)
-                    .as_ref()
-                    .ok()
-                    != Some(&server)
+                if !ws.recording_offer_holds(&offer, cx)
                     || !model
                         .settings
-                        .watched_cluster(&cluster)
-                        .is_some_and(|watch| watch.server == server)
+                        .watched_cluster(&offer.cluster)
+                        .is_some_and(|watch| watch.server == offer.server)
                 {
                     ws.refuse(
                         "Keep Watching changed. Automatic recording was not enabled.".into(),
@@ -1855,8 +1876,10 @@ impl Workspace {
                     );
                     return;
                 }
-                let change =
-                    crate::ui::settings_auto_record::change(&cluster, Some(server.clone()));
+                let change = crate::ui::settings_auto_record::change(
+                    &offer.cluster,
+                    Some(offer.server.clone()),
+                );
                 let reply = model.core().write_settings(vec![change]);
                 cx.spawn(async move |this, cx| {
                     if let Err(why) = reply.await {
@@ -1929,6 +1952,9 @@ impl Workspace {
             }
             self.expect_forward_ends(&mv, cx);
         }
+        // Stopped before its turn-on landed: that one no longer offers anything.
+        let offer = &mut self.recording_actions.offer;
+        offer.take_if(|offer| offer.cluster == cluster);
         let cluster = cluster.to_owned();
         let choice = match how {
             StopWatching::Saved => {

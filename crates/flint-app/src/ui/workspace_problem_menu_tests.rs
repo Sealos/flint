@@ -139,11 +139,7 @@ fn show_crash(
     read: ReadOn,
     since: Option<jiff::Timestamp>,
 ) {
-    let mut telemetry =
-        ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
-    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
-    snapshot.cluster = "kind-beta".into();
-    snapshot.problems = vec![Problem {
+    let problem = Problem {
         id: ProblemId {
             cluster: "kind-beta".into(),
             kind: ProblemKind::CrashLoop,
@@ -161,8 +157,17 @@ fn show_crash(
         reason: Some(ProblemReason::CrashLoopBackOff),
         detail: None,
         since,
-    }]
-    .into();
+    };
+    show_problem(cx, t, read, problem);
+}
+
+/// Home as [`show_home`] draws it, with `problem` on kind-beta.
+fn show_problem(cx: &mut TestAppContext, t: &TestWorkspace, read: ReadOn, problem: Problem) {
+    let mut telemetry =
+        ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    snapshot.cluster = "kind-beta".into();
+    snapshot.problems = vec![problem].into();
     snapshot.unchecked.clear();
     for (_, check) in &mut snapshot.kinds {
         *check = KindCheck::Current;
@@ -606,4 +611,51 @@ async fn replay_is_only_on_the_matching_problem_and_carries_its_start(cx: &mut T
             at_ms: Some(60_000)
         })
     );
+}
+
+// covers #1309: a GitOps resource is no apps workload and nothing records it.
+#[gpui_kit::test]
+async fn a_gitops_problem_offers_neither_replay_nor_compare(cx: &mut TestAppContext) {
+    use flint_core::problems::{GitOpsIssue, GitOpsKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = home_with_beta_crash(cx, dir.path(), ReadOn::Now).await;
+    let kinds = [
+        (GitOpsKind::ArgoApplication, GitOpsIssue::Degraded),
+        (
+            GitOpsKind::FluxKustomization,
+            GitOpsIssue::ReconciliationFailed,
+        ),
+        (GitOpsKind::FluxHelmRelease, GitOpsIssue::NotReady),
+    ];
+    for (kind, issue) in kinds {
+        let problem = Problem {
+            id: ProblemId {
+                cluster: "kind-beta".into(),
+                kind: ProblemKind::GitOps(kind, issue),
+                subject: ProblemSubject::GitOps {
+                    kind,
+                    namespace: "demo".into(),
+                    name: "web".into(),
+                    uid: Some("uid-web".into()),
+                },
+            },
+            owner: None,
+            owner_known: true,
+            configured_hold_down: None,
+            affected: 0,
+            reason: None,
+            detail: None,
+            since: None,
+        };
+        show_problem(cx, &t, ReadOn::Now, problem);
+        t.workspace.read_with(cx, |ws, cx| {
+            let list = ws.home_problems(cx);
+            let row = list.row_target(&list.row_ids()[0]).unwrap();
+            assert_eq!(row.kind, ProblemKind::GitOps(kind, issue));
+            assert_eq!(row.workload, None);
+            let entries = ws.problem_menu_entries(&row, cx);
+            assert_eq!(entries.replay, None);
+            assert_eq!(entries.compare, None);
+        });
+    }
 }

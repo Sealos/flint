@@ -283,7 +283,7 @@ pub(super) fn matching_recording(
     matching_subject(
         alert_subject(&alert.event)?,
         &alert.notification.cluster,
-        alert.origin.pin.server.as_deref(),
+        alert.server(),
         recordings,
         |rec| {
             rec.started_ms <= at_ms.saturating_add(RECORDING_START_GRACE_MS)
