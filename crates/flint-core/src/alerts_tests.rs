@@ -21,6 +21,7 @@ fn config() -> AlertConfig {
         burst_limit: 3,
         burst_window: SignedDuration::from_secs(5 * 60),
         unavailable_after: SignedDuration::from_secs(2 * 60),
+        coverage_loss_after: SignedDuration::from_secs(2 * 60),
         alert_on_existing: false,
     }
 }
@@ -821,6 +822,173 @@ fn unavailable_before_any_read_tracks_nothing() {
 }
 
 #[test]
+fn a_watched_feed_reports_once_after_ten_minutes_and_recovers_on_a_full_check() {
+    let mut engine = AlertEngine::new(AlertConfig::default());
+    let name = cluster();
+    let full = ClusterSnapshot::complete(&[]);
+    assert!(engine.observe(&name, at(0), full).unwrap().is_empty());
+    for minute in [1, 10] {
+        assert!(
+            engine
+                .observe_expected_unavailable(&name, at(minute))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let partial = ClusterSnapshot::Available {
+        problems: &[],
+        unchecked: &[ProblemKind::NodeNotReady],
+        unverified: &[],
+        partial: &[],
+    };
+    let down = engine
+        .observe_coverage_loss(&name, at(11), partial, CoverageLoss::Forbidden)
+        .unwrap();
+    assert!(matches!(
+        down.as_slice(),
+        [AlertEvent::ClusterUnavailable {
+            reason: Some(CoverageLoss::Forbidden),
+            ..
+        }]
+    ));
+    assert!(
+        engine
+            .observe_coverage_loss(&name, at(20), partial, CoverageLoss::Forbidden)
+            .unwrap()
+            .is_empty()
+    );
+    let back = engine.observe(&name, at(21), full).unwrap();
+    assert!(matches!(
+        back.as_slice(),
+        [AlertEvent::ClusterAvailable { .. }]
+    ));
+    assert!(engine.observe(&name, at(22), full).unwrap().is_empty());
+}
+
+fn denied_nodes() -> ClusterSnapshot<'static> {
+    ClusterSnapshot::Available {
+        problems: &[],
+        unchecked: &[ProblemKind::NodeNotReady],
+        unverified: &[],
+        partial: &[],
+    }
+}
+
+#[test]
+fn leaving_keep_watching_restarts_the_ordinary_outage_timer() {
+    let config = AlertConfig {
+        coverage_loss_after: SignedDuration::from_secs(10 * 60),
+        ..config()
+    };
+    let mut engine = AlertEngine::new(config);
+    let name = cluster();
+    let full = ClusterSnapshot::complete(&[]);
+    assert!(engine.observe(&name, at(0), full).unwrap().is_empty());
+    for minute in [1, 4] {
+        assert!(
+            engine
+                .observe_coverage_loss(&name, at(minute), denied_nodes(), CoverageLoss::Forbidden)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    // Keep Watching is off: the 2-minute grace starts now, not at minute 1.
+    for minute in [5, 6] {
+        let sent = engine
+            .observe(&name, at(minute), ClusterSnapshot::Unavailable)
+            .unwrap();
+        assert!(sent.is_empty(), "minute {minute}: {sent:?}");
+    }
+    let sent = engine
+        .observe(&name, at(7), ClusterSnapshot::Unavailable)
+        .unwrap();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [AlertEvent::ClusterUnavailable { reason: None, .. }]
+        ),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn leaving_keep_watching_on_a_partly_read_cluster_reports_no_recovery() {
+    let mut engine = AlertEngine::new(config());
+    let name = cluster();
+    let full = ClusterSnapshot::complete(&[]);
+    assert!(
+        engine
+            .observe_full_check(&name, at(0), full)
+            .unwrap()
+            .is_empty()
+    );
+    engine
+        .observe_coverage_loss(&name, at(1), denied_nodes(), CoverageLoss::Forbidden)
+        .unwrap();
+    let down = engine
+        .observe_coverage_loss(&name, at(3), denied_nodes(), CoverageLoss::Forbidden)
+        .unwrap();
+    assert_eq!(down.len(), 1, "{down:?}");
+    // The same partial pass once Keep Watching is off: nothing about the cluster changed.
+    for minute in [4, 5] {
+        let sent = engine.observe(&name, at(minute), denied_nodes()).unwrap();
+        assert!(sent.is_empty(), "minute {minute}: {sent:?}");
+    }
+}
+
+#[test]
+fn leaving_keep_watching_still_reports_a_real_recovery() {
+    let mut engine = AlertEngine::new(config());
+    let name = cluster();
+    let full = ClusterSnapshot::complete(&[]);
+    assert!(
+        engine
+            .observe_full_check(&name, at(0), full)
+            .unwrap()
+            .is_empty()
+    );
+    for minute in [1, 3] {
+        engine
+            .observe_coverage_loss(
+                &name,
+                at(minute),
+                ClusterSnapshot::Unavailable,
+                CoverageLoss::Unreachable,
+            )
+            .unwrap();
+    }
+    // Unreachable under Keep Watching, partly readable once it is off: the cluster came back.
+    let back = engine.observe(&name, at(4), denied_nodes()).unwrap();
+    assert!(
+        matches!(back.as_slice(), [AlertEvent::ClusterAvailable { .. }]),
+        "{back:?}"
+    );
+}
+
+#[test]
+fn a_full_check_of_a_kept_feed_ends_its_coverage_loss() {
+    let mut engine = AlertEngine::new(config());
+    let name = cluster();
+    let full = ClusterSnapshot::complete(&[]);
+    assert!(
+        engine
+            .observe_full_check(&name, at(0), full)
+            .unwrap()
+            .is_empty()
+    );
+    for minute in [1, 3] {
+        engine
+            .observe_coverage_loss(&name, at(minute), denied_nodes(), CoverageLoss::Incomplete)
+            .unwrap();
+    }
+    let back = engine.observe_full_check(&name, at(4), full).unwrap();
+    assert!(
+        matches!(back.as_slice(), [AlertEvent::ClusterAvailable { .. }]),
+        "{back:?}"
+    );
+}
+
+#[test]
 fn an_expected_cluster_never_read_reports_unavailable_and_then_recovery() {
     let mut engine = AlertEngine::new(config());
     let name = cluster();
@@ -1071,6 +1239,7 @@ fn text_is_flints_wording_without_names() {
         highest: Some(ProblemSeverity::Critical),
     };
     let unavailable = |open| AlertEvent::ClusterUnavailable {
+        reason: None,
         cluster: name(),
         open,
     };

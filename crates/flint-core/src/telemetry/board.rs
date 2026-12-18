@@ -9,16 +9,40 @@ use jiff::Timestamp;
 use tokio::sync::watch;
 
 use super::{
-    Availability, CheckFailure, FailureCause, KeptCoverage, KeptDiscovery, RequestGate, SideDemand,
-    SideDemands, SideInterest, SideNeed, SideReads, Telemetry, TelemetrySnapshot,
+    Availability, CheckFailure, FailureCause, KeptCoverage, KeptDiscovery, KindCheck, RequestGate,
+    SideDemand, SideDemands, SideInterest, SideNeed, SideReads, Telemetry, TelemetrySnapshot,
 };
 use crate::cluster::{ClusterId, SafeErrorText};
 use crate::metrics_trend::TrendStore;
 use crate::recheck::ContextPin;
 
+/// The most actionable cause among every failure of `failed`: a sign-in, then a denied
+/// permission, then a generic failure. The aged snapshot drops the per-kind failures, so a later
+/// kind's sign-in failure must not be lost behind an earlier kind's timeout.
+fn actionable_cause(failed: &TelemetrySnapshot) -> FailureCause {
+    let first = match &failed.availability {
+        Availability::CannotBeChecked(Some(failure)) => Some(failure.cause),
+        _ => None,
+    };
+    let kinds = failed.kinds.iter().filter_map(|(_, check)| match check {
+        KindCheck::Failed(failure) => Some(failure.cause),
+        _ => None,
+    });
+    let causes: Vec<FailureCause> = first.into_iter().chain(kinds).collect();
+    [FailureCause::LoginFailed, FailureCause::Forbidden]
+        .into_iter()
+        .find(|cause| causes.contains(cause))
+        .unwrap_or(FailureCause::Failed)
+}
+
 /// `good` as last values: readable, its age said in the status, and worth no alert change, since
 /// a pass that could not check the cluster clears nothing and raises nothing.
-fn aged(good: &TelemetrySnapshot, reason: &str, now: Timestamp) -> Arc<TelemetrySnapshot> {
+fn aged(
+    good: &TelemetrySnapshot,
+    reason: &str,
+    cause: FailureCause,
+    now: Timestamp,
+) -> Arc<TelemetrySnapshot> {
     let minutes = now.duration_since(good.at).as_secs().max(0) / 60;
     let age = match minutes {
         0 => "under a minute old".to_owned(),
@@ -27,7 +51,7 @@ fn aged(good: &TelemetrySnapshot, reason: &str, now: Timestamp) -> Arc<Telemetry
     };
     let mut snapshot = good.clone();
     snapshot.availability = Availability::CannotBeChecked(Some(CheckFailure {
-        cause: FailureCause::Failed,
+        cause,
         detail: SafeErrorText::reduced(&format!("{reason}; showing last values, {age}")),
     }));
     Arc::new(snapshot)
@@ -152,7 +176,12 @@ impl Carried {
             // of showing them as current. Their discovery vouches for no kind either way, so no
             // reader raises or clears a problem or an alert on them.
             snapshot: if stopped {
-                aged(&self.snapshot, "kubeconfig paused", Timestamp::now())
+                aged(
+                    &self.snapshot,
+                    "kubeconfig paused",
+                    FailureCause::Failed,
+                    Timestamp::now(),
+                )
             } else {
                 Arc::clone(&self.snapshot)
             },
@@ -231,15 +260,23 @@ impl Entry {
         };
         if let Some(reads) = &self.held {
             let good = last_good()?;
-            let snapshot = aged(&good, "sign-in needed", Timestamp::now());
+            let snapshot = aged(
+                &good,
+                "sign-in needed",
+                FailureCause::Failed,
+                Timestamp::now(),
+            );
             return Some(telemetry(snapshot, reads.clone()));
         }
         self.latest.has_changed().ok()?;
         let latest = self.latest.borrow().clone();
         let snapshot = match (&latest.availability, last_good()) {
-            (Availability::CannotBeChecked(_), Some(good)) => {
-                aged(&good, "cluster unreachable", Timestamp::now())
-            }
+            (Availability::CannotBeChecked(_), Some(good)) => aged(
+                &good,
+                "cluster unreachable",
+                actionable_cause(&latest),
+                Timestamp::now(),
+            ),
             _ => latest,
         };
         Some(telemetry(snapshot, self.side.borrow().clone()))
@@ -502,5 +539,79 @@ impl TelemetryBoard {
         let mut updates = self.version.subscribe();
         updates.mark_changed();
         TelemetryUpdates(updates)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::WatchedKind;
+
+    #[test]
+    fn last_values_keep_the_cause_of_the_failed_pass() {
+        let board = TelemetryBoard::default();
+        let mut good = TelemetrySnapshot::starting("prod".into(), Timestamp::UNIX_EPOCH);
+        good.availability = Availability::Checked;
+        good.kinds = WatchedKind::ALL.map(|kind| (kind, KindCheck::Current));
+        let good = Arc::new(good);
+        let (send, latest) = watch::channel(Arc::clone(&good));
+        board.feeds().insert(
+            "prod".into(),
+            Entry {
+                latest,
+                side: watch::channel(SideReads::default()).1,
+                trends: Arc::default(),
+                last_good: Arc::new(Mutex::new(Some(Arc::clone(&good)))),
+                held: None,
+                pin: ContextPin::stale(),
+                kept: Some(watch::channel(KeptCoverage::NONE).1),
+                generation: 1,
+            },
+        );
+        for cause in [FailureCause::LoginFailed, FailureCause::Forbidden] {
+            let failure = CheckFailure {
+                cause,
+                detail: SafeErrorText::reduced("denied"),
+            };
+            let mut failed = TelemetrySnapshot::starting("prod".into(), Timestamp::now());
+            failed.kinds = WatchedKind::ALL.map(|kind| (kind, KindCheck::Failed(failure.clone())));
+            failed.availability = Availability::CannotBeChecked(Some(failure));
+            send.send(Arc::new(failed)).unwrap();
+
+            let snapshot = board.get("prod").unwrap().snapshot;
+            let Availability::CannotBeChecked(Some(reason)) = &snapshot.availability else {
+                panic!("{:?}", snapshot.availability);
+            };
+            assert_eq!(reason.cause, cause);
+            assert_eq!(snapshot.at, good.at);
+            assert_eq!(snapshot.kinds, good.kinds);
+        }
+    }
+
+    #[test]
+    fn last_values_take_the_most_actionable_cause_across_kinds() {
+        let failure = |cause| CheckFailure {
+            cause,
+            detail: SafeErrorText::reduced("failed"),
+        };
+        let mixed = |causes: &[FailureCause]| {
+            let mut snapshot = TelemetrySnapshot::starting("prod".into(), Timestamp::now());
+            for (slot, cause) in snapshot.kinds.iter_mut().zip(causes) {
+                slot.1 = KindCheck::Failed(failure(*cause));
+            }
+            snapshot.availability = Availability::CannotBeChecked(Some(failure(causes[0])));
+            snapshot
+        };
+        use FailureCause::{Failed, Forbidden, LoginFailed, NotServed};
+        assert_eq!(actionable_cause(&mixed(&[Failed, Forbidden])), Forbidden);
+        assert_eq!(
+            actionable_cause(&mixed(&[Failed, LoginFailed])),
+            LoginFailed
+        );
+        assert_eq!(
+            actionable_cause(&mixed(&[Forbidden, Failed, LoginFailed])),
+            LoginFailed
+        );
+        assert_eq!(actionable_cause(&mixed(&[Failed, NotServed])), Failed);
     }
 }

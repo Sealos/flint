@@ -100,6 +100,7 @@ fn every_event(cluster: &str) -> Vec<AlertEvent> {
             highest: None,
         }),
         AlertEvent::ClusterUnavailable {
+            reason: Some(crate::alerts::CoverageLoss::Forbidden),
             cluster: name.clone(),
             open: 7,
         },

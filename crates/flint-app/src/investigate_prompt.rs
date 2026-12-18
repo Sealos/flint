@@ -7,7 +7,7 @@
 //! altered name could point the agent at a different object. A valid name can still spell out
 //! a sentence, so the prompt labels every value as data.
 
-use flint_core::alerts::{Alert, AlertEvent, AlertSubject, AlertSummary};
+use flint_core::alerts::{Alert, AlertEvent, AlertSubject, AlertSummary, CoverageLoss};
 use flint_core::problems::ProblemSeverity;
 
 /// The longest name accepted: the Kubernetes limit for a DNS subdomain name.
@@ -141,9 +141,11 @@ pub fn event_prompt(event: &AlertEvent) -> InvestigatePrompt {
         AlertEvent::Summary(summary) if summary.new > 0 || summary.untracked > 0 => {
             cluster_prompt(&summary.cluster, || render_summary(summary))
         }
-        AlertEvent::ClusterUnavailable { cluster, open } => {
-            cluster_prompt(cluster, || render_unavailable(cluster, *open))
-        }
+        AlertEvent::ClusterUnavailable {
+            cluster,
+            open,
+            reason,
+        } => cluster_prompt(cluster, || render_unavailable(cluster, *open, *reason)),
         AlertEvent::FleetSummary(_) => InvestigatePrompt::Disabled(DisabledReason::SeveralClusters),
         AlertEvent::Resolved(_) | AlertEvent::Summary(_) | AlertEvent::ClusterAvailable { .. } => {
             InvestigatePrompt::Disabled(DisabledReason::NothingOpen)
@@ -178,14 +180,37 @@ fn render_summary(summary: &AlertSummary) -> String {
     )
 }
 
-fn render_unavailable(cluster: &str, open: u32) -> String {
-    render_cluster(
-        cluster,
-        &format!(
+/// A partial coverage loss (`Forbidden`, `Incomplete`) leaves the other checks running, so the
+/// prompt must not say the whole cluster stopped being checked.
+fn render_unavailable(cluster: &str, open: u32, reason: Option<CoverageLoss>) -> String {
+    let facts = match reason {
+        None => format!(
             "Flint can no longer check this cluster.\n\
              Alerts open when it stopped: {open}"
         ),
-    )
+        Some(CoverageLoss::Unreachable) => format!(
+            "Flint can no longer reach this cluster: its watch connection fails.\n\
+             Alerts open when it stopped: {open}"
+        ),
+        Some(CoverageLoss::SignIn) => format!(
+            "Flint's sign-in to this cluster expired or is required, so it cannot check the \
+             cluster fully.\n\
+             Alerts now unknown: {open}"
+        ),
+        Some(CoverageLoss::Forbidden) => format!(
+            "Some of Flint's checks on this cluster are denied: its identity may not list or \
+             watch some resource kinds. Only the checks of those kinds are affected; the others \
+             still run.\n\
+             Alerts now unknown: {open}"
+        ),
+        Some(CoverageLoss::Incomplete) => format!(
+            "Some of Flint's checks on this cluster are incomplete: some resource kinds failed to \
+             load or could not be verified. Only the checks of those kinds are affected; the \
+             others still run.\n\
+             Alerts now unknown: {open}"
+        ),
+    };
+    render_cluster(cluster, &facts)
 }
 
 fn render_cluster(cluster: &str, facts: &str) -> String {
@@ -324,6 +349,7 @@ mod tests {
             (summary_on("prod", 3, 2), "New problem groups: 3"),
             (
                 AlertEvent::ClusterUnavailable {
+                    reason: None,
                     cluster: Arc::from("prod"),
                     open: 4,
                 },
@@ -338,6 +364,41 @@ mod tests {
             assert!(prompt.contains("do not change anything"), "{prompt}");
             assert!(!prompt.contains("namespace:"), "{prompt}");
             assert!(!prompt.contains("name:"), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn a_partial_coverage_loss_says_the_other_checks_still_run() {
+        let event = |reason| AlertEvent::ClusterUnavailable {
+            cluster: Arc::from("prod"),
+            open: 1,
+            reason: Some(reason),
+        };
+        for (reason, expected) in [
+            (CoverageLoss::Forbidden, "may not list or watch"),
+            (
+                CoverageLoss::Incomplete,
+                "failed to load or could not be verified",
+            ),
+        ] {
+            let InvestigatePrompt::Ready(prompt) = event_prompt(&event(reason)) else {
+                panic!("expected a prompt for {reason:?}");
+            };
+            assert!(prompt.contains(expected), "{prompt}");
+            assert!(prompt.contains("the others still run"), "{prompt}");
+            assert!(!prompt.contains("can no longer check"), "{prompt}");
+        }
+        for (reason, expected) in [
+            (CoverageLoss::SignIn, "sign-in to this cluster expired"),
+            (
+                CoverageLoss::Unreachable,
+                "can no longer reach this cluster",
+            ),
+        ] {
+            let InvestigatePrompt::Ready(prompt) = event_prompt(&event(reason)) else {
+                panic!("expected a prompt for {reason:?}");
+            };
+            assert!(prompt.contains(expected), "{prompt}");
         }
     }
 

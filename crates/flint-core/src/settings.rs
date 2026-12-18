@@ -263,6 +263,10 @@ fn pin_state<'a>(
 
 /// Lines a log session keeps by default ([`Settings::log_buffer_lines`]).
 pub const DEFAULT_LOG_BUFFER_LINES: u32 = 100_000;
+
+/// The shortest grace [`Settings::coverage_loss_after_seconds`] takes: a first full check at
+/// launch or after a feed handover takes a few seconds, which must not raise an alert.
+pub const MIN_COVERAGE_LOSS_AFTER_SECONDS: u32 = 60;
 /// The range [`Settings::log_buffer_limit`] keeps the setting in, so a typo can neither make the
 /// buffer useless nor let a chatty pod use gigabytes.
 pub const LOG_BUFFER_LINES_RANGE: std::ops::RangeInclusive<u32> = 1_000..=1_000_000;
@@ -560,6 +564,12 @@ pub struct Settings {
     /// Covers only clusters with a telemetry feed, which watch mode On view never has.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop_notifications: Option<bool>,
+    /// Seconds without a full check before a kept cluster reports loss of coverage; 600 when
+    /// left out. Values under [`MIN_COVERAGE_LOSS_AFTER_SECONDS`] count as that minimum, since
+    /// launch and a feed handover leave a cluster briefly unchecked. Read it through
+    /// [`Settings::coverage_loss_after`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage_loss_after_seconds: Option<u32>,
     /// Clusters kept watched in the background (ADR-0012), each bound to its server, with the
     /// background sign-in consent given for it, if any ([`crate::keep_watching::SavedSignIn`]).
     /// Change them through [`set_watched_cluster`] and [`set_watched_sign_in`].
@@ -678,6 +688,7 @@ impl Default for Settings {
             log_total_mib: DEFAULT_LOG_TOTAL_MIB,
             recordings: RecordingSettings::default(),
             desktop_notifications: None,
+            coverage_loss_after_seconds: None,
             watched_clusters: Vec::new(),
             cluster_alerts: Vec::new(),
             auto_record_clusters: Vec::new(),
@@ -688,6 +699,14 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The coverage-loss grace set, at least [`MIN_COVERAGE_LOSS_AFTER_SECONDS`]; `None` when
+    /// unset, so the alert engine's default applies.
+    pub fn coverage_loss_after(&self) -> Option<jiff::SignedDuration> {
+        self.coverage_loss_after_seconds.map(|seconds| {
+            jiff::SignedDuration::from_secs(i64::from(seconds.max(MIN_COVERAGE_LOSS_AFTER_SECONDS)))
+        })
+    }
+
     /// `context`'s keep-watching entry, if it is among those that may run.
     pub fn watched_cluster(&self, context: &str) -> Option<&crate::keep_watching::WatchedCluster> {
         self.watched_clusters
@@ -1121,6 +1140,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "log_total_mib",
     "recordings",
     "desktop_notifications",
+    "coverage_loss_after_seconds",
     "cluster_alerts",
     "auto_record_clusters",
     "proxy",
@@ -3704,6 +3724,25 @@ mod safe_reason_tests {
         let text = reason(&long, "\npath = 1\n");
         assert!(text.starts_with("invalid TOML at line 2"), "{text}");
         assert!(text.chars().count() <= 201, "{text}");
+    }
+
+    #[test]
+    fn coverage_loss_alerts_wait_at_least_a_minute() {
+        let grace = |seconds| {
+            Settings {
+                coverage_loss_after_seconds: seconds,
+                ..Settings::default()
+            }
+            .coverage_loss_after()
+        };
+        assert_eq!(grace(None), None);
+        for seconds in [0, 1, 59, 60] {
+            assert_eq!(
+                grace(Some(seconds)),
+                Some(jiff::SignedDuration::from_secs(60))
+            );
+        }
+        assert_eq!(grace(Some(900)), Some(jiff::SignedDuration::from_secs(900)));
     }
 
     #[test]

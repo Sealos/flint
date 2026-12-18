@@ -36,6 +36,7 @@ use std::time::Duration;
 
 use flint_core::alerts::{
     AlertConfig, AlertEngine, AlertEvent, AlertSubject, ClusterLimitReached, ClusterSnapshot,
+    CoverageLoss,
 };
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ActivationRefused, ClusterSummary, ConnectionState, ReadPin};
@@ -44,7 +45,10 @@ use flint_core::incident_history::{
 };
 use flint_core::keep_watching::{KeepWatchView, KeepWatching};
 use flint_core::problems::ProblemKind;
-use flint_core::telemetry::{ClusterTelemetry, FeedDiscovery, KeptCoverage, TelemetrySnapshot};
+use flint_core::telemetry::{
+    Availability, ClusterTelemetry, FailureCause, FeedDiscovery, KeptCoverage, KindCheck,
+    TelemetrySnapshot,
+};
 use gpui_kit::base::actions::{Cancel, Confirm, SelectDown};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -345,7 +349,9 @@ pub enum Reading<'a> {
         snapshot: &'a TelemetrySnapshot,
         coverage: KeptCoverage,
     },
-    /// It should be readable and is not: its connection failed or it is paused.
+    /// Its kept connection needs the user to sign in.
+    SignIn,
+    /// Its connection failed or is starting.
     Lost,
     /// It has no feed: it is neither selected, in the running set nor kept watching, or its
     /// sign-in may not run in the background.
@@ -359,7 +365,7 @@ pub fn reading<'a>(
     discovery: Option<&'a ClusterDiscovery>,
 ) -> Reading<'a> {
     if summary.paused {
-        return Reading::Lost;
+        return Reading::NotWatched;
     }
     if let Some(snapshot) = snapshot {
         return Reading::Feed {
@@ -383,7 +389,8 @@ fn feed_reading<'a>(
     feed: Option<&'a ClusterTelemetry>,
     slot: Option<&'a ClusterDiscovery>,
 ) -> Reading<'a> {
-    let feed = feed.filter(|feed| feed.generation == summary.generation);
+    let feed =
+        feed.filter(|feed| feed.generation == summary.generation && !feed.carried && !feed.stopped);
     let snapshot = feed.map(|feed| &*feed.snapshot);
     match (reading(summary, snapshot, slot), feed) {
         (
@@ -400,12 +407,64 @@ fn feed_reading<'a>(
     }
 }
 
-/// Whether a cluster with keep-watching toggle `kept` is being watched, so it should be readable
-/// ([`TrackerInput::watching`]). One that needs a sign-in or a confirmation is not: it says so
-/// itself, and nothing runs for it until the person acts, so it has no outage. Nor is one whose
-/// first connection still waits its turn behind others': its outage starts once it is tried.
+/// A sign-in failure still leaves the watch enabled. A queued first attempt or
+/// a pause has no outage.
 pub fn kept_watching(kept: Option<&KeepWatchView>) -> bool {
-    kept.is_some_and(|view| view.status == KeepWatching::Watching && !view.waiting_turn)
+    kept.is_some_and(|view| !view.waiting_turn && super::clusters::watch_enabled(view))
+}
+
+/// `reading` as Keep Watching status `status` qualifies it. A live feed is always read: a
+/// cluster paused only because an unrelated kubeconfig file is unreadable keeps its foreground
+/// or running-set feed, and one really paused has none, since [`reading`] sees `summary.paused`.
+fn kept_reading(status: Option<KeepWatching>, watching: bool, reading: Reading<'_>) -> Reading<'_> {
+    let live = matches!(reading, Reading::Feed { .. } | Reading::Kept { .. });
+    match status {
+        Some(KeepWatching::Paused) if !live => Reading::NotWatched,
+        Some(KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming)
+            if watching && matches!(reading, Reading::Lost | Reading::NotWatched) =>
+        {
+            Reading::SignIn
+        }
+        _ => reading,
+    }
+}
+
+fn coverage_loss(snapshot: &TelemetrySnapshot) -> CoverageLoss {
+    // Optional APIs absent from this cluster are checked. Prefer actionable
+    // authentication failures to a generic watch error from another kind.
+    let first = match &snapshot.availability {
+        Availability::CannotBeChecked(Some(failure)) => Some(failure.cause),
+        _ => None,
+    };
+    // Current kinds on an unavailable snapshot mean the board kept last values.
+    // Any kind failures then belong to that earlier pass too.
+    let aged = matches!(snapshot.availability, Availability::CannotBeChecked(_))
+        && snapshot
+            .kinds
+            .iter()
+            .any(|(_, check)| *check == KindCheck::Current);
+    let failures = snapshot.kinds.iter().filter_map(|(_, check)| match check {
+        KindCheck::Failed(failure) if !aged => Some(failure.cause),
+        _ => None,
+    });
+    let mut denied = false;
+    for cause in first.into_iter().chain(failures) {
+        match cause {
+            FailureCause::LoginFailed => return CoverageLoss::SignIn,
+            FailureCause::Forbidden => denied = true,
+            FailureCause::Failed | FailureCause::NotServed => {}
+        }
+    }
+    if denied {
+        CoverageLoss::Forbidden
+    } else if matches!(
+        snapshot.availability,
+        Availability::CannotBeChecked(_) | Availability::Starting
+    ) {
+        CoverageLoss::Unreachable
+    } else {
+        CoverageLoss::Incomplete
+    }
 }
 
 /// The kinds of problem discovery cannot vouch for: all of them until it has run.
@@ -846,7 +905,7 @@ impl AlertTracker {
                     self.note_unwatched(&input.cluster, now);
                     continue;
                 }
-                Reading::Lost | Reading::NotWatched => {
+                Reading::Lost | Reading::NotWatched | Reading::SignIn => {
                     self.unwatched_since.remove(&input.cluster);
                     self.checked.remove(&input.cluster);
                     self.unavailable(input, now)
@@ -871,9 +930,10 @@ impl AlertTracker {
                             unchecked.push(kind);
                         }
                     }
-                    let readable =
-                        matches!(snapshot.alert_snapshot(), ClusterSnapshot::Available { .. });
-                    if readable && unchecked.is_empty() && snapshot.unverified.is_empty() {
+                    let full = snapshot.availability == Availability::Checked
+                        && unchecked.is_empty()
+                        && snapshot.unverified.is_empty();
+                    if full {
                         self.checked.insert(Arc::clone(&input.cluster));
                     } else {
                         self.checked.remove(&input.cluster);
@@ -890,8 +950,19 @@ impl AlertTracker {
                                 unverified,
                                 partial: &partial,
                             };
-                            self.engine_of(&input.cluster)
-                                .observe(&input.cluster, now, pass)
+                            let engine = self.engine_of(&input.cluster);
+                            if !input.watching {
+                                engine.observe(&input.cluster, now, pass)
+                            } else if full {
+                                engine.observe_full_check(&input.cluster, now, pass)
+                            } else {
+                                engine.observe_coverage_loss(
+                                    &input.cluster,
+                                    now,
+                                    pass,
+                                    coverage_loss(snapshot),
+                                )
+                            }
                         }
                         ClusterSnapshot::Unavailable => self.unavailable(input, now),
                     }
@@ -962,8 +1033,19 @@ impl AlertTracker {
         now: Timestamp,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
         if input.watching {
-            self.engine_of(&input.cluster)
-                .observe_expected_unavailable(&input.cluster, now)
+            let reason = match input.reading {
+                Reading::SignIn => CoverageLoss::SignIn,
+                Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. } => {
+                    coverage_loss(snapshot)
+                }
+                _ => CoverageLoss::Unreachable,
+            };
+            self.engine_of(&input.cluster).observe_coverage_loss(
+                &input.cluster,
+                now,
+                ClusterSnapshot::Unavailable,
+                reason,
+            )
         } else {
             self.engine_of(&input.cluster).observe(
                 &input.cluster,
@@ -1316,6 +1398,8 @@ pub struct AlertCenter {
     /// What was last handed to be saved, and its revision.
     saved: Vec<Incident>,
     revision: u64,
+    /// The coverage-loss grace last taken from the settings, applied again only when it changes.
+    coverage_loss_after: Option<SignedDuration>,
     _note: Task<()>,
     _tasks: Vec<Task<()>>,
     _observe: [Subscription; 2],
@@ -1550,6 +1634,7 @@ impl AlertCenter {
             history,
             saved,
             revision: 0,
+            coverage_loss_after: None,
             _note: Task::ready(()),
             _tasks: vec![on_change, on_timer],
             _observe: [observe, save],
@@ -1607,6 +1692,15 @@ impl AlertCenter {
     fn sync_enabled(&mut self, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
         let readable = model.settings_error.is_none();
+        let delay = model
+            .settings
+            .coverage_loss_after()
+            .unwrap_or_else(|| AlertConfig::default().coverage_loss_after);
+        if self.coverage_loss_after != Some(delay) {
+            self.coverage_loss_after = Some(delay);
+            self.tracker.engine.set_coverage_loss_after(delay);
+            self.tracker.quiet_engine.set_coverage_loss_after(delay);
+        }
         let watching = model.any_kept_watching();
         let global = model.settings.global_alerts_while(watching).is_on() && readable;
         let muted: HashSet<String> = model
@@ -1735,12 +1829,19 @@ impl AlertCenter {
                     summary.info.server.as_deref(),
                     model.any_kept_watching(),
                 );
+                let view = model.keep_watching(id);
+                let watching = !summary.paused && kept_watching(view);
+                let reading = kept_reading(
+                    view.map(|view| view.status),
+                    watching,
+                    feed_reading(summary, feed.as_ref(), slot),
+                );
                 TrackerInput {
                     cluster: Arc::from(id),
                     origin: AlertOrigin::of(summary),
                     label,
-                    reading: feed_reading(summary, feed.as_ref(), slot),
-                    watching: kept_watching(model.keep_watching(id)),
+                    reading,
+                    watching,
                     deliver: on && self.enabled,
                 }
             })

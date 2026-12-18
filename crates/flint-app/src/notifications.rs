@@ -476,6 +476,7 @@ mod tests {
             ),
             (
                 AlertEvent::ClusterUnavailable {
+                    reason: None,
                     cluster: Arc::clone(&cluster),
                     open: 2,
                 },
