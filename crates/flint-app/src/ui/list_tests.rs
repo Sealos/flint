@@ -2271,7 +2271,7 @@ async fn a_text_filter_with_no_matches_explains_the_empty_list_with_problems_on(
     })
     .unwrap();
     cx.wait_for(window, WAIT, |window, _| {
-        window.try_find("list-placeholder").is_some()
+        window.try_find("list-placeholder-title").is_some()
     })
     .await;
     let texts = placeholder_texts(cx, window);
@@ -2307,7 +2307,7 @@ async fn problems_reports_no_problems_for_a_healthy_pod_in_the_selected_namespac
     });
     show_pod_with_problems_on(cx, &list, "healthy");
     cx.wait_for(window, WAIT, |window, _| {
-        window.try_find("list-placeholder").is_some()
+        window.try_find("list-placeholder-title").is_some()
     })
     .await;
     let texts = placeholder_texts(cx, window);
@@ -2329,7 +2329,7 @@ async fn problems_alone_reports_no_problems_for_a_healthy_pod(cx: &mut TestAppCo
     let (window, list) = open(cx, core);
     show_pod_with_problems_on(cx, &list, "healthy");
     cx.wait_for(window, WAIT, |window, _| {
-        window.try_find("list-placeholder").is_some()
+        window.try_find("list-placeholder-title").is_some()
     })
     .await;
     let texts = placeholder_texts(cx, window);
