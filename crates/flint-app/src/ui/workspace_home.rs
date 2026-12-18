@@ -394,6 +394,18 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn toggle_problem_group(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.home_shown(cx) {
+            self.home.problems.toggle_group(id);
+            cx.notify();
+        } else if let Some(view) = self.set_dashboard() {
+            view.update(cx, |view, cx| {
+                view.model.problems.toggle_group(id);
+                cx.notify();
+            });
+        }
+    }
+
     /// Shows every row of the problem list, or only its top ones.
     pub(super) fn toggle_home_problems(&mut self, cx: &mut Context<Self>) {
         if !self.home_shown(cx)

@@ -85,6 +85,12 @@ impl Render for TestDashboard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         link_focus(v_flex().id("test-dashboard"), &self.focus)
             .track_focus(&self.focus)
+            .on_action(
+                cx.listener(|this, action: &registry::ToggleProblemGroup, _, cx| {
+                    this.problems.toggle_group(&action.row);
+                    cx.notify();
+                }),
+            )
             .on_action(cx.listener(|this, action: &OpenCrossClusterProblem, _, _| {
                 this.opened.push(action.object.clone());
             }))
@@ -651,6 +657,59 @@ fn short(cluster: &str, name: &str, uid: Option<&str>, since: i64) -> Problem {
         since: Some(at(since)),
         detail: None,
     }
+}
+
+// #1344: the header only expands. Each ordinary row retains its own keyboard actions.
+#[gpui_kit::test]
+fn expanding_a_problem_keeps_actions_on_each_member(cx: &mut TestAppContext) {
+    let a = card("a", vec![short("a", "web", Some("uid-a"), 120)], vec![]);
+    let b = card("b", vec![short("b", "web", Some("uid-b"), 100)], vec![]);
+    let build =
+        || CrossClusterProblems::build([("a", Some(&a)), ("b", Some(&b)), ("c", None)], at(180));
+    let problems = cx.update(|cx| build().with_focus(&CrossClusterProblems::default(), cx));
+    let state = problems.view_state();
+    assert_eq!(state.total, 1);
+    assert_eq!(state.rows[0].object, "Deployment demo/web");
+    assert!(
+        state.rows[0]
+            .description
+            .contains("on 2 of 3 watched clusters")
+    );
+    let (first, second) = (problems.row_id(0), problems.row_id(1));
+    assert!(problems.row_target(&first).is_none());
+    let (window, view) = open(cx, problems);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for key in [
+            "down",
+            "enter",
+            "down",
+            "shift-f10",
+            "down",
+            "shift-f10",
+            "r",
+            "enter",
+        ] {
+            window.press(key, cx);
+            window.render_frame(cx);
+        }
+    })
+    .unwrap();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.menus, [first, second.clone()]);
+        assert_eq!(view.opened.len(), 1);
+        assert_eq!(view.opened[0].cluster.as_deref(), Some("b"));
+        assert_eq!(view.recorded[0].uid, "uid-b");
+        assert_eq!(view.recorded[0].server, "https://b");
+        let mut refreshed = build().keep_focus_of(&view.problems);
+        let target = refreshed.row_target(&second).unwrap();
+        assert_eq!(target.read.unwrap().server, "https://b");
+        assert_eq!(target.alert.cluster.as_ref(), "b");
+        assert!(refreshed.contains(&target.open));
+        refreshed.toggle_group(&state.rows[0].id);
+        assert!(refreshed.row_target(&second).is_none());
+        assert!(!refreshed.contains(&target.open));
+    });
 }
 
 // covers UP-103: each cluster of a group carries the workload's uid where one of its rows says

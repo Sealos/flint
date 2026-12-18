@@ -74,6 +74,77 @@ pub struct ProblemList {
     pub not_covered: Vec<ClusterId>,
 }
 
+/// One dashboard entry, referring to the original ranked rows so each cluster keeps
+/// its own subject, including a single pod whose controller is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProblemEntry {
+    Single(usize),
+    Group {
+        kind: WorkloadKind,
+        namespace: String,
+        name: String,
+        members: Vec<usize>,
+        watched: usize,
+    },
+}
+
+impl ProblemRow {
+    fn workload_key(&self) -> Option<(WorkloadKind, &str, &str)> {
+        let (kind, namespace, name) = match &self.subject {
+            ProblemSubject::Workload {
+                kind,
+                namespace,
+                name,
+                ..
+            } => (*kind, namespace, name),
+            ProblemSubject::Pod { namespace, .. } | ProblemSubject::Container { namespace, .. } => {
+                let owner = self.owner.as_ref()?;
+                (owner.workload_kind()?, namespace, &owner.name)
+            }
+            _ => return None,
+        };
+        (!namespace.is_empty() && !name.is_empty()).then_some((kind, namespace, name))
+    }
+}
+
+impl ProblemList {
+    /// Group before applying the dashboard cap. The highest-ranked member determines
+    /// the group's position. UIDs identify objects only within a cluster.
+    pub fn entries(&self) -> Vec<ProblemEntry> {
+        let watched = self.covered_clusters + self.not_covered.len();
+        let mut entries = Vec::new();
+        let mut first = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            if let Some(key @ (kind, namespace, name)) = row.workload_key() {
+                let at = *first.entry((row.kind, key)).or_insert(entries.len());
+                // Two UIDs for the same name on one cluster cannot count as two
+                // clusters. Keep the highest-ranked row for that member.
+                if !seen.insert((at, &row.cluster)) {
+                    continue;
+                }
+                if let Some(entry) = entries.get_mut(at) {
+                    match entry {
+                        ProblemEntry::Single(other) => {
+                            *entry = ProblemEntry::Group {
+                                kind,
+                                namespace: namespace.to_owned(),
+                                name: name.to_owned(),
+                                members: vec![*other, index],
+                                watched,
+                            };
+                        }
+                        ProblemEntry::Group { members, .. } => members.push(index),
+                    }
+                    continue;
+                }
+            }
+            entries.push(ProblemEntry::Single(index));
+        }
+        entries
+    }
+}
+
 /// Group and rank the current problems from one input per cluster.
 ///
 /// Groups use the known controller within its namespace, or the exact subject when there is no
@@ -342,6 +413,91 @@ mod tests {
 
     fn covered<'a>(cluster: &'a str, problems: &'a [Problem]) -> ClusterInput<'a> {
         ClusterInput::Covered { cluster, problems }
+    }
+
+    #[test]
+    fn one_deployment_on_three_clusters_has_three_ranked_members() {
+        let deployment = |cluster: &str, since| {
+            let mut problem = crashing_pod(cluster, "demo", "pod", Some(since));
+            problem.id.kind = ProblemKind::WorkloadShort;
+            problem.id.subject = ProblemSubject::Workload {
+                kind: WorkloadKind::Deployment,
+                namespace: "demo".into(),
+                name: "shop".into(),
+                uid: Some(format!("uid-{cluster}")),
+            };
+            problem.owner = None;
+            problem.reason = None;
+            problem
+        };
+        let list = build(
+            [
+                covered("a", &[deployment("a", 10)]),
+                covered("b", &[deployment("b", 30)]),
+                covered("c", &[deployment("c", 20)]),
+                covered("quiet", &[]),
+                ClusterInput::NoData { cluster: "waiting" },
+            ],
+            at(100),
+        );
+        assert_eq!(
+            list.entries(),
+            [ProblemEntry::Group {
+                kind: WorkloadKind::Deployment,
+                namespace: "demo".into(),
+                name: "shop".into(),
+                members: vec![0, 1, 2],
+                watched: 5,
+            }]
+        );
+        assert_eq!(
+            list.rows
+                .iter()
+                .map(|row| row.cluster.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "c", "a"]
+        );
+    }
+
+    #[test]
+    fn one_crashing_pod_per_cluster_groups_by_known_controller_and_namespace() {
+        let list = build(
+            [
+                covered("a", &[crashing_pod("a", "demo", "shop-a", Some(90))]),
+                covered("b", &[crashing_pod("b", "demo", "shop-b", Some(70))]),
+                covered("c", &[crashing_pod("c", "other", "shop-c", Some(80))]),
+            ],
+            at(100),
+        );
+        assert_eq!(
+            list.entries(),
+            [
+                ProblemEntry::Group {
+                    kind: WorkloadKind::Deployment,
+                    namespace: "demo".into(),
+                    name: "shop".into(),
+                    members: vec![0, 2],
+                    watched: 3,
+                },
+                ProblemEntry::Single(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn one_cluster_or_different_kinds_stay_single() {
+        let a = crashing_pod("a", "demo", "shop-a", None);
+        let mut b = crashing_pod("b", "demo", "shop-b", None);
+        assert_eq!(
+            build([covered("a", std::slice::from_ref(&a))], at(100)).entries(),
+            [ProblemEntry::Single(0)]
+        );
+        b.id.kind = ProblemKind::ImagePull;
+        let list = build([covered("a", &[a]), covered("b", &[b])], at(100));
+        assert_eq!(
+            list.entries(),
+            [ProblemEntry::Single(0), ProblemEntry::Single(1)]
+        );
     }
 
     // A caller that offers every row asks for a larger cap: the order and the total are the same.

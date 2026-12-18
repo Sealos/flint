@@ -939,6 +939,14 @@ pub struct OpenCrossClusterProblem {
     pub(in crate::ui) feed: Option<super::dashboard::FeedId>,
 }
 
+/// Expand or collapse a workload problem across clusters.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = home, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ToggleProblemGroup {
+    pub row: String,
+}
+
 /// Open the menu of a problem row drawn on Home or the set dashboard, named by its element id,
 /// beside the row: its Logs, Previous Logs, Record, Investigate and Snooze. Refused once the
 /// row is no longer drawn.
@@ -4251,6 +4259,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Open Dashboard Problem…",
             "Open the object of a problem on Home or the set dashboard.",
             OBJECT,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ToggleProblemGroup>(
+            "Toggle Problem Group…",
+            "Show or hide the clusters affected by a workload problem.",
+            PROBLEM_ROW_ARG,
         )
         .of(C::View, S::Workspace)
         .hidden(),
