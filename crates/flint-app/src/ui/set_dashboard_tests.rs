@@ -428,6 +428,29 @@ fn cards_show_each_members_own_metrics() {
 }
 
 #[test]
+fn a_card_keeps_its_sample_while_a_new_feed_waits_for_its_first_poll() {
+    // The member's feed was replaced: the new one has read the kinds, not yet the metrics, and
+    // the cluster's history still holds the sample the earlier feed took.
+    let now = Timestamp::from_second(1_800_000_000).unwrap();
+    let model = build(
+        vec![member_with_metrics(
+            "member",
+            MetricsCheck::Waiting,
+            Some((now, 250, 64)),
+        )],
+        now,
+    );
+    let card = model.card("member").unwrap();
+    assert_eq!(card.state, CardState::Live);
+    assert_eq!(card.cpu.as_ref().unwrap().value.as_deref(), Some("250m"));
+    assert_eq!(
+        card.memory.as_ref().unwrap().value.as_deref(),
+        Some("64 MiB")
+    );
+    assert_ne!(card.note().as_deref(), Some(super::super::METRICS_WAITING));
+}
+
+#[test]
 fn cards_explain_when_cpu_and_memory_are_unavailable() {
     let now = Timestamp::from_second(1_800_000_000).unwrap();
     let old = Timestamp::from_second(now.as_second() - 120).unwrap();
