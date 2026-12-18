@@ -2231,6 +2231,68 @@ async fn a_missing_namespace_is_named_with_a_way_out(cx: &mut TestAppContext) {
     .await;
 }
 
+fn show_pod_with_problems_on(cx: &mut TestAppContext, list: &Entity<ResourceList>, name: &str) {
+    let problems = super::problems_tests::checked_with_pod("web", "uid-web", &["uid-healthy"]);
+    list.update(cx, |list, cx| {
+        list.set_problems([("test".to_owned(), problems)].into(), cx);
+        list.problems.toggle();
+        list.set_snapshot(pods(&[("default", name, 0)], SyncState::Synced, 1), cx);
+    });
+}
+
+// covers #1227: turning off Problems would still leave the text filter with no matches.
+#[gpui_kit::test]
+async fn a_text_filter_with_no_matches_explains_the_empty_list_with_problems_on(
+    cx: &mut TestAppContext,
+) {
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    show_pod_with_problems_on(cx, &list, "web");
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("row-uid-web").is_some()
+    })
+    .await;
+    cx.update_window(window, |_, window, cx| {
+        window.click("list-filter", cx);
+        window.input("api", cx);
+    })
+    .unwrap();
+    cx.wait_for(window, WAIT, |window, _| {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .any(|text| text.text() == "No Pods match the filters")
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn a_missing_namespace_keeps_its_way_out_with_problems_on(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    show_pod_with_problems_on(cx, &list, "web");
+    list.update(cx, |list, cx| {
+        list.set_namespaces(vec!["dem".to_owned()], cx)
+    });
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("missing-namespace-text").is_some()
+            && window.try_find("show-all-namespaces").is_some()
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn problems_alone_reports_no_problems_for_a_healthy_pod(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    show_pod_with_problems_on(cx, &list, "healthy");
+    cx.wait_for(window, WAIT, |window, _| {
+        gpui_kit::base::test_support::texts(window)
+            .iter()
+            .any(|text| text.text() == "No problems found in Pods")
+    })
+    .await;
+}
+
 // covers #251: the keyboard menu anchors to the shown table, not to the rows inside it, which
 // move left when the columns are scrolled sideways.
 #[test]

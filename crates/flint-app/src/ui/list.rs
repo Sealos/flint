@@ -2200,16 +2200,6 @@ impl ResourceList {
                     theme.muted_foreground,
                 ))
             }
-            _ if self.rows.is_empty()
-                && !snapshot.rows.is_empty()
-                && self.problems.is_checked(&self.kind, &self.cluster) =>
-            {
-                Some(message(
-                    format!("No problems found in {label}"),
-                    Some("Turn off Problems to see every row.".to_owned()),
-                    theme.muted_foreground,
-                ))
-            }
             _ if self.rows.is_empty() => {
                 let filtered = !self.query.text.trim().is_empty()
                     || (self.namespaced && !self.query.namespaces.is_empty());
@@ -2270,6 +2260,12 @@ impl ResourceList {
                         format!("No {label} match the filters"),
                         (hidden > 0)
                             .then(|| format!("{hidden} hidden by the namespace or text filter.")),
+                        theme.muted_foreground,
+                    )
+                } else if self.problems.is_checked(&self.kind, &self.cluster) {
+                    message(
+                        format!("No problems found in {label}"),
+                        Some("Turn off Problems to see every row.".to_owned()),
                         theme.muted_foreground,
                     )
                 } else {
