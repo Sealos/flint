@@ -111,6 +111,9 @@ impl Workspace {
     }
 
     pub(in crate::ui) fn set_dashboard(&self) -> Option<Entity<SetDashboardView>> {
+        if let Some(home) = &self.home.dashboard {
+            return Some(home.view.clone());
+        }
         self.sets.running.as_ref()?.dashboard.clone()
     }
 
@@ -120,6 +123,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(set) = self.large_home_set(cx) {
+            self.show_home_dashboard(set.clone(), window, cx);
+            return;
+        }
         if !self.sets.is_open() {
             return;
         }
@@ -212,6 +219,38 @@ impl Workspace {
         cx.notify();
     }
 
+    fn dashboard_member(&self, cluster: &str) -> Option<&flint_core::handle::AdmittedMember> {
+        match &self.home.dashboard {
+            Some(home) => home
+                .pins
+                .members
+                .iter()
+                .find(|member| member.context() == cluster),
+            None => self.sets.member(cluster),
+        }
+    }
+
+    fn dashboard_refusal(&self, cluster: &str, cx: &App) -> Option<String> {
+        if self.home.dashboard.is_some() {
+            // A background watch can supply a card without an interactive connection.
+            let member = self.dashboard_member(cluster)?;
+            let summary = self.cluster_summary(cluster, cx);
+            let shown = self.cluster_names(cx).exact(cluster);
+            return super::member_refusal(member.pin(), summary, None, &shown).or_else(|| {
+                summary.and_then(|c| {
+                    if !member.same_endpoint(c) {
+                        Some(format!("{shown} changed. Open the dashboard again."))
+                    } else if self.model.read(cx).sessions_paused(c) {
+                        Some(super::paused_text(&shown))
+                    } else {
+                        None
+                    }
+                })
+            });
+        }
+        self.set_row_refusal(cluster, cx)
+    }
+
     /// The feed `cluster` runs now and its state, from one read.
     fn feed_state(&self, cluster: &str, cx: &App) -> Option<(FeedId, Availability)> {
         #[cfg(test)]
@@ -222,7 +261,7 @@ impl Workspace {
                 .read(cluster)
                 .map(|(feed, availability, _)| (feed, availability));
         }
-        let member = self.sets.member(cluster)?;
+        let member = self.dashboard_member(cluster)?;
         let telemetry = self.model.read(cx).core().member_telemetry(member)?;
         let availability = telemetry.snapshot.availability.clone();
         Some((FeedId::of(&telemetry), availability))
@@ -230,7 +269,7 @@ impl Workspace {
 
     /// The feed `cluster` runs now, if it is an admitted member whose feed can read it.
     fn running_feed_of(&self, cluster: &str, cx: &App) -> Option<FeedId> {
-        if self.set_row_refusal(cluster, cx).is_some() {
+        if self.dashboard_refusal(cluster, cx).is_some() {
             return None;
         }
         let (feed, availability) = self.feed_state(cluster, cx)?;
@@ -242,7 +281,7 @@ impl Workspace {
     /// The objects behind `cluster`'s counts, only if one read finds `drawn` still running and
     /// able to read the cluster. The check and the objects come from the same snapshot.
     fn lists_of_feed(&self, cluster: &str, drawn: &FeedId, cx: &App) -> Option<ProblemLists> {
-        if self.set_row_refusal(cluster, cx).is_some() {
+        if self.dashboard_refusal(cluster, cx).is_some() {
             return None;
         }
         #[cfg(test)]
@@ -254,7 +293,7 @@ impl Workspace {
                 .then_some(lists)
                 .flatten();
         }
-        let member = self.sets.member(cluster)?;
+        let member = self.dashboard_member(cluster)?;
         let telemetry = self.model.read(cx).core().member_telemetry(member)?;
         (FeedId::of(&telemetry) == *drawn
             && set::unreadable_state(&telemetry.snapshot.availability).is_none())
@@ -263,7 +302,7 @@ impl Workspace {
 
     /// What `card` must say instead of its values, if its feed is no longer the one it shows.
     fn withdrawn_state(&self, card: &SetCard, cx: &App) -> Option<CardState> {
-        if let Some(why) = self.set_row_refusal(&card.cluster, cx) {
+        if let Some(why) = self.dashboard_refusal(&card.cluster, cx) {
             return Some(CardState::Blocked(why));
         }
         let Some((feed, availability)) = self.feed_state(&card.cluster, cx) else {
@@ -291,7 +330,11 @@ impl Workspace {
     /// Each member as it stands now, and those left out when the set opened. Reads only what
     /// the core already holds, and never a feed of a member that may not be read.
     fn member_reads(&self, cx: &App) -> Vec<MemberRead> {
-        let Some(run) = &self.sets.running else {
+        let (members, left_out) = if let Some(home) = &self.home.dashboard {
+            (&home.pins.members, &home.pins.left_out)
+        } else if let Some(run) = &self.sets.running {
+            (&run.members, &run.left_out)
+        } else {
             return Vec::new();
         };
         let names = self.cluster_names(cx);
@@ -300,9 +343,13 @@ impl Workspace {
             self.cluster_summary(cluster, cx)
                 .and_then(|c| model.cluster_tag(c))
         };
-        let admitted = run.members.iter().map(|member| {
+        let admitted = members.iter().map(|member| {
             let cluster = member.context();
-            let blocked = self.set_row_refusal(cluster, cx);
+            let mut blocked = self.dashboard_refusal(cluster, cx);
+            let telemetry = self.admitted_feed(member, blocked.is_none(), cx);
+            if self.home.dashboard.is_some() && blocked.is_none() && telemetry.is_none() {
+                blocked = Some("No feed available. Keep this cluster watching on Home.".to_owned());
+            }
             let on_admitted = self.cluster_summary(cluster, cx).filter(|c| {
                 c.info.server.as_deref() == Some(member.server()) && member.same_endpoint(c)
             });
@@ -310,7 +357,7 @@ impl Workspace {
                 cluster: cluster.to_owned(),
                 shown: names.exact(cluster),
                 tag: tag(cluster),
-                telemetry: self.admitted_feed(member, blocked.is_none(), cx),
+                telemetry,
                 blocked,
                 server: member.server().to_owned(),
                 // Known only while the context is still on the member's server and endpoint.
@@ -323,7 +370,7 @@ impl Workspace {
                     .thresholds_for(cluster, Some(member.server())),
             }
         });
-        let left_out = run.left_out.iter().map(|member| MemberRead {
+        let left_out = left_out.iter().map(|member| MemberRead {
             cluster: member.context.clone(),
             shown: names.exact(&member.context),
             tag: tag(&member.context),
@@ -338,7 +385,7 @@ impl Workspace {
     }
 
     /// Takes down what no longer holds at once, then rebuilds the rest.
-    pub(super) fn refresh_set_dashboard(&mut self, cx: &mut Context<Self>) {
+    pub(in super::super) fn refresh_set_dashboard(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = self.set_dashboard() {
             self.take_down_stale_cards(&view, cx);
         }
@@ -408,7 +455,9 @@ impl Workspace {
             card.feed.is_some() && card.feed != self.running_feed_of(&card.cluster, cx)
         });
         if !stale {
-            if let Some(run) = &mut self.sets.running {
+            if self.home.dashboard.is_none()
+                && let Some(run) = &mut self.sets.running
+            {
                 run.last_dashboard = Some(built.clone());
             }
             let core = self.core(cx).clone();
@@ -417,7 +466,7 @@ impl Workspace {
                 .cards
                 .iter()
                 .filter_map(|card| {
-                    let member = self.sets.member(&card.cluster)?;
+                    let member = self.dashboard_member(&card.cluster)?;
                     Some((card.cluster.clone(), core.bound_to(member.clone())))
                 })
                 .collect();

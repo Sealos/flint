@@ -190,6 +190,80 @@ async fn choosing_clusters_never_connects_and_is_limited(cx: &mut TestAppContext
     assert!(!t.server_was_contacted(), "choosing connects to nothing");
 }
 
+// covers #1313: choosing a large set never starts its connections.
+#[gpui_kit::test]
+async fn twelve_clusters_open_on_home_and_its_dashboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let names: Vec<_> = (0..13).map(|i| format!("prod-{i:02}")).collect();
+    let t = open_workspace_with(cx, dir.path(), |dir, servers| {
+        let path = dir.join("kubeconfig");
+        let contexts: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), servers.silent.as_str()))
+            .collect();
+        std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
+        vec![path]
+    })
+    .await;
+    cx.update(|cx| cx.set_global(SettingsDir(dir.path().to_owned())));
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    for name in &names[..6] {
+        pick(cx, &t, name);
+    }
+    let error = t
+        .dispatch(cx, "cluster_sets::OpenPickedClusters", Value::Null)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Open Together accepts at most 5 clusters"),
+        "{error}"
+    );
+    for name in &names[6..12] {
+        pick(cx, &t, name);
+    }
+    t.dispatch(cx, "cluster_sets::SaveClusterSet", json!({"name":"prod"}))
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        !workspace.read(cx).sets.saved.is_empty()
+    })
+    .await;
+    t.dispatch(cx, "cluster_sets::OpenClusterSet", json!({"name":"prod"}))
+        .unwrap();
+    t.workspace.read_with(cx, |ws, cx| {
+        let crate::ui::view_state::Main::Home {
+            sets, unwatched, ..
+        } = ws.home_state(cx)
+        else {
+            panic!("expected Home");
+        };
+        assert_eq!(sets[0].name, "prod");
+        assert!(sets[0].line.starts_with("12 clusters"));
+        assert_eq!(unwatched.len(), 12);
+        assert!(ws.sets.running.is_none());
+    });
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace
+            .read(cx)
+            .set_dashboard()
+            .is_some_and(|view| view.read(cx).model.cards.len() == 12)
+    })
+    .await;
+    assert!(!t.server_was_contacted());
+    for name in &names {
+        connect(cx, &t, name);
+    }
+    t.workspace.read_with(cx, |ws, cx| {
+        let columns = ws.compare_candidates(&names[0], cx).columns(&names[0]);
+        assert_eq!(columns, names[..12], "the 13th cluster is outside the set");
+    });
+}
+
 #[gpui_kit::test]
 async fn a_saved_set_opens_its_combined_list(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

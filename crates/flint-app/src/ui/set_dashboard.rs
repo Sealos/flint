@@ -312,6 +312,8 @@ impl TestFeeds {
 
 /// Draws a [`SetDashboardModel`]. The workspace feeds it, and answers its links.
 pub struct SetDashboardView {
+    /// Home has no combined list. Its cards open single-cluster views instead.
+    pub(in crate::ui) home_actions: Option<CardActions>,
     pub(in crate::ui) model: SetDashboardModel,
     /// Moves whenever a card's feed changes, so a link drawn before that opens nothing.
     pub(in crate::ui) drawn_feeds: u64,
@@ -351,6 +353,7 @@ impl Focusable for SetDashboardView {
 impl SetDashboardView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
+            home_actions: None,
             model: SetDashboardModel::default(),
             drawn_feeds: 0,
             helm: Default::default(),
@@ -479,12 +482,14 @@ impl Render for SetDashboardView {
                     .filter(|t| !t.hidden(members))
                     .map(|total| {
                         let name = category_name(total.category);
-                        let action = total.opens.then(|| OpenSetProblem {
-                            category: name.to_owned(),
-                            cluster: None,
-                            kind: total_kind(&self.model.cards, total.category).map(str::to_owned),
-                            drawn: Some(drawn),
-                        });
+                        let action =
+                            (total.opens && self.home_actions.is_none()).then(|| OpenSetProblem {
+                                category: name.to_owned(),
+                                cluster: None,
+                                kind: total_kind(&self.model.cards, total.category)
+                                    .map(str::to_owned),
+                                drawn: Some(drawn),
+                            });
                         div()
                             .id(SharedString::from(format!("set-total-tile-{name}")))
                             .aria_label(total.description(members))
@@ -527,7 +532,7 @@ impl Render for SetDashboardView {
             .children(self.model.cards.iter().map(|card| {
                 render_card(
                     card,
-                    &open,
+                    self.home_actions.as_ref().unwrap_or(&open),
                     focus,
                     theme,
                     CardLayout::Dashboard,

@@ -730,6 +730,10 @@ pub struct ClusterState {
 #[serde(tag = "view", rename_all = "snake_case")]
 pub enum Main {
     Alerts,
+    /// The dashboard of a saved set shown over its Home filter.
+    SetDashboard {
+        dashboard: SetDashboardState,
+    },
     /// The fleet home screen: on launch, and from the sidebar's Home entry.
     Home {
         /// The line on top: how many watched clusters were fully checked, need sign-in or are

@@ -1183,7 +1183,7 @@ actions!(
         UpdateClusterSet,
         /// Stop the running set and close its combined list.
         CloseClusterSet,
-        /// Show a card per cluster of the running set, worst first.
+        /// Show a card per cluster of the running set or large set selected on Home, worst first.
         OpenClusterSetDashboard,
         /// Go back from the set's dashboard to its combined list.
         ShowClusterSetList,
@@ -1242,7 +1242,7 @@ pub struct SaveClusterSet {
     pub name: String,
 }
 
-/// Run a saved set and open its combined list.
+/// Open a saved set as a combined list or, for large sets, a Home filter.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = cluster_sets, no_json)]
 #[serde(deny_unknown_fields)]
@@ -4825,7 +4825,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Cluster, S::ClusterSets),
         Spec::with_args::<OpenClusterSet>(
             "Open Cluster Set…",
-            "Run a saved set and open its combined list.",
+            "Open a saved set as a combined list or, for large sets, a Home filter.",
             SET_NAME,
         )
         .of(C::Cluster, S::ClusterSets),
@@ -4859,7 +4859,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Cluster, S::ClusterSets),
         Spec::unit::<OpenClusterSetDashboard>(
             "Open Cluster Set Dashboard",
-            "Show a card per cluster of the running set, worst first.",
+            "Show a card per cluster of the running set or large set selected on Home, worst first.",
         )
         .of(C::Cluster, S::ClusterSets),
         Spec::unit::<ShowClusterSetList>(

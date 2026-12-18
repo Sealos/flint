@@ -40,6 +40,7 @@ use crate::ClusterId;
 use crate::action_log::FleetMember;
 use crate::api_path::validate_names;
 use crate::blast_radius::BlastRadius;
+use crate::cluster_sets::MAX_OPEN_TOGETHER_MEMBERS;
 use crate::handle::{AdmittedMember, ConnectionIdentity, CoreHandle};
 use crate::read::KindId;
 pub use crate::rollout_follow::{ROLLOUT_TIMEOUT, RolloutFailure, WaitCancel as FleetCancel};
@@ -111,6 +112,8 @@ pub struct FleetObject {
 pub enum FleetPlanError {
     #[error("a fleet action needs at least one cluster")]
     NoTargets,
+    #[error("a fleet action runs on at most {MAX_OPEN_TOGETHER_MEMBERS} clusters")]
+    TooManyTargets,
     #[error("\"{0}\" is in the target list twice")]
     Duplicate(ClusterId),
     #[error("the object's name or namespace is not valid")]
@@ -146,6 +149,9 @@ impl FleetPlan {
         }
         if members.is_empty() {
             return Err(FleetPlanError::NoTargets);
+        }
+        if members.len() > MAX_OPEN_TOGETHER_MEMBERS {
+            return Err(FleetPlanError::TooManyTargets);
         }
         for (index, member) in members.iter().enumerate() {
             if members[..index]

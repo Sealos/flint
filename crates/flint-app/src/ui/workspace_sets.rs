@@ -12,8 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use flint_core::cluster_sets::{
-    ClusterSet, MAX_CLUSTER_SET_MEMBERS, MIN_CLUSTER_SET_MEMBERS, create_cluster_set,
-    delete_cluster_set, load_cluster_sets, rename_cluster_set,
+    ClusterSet, MAX_CLUSTER_SET_MEMBERS, MAX_OPEN_TOGETHER_MEMBERS, MIN_CLUSTER_SET_MEMBERS,
+    create_cluster_set, delete_cluster_set, load_cluster_sets, rename_cluster_set,
+    too_many_members,
 };
 use flint_core::combined::CombinedMember;
 use flint_core::display::{
@@ -458,7 +459,7 @@ impl Workspace {
             ws.list.is_some() || ws.sets.running.as_ref().is_some_and(|r| !r.covers_list())
         }
         fn dashboard_open(ws: &Workspace, _: &App) -> bool {
-            ws.set_dashboard().is_some()
+            ws.home.dashboard.is_none() && ws.set_dashboard().is_some()
         }
         fn rows_open(ws: &Workspace, cx: &App) -> bool {
             list_open(ws, cx)
@@ -497,7 +498,7 @@ impl Workspace {
                 .is_some_and(RunningSet::covers_list)
         }
         Self::set_edit_guards(guards)
-            .when::<OpenClusterSetDashboard>(|ws, _| ws.sets.is_open())
+            .when::<OpenClusterSetDashboard>(|ws, cx| ws.sets.is_open() || ws.large_home_set(cx).is_some())
             .when::<ShowClusterSetList>(list_covered)
             .when::<OpenSetMember>(dashboard_open)
             .when::<OpenSetProblem>(dashboard_open)
@@ -548,11 +549,17 @@ impl Workspace {
             // The sidebar's keys: Enter connects, Space chooses, and only one of them applies.
             .when::<ActivateSelectedCluster>(|ws, _| !ws.sets.picking())
             .when::<ToggleSelectedClusterInChoice>(|ws, _| ws.sets.picking())
-            .when::<OpenPickedClusters>(|ws, _| {
-                ws.sets.editing.is_none()
-                    && (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS)
-                        .contains(&ws.sets.picked.len())
-            })
+            .add::<OpenPickedClusters>(
+                |ws, _| ws.sets.picking && ws.sets.can_save(),
+                |ws, _, _| {
+                    if ws.sets.picked.len() > MAX_OPEN_TOGETHER_MEMBERS {
+                        return Err(ActionError::rejected::<OpenPickedClusters>(format!(
+                            "Open Together accepts at most {MAX_OPEN_TOGETHER_MEMBERS} clusters. Choose fewer clusters or save the full set."
+                        )));
+                    }
+                    Ok(())
+                },
+            )
             .add::<TogglePickedCluster>(|_, _| true, |ws, a, cx| ws.check_pick(a, cx))
             .add::<SaveClusterSet>(
                 |ws, _| ws.sets.can_save(),
@@ -646,7 +653,7 @@ impl Workspace {
             return reject("the context has no API server");
         }
         if self.sets.picked.len() >= MAX_CLUSTER_SET_MEMBERS {
-            return reject("a cluster set holds at most 5 clusters");
+            return reject(&too_many_members());
         }
         Ok(())
     }
@@ -1028,6 +1035,10 @@ impl Workspace {
         let Some(set) = self.sets.saved.iter().find(|s| s.name == action.name) else {
             return;
         };
+        if set.members.len() > MAX_OPEN_TOGETHER_MEMBERS {
+            self.open_home_set(action.name.clone(), window, cx);
+            return;
+        }
         let pins = set.members.clone();
         let saved = SavedOpening {
             name: set.name.clone(),
@@ -2503,7 +2514,10 @@ impl Workspace {
                     .then(|| super::namespace_summary(list.namespaces())),
                 watch_note: run.watch_note.as_ref().map(|note| note.text.clone()),
                 list: list.view_state(),
-                dashboard: self.set_dashboard().map(|view| view.read(cx).view_state()),
+                dashboard: run
+                    .dashboard
+                    .as_ref()
+                    .map(|view| view.read(cx).view_state()),
                 external_secrets: self
                     .set_external_secrets()
                     .map(|view| view.read(cx).view_state(cx)),
@@ -2661,7 +2675,7 @@ impl Workspace {
         let sets = &self.sets;
         let open_id = sets.running.as_ref().and_then(|run| run.set_id.as_deref());
         let count = sets.picked.len();
-        let can_run = (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS).contains(&count);
+        let can_save = sets.can_save();
         let typed = sets.name_input.read(cx).value().trim().to_string();
         v_flex()
             .id("cluster-sets")
@@ -2774,12 +2788,15 @@ impl Workspace {
                         ))
                         .test_support(),
                 )
+                .when(count > MAX_OPEN_TOGETHER_MEMBERS, |el| {
+                    el.child(format!("Open Together accepts at most {MAX_OPEN_TOGETHER_MEMBERS} clusters."))
+                })
                 .child(
                     Button::new("open-picked-clusters")
                         .xsmall()
                         .primary()
                         .w_full()
-                        .disabled(!can_run)
+                        .disabled(!can_save || count > MAX_OPEN_TOGETHER_MEMBERS)
                         .label("Open Together")
                         .on_click(registry::on_click(OpenPickedClusters)),
                 )
@@ -2789,7 +2806,7 @@ impl Workspace {
                         .xsmall()
                         .outline()
                         .w_full()
-                        .disabled(!can_run || typed.is_empty())
+                        .disabled(!can_save || typed.is_empty())
                         .label("Save Set")
                         .on_click(registry::on_click(SaveClusterSet { name: typed })),
                 )

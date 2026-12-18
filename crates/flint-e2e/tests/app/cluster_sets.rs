@@ -1531,30 +1531,24 @@ fn set_row_pods_metrics_and_logs_stay_on_the_rows_member() -> Result<()> {
 }
 
 // covers UP-82: choosing from the keyboard. Space adds or removes the cluster under the sidebar's
-// cursor, Enter connects nothing, and a sixth is refused with a notice, the sidebar open or
+// cursor, Enter connects nothing, and a 33rd is refused with a notice, the sidebar open or
 // collapsed.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn up_82_choose_clusters_from_the_keyboard() -> Result<()> {
-    const NAMES: [&str; 6] = [
-        A,
-        B,
-        "kind-fake-c",
-        "kind-fake-d",
-        "kind-fake-e",
-        "kind-fake-f",
-    ];
-    const REFUSAL: &str = "A cluster set holds at most 5 clusters.";
-    let fakes = NAMES
-        .iter()
-        .map(|_| FakeApiServer::start_blocking(Options::default()))
-        .collect::<Result<Vec<_>, _>>()?;
+    const LIMIT: usize = flint_core::cluster_sets::MAX_CLUSTER_SET_MEMBERS;
+    let more: Vec<_> = (2..=LIMIT).map(|i| format!("kind-fake-c-{i:02}")).collect();
+    let names: Vec<_> = [A, B]
+        .into_iter()
+        .chain(more.iter().map(String::as_str))
+        .collect();
+    let first = FakeApiServer::start_blocking(Options::default())?;
+    let others = FakeApiServer::start_blocking(Options::default())?;
     let scratch = flint_e2e::scratch::Scratch::new()?;
     let kubeconfig = scratch.path().join("kubeconfig");
-    let contexts: Vec<_> = fakes
+    let contexts: Vec<_> = names
         .iter()
-        .zip(NAMES)
-        .map(|(fake, name)| (fake, name, None))
+        .map(|&name| (if name == A { &first } else { &others }, name, None))
         .collect();
     write_kubeconfigs(&kubeconfig, &contexts)?;
 
@@ -1584,19 +1578,19 @@ fn up_82_choose_clusters_from_the_keyboard() -> Result<()> {
     let state = app.state()?;
     assert_eq!(state["active_cluster"], A, "Enter while choosing connects");
     assert_eq!(state["sets"]["picked"], json!([A, B]));
-    for (chosen, name) in NAMES.iter().enumerate().take(5).skip(2) {
+    for (chosen, name) in names.iter().enumerate().take(LIMIT).skip(2) {
         app.press_key("down")?;
         cursor_on(name)?;
         app.press_key("space")?;
-        app.wait_for("/sets/picked", Equals(json!(NAMES[..=chosen])))?;
+        app.wait_for("/sets/picked", Equals(json!(names[..=chosen])))?;
     }
 
-    let refused = json!({"id": "action-error", "text": REFUSAL});
+    let refused = json!({"id": "action-error", "text": format!("A cluster set holds at most {LIMIT} clusters.")});
     app.press_key("down")?;
-    cursor_on(NAMES[5])?;
+    cursor_on(names[LIMIT])?;
     app.press_key("space")?;
     let state = app.wait_for("/banners", Any(refused.clone()))?;
-    assert_eq!(state["sets"]["picked"], json!(NAMES[..5]));
+    assert_eq!(state["sets"]["picked"], json!(names[..LIMIT]));
 
     // The notice goes by itself, so the next one is the collapsed sidebar's own.
     until(
@@ -1613,32 +1607,29 @@ fn up_82_choose_clusters_from_the_keyboard() -> Result<()> {
     app.wait_for("/focus", Equals("sidebar".into()))?;
     app.press_key("space")?;
     let state = app.wait_for("/banners", Any(refused))?;
-    assert_eq!(state["sets"]["picked"], json!(NAMES[..5]));
-    app.screenshot("up82-sixth-cluster-refused")?;
+    assert_eq!(state["sets"]["picked"], json!(names[..LIMIT]));
+    app.screenshot("up82-cluster-limit")?;
 
-    // Space on a chosen cluster takes it out again, which makes room for the sixth.
+    // Space on a chosen cluster takes it out again, which makes room for the last cluster.
     app.press_key("up")?;
-    cursor_on(NAMES[4])?;
+    cursor_on(names[LIMIT - 1])?;
     app.press_key("space")?;
-    app.wait_for("/sets/picked", Equals(json!(NAMES[..4])))?;
+    app.wait_for("/sets/picked", Equals(json!(names[..LIMIT - 1])))?;
     app.press_key("down")?;
-    cursor_on(NAMES[5])?;
+    cursor_on(names[LIMIT])?;
     app.press_key("space")?;
     app.wait_for(
         "/sets/picked",
-        Equals(json!([A, B, NAMES[2], NAMES[3], NAMES[5]])),
+        Equals(json!([&names[..LIMIT - 1], &names[LIMIT..]].concat())),
     )?;
 
     app.quit()?;
     drain_after_quit();
-    for (fake, name) in fakes.iter().zip(NAMES).skip(1) {
-        ensure!(
-            fake.arrivals().is_empty(),
-            "choosing contacted {name}: {:?}",
-            fake.arrivals()
-        );
-    }
-    assert_no_writes(&fakes.iter().collect::<Vec<_>>())?;
+    ensure!(
+        others.arrivals().is_empty(),
+        "choosing contacted another cluster"
+    );
+    assert_no_writes(&[&first, &others])?;
     Ok(())
 }
 

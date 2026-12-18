@@ -9,7 +9,7 @@
 
 use std::cmp::Reverse;
 
-use flint_core::cluster_sets::ClusterSet;
+use flint_core::cluster_sets::{ClusterSet, MAX_OPEN_TOGETHER_MEMBERS};
 use flint_core::keep_watching::KeepWatching;
 use flint_core::settings::ClusterPin;
 use flint_core::thresholds::ThresholdLevel;
@@ -124,7 +124,11 @@ impl UncheckedCounts {
 
     fn push_parts(&self, members: usize, parts: &mut Vec<String>) {
         if self.not_watched == members && members > 0 {
-            parts.push("not watched: open it, or keep its clusters watching".to_owned());
+            parts.push(if members > MAX_OPEN_TOGETHER_MEMBERS {
+                "not watched: keep its clusters watching".to_owned()
+            } else {
+                "not watched: open it, or keep its clusters watching".to_owned()
+            });
             return;
         }
         if self.partial > 0 {
@@ -287,7 +291,7 @@ pub(super) fn render(sets: &[HomeSet], theme: &Theme) -> impl IntoElement {
                         .justify_start()
                         .label(name.clone())
                         .accessibility_label(format!("Open cluster set {name}"))
-                        .tooltip("Open its clusters together, as the sidebar's saved set does.")
+                        .tooltip("Open the set. Large sets open as a Home filter.")
                         .on_click(registry::on_click(OpenClusterSet { name })),
                 )
                 .child(

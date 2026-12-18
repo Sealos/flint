@@ -256,7 +256,14 @@ impl Workspace {
                         .child(title)
                         .test_support(),
                 )
-                .children(members)
+                .child(
+                    v_flex()
+                        .id("edit-set-members")
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .gap_1()
+                        .children(members),
+                )
                 .child(
                     div()
                         .id("picked-count")

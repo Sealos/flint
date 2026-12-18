@@ -538,7 +538,7 @@ pub struct Settings {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub cluster_tags: Vec<TaggedCluster>,
-    /// Named sets of 2 to 5 clusters (ADR-0014), each member pinned to context and server. An
+    /// Named sets of 2 to 32 clusters (ADR-0014), each member pinned to context and server. An
     /// entry this version cannot use is left out, and stays in the file. Change them through
     /// [`crate::cluster_sets`].
     #[serde(

@@ -52,8 +52,9 @@ writable from the start.
   name, the level, Flint's title for the alert and the time are sent.
 - **Open clusters together.** Choose two to five clusters in the sidebar and **Open Together** for one combined list
   with a Cluster column (or one section per cluster), problems first when you sort by status.
-- **Save a cluster set.** Name the choice, reopen it later, and open its dashboard: a card per cluster with problem
-  counts and usage, the unhealthiest first. A member whose context now points at another server is left out.
+- **Save a cluster set.** Name up to 32 clusters. Sets larger than five open as a Home filter. Open the set
+  dashboard to compare problem counts and usage across watched clusters, the unhealthiest first. A member whose
+  context now points at another server is left out.
 - **Compare across clusters.** **Compare Across Clusters** in an object's row menu (or the command palette) opens a
   dock tab with one column per connected cluster, named exactly, showing the fields that differ. Toggles show matching
   fields and the fields each cluster assigns for itself, and Refresh reads them again. It is strictly read-only and

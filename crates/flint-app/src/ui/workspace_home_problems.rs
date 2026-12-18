@@ -312,7 +312,7 @@ impl Workspace {
         {
             return Err(refused());
         }
-        let shown = if self.home_shown(cx) {
+        let shown = if self.home_shown(cx) && self.home.dashboard.is_none() {
             self.home_view(cx).problems.contains(action)
         } else if let Some(view) = self.set_dashboard() {
             self.card_is_current(&view, cluster, cx)

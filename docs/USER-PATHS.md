@@ -808,20 +808,21 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   cluster, as on a single cluster's list; an action that needs that cluster open (Show Pods) is disabled with the
   reason, and once the row's cluster changes or leaves the set, the menu closes and its actions are refused.
 - From the keyboard, once I am choosing (after a Cmd-click, or Choose Several Clusters), Space on the sidebar adds the
-  cluster under the cursor to the choice or takes it out, as a click does, and Enter does not connect. A sixth cluster
-  is refused with a notice, whether the sidebar is open or collapsed. Space on a focused sidebar button (Open
-  Together) presses that button.
+  cluster under the cursor to the choice or takes it out, as a click does, and Enter does not connect. Open Together
+  takes at most five. A 33rd cluster is refused with a notice, whether the sidebar is open or collapsed. Space on a
+  focused sidebar button (Open Together) presses that button.
 - Tests: unit (merging, union columns), ui, e2e (two kind clusters).
 
 ### UP-83 Save and reopen a cluster set
 - **When** I save a selection as a named set, quit, and open the set again.
-- **Then** the same clusters open combined. If one member's context now points to a different server, it is left out
-  and the set marks it changed.
+- **Then** sets of two to five clusters open combined. Larger sets open on Home filtered to the saved members.
+  I can open their dashboard to compare existing feeds without connecting all the members. A member whose
+  context now points to another server is left out and marked changed on the dashboard.
 - Tests: unit (settings, pinning), ui.
 
 - **When** I choose Edit Members on a saved set (the set bar, or its menu in the sidebar), take clusters out or add
   them, and choose Update Set.
-- **Then** the choice starts at the saved members and keeps the limit of two to five. Update Set saves the set under
+- **Then** the choice starts at the saved members and allows two to 32 clusters. Update Set saves the set under
   its name, and if it is open, opens it again on the new members (asking what leaving the view asks). A member that
   stays keeps the server it was saved with; one gone from kubeconfig can still be removed. Cancel writes nothing, and
   an edit of members that changed meanwhile is refused. Editing turns Keep Watching on or off for no cluster.
