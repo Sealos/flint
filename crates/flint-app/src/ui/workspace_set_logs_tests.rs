@@ -168,6 +168,13 @@ async fn home_with_web_on_both(
         ws.show_home_cards_for_test(vec![alpha, beta], cx)
     });
     cx.run_until_parked();
+    // Home draws the workload as one collapsed group; its clusters' rows are drawn once expanded.
+    t.dispatch(
+        cx,
+        "home::ToggleProblemGroup",
+        json!({ "row": "problem-group-WorkloadShort-Deployment-4:demo-web" }),
+    )
+    .unwrap();
     let row = t.workspace.read_with(cx, |ws, cx| {
         let problems = ws.home_problems(cx);
         let ids = problems.row_ids();

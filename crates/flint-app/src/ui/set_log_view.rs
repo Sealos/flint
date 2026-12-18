@@ -29,6 +29,7 @@ use jiff::Timestamp;
 
 use super::dock::{DockItem, TabKey, TabStatus};
 use super::registry::{self, RetrySetLogStreams};
+use super::text_size::at_base;
 
 #[cfg(test)]
 #[path = "set_log_view_tests.rs"]
@@ -292,7 +293,7 @@ impl SetLogView {
             return;
         };
         member.snapshot = Some(snapshot);
-        let follow = self.at_end();
+        let follow = self.at_end(cx);
         self.remerge();
         if follow && !self.lines.is_empty() {
             self.scroll
@@ -302,11 +303,11 @@ impl SetLogView {
     }
 
     /// Whether the newest line is in view, so new lines keep it there.
-    fn at_end(&self) -> bool {
+    fn at_end(&self, cx: &App) -> bool {
         let state = self.scroll.0.borrow();
         let offset = state.base_handle.offset();
         let max = state.base_handle.max_offset();
-        -offset.y >= max.y - px(LINE_HEIGHT)
+        -offset.y >= max.y - at_base(LINE_HEIGHT).to_pixels(cx.theme().font_size)
     }
 
     fn remerge(&mut self) {
@@ -480,7 +481,7 @@ impl SetLogView {
                 Some(
                     h_flex()
                         .id(("set-log-line", ix))
-                        .h(px(LINE_HEIGHT))
+                        .h(at_base(LINE_HEIGHT))
                         .px_2()
                         .gap_2()
                         .whitespace_nowrap()
