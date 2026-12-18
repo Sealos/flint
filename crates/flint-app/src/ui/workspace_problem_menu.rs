@@ -22,11 +22,11 @@
 use std::rc::Rc;
 
 use crate::ui::confirm::{self, DialogText};
-use crate::ui::dashboard::overview::subject_label;
 use crate::ui::registry::SuppressProblem;
 use flint_core::ConnectionState;
 use flint_core::handle::ReadOn;
 use flint_core::keep_watching::KeepWatching;
+use flint_core::problems::{ProblemOwner, ProblemSubject};
 use flint_core::suppressions::{Scope, Suppression, namespace};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
@@ -540,6 +540,25 @@ impl Render for SuppressionForm {
     }
 }
 
+fn suppression_scope(
+    subject: &ProblemSubject,
+    owner: Option<&ProblemOwner>,
+    count: usize,
+    all_in_namespace: bool,
+) -> Scope {
+    let ns = namespace(subject);
+    if let Some(ns) = ns.filter(|_| all_in_namespace) {
+        return Scope::Namespace(ns.to_owned());
+    }
+    match owner {
+        Some(owner) if count > 1 => Scope::Owner {
+            namespace: ns.unwrap_or_default().to_owned(),
+            owner: owner.clone(),
+        },
+        _ => Scope::Object(subject.clone()),
+    }
+}
+
 impl Workspace {
     fn ask_suppress(
         &mut self,
@@ -570,13 +589,16 @@ impl Workspace {
             all: false,
             error: None,
         });
+        let target = if row.owner.is_some() && row.count > 1 {
+            format!("All {} problems for {}", row.count, row.object)
+        } else {
+            row.object.clone()
+        };
         let dialog = DialogText {
             title: "Suppress problem".into(),
             text: format!(
-                "{} on {} · {}. Hidden locally from counts and alerts until expiry.",
-                subject_label(&row.subject),
-                row.shown,
-                row.alert.summary
+                "{target} on {} · {}. Hidden locally from counts and alerts until expiry.",
+                row.shown, row.alert.summary
             ),
             ok: "Suppress".into(),
             cancel: "Cancel".into(),
@@ -611,10 +633,8 @@ impl Workspace {
                     });
                     return false;
                 };
-                let scope = match &draft.namespace {
-                    Some(ns) if draft.all => Scope::Namespace(ns.clone()),
-                    _ => Scope::Object(row.subject.clone()),
-                };
+                let scope =
+                    suppression_scope(&row.subject, row.owner.as_ref(), row.count, draft.all);
                 let rule = Suppression {
                     cluster: row.cluster.clone(),
                     server: server.clone(),

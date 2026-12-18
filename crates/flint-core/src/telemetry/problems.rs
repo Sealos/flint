@@ -680,6 +680,87 @@ mod tests {
     }
 
     #[test]
+    fn suppressing_a_deployment_hides_all_three_crashing_pods_and_retires_their_alert() {
+        use crate::alerts::{AlertConfig, AlertEngine};
+        use crate::problems::{ProblemOwner, WorkloadKind};
+        use crate::suppressions::{Scope, Store, Suppression};
+        use serde_json::{from_value, json};
+
+        let mut stores = all_current();
+        let rs = from_value(json!({
+            "metadata": {
+                "namespace": "ns", "name": "web-rs", "uid": "rs",
+                "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment",
+                    "name": "web", "uid": "deployment", "controller": true}]
+            }
+        }))
+        .unwrap();
+        stores.replica_sets.replace(vec![(rs, ())]);
+        let crashing_pod = |i| {
+            let pod = from_value(json!({
+                "metadata": {
+                    "namespace": "ns", "name": format!("web-{i}"), "uid": format!("pod-{i}"),
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet",
+                        "name": "web-rs", "uid": "rs", "controller": true}]
+                },
+                "spec": {"containers": [{"name": "app"}]},
+                "status": {"phase": "Running", "containerStatuses": [{
+                    "name": "app", "image": "web", "imageID": "web", "ready": false,
+                    "restartCount": 5, "state": {"waiting": {"reason": "CrashLoopBackOff"}}
+                }]}
+            }))
+            .unwrap();
+            untrimmed(pod)
+        };
+        stores.pods.replace((0..3).map(crashing_pod).collect());
+
+        let cluster = Arc::from("one");
+        let mut engine = AlertEngine::new(AlertConfig::default());
+        let before = pass(&stores);
+        assert_eq!(before.counts.known_total(), 3);
+        engine
+            .observe(&cluster, now(), before.alert_snapshot())
+            .unwrap();
+        let open = engine.open(&cluster);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].affected, 3);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path());
+        let rule = Suppression {
+            cluster: "one".into(),
+            server: "server".into(),
+            kind: ProblemKind::CrashLoop,
+            scope: Scope::Owner {
+                namespace: "ns".into(),
+                owner: ProblemOwner::workload(WorkloadKind::Deployment, "web"),
+            },
+            who: "operator".into(),
+            reason: "maintenance".into(),
+            expires_at: now() + jiff::SignedDuration::from_secs(60),
+        };
+        store.add(dir.path(), rule, now()).unwrap();
+        let mut memory = PassMemory {
+            suppressions: store.feed(Some("server")),
+            ..Default::default()
+        };
+        let after = evaluate(
+            &cluster,
+            &stores,
+            &mut memory,
+            MetricsCheck::Waiting,
+            VersionCheck::Waiting,
+            now(),
+            ProblemWaits::default(),
+        );
+        assert!(after.problems.is_empty());
+        assert_eq!(after.counts.known_total(), 0);
+        assert_eq!(after.suppressed, vec![open[0].key.clone()]);
+        engine.suppress(&cluster, &after.suppressed);
+        assert!(engine.open(&cluster).is_empty());
+    }
+
+    #[test]
     fn ten_thousand_pending_pods_are_judged_in_one_bounded_pass() {
         let created = now() - jiff::SignedDuration::from_secs(120);
         let pods = (0..10_000)

@@ -697,6 +697,13 @@ pub(in crate::ui) fn render(
                 flint_core::suppressions::Scope::Object(subject) => {
                     crate::ui::dashboard::overview::subject_label(subject)
                 }
+                flint_core::suppressions::Scope::Owner { namespace, owner } => {
+                    if namespace.is_empty() {
+                        format!("{} {}", owner.kind, owner.name)
+                    } else {
+                        format!("{} {} in {namespace}", owner.kind, owner.name)
+                    }
+                }
                 flint_core::suppressions::Scope::Namespace(ns) => format!("Namespace {ns}"),
             };
             let label = format!(

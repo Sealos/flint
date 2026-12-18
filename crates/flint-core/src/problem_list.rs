@@ -256,7 +256,7 @@ pub fn build_capped<'a>(
     }
 }
 
-fn known_owner(problem: &Problem) -> Option<&ProblemOwner> {
+pub(crate) fn known_owner(problem: &Problem) -> Option<&ProblemOwner> {
     problem.owner.as_ref().filter(|_| problem.owner_known)
 }
 
