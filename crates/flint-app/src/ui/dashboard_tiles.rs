@@ -21,6 +21,7 @@ use super::{
     OpenShortWorkloads, ProblemList, ProblemLists, ProblemTile, SetHistoryRange, WarningRow,
     WarningsPanel, history_note,
 };
+use crate::ui::focus::Reveals;
 use crate::ui::list_usage_bar::BarLevel;
 use crate::ui::registry;
 use flint_core::dashboard::ProblemCategory;
@@ -92,6 +93,8 @@ pub fn problem_tiles(
     lists: &ProblemLists,
     focus: FocusHandle,
     theme: &Theme,
+    reveals: &mut Reveals<'_>,
+    cx: &App,
 ) -> impl IntoElement {
     let mut row = h_flex().flex_wrap().gap_2().w_full();
     let mut by_kind: &[ProblemList] = &[];
@@ -107,23 +110,37 @@ pub fn problem_tiles(
         if let Some(several @ [_, _, ..]) = drill.filter(|_| tile.opens_list()) {
             by_kind = several;
         }
-        row = row.child(problem_tile(tile, drill, focus.clone(), theme));
+        row = row.child(
+            reveals
+                .block(
+                    format!("tile-{}", tile.category as usize),
+                    problem_tile(tile, drill, focus.clone(), theme),
+                    cx,
+                )
+                .flex_1()
+                .min_w(px(TILE_MIN_WIDTH)),
+        );
     }
     section("What's wrong", theme)
         .child(row)
         .when(!by_kind.is_empty(), |el| {
-            el.child(short_kind_buttons(by_kind, focus))
+            el.child(short_kind_buttons(by_kind, focus, reveals, cx))
         })
 }
 
 /// One button per kind, for a tile whose objects no single list can show.
-fn short_kind_buttons(lists: &[ProblemList], focus: FocusHandle) -> impl IntoElement {
+fn short_kind_buttons(
+    lists: &[ProblemList],
+    focus: FocusHandle,
+    reveals: &mut Reveals<'_>,
+    cx: &App,
+) -> impl IntoElement {
     h_flex()
         .flex_wrap()
         .gap_2()
         .children(lists.iter().enumerate().map(|(index, list)| {
             let text = format!("{} {}", list.filter.objects.len(), list.filter.label);
-            Button::new(("dashboard-short-kind", index))
+            let button = Button::new(("dashboard-short-kind", index))
                 .accessibility_label(format!("Open {text}"))
                 .outline()
                 .small()
@@ -131,7 +148,8 @@ fn short_kind_buttons(lists: &[ProblemList], focus: FocusHandle) -> impl IntoEle
                 .on_click(registry::on_click_in(
                     focus.clone(),
                     OpenShortWorkloads { kind: list.kind },
-                ))
+                ));
+            reveals.block(format!("short-{}", list.kind), button, cx)
         }))
 }
 
@@ -175,8 +193,7 @@ fn problem_tile(
         Button::new(tile_id(tile))
             .accessibility_label(tile.description())
             .outline()
-            .flex_1()
-            .min_w(px(TILE_MIN_WIDTH))
+            .w_full()
             .h(px(TILE_HEIGHT))
             .child(body)
             .on_click(registry::on_click_in(
@@ -188,8 +205,7 @@ fn problem_tile(
             .into_any_element()
     } else {
         div()
-            .flex_1()
-            .min_w(px(TILE_MIN_WIDTH))
+            .w_full()
             .min_h(px(TILE_HEIGHT))
             .py_1()
             .px_3()
@@ -207,8 +223,9 @@ pub fn metrics_section(
     panel: &MetricsPanel,
     range: HistoryRange,
     focus: FocusHandle,
-    (section_focus, anchor): (&FocusHandle, ScrollAnchor),
     theme: &Theme,
+    reveals: &mut Reveals<'_>,
+    cx: &App,
 ) -> impl IntoElement {
     let body = match panel {
         MetricsPanel::Waiting => note(
@@ -255,7 +272,7 @@ pub fn metrics_section(
                     .flex_wrap()
                     .gap_2()
                     .children(HistoryRange::ALL.into_iter().map(|choice| {
-                        Button::new(choice.name())
+                        let button = Button::new(choice.name())
                             .accessibility_label(format!(
                                 "Show the last {} of CPU and memory history",
                                 choice.label()
@@ -268,7 +285,8 @@ pub fn metrics_section(
                             .on_click(registry::on_click_in(
                                 focus.clone(),
                                 SetHistoryRange { range: choice },
-                            ))
+                            ));
+                        reveals.block(choice.name(), button, cx)
                     })),
             )
             .when_some(notice.clone(), |el, text| {
@@ -279,15 +297,20 @@ pub fn metrics_section(
                     .flex_wrap()
                     .gap_2()
                     .w_full()
-                    .child(metric_tile("dashboard-cpu", cpu, range, theme))
-                    .child(metric_tile("dashboard-memory", memory, range, theme)),
+                    .child(metric_tile("dashboard-cpu", cpu, range, theme, reveals, cx))
+                    .child(metric_tile(
+                        "dashboard-memory",
+                        memory,
+                        range,
+                        theme,
+                        reveals,
+                        cx,
+                    )),
             )
             .into_any_element(),
     };
     section("CPU and memory history", theme)
         .id("dashboard-history")
-        .track_focus(section_focus)
-        .anchor_scroll(Some(anchor))
         .child(body)
 }
 
@@ -296,6 +319,8 @@ fn metric_tile(
     tile: &MetricTile,
     range: HistoryRange,
     theme: &Theme,
+    reveals: &mut Reveals<'_>,
+    cx: &App,
 ) -> impl IntoElement {
     let color = level_color(tile.level, theme);
     let line = sparkline_color(tile.level, theme);
@@ -361,10 +386,14 @@ fn metric_tile(
                 }),
         )
         .child(
-            div()
-                .h(px(SPARKLINE_HEIGHT))
-                .w_full()
-                .child(sparkline_keyboard(shape, line, chart_label)),
+            reveals.block(
+                id,
+                div()
+                    .h(px(SPARKLINE_HEIGHT))
+                    .w_full()
+                    .child(sparkline_keyboard(shape, line, chart_label)),
+                cx,
+            ),
         )
         .when_some(collection, |el, text| {
             el.child(note("history-note", text, theme.muted_foreground))
@@ -378,6 +407,8 @@ pub fn problems_section(
     links: &DrawnLinks,
     starting: bool,
     theme: &Theme,
+    reveals: &mut Reveals<'_>,
+    cx: &App,
 ) -> impl IntoElement {
     let muted = theme.muted_foreground;
     let body = match panel {
@@ -405,11 +436,13 @@ pub fn problems_section(
                 .when(rows.is_empty(), |el| {
                     el.child(note("dashboard-problems-empty", empty.to_owned(), muted))
                 })
-                .children(
-                    rows.iter()
-                        .enumerate()
-                        .map(|(index, row)| problem_row(index, row, links, theme)),
-                )
+                .children(rows.iter().enumerate().map(|(index, row)| {
+                    reveals.block(
+                        format!("problem-{index}"),
+                        problem_row(index, row, links, theme),
+                        cx,
+                    )
+                }))
                 .when(*total > MAX_PROBLEM_ROWS, |el| {
                     el.child(note(
                         "dashboard-problems-more",
@@ -672,18 +705,24 @@ pub fn inventory_section(
     panel: &InventoryPanel,
     links: &DrawnLinks,
     theme: &Theme,
+    reveals: &mut Reveals<'_>,
+    cx: &App,
 ) -> impl IntoElement {
     let version = format!("Kubernetes {}", panel.version);
     section("What's in the cluster", theme)
         .child(note("dashboard-version", version, theme.foreground))
         .child(
-            h_flex().flex_wrap().gap_2().w_full().children(
-                panel
-                    .counts
-                    .iter()
-                    .enumerate()
-                    .map(|(index, count)| inventory_count(index, count, links, theme)),
-            ),
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .w_full()
+                .children(panel.counts.iter().enumerate().map(|(index, count)| {
+                    reveals.block(
+                        format!("inventory-{index}"),
+                        inventory_count(index, count, links, theme),
+                        cx,
+                    )
+                })),
         )
 }
 
@@ -723,6 +762,8 @@ pub fn warnings_section(
     panel: &WarningsPanel,
     links: &DrawnLinks,
     theme: &Theme,
+    reveals: &mut Reveals<'_>,
+    cx: &App,
 ) -> impl IntoElement {
     let body = match panel {
         WarningsPanel::Unavailable(missing) => note(
@@ -755,7 +796,13 @@ pub fn warnings_section(
                     theme.muted_foreground,
                 ))
             })
-            .children(rows.iter().map(|row| warning_row(row, links, theme)))
+            .children(rows.iter().map(|row| {
+                reveals.block(
+                    format!("warning-{}", row.key),
+                    warning_row(row, links, theme),
+                    cx,
+                )
+            }))
             .when(*total > MAX_WARNING_ROWS, |el| {
                 el.child(note(
                     "dashboard-warnings-more",
