@@ -2308,6 +2308,7 @@ async fn problems_alone_reports_no_problems_for_a_healthy_pod(cx: &mut TestAppCo
     let (window, list) = open(cx, core);
     show_pod_with_problems_on(cx, &list, "healthy");
     cx.wait_for(window, WAIT, |window, _| {
+        eprintln!("DBG {:?}", gpui_kit::base::test_support::texts(window).iter().map(|t| t.text().to_string()).collect::<Vec<_>>());
         gpui_kit::base::test_support::texts(window)
             .iter()
             .any(|text| text.text() == "No problems found in Pods")
