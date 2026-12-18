@@ -281,15 +281,26 @@ pub(in crate::manager) async fn land(manager: &mut ClusterManager, id: &str) {
         task.abort();
     }
     let attempt = slot.attempt;
-    land_attempt(manager, id, attempt).await;
+    let built = built_connection(manager, id).await;
+    land_attempt(manager, id, attempt, built).await;
+}
+
+/// A connection to `id` as an attempt would make it. Contacts no cluster, but runs `id`'s sign-in
+/// command if it has one.
+async fn built_connection(manager: &ClusterManager, id: &str) -> cluster::GatedConnection {
+    let access = CredentialAccess::always();
+    cluster::connect_gated_with_policy(&manager.kubeconfig.merged, id, &access)
+        .await
+        .expect("building a client contacts nothing")
 }
 
 /// Delivers a connected result for `id`'s attempt `attempt`, current or not.
-async fn land_attempt(manager: &mut ClusterManager, id: &str, attempt: u64) {
-    let access = CredentialAccess::always();
-    let connection = cluster::connect_gated_with_policy(&manager.kubeconfig.merged, id, &access)
-        .await
-        .expect("building a client contacts nothing");
+async fn land_attempt(
+    manager: &mut ClusterManager,
+    id: &str,
+    attempt: u64,
+    connection: cluster::GatedConnection,
+) {
     let version = cluster::ServerVersion {
         git_version: "v1.30.0".into(),
         platform: "linux/arm64".into(),
@@ -2170,6 +2181,8 @@ async fn a_failed_kept_feed_cancels_its_members_pending_attempt() {
         sync(&mut manager);
         let kept = land_kept(&mut manager, "dev").await;
         tokio::time::sleep(Duration::from_millis(200)).await;
+        // Made before the count: building it runs the command.
+        let late = built_connection(&manager, "dev").await;
         let runs = plugin.starts().len();
         // Keeps the member's unattended run in the queue.
         let ahead = hold_the_slot(&manager, "third").await;
@@ -2190,7 +2203,7 @@ async fn a_failed_kept_feed_cancels_its_members_pending_attempt() {
         sync(&mut manager);
         drop(ahead);
         if in_flight {
-            land_attempt(&mut manager, "dev", attempt).await;
+            land_attempt(&mut manager, "dev", attempt, late).await;
         }
         for later in 1..=3 {
             let now = Instant::now() + Duration::from_secs(60 * later);
