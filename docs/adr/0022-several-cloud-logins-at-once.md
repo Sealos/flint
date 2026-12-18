@@ -137,7 +137,23 @@ So Flint never runs a prompting run together with any other run that could open 
 
 - **Consent stays per cluster.** Clusters that share a program, an SSO session or a cache do not share consent. A
   Home view may list every cluster that needs a sign-in, but each Sign in is its own click, bound to that cluster's
-  definition and program, and it runs through the slot above. No action signs in several clusters with one click.
+  definition and program, and it runs through the slot above. No action signs in several clusters with one click,
+  with one exception, Home's sign-in queue (#1306), within all of these limits:
+  - The plugin runs are identical in every part: command, arguments, environment (the cluster's own proxy included),
+    identity, and the cluster entry when the plugin is told of it. A cluster whose run differs is not
+    covered, also when it shares the cloud account: the queue asks again before it, and that click covers every cluster
+    left whose run is the same as its own.
+  - Every cluster a click covers is named beside its button, with the command.
+  - Each cluster has its own seal over its whole definition and its program, made when the queue starts.
+  - The click starts the plugin once for each cluster, one at a time, through the slot above. Nothing is saved, and no
+    background sign-in is turned on. One already agreed to that stopped after a failure resumes once the sign-in
+    works, as ADR-0012 says, and the button says so.
+  - Each start is within 60 s of the click. A cluster whose turn comes later is asked about again.
+  - Any change of the definition, server or program of any cluster in the queue, whether it waits, signed in, failed or
+    was passed over, stops the whole queue. The files are read again for all of them right before each start. A change
+    of Flint's proxy setting or of its list of kubeconfig files ends the queue too.
+  - Stop holds from the click: a run still waiting for the slot never starts, and none follows it. A program already
+    running goes on.
 - **One token per cluster is a spike, not a decision.** A watched set member's feed and slot could share one token
   instead of running the plugin twice. This touches the boundary between the feed's read-only connection and the
   slot's write client, so it needs a spike and a safety review before any code (follow-up 4).
@@ -253,7 +269,7 @@ identity fails it.
   then start programs for clusters the person did not name, which breaks ADR-0012's binding of consent to one
   definition. (#1306 lets one click on Home sign in several clusters, within this binding: it names every cluster and
   the one command it runs for them, covers only clusters whose plugin runs are the same in every part, and gives each
-  its own seal and one run in the click's 60 s. A cluster whose run differs waits for its own click, and any change
+  its own seal and one run in the click's 60 s. A cluster whose run differs waits for another click, and any change
   ends the queue.)
 - **Prompt in the background.** ADR-0012 rejected this: it would open a browser or a prompt for a cluster the
   person is not looking at.
