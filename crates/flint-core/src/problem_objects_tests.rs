@@ -84,15 +84,11 @@ fn tally(problems: &[Problem]) -> ProblemObjects {
     tally_at(&mut ProblemSummariser::default(), problems, &[], now())
 }
 
-fn names(objects: Option<impl Iterator<Item = &'static ProblemObject>>) -> Vec<String> {
+fn names<'a>(objects: Option<impl Iterator<Item = &'a ProblemObject>>) -> Vec<String> {
     objects
         .expect("readable")
         .map(|object| object.name.clone())
         .collect()
-}
-
-fn leak(objects: ProblemObjects) -> &'static ProblemObjects {
-    Box::leak(Box::new(objects))
 }
 
 #[test]
@@ -113,7 +109,6 @@ fn a_pod_with_two_crash_looping_containers_counts_once_everywhere() {
             incomplete: false,
         }
     );
-    let objects = leak(objects);
     assert_eq!(
         names(objects.in_category(ProblemCategory::FailingPods)),
         ["twin"]
@@ -136,7 +131,7 @@ fn a_settling_workload_is_left_out_of_the_tile_and_its_list_alike() {
         workload(WorkloadKind::StatefulSet, "ns", "db"),
     ];
     let mut summariser = ProblemSummariser::default();
-    let first = leak(tally_at(&mut summariser, &problems, &[], now()));
+    let first = tally_at(&mut summariser, &problems, &[], now());
     assert_eq!(first.counts().get(ProblemCategory::ShortWorkloads), Some(1));
     assert_eq!(
         names(first.in_category(ProblemCategory::ShortWorkloads)),
@@ -146,12 +141,7 @@ fn a_settling_workload_is_left_out_of_the_tile_and_its_list_alike() {
     assert_eq!(first.settling(), [problems[1].id.clone()]);
     assert_eq!(first.badge().total(), 1);
 
-    let later = leak(tally_at(
-        &mut summariser,
-        &problems,
-        &[],
-        now() + WORKLOAD_HOLD_DOWN,
-    ));
+    let later = tally_at(&mut summariser, &problems, &[], now() + WORKLOAD_HOLD_DOWN);
     assert_eq!(later.counts().get(ProblemCategory::ShortWorkloads), Some(2));
     assert_eq!(
         names(later.in_category(ProblemCategory::ShortWorkloads)),
@@ -201,7 +191,6 @@ fn grouped_external_secrets_are_rows_of_their_kind_but_not_counted() {
     assert_eq!(objects.of_kind(ObjectKind::SecretStores).count(), 1);
     assert_eq!(objects.of_kind(ObjectKind::ExternalSecrets).count(), 2);
     assert_eq!(objects.badge().total(), 1);
-    let objects = leak(objects);
     assert_eq!(
         names(objects.in_category(ProblemCategory::ExternalSecrets)),
         ["vault"]

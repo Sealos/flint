@@ -103,14 +103,15 @@ fn up_33_panes_sections_and_go_back_by_key() -> Result<()> {
     app.wait_for("/focus", Equals("list".into()))?;
 
     // Shift-Tab walks the panes backwards and Tab forwards; the cluster filter is a stop of its
-    // own, right after the sidebar's rows. Esc in the empty filter returns to the rows.
+    // own, right after the sidebar's rows, and the sidebar's buttons come after it. Esc in the
+    // empty filter returns to the rows.
     press(&app, "shift-tab", "/focus", "navigation")?;
-    press(&app, "shift-tab", "/focus", "cluster_filter")?;
+    past_sidebar_buttons(&app, "shift-tab", "cluster_filter")?;
     press(&app, "shift-tab", "/focus", "sidebar")?;
     press(&app, "tab", "/focus", "cluster_filter")?;
     press(&app, "escape", "/focus", "sidebar")?;
     press(&app, "tab", "/focus", "cluster_filter")?;
-    press(&app, "tab", "/focus", "navigation")?;
+    past_sidebar_buttons(&app, "tab", "navigation")?;
 
     // Left closes the section of the kind under the cursor, and Right opens it again.
     arrow_to_kind(&app, "pods")?;
@@ -269,17 +270,42 @@ fn up_30_palette_selection_and_steps_by_key() -> Result<()> {
     Ok(())
 }
 
-/// Presses Tab until focus is `wanted`, at most once round the panes.
+/// Presses Tab until focus is `wanted`, at most once round the panes and the sidebar's buttons.
 fn tab_to(app: &App, wanted: &str) -> Result<()> {
-    for _ in 0..6 {
+    for _ in 0..16 {
         let before = app.state()?["focus"].clone();
         app.press_key("tab")?;
-        let state = app.wait_for("/focus", Test::NotEquals(before))?;
+        // Tab from one sidebar button to the next leaves focus on a sidebar button.
+        let state = if before == SIDEBAR_BUTTON {
+            app.state()?
+        } else {
+            app.wait_for("/focus", Test::NotEquals(before))?
+        };
         if state["focus"] == wanted {
             return Ok(());
         }
     }
     bail!("Tab did not reach {wanted}: {}", app.state()?["focus"])
+}
+
+/// What the state calls focus on one of the sidebar's buttons (Home, Recordings, Settings, ...).
+const SIDEBAR_BUTTON: &str = "sidebar_button";
+
+/// Presses `key` (Tab or Shift-Tab) into the sidebar's buttons, and on through them until focus
+/// is `wanted`, the stop on their other side.
+fn past_sidebar_buttons(app: &App, key: &str, wanted: &str) -> Result<()> {
+    press(app, key, "/focus", SIDEBAR_BUTTON)?;
+    for _ in 0..12 {
+        app.press_key(key)?;
+        let focus = app.state()?["focus"].clone();
+        if focus == wanted {
+            return Ok(());
+        }
+        if focus != SIDEBAR_BUTTON {
+            bail!("{key} left the sidebar's buttons for {focus}, not {wanted}");
+        }
+    }
+    bail!("{key} never got past the sidebar's buttons to {wanted}")
 }
 
 // covers UP-33: Tab reaches the home screen and a cluster set's list and dashboard, and

@@ -521,6 +521,9 @@ pub enum Focus {
     Workspace,
     /// The cluster sidebar.
     Sidebar,
+    /// Anything focusable inside the sidebar other than its rows and cluster filter: its buttons
+    /// (Home, Recordings, a saved set, New Cluster Set, Settings, a pick checkbox).
+    SidebarButton,
     /// The resource navigation.
     Navigation,
     /// The detail pane, outside its YAML editor.
