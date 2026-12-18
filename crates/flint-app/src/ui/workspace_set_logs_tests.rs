@@ -251,6 +251,11 @@ async fn a_changed_cluster_is_listed_and_not_read(cx: &mut TestAppContext) {
         "{:?}",
         tabs[0].1
     );
+    // A tab with a cluster it does not read does not answer for the request: opening it again
+    // tries every cluster again in a new tab.
+    t.dispatch(cx, "home::OpenProblemLogsAcross", json!({ "row": row }))
+        .unwrap();
+    assert_eq!(set_log_tabs(cx, &t).len(), 2);
 }
 
 // A row whose workload has a problem on one cluster only has no merged entry, and a pod's row

@@ -88,3 +88,12 @@ fn kind_names_name_logs_kinds() {
     }
     assert!(kind_of("pods").is_none());
 }
+
+// A member's lines before its first timestamp sort with that timestamp, not ahead of everyone.
+#[test]
+fn leading_lines_without_a_time_take_the_first_time() {
+    let west = buffer("web-1", &[(Some("01"), "w1")]);
+    let east = buffer("web-9", &[(None, "e start"), (Some("03"), "e3")]);
+    let merged = merge(&[(0, &west.view(), 0), (1, &east.view(), 0)], MEMBER_LINES);
+    assert_eq!(texts(&merged), [(0, "w1"), (1, "e start"), (1, "e3")]);
+}

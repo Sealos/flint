@@ -22,15 +22,15 @@ use super::super::dock::{DockTab, TabKey};
 use super::super::registry::{
     ActionError, Bind, Guards, OpenProblemLogsAcross, OpenSetWorkloadLogs, RetrySetLogStreams,
 };
-use super::super::set_log_view::{self, MAX_MEMBERS, MemberLogs, SetLogRequest, SetLogView};
+use super::super::set_log_view::{
+    self, MAX_MEMBERS, MemberLogs, OVER_CAP, SetLogRequest, SetLogView,
+};
 use super::Workspace;
 
 #[cfg(test)]
 #[path = "workspace_set_logs_tests.rs"]
 mod tests;
 
-/// Why a cluster past [`MAX_MEMBERS`] is not read.
-pub(in crate::ui) const OVER_CAP: &str = "one tab reads at most 5 clusters";
 /// Why a row's logs can't be merged across clusters.
 pub(in crate::ui) const NOT_A_WORKLOAD: &str = "only a workload's logs are merged across clusters";
 /// Why a Home row's logs have no other cluster to merge.
@@ -99,11 +99,18 @@ impl Workspace {
                 cx,
             )
             .ok()?;
-        let label = match self.home_shown(cx) {
-            true => format!("Logs on all {} clusters", plan.1.len().min(MAX_MEMBERS)),
-            false => "Logs on every member".to_owned(),
+        let bound = self.bind_plan(&plan, cx);
+        let readable = bound
+            .as_ref()
+            .map_or(0, |bound| bound.iter().filter(|(_, b)| b.is_ok()).count());
+        let total = plan.1.len();
+        let label = match (self.home_shown(cx), readable == total) {
+            (true, true) => format!("Logs on all {total} clusters"),
+            (true, false) => format!("Logs on {readable} of {total} clusters"),
+            (false, true) => "Logs on every member".to_owned(),
+            (false, false) => format!("Logs on {readable} of {total} members"),
         };
-        Some((label, self.bind_plan(&plan, cx).map(drop)))
+        Some((label, bound.map(drop)))
     }
 
     /// What `a`'s row's merged logs read: its workload, and the clusters to read it on.
@@ -202,7 +209,7 @@ impl Workspace {
     }
 
     /// Each cluster of `plan` with the member and read its session is bound to, or why it can't
-    /// be read now; past [`MAX_MEMBERS`], why it is not read. Refused when none can be.
+    /// be read now; past [`MAX_MEMBERS`] read, why it is not read. Refused when none can be.
     #[allow(clippy::type_complexity)]
     fn bind_plan(
         &self,
@@ -224,13 +231,15 @@ impl Workspace {
         let bound: Vec<_> = plan
             .1
             .iter()
-            .enumerate()
-            .map(|(ix, (cluster, read))| {
-                let binding = match ix < MAX_MEMBERS {
+            .scan(0, |reading, (cluster, read)| {
+                // The cap counts clusters that are read: one that can't be leaves its place to
+                // the next, in the plan's order (worst first on Home, the row's own first).
+                let binding = match *reading < MAX_MEMBERS {
                     true => self.bound_log_read(cluster, read.as_ref(), cx),
                     false => Err(OVER_CAP.to_owned()),
                 };
-                (cluster.clone(), binding)
+                *reading += usize::from(binding.is_ok());
+                Some((cluster.clone(), binding))
             })
             .collect();
         if bound.iter().any(|(_, b)| b.is_ok()) {
@@ -276,10 +285,13 @@ impl Workspace {
             hasher.finish().max(1)
         };
         let names = self.cluster_names(cx);
+        // By name, so the same workload on the same clusters is one tab whichever row opened it.
+        let mut clusters: Vec<_> = bound.iter().map(|(cluster, _)| cluster.clone()).collect();
+        clusters.sort();
         let request = SetLogRequest {
-            origin: bound[0].0.clone(),
+            origin: clusters[0].clone(),
             subject: subject.clone(),
-            clusters: bound.iter().map(|(cluster, _)| cluster.clone()).collect(),
+            clusters,
         };
         // Each member's core, bound to it: the sessions open only if a new tab is made.
         let members: Vec<_> = bound

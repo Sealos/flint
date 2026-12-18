@@ -138,6 +138,11 @@ pub trait DockItem {
     }
     /// Focused when the tab is shown.
     fn tab_focus(&self) -> FocusHandle;
+    /// Whether the tab still answers for its key beyond its status: a merged log tab whose
+    /// cluster ended or was not read does not, so opening it again tries that cluster again.
+    fn answers_again(&self) -> bool {
+        true
+    }
     /// Whether Reconnect Logs or Restart Shell can start its session again: once it ended or
     /// failed.
     fn can_restart(&self) -> bool {
@@ -463,18 +468,18 @@ impl Dock {
     /// The sessions closing the dock would end: its shells and following log tabs still at
     /// work, shown or not ([`dock_model::ends_a_session`]).
     pub fn live_sessions(&self, cx: &App) -> LiveSessions {
-        self.live_sessions_where(|_| true, false, cx)
+        self.live_sessions_where(None, false, cx)
     }
 
     /// [`Self::live_sessions`] of the tabs on `context`.
     pub fn live_sessions_on(&self, context: &str, cx: &App) -> LiveSessions {
-        self.live_sessions_where(|tab| tab.cluster.context == context, false, cx)
+        self.live_sessions_where(Some(context), false, cx)
     }
 
     /// [`Self::live_sessions_on`] and the Previous Logs still loading from `context`: all that
     /// a disconnect would cut off, which is what the sidebar's badge counts.
     pub fn open_sessions_on(&self, context: &str, cx: &App) -> LiveSessions {
-        self.live_sessions_where(|tab| tab.cluster.context == context, true, cx)
+        self.live_sessions_where(Some(context), true, cx)
     }
 
     /// How many port forwards on `context` have not ended.
@@ -513,12 +518,20 @@ impl Dock {
     /// its own, so closing a window over it asks nothing, but a disconnect cuts it off.
     fn live_sessions_where(
         &self,
-        of: impl Fn(&Tab) -> bool,
+        context: Option<&str>,
         loading_previous: bool,
         cx: &App,
     ) -> LiveSessions {
         let mut live = LiveSessions::default();
-        for t in self.tabs.iter().filter(|t| of(t)) {
+        for t in &self.tabs {
+            // A merged log tab runs a session on each of its clusters, not only its own.
+            if let (DockTab::SetLogs(view), Some(context)) = (&t.tab, context) {
+                live.logs += usize::from(view.read(cx).live_on(context));
+                continue;
+            }
+            if context.is_some_and(|context| t.cluster.context != context) {
+                continue;
+            }
             let item = t.tab.item(cx);
             let (reads_to_end, count) = match item.tab_key() {
                 TabKey::Shell(_) => (false, &mut live.shells),
@@ -544,7 +557,9 @@ impl Dock {
                 }
                 let item = t.tab.item(cx);
                 let reads_to_end = matches!(key, TabKey::Logs(request) if request.previous);
-                item.tab_key() == *key && dock_model::reopens(item.tab_status(), reads_to_end)
+                item.tab_key() == *key
+                    && dock_model::reopens(item.tab_status(), reads_to_end)
+                    && item.answers_again()
             })
             .map(|t| t.id)
     }

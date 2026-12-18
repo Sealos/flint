@@ -19,7 +19,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use flint_core::logs::{LineSource, LogLines, LogSnapshot, LogState};
+use flint_core::logs::{LineSource, LogLines, LogOrder, LogSnapshot, LogState};
 use flint_core::{ClusterId, LogSession, LogSubject};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -36,6 +36,8 @@ mod tests;
 
 /// Most clusters one tab reads: a cluster set's own cap.
 pub const MAX_MEMBERS: usize = 5;
+/// Why a cluster past [`MAX_MEMBERS`] is not read.
+pub const OVER_CAP: &str = "one tab reads at most 5 clusters";
 /// The newest lines each container starts with on each member.
 pub const TAIL_LINES: i64 = 500;
 /// The newest lines of each member the tab keeps.
@@ -136,10 +138,15 @@ pub struct SetLine {
 pub fn merge(members: &[(usize, &LogLines, u64)], keep: usize) -> Vec<SetLine> {
     let mut merged = Vec::new();
     for &(member, lines, cutoff) in members {
-        let mut kept: Vec<_> = lines.iter().filter(|(id, _)| *id >= cutoff).collect();
+        // The member's own merged order: by time, a line without a timestamp kept after the
+        // line before it in its own stream. Its newest `keep` lines by that order.
+        let ordered = lines.ordered(LogOrder::Merged);
+        let mut kept: Vec<_> = ordered.iter().filter(|(id, _)| *id >= cutoff).collect();
         let skip = kept.len().saturating_sub(keep);
         kept.drain(..skip);
-        let mut last = None;
+        // Lines before the member's first timestamp take that timestamp, so they do not all
+        // sort ahead of every other member's lines.
+        let mut last = kept.iter().find_map(|(_, line)| line.timestamp);
         for (_, line) in kept {
             last = line.timestamp.or(last);
             merged.push(SetLine {
@@ -155,13 +162,16 @@ pub fn merge(members: &[(usize, &LogLines, u64)], keep: usize) -> Vec<SetLine> {
     merged
 }
 
+/// Whether a pod stream ended on an error and is not already waiting to be read again: what
+/// Retry failed streams starts again.
+fn failed_stream(stream: &flint_core::StreamStatus) -> bool {
+    matches!(&stream.state, LogState::Ended { error: Some(_), .. }) && !stream.queued
+}
+
 /// What a member's session says of itself, in a few words.
 pub fn member_status(snapshot: &LogSnapshot) -> String {
     let failed = snapshot.pods.as_ref().map_or(0, |pods| {
-        pods.streams
-            .iter()
-            .filter(|s| matches!(&s.state, LogState::Ended { error: Some(_), .. }) && !s.queued)
-            .count()
+        pods.streams.iter().filter(|s| failed_stream(s)).count()
     });
     let base = match &snapshot.state {
         LogState::Connecting => "connecting".to_owned(),
@@ -222,13 +232,19 @@ pub struct SetLogView {
 impl SetLogView {
     pub fn new(request: SetLogRequest, members: Vec<MemberLogs>, cx: &mut Context<Self>) -> Self {
         let mut pumps = Vec::new();
+        let mut reading = 0;
         let members = members
             .into_iter()
-            .take(MAX_MEMBERS)
             .enumerate()
             .map(|(ix, member)| {
+                // Every cluster asked for is listed; past the cap, a session is dropped, which
+                // ends it, and the cluster says why it is not read.
                 let (session, refused) = match member.source {
-                    Ok(session) => (Some(session), None),
+                    Ok(_) if reading >= MAX_MEMBERS => (None, Some(OVER_CAP.to_owned())),
+                    Ok(session) => {
+                        reading += 1;
+                        (Some(session), None)
+                    }
                     Err(why) => (None, Some(why)),
                 };
                 let snapshot = session.as_ref().map(LogSession::peek);
@@ -329,7 +345,7 @@ impl SetLogView {
                 continue;
             };
             for stream in &pods.streams {
-                if matches!(&stream.state, LogState::Ended { error: Some(_), .. }) {
+                if failed_stream(stream) {
                     session.retry_stream(
                         stream.source.pod(),
                         &stream.uid,
@@ -341,16 +357,30 @@ impl SetLogView {
         cx.notify();
     }
 
+    /// Whether this tab still answers for its request, so opening it again shows it: every
+    /// cluster asked for is read and none has ended. Otherwise opening it again makes a new tab,
+    /// which tries each cluster again.
+    pub fn answers_again(&self) -> bool {
+        self.members.iter().all(|m| {
+            m.session.is_some() && m.snapshot.as_ref().is_none_or(|s| !s.state.has_ended())
+        })
+    }
+
+    /// Whether this tab has a session at work on `cluster`: what a disconnect of it would end.
+    pub fn live_on(&self, cluster: &str) -> bool {
+        self.members.iter().any(|m| {
+            m.cluster == cluster
+                && m.session.is_some()
+                && m.snapshot.as_ref().is_none_or(|s| !s.state.has_ended())
+        })
+    }
+
     fn has_failed_streams(&self) -> bool {
         self.members.iter().any(|m| {
             m.snapshot
                 .as_ref()
                 .and_then(|s| s.pods.as_ref())
-                .is_some_and(|pods| {
-                    pods.streams
-                        .iter()
-                        .any(|s| matches!(&s.state, LogState::Ended { error: Some(_), .. }))
-                })
+                .is_some_and(|pods| pods.streams.iter().any(failed_stream))
         })
     }
 
@@ -488,12 +518,12 @@ impl DockItem for SetLogView {
             },
             LogSubject::Pod(target) => target.pod.clone(),
         };
-        format!(
-            "{} on {} clusters",
-            flint_core::display::single_line(&name),
-            self.members.len()
-        )
-        .into()
+        let reading = self.members.iter().filter(|m| m.session.is_some()).count();
+        let of = match reading == self.members.len() {
+            true => format!("{reading} clusters"),
+            false => format!("{reading} of {} clusters", self.members.len()),
+        };
+        format!("{} on {of}", flint_core::display::single_line(&name)).into()
     }
 
     fn tab_tooltip(&self) -> SharedString {
@@ -508,6 +538,10 @@ impl DockItem for SetLogView {
 
     fn tab_status(&self) -> TabStatus {
         combined_status(&self.members)
+    }
+
+    fn answers_again(&self) -> bool {
+        SetLogView::answers_again(self)
     }
 
     fn tab_status_text(&self) -> String {
