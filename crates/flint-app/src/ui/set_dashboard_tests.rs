@@ -62,6 +62,7 @@ fn card_with(cluster: &str, state: CardState, failing: Option<u32>, feed: &str) 
         cpu: None,
         memory: None,
         metrics_notice: None,
+        version: None,
         short_kinds: vec!["deployments"],
         feed: counting.then(|| FeedId::for_test(feed)),
         problems: counting.then(|| Arc::from([])),
@@ -710,6 +711,58 @@ fn card_sparkline_uses_one_hour_window_span_label_and_threshold() {
 }
 
 // View tests.
+
+#[gpui_kit::test]
+fn versions_follow_the_members_with_readable_feeds(cx: &mut TestAppContext) {
+    use flint_core::telemetry::VersionCheck;
+
+    let member = |name, version: &str| {
+        let mut read = member_with_metrics(name, MetricsCheck::default(), None);
+        Arc::make_mut(&mut read.telemetry.as_mut().unwrap().snapshot).version =
+            VersionCheck::Known(version.into());
+        read
+    };
+    let mut waiting = member_with_metrics("east", MetricsCheck::default(), None);
+    waiting.telemetry = None;
+    let model = build(
+        vec![
+            member("west", "v1.35.1"),
+            member("north", "v1.37.0"),
+            waiting,
+        ],
+        Timestamp::now(),
+    );
+    cx.update(gpui_kit::init);
+    let (window, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| {
+                    let mut view = SetDashboardView::new(cx);
+                    view.set_model(model, cx);
+                    view
+                })
+            })
+        })
+        .unwrap();
+    let check = |cx: &mut TestAppContext, expected: &str| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.try_find("kubernetes-versions").unwrap().label(),
+                Some(expected)
+            );
+        })
+        .unwrap();
+    };
+    check(
+        cx,
+        "Kubernetes 1.37 (1), 1.35 (1) · Behind 1.37: west · 1 not read yet",
+    );
+    view.update(cx, |view, cx| {
+        view.take_down(vec![("north".into(), CardState::Waiting)], cx);
+    });
+    check(cx, "Kubernetes 1.35 (1) · 2 not read yet");
+}
 
 #[gpui_kit::test]
 async fn draws_metrics_and_an_unavailable_reason_on_their_own_cards(cx: &mut TestAppContext) {

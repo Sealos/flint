@@ -642,6 +642,7 @@ impl Workspace {
             )
             .expandable(self.home.problems_expanded)
         };
+        let versions = home::versions(&watched);
         let coverage = home::FleetCoverage::of(&watched);
         let problems = problems.with_home_coverage(coverage.clone());
         let fleet = super::super::fleet_view::home::offers(self, problems.workload_groups(), cx);
@@ -730,6 +731,7 @@ impl Workspace {
             healthy_expanded: self.home.healthy_expanded,
             filter,
             total_watched,
+            versions,
             coverage,
             watched,
             sets,
@@ -933,7 +935,7 @@ impl Workspace {
                     card: watched.card.map(|card| card.card.description()),
                     updated: watched.card.and_then(HomeCard::updated),
                     stale: watched.card.is_some_and(HomeCard::stale),
-                    version: watched.card.and_then(|card| card.version.clone()),
+                    version: watched.card.and_then(|card| card.card.version.clone()),
                     // A click waiting for the sign-in slot shows its Cancel instead.
                     sign_in: watched.waiting_for.is_none()
                         && matches!(watched.sign_in, Some(Ok(_))),

@@ -11,7 +11,7 @@ use std::rc::Rc;
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::problems::ProblemSeverity;
 use flint_core::settings::{ClusterTag, HomeLayout};
-use flint_core::telemetry::{Availability, VersionCheck};
+use flint_core::telemetry::Availability;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
@@ -311,7 +311,6 @@ pub(super) struct HomeCard {
     pub card: ClusterCard,
     pub lists: super::dashboard::ProblemLists,
     pub status: KeepWatching,
-    pub version: Option<String>,
     /// Nodes and pods its feed counted.
     pub inventory: Option<(usize, usize)>,
     pub latest_alert: Option<String>,
@@ -362,7 +361,7 @@ impl HomeCard {
                 if pods == 1 { "pod" } else { "pods" }
             ));
         }
-        if let Some(version) = &self.version {
+        if let Some(version) = &self.card.version {
             facts.push(format!("Kubernetes {version}"));
         }
         (!facts.is_empty()).then(|| facts.join(" · "))
@@ -379,10 +378,6 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
                 .telemetry
                 .as_ref()
                 .filter(|_| home.read.blocked.is_none());
-            let version = telemetry.and_then(|t| match &t.snapshot.version {
-                VersionCheck::Known(version) => Some(version.clone()),
-                VersionCheck::Waiting | VersionCheck::Unknown => None,
-            });
             let inventory = telemetry.and_then(|t| {
                 let inventory = &t.snapshot.inventory;
                 Some((inventory.nodes?, inventory.pods?))
@@ -404,7 +399,6 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
                 card,
                 lists,
                 status: home.status,
-                version: version.filter(|_| live),
                 inventory: inventory.filter(|_| live),
                 latest_alert: home.latest_alert,
                 age,
@@ -844,6 +838,7 @@ pub(super) struct HomeView<'a> {
     pub watched: Vec<WatchedCard<'a>>,
     /// Total watched clusters before filtering.
     pub total_watched: usize,
+    pub versions: Option<String>,
     pub coverage: FleetCoverage,
     /// The saved cluster sets, worst first.
     pub sets: Vec<HomeSet>,
@@ -865,6 +860,16 @@ pub(super) struct HomeView<'a> {
     pub filter: HomeFilter,
     /// Why the last Sign in was refused.
     pub error: Option<String>,
+}
+
+/// Like coverage, the summary includes every watched cluster before filtering.
+pub(super) fn versions(watched: &[WatchedCard<'_>]) -> Option<String> {
+    super::version_skew::summary(watched.iter().map(|item| {
+        (
+            item.shown.as_str(),
+            item.card.and_then(|home| home.card.version.as_deref()),
+        )
+    }))
 }
 
 fn section_title(text: &'static str, theme: &Theme) -> impl IntoElement {
@@ -1658,7 +1663,10 @@ pub(super) fn render(
                         health(&view.coverage, &view.problems),
                         theme,
                     ))
-                    .child(links.render_line("home-coverage", view.coverage.segments(), theme)),
+                    .child(links.render_line("home-coverage", view.coverage.segments(), theme))
+                    .when_some(view.versions.clone(), |el, line| {
+                        el.child(super::version_skew::render(line, theme))
+                    }),
             )
         })
         .when_some(view.error.clone(), |el, error| {
@@ -2330,7 +2338,7 @@ mod tests {
         assert_eq!(clusters, ["prod", "eks"], "in the order given");
         // No feed yet: waiting, with no values.
         assert_eq!(cards[0].card.state, CardState::Waiting);
-        assert_eq!(cards[0].version, None);
+        assert_eq!(cards[0].card.version, None);
         assert_eq!(cards[0].latest_alert.as_deref(), Some("Pod web failed"));
         assert!(matches!(cards[1].card.state, CardState::Blocked(_)));
         assert!(cards[1].card.feed.is_none());
@@ -2479,7 +2487,7 @@ mod tests {
         .remove(0);
         assert_eq!(card.facts(), None);
         card.inventory = Some((1, 12));
-        card.version = Some("v1.31.0".to_owned());
+        card.card.version = Some("v1.31.0".to_owned());
         assert_eq!(
             card.facts().as_deref(),
             Some("1 node, 12 pods · Kubernetes v1.31.0")
@@ -2603,6 +2611,7 @@ mod tests {
                 let total_watched = watched.len();
                 super::render(
                     &HomeView {
+                        versions: super::versions(&watched),
                         coverage: FleetCoverage::of(&watched),
                         watched,
                         total_watched,
@@ -2767,7 +2776,7 @@ mod tests {
         use gpui_kit::*;
         use std::rc::Rc;
 
-        struct TestHome(Vec<HomeCard>);
+        struct TestHome(Vec<HomeCard>, HomeLayout);
 
         impl Render for TestHome {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2794,6 +2803,7 @@ mod tests {
                 let total_watched = watched.len();
                 super::render(
                     &HomeView {
+                        versions: super::versions(&watched),
                         coverage: FleetCoverage::of(&watched),
                         watched,
                         total_watched,
@@ -2803,7 +2813,7 @@ mod tests {
                         problems: Default::default(),
                         fleet: vec![],
                         worst_first: false,
-                        layout: HomeLayout::Cards,
+                        layout: self.1,
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
@@ -2833,11 +2843,11 @@ mod tests {
             spec("north", KeepWatching::Watching, CardState::Live, None),
         ]);
         cards[2].inventory = Some((2, 10));
-        let (window, _home) = cx.update(|cx| {
+        let (window, home) = cx.update(|cx| {
             gpui_kit::init(cx);
             registry::init(cx);
             gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| TestHome(cards))
+                cx.new(|_| TestHome(cards, HomeLayout::Cards))
             })
             .unwrap()
         });
@@ -2893,6 +2903,24 @@ mod tests {
             })
             .unwrap();
         }
+        // The same fleet line stays above the grid and the compact table.
+        for layout in [HomeLayout::Cards, HomeLayout::Compact] {
+            home.update(cx, |home, cx| {
+                home.1 = layout;
+                home.0[0].card.state = CardState::Live;
+                home.0[0].card.version = Some("v1.35.1".into());
+                home.0[2].card.version = Some("v1.37.2".into());
+                cx.notify();
+            });
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(
+                    window.try_find("kubernetes-versions").unwrap().label(),
+                    Some("Kubernetes 1.37 (1), 1.35 (1) · Behind 1.37: west · 1 not read yet")
+                );
+            })
+            .unwrap();
+        }
     }
 
     // #1295: "Problems across clusters" sits directly below the coverage line and above cluster
@@ -2937,6 +2965,7 @@ mod tests {
                 let total_watched = watched.len();
                 super::render(
                     &HomeView {
+                        versions: super::versions(&watched),
                         coverage: FleetCoverage::of(&watched),
                         watched,
                         total_watched,
@@ -3097,6 +3126,7 @@ mod tests {
                 let total_watched = watched.len();
                 super::render(
                     &HomeView {
+                        versions: super::versions(&watched),
                         coverage: FleetCoverage::of(&watched),
                         watched,
                         total_watched,
