@@ -202,13 +202,14 @@ fn tracking<'a>(id: &'a str, object: &Identity<'_>) -> Tracking<'a> {
 /// tracking id naming this object or its instance label, then Flux's Kustomization, then its
 /// HelmRelease. Any other readable or unreadable tracking id still counts as Argo CD, so a change
 /// is warned about when in doubt; a masked one says nothing. Without any of those, the plain Helm
-/// release its annotations name.
-pub fn managed_by<'a>(
+/// release named by its annotations, looked up in those alone with `annotation`.
+pub fn managed_by<'a, 'b>(
     object: &Identity<'_>,
     read: impl Fn(&str) -> Option<&'a str>,
+    annotation: impl Fn(&str) -> Option<&'b str>,
 ) -> Option<ManagedBy> {
     let tracked = read(ARGO_TRACKING_ID).map(|id| tracking(id, object));
-    manager_from(tracked, &read).or_else(|| helm_release(&read).map(ManagedBy::from))
+    manager_from(tracked, &read).or_else(|| helm_release(annotation).map(ManagedBy::from))
 }
 
 /// [`managed_by`] for an object as the API server returned it. Nothing has masked such an object,
@@ -297,9 +298,11 @@ fn manager_from<'a>(
 /// masked annotation counts as absent.
 pub fn managed_by_object(object: &Value) -> Option<ManagedBy> {
     let metadata = object.get("metadata")?;
-    managed_by(&Identity::of(object), |key| {
-        label_or_annotation(metadata, key)
-    })
+    managed_by(
+        &Identity::of(object),
+        |key| label_or_annotation(metadata, key),
+        |key| metadata.get("annotations")?.get(key)?.as_str(),
+    )
 }
 
 /// Where a list row keeps its manager's text, among its labels. A colon is not valid in a label
@@ -307,8 +310,9 @@ pub fn managed_by_object(object: &Value) -> Option<ManagedBy> {
 pub const ROW_MANAGER_KEY: &str = "flint:managed-by";
 
 /// [`managed_by`] for a Secret as the API server returned it, for showing. A tracking id naming
-/// this exact Secret shows the tool only; no text from an annotation is output. Other markers
-/// count from its labels, and a name the credential redactor would touch is left out.
+/// this exact Secret shows the tool only; no text from that annotation is output. Other markers
+/// count from its labels. The only annotation text shown is a Helm release's plain names, from
+/// annotations a Secret keeps visible. A name the credential redactor would touch is left out.
 pub fn managed_by_secret(object: &Value) -> Option<ManagedBy> {
     let metadata = object.get("metadata")?;
     // The operator copies its ExternalSecret's labels, Flux's among them, onto the Secret, so
@@ -840,6 +844,15 @@ mod tests {
         );
         let labelled = object(json!({"app.kubernetes.io/managed-by": "Helm"}), json!({}));
         assert_eq!(shown(&labelled), None);
+        // As labels, they are not Helm's, so the line and its link never disagree.
+        let as_labels = object(json!({HELM_NAME: "web", HELM_NAMESPACE: "shop"}), json!({}));
+        assert_eq!(shown(&as_labels), None);
+        assert_eq!(helm_release_of(&as_labels), None);
+        let mixed = object(
+            json!({HELM_NAME: "other"}),
+            json!({HELM_NAME: "web", HELM_NAMESPACE: "shop"}),
+        );
+        assert_eq!(shown(&mixed).as_deref(), Some("Helm release: shop/web"));
     }
 
     // covers UP-164: both annotations must be plain names, so nothing odd is shown or linked.

@@ -126,11 +126,22 @@ fn a_row_names_its_helm_release() {
             json!({"app.kubernetes.io/managed-by": "Helm"}),
             json!({}),
         ),
+        wire_row(
+            "as-labels",
+            json!({"meta.helm.sh/release-name": "web",
+                   "meta.helm.sh/release-namespace": "shop"}),
+            json!({}),
+        ),
     ]);
     let managers: Vec<_> = rows.iter().map(|r| r.managed_by()).collect();
     assert_eq!(
         managers,
-        [Some("Helm release: shop/web"), Some("Argo CD: shop"), None]
+        [
+            Some("Helm release: shop/web"),
+            Some("Argo CD: shop"),
+            None,
+            None
+        ]
     );
     assert_eq!(filtered("pods", rows, "helm release"), ["web"]);
 }

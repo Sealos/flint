@@ -291,28 +291,31 @@ pub fn overview(object: &Value, is_secret: bool) -> Overview {
     if is_secret {
         mask_secret_annotations(&mut annotations);
     }
+    let annotation = |key: &str| {
+        annotations
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
     let managed_by = if is_secret {
         gitops::managed_by_secret(object)
     } else {
-        gitops::managed_by(&gitops::Identity::of(object), |key| {
-            labels
-                .iter()
-                .chain(&annotations)
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.as_str())
-        })
+        gitops::managed_by(
+            &gitops::Identity::of(object),
+            |key| {
+                labels
+                    .iter()
+                    .chain(&annotations)
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.as_str())
+            },
+            annotation,
+        )
     };
     let helm_release = managed_by
         .as_ref()
         .is_some_and(|m| matches!(m.manager, Manager::Helm | Manager::FluxHelmRelease))
-        .then(|| {
-            gitops::helm_release(|key| {
-                annotations
-                    .iter()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, v)| v.as_str())
-            })
-        })
+        .then(|| gitops::helm_release(annotation))
         .flatten();
     Overview {
         name: str_at(meta, &["name"]).unwrap_or_default().to_owned(),
