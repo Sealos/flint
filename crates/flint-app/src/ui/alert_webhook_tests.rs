@@ -346,4 +346,15 @@ async fn a_removal_that_cannot_be_saved_still_withdraws_consent(cx: &mut TestApp
         assert!(alert_webhook::send_test(0, cx).is_err());
     });
     assert!(received.recv_timeout(Duration::from_millis(500)).is_err());
+    // Added again, with consent given again, it is sent to.
+    cx.update(|cx| alert_webhook::add(consented(&url), cx))
+        .await
+        .unwrap();
+    assert_eq!(
+        store::load(dir.path()).unwrap().len(),
+        1,
+        "replaced, not doubled"
+    );
+    cx.update(|cx| alert_webhook::forward(&[event()], Timestamp::now(), cx));
+    received.recv_timeout(Duration::from_secs(5)).unwrap();
 }

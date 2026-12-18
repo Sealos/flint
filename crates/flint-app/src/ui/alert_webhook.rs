@@ -167,9 +167,17 @@ pub fn add(destination: Destination, cx: &mut App) -> Task<Result<(), String>> {
         return Task::ready(Err("Consent is needed for this URL.".into()));
     }
     let url = destination.url.clone();
+    // Withdrawn here but still in a file that could not be written then: consent is given again,
+    // so the entry there is replaced.
+    let replaces = cx
+        .try_global::<AlertWebhooks>()
+        .is_some_and(|hooks| hooks.withdrawn.contains(&url));
     change(
         cx,
         move |list| {
+            if replaces {
+                list.retain(|d| d.url != destination.url);
+            }
             if list.iter().any(|d| d.url == destination.url) {
                 return Err("This URL is already added.".into());
             }
