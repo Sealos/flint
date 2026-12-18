@@ -608,16 +608,18 @@ impl ClustersModel {
         cluster: &ClusterSummary,
         coverage: &Coverage,
     ) -> Option<ProblemBadge> {
-        self.problem_counts(cluster, coverage)
+        self.problem_counts(cluster, coverage, false)
             .and_then(ProblemBadge::from_counts)
     }
 
     /// `cluster`'s problem counts, zero counts and their incomplete flag included. `None`
-    /// while nothing reads it, or its feed has not checked it.
+    /// while nothing reads it, or its feed has not checked it. `current_only`: also `None` for
+    /// values an earlier feed read, carried over until the feed serving it now reads it.
     pub(super) fn problem_counts(
         &self,
         cluster: &ClusterSummary,
         coverage: &Coverage,
+        current_only: bool,
     ) -> Option<flint_core::problem_objects::SeverityCounts> {
         if !coverage.watching() {
             return None;
@@ -626,7 +628,9 @@ impl ClustersModel {
             .core
             .cluster_status(&cluster.info.name)
             .filter(|status| status.generation == cluster.generation)?;
-        let feed = status.telemetry?;
+        let feed = status
+            .telemetry
+            .filter(|feed| !(current_only && feed.carried))?;
         let mut cache = self.problem_counts.borrow_mut();
         if let Some((seen, counts)) = cache.get(&cluster.info.name)
             && Arc::ptr_eq(seen, &feed.snapshot)

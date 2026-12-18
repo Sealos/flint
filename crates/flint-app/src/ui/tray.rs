@@ -41,7 +41,7 @@ fn rebuild_sign_in_rows(previous: &[String], next: &State) -> bool {
 
 /// The item for `watching` kept watches, of which `checked` gave counts. Raw counts, so a zero
 /// count still carries its incomplete flag. A kept watch with no counts (paused, unreachable or
-/// not read yet) is not checked, so the total is a lower bound.
+/// not read yet, carried values included) is not checked, so the total is a lower bound.
 fn state(
     watching: usize,
     checked: impl Iterator<Item = SeverityCounts>,
@@ -110,7 +110,8 @@ fn snapshot(model: &ClustersModel) -> Option<State> {
         if view.status != KeepWatching::Watching {
             return None;
         }
-        model.problem_counts(cluster, &model.coverage(cluster))
+        // Carried values are an earlier feed's: not checked by the one serving it now.
+        model.problem_counts(cluster, &model.coverage(cluster), true)
     });
     let names = std::cell::LazyCell::new(|| model.names());
     let pending: Vec<_> = views
