@@ -4,7 +4,7 @@
 //!
 //! Read-only display: each entry links to its alert ([`OpenAlert`]), to its recording when one
 //! exists ([`OpenRecording`]), and acknowledges through the existing inbox acknowledge
-//! ([`AcknowledgeAlert`] / [`AcknowledgeAllAlerts`]). Hidden when there is nothing new.
+//! ([`AcknowledgeAlert`] / [`AcknowledgeAlerts`]). Hidden when there is nothing new.
 
 use flint_core::alerts::{AlertEvent, AlertSubject};
 use flint_core::problems::ProblemSeverity;
@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 
-use super::alert_center::{AcknowledgeAlert, AcknowledgeAllAlerts, OpenAlert, RecentAlert};
+use super::alert_center::{AcknowledgeAlert, AcknowledgeAlerts, OpenAlert, RecentAlert};
 use super::registry::{self, OpenRecording};
 use crate::notifications::clean;
 
@@ -64,9 +64,21 @@ impl IncidentKind {
             | AlertEvent::ClusterAvailable { .. } => Self::Resolved,
         }
     }
+}
 
-    fn is_new(self) -> bool {
-        self != Self::Resolved
+/// Returns `(new, resolved)` incident counts represented by `event`.
+fn event_counts(event: &AlertEvent) -> (usize, usize) {
+    match event {
+        AlertEvent::Raised(_) | AlertEvent::ClusterUnavailable { .. } => (1, 0),
+        AlertEvent::Resolved(_) | AlertEvent::ClusterAvailable { .. } => (0, 1),
+        AlertEvent::Summary(s) => (
+            s.new.saturating_add(s.untracked) as usize,
+            s.resolved as usize,
+        ),
+        AlertEvent::FleetSummary(s) => (
+            s.new.saturating_add(s.untracked) as usize,
+            s.resolved as usize,
+        ),
     }
 }
 
@@ -123,6 +135,15 @@ impl SinceLastLooked {
             None => format!("Since you last looked: {counts}"),
         }
     }
+
+    /// Tags of every incident covered by this strip (across all clusters, including entries past
+    /// [`MAX_PER_CLUSTER_SHOWN`]).
+    pub(super) fn tags(&self) -> Vec<String> {
+        self.clusters
+            .iter()
+            .flat_map(|cluster| cluster.incidents.iter().map(|i| i.tag.clone()))
+            .collect()
+    }
 }
 
 /// Builds the strip summary from `recent` (newest first). Returns `None` when there are no
@@ -150,11 +171,9 @@ pub(super) fn build<'a>(
         }
 
         let kind = IncidentKind::of(&alert.event);
-        if kind.is_new() {
-            total_new += 1;
-        } else {
-            total_resolved += 1;
-        }
+        let (new_count, resolved_count) = event_counts(&alert.event);
+        total_new += new_count;
+        total_resolved += resolved_count;
 
         let key = if matches!(alert.event, AlertEvent::FleetSummary(_)) {
             None
@@ -171,11 +190,8 @@ pub(super) fn build<'a>(
         };
 
         if let Some((_, group)) = groups.iter_mut().find(|(k, _)| *k == key) {
-            if kind.is_new() {
-                group.new_count += 1;
-            } else {
-                group.resolved_count += 1;
-            }
+            group.new_count += new_count;
+            group.resolved_count += resolved_count;
             group.incidents.push(incident);
         } else {
             let cluster = match &key {
@@ -186,8 +202,8 @@ pub(super) fn build<'a>(
                 key,
                 ClusterIncidents {
                     cluster,
-                    new_count: usize::from(kind.is_new()),
-                    resolved_count: usize::from(!kind.is_new()),
+                    new_count,
+                    resolved_count,
                     incidents: vec![incident],
                 },
             ));
@@ -227,9 +243,10 @@ pub(super) fn matching_recording(
                 && rec.namespace == namespace
                 && rec.target == target
                 && rec.started_ms <= at_ms.saturating_add(RECORDING_START_GRACE_MS)
-                && rec
-                    .ended_ms
-                    .is_none_or(|end| end >= at_ms.saturating_sub(RECORDING_END_GRACE_MS))
+                && match rec.ended_ms {
+                    Some(end) => end >= at_ms.saturating_sub(RECORDING_END_GRACE_MS),
+                    None => !rec.abandoned,
+                }
         })
         .map(|rec| rec.id)
 }
@@ -365,8 +382,10 @@ pub(super) fn render(summary: &SinceLastLooked, theme: &Theme) -> impl IntoEleme
                         .ghost()
                         .label("Acknowledge all")
                         .accessibility_label("Acknowledge all incidents since you last looked")
-                        .tooltip("Acknowledge every incident in the alert inbox.")
-                        .on_click(registry::on_click(AcknowledgeAllAlerts)),
+                        .tooltip("Acknowledge every incident since you last looked.")
+                        .on_click(registry::on_click(AcknowledgeAlerts {
+                            tags: summary.tags(),
+                        })),
                 ),
         )
         .children(
@@ -512,7 +531,9 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use flint_core::alerts::{Alert, AlertEvent, AlertKey, AlertSubject, FleetSummary};
+    use flint_core::alerts::{
+        Alert, AlertEvent, AlertKey, AlertSubject, AlertSummary, FleetSummary,
+    };
     use flint_core::handle::{ClusterSummary, ConnectionState};
     use flint_core::kubeconfig::ContextInfo;
     use flint_core::problems::{ProblemKind, ProblemOwner, ProblemSeverity};
@@ -749,7 +770,7 @@ mod tests {
         )
         .expect("summary shown");
 
-        assert_eq!(summary.total_new, 2);
+        assert_eq!(summary.total_new, 4);
         assert_eq!(summary.total_resolved, 1);
         assert_eq!(summary.clusters.len(), 3);
         // Critical ("prod") first, then Warning ("Several clusters"), then Resolved ("staging").
@@ -767,6 +788,8 @@ mod tests {
         );
 
         assert_eq!(summary.clusters[1].cluster, "Several clusters");
+        assert_eq!(summary.clusters[1].new_count, 3);
+        assert_eq!(summary.clusters[1].resolved_count, 0);
         assert_eq!(summary.clusters[1].incidents[0].kind, IncidentKind::Warning);
 
         assert_eq!(summary.clusters[2].cluster, "staging");
@@ -777,5 +800,154 @@ mod tests {
             IncidentKind::Resolved
         );
         assert_eq!(summary.clusters[2].incidents[0].recording, None);
+    }
+
+    #[test]
+    fn tags_cover_all_strip_incidents_and_exclude_older_and_snoozed() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let since: Timestamp = "2026-12-18T15:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+
+        // Six in-window alerts on one cluster (> MAX_PER_CLUSTER_SHOWN) so we also verify
+        // tags() includes incidents beyond the per-cluster display cap.
+        let in_window: Vec<RecentAlert> = (0..=super::MAX_PER_CLUSTER_SHOWN)
+            .map(|i| {
+                recent(
+                    &format!("in-{i}"),
+                    "prod",
+                    workload_alert("prod", "app", "Deployment", &format!("svc-{i}"), false),
+                    "2026-12-18T15:30:00Z",
+                    false,
+                    false,
+                )
+            })
+            .collect();
+        let older = recent(
+            "older",
+            "prod",
+            workload_alert("prod", "app", "Deployment", "legacy", false),
+            "2026-12-18T14:00:00Z",
+            true,
+            false,
+        );
+        let mut snoozed = recent(
+            "snoozed",
+            "prod",
+            workload_alert("prod", "app", "Deployment", "muted", false),
+            "2026-12-18T15:40:00Z",
+            false,
+            false,
+        );
+        snoozed.snoozed_until = Some("2026-12-18T17:00:00Z".parse().unwrap());
+
+        let all: Vec<&RecentAlert> = in_window.iter().chain([&older, &snoozed]).collect();
+        let summary =
+            build(all, Some(since), &[], str::to_owned, now, &zone).expect("summary shown");
+        let tags = summary.tags();
+
+        assert_eq!(tags.len(), super::MAX_PER_CLUSTER_SHOWN + 1);
+        for i in 0..=super::MAX_PER_CLUSTER_SHOWN {
+            assert!(tags.contains(&format!("in-{i}")));
+        }
+        assert!(!tags.contains(&"older".to_owned()));
+        assert!(!tags.contains(&"snoozed".to_owned()));
+    }
+
+    #[test]
+    fn aggregated_summary_counts_new_untracked_and_resolved() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+
+        let summary_alert = recent(
+            "t-sum",
+            "prod",
+            AlertEvent::Summary(AlertSummary {
+                cluster: Arc::from("prod"),
+                new: 12,
+                resolved: 5,
+                untracked: 0,
+                highest: Some(ProblemSeverity::Critical),
+            }),
+            "2026-12-18T15:30:00Z",
+            false,
+            false,
+        );
+
+        let summary =
+            build([&summary_alert], None, &[], str::to_owned, now, &zone).expect("summary shown");
+        assert_eq!(summary.total_new, 12);
+        assert_eq!(summary.total_resolved, 5);
+        assert_eq!(
+            summary.heading(),
+            "Since you last looked: 12 new, 5 resolved"
+        );
+        assert_eq!(summary.clusters.len(), 1);
+        assert_eq!(summary.clusters[0].new_count, 12);
+        assert_eq!(summary.clusters[0].resolved_count, 5);
+        assert_eq!(
+            summary.clusters[0].incidents[0].kind,
+            IncidentKind::Critical
+        );
+
+        // Untracked problems in a FleetSummary also count toward new.
+        let fleet_alert = recent(
+            "t-fleet",
+            "prod",
+            AlertEvent::FleetSummary(FleetSummary {
+                first: Arc::from("prod"),
+                clusters: 2,
+                new: 2,
+                resolved: 3,
+                untracked: 4,
+                highest: Some(ProblemSeverity::Warning),
+            }),
+            "2026-12-18T15:35:00Z",
+            false,
+            false,
+        );
+        let fleet_summary = build([&fleet_alert], None, &[], str::to_owned, now, &zone)
+            .expect("fleet summary shown");
+        assert_eq!(fleet_summary.total_new, 6);
+        assert_eq!(fleet_summary.total_resolved, 3);
+        assert_eq!(fleet_summary.clusters[0].new_count, 6);
+        assert_eq!(fleet_summary.clusters[0].resolved_count, 3);
+        assert_eq!(
+            fleet_summary.clusters[0].incidents[0].kind,
+            IncidentKind::Warning
+        );
+    }
+
+    #[test]
+    fn abandoned_open_recording_does_not_match_but_live_open_recording_does() {
+        let alert = recent(
+            "t-now",
+            "prod",
+            workload_alert("prod", "payments", "Deployment", "checkout", false),
+            "2026-12-18T15:00:00Z",
+            false,
+            false,
+        );
+        let target = RecordingTarget::Workload {
+            kind: "Deployment".into(),
+            name: "checkout".into(),
+        };
+
+        let mut abandoned_open = recording(
+            10,
+            "prod",
+            "payments",
+            target.clone(),
+            "2026-12-10T10:00:00Z",
+            None,
+        );
+        abandoned_open.abandoned = true;
+
+        let live_open = recording(20, "prod", "payments", target, "2026-12-18T14:55:00Z", None);
+
+        assert_eq!(matching_recording(&alert, &[abandoned_open.clone()]), None);
+        assert_eq!(
+            matching_recording(&alert, &[abandoned_open, live_open]),
+            Some(RecordingId(20))
+        );
     }
 }

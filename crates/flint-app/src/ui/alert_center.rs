@@ -130,6 +130,14 @@ pub struct AcknowledgeAlert {
     pub tag: String,
 }
 
+/// Acknowledge specific alerts in the inbox by tag.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct AcknowledgeAlerts {
+    pub tags: Vec<String>,
+}
+
 /// Snooze one alert in the inbox for 1, 4 or 24 hours (1 when `hours` is left out).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
@@ -2492,6 +2500,20 @@ pub(in crate::ui) fn install_full(
     cx.on_action(move |action: &AcknowledgeAlert, cx| {
         c.update(cx, |center, cx| {
             if center.tracker.acknowledge(&action.tag) {
+                cx.notify();
+            }
+        });
+    });
+    let c = center.clone();
+    cx.on_action(move |action: &AcknowledgeAlerts, cx| {
+        c.update(cx, |center, cx| {
+            let mut changed = false;
+            for tag in &action.tags {
+                if center.tracker.acknowledge(tag) {
+                    changed = true;
+                }
+            }
+            if changed {
                 cx.notify();
             }
         });
