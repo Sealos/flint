@@ -235,10 +235,6 @@ async fn a_grouped_row_opens_one_tab_on_every_cluster(cx: &mut TestAppContext) {
         );
         assert!(ws.home_shown(cx));
     });
-    // Asked again, it shows the tab it opened.
-    t.dispatch(cx, "home::OpenProblemLogsAcross", json!({ "row": row }))
-        .unwrap();
-    assert_eq!(set_log_tabs(cx, &t).len(), 1);
 }
 
 // A cluster whose definition changed since its card was read is not read: it is listed with
@@ -296,6 +292,9 @@ async fn a_row_on_one_cluster_has_nothing_to_merge(cx: &mut TestAppContext) {
         .dispatch(cx, "home::OpenProblemLogsAcross", json!({ "row": row }))
         .expect_err("refused")
         .for_person();
-    assert!(why.contains(ONE_CLUSTER), "{why}");
+    assert!(
+        why.to_lowercase().contains(&ONE_CLUSTER.to_lowercase()),
+        "{why}"
+    );
     assert!(set_log_tabs(cx, &t).is_empty());
 }

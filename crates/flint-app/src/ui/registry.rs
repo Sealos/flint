@@ -4446,7 +4446,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
              labelled with its cluster.",
             SET_WORKLOAD_LOGS,
         )
-        .of(C::Cluster, S::ClusterSets),
+        .of(C::Cluster, S::Workspace),
         Spec::with_args::<InvestigateProblem>(
             "Investigate Problem…",
             "Copy a read-only prompt for an agent about a problem row. Writes nothing.",

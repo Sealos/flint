@@ -1941,6 +1941,15 @@ fn up_128_one_workloads_logs_across_a_set() -> Result<()> {
     assert!(members.iter().all(|m| m["reading"] == true), "{tab}");
     app.screenshot("up128-set-workload-logs")?;
 
+    // Asked again while both members stream, it shows the tab it opened.
+    app.dispatch(
+        "cluster_sets::OpenSetWorkloadLogs",
+        json!({"kind": "deployments", "namespace": "demo", "name": "web"}),
+    )?;
+    let state = app.state()?;
+    let tabs = state["dock"]["tabs"].as_array().context("tabs")?;
+    assert_eq!(tabs.len(), 1, "{tabs:?}");
+
     // Each member's lines came from its own server.
     for fake in [&two.a, &two.b] {
         ensure!(
