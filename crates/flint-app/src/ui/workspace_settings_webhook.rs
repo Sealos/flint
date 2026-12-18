@@ -53,6 +53,13 @@ impl Workspace {
 
     /// Makes the URL field, the first time Settings opens in this window.
     pub(super) fn ensure_webhook_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Read the file again: it may have been fixed, or changed by another Flint.
+        let reading = alert_webhook::reload(cx);
+        cx.spawn(async move |this, cx| {
+            reading.await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
         if self.settings_page.webhook.input.is_some() {
             return;
         }
@@ -225,10 +232,22 @@ impl Workspace {
     }
 
     fn send_test_webhook(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.settings_page.webhook.note = match alert_webhook::send_test(index, cx) {
-            Ok(()) => None,
-            Err(why) => Some(format!("No test sent: {why}")),
+        // The row shown when it was chosen: a test never goes to another webhook.
+        let Some(url) = alert_webhook::destinations(cx)
+            .get(index)
+            .map(|d| d.url.clone())
+        else {
+            return;
         };
-        cx.notify();
+        let sending = alert_webhook::send_test(index, &url, cx);
+        cx.spawn(async move |this, cx| {
+            let sent = sending.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.settings_page.webhook.note =
+                    sent.err().map(|why| format!("No test sent: {why}"));
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

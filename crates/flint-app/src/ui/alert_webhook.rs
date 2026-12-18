@@ -33,6 +33,11 @@ pub struct AlertWebhooks {
     /// even when the file still names them because the removal could not be saved, until they
     /// are added again.
     withdrawn: HashSet<String>,
+    /// Withdrawn URLs the file still names, as last read: a restart or another Flint would send
+    /// there, so Settings warns until the file no longer does.
+    lingering: Vec<String>,
+    /// Counts the changes made here, so a read that started before one is not taken over it.
+    changes: u64,
 }
 
 impl Global for AlertWebhooks {}
@@ -80,6 +85,8 @@ pub(in crate::ui) fn install_in(dir: Option<PathBuf>, cx: &mut App) {
         error,
         sender,
         withdrawn: HashSet::new(),
+        lingering: Vec::new(),
+        changes: 0,
     });
 }
 
@@ -108,27 +115,84 @@ pub fn status(destination: &Destination, cx: &App) -> Option<DeliveryStatus> {
         .status(&destination.url)
 }
 
+/// The withdrawn URLs the saved file still names, shown only to their host.
+pub fn lingering(cx: &App) -> Vec<String> {
+    cx.try_global::<AlertWebhooks>()
+        .map_or_else(Vec::new, |hooks| {
+            hooks
+                .lingering
+                .iter()
+                .map(|url| alert_webhook::shown_url(url))
+                .collect()
+        })
+}
+
 /// Sends each of `events`, raised `at`, to every destination with consent. Never blocks: the
-/// sender only queues. The saved file is read again first, so a webhook another Flint removed is
-/// not sent to; a file that can't be read sends nothing.
+/// saved file is read again off the UI thread first, so a webhook another Flint removed is not
+/// sent to and a file that can't be read sends nothing; the sender only queues.
 pub fn forward(events: &[AlertEvent], at: Timestamp, cx: &mut App) {
     if events.is_empty() || !cx.has_global::<AlertWebhooks>() {
         return;
     }
-    let hooks = cx.global_mut::<AlertWebhooks>();
-    refresh(hooks);
-    let Some(sender) = &hooks.sender else {
-        return;
-    };
-    if hooks.unreadable || !hooks.destinations.iter().any(Destination::may_send) {
-        return;
-    }
-    for event in events {
-        sender.send(&hooks.destinations, &Payload::of(event, at));
-    }
+    let payloads: Vec<Payload> = events.iter().map(|event| Payload::of(event, at)).collect();
+    let reading = reload(cx);
+    cx.spawn(async move |cx| {
+        reading.await;
+        cx.update(|cx| {
+            let hooks = cx.global::<AlertWebhooks>();
+            let Some(sender) = &hooks.sender else {
+                return;
+            };
+            if hooks.unreadable || !hooks.destinations.iter().any(Destination::may_send) {
+                return;
+            }
+            for payload in &payloads {
+                sender.send(&hooks.destinations, payload);
+            }
+        });
+    })
+    .detach();
 }
 
-/// Reads the saved file again, if there is one.
+/// Reads the saved file again off the UI thread and takes it, unless a change was made here
+/// meanwhile. Withdrawn URLs it still names are removed from it again. Settings calls this on
+/// opening, so a file fixed since it could not be read is picked up.
+pub fn reload(cx: &mut App) -> Task<()> {
+    let Some(hooks) = cx.try_global::<AlertWebhooks>() else {
+        return Task::ready(());
+    };
+    let Some(dir) = hooks.dir.clone() else {
+        return Task::ready(());
+    };
+    let since = hooks.changes;
+    let reading = cx.background_spawn(async move { alert_webhook::load(&dir) });
+    cx.spawn(async move |cx| {
+        let read = reading.await;
+        let retry = cx.update(|cx| {
+            let hooks = cx.global_mut::<AlertWebhooks>();
+            if hooks.changes == since {
+                adopt(hooks, read);
+            }
+            hooks.lingering.clone()
+        });
+        if !retry.is_empty() {
+            let cleaning = cx.update(|cx| {
+                change(
+                    cx,
+                    move |list| {
+                        list.retain(|d| !retry.contains(&d.url));
+                        Ok(())
+                    },
+                    |_| {},
+                )
+            });
+            // Not cleaned: the warning stays, and the next read tries again.
+            let _ = cleaning.await;
+        }
+    })
+}
+
+/// Reads the saved file again, if there is one, on this thread.
 fn refresh(hooks: &mut AlertWebhooks) {
     if let Some(dir) = hooks.dir.clone() {
         adopt(hooks, alert_webhook::load(&dir));
@@ -140,6 +204,10 @@ fn refresh(hooks: &mut AlertWebhooks) {
 fn adopt(hooks: &mut AlertWebhooks, read: Result<Vec<Destination>, String>) {
     match read {
         Ok(mut destinations) => {
+            hooks.lingering = (destinations.iter())
+                .filter(|d| hooks.withdrawn.contains(&d.url))
+                .map(|d| d.url.clone())
+                .collect();
             destinations.retain(|d| !hooks.withdrawn.contains(&d.url));
             if let Some(sender) = &hooks.sender {
                 for gone in (hooks.destinations.iter())
@@ -206,6 +274,9 @@ pub fn remove(index: usize, url: &str, cx: &mut App) -> Task<Result<(), String>>
         return Task::ready(Err("The webhooks changed: look again.".into()));
     }
     hooks.withdrawn.insert(url.to_owned());
+    hooks.changes += 1;
+    // Still in the file until the removal is saved.
+    hooks.lingering.push(url.to_owned());
     hooks.destinations.retain(|d| d.url != url);
     if let Some(sender) = &hooks.sender {
         sender.revoke(url);
@@ -221,32 +292,39 @@ pub fn remove(index: usize, url: &str, cx: &mut App) -> Task<Result<(), String>>
     )
 }
 
-/// Why a test message could not be queued.
-pub fn send_test(index: usize, cx: &mut App) -> Result<(), String> {
+/// Sends a test message to the destination at `index`, if it still holds `url`, once the saved
+/// file was read again; why not, if it can't be queued.
+pub fn send_test(index: usize, url: &str, cx: &mut App) -> Task<Result<(), String>> {
     if !cx.has_global::<AlertWebhooks>() {
-        return Err("Webhooks are not set up.".into());
+        return Task::ready(Err("Webhooks are not set up.".into()));
     }
-    let hooks = cx.global_mut::<AlertWebhooks>();
-    refresh(hooks);
-    if hooks.unreadable {
-        return Err("the saved webhooks can't be read.".into());
-    }
-    let Some(destination) = hooks.destinations.get(index) else {
-        return Err("this webhook is no longer saved.".into());
-    };
-    if !destination.may_send() {
-        return Err("this webhook has no consent for its exact URL.".into());
-    }
-    let Some(sender) = &hooks.sender else {
-        return Err("Flint could not start sending to webhooks.".into());
-    };
-    match sender.send(
-        std::slice::from_ref(destination),
-        &Payload::test(Timestamp::now()),
-    ) {
-        1 => Ok(()),
-        _ => Err("too many alerts are waiting to be sent; try again shortly.".into()),
-    }
+    let reading = reload(cx);
+    let url = url.to_owned();
+    cx.spawn(async move |cx| {
+        reading.await;
+        cx.update(|cx| {
+            let hooks = cx.global::<AlertWebhooks>();
+            if hooks.unreadable {
+                return Err("the saved webhooks can't be read.".into());
+            }
+            let Some(destination) = hooks.destinations.get(index).filter(|d| d.url == url) else {
+                return Err("the webhooks changed: look again.".into());
+            };
+            if !destination.may_send() {
+                return Err("this webhook has no consent for its exact URL.".into());
+            }
+            let Some(sender) = &hooks.sender else {
+                return Err("Flint could not start sending to webhooks.".into());
+            };
+            match sender.send(
+                std::slice::from_ref(destination),
+                &Payload::test(Timestamp::now()),
+            ) {
+                1 => Ok(()),
+                _ => Err("too many alerts are waiting to be sent; try again shortly.".into()),
+            }
+        })
+    })
 }
 
 /// Applies `change` to the saved list under the save lock, off the UI thread, then runs `then`
@@ -291,6 +369,7 @@ fn change(
             let hooks = cx.global_mut::<AlertWebhooks>();
             match saved {
                 Ok(destinations) => {
+                    hooks.changes += 1;
                     then(hooks);
                     adopt(hooks, Ok(destinations));
                     Ok(())

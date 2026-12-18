@@ -630,3 +630,57 @@ fn a_destination_another_flint_removed_is_not_retried() {
             .is_err()
     );
 }
+
+// Removed and added again elsewhere is a new consent: a retry queued under the old one is dropped,
+// and leaves no "Sending" behind.
+#[test]
+fn a_retry_is_not_sent_under_a_consent_given_again() {
+    let receiver = receiver(vec![Some(503), Some(200)]);
+    let dir = tempfile::tempdir().unwrap();
+    let destination = consented(Preset::Generic, &receiver.url);
+    save(dir.path(), std::slice::from_ref(&destination)).unwrap();
+    let sender = WebhookSender::start_with(
+        DeliveryConfig {
+            attempt_timeout: Duration::from_millis(300),
+            retry_after: Duration::from_millis(500),
+        },
+        Some(dir.path().to_owned()),
+        || {},
+    )
+    .unwrap();
+    sender.send(std::slice::from_ref(&destination), &Payload::test(at()));
+    receiver
+        .requests
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    // Another process removes it and adds the same URL again, with a new consent.
+    let again = Destination::consented(
+        Preset::Generic,
+        &receiver.url,
+        "2026-12-18T11:00:00Z".parse().unwrap(),
+    )
+    .unwrap();
+    save(dir.path(), &[again]).unwrap();
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(receiver.requests.try_recv().is_err(), "never retried");
+    assert_eq!(sender.status(&receiver.url), None, "no Sending left behind");
+}
+
+// The status is set before the job can run, so a fast answer is what stays.
+#[test]
+fn a_fast_answer_is_not_overwritten_by_sending() {
+    let receiver = receiver(vec![Some(200); 20]);
+    let (sender, changes) = sender();
+    let destination = consented(Preset::Generic, &receiver.url);
+    for _ in 0..20 {
+        sender.send(std::slice::from_ref(&destination), &Payload::test(at()));
+        assert!(matches!(
+            settled(&sender, &changes, &receiver.url),
+            DeliveryStatus::Delivered { .. }
+        ));
+        receiver
+            .requests
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    }
+}

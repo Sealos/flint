@@ -585,20 +585,19 @@ impl WebhookSender {
                 payload: payload.clone(),
                 generation: generation(&self.revocations, &destination.url),
             };
-            let status = match self.jobs.try_send(job) {
-                Ok(()) => {
-                    queued += 1;
-                    DeliveryStatus::Sending
-                }
+            // Set first: a fast answer must not be overwritten by it.
+            set_status(&self.statuses, &destination.url, DeliveryStatus::Sending);
+            match self.jobs.try_send(job) {
+                Ok(()) => queued += 1,
                 Err(_) => {
                     tracing::warn!(
                         destination = %destination.shown(),
                         "alert webhook queue full; alert dropped"
                     );
-                    DeliveryStatus::Dropped { at: now_text() }
+                    let dropped = DeliveryStatus::Dropped { at: now_text() };
+                    set_status(&self.statuses, &destination.url, dropped);
                 }
-            };
-            set_status(&self.statuses, &destination.url, status);
+            }
         }
         if !destinations.is_empty() {
             (self.on_change)();
@@ -713,8 +712,14 @@ async fn run(
             let result = deliver(&client, &job, config, &live).await;
             let at = now_text();
             let status = match result {
-                // Its consent was withdrawn: nothing to say, and no status to bring back.
+                // Its consent was withdrawn: nothing to say, and no "Sending" left behind.
                 None => {
+                    let mut statuses = lock(&statuses);
+                    if statuses.get(&job.destination.url) == Some(&DeliveryStatus::Sending) {
+                        statuses.remove(&job.destination.url);
+                    }
+                    drop(statuses);
+                    on_change();
                     drop(slot);
                     return;
                 }
@@ -767,14 +772,11 @@ impl Failure {
     }
 }
 
-/// Whether the destinations saved in `dir` still hold consent for `destination`'s exact URL. A
-/// file that can't be read holds none.
+/// Whether the destinations saved in `dir` still hold the very consent `destination` was queued
+/// under: same URL, kind and consent time. Removed and added again is a new consent, which a job
+/// queued before it does not get. A file that can't be read holds none.
 fn still_consented(dir: &Path, destination: &Destination) -> bool {
-    load(dir).is_ok_and(|saved| {
-        saved
-            .iter()
-            .any(|d| d.url == destination.url && d.may_send())
-    })
+    load(dir).is_ok_and(|saved| saved.iter().any(|d| d == destination && d.may_send()))
 }
 
 /// Sends `job`, with one retry if allowed. `None` if `live` says its consent was withdrawn

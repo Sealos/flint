@@ -198,6 +198,9 @@ pub struct WebhookView {
     pub error: Option<String>,
     /// The file could not be read: nothing can be added over it.
     pub unreadable: bool,
+    /// Withdrawn here but still named in the file, shown to their host: a restart or another
+    /// Flint would send there.
+    pub lingering: Vec<String>,
 }
 
 impl WebhookView {
@@ -215,6 +218,7 @@ impl WebhookView {
                 .collect(),
             error: alert_webhook::error(cx).map(str::to_owned),
             unreadable: alert_webhook::unreadable(cx),
+            lingering: alert_webhook::lingering(cx),
         }
     }
 }
@@ -226,15 +230,33 @@ pub fn body(page: &SettingsPage, view: &WebhookView, theme: &Theme) -> Vec<AnyEl
     let mut rows = vec![
         group("What is sent", WHAT_IS_SENT, false, theme)
             .child({
-                let state = if saved.iter().any(|row| row.consented) {
-                    "On for the webhooks below, for clusters whose notifications are on."
-                } else {
-                    "Off: no webhook added. Nothing leaves this machine."
+                let on = saved.iter().any(|row| row.consented);
+                let state = match (on, view.lingering.is_empty()) {
+                    (true, true) => {
+                        "On for the webhooks below, for clusters whose notifications are on."
+                            .to_owned()
+                    }
+                    (false, true) => {
+                        "Off: no webhook added. Nothing leaves this machine.".to_owned()
+                    }
+                    (on, false) => format!(
+                        "{} Removed here but still in alert-webhooks.toml: {}. This Flint sends \
+                         nothing there, but a restart or another Flint window would, until the \
+                         file no longer names it. Flint retries the removal; you can also edit the \
+                         file.",
+                        if on {
+                            "On for the webhooks below."
+                        } else {
+                            "Off here."
+                        },
+                        view.lingering.join(", ")
+                    ),
                 };
                 div()
                     .id("settings-webhook-state")
                     .text_xs()
-                    .aria_label(state)
+                    .when(!view.lingering.is_empty(), |el| el.text_color(theme.danger))
+                    .aria_label(state.clone())
                     .child(state)
                     .test_support()
             })

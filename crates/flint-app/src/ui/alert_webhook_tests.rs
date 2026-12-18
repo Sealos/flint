@@ -179,6 +179,12 @@ async fn notifications_off_records_the_incident_and_sends_nothing(cx: &mut TestA
     assert!(bodies.is_empty(), "{bodies:?}");
 }
 
+/// Forwards one alert, letting the file be read first.
+fn forward(cx: &mut TestAppContext) {
+    cx.update(|cx| alert_webhook::forward(&[event()], Timestamp::now(), cx));
+    cx.run_until_parked();
+}
+
 fn event() -> AlertEvent {
     AlertEvent::ClusterAvailable {
         cluster: Arc::from("prod"),
@@ -202,12 +208,12 @@ async fn nothing_is_sent_without_consent_for_that_url(cx: &mut TestAppContext) {
         },
     ];
     store::save(dir.path(), &unconsented).unwrap();
-    cx.update(|cx| {
-        alert_webhook::install_in(Some(dir.path().to_owned()), cx);
-        alert_webhook::forward(&[event()], Timestamp::now(), cx);
-        assert!(alert_webhook::send_test(0, cx).is_err());
-        assert!(alert_webhook::send_test(1, cx).is_err());
-    });
+    cx.update(|cx| alert_webhook::install_in(Some(dir.path().to_owned()), cx));
+    forward(cx);
+    for index in 0..2 {
+        let test = cx.update(|cx| alert_webhook::send_test(index, &url, cx));
+        assert!(test.await.is_err());
+    }
     assert!(received.recv_timeout(Duration::from_millis(500)).is_err());
 }
 
@@ -219,8 +225,8 @@ async fn adding_needs_consent_and_removing_withdraws_it(cx: &mut TestAppContext)
         alert_webhook::install_in(Some(dir.path().to_owned()), cx);
         // Off by default: nothing saved, nothing sent.
         assert!(alert_webhook::destinations(cx).is_empty());
-        alert_webhook::forward(&[event()], Timestamp::now(), cx);
     });
+    forward(cx);
     let without = Destination {
         preset: Preset::Ntfy,
         url: url.clone(),
@@ -244,7 +250,7 @@ async fn adding_needs_consent_and_removing_withdraws_it(cx: &mut TestAppContext)
         store::load(dir.path()).unwrap(),
         vec![consented_like(&url, dir.path())]
     );
-    cx.update(|cx| alert_webhook::forward(&[event()], Timestamp::now(), cx));
+    forward(cx);
     let body = received.recv_timeout(Duration::from_secs(5)).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["level"], "resolved");
@@ -256,7 +262,7 @@ async fn adding_needs_consent_and_removing_withdraws_it(cx: &mut TestAppContext)
     cx.update(|cx| alert_webhook::remove(0, &url, cx))
         .await
         .unwrap();
-    cx.update(|cx| alert_webhook::forward(&[event()], Timestamp::now(), cx));
+    forward(cx);
     assert!(store::load(dir.path()).unwrap().is_empty());
     assert!(received.recv_timeout(Duration::from_millis(500)).is_err());
 }
@@ -300,10 +306,8 @@ async fn a_webhook_removed_by_another_flint_is_not_sent_to(cx: &mut TestAppConte
     cx.update(|cx| alert_webhook::install_in(Some(dir.path().to_owned()), cx));
     // Another Flint removes it.
     store::save(dir.path(), &[]).unwrap();
-    cx.update(|cx| {
-        alert_webhook::forward(&[event()], Timestamp::now(), cx);
-        assert!(alert_webhook::destinations(cx).is_empty());
-    });
+    forward(cx);
+    cx.update(|cx| assert!(alert_webhook::destinations(cx).is_empty()));
     assert!(received.recv_timeout(Duration::from_millis(500)).is_err());
     // One added by another Flint is not lost by a later add here.
     let other = consented("https://ntfy.sh/other");
@@ -320,33 +324,31 @@ async fn a_webhook_removed_by_another_flint_is_not_sent_to(cx: &mut TestAppConte
 }
 
 // A removal the file can't take still withdraws consent here: the next pass reads the file,
-// which still names the URL, and sends nothing to it.
+// which still names the URL, and sends nothing to it. Settings warns while the file names it.
 #[gpui_kit::test]
 async fn a_removal_that_cannot_be_saved_still_withdraws_consent(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt as _;
     let (url, received) = receiver();
     let dir = tempfile::tempdir().unwrap();
     store::save(dir.path(), &[consented(&url)]).unwrap();
     cx.update(|cx| alert_webhook::install_in(Some(dir.path().to_owned()), cx));
-    let lock = |mode| {
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    lock(0o500);
+    lock(dir.path(), 0o500);
     let removed = cx.update(|cx| alert_webhook::remove(0, &url, cx)).await;
-    lock(0o700);
     assert!(removed.is_err(), "the file could not be written");
+    forward(cx);
     assert_eq!(
         store::load(dir.path()).unwrap().len(),
         1,
         "still named there"
     );
     cx.update(|cx| {
-        alert_webhook::forward(&[event()], Timestamp::now(), cx);
         assert!(alert_webhook::destinations(cx).is_empty());
-        assert!(alert_webhook::send_test(0, cx).is_err());
+        assert_eq!(alert_webhook::lingering(cx), [store::shown_url(&url)]);
     });
+    let test = cx.update(|cx| alert_webhook::send_test(0, &url, cx));
+    assert!(test.await.is_err());
     assert!(received.recv_timeout(Duration::from_millis(500)).is_err());
-    // Added again, with consent given again, it is sent to.
+    // Added again, with consent given again, before anything retried the removal: replaced.
+    lock(dir.path(), 0o700);
     cx.update(|cx| alert_webhook::add(consented(&url), cx))
         .await
         .unwrap();
@@ -355,6 +357,64 @@ async fn a_removal_that_cannot_be_saved_still_withdraws_consent(cx: &mut TestApp
         1,
         "replaced, not doubled"
     );
-    cx.update(|cx| alert_webhook::forward(&[event()], Timestamp::now(), cx));
+    cx.update(|cx| assert!(alert_webhook::lingering(cx).is_empty()));
+    forward(cx);
     received.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
+// Once the file can be written again, the next read removes what was withdrawn, and the warning
+// goes.
+#[gpui_kit::test]
+async fn a_withdrawn_webhook_is_removed_from_the_file_once_it_can_be(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let url = "https://ntfy.sh/withdrawn";
+    store::save(dir.path(), &[consented(url)]).unwrap();
+    cx.update(|cx| alert_webhook::install_in(Some(dir.path().to_owned()), cx));
+    lock(dir.path(), 0o500);
+    let removed = cx.update(|cx| alert_webhook::remove(0, url, cx)).await;
+    assert!(removed.is_err());
+    cx.update(|cx| assert_eq!(alert_webhook::lingering(cx).len(), 1));
+    lock(dir.path(), 0o700);
+    cx.update(alert_webhook::reload).await;
+    cx.run_until_parked();
+    assert!(store::load(dir.path()).unwrap().is_empty());
+    cx.update(|cx| assert!(alert_webhook::lingering(cx).is_empty()));
+}
+
+// A file fixed after it could not be read is picked up by the next read, as on opening Settings.
+#[gpui_kit::test]
+async fn a_file_fixed_later_is_read_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(store::STORE_FILE);
+    std::fs::write(&path, "not = [toml").unwrap();
+    cx.update(|cx| alert_webhook::install_in(Some(dir.path().to_owned()), cx));
+    cx.update(|cx| assert!(alert_webhook::unreadable(cx)));
+    std::fs::remove_file(&path).unwrap();
+    cx.update(alert_webhook::reload).await;
+    cx.update(|cx| assert!(!alert_webhook::unreadable(cx)));
+}
+
+// A test goes only to the webhook chosen: if the rows moved, it is refused.
+#[gpui_kit::test]
+async fn a_test_never_goes_to_another_webhook(cx: &mut TestAppContext) {
+    let (url, received) = receiver();
+    let dir = tempfile::tempdir().unwrap();
+    let first = "https://ntfy.sh/first";
+    store::save(dir.path(), &[consented(first), consented(&url)]).unwrap();
+    cx.update(|cx| alert_webhook::install_in(Some(dir.path().to_owned()), cx));
+    // Another Flint removes the first: the row chosen as 1 is now 0.
+    store::save(dir.path(), &[consented(&url)]).unwrap();
+    let test = cx.update(|cx| alert_webhook::send_test(1, &url, cx));
+    assert!(test.await.is_err());
+    let test = cx.update(|cx| alert_webhook::send_test(0, first, cx));
+    assert!(test.await.is_err());
+    assert!(received.recv_timeout(Duration::from_millis(500)).is_err());
+    let test = cx.update(|cx| alert_webhook::send_test(0, &url, cx));
+    test.await.unwrap();
+    received.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
+fn lock(dir: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
 }
