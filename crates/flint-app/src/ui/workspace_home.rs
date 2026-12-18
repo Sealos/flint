@@ -924,7 +924,9 @@ impl Workspace {
             });
         // A large set opens here instead of a combined list. Keep its comparisons and
         // fleet offers on the same pins, before applying the other row filters.
-        if set_members.is_some_and(|pins| pins.len() > MAX_OPEN_TOGETHER_MEMBERS) {
+        if self.home.alerts.is_none()
+            && set_members.is_some_and(|pins| pins.len() > MAX_OPEN_TOGETHER_MEMBERS)
+        {
             watched.retain(|item| {
                 let server = self
                     .cluster_summary(&item.cluster, cx)

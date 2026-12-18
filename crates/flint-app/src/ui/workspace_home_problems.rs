@@ -326,8 +326,7 @@ impl Workspace {
         Ok((summary.read_pin(), summary.slot_binding()))
     }
 
-    /// Recheck the visible card, including after any confirmation. Its lists and
-    /// counts were built from the same snapshot.
+    /// Recheck the visible card and the feed behind its count after any confirmation.
     pub(in crate::ui::workspace) fn check_home_problem_list(
         &self,
         action: &OpenHomeProblemList,
@@ -342,14 +341,28 @@ impl Workspace {
         if !self.home_shown(cx) || summary.paused {
             return Err(refused());
         }
-        let home = self
-            .home_view(cx)
-            .watched
-            .into_iter()
-            .find(|watched| watched.cluster == action.cluster)
-            .and_then(|watched| watched.card)
-            .ok_or_else(refused)?;
-        let card = &home.card;
+        let dashboard_lists;
+        let (card, lists) = if let Some(dashboard) = &self.home.dashboard {
+            let card = dashboard
+                .view
+                .read(cx)
+                .model
+                .card(&action.cluster)
+                .ok_or_else(refused)?;
+            dashboard_lists = self
+                .lists_of_feed(&card.cluster, card.feed.as_ref().ok_or_else(refused)?, cx)
+                .ok_or_else(refused)?;
+            (card, &dashboard_lists)
+        } else {
+            let home = self
+                .home_view(cx)
+                .watched
+                .into_iter()
+                .find(|watched| watched.cluster == action.cluster)
+                .and_then(|watched| watched.card)
+                .ok_or_else(refused)?;
+            (&home.card, &home.lists)
+        };
         if summary.info.server.as_ref() != Some(&card.server)
             || action
                 .server
@@ -366,7 +379,7 @@ impl Workspace {
                 Destination::Overview
             }
             (_, kind) => Destination::List(
-                counted_list(&home.lists, category, kind)
+                counted_list(lists, category, kind)
                     .ok_or_else(refused)?
                     .clone(),
             ),

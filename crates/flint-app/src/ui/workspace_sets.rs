@@ -345,6 +345,10 @@ impl ClusterSets {
         self.editing = None;
     }
 
+    fn running_id(&self) -> Option<&str> {
+        self.running.as_ref()?.set_id.as_deref()
+    }
+
     /// Whether the open set is one that was never saved.
     pub(super) fn is_unsaved(&self) -> bool {
         self.running
@@ -1031,7 +1035,7 @@ impl Workspace {
             confirmed.leave_set = true;
         }
         if closes {
-            self.close_set_confirmed(&confirmed, window, cx);
+            self.close_set_confirmed(&confirmed, None, window, cx);
         }
     }
 
@@ -1040,7 +1044,11 @@ impl Workspace {
             return;
         };
         if set.members.len() > MAX_OPEN_TOGETHER_MEMBERS {
-            self.open_home_set(action.name.clone(), window, cx);
+            if self.sets.running_id() == Some(&set.id) {
+                self.close_set_confirmed(&Confirmed::none(), Some(set.id.clone()), window, cx);
+            } else {
+                self.open_home_set(action.name.clone(), window, cx);
+            }
             return;
         }
         let pins = set.members.clone();
@@ -2135,7 +2143,7 @@ impl Workspace {
     }
 
     fn close_set(&mut self, _: &CloseClusterSet, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_set_confirmed(&Confirmed::none(), window, cx);
+        self.close_set_confirmed(&Confirmed::none(), None, window, cx);
     }
 
     /// Close Set, again after `confirmed` was: every question asks again, but only a forward
@@ -2143,17 +2151,37 @@ impl Workspace {
     fn close_set_confirmed(
         &mut self,
         confirmed: &Confirmed,
+        reopen_on_home: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.asks_before_leaving(window, cx, |ws, window, cx| {
-            ws.close_set(&CloseClusterSet, window, cx)
+        // A saved set that grew past the combined list limit now opens on Home.
+        // Recheck its identity and size after each question.
+        let mut name = None;
+        if let Some(id) = &reopen_on_home {
+            if self.sets.running_id() != Some(id) {
+                return;
+            }
+            let Some(set) = self
+                .sets
+                .saved
+                .iter()
+                .find(|set| &set.id == id && set.members.len() > MAX_OPEN_TOGETHER_MEMBERS)
+            else {
+                return;
+            };
+            name = Some(set.name.clone());
+        }
+        let again = reopen_on_home.clone();
+        if self.asks_before_leaving(window, cx, move |ws, window, cx| {
+            ws.close_set_confirmed(&Confirmed::none(), again.clone(), window, cx)
         }) {
             return;
         }
+        let again = reopen_on_home.clone();
         let asked = self.with_confirmed(confirmed, |ws| {
-            ws.asks_before_leaving_set(window, cx, |ws, window, cx| {
-                ws.close_set(&CloseClusterSet, window, cx)
+            ws.asks_before_leaving_set(window, cx, move |ws, window, cx| {
+                ws.close_set_confirmed(&Confirmed::none(), again.clone(), window, cx)
             })
         });
         if asked {
@@ -2166,12 +2194,17 @@ impl Workspace {
             confirmed,
             window,
             cx,
-            |ws, confirmed, window, cx| ws.close_set_confirmed(confirmed, window, cx),
+            move |ws, confirmed, window, cx| {
+                ws.close_set_confirmed(confirmed, reopen_on_home.clone(), window, cx)
+            },
         ) {
             return;
         }
         self.expect_forward_ends(&mv, cx);
         self.close_set_now(window, cx);
+        if let Some(name) = name {
+            self.open_home_set(name, window, cx);
+        }
     }
 
     /// Close Set, once its questions are answered.

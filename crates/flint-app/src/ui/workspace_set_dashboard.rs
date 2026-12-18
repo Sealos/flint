@@ -280,7 +280,12 @@ impl Workspace {
 
     /// The objects behind `cluster`'s counts, only if one read finds `drawn` still running and
     /// able to read the cluster. The check and the objects come from the same snapshot.
-    fn lists_of_feed(&self, cluster: &str, drawn: &FeedId, cx: &App) -> Option<ProblemLists> {
+    pub(in super::super) fn lists_of_feed(
+        &self,
+        cluster: &str,
+        drawn: &FeedId,
+        cx: &App,
+    ) -> Option<ProblemLists> {
         if self.dashboard_refusal(cluster, cx).is_some() {
             return None;
         }

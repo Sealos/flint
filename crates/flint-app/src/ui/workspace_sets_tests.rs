@@ -190,12 +190,12 @@ async fn choosing_clusters_never_connects_and_is_limited(cx: &mut TestAppContext
     assert!(!t.server_was_contacted(), "choosing connects to nothing");
 }
 
-// covers #1313: choosing a large set never starts its connections.
-#[gpui_kit::test]
-async fn twelve_clusters_open_on_home_and_its_dashboard(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+async fn prod_workspace(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+) -> (TestWorkspace, Vec<String>) {
     let names: Vec<_> = (0..13).map(|i| format!("prod-{i:02}")).collect();
-    let t = open_workspace_with(cx, dir.path(), |dir, servers| {
+    let t = open_workspace_with(cx, dir, |dir, servers| {
         let path = dir.join("kubeconfig");
         let contexts: Vec<_> = names
             .iter()
@@ -205,7 +205,38 @@ async fn twelve_clusters_open_on_home_and_its_dashboard(cx: &mut TestAppContext)
         vec![path]
     })
     .await;
-    cx.update(|cx| cx.set_global(SettingsDir(dir.path().to_owned())));
+    cx.update(|cx| cx.set_global(SettingsDir(dir.to_owned())));
+    (t, names)
+}
+
+async fn open_prod_set(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    count: usize,
+) -> (TestWorkspace, Vec<String>) {
+    let (t, names) = prod_workspace(cx, dir).await;
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    for name in &names[..count] {
+        pick(cx, &t, name);
+    }
+    t.dispatch(cx, "cluster_sets::SaveClusterSet", json!({"name":"prod"}))
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        !workspace.read(cx).sets.saved.is_empty()
+    })
+    .await;
+    t.dispatch(cx, "cluster_sets::OpenClusterSet", json!({"name":"prod"}))
+        .unwrap();
+    (t, names)
+}
+
+// covers #1313: choosing a large set never starts its connections.
+#[gpui_kit::test]
+async fn twelve_clusters_open_on_home_and_its_dashboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, names) = prod_workspace(cx, dir.path()).await;
     t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
         .unwrap();
     for name in &names[..6] {
@@ -3515,6 +3546,32 @@ fn tab_until(
     })
 }
 
+#[gpui_kit::test]
+async fn tab_and_focus_recovery_reach_the_large_set_dashboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = open_prod_set(cx, dir.path(), 6).await;
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+        .unwrap();
+    let ring = "set-dashboard-focus-ring";
+    t.wait_for_element(cx, ring).await;
+    t.press(cx, "tab");
+    assert!(t.find(cx, ring).is_none());
+    t.press(cx, "shift-tab");
+    assert!(t.find(cx, ring).is_some());
+    t.press(cx, "shift-tab");
+    assert!(t.find(cx, ring).is_none());
+    t.press(cx, "tab");
+    assert!(t.find(cx, ring).is_some());
+    t.focus_workspace(cx);
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace
+            .update(cx, |ws, cx| ws.recover_focus(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(t.find(cx, ring).is_some());
+}
+
 // covers UP-33 (#1075): the set view is in the Tab cycle: its list, ringed while it has focus,
 // and its dashboard in the list's place.
 #[gpui_kit::test]
@@ -4487,6 +4544,31 @@ async fn a_home_cluster_is_held_to_its_own_checks_not_a_set_row(cx: &mut TestApp
         ws.home_member_blocked(&beta, cx)
     });
     assert!(own.is_some(), "its own pause still refuses it");
+}
+
+#[gpui_kit::test]
+async fn growing_an_open_set_to_six_members_replaces_the_combined_list_with_home(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, names) = open_prod_set(cx, dir.path(), 5).await;
+    t.wait_for_element(cx, "edit-cluster-set").await;
+    t.dispatch(cx, "cluster_sets::EditClusterSet", json!({"name":"prod"}))
+        .unwrap();
+    t.wait_for_element(cx, "editing-set").await;
+    pick(cx, &t, &names[5]);
+    t.dispatch(cx, "cluster_sets::UpdateClusterSet", Value::Null)
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace
+            .read(cx)
+            .large_home_set(cx)
+            .is_some_and(|set| set.members.len() == 6)
+    })
+    .await;
+    t.workspace
+        .read_with(cx, |ws, _| assert!(ws.sets.running.is_none()));
 }
 
 // covers UP-83: a saved set's members are changed by choosing them again, within the limits, and
