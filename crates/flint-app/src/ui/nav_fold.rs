@@ -28,16 +28,6 @@ impl<'a> FoldedSection<'a> {
         folded
     }
 
-    /// The entries to display, always in discovery (`section.entries`) order: every entry when
-    /// the section's collapsed row is expanded, otherwise only the shown entries.
-    pub fn visible_entries(&self, expanded: bool) -> Vec<&'a NavEntry> {
-        if expanded && !self.hidden.is_empty() {
-            self.section.entries.iter().collect()
-        } else {
-            self.shown.clone()
-        }
-    }
-
     fn new(
         section: &'a NavSection,
         use_of: &dyn Fn(&KindId) -> KindUse,
@@ -196,58 +186,6 @@ mod tests {
         assert_eq!(workloads.shown, [&entries[0], &entries[1], &entries[2]]);
         assert!(workloads.hidden.is_empty());
         assert_eq!(workloads.in_use, 1);
-    }
-
-    #[test]
-    fn visible_entries_keep_discovery_order_when_collapsed_expanded_or_selected() {
-        let sections = [section(
-            "Workloads",
-            SectionKind::BuiltIn,
-            &[
-                "pods",
-                "deployments",
-                "replicationcontrollers",
-                "jobs",
-                "cronjobs",
-            ],
-        )];
-        let entries = &sections[0].entries;
-        let kinds = tracker(
-            &sections,
-            &[&entries[0], &entries[4]],
-            &[&entries[1], &entries[2], &entries[3]],
-        );
-
-        let result = fold(&sections, &|id| kinds.get(id), None, true);
-        let workloads = &result.sections[0];
-        assert_eq!(workloads.visible_entries(false), [&entries[0], &entries[4]]);
-        assert_eq!(
-            workloads.visible_entries(true),
-            [
-                &entries[0],
-                &entries[1],
-                &entries[2],
-                &entries[3],
-                &entries[4],
-            ]
-        );
-
-        let result = fold(&sections, &|id| kinds.get(id), Some(&entries[2].id), true);
-        let workloads = &result.sections[0];
-        assert_eq!(
-            workloads.visible_entries(false),
-            [&entries[0], &entries[2], &entries[4]]
-        );
-        assert_eq!(
-            workloads.visible_entries(true),
-            [
-                &entries[0],
-                &entries[1],
-                &entries[2],
-                &entries[3],
-                &entries[4],
-            ]
-        );
     }
 
     #[test]

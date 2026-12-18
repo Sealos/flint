@@ -163,7 +163,7 @@ async fn single_empty_kind_shows_inline_without_more_row(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-async fn expanding_and_selecting_keep_fixed_discovery_order(cx: &mut TestAppContext) {
+async fn expanding_opens_empty_kinds_below_their_row_dimmed(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     let mut sections = standard_sections();
@@ -218,11 +218,21 @@ async fn expanding_and_selecting_keep_fixed_discovery_order(cx: &mut TestAppCont
     };
     let expected_all = [
         "pods",
+        "cronjobs.batch",
         "deployments.apps",
         "replicationcontrollers",
         "jobs.batch",
-        "cronjobs.batch",
     ];
+    let empty_kinds = |cx: &mut TestAppContext| -> Vec<String> {
+        nav.read_with(cx, |n, _| {
+            n.view_state().unwrap().sections[0]
+                .entries
+                .iter()
+                .filter(|e| e.empty)
+                .map(|e| e.kind.clone())
+                .collect()
+        })
+    };
 
     assert_eq!(workload_kinds(cx), ["pods", "cronjobs.batch"]);
     assert_eq!(
@@ -242,39 +252,54 @@ async fn expanding_and_selecting_keep_fixed_discovery_order(cx: &mut TestAppCont
         ]
     );
 
-    // Expanding shows all kinds in fixed discovery order, with the more row still at the end.
+    // Expanding keeps the more row in place and opens the empty kinds below it, dimmed, in
+    // discovery order.
     t.click(cx, "nav-more-Workloads");
     assert_eq!(workload_kinds(cx), expected_all);
+    assert_eq!(
+        empty_kinds(cx),
+        ["deployments.apps", "replicationcontrollers", "jobs.batch"]
+    );
     let rows = nav.read_with(cx, |n, _| n.rows());
     assert_eq!(
         rows[..8],
         [
             NavRow::Section("Workloads".into()),
             NavRow::Kind(pods.clone()),
+            NavRow::Kind(cronjobs.clone()),
+            NavRow::More("Workloads".into()),
             NavRow::Kind(deployments.clone()),
             NavRow::Kind(rc.clone()),
             NavRow::Kind(jobs.clone()),
-            NavRow::Kind(cronjobs.clone()),
-            NavRow::More("Workloads".into()),
             NavRow::Section("Network".into()),
         ]
     );
 
-    // Collapsing and selecting a hidden kind shows it in its fixed place, not at the top or end.
+    // Collapsing and selecting a hidden kind shows it in its discovery place, still dimmed.
     t.click(cx, "nav-more-Workloads");
     nav.update(cx, |nav, cx| nav.set_selected(Some(rc.clone()), cx));
     assert_eq!(
         workload_kinds(cx),
         ["pods", "replicationcontrollers", "cronjobs.batch"]
     );
+    assert_eq!(empty_kinds(cx), ["replicationcontrollers"]);
     assert_eq!(
         t.label(cx, "nav-more-Workloads").as_deref(),
         Some("2 empty")
     );
 
-    // Expanding again keeps the exact same discovery order.
+    // Expanding again opens the two still hidden below the row.
     t.click(cx, "nav-more-Workloads");
-    assert_eq!(workload_kinds(cx), expected_all);
+    assert_eq!(
+        workload_kinds(cx),
+        [
+            "pods",
+            "replicationcontrollers",
+            "cronjobs.batch",
+            "deployments.apps",
+            "jobs.batch",
+        ]
+    );
 }
 
 // covers UP-57: On view mode shows the full tree, and nothing is folded while folding is off.

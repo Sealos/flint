@@ -857,6 +857,8 @@ pub struct NavEntryState {
     /// Objects with problems (`3`), `3+` with clusters unchecked, or `?` when none could be
     /// checked. Absent when every cluster was checked and has none.
     pub problems: Option<String>,
+    /// Known to have no objects while folding; drawn dimmed.
+    pub empty: bool,
 }
 
 /// The open resource list.

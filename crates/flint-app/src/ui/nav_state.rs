@@ -79,6 +79,7 @@ impl NavPanel {
                             marker: None,
                             badge: None,
                             problems: None,
+                            empty: false,
                         });
                         let kind = |entry: &flint_core::NavEntry| NavEntryState {
                             kind: entry.id.to_string(),
@@ -92,14 +93,21 @@ impl NavPanel {
                                 .and_then(|set| set.coverage(&entry.id))
                                 .and_then(|coverage| coverage.badge()),
                             problems: self.problems.get(&entry.id).map(|badge| badge.text.clone()),
+                            empty: self.is_empty_kind(&entry.id),
                         };
-                        // In the order the navigation draws them: kinds in discovery order,
-                        // followed by External Secrets when present.
+                        // In the order the navigation draws them: the shown kinds, External
+                        // Secrets when present, then the empty kinds under their expanded row.
+                        let hidden = if more_expanded {
+                            folded.hidden.as_slice()
+                        } else {
+                            &[]
+                        };
                         folded
-                            .visible_entries(more_expanded)
-                            .into_iter()
-                            .map(kind)
+                            .shown
+                            .iter()
+                            .map(|entry| kind(entry))
                             .chain(external)
+                            .chain(hidden.iter().map(|entry| kind(entry)))
                             .collect()
                     },
                 }

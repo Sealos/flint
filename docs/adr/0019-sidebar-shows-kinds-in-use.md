@@ -10,7 +10,8 @@ they can open.
   filter does not change it. In a cluster set ([ADR-0014](./0014-cluster-sets-and-combined-views.md)) a kind is in use
   if any member has an object of it.
 - **Folding:** the kinds not in use collapse into a dimmed **"… N more"** row at the end of their section, which
-  expands in place. Whether it is expanded is remembered per cluster.
+  stays in place and opens the empty kinds below itself. Empty kinds are drawn dimmed wherever they show. Whether it
+  is expanded is remembered per cluster.
 - **CRD groups** follow the same rule: empty CRDs go under the group's "… N more". A group with no objects at all
   folds into one **"… N empty groups"** row at the end of the tree.
 - **Section headers:** a collapsed section's count is the number of its kinds in use. A built-in section with nothing
