@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::cluster::{self, CONNECT_TIMEOUT, ClusterId, ServerVersion};
+use crate::compare::ReadThrough;
 use crate::connection::member::{Member, ServerIdentity};
 use crate::credential::{CredentialSource, WriteCredential};
 use crate::discovery::ClusterDiscovery;
@@ -1380,7 +1381,7 @@ impl ClusterManager {
                 let _ = reply.send(result);
             }
             Request::FetchPinnedObject {
-                allow_kept,
+                through,
                 cluster,
                 pin,
                 kind,
@@ -1394,7 +1395,8 @@ impl ClusterManager {
                     return;
                 }
                 let kept = || {
-                    if !allow_kept || self.paused(&cluster) || namespace.is_none() {
+                    if through == ReadThrough::Slot || self.paused(&cluster) || namespace.is_none()
+                    {
                         return None;
                     }
                     // Kept feeds watch these typed resources without slot discovery.
@@ -1402,17 +1404,22 @@ impl ClusterManager {
                     let (_, client) = self.kept_read_client(&cluster)?;
                     Some((client, Some(info)))
                 };
-                let slot = self.client(&cluster).map(|client| {
+                let slot = || {
+                    let client = self
+                        .client(&cluster)
+                        .filter(|_| through != ReadThrough::Kept)?;
                     let info = self
                         .cluster(&cluster)
                         .and_then(|c| c.discovery.as_ref())
                         .and_then(|d| d.kind(&kind).cloned());
-                    (client, info)
-                });
-                // The kept feed's own read client comes first. The slot's read client is for a
-                // cluster whose slot serves the watch. Neither connects nor signs in here.
-                let Some((client, info)) = kept().or(slot) else {
-                    let _ = reply.send(Err(format!("\"{cluster}\" is not connected")));
+                    Some((client, info))
+                };
+                let Some((client, info)) = kept().or_else(slot) else {
+                    let why = match through {
+                        ReadThrough::Kept => "is not kept watching now",
+                        ReadThrough::Slot | ReadThrough::KeptOrSlot => "is not connected",
+                    };
+                    let _ = reply.send(Err(format!("\"{cluster}\" {why}")));
                     return;
                 };
                 let Some(info) = info else {

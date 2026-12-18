@@ -42,6 +42,17 @@ pub const OTHER_SCOPE: &str = "this kind has a different scope on this cluster";
 /// are written `.key` or `["key"]`, and items `[0]` or `[name="..."]`.
 const ORDER: &str = "[order]";
 
+/// Which of a cluster's existing read clients a comparison reads through. None of them connects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadThrough {
+    /// The cluster's own connection.
+    Slot,
+    /// The kept-watching feed's connection, else the cluster's own: the side with the problem.
+    KeptOrSlot,
+    /// The kept-watching feed's connection alone, under its consent: the healthy peer.
+    Kept,
+}
+
 /// The object compared on each cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompareTarget {

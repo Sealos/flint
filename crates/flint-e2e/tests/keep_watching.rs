@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use flint_core::cluster_status::{FeedSource, Presence};
-use flint_core::compare::CompareTarget;
+use flint_core::compare::{CompareTarget, ReadThrough};
 use flint_core::handle::{Command, Event, MemberStatus};
 use flint_core::keep_watching::{
     BackgroundSignIn, KeepWatching, MAX_WATCHED_CLUSTERS, PluginOffer, WatchedCluster,
@@ -1668,34 +1668,27 @@ async fn a_problem_comparison_reads_a_kept_cluster_without_connecting_it() {
     .await
     .expect("the cluster list");
     let runs = run_lines(&f.runs).len();
-    let read = |kind: KindId, name: &str, kept| {
+    let read = |kind: KindId, name: &str, through| {
         let target = CompareTarget {
             kind,
             namespace: Some("demo".to_owned()),
             name: name.to_owned(),
         };
-        f.core.handle.fetch_compare_object("b", &pin, target, kept)
+        f.core
+            .handle
+            .fetch_compare_object("b", &pin, target, through)
     };
     let web = || KindId::new("apps", "deployments");
 
-    let detail = read(web(), "web", true).await.unwrap();
+    let detail = read(web(), "web", ReadThrough::Kept).await.unwrap();
     assert_eq!(detail.object["kind"], "Deployment");
-    let refused = read(web(), "web", false).await.unwrap_err();
+    let refused = read(web(), "web", ReadThrough::Slot).await.unwrap_err();
     assert!(refused.contains("not connected"), "{refused}");
-    let refused = read(KindId::new("", "secrets"), "web", true)
+    let refused = read(KindId::new("", "secrets"), "web", ReadThrough::Kept)
         .await
         .unwrap_err();
-    assert!(refused.contains("not connected"), "{refused}");
+    assert!(refused.contains("not kept watching"), "{refused}");
 
-    settle().await;
-    let requests = f.b.requests();
-    assert_eq!(requests.iter().filter(|r| r.path == OBJECT).count(), 1);
-    assert!(
-        !requests
-            .iter()
-            .any(|r| r.path.contains("/namespaces/demo/secrets/"))
-    );
-    assert_eq!(run_lines(&f.runs).len(), runs, "no new sign-in");
     let state = f.core.handle.cluster_presence("b");
     assert!(
         matches!(
@@ -1709,4 +1702,23 @@ async fn a_problem_comparison_reads_a_kept_cluster_without_connecting_it() {
         ),
         "{state:?}"
     );
+
+    // Once it is no longer kept, nothing is left to read it through.
+    f.core.handle.send(Command::SetKeepWatching {
+        cluster: "b".to_owned(),
+        definition: None,
+    });
+    f.until_status(KeepWatching::Off).await;
+    let refused = read(web(), "web", ReadThrough::Kept).await.unwrap_err();
+    assert!(refused.contains("not kept watching"), "{refused}");
+
+    settle().await;
+    let requests = f.b.requests();
+    assert_eq!(requests.iter().filter(|r| r.path == OBJECT).count(), 1);
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.path.contains("/namespaces/demo/secrets/"))
+    );
+    assert_eq!(run_lines(&f.runs).len(), runs, "no new sign-in");
 }

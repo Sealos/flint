@@ -11,8 +11,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use flint_core::compare::{
-    CompareOptions, CompareRow, CompareTarget, Comparison, FieldValue, RowState, SideRead,
-    SideState, Verdict, compare,
+    CompareOptions, CompareRow, CompareTarget, Comparison, FieldValue, ReadThrough, RowState,
+    SideRead, SideState, Verdict, compare,
 };
 use flint_core::display::{ClusterNames, single_line};
 use flint_core::handle::ReadPin;
@@ -416,6 +416,7 @@ pub struct CompareView {
     pins: Vec<Option<ReadPin>>,
     /// The set members the columns were chosen among ([`CompareCandidates::scope`]).
     scope: Option<Vec<String>>,
+    /// A problem's cluster beside its healthy peer, which is read through its kept feed alone.
     problem_pair: bool,
     names: ClusterNames,
     reads: Vec<SideRead>,
@@ -522,12 +523,13 @@ impl CompareView {
                 let Some(pin) = self.pins[side].as_ref().filter(|_| held[side].is_none()) else {
                     return Task::ready(());
                 };
-                let fetch = self.core.fetch_compare_object(
-                    cluster,
-                    pin,
-                    self.target.clone(),
-                    self.problem_pair,
-                );
+                let through = match (self.problem_pair, *cluster == self.origin) {
+                    (false, _) => ReadThrough::Slot,
+                    (true, true) => ReadThrough::KeptOrSlot,
+                    (true, false) => ReadThrough::Kept,
+                };
+                let fetch =
+                    (self.core).fetch_compare_object(cluster, pin, self.target.clone(), through);
                 cx.spawn(async move |this, cx| {
                     let fetched = fetch.await;
                     let _ = this.update(cx, |view, cx| {

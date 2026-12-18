@@ -432,7 +432,9 @@ impl Workspace {
             if name == &row.cluster || self.problem_logs_blocked(name, cx).is_some() {
                 return false;
             }
-            if cluster.paused || !model.coverage(cluster).watching() {
+            // Compare reads the peer through its kept feed alone, so it needs one up.
+            let kept = model.keep_watching(name).is_some_and(|view| view.feed_up);
+            if cluster.paused || !kept || !model.coverage(cluster).watching() {
                 return false;
             }
             let Some(feed) = model.core().telemetry(name) else {
