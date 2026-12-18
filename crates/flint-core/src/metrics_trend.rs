@@ -211,6 +211,9 @@ struct ClusterTrend {
     last_at: Timestamp,
     /// A poll failed since the last sample, so the next one must not look contiguous.
     gap_pending: bool,
+    /// The newest poll recorded a sample: unlike `gap_pending`, also set by a sample that lands
+    /// in the current step.
+    newest_sampled: bool,
     /// When each step's poll finished, aligned with a [`Ring`] that ends at `step`: `None` for a
     /// step no poll took.
     times: VecDeque<Option<Timestamp>>,
@@ -224,6 +227,7 @@ impl ClusterTrend {
             step: 0,
             last_at: at,
             gap_pending: false,
+            newest_sampled: true,
             times: VecDeque::from([Some(at)]),
             total: Series::new(0),
             nodes: BTreeMap::new(),
@@ -365,6 +369,7 @@ impl TrendStore {
             _ => {
                 if let Some(trend) = self.clusters.get_mut(cluster) {
                     trend.gap_pending = true;
+                    trend.newest_sampled = false;
                 }
                 return;
             }
@@ -373,6 +378,7 @@ impl TrendStore {
             // A poll too soon after the last one, such as a new feed's first, updates the
             // current step, so the newest values are never those of a feed that stopped.
             trend.advance(at, self.window);
+            trend.newest_sampled = true;
         } else if self.clusters.len() >= MAX_CLUSTERS {
             return;
         } else {
@@ -387,6 +393,14 @@ impl TrendStore {
                 .min(MAX_NODES.saturating_sub(used));
             trend.write(list, room, window);
         }
+    }
+
+    /// Whether `cluster`'s newest poll recorded a sample: `false` with no history, or once a
+    /// poll failed or returned no nodes after the last sample.
+    pub fn newest_poll_sampled(&self, cluster: &str) -> bool {
+        self.clusters
+            .get(cluster)
+            .is_some_and(|trend| trend.newest_sampled)
     }
 
     /// Forgets a cluster, for when it goes cold.
@@ -504,6 +518,31 @@ mod tests {
         let all = read(store, scope, now);
         assert_eq!(all.len(), TREND_SAMPLES);
         all[TREND_SAMPLES - n..].to_vec()
+    }
+
+    #[test]
+    fn the_newest_poll_is_sampled_until_one_fails_or_returns_nothing() {
+        let mut store = TrendStore::new();
+        assert!(!store.newest_poll_sampled(CLUSTER));
+        store.record(CLUSTER, at(0), &one(1));
+        assert!(store.newest_poll_sampled(CLUSTER));
+        store.record(CLUSTER, at(15), &failed());
+        assert!(!store.newest_poll_sampled(CLUSTER));
+        store.record(CLUSTER, at(30), &one(2));
+        assert!(store.newest_poll_sampled(CLUSTER));
+        store.record(CLUSTER, at(45), &list(Vec::new()));
+        assert!(!store.newest_poll_sampled(CLUSTER));
+    }
+
+    #[test]
+    fn a_sample_in_the_same_step_after_a_failed_poll_is_the_newest() {
+        // A replacement feed's first poll lands seconds after the old feed's failed one.
+        let mut store = TrendStore::new();
+        store.record(CLUSTER, at(0), &one(1));
+        store.record(CLUSTER, at(1), &failed());
+        store.record(CLUSTER, at(3), &one(2));
+        assert!(store.newest_poll_sampled(CLUSTER));
+        assert_eq!(tail(&store, TrendScope::Total, at(3), 1), [Some(2)]);
     }
 
     #[test]

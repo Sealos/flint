@@ -405,14 +405,51 @@ fn member_with_metrics(
     }
 }
 
+/// `member` with its node list read, so its thresholds are judged against allocatable.
+fn nodes_listed(mut member: MemberRead) -> MemberRead {
+    use flint_core::telemetry::{KindCheck, WatchedKind};
+    let telemetry = member.telemetry.as_mut().unwrap();
+    for (kind, check) in Arc::make_mut(&mut telemetry.snapshot).kinds.iter_mut() {
+        if *kind == WatchedKind::Nodes {
+            *check = KindCheck::Current;
+        }
+    }
+    member
+}
+
+#[test]
+fn a_card_says_its_thresholds_wait_while_the_node_list_loads() {
+    let now = Timestamp::from_second(1_800_000_000).unwrap();
+    let model = build(
+        vec![member_with_metrics(
+            "member",
+            MetricsCheck::Current { nodes: 1 },
+            Some((now, 250, 64)),
+        )],
+        now,
+    );
+    assert_eq!(
+        model.card("member").unwrap().note().as_deref(),
+        Some("Thresholds for CPU and memory wait for the node list.")
+    );
+}
+
 #[test]
 fn cards_show_each_members_own_metrics() {
     let now = Timestamp::from_second(1_800_000_000).unwrap();
     let current = MetricsCheck::Current { nodes: 1 };
     let model = build(
         vec![
-            member_with_metrics("active", current.clone(), Some((now, 250, 64))),
-            member_with_metrics("member", current, Some((now, 750, 128))),
+            nodes_listed(member_with_metrics(
+                "active",
+                current.clone(),
+                Some((now, 250, 64)),
+            )),
+            nodes_listed(member_with_metrics(
+                "member",
+                current,
+                Some((now, 750, 128)),
+            )),
         ],
         now,
     );
@@ -425,6 +462,29 @@ fn cards_show_each_members_own_metrics() {
             Some("Thresholds need a nonzero allocatable amount for CPU and memory.")
         );
     }
+}
+
+#[test]
+fn a_card_keeps_its_sample_while_a_new_feed_waits_for_its_first_poll() {
+    // The member's feed was replaced: the new one has read the kinds, not yet the metrics, and
+    // the cluster's history still holds the sample the earlier feed took.
+    let now = Timestamp::from_second(1_800_000_000).unwrap();
+    let model = build(
+        vec![member_with_metrics(
+            "member",
+            MetricsCheck::Waiting,
+            Some((now, 250, 64)),
+        )],
+        now,
+    );
+    let card = model.card("member").unwrap();
+    assert_eq!(card.state, CardState::Live);
+    assert_eq!(card.cpu.as_ref().unwrap().value.as_deref(), Some("250m"));
+    assert_eq!(
+        card.memory.as_ref().unwrap().value.as_deref(),
+        Some("64 MiB")
+    );
+    assert_ne!(card.note().as_deref(), Some(super::super::METRICS_WAITING));
 }
 
 #[test]

@@ -962,6 +962,65 @@ fn before_the_first_poll_metrics_are_waiting() {
 }
 
 #[test]
+fn a_feed_taking_over_shows_the_clusters_recent_sample_until_its_first_poll() {
+    // A new feed of the cluster has read its kinds but not polled metrics yet; the history the
+    // earlier feed wrote holds a sample from the newest step.
+    let snapshot = TelemetrySnapshot {
+        capacity: Some(one_node_capacity(2_000_000_000, 4 << 30)),
+        ..snapshot(Availability::Checked, MetricsCheck::Waiting)
+    };
+    let store = trends(&[(500_000_000, 1 << 30), (1_500_000_000, 2 << 30)]);
+    let model = build(&snapshot, &store, Some(&[]), Some(&[]));
+    let MetricsPanel::Tiles {
+        cpu,
+        memory,
+        notice,
+    } = &model.metrics
+    else {
+        panic!("{:?}", model.metrics);
+    };
+    assert_eq!(cpu.value.as_deref(), Some("1.50 cores"));
+    assert_eq!(memory.value.as_deref(), Some("2.0 GiB"));
+    assert_eq!(cpu.level, ThresholdLevel::Healthy);
+    assert_eq!(*notice, None);
+}
+
+#[test]
+fn a_feed_taking_over_after_a_failed_poll_waits_for_its_own() {
+    let mut store = trends(&[(500_000_000, 1 << 30), (1_500_000_000, 2 << 30)]);
+    store.record(CLUSTER, now(), &Err(MetricsError::NotInstalled));
+    let snapshot = TelemetrySnapshot {
+        capacity: Some(one_node_capacity(2_000_000_000, 4 << 30)),
+        ..snapshot(Availability::Checked, MetricsCheck::Waiting)
+    };
+    let model = build(&snapshot, &store, Some(&[]), Some(&[]));
+    assert_eq!(model.metrics, MetricsPanel::Waiting);
+}
+
+#[test]
+fn a_feed_with_only_an_old_sample_waits_for_its_first_poll() {
+    let store = trends(&[(500_000_000, 1 << 30)]);
+    let later = now()
+        .checked_add(jiff::SignedDuration::from_secs(
+            POLL_INTERVAL.as_secs() as i64 * 10,
+        ))
+        .unwrap();
+    let model = DashboardModel::build(&DashboardInput {
+        snapshot: &snapshot(Availability::Checked, MetricsCheck::Waiting),
+        trends: &store,
+        thresholds: &Thresholds::default(),
+        events_missing: Missing::Loading,
+        claims_missing: Missing::Loading,
+        warning_events: Some(&[]),
+        pending_claims: Some(&[]),
+        node_usage: &UsageRead::Waiting,
+        server: None,
+        now: later,
+    });
+    assert_eq!(model.metrics, MetricsPanel::Waiting);
+}
+
+#[test]
 fn amounts_read_in_their_units() {
     assert_eq!(format_cpu(250_000_000), "250m");
     assert_eq!(format_cpu(1_000_000_000), "1.00 cores");

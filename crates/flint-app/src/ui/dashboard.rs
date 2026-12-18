@@ -910,9 +910,44 @@ fn used_percent(used: u64, whole: Option<u64>) -> Option<u64> {
     Some(u64::try_from(percent).unwrap_or(u64::MAX))
 }
 
+/// Whether the cluster's history holds a sample of `resource` in the newest steps that may hold
+/// the current value.
+fn recent_sample(samples: &[Option<u64>]) -> bool {
+    samples
+        .iter()
+        .rev()
+        .take(CURRENT_VALUE_STEPS)
+        .any(Option::is_some)
+}
+
+/// The cluster's total of `resource` at each step up to `input.now`, oldest first.
+fn total_samples(input: &DashboardInput<'_>, resource: TrendResource) -> Vec<Option<u64>> {
+    input
+        .trends
+        .series(
+            &input.snapshot.cluster,
+            TrendScope::Total,
+            resource,
+            input.now,
+        )
+        .map(Iterator::collect)
+        .unwrap_or_default()
+}
+
 fn metrics(input: &DashboardInput<'_>) -> MetricsPanel {
     let notice = match &input.snapshot.metrics {
-        MetricsCheck::Waiting => return MetricsPanel::Waiting,
+        // A feed that has not polled yet, such as one taking over from an earlier feed of the
+        // cluster, still has that feed's recent samples in the cluster's history: those show
+        // until its own poll ends, so a card that had a sample never goes back to waiting.
+        // A poll that failed or returned no nodes since that sample leaves nothing to show.
+        MetricsCheck::Waiting
+            if !input.trends.newest_poll_sampled(&input.snapshot.cluster)
+                || (!recent_sample(&total_samples(input, TrendResource::Cpu))
+                    && !recent_sample(&total_samples(input, TrendResource::Memory))) =>
+        {
+            return MetricsPanel::Waiting;
+        }
+        MetricsCheck::Waiting => None,
         MetricsCheck::Unavailable(MetricsError::NotInstalled) => {
             return MetricsPanel::NotInstalled {
                 install_command: install_command(&input.snapshot.cluster),
@@ -1010,7 +1045,8 @@ fn usage_notice(
     nodes_changed: bool,
 ) -> Option<String> {
     // Without the node list there is no allocatable amount, whatever the metrics say.
-    let nodes = match kind_missing(snapshot.kind(WatchedKind::Nodes)) {
+    let nodes_missing = kind_missing(snapshot.kind(WatchedKind::Nodes));
+    let nodes = match &nodes_missing {
         Some(Missing::Because(why)) => Some(format!("Cannot list nodes: {why}.")),
         _ => None,
     };
@@ -1034,6 +1070,9 @@ fn usage_notice(
             "Thresholds for {missing} need the node list. {nodes}"
         ));
     }
+    if nodes_missing == Some(Missing::Loading) {
+        return Some(format!("Thresholds for {missing} wait for the node list."));
+    }
     if nodes_changed {
         return Some(format!(
             "Thresholds for {missing} wait for the next sample: the nodes changed since it was taken."
@@ -1053,27 +1092,19 @@ fn metric_tile(
     format: fn(u64) -> String,
 ) -> MetricTile {
     // An empty answer records nothing in the trend, so only the poll's own node count shows it.
-    let current = matches!(input.snapshot.metrics, MetricsCheck::Current { nodes } if nodes > 0);
-    let samples: Vec<Option<u64>> = input
-        .trends
-        .series(
-            &input.snapshot.cluster,
-            TrendScope::Total,
-            resource,
-            input.now,
-        )
-        .map(Iterator::collect)
-        .unwrap_or_default();
+    // Before a feed's first poll, the history's recent sample stands for it.
+    let current = match input.snapshot.metrics {
+        MetricsCheck::Current { nodes } => nodes > 0,
+        MetricsCheck::Waiting => true,
+        MetricsCheck::Unavailable(_) => false,
+    };
+    let samples = total_samples(input, resource);
     let times: Vec<Option<Timestamp>> = input
         .trends
         .sample_times(&input.snapshot.cluster, input.now)
         .map(Iterator::collect)
         .unwrap_or_default();
-    let recent = samples
-        .iter()
-        .rev()
-        .take(CURRENT_VALUE_STEPS)
-        .any(Option::is_some);
+    let recent = recent_sample(&samples);
     let value = (current && recent)
         .then(|| latest_poll_total(input, resource))
         .flatten();
