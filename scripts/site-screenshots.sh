@@ -6,7 +6,7 @@
 # <shots-dir> holds site-<scene>-light.png and site-<scene>-dark.png, as written by
 # `crates/flint-e2e/tests/app/site_shots.rs` into FLINT_AUTOMATION_SCREENSHOTS. For each it writes
 # into site/img/: <scene>-<theme>-1280.webp, <scene>-<theme>-<width>.webp at the native width
-# when wider, and <scene>-<theme>.png at 1280 wide; and og.png (1200x630) from the dark Home shot.
+# when wider, and <scene>-<theme>-1280.png; and og.png (1200x630) from the dark Home shot.
 # Metadata is stripped, files are mode 0644. Needs cwebp (brew install webp) and sips.
 set -euo pipefail
 
@@ -41,8 +41,8 @@ for png in "$shots"/site-*-light.png "$shots"/site-*-dark.png; do
     webp_at "$png" "$width" "$out/$name-$width.webp"
     written+=("$name-$width.webp")
   fi
-  png_at "$png" 1280 "$out/$name.png"
-  written+=("$name.png")
+  png_at "$png" 1280 "$out/$name-1280.png"
+  written+=("$name-1280.png")
 done
 [ "$found" = 1 ] || { echo "no site-*-light.png or site-*-dark.png in $shots" >&2; exit 1; }
 

@@ -348,7 +348,46 @@ fn stage(fake: &FakeApiServer, cluster: &Cluster) -> Result<()> {
             ),
         );
     }
+    add_deployment(fake, "checkout", "ghcr.io/acme/checkout:2.8.1", 2)?;
     fake.set_metrics(&MetricsTarget::node(NODE), cluster.cpu, cluster.memory);
+    Ok(())
+}
+
+/// A Deployment `name` of `image` in the shop with `replicas` ready, made from the fixtures' `web`.
+fn add_deployment(fake: &FakeApiServer, name: &str, image: &str, replicas: u32) -> Result<()> {
+    let deployments = fake.gvr("deployments");
+    let mut object = fake
+        .object(&deployments, Some("demo"), "web")
+        .context("the fixtures' web Deployment")?;
+    object["metadata"]["name"] = name.into();
+    object["metadata"]["namespace"] = NS.into();
+    object["metadata"]["uid"] = format!("uid-deployment-{name}").into();
+    object["metadata"]["creationTimestamp"] = ago(40 * DAY).into();
+    if let Some(meta) = object["metadata"].as_object_mut() {
+        meta.remove("resourceVersion");
+    }
+    object["spec"]["replicas"] = replicas.into();
+    let container = &mut object["spec"]["template"]["spec"]["containers"][0];
+    container["name"] = name.into();
+    container["image"] = image.into();
+    let count = replicas.to_string();
+    let ready = format!("{replicas}/{replicas}");
+    let selector = format!("app.kubernetes.io/name={name}");
+    let row = fake.new_row(
+        &deployments,
+        Some(NS),
+        name,
+        &[
+            ("Ready", &ready),
+            ("Up-to-date", &count),
+            ("Available", &count),
+            ("Containers", name),
+            ("Images", image),
+            ("Selector", &selector),
+        ],
+    );
+    fake.set_row(&deployments, row);
+    fake.set_object(&deployments, object);
     Ok(())
 }
 
@@ -616,6 +655,68 @@ fn site_logs() -> Result<()> {
         |dock| dock.contains(last),
     )?;
     shoot(&app, "logs")?;
+    app.quit()?;
+    Ok(())
+}
+
+// Rollout Restart across the production set: the one confirmation, listing each member.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn site_fleet_confirm() -> Result<()> {
+    const ROWS: &str = "/sets/open/list/rows";
+    let fleet = Fleet::start()?;
+    let app = fleet.launch()?;
+    wait_for_cards(&app)?;
+    app.dispatch("cluster_sets::OpenClusterSet", json!({"name": SET}))?;
+    app.wait_for("/sets/open/label", Equals(SET.into()))?;
+    app.dispatch("workspace::SetNamespaces", json!({"namespaces": [NS]}))?;
+    app.open_view("deployments.apps")?;
+    app.wait_for("/sets/open/list/kind", Equals("deployments.apps".into()))?;
+    let state = app.wait_for(
+        ROWS,
+        Any(json!({"name": "checkout", "cells_by_column": {"Cluster": TROUBLED}})),
+    )?;
+    app.wait_for(ROWS, Test::at_least(3))?;
+    let id = state["sets"]["open"]["list"]["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["name"] == "checkout" && row["cells_by_column"]["Cluster"] == TROUBLED)
+        .and_then(|row| row["id"].as_str())
+        .context("the troubled cluster's checkout row")?
+        .to_owned();
+    app.click(&id)?;
+    app.wait_for("/detail/name", Equals("checkout".into()))?;
+    app.wait_for("/detail/fetch", Equals("loaded".into()))?;
+    wait_offered(&app, "cluster_sets::RestartAcrossSet")?;
+    app.dispatch("cluster_sets::RestartAcrossSet", Value::Null)?;
+    until(
+        "the plan for every member",
+        || app.state().unwrap_or(Value::Null),
+        |state| {
+            let text = state["dialog"]["text"].as_str().unwrap_or_default();
+            CLUSTERS
+                .iter()
+                .filter(|c| c.name.starts_with("prod-"))
+                .all(|c| text.contains(c.name))
+                && state["dialog"]["buttons"]
+                    .as_array()
+                    .is_some_and(|b| b.len() > 1)
+        },
+    )?;
+    shoot(&app, "fleet-confirm")?;
+    app.dispatch("ui::Cancel", Value::Null)?;
+    app.wait_for("/dialog", Equals(Value::Null))?;
+    // Only the preview's dry runs reached the clusters.
+    for cluster in &CLUSTERS {
+        let fake = fleet.server(cluster.name);
+        anyhow::ensure!(
+            fake.writes().iter().all(|w| w.query.contains("dryRun=All")),
+            "{}: {:?}",
+            cluster.name,
+            fake.writes()
+        );
+    }
     app.quit()?;
     Ok(())
 }
