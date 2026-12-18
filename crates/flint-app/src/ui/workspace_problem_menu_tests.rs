@@ -460,6 +460,8 @@ async fn a_problem_rows_logs_never_reuse_an_unbound_tab(cx: &mut TestAppContext)
     let dir = tempfile::tempdir().unwrap();
     let (t, row) = home_with_beta_crash(cx, dir.path(), ReadOn::Now).await;
     connect_beta(cx, &t);
+    // Home as it is read with kind-beta connected, so drawing it reads nothing again.
+    show_home(cx, &t, ReadOn::Now);
     let workspace = t.workspace.clone();
     cx.update_window(t.window, |_, window, cx| {
         workspace.update(cx, |ws, cx| {
