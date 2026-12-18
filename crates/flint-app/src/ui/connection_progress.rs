@@ -4,13 +4,14 @@ use std::time::{Duration, Instant};
 
 use flint_core::{ClusterSummary, ConnectionProgress, SignInWait, display};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::*;
 
 use super::registry::{self, CancelConnection};
 use super::workspace::server_text;
 
-/// How long a connection stays a plain "Connecting…" before naming its server and time.
+/// How long a connection runs before showing its elapsed time (and the notice over an open view).
 const DETAIL_AFTER: Duration = Duration::from_secs(5);
 
 /// `12s`, or `3m 05s` from a minute on.
@@ -33,6 +34,33 @@ fn connecting_text(server: Option<&str>, elapsed: Duration) -> Option<String> {
             elapsed_text(elapsed)
         )
     })
+}
+
+/// The connecting screen's own line: `Connecting to <server>…` for the first [`DETAIL_AFTER`],
+/// then `Connecting to <server> · <elapsed>`. The server is sanitized and kept on one line, since
+/// it comes from a kubeconfig.
+fn connecting_label(server: Option<&str>, elapsed: Option<Duration>) -> String {
+    elapsed
+        .and_then(|elapsed| connecting_text(server, elapsed))
+        .unwrap_or_else(|| {
+            format!(
+                "Connecting to {}…",
+                display::single_line(&server_text(server))
+            )
+        })
+}
+
+/// The line on the connecting screen: the sign-in wait if one is holding it up, else
+/// [`connecting_label`].
+fn connecting_screen_text(
+    server: Option<&str>,
+    progress: Option<&ConnectionProgress>,
+    waiting: Option<&str>,
+) -> String {
+    match waiting {
+        Some(phrase) => sign_in_wait_text(phrase),
+        None => connecting_label(server, progress.map(|p| p.since.elapsed())),
+    }
 }
 
 /// What `cluster`'s sign-in says while it waits, lowercase: for another cluster's sign-in (whose
@@ -103,23 +131,22 @@ pub(super) fn connecting(
     waiting_for: Option<&str>,
     theme: &Theme,
 ) -> AnyElement {
-    let detail = attempt_text(cluster.info.server.as_deref(), progress, waiting_for);
-    let Some(detail) = detail else {
-        return div()
-            .text_sm()
-            .text_color(theme.muted_foreground)
-            .child("Connecting…")
-            .into_any_element();
-    };
+    let detail = connecting_screen_text(cluster.info.server.as_deref(), progress, waiting_for);
     v_flex()
         .gap_2()
         .items_center()
         .max_w(px(640.))
         .child(
-            div()
+            h_flex()
+                .id("connection-status")
+                .aria_label(detail.clone())
+                .gap_2()
+                .items_center()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(detail),
+                .child(Spinner::new().small())
+                .child(detail)
+                .test_support(),
         )
         .child(cancel_button())
         .into_any_element()
@@ -177,9 +204,14 @@ pub(super) fn retry_notice(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use flint_core::{ConnectionProgress, SignInWait};
+    use flint_core::{ConnectionProgress, ConnectionState, SignInWait};
+    use gpui_kit::TestAppContext;
 
-    use super::{attempt_text, connecting_text, elapsed_text, retry_text, sign_in_wait_phrase};
+    use super::super::support_tests::open_workspace;
+    use super::{
+        attempt_text, connecting_label, connecting_screen_text, connecting_text, elapsed_text,
+        retry_text, sign_in_wait_phrase,
+    };
 
     fn progress(now: Instant, next_retry: Option<Duration>) -> ConnectionProgress {
         ConnectionProgress {
@@ -244,5 +276,62 @@ mod tests {
     fn no_waiting_retry_shows_nothing() {
         let now = Instant::now();
         assert_eq!(retry_text(&progress(now, None), now), None);
+    }
+
+    #[test]
+    fn the_connecting_screen_names_the_server_at_once() {
+        let server = Some("https://user:secret@example.test:6443/");
+        assert_eq!(
+            connecting_label(server, None),
+            "Connecting to https://example.test:6443…"
+        );
+        assert_eq!(
+            connecting_label(server, Some(Duration::ZERO)),
+            "Connecting to https://example.test:6443…"
+        );
+        assert_eq!(
+            connecting_label(server, Some(Duration::from_millis(4_999))),
+            "Connecting to https://example.test:6443…"
+        );
+        assert_eq!(
+            connecting_label(server, Some(Duration::from_secs(5))),
+            "Connecting to https://example.test:6443 · 5s"
+        );
+
+        let started = progress(Instant::now(), None);
+        assert_eq!(
+            connecting_screen_text(server, Some(&started), None),
+            "Connecting to https://example.test:6443…"
+        );
+        let other = sign_in_wait_phrase("sel", &SignInWait::Behind("eks\nprod".into()));
+        assert_eq!(
+            connecting_screen_text(server, Some(&started), Some(&other)),
+            "Waiting for the sign-in of eks\\u{a}prod"
+        );
+    }
+
+    // #1335: Cancel and the target server are on the connecting screen as soon as Connect starts,
+    // without waiting for DETAIL_AFTER.
+    #[gpui_kit::test]
+    async fn cancel_is_present_immediately_after_connect(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        t.activate(cx, "kind-alpha").await;
+        t.wait_for_state(cx, "kind-alpha", |s| {
+            matches!(s, ConnectionState::Connecting)
+        })
+        .await;
+
+        assert_eq!(
+            t.label(cx, "connection-status").as_deref(),
+            Some(format!("Connecting to {}…", t.server).as_str()),
+        );
+        assert_eq!(t.label(cx, "connection-cancel").as_deref(), Some("Cancel"));
+
+        t.click(cx, "connection-cancel");
+        t.wait_for_state(cx, "kind-alpha", |s| {
+            matches!(s, ConnectionState::Failed(_))
+        })
+        .await;
     }
 }
