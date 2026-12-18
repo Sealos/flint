@@ -48,7 +48,7 @@ impl SetDashboardModel {
             totals: self
                 .totals
                 .iter()
-                .filter(|total| !total.hidden())
+                .filter(|total| !total.hidden(self.cards.len()))
                 .map(|total| SetTotalState {
                     category: category_name(total.category),
                     label: category_label(total.category),

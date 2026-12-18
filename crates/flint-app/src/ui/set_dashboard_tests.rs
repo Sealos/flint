@@ -1512,8 +1512,8 @@ fn up_141_set_totals_keep_unknown_members_and_prefer_a_store_link() {
         Some("secretstores.external-secrets.io")
     );
     assert_eq!(total(&model, ProblemCategory::Karpenter).known, 0);
-    assert!(total(&assemble(vec![member("d", Some(0), None)]), category).hidden());
-    assert!(!total(&assemble(vec![member("c", None, None)]), category).hidden());
+    assert!(total(&assemble(vec![member("d", Some(0), None)]), category).hidden(1));
+    assert!(!total(&assemble(vec![member("c", None, None)]), category).hidden(1));
 }
 
 // #1261: coming back to a set's overview draws what it last showed at once, in the same update
@@ -1703,4 +1703,209 @@ async fn toggling_set_problems_and_home_problems_stay_independent(cx: &mut TestA
         view.read_with(cx, |view, _| view.model.problems.view_state().expanded),
         "set dashboard under Home is still expanded"
     );
+}
+
+// #1337: operator tiles (hidden_when_zero) stay hidden when known == 0 and at least one member
+// was counted (never showing "0+"), while keeping the NO_VALUE tile when no member could be
+// counted. Core categories always stay visible.
+#[test]
+fn operator_totals_hide_when_zero_on_counted_members_and_stay_when_all_missing() {
+    let with_count = |cluster: &str, category: ProblemCategory, count: Option<u32>| {
+        let counts = move |at| if at == category { count } else { Some(0) };
+        SetCard {
+            definition: 0,
+            tiles: tiles(counts),
+            counts: ProblemCounts::from_fn(counts),
+            ..card_with(cluster, CardState::Live, Some(0), cluster)
+        }
+    };
+
+    for category in ProblemCategory::ALL
+        .into_iter()
+        .filter(|category| category.hidden_when_zero())
+    {
+        // All counted and zero: hidden.
+        let all_zero = assemble(vec![
+            with_count("a", category, Some(0)),
+            with_count("b", category, Some(0)),
+        ]);
+        let tile = total(&all_zero, category);
+        assert!(tile.hidden(2), "{category:?} all zero should hide");
+
+        // One counted at zero, one missing: hidden (no "0+" operator tile).
+        let zero_plus = assemble(vec![
+            with_count("a", category, Some(0)),
+            with_count("b", category, None),
+        ]);
+        let tile = total(&zero_plus, category);
+        assert_eq!((tile.known, tile.missing), (0, 1));
+        assert!(
+            tile.hidden(2),
+            "{category:?} with known == 0 and one counted member should hide"
+        );
+        let name = super::super::category_name(category);
+        assert!(
+            zero_plus
+                .view_state()
+                .totals
+                .iter()
+                .all(|t| t.category != name),
+            "{category:?} should be omitted from view_state totals"
+        );
+
+        // No member could be counted: kept so NO_VALUE stays visible.
+        let all_missing = assemble(vec![
+            with_count("a", category, None),
+            with_count("b", category, None),
+        ]);
+        let tile = total(&all_missing, category);
+        assert_eq!(tile.value(2), NO_VALUE);
+        assert!(
+            !tile.hidden(2),
+            "{category:?} with no counted member should stay"
+        );
+        assert!(
+            all_missing
+                .view_state()
+                .totals
+                .iter()
+                .any(|t| t.category == name),
+            "{category:?} with no counted member should appear in view_state totals"
+        );
+
+        // Nonzero count with a missing member: shown as "2+".
+        let partial_nonzero = assemble(vec![
+            with_count("a", category, Some(2)),
+            with_count("b", category, None),
+        ]);
+        let tile = total(&partial_nonzero, category);
+        assert_eq!(tile.value(2), "2+");
+        assert!(
+            !tile.hidden(2),
+            "{category:?} with known > 0 should stay visible"
+        );
+    }
+
+    // Core categories stay visible even when known == 0 and a member is missing.
+    let core_partial = assemble(vec![
+        card_with("a", CardState::Live, Some(0), "a"),
+        card_with("b", CardState::Blocked("Paused".into()), None, "b"),
+    ]);
+    let failing = total(&core_partial, ProblemCategory::FailingPods);
+    assert_eq!(failing.value(2), "0+");
+    assert!(!failing.hidden(2));
+}
+
+// #1337: at the minimum window width, every visible total tile fits in the window and shows its
+// full count without clipping, while operator tiles with zero on counted members stay hidden.
+#[gpui_kit::test]
+async fn total_tiles_show_their_full_counts_at_the_minimum_window_width(cx: &mut TestAppContext) {
+    use crate::ui::workspace::MIN_WINDOW_SIZE;
+    use gpui_kit::{SharedString, VisualTestContext, px, size};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path()).await;
+    let (width, height) = MIN_WINDOW_SIZE;
+    VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(width), px(height)));
+
+    // `kind-alpha` has problems in every category except KEDA (0 on alpha, missing on beta, so
+    // KEDA must hide instead of showing "0+"). `kind-beta` is paused (missing) except we give
+    // `kind-alpha` and `kind-beta` distinct short kinds on a third member so ShortWorkloads tests
+    // the non-button `count_link` branch too.
+    let counted = |cluster: &str, short_kind: &'static str| {
+        let counts = |category| {
+            if category == ProblemCategory::Keda {
+                Some(0)
+            } else {
+                Some(12)
+            }
+        };
+        SetCard {
+            definition: 0,
+            short_kinds: vec![short_kind],
+            tiles: tiles(counts),
+            counts: ProblemCounts::from_fn(counts),
+            ..card_with(cluster, CardState::Live, Some(12), cluster)
+        }
+    };
+    let model = assemble(vec![
+        counted("kind-alpha", "deployments"),
+        counted("kind-gamma", "statefulsets"),
+        card_with(
+            "kind-beta",
+            CardState::Blocked("Paused".into()),
+            None,
+            "beta",
+        ),
+    ]);
+    let members = model.cards.len();
+    let visible: Vec<_> = model
+        .totals
+        .iter()
+        .filter(|total| !total.hidden(members))
+        .map(|total| (total.category, super::super::category_name(total.category)))
+        .collect();
+    assert!(
+        visible
+            .iter()
+            .any(|(cat, _)| *cat == ProblemCategory::ExternalSecrets),
+        "External Secrets total is visible"
+    );
+    assert!(
+        visible.iter().all(|(cat, _)| *cat != ProblemCategory::Keda),
+        "KEDA total with known == 0 and counted members is hidden"
+    );
+    assert!(
+        !total(&model, ProblemCategory::ShortWorkloads).opens,
+        "ShortWorkloads exercises the non-button count_link branch"
+    );
+
+    view.update(cx, |view, cx| view.set_model(model, cx));
+    render_frame(cx, &t);
+    render_frame(cx, &t);
+
+    cx.update_window(t.window, |_, window, _| {
+        assert!(
+            window.try_find("set-total-tile-keda").is_none(),
+            "hidden operator tile is not drawn"
+        );
+        for (_, name) in &visible {
+            let tile_id = SharedString::from(format!("set-total-tile-{name}"));
+            let link_id = SharedString::from(format!("set-total-{name}"));
+            let value_id = SharedString::from(format!("set-total-{name}-value"));
+            let tile = window
+                .try_find(tile_id.clone())
+                .unwrap_or_else(|| panic!("missing {tile_id}"))
+                .bounds();
+            let link = window
+                .try_find(link_id.clone())
+                .unwrap_or_else(|| panic!("missing {link_id}"))
+                .bounds();
+            let value = window
+                .try_find(value_id.clone())
+                .unwrap_or_else(|| panic!("missing {value_id}"))
+                .bounds();
+            assert!(
+                tile.left() >= px(0.) && tile.right() <= px(width),
+                "{tile_id} fits in minimum window width {width}: {tile:?}"
+            );
+            assert!(
+                value.size.width > px(0.) && value.size.height > px(0.),
+                "{value_id} has non-zero size: {value:?}"
+            );
+            assert!(
+                value.left() >= link.left()
+                    && value.right() <= link.right()
+                    && value.right() <= tile.right(),
+                "{value_id} ({value:?}) fits horizontally inside {link_id} ({link:?}) and {tile_id} ({tile:?})"
+            );
+            assert!(
+                value.top() >= link.top()
+                    && value.bottom() <= link.bottom()
+                    && value.bottom() <= tile.bottom(),
+                "{value_id} ({value:?}) fits vertically inside {link_id} ({link:?}) and {tile_id} ({tile:?})"
+            );
+        }
+    })
+    .unwrap();
 }

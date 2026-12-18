@@ -39,6 +39,9 @@ use super::{CATEGORY_NAMES, NO_VALUE, category_name};
 /// How often an open dashboard reads again with no change from any feed.
 pub(in crate::ui) const AGE_OUT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// The narrowest a total tile gets before the row wraps.
+const TOTAL_TILE_MIN_WIDTH: f32 = 160.;
+
 /// Open the combined list filtered to one member.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = cluster_sets, no_json)]
@@ -101,9 +104,9 @@ impl TotalTile {
     }
 
     /// Whether the total is left out: a count shown only when it is not zero, at zero on every
-    /// member. One a member could not count stays.
-    pub fn hidden(&self) -> bool {
-        self.category.hidden_when_zero() && self.known == 0 && self.missing == 0
+    /// counted member. One no member could count stays.
+    pub fn hidden(&self, members: usize) -> bool {
+        self.category.hidden_when_zero() && self.known == 0 && (self.missing as usize) < members
     }
 
     /// The tile in one line, for accessibility and tests.
@@ -452,13 +455,14 @@ impl Render for SetDashboardView {
         let mut reveals = Reveals::new(&self.blocks, &self.scroll);
         let totals = h_flex()
             .id("set-dashboard-totals")
+            .w_full()
             .flex_wrap()
             .gap_2()
             .children(
                 self.model
                     .totals
                     .iter()
-                    .filter(|t| !t.hidden())
+                    .filter(|t| !t.hidden(members))
                     .map(|total| {
                         let name = category_name(total.category);
                         let action = total.opens.then(|| OpenSetProblem {
@@ -470,7 +474,9 @@ impl Render for SetDashboardView {
                         div()
                             .id(SharedString::from(format!("set-total-tile-{name}")))
                             .aria_label(total.description(members))
-                            .w(px(150.))
+                            .flex_grow_1()
+                            .min_w(px(TOTAL_TILE_MIN_WIDTH))
+                            .max_w_full()
                             .p_1()
                             .rounded(theme.radius)
                             .border_1()
@@ -495,6 +501,7 @@ impl Render for SetDashboardView {
                                 ),
                                 cx,
                             ))
+                            .test_support()
                     }),
             )
             .test_support();
