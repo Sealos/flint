@@ -36,6 +36,8 @@ use super::registry::{
     SelectActionLogEntry, SelectNextActionLogEntry, SelectPreviousActionLogEntry,
 };
 
+/// Why an export refuses the log's own files: it would replace what it reads.
+const OWN_FILE: &str = "that file is the log itself. Choose another one.";
 /// The least time between two readings of a log that keeps growing.
 const FOLLOW_EVERY: Duration = Duration::from_millis(250);
 const ROW_HEIGHT: f32 = 26.;
@@ -216,6 +218,9 @@ impl ActionLogView {
                 Ok(Ok(Some(path))) => {
                     let read = core.read_action_log();
                     cx.background_spawn(async move {
+                        if core.is_action_log_file(&path) {
+                            return Err(OWN_FILE.to_owned());
+                        }
                         let log = read.await?;
                         let text = export(&log.entries).map_err(|e| e.to_string())?;
                         replace_file(&path, |mut file| file.write_all(text.as_bytes()))
@@ -463,6 +468,13 @@ impl ActionLogView {
                     "Could not be saved, so missing from this log: {}.",
                     entry_count(log.lost)
                 ),
+                theme.danger,
+            ));
+        }
+        if log.older_unread {
+            gaps.push(Self::text(
+                "action-log-older-unread",
+                "The older part of this log could not be read, so its entries are missing.",
                 theme.danger,
             ));
         }

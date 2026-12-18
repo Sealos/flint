@@ -420,7 +420,7 @@ async fn a_drain_is_logged_once_with_its_counts() {
                 force: false
             },
             DryRun::NotRun,
-            Outcome::Partial
+            Outcome::Partial { why: None }
         )
     );
     assert_eq!(
@@ -677,6 +677,54 @@ async fn a_write_that_did_not_go_through_is_logged_as_that() {
     assert!(stopped.iter().all(|entry| !entry.rolls_out));
 }
 
+/// Quits as the app does, and checks that this keeps within its time.
+async fn quit(core: &Core) {
+    let began = std::time::Instant::now();
+    core.handle.quit_action_log().await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(200), "{took:?}");
+}
+
+fn unknown() -> Outcome {
+    Outcome::Unclear {
+        why: "Flint quit before the cluster answered".to_owned(),
+    }
+}
+
+// covers UP-166: quitting during a slow write neither waits for it nor stops it. It has one
+// entry, whose outcome is unknown, also once the cluster does answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_under_way_at_quit_is_logged_once_as_unknown() {
+    let case = Case::deployment().await;
+    case.logs(WriteProposal::Scale { to: 4 }).await;
+    let review = case
+        .core
+        .handle
+        .review_write(case.target.clone(), WriteProposal::Scale { to: 5 })
+        .await
+        .unwrap();
+    let (held, hold) = Fault::hold();
+    case.server.inject(
+        held.on(&deployments())
+            .verb(Verb::Other)
+            .subresource("scale"),
+    );
+    let write = tokio::spawn(case.core.handle.run_write(review.into_intent()));
+    hold.reached().await;
+
+    quit(&case.core).await;
+    let logged = entries(&case.core).await;
+    assert_eq!(logged.len(), 2);
+    assert_eq!(logged[0].outcome, unknown());
+    assert!(logged[0].identity.is_some());
+    assert_eq!(logged[1].outcome, Outcome::Done);
+
+    hold.release();
+    write.await.unwrap().expect("the write was left alone");
+    assert_eq!(case.live()["spec"]["replicas"], 5);
+    assert_eq!(entries(&case.core).await, logged);
+}
+
 // covers UP-166: the log is there for a Flint started later, and goes on from there. An entry
 // says which kubeconfig user it went out as.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -870,6 +918,47 @@ async fn a_fleet_run_logs_every_member() {
             .iter()
             .all(|e| e.action == Action::Delete && e.outcome == Outcome::Done),
         "{logged:?}"
+    );
+}
+
+// covers UP-166: quitting during a fleet run keeps the member done, and logs the one under way,
+// and any begun before the process ends, as unknown. Each once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fleet_run_under_way_at_quit_is_logged_once_for_each_member() {
+    let fleet = Fleet::start().await;
+    let preview = fleet.preview(FleetAction::Scale { to: 7 }).await;
+    let (held, hold) = Fault::hold();
+    fleet.servers[1].inject(
+        held.on(&deployments())
+            .verb(Verb::Other)
+            .subresource("scale"),
+    );
+    let run = fleet
+        .core
+        .handle
+        .run_fleet(preview, FleetCancel::new(), |_| {});
+    let run = tokio::spawn(run);
+    hold.reached().await;
+
+    quit(&fleet.core).await;
+    let turns = |logged: Vec<Entry>| {
+        let mut turns: Vec<_> = logged
+            .into_iter()
+            .map(|e| (e.fleet.unwrap().turn, e.outcome))
+            .collect();
+        turns.sort_by_key(|(turn, _)| *turn);
+        turns
+    };
+    assert_eq!(
+        turns(entries(&fleet.core).await),
+        [(1, Outcome::Done), (2, unknown())]
+    );
+
+    hold.release();
+    run.await.unwrap();
+    assert_eq!(
+        turns(entries(&fleet.core).await),
+        [(1, Outcome::Done), (2, unknown()), (3, unknown())]
     );
 }
 

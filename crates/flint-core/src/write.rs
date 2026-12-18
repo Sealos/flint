@@ -786,8 +786,9 @@ impl CoreHandle {
         turn: Option<FleetTurn>,
     ) -> impl Future<Output = Result<WriteOutcome, WriteError>> + Send + 'static {
         let core = self.clone();
+        // Before the task starts, so a quit right now knows of the write.
+        let entry = self.action_log().begin(&intent, turn);
         let task = self.on_runtime(async move {
-            let entry = core.action_log().begin(&intent, turn);
             let write = async move {
                 check_bound(&intent)?;
                 let mut gate = RequestGate::new(core.clone(), &intent.target);

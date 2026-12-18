@@ -1059,6 +1059,8 @@ pub const STORED_WAIT: Duration = Duration::from_millis(300);
 /// Core work is mostly waiting on the network; blocking work (file reads, exec plugins) runs on
 /// tokio's separate blocking pool.
 const CORE_WORKER_THREADS: usize = 4;
+/// The most a quit waits for the action log's disk: well inside the app's whole 200 ms.
+const ACTION_LOG_QUIT_WAIT: Duration = Duration::from_millis(100);
 
 /// The front end's handle to the core. Cheap to clone; the runtime stops when the last clone is
 /// dropped.
@@ -1163,11 +1165,22 @@ impl CoreHandle {
         self.action_log.read()
     }
 
-    /// Waits until the writes under way have ended and the action log has written their entries.
-    /// For the way out, which does not wait for the log's thread, and within a bound: a write may
-    /// wait long for its cluster.
-    pub fn flush_action_log(&self) -> impl Future<Output = ()> + Send + use<> {
-        self.action_log.flush()
+    /// For a quit: at once, logs each write under way as having an unknown outcome, without
+    /// touching the write. The future resolves once the log is on disk, within
+    /// 100 ms in any case. Works on any executor.
+    pub fn quit_action_log(&self) -> impl Future<Output = ()> + Send + use<> {
+        let written = self.action_log.quit();
+        let wait = self
+            .runtime
+            .spawn(async move { tokio::time::timeout(ACTION_LOG_QUIT_WAIT, written).await });
+        async move {
+            let _ = wait.await;
+        }
+    }
+
+    /// Whether saving to `path` would replace the action log itself.
+    pub fn is_action_log_file(&self, path: &std::path::Path) -> bool {
+        self.action_log.is_own_file(path)
     }
 
     /// Moves each time this Flint adds to the action log.

@@ -45,12 +45,7 @@ fn names(read: &ActionLogRead) -> Vec<&str> {
 }
 
 fn pending(log: &ActionLog, name: &str) -> Pending {
-    Pending {
-        log: log.clone(),
-        entry: Some(Box::new(entry(name))),
-        noted: Arc::default(),
-        _under_way: log.under_way(),
-    }
+    log.start(Box::new(entry(name)))
 }
 
 fn outcome(stored: Stored) -> WriteOutcome {
@@ -337,46 +332,141 @@ async fn a_file_past_the_read_bound_shows_its_newest_entries() {
 }
 
 #[tokio::test]
-async fn a_flush_waits_for_what_was_logged_before_it() {
+async fn a_quit_writes_what_was_logged_before_it() {
     let dir = tempfile::tempdir().unwrap();
     let log = ActionLog::new(dir.path());
-    log.flush().await;
     for _ in 0..20 {
         drop(pending(&log, "web"));
     }
-    log.flush().await;
+    log.quit().await;
     let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
     assert_eq!(text.lines().count(), 20);
 }
 
-// covers UP-166: quitting while a write waits for its answer stops it; its entry is still kept.
 #[tokio::test]
-async fn a_flush_waits_for_a_write_under_way() {
+async fn a_quit_with_nothing_logged_makes_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    ActionLog::new(dir.path()).quit().await;
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+// covers UP-166: a write still waiting for its answer when Flint quits is logged at once, as
+// unknown, sent or not. It goes on, and answers what it did; its end adds no second entry. So
+// does one begun after the quit.
+#[tokio::test]
+async fn a_quit_logs_each_write_under_way_once_and_leaves_it_alone() {
     let dir = tempfile::tempdir().unwrap();
     let log = ActionLog::new(dir.path());
-    let write = tokio::spawn(pending(&log, "web").run(async {
+    let (answer, answered) = oneshot::channel::<()>();
+    let mut sent = Box::pin(pending(&log, "sent").run(async {
         note_sending();
-        std::future::pending().await
+        answered.await.unwrap();
+        Ok(outcome(Stored::Generation(2)))
     }));
-    tokio::task::yield_now().await;
-    let flush = log.flush();
-    tokio::pin!(flush);
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(20), &mut flush)
-            .await
-            .is_err(),
-        "the write has not ended"
-    );
-    write.abort();
-    flush.await;
+    assert!(futures::poll!(&mut sent).is_pending());
+    let checking = pending(&log, "checking");
+
+    log.quit().await;
+    let late = pending(&log, "late");
+    answer.send(()).unwrap();
+    let ended = sent.await.unwrap();
+    assert_eq!(ended.entry, None, "no rollout is followed into the log");
+    drop(checking);
+    late.run(async { Err(WriteError::Conflict) })
+        .await
+        .unwrap_err();
+    log.quit().await;
+
     let read = log.read().await.unwrap();
-    assert!(
-        matches!(read.entries[0].outcome, Outcome::Unclear { .. }),
-        "{:?}",
-        read.entries
-    );
+    let mut logged = names(&read);
+    logged.sort_unstable();
+    assert_eq!(logged, ["checking", "late", "sent"]);
+    for entry in &read.entries {
+        assert_eq!(
+            entry.outcome,
+            Outcome::Unclear {
+                why: "Flint quit before the cluster answered".to_owned()
+            }
+        );
+        assert!(!entry.rolls_out);
+    }
+}
+
+// covers UP-166: a drain stopped early says why, in Flint's words.
+#[tokio::test]
+async fn a_stopped_drain_keeps_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = ActionLog::new(dir.path());
+    let stopped = [
+        WriteError::Rejected(SERVER_TEXT.to_owned()),
+        WriteError::Replaced,
+    ];
+    for error in stopped {
+        let mut drained = outcome(Stored::Generation(2));
+        drained.drain = Some(crate::write_actions::DrainReport {
+            cordoned: true,
+            stopped: Some(error),
+            ..Default::default()
+        });
+        pending(&log, "node")
+            .run(async {
+                note_sending();
+                note_answer(403);
+                Ok(drained)
+            })
+            .await
+            .unwrap();
+    }
+    let read = log.read().await.unwrap();
+    let mut whys: Vec<_> = read.entries.iter().map(|e| e.outcome.clone()).collect();
+    whys.sort_by_key(|o| format!("{o:?}"));
+    let mut expected = [
+        "the cluster answered it with HTTP 403".to_owned(),
+        WriteError::Replaced.to_string(),
+    ]
+    .map(|why| Outcome::Partial {
+        why: Some(format!("the drain stopped early: {why}")),
+    });
+    expected.sort_by_key(|o| format!("{o:?}"));
+    assert_eq!(whys, expected);
     let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
-    assert_eq!(text.lines().count(), 1);
+    assert!(!text.contains("hunter2"), "{text}");
+}
+
+#[test]
+fn an_older_log_that_cannot_be_read_hides_no_current_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    append(dir.path(), &[line(&entry("one"))], MAX_FILE_BYTES).unwrap();
+    assert!(!read(dir.path()).unwrap().older_unread);
+    std::fs::create_dir(dir.path().join(OLD_FILE)).unwrap();
+    let read = read(dir.path()).unwrap();
+    assert_eq!(names(&read), ["one"]);
+    assert!(read.older_unread);
+}
+
+#[test]
+fn the_logs_own_files_are_told_from_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    append(&config, &[line(&entry("one"))], MAX_FILE_BYTES).unwrap();
+    let link = dir.path().join("link.jsonl");
+    std::os::unix::fs::symlink(config.join(FILE), &link).unwrap();
+    let other_dir = dir.path().join("other");
+    std::os::unix::fs::symlink(&config, &other_dir).unwrap();
+    for own in [
+        config.join(FILE),
+        // Not there yet.
+        config.join(OLD_FILE),
+        config.join(OLD_FILE.to_uppercase()),
+        link,
+        other_dir.join(FILE),
+        other_dir.join(OLD_FILE),
+    ] {
+        assert!(is_log_file(&config, &own), "{own:?}");
+    }
+    for other in [config.join("export.jsonl"), dir.path().join(FILE)] {
+        assert!(!is_log_file(&config, &other), "{other:?}");
+    }
 }
 
 #[test]
@@ -414,6 +504,32 @@ fn the_file_is_its_owners_alone() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn files_others_could_read_become_the_owners_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |name: &str| {
+        let file = std::fs::metadata(dir.path().join(name)).unwrap();
+        file.permissions().mode() & 0o777
+    };
+    let open_up = |name: &str| {
+        let readable = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(dir.path().join(name), readable).unwrap();
+    };
+    append(dir.path(), &[line(&entry("one"))], MAX_FILE_BYTES).unwrap();
+    open_up(FILE);
+    append(dir.path(), &[line(&entry("two"))], MAX_FILE_BYTES).unwrap();
+    assert_eq!(mode(FILE), 0o600);
+    // Moved away while others could read it.
+    open_up(FILE);
+    append(dir.path(), &[line(&entry("three"))], 1).unwrap();
+    assert_eq!((mode(FILE), mode(OLD_FILE)), (0o600, 0o600));
+    open_up(OLD_FILE);
+    append(dir.path(), &[line(&entry("four"))], MAX_FILE_BYTES).unwrap();
+    assert_eq!(mode(OLD_FILE), 0o600);
+    assert_eq!(names(&read(dir.path()).unwrap()).len(), 4);
 }
 
 #[tokio::test]

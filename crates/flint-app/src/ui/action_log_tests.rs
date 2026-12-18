@@ -2,8 +2,8 @@
 //! keys, its export, that it reads no cluster, and that closing it releases what it made.
 
 use flint_core::action_log::{
-    Action, ActionLogRead, DrainCounts, DryRun, Entry, EntryId, FILE, FleetTurn, Identity, Outcome,
-    Rollout,
+    Action, ActionLogRead, DrainCounts, DryRun, Entry, EntryId, FILE, FleetTurn, Identity,
+    OLD_FILE, Outcome, Rollout,
 };
 use flint_core::display::ClusterNames;
 use gpui_kit::test::TestAppContextExt as _;
@@ -161,6 +161,7 @@ async fn the_screen_says_what_it_leaves_out(cx: &mut TestAppContext) {
         unreadable: 1,
         unsaved: 2,
         lost: 3,
+        older_unread: true,
         ..read_of(vec![entry("web")])
     };
     view.update(cx, |view, cx| view.set_log(Ok(log), cx));
@@ -169,6 +170,7 @@ async fn the_screen_says_what_it_leaves_out(cx: &mut TestAppContext) {
     assert!(unsaved.contains("2 entries"), "{unsaved}");
     let lost = t.label(cx, "action-log-lost").unwrap();
     assert!(lost.contains("3 entries"), "{lost}");
+    assert!(t.find(cx, "action-log-older-unread").is_some());
     let unreadable = t.label(cx, "action-log-unreadable").unwrap();
     assert!(unreadable.contains("1 entry"), "{unreadable}");
 
@@ -246,6 +248,57 @@ async fn an_export_writes_the_log_to_the_chosen_file(cx: &mut TestAppContext) {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(lines, [logged]);
+}
+
+// covers UP-166: an export never replaces the log it reads, also through a link.
+#[gpui_kit::test]
+async fn an_export_refuses_the_logs_own_files(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let kept = format!("{}\n", json!({"v": 1, "entry": entry("web")}));
+    let log = dir.path().join(FILE);
+    std::fs::write(&log, &kept).unwrap();
+    let link = dir.path().join("link.jsonl");
+    std::os::unix::fs::symlink(&log, &link).unwrap();
+    open_screen(cx, &t).await;
+    let rotated = dir.path().join(OLD_FILE);
+    for chosen in [log.clone(), link, rotated.clone()] {
+        t.dispatch(cx, "action_log::ExportActionLog", json!({}))
+            .unwrap();
+        cx.simulate_new_path_selection(move |_| Some(chosen));
+        let workspace = t.workspace.clone();
+        cx.wait_for(t.window, WAIT, move |_, cx| {
+            (workspace.read(cx).action_log_view()).is_some_and(|view| view.read(cx).can_export())
+        })
+        .await;
+        let note = t.label(cx, "action-log-note").unwrap();
+        assert!(note.contains("is the log itself"), "{note}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), kept);
+        assert!(!rotated.exists());
+    }
+}
+
+// covers UP-166: picking the cluster already open goes back to it.
+#[gpui_kit::test]
+async fn picking_the_active_cluster_closes_the_screen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "web", 0)]).await;
+    open_screen(cx, &t).await;
+    let active = t
+        .workspace
+        .read_with(cx, |ws, _| ws.shown_cluster().map(str::to_owned))
+        .expect("a cluster is open");
+    t.dispatch(
+        cx,
+        "workspace::SelectCluster",
+        json!({ "cluster": active.clone() }),
+    )
+    .unwrap();
+    cx.run_until_parked();
+    assert!(view_of(&t, cx).is_none());
+    t.workspace
+        .read_with(cx, |ws, _| assert_eq!(ws.shown_cluster(), Some(&*active)));
 }
 
 // covers UP-166
@@ -382,12 +435,18 @@ fn an_entry_says_whether_anything_changed() {
         assert_eq!(text_of(&entry, &[], "Outcome").as_deref(), Some(starts));
         assert_eq!(status(&entry).1, tone);
     }
-    entry.outcome = Outcome::Partial;
+    entry.outcome = Outcome::Partial {
+        why: Some("the drain stopped early: a request to the cluster failed".to_owned()),
+    };
     entry.drain = Some(DrainCounts {
         evicted: 3,
         blocked: 1,
         ..DrainCounts::default()
     });
+    assert_eq!(
+        text_of(&entry, &[], "Outcome").as_deref(),
+        Some("Partly done: the drain stopped early: a request to the cluster failed")
+    );
     assert_eq!(
         text_of(&entry, &[], "Pods").as_deref(),
         Some("3 evicted, 1 left, 0 not tried, 0 still terminating")

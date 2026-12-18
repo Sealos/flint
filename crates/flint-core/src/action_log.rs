@@ -3,7 +3,8 @@
 //! Every write goes through `CoreHandle::run_write_entry`, which appends one entry once the
 //! cluster has answered, or once the write was refused. A fleet run adds one entry for each
 //! member it did not try, so a run's entries name every member. A followed rollout's end is a
-//! second line, which a read joins to its entry.
+//! second line, which a read joins to its entry. A write still under way when Flint quits gets
+//! its entry then, with an unknown outcome (`ActionLog::quit`).
 //!
 //! - **Never in a write's way.** An entry is handed to a thread of its own: no write waits for
 //!   the disk, and none fails because the log could not be written. What could not be saved is
@@ -24,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -210,7 +211,11 @@ pub enum Outcome {
     /// The cluster accepted it and stored something other than what was reviewed.
     Altered,
     /// A drain that cordoned its node and did not evict every pod it was to ([`Entry::drain`]).
-    Partial,
+    Partial {
+        /// Why it stopped early, if it did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
     /// Refused before the change was sent: nothing changed.
     NotSent { why: String },
     /// The cluster refused it, or the object was not the one reviewed.
@@ -345,6 +350,8 @@ pub struct ActionLogRead {
     pub unsaved: usize,
     /// Lines of this run given up on, so never in the log.
     pub lost: usize,
+    /// [`OLD_FILE`] is there and could not be read, so its entries are missing.
+    pub older_unread: bool,
 }
 
 /// What a running write did so far, noted as it goes: what its error alone does not tell.
@@ -421,6 +428,21 @@ fn why(error: &WriteError, noted: &Noted) -> String {
     }
 }
 
+/// Why a drain stopped after its cordon, in Flint's words as [`why`]. `tried`: it got to the pods,
+/// and a status noted since may be a pod's.
+fn drain_stop(error: &WriteError, noted: &Noted, tried: bool) -> String {
+    let why = match (error, noted.status) {
+        (WriteError::Rejected(_) | WriteError::Failed(_), Some(status)) if !tried => {
+            format!("the cluster answered it with HTTP {status}")
+        }
+        (WriteError::Rejected(_) | WriteError::Failed(_), _) => {
+            "a request to the cluster failed".to_owned()
+        }
+        _ => why(error, noted),
+    };
+    format!("the drain stopped early: {why}")
+}
+
 /// How a write that `error` ended went. Each write sends one request that changes something (a
 /// drain answers with its report), so one that did not go out changed nothing, and one the API
 /// server refused (a 4xx) did not either. A 5xx can come from a gateway in between.
@@ -453,14 +475,50 @@ fn skipped(skip: &FleetSkip) -> Outcome {
     Outcome::Skipped { why }
 }
 
-/// A write under way, whose entry is appended when it ends: by [`Self::run`], also if its
-/// task is dropped first.
+/// A write under way. Its entry is appended when it ends: by [`Self::run`], also if its task is
+/// dropped first. If Flint quits before that, [`ActionLog::quit`] appends it, and the end then
+/// adds nothing: a write has one entry.
 pub(crate) struct Pending {
     log: ActionLog,
-    /// `None` once appended.
-    entry: Option<Box<Entry>>,
+    id: EntryId,
     noted: Arc<Mutex<Noted>>,
-    _under_way: UnderWay,
+}
+
+/// The writes whose entries are still to be appended, in the order they began.
+#[derive(Default)]
+struct UnderWay {
+    writes: Vec<Unended>,
+    /// Flint is quitting: nothing waits for a write's end any more.
+    quitting: bool,
+}
+
+struct Unended {
+    entry: Box<Entry>,
+    noted: Arc<Mutex<Noted>>,
+}
+
+impl Unended {
+    /// The entry of a write that ended now, with the identity it went out as.
+    fn end(self, outcome: impl FnOnce(&mut Entry, &Noted) -> Outcome) -> Line {
+        let noted = self
+            .noted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut entry = self.entry;
+        entry.outcome = outcome(&mut entry, &noted);
+        entry.at = Timestamp::now();
+        entry.identity = noted.identity;
+        // Nothing rolls out unless it was stored as reviewed.
+        entry.rolls_out &= entry.outcome == Outcome::Done;
+        Line::Entry(entry)
+    }
+
+    fn at_quit(self) -> Line {
+        self.end(|_, _| Outcome::Unclear {
+            why: "Flint quit before the cluster answered".to_owned(),
+        })
+    }
 }
 
 impl Pending {
@@ -470,75 +528,48 @@ impl Pending {
         self,
         write: impl Future<Output = Result<WriteOutcome, WriteError>>,
     ) -> Result<WriteOutcome, WriteError> {
-        let result = NOTED.scope(self.noted.clone(), write).await;
-        self.finish(result)
-    }
-
-    fn noted(&self) -> Noted {
-        self.noted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    fn finish(
-        mut self,
-        mut result: Result<WriteOutcome, WriteError>,
-    ) -> Result<WriteOutcome, WriteError> {
-        let noted = self.noted();
-        let Some(entry) = &mut self.entry else {
-            return result;
-        };
-        entry.outcome = match &mut result {
-            Err(error) => failed(error, &noted),
-            Ok(outcome) => {
-                outcome.entry = Some(entry.id.clone());
-                // A created object has its uid only now. (A trigger's is its Job's.)
-                if matches!(entry.action, Action::Apply { .. }) && entry.uid.is_none() {
-                    entry.uid.clone_from(&outcome.uid);
-                }
-                if let Some(report) = &outcome.drain {
-                    let drain = DrainCounts {
-                        evicted: report.evicted.len(),
-                        blocked: report.blocked.len(),
-                        not_tried: report.remaining.len(),
-                        terminating: report.terminating.len(),
-                    };
-                    entry.drain = Some(drain);
-                    let left = drain.blocked + drain.not_tried + drain.terminating;
-                    if left > 0 || report.stopped.is_some() {
-                        Outcome::Partial
-                    } else {
-                        Outcome::Done
-                    }
-                } else if matches!(outcome.stored, Stored::Altered(_)) {
-                    Outcome::Altered
+        let mut result = NOTED.scope(self.noted.clone(), write).await;
+        self.log.end(&self.id, |entry, noted| {
+            let outcome = match &mut result {
+                Err(error) => return failed(error, noted),
+                Ok(outcome) => outcome,
+            };
+            outcome.entry = Some(entry.id.clone());
+            // A created object has its uid only now. (A trigger's is its Job's.)
+            if matches!(entry.action, Action::Apply { .. }) && entry.uid.is_none() {
+                entry.uid.clone_from(&outcome.uid);
+            }
+            if let Some(report) = &outcome.drain {
+                let drain = DrainCounts {
+                    evicted: report.evicted.len(),
+                    blocked: report.blocked.len(),
+                    not_tried: report.remaining.len(),
+                    terminating: report.terminating.len(),
+                };
+                entry.drain = Some(drain);
+                let left = drain.blocked + drain.not_tried + drain.terminating;
+                let tried = drain != DrainCounts::default();
+                let why = (report.stopped.as_ref()).map(|error| drain_stop(error, noted, tried));
+                if left > 0 || why.is_some() {
+                    Outcome::Partial { why }
                 } else {
                     Outcome::Done
                 }
+            } else if matches!(outcome.stored, Stored::Altered(_)) {
+                Outcome::Altered
+            } else {
+                Outcome::Done
             }
-        };
-        self.append();
+        });
         result
-    }
-
-    fn append(&mut self) {
-        if let Some(mut entry) = self.entry.take() {
-            entry.at = Timestamp::now();
-            entry.identity = self.noted().identity;
-            // Nothing rolls out unless it was stored as reviewed.
-            entry.rolls_out &= entry.outcome == Outcome::Done;
-            self.log.append(Line::Entry(entry));
-        }
     }
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        // Its task was aborted: the caller let go of it, or Flint is quitting.
-        let sent = self.noted().sent;
-        if let Some(entry) = &mut self.entry {
-            entry.outcome = if sent {
+        // If it has not ended, its task was aborted: the caller let go of it.
+        self.log.end(&self.id, |_, noted| {
+            if noted.sent {
                 Outcome::Unclear {
                     why: "Flint stopped waiting before the cluster answered".to_owned(),
                 }
@@ -546,9 +577,8 @@ impl Drop for Pending {
                 Outcome::NotSent {
                     why: "it was stopped".to_owned(),
                 }
-            };
-        }
-        self.append();
+            }
+        });
     }
 }
 
@@ -635,24 +665,13 @@ struct Shared {
     dir: PathBuf,
     jobs: OnceLock<Option<mpsc::Sender<Job>>>,
     status: Arc<Status>,
-    under_way: watch::Sender<usize>,
+    under_way: Mutex<UnderWay>,
 }
-
 struct Status {
     /// Moves after each line handed to the log was tried, saved or not.
     changed: watch::Sender<u64>,
     unsaved: AtomicUsize,
     lost: AtomicUsize,
-}
-
-/// Something that adds its entries when it ends, for [`ActionLog::flush`] to wait for. A field,
-/// so it is dropped after its owner's `Drop` added them.
-struct UnderWay(watch::Sender<usize>);
-
-impl Drop for UnderWay {
-    fn drop(&mut self) {
-        self.0.send_modify(|count| *count -= 1);
-    }
 }
 
 enum Job {
@@ -671,13 +690,46 @@ impl ActionLog {
                 unsaved: AtomicUsize::new(0),
                 lost: AtomicUsize::new(0),
             }),
-            under_way: watch::channel(0).0,
+            under_way: Mutex::default(),
         }))
     }
 
-    fn under_way(&self) -> UnderWay {
-        self.0.under_way.send_modify(|count| *count += 1);
-        UnderWay(self.0.under_way.clone())
+    fn under_way(&self) -> MutexGuard<'_, UnderWay> {
+        self.0
+            .under_way
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes on a write about to run, to append `entry` when it ends.
+    fn start(&self, entry: Box<Entry>) -> Pending {
+        let pending = Pending {
+            log: self.clone(),
+            id: entry.id.clone(),
+            noted: Arc::default(),
+        };
+        let write = Unended {
+            entry,
+            noted: pending.noted.clone(),
+        };
+        let mut under_way = self.under_way();
+        if under_way.quitting {
+            // Begun after the quit (a fleet run's next member): its end may not be seen either.
+            self.append(write.at_quit());
+        } else {
+            under_way.writes.push(write);
+        }
+        pending
+    }
+
+    /// Appends the entry of the write `id`, unless that was done.
+    fn end(&self, id: &EntryId, outcome: impl FnOnce(&mut Entry, &Noted) -> Outcome) {
+        // Held until the line is handed over, so a quit either finds the write or its line.
+        let mut under_way = self.under_way();
+        if let Some(at) = under_way.writes.iter().position(|w| w.entry.id == *id) {
+            let write = under_way.writes.remove(at);
+            self.append(write.end(outcome));
+        }
     }
 
     /// The entry of `intent`, about to run.
@@ -697,34 +749,29 @@ impl ActionLog {
             // A fleet preview dry-runs every member.
             WriteAction::Resource(action) => fleet.is_some() || action.change().dry_run_at_review(),
         };
-        Pending {
-            log: self.clone(),
-            entry: Some(Box::new(Entry {
-                id: EntryId::new(),
-                at: Timestamp::now(),
-                cluster: cluster.clone(),
-                server: server.as_deref().map(redact::server_url),
-                identity: None,
-                kind: kind.to_string(),
-                namespace: namespace.clone(),
-                name: name.clone(),
-                uid: uid.clone(),
-                action: Action::of(&intent.action),
-                dry_run: if dry_run {
-                    DryRun::Accepted
-                } else {
-                    DryRun::NotRun
-                },
-                // Until it ends.
-                outcome: Outcome::Done,
-                drain: None,
-                rolls_out: crate::rollout_follow::rolls_out(intent),
-                rollout: None,
-                fleet,
-            })),
-            noted: Arc::default(),
-            _under_way: self.under_way(),
-        }
+        self.start(Box::new(Entry {
+            id: EntryId::new(),
+            at: Timestamp::now(),
+            cluster: cluster.clone(),
+            server: server.as_deref().map(redact::server_url),
+            identity: None,
+            kind: kind.to_string(),
+            namespace: namespace.clone(),
+            name: name.clone(),
+            uid: uid.clone(),
+            action: Action::of(&intent.action),
+            dry_run: if dry_run {
+                DryRun::Accepted
+            } else {
+                DryRun::NotRun
+            },
+            // Until it ends.
+            outcome: Outcome::Done,
+            drain: None,
+            rolls_out: crate::rollout_follow::rolls_out(intent),
+            rollout: None,
+            fleet,
+        }))
     }
 
     pub(crate) fn fleet(
@@ -797,20 +844,30 @@ impl ActionLog {
         }
     }
 
-    /// Waits until the writes under way have ended and every entry was tried, for a quit: the
-    /// process ends without waiting for the log's thread. Bound it, since a write may wait long
-    /// for its cluster.
-    pub(crate) fn flush(&self) -> impl Future<Output = ()> + Send + use<> {
-        let log = self.clone();
-        async move {
-            let _ = log.0.under_way.subscribe().wait_for(|n| *n == 0).await;
-            // Nothing to wait for if nothing was ever logged or read.
-            if log.0.jobs.get().is_some() {
-                let (done, flushed) = oneshot::channel();
-                let _ = log.send(Job::Flush(done));
-                let _ = flushed.await;
+    /// For a quit, after which the process ends without waiting for writes or for this log's
+    /// thread. At once, each write under way gets its entry, saying that its outcome is unknown;
+    /// the write itself goes on untouched, and its end adds nothing. The future resolves when
+    /// the thread has tried every entry so far; bound it, since the disk may be slow.
+    pub(crate) fn quit(&self) -> impl Future<Output = ()> + Send + use<> {
+        {
+            let mut under_way = self.under_way();
+            under_way.quitting = true;
+            for write in std::mem::take(&mut under_way.writes) {
+                self.append(write.at_quit());
             }
         }
+        let (done, tried) = oneshot::channel();
+        // Nothing to wait for if nothing was ever logged or read.
+        if self.0.jobs.get().is_some() {
+            let _ = self.send(Job::Flush(done));
+        }
+        async move {
+            let _ = tried.await;
+        }
+    }
+
+    pub(crate) fn is_own_file(&self, path: &Path) -> bool {
+        is_log_file(&self.0.dir, path)
     }
 
     pub(crate) fn changes(&self) -> watch::Receiver<u64> {
@@ -858,6 +915,7 @@ fn run(dir: &Path, jobs: &mpsc::Receiver<Job>, status: &Status) {
 fn append(dir: &Path, lines: &[String], max_bytes: u64) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let path = dir.join(FILE);
+    let old = dir.join(OLD_FILE);
     std::fs::create_dir_all(dir)?;
     // Another Flint may be appending, or moving the file away. Without the lock the lines are
     // still added whole, but the file stays.
@@ -866,7 +924,7 @@ fn append(dir: &Path, lines: &[String], max_bytes: u64) -> io::Result<()> {
         .ok();
     if lock.is_some()
         && std::fs::metadata(&path).is_ok_and(|file| file.len() >= max_bytes)
-        && let Err(error) = std::fs::rename(&path, dir.join(OLD_FILE))
+        && let Err(error) = std::fs::rename(&path, &old)
     {
         // It grows on: better than recording nothing more.
         tracing::warn!("the action log could not be moved away: {error}");
@@ -882,6 +940,16 @@ fn append(dir: &Path, lines: &[String], max_bytes: u64) -> io::Result<()> {
     if !file.metadata()?.is_file() {
         return Err(not_a_file());
     }
+    keep_private(&file);
+    // Not through a link, nor waiting on anything but a file. Usually there is none.
+    if let Ok(old) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(&old)
+        && old.metadata().is_ok_and(|old| old.is_file())
+    {
+        keep_private(&old);
+    }
     let mut text = String::new();
     if !ends_a_line(&mut file)? {
         text.push('\n');
@@ -892,6 +960,37 @@ fn append(dir: &Path, lines: &[String], max_bytes: u64) -> io::Result<()> {
     }
     file.write_all(text.as_bytes())?;
     file.sync_data()
+}
+
+/// Makes `file` its owner's alone: one restored or copied here keeps the mode it came with.
+fn keep_private(file: &std::fs::File) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let private = file.metadata().and_then(|now| {
+        if now.permissions().mode() & 0o777 == 0o600 {
+            return Ok(());
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+    });
+    if let Err(error) = private {
+        tracing::warn!("the action log could not be made private: {error}");
+    }
+}
+
+/// Whether `path` is one of the log's own files in `dir`, also through a link or in another
+/// spelling, or the place of one not there now.
+fn is_log_file(dir: &Path, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let id = |path: &Path| {
+        std::fs::metadata(path)
+            .ok()
+            .map(|file| (file.dev(), file.ino()))
+    };
+    let same = |a: &Path, b: &Path| id(a).is_some_and(|a| Some(a) == id(b));
+    let in_dir = path.parent().is_some_and(|parent| same(parent, dir));
+    [FILE, OLD_FILE].into_iter().any(|name| {
+        let named = (path.file_name()).is_some_and(|n| n.eq_ignore_ascii_case(name));
+        (in_dir && named) || same(path, &dir.join(name))
+    })
 }
 
 fn not_a_file() -> io::Error {
@@ -913,7 +1012,10 @@ fn ends_a_line(file: &mut std::fs::File) -> io::Result<bool> {
 fn read(dir: &Path) -> io::Result<ActionLogRead> {
     // The current file first: one moved away in between is then read twice, never missed.
     let current = read_lines(&dir.join(FILE))?;
-    let old = read_lines(&dir.join(OLD_FILE))?;
+    let old = read_lines(&dir.join(OLD_FILE))
+        .inspect_err(|error| tracing::warn!("the older action log was not read: {error}"));
+    let older_unread = old.is_err();
+    let old = old.unwrap_or_default();
     let mut entries: Vec<Entry> = Vec::new();
     let mut seen: HashSet<EntryId> = HashSet::new();
     let mut rollouts: HashMap<EntryId, Rollout> = HashMap::new();
@@ -953,6 +1055,7 @@ fn read(dir: &Path) -> io::Result<ActionLogRead> {
         unreadable,
         unsaved: 0,
         lost: 0,
+        older_unread,
     })
 }
 

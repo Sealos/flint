@@ -40,12 +40,20 @@ impl Workspace {
     /// The workspace's own Action Log actions: opening and closing the screen.
     pub(in crate::ui) fn bind_action_log_actions<B: Bind<Self>>(bind: B) -> B {
         bind.bind::<ShowActionLog>(|ws, _, window, cx| ws.show_action_log(window, cx))
-            .bind::<CloseActionLog>(|ws, _, window, cx| {
-                ws.close_action_log(cx);
-                // Back to the active cluster's overview, as after connecting.
-                ws.open_default_overview(window, cx);
-                ws.recover_focus(window, cx);
-            })
+            .bind::<CloseActionLog>(|ws, _, window, cx| ws.leave_action_log(window, cx))
+    }
+
+    /// Closes the screen, when it is open, for the active cluster's overview, as after
+    /// connecting.
+    pub(super) fn leave_action_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.action_log.is_some() {
+            self.close_action_log(cx);
+            self.open_default_overview(window, cx);
+            // A cluster picked in the sidebar leaves focus there, so its arrows keep working.
+            if !self.sidebar_focus.contains_focused(window, cx) {
+                self.recover_focus(window, cx);
+            }
+        }
     }
 
     /// Registers the Action Log actions on the workspace's element: its own, and the open

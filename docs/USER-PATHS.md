@@ -1468,11 +1468,13 @@ Deferred until cluster sets are scheduled (#199).
   rollout's end once that was followed. Selecting one shows its server, kubeconfig user, object UID, dry run, the
   reason it did not go through and a drain's pod counts. A fleet run has an entry per cluster, the skipped ones too,
   with its place in the run, and says when some have none, as after Flint quit during it.
+- Quitting does not wait for a change still under way, and does not stop it: it is listed as unclear, since its answer
+  came after Flint was gone.
 - It is local activity on this computer, not a team audit log, and the screen says so: changes made by others or with
   other tools are not in it. No entry holds a manifest, a Secret's value or a message from a server.
 - It survives restarts, follows changes as they end, and reads no cluster. Opening it closes the list, detail and
-  overview behind it. Up and down move through it and Esc closes it.
-- Export… saves the whole log to a file, one JSON entry a line.
+  overview behind it. Up and down move through it and Esc closes it, as does picking the cluster already open.
+- Export… saves the whole log to a file, one JSON entry a line. It refuses the log's own files.
 - Keeping it never gets in a write's way: no write waits for it, fails with it or asks more because of it. A log that
   cannot be saved is said on the screen, and tried again with the next change.
 - Opening a shell and forwarding a port are not listed.

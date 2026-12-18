@@ -82,7 +82,7 @@ fn outcome_word(outcome: &Outcome) -> (&'static str, Tone) {
     match outcome {
         Outcome::Done => ("Done", Tone::Fine),
         Outcome::Altered => ("Stored differently", Tone::Warning),
-        Outcome::Partial => ("Partly done", Tone::Warning),
+        Outcome::Partial { .. } => ("Partly done", Tone::Warning),
         Outcome::NotSent { .. } => ("Not sent", Tone::Warning),
         Outcome::Skipped { .. } => ("Skipped", Tone::Warning),
         Outcome::Unclear { .. } => ("Unclear", Tone::Failed),
@@ -135,7 +135,8 @@ fn why(outcome: &Outcome) -> Option<&str> {
         | Outcome::Failed { why }
         | Outcome::Unclear { why }
         | Outcome::Skipped { why } => Some(why),
-        Outcome::Done | Outcome::Altered | Outcome::Partial => None,
+        Outcome::Partial { why } => why.as_deref(),
+        Outcome::Done | Outcome::Altered => None,
     }
 }
 

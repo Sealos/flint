@@ -256,6 +256,10 @@ pub fn run(boot: Bootstrap) {
         );
         registry::init(cx);
         install_menus(settings.appearance, cx);
+        // Writes under way go on until the process ends, and nothing hears their answers: the
+        // action log says so now. A hook of its own, so a slow disk holds back no other.
+        let logging = core.clone();
+        cx.on_app_quit(move |_| logging.quit_action_log()).detach();
         // On macOS a quit ends the process without returning from `run`.
         let quitting = core.clone();
         let instance_file = instance.map(|instance| serve_reopen(instance, cx));
@@ -267,11 +271,7 @@ pub fn run(boot: Bootstrap) {
             if let Some(file) = &instance_file {
                 file.remove();
             }
-            // GPUI closes the windows after this, before it waits for the futures: that stops
-            // their writes, which then add their entries. The plugins end meanwhile.
-            let logged = quitting.flush_action_log();
             async move {
-                logged.await;
                 plugins.await;
                 flush.finish().await;
             }
