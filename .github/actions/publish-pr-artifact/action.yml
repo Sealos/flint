@@ -1,0 +1,62 @@
+name: Publish pull request artifact
+description: >-
+  Publish a Markdown document to the pull request's Artifacts tab, replacing the earlier version of
+  the same name
+inputs:
+  name:
+    description: Artifact name; publishing the same name again replaces its content
+    required: true
+  body-file:
+    description: Markdown file to publish
+    required: true
+  attachments:
+    description: Newline-separated image or video files that the Markdown references by relative path
+    required: false
+    default: ''
+  pull-request:
+    description: Pull request number
+    required: false
+    default: ${{ github.event.pull_request.number }}
+  commit:
+    description: >-
+      Full SHA of the commit the report is for, so a late run never labels a newer head. Empty for
+      the pull request's current head.
+    required: false
+    default: ${{ github.event.pull_request.head.sha }}
+runs:
+  using: composite
+  steps:
+    # Attachments need a token with contents: write and pull-requests: write; a Markdown-only
+    # artifact needs only pull-requests: write.
+    - name: Install gh-pr-artifact
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      # A job may have installed it already, for a read before publishing.
+      run: |
+        if ! gh extension list | grep -q 'github/gh-pr-artifact'; then
+          gh extension install github/gh-pr-artifact --pin v0.5.1
+        fi
+
+    # Every input arrives through the environment, never interpolated into the script.
+    - name: Publish artifact
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        PULL_REQUEST: ${{ inputs.pull-request }}
+        ARTIFACT_NAME: ${{ inputs.name }}
+        BODY_FILE: ${{ inputs.body-file }}
+        ATTACHMENTS: ${{ inputs.attachments }}
+        COMMIT: ${{ inputs.commit }}
+      run: |
+        args=(publish "$PULL_REQUEST" --name "$ARTIFACT_NAME" --body-file "$BODY_FILE")
+        if [ -n "$COMMIT" ]; then
+          args+=(--commit "$COMMIT")
+        fi
+        while IFS= read -r file; do
+          if [ -n "$file" ]; then
+            args+=(--attach "$file")
+          fi
+        done <<< "$ATTACHMENTS"
+        gh pr-artifact "${args[@]}"

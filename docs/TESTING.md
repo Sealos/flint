@@ -353,7 +353,7 @@ flowchart LR
   subgraph macos["macos tests (flint-app) - macOS, contents: read"]
     T["cargo test -p flint-app --features automation<br/>(builds target/debug/flint)"] --> C["check the binary has the channel"]
     C --> E["App e2e: cargo test -p flint-e2e --test app -- --ignored<br/>FLINT_E2E_APP_BIN=target/debug/flint"]
-    E --> U["upload-artifact (always)<br/>app-e2e-screenshots-RUN-ATTEMPT"]
+    E --> U["upload-artifact (always)<br/>app-e2e-screenshots-RUN"]
   end
   U -- "artifact URL, e2e outcome (job outputs)" --> P
   subgraph comment["app e2e screenshots comment - Linux, pull-requests: write"]
@@ -366,12 +366,19 @@ flowchart LR
   step that checks the binary contains the channel's socket name. Only the `flint-e2e` test crate is compiled anew.
 - **Gating.** A failing e2e test fails the job, and with it the aggregate `macos (flint-app)` check, which passes only
   if `macos build (flint-app)` and `macos tests (flint-app)` both passed. Screenshots never do: they are uploaded with `if: always()` as
-  `app-e2e-screenshots-<run id>-<attempt>` (kept 14 days), so a failed run still has them.
+  `app-e2e-screenshots-<run id>` (kept 14 days; a rerun replaces them), so a failed run still has them.
 - **The PR comment.** A separate Linux job, `app e2e screenshots comment`, runs after `macos tests (flint-app)`. It
   alone has `pull-requests: write`; the macOS jobs, which build and run PR code, stay read-only. It posts one comment
   marked `<!-- flint-app-e2e-screenshots -->` and edits it on later pushes, naming the commit, the e2e outcome and the
   artifact link. It skips PRs from forks (their token cannot write; the artifact is on the run page) and runs only if
   the e2e step ran.
+- **Pull request artifacts.** Two more Linux jobs publish to the PR's Artifacts tab with the `gh pr-artifact`
+  extension (`.github/actions/publish-pr-artifact`), under the same same-repo rule: `app e2e screenshots report`
+  publishes the screenshots as `app-e2e-screenshots`, a table with light and dark side by side, and
+  `test failures report` publishes `test-failures` when `test (*)`, `linux (flint-app)` or `macos tests (flint-app)`
+  fails: each failing test and the start of its output (`scripts/ci-test-summary.sh`). If the tests pass on a rerun
+  of the same commit, that report is replaced with one saying so. Both are tied to the commit they tested, and a
+  publishing failure never fails CI.
 - **Display.** The app is the real binary on the real macOS platform, so it opens a window: it needs a logged-in
   WindowServer session and a Metal device. GitHub's macOS runners auto-log in their user (UI tests run there), so a
   session is present. Screenshots are rendered offscreen (`render_to_image`), so a hidden or occluded window is fine,

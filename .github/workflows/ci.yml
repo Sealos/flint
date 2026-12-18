@@ -163,8 +163,12 @@ jobs:
         with:
           shared-key: linux-cluster-e2e
           save-if: false
+      # Both test steps keep their output in $RUNNER_TEMP/test.log for the failure summary.
       - if: env.RUN == 'true' && env.FULL == 'true'
-        run: cargo test -p ${{ matrix.crate }} --locked
+        shell: bash
+        env:
+          CRATE: ${{ matrix.crate }}
+        run: cargo test -p "$CRATE" --locked 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Build every test, run the smoke set
         if: env.RUN == 'true' && env.FULL != 'true'
         shell: bash
@@ -173,14 +177,38 @@ jobs:
           SMOKE: ${{ matrix.smoke }}
           SMOKE_MIN: ${{ matrix.smoke-min }}
         run: |
-          cargo test -p "$CRATE" --locked --no-run
+          log="$RUNNER_TEMP/test.log"
+          cargo test -p "$CRATE" --locked --no-run 2>&1 | tee "$log"
           # shellcheck disable=SC2086 # one argument per word
-          cargo test -p "$CRATE" --locked $SMOKE | tee smoke.log
-          passed=$(awk '/^test result:/ { n += $4 } END { print n + 0 }' smoke.log)
+          cargo test -p "$CRATE" --locked $SMOKE 2>&1 | tee "$log"
+          passed=$(awk '/^test result:/ { n += $4 } END { print n + 0 }' "$log")
           if [ "$passed" -lt "$SMOKE_MIN" ]; then
-            echo "::error::smoke set ran $passed passing tests, expected at least $SMOKE_MIN"
+            echo "::error::smoke set ran $passed passing tests, expected at least $SMOKE_MIN" | tee -a "$log"
             exit 1
           fi
+      # For the pull request's Artifacts tab; the test-failures job publishes it. Every PR run
+      # uploads one, empty when the job passed, and replaces the one before: so a passing rerun of
+      # the job can never leave an older failure behind.
+      - name: Summarise the tests
+        id: summary
+        if: always() && github.event_name == 'pull_request' && env.RUN == 'true'
+        env:
+          STATUS: ${{ job.status }}
+          TITLE: test (${{ matrix.crate }})
+          OUT: ${{ runner.temp }}/test-failures/test-${{ matrix.crate }}.md
+        run: |
+          mkdir -p "$(dirname "$OUT")"
+          : > "$OUT"
+          if [ "$STATUS" = failure ]; then
+            scripts/ci-test-summary.sh "$TITLE" "$RUNNER_TEMP/test.log" > "$OUT"
+          fi
+      - if: always() && steps.summary.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-failures-test-${{ matrix.crate }}
+          path: ${{ runner.temp }}/test-failures/
+          overwrite: true
+          retention-days: 1
 
   docs:
     needs: changes
@@ -230,7 +258,8 @@ jobs:
         # (`assert_released`, `assert_no_new_leaks`) list each leaked handle on failure.
         env:
           GPUI_LEAK_DETECTION: "1"
-        run: cargo test -p flint-app --features automation --locked
+        shell: bash
+        run: cargo test -p flint-app --features automation --locked 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Build every test, run the smoke set
         if: needs.changes.result == 'success' && needs.changes.outputs.full == 'false'
         shell: bash
@@ -238,14 +267,38 @@ jobs:
           GPUI_LEAK_DETECTION: "1"
           SMOKE_MIN: "43"
         run: |
-          cargo test -p flint-app --features automation --locked --no-run
+          log="$RUNNER_TEMP/test.log"
+          cargo test -p flint-app --features automation --locked --no-run 2>&1 | tee "$log"
           cargo test -p flint-app --features automation --locked --bin flint -- --color never \
-            ui::write_confirm ui::registry:: ui::theme:: | tee smoke.log
-          passed=$(awk '/^test result:/ { n += $4 } END { print n + 0 }' smoke.log)
+            ui::write_confirm ui::registry:: ui::theme:: 2>&1 | tee "$log"
+          passed=$(awk '/^test result:/ { n += $4 } END { print n + 0 }' "$log")
           if [ "$passed" -lt "$SMOKE_MIN" ]; then
-            echo "::error::smoke set ran $passed passing tests, expected at least $SMOKE_MIN"
+            echo "::error::smoke set ran $passed passing tests, expected at least $SMOKE_MIN" | tee -a "$log"
             exit 1
           fi
+      # For the pull request's Artifacts tab; the test-failures job publishes it. Every PR run
+      # uploads one, empty when the job passed, and replaces the one before: so a passing rerun of
+      # the job can never leave an older failure behind.
+      # A failed clippy step leaves no test log, and the summary says so.
+      - name: Summarise the tests
+        id: summary
+        if: always() && github.event_name == 'pull_request'
+        env:
+          STATUS: ${{ job.status }}
+          OUT: ${{ runner.temp }}/test-failures/linux-flint-app.md
+        run: |
+          mkdir -p "$(dirname "$OUT")"
+          : > "$OUT"
+          if [ "$STATUS" = failure ]; then
+            scripts/ci-test-summary.sh "linux (flint-app)" "$RUNNER_TEMP/test.log" > "$OUT"
+          fi
+      - if: always() && steps.summary.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-failures-linux-flint-app
+          path: ${{ runner.temp }}/test-failures/
+          overwrite: true
+          retention-days: 1
 
   # The release build packaged as an AppImage, as release-please does, then run without FUSE:
   # `--version` through the AppImage. x86_64 only; the release also builds aarch64. On
@@ -374,9 +427,11 @@ jobs:
       # build is checked by clippy in macos-build. With GPUI's leak detector, as on Linux: the
       # channel's task lives as long as the app and must not keep the workspace alive.
       - name: Tests (with the automation channel)
+        id: tests
         env:
           GPUI_LEAK_DETECTION: "1"
-        run: cargo test -p flint-app --features automation --locked
+        shell: bash
+        run: cargo test -p flint-app --features automation --locked 2>&1 | tee "$RUNNER_TEMP/tests.log"
       # The app e2e below runs target/debug/flint with the automation channel. Tests build no
       # binary of their own, so build it here, with the features the tests just compiled.
       - name: Build the app binary (with the automation channel)
@@ -400,6 +455,7 @@ jobs:
         env:
           FLINT_E2E_APP_BIN: ${{ github.workspace }}/target/debug/flint
           FLINT_AUTOMATION_SCREENSHOTS: ${{ runner.temp }}/e2e-shots
+        shell: bash
         # The kind tests return early without FLINT_TEST_KUBECONFIG; skip them so they never show as passed.
         # The UP-26 load test and the memory soak run nightly (`macos-load`, `macos-soak` in memory.yml).
         run: >
@@ -407,15 +463,45 @@ jobs:
           --skip up_41_shell_on_kind --skip up_70_74_port_forward_panel_on_kind
           --skip up_71_72_helm_tab_on_kind --skip up_26_large_list_stays_responsive
           --skip memory_stays_flat_under_churn_logs_and_a_shell
+          2>&1 | tee "$RUNNER_TEMP/e2e.log"
+      # For the pull request's Artifacts tab; the test-failures job publishes it. Every PR run
+      # uploads one, empty when the job passed, and replaces the one before: so a passing rerun of
+      # the job can never leave an older failure behind.
+      # A failure outside the two test steps leaves it empty; the report says so.
+      - name: Summarise the tests
+        id: summary
+        if: always() && github.event_name == 'pull_request'
+        env:
+          TESTS: ${{ steps.tests.outcome }}
+          E2E: ${{ steps.e2e.outcome }}
+          OUT: ${{ runner.temp }}/test-failures/macos-flint-app.md
+        run: |
+          mkdir -p "$(dirname "$OUT")"
+          {
+            if [ "$TESTS" = failure ]; then
+              scripts/ci-test-summary.sh "macos tests (flint-app): view tests" "$RUNNER_TEMP/tests.log"
+            fi
+            if [ "$E2E" = failure ]; then
+              scripts/ci-test-summary.sh "macos tests (flint-app): app e2e" "$RUNNER_TEMP/e2e.log"
+            fi
+          } > "$OUT"
       - name: Upload app e2e screenshots
         id: screenshots
         if: always() && steps.e2e.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: app-e2e-screenshots-${{ github.run_id }}-${{ github.run_attempt }}
+          name: app-e2e-screenshots-${{ github.run_id }}
           path: ${{ runner.temp }}/e2e-shots/*.png
           if-no-files-found: warn
+          overwrite: true
           retention-days: 14
+      - if: always() && steps.summary.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-failures-macos-flint-app
+          path: ${{ runner.temp }}/test-failures/
+          overwrite: true
+          retention-days: 1
 
   # The check name that release steps and merge tooling look for. Succeeds only if both macOS
   # jobs did. Skipped only when both were skipped, so an unselected PR still shows no macOS pass;
@@ -498,3 +584,208 @@ jobs:
           else
             gh api -X POST "repos/$REPO/issues/$PR/comments" -f body="$body" > /dev/null
           fi
+
+  # The pull request's Artifacts tab gets a `test-failures` report when a test job fails: each
+  # failing test and the start of its output, from the jobs' summaries above. Only the summaries
+  # of jobs that failed are used. When every test job passes and this commit already has a report
+  # (a flaky test passed on a rerun), it is replaced with one that says so. Reports belong to the
+  # commit they tested, so a later commit shows none until it fails. Same-repo PRs only (a fork's
+  # token and Dependabot's are read-only). A publishing failure never fails CI.
+  test-failures:
+    name: test failures report
+    needs: [test, linux-app, macos-tests]
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/publish-pr-artifact
+      - name: Download the test summaries
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: test-failures-*
+          path: ${{ runner.temp }}/test-failures
+      - name: Write the report
+        id: report
+        env:
+          TEST: ${{ needs.test.result }}
+          LINUX: ${{ needs.linux-app.result }}
+          MACOS: ${{ needs.macos-tests.result }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          dir="$RUNNER_TEMP/test-failures"
+          # The summaries of one job (a directory per artifact), or a line saying it has none.
+          summaries() { # <check name> <artifact>...
+            local check=$1 found=false artifact file
+            shift
+            for artifact in "$@"; do
+              file="$dir/$artifact/${artifact#test-failures-}.md"
+              if [ -s "$file" ]; then
+                cat "$file"
+                found=true
+              fi
+            done
+            if [ "$found" = false ]; then
+              printf '## %s\n\nFailed outside its tests, or before writing a summary; see the run.\n\n' "$check"
+            fi
+          }
+          {
+            echo "# Test failures"
+            echo
+            echo "Commit ${SHA:0:7}, [run]($RUN)."
+            echo
+            if [ "$TEST" = failure ]; then
+              summaries "test (*)" test-failures-test-flint-core test-failures-test-flint-e2e
+            fi
+            if [ "$LINUX" = failure ]; then
+              summaries "linux (flint-app)" test-failures-linux-flint-app
+            fi
+            if [ "$MACOS" = failure ]; then
+              summaries "macos tests (flint-app)" test-failures-macos-flint-app
+            fi
+          } > "$RUNNER_TEMP/test-failures.md"
+          if [ "$TEST" = failure ] || [ "$LINUX" = failure ] || [ "$MACOS" = failure ]; then
+            echo "failed=true" >> "$GITHUB_OUTPUT"
+          else
+            printf '# Test failures\n\nNone: every test job passed at commit %s ([run](%s)).\n' \
+              "${SHA:0:7}" "$RUN" > "$RUNNER_TEMP/test-failures.md"
+            echo "failed=false" >> "$GITHUB_OUTPUT"
+          fi
+      # On a pass, publish only over an earlier report for this commit, so passing PRs get none.
+      - name: Look for an earlier report
+        id: earlier
+        if: steps.report.outputs.failed == 'false'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh extension install github/gh-pr-artifact --pin v0.5.1
+          names=$(gh pr-artifact list "$PR" --commit "$SHA" --json name --jq '.[].name')
+          if grep -qx test-failures <<<"$names"; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish the report
+        if: steps.report.outputs.failed == 'true' || steps.earlier.outputs.found == 'true'
+        continue-on-error: true
+        uses: ./.github/actions/publish-pr-artifact
+        with:
+          name: test-failures
+          body-file: ${{ runner.temp }}/test-failures.md
+
+  # The app e2e screenshots as an `app-e2e-screenshots` gallery on the pull request's Artifacts
+  # tab, light and dark side by side, so they can be reviewed without downloading the zip. Same
+  # conditions as the comment above. A publishing failure never fails CI.
+  app-e2e-screenshots:
+    name: app e2e screenshots report
+    needs: macos-tests
+    if: >-
+      !cancelled() && github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' && needs.macos-tests.outputs.screenshots-url != ''
+    # One publisher per PR at a time. Queued, not cancelled.
+    concurrency:
+      group: app-e2e-screenshots-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Uploading the images needs contents: write as well.
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/publish-pr-artifact
+      - name: Download the screenshots
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app-e2e-screenshots-${{ github.run_id }}
+          path: e2e-shots
+      - name: Write the gallery
+        id: gallery
+        if: steps.download.outcome == 'success'
+        env:
+          SHA: ${{ github.event.pull_request.head.sha }}
+          OUTCOME: ${{ needs.macos-tests.outputs.e2e }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # The outcome and the file names come from a job that ran PR code: accept only the
+          # expected shapes, so neither can change the Markdown.
+          case "$OUTCOME" in success|failure|cancelled) ;; *) OUTCOME=unknown ;; esac
+          # One row per view with `<view>-light.png` and `<view>-dark.png`; a screenshot without
+          # a theme in its name gets its own section below, unlabelled.
+          views=" "
+          plain=" "
+          for file in e2e-shots/*.png; do
+            name=$(basename "$file" .png)
+            [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || continue
+            view=${name%-light}
+            view=${view%-dark}
+            if [ "$view" = "$name" ]; then
+              plain="$plain$name "
+            else
+              case "$views" in *" $view "*) ;; *) views="$views$view " ;; esac
+            fi
+          done
+          : > attachments.txt
+          {
+            echo "# App e2e screenshots"
+            echo
+            echo "Commit ${SHA:0:7}, app e2e \`$OUTCOME\` ([run]($RUN))."
+            if [ -n "${views// /}" ]; then
+              echo
+              echo "| View | Light | Dark |"
+              echo "| --- | --- | --- |"
+              for view in $views; do
+                row="| $view |"
+                for theme in light dark; do
+                  file="e2e-shots/$view-$theme.png"
+                  if [ -f "$file" ]; then
+                    row="$row ![$view $theme]($file) |"
+                    echo "$file" >> attachments.txt
+                  else
+                    row="$row |"
+                  fi
+                done
+                echo "$row"
+              done
+            fi
+            for name in $plain; do
+              file="e2e-shots/$name.png"
+              echo
+              echo "## $name"
+              echo
+              echo "![$name]($file)"
+              echo "$file" >> attachments.txt
+            done
+          } > gallery.md
+          {
+            echo 'attachments<<EOF'
+            cat attachments.txt
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+      - name: Publish the gallery
+        if: steps.gallery.outcome == 'success'
+        continue-on-error: true
+        uses: ./.github/actions/publish-pr-artifact
+        with:
+          name: app-e2e-screenshots
+          body-file: gallery.md
+          attachments: ${{ steps.gallery.outputs.attachments }}
