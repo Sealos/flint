@@ -1302,8 +1302,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        DialogEntrance, DialogText, dialog_entrance, escaped_parts, fit_line, open, scrolled_to,
-        shown, split_pinned, title_name,
+        DialogEntrance, DialogText, ENTER_CANCELS_HINT, dialog_entrance, escaped_parts, fit_line,
+        ok_variant, open, scrolled_to, shown, split_pinned, title_name,
     };
     use crate::ui::registry;
 
