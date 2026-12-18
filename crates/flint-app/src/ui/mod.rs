@@ -118,6 +118,7 @@ mod tooltip_text;
 mod tray;
 mod ui_state;
 mod validated_field;
+mod version_skew;
 #[cfg(any(test, feature = "automation"))]
 mod view_state;
 mod workspace;

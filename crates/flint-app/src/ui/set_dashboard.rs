@@ -128,6 +128,7 @@ pub struct SetDashboardModel {
     /// Worst severity first, then most problems; members that rank alike by name.
     pub cards: Vec<SetCard>,
     pub totals: Vec<TotalTile>,
+    versions: Option<String>,
     /// Names the members a total lacks.
     pub partial: Option<String>,
     pub problems: super::cross_cluster::CrossClusterProblems,
@@ -177,6 +178,11 @@ pub(in crate::ui) fn assemble(mut cards: Vec<SetCard>) -> SetDashboardModel {
         )
     });
     SetDashboardModel {
+        versions: super::super::version_skew::summary(
+            cards
+                .iter()
+                .map(|card| (card.shown.as_str(), card.version.as_deref())),
+        ),
         problems: super::cross_cluster::CrossClusterProblems::build(
             cards.iter().map(|card| (card.cluster.as_str(), Some(card))),
             Timestamp::now(),
@@ -535,6 +541,9 @@ impl Render for SetDashboardView {
         .gap_3()
         .p_3()
         .child(totals)
+        .when_some(self.model.versions.clone(), |el, line| {
+            el.child(super::super::version_skew::render(line, theme))
+        })
         .when_some(self.model.partial.clone(), |el, partial| {
             el.child(
                 div()

@@ -17,7 +17,7 @@ use flint_core::dashboard::{ProblemCategory, ProblemCounts};
 use flint_core::problem_objects::{ProblemObject, SeverityCounts};
 use flint_core::problems::{Problem, ProblemSeverity};
 use flint_core::settings::ClusterTag;
-use flint_core::telemetry::{Availability, ClusterTelemetry};
+use flint_core::telemetry::{Availability, ClusterTelemetry, VersionCheck};
 use flint_core::thresholds::{ThresholdLevel, Thresholds};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -259,6 +259,7 @@ pub struct ClusterCard {
     pub shown: String,
     pub tag: Option<ClusterTag>,
     pub state: CardState,
+    pub version: Option<String>,
     pub tiles: Vec<ProblemTile>,
     pub counts: ProblemCounts,
     pub(super) thresholds: Thresholds,
@@ -410,6 +411,7 @@ impl ClusterCard {
         self.cpu = None;
         self.memory = None;
         self.metrics_notice = None;
+        self.version = None;
         self.short_kinds.clear();
         self.feed = None;
         self.problems = None;
@@ -529,6 +531,10 @@ pub(in crate::ui) fn card_with_lists(
     let current = usable.filter(|telemetry| !telemetry.carried);
     let badge = current.and_then(|telemetry| telemetry.snapshot.problem_badge());
     let card = ClusterCard {
+        version: usable.and_then(|t| match &t.snapshot.version {
+            VersionCheck::Known(version) => Some(version.clone()),
+            VersionCheck::Waiting | VersionCheck::Unknown => None,
+        }),
         complete: current.is_some_and(|telemetry| {
             telemetry.snapshot.unchecked.is_empty() && telemetry.snapshot.unverified.is_empty()
         }),
