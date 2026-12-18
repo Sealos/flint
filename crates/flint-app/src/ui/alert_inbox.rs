@@ -748,13 +748,13 @@ pub(in crate::ui) fn render(
     }
     v_flex()
         .id("alerts-view")
+        .test_support()
         .track_focus(focus)
         .size_full()
         .p_3()
         .gap_2()
         .child(bar)
         .child(list)
-        .test_support()
         .into_any_element()
 }
 
