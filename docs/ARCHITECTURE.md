@@ -935,11 +935,12 @@ the shared tracing subscriber applies the credential redactor to process diagnos
 
 ## Look and keyboard
 
-Flint looks and behaves like Zed: dense and minimal, with thin borders, tight spacing, and monospace text where it
-helps (names, YAML, logs). The keyboard is a primary way to use the app.
+Flint is quiet and typographic: the whole interface is set in the monospace font, lists have no grid lines and
+generous rows, and the keyboard is a primary way to use the app.
 
-- **Color:** neutral gray surfaces, in the style of Zed. Orange is only an accent: selection, focus rings, primary
-  buttons, the active cluster, and links. Status colors (red, yellow, green) keep their usual meaning and must stay
+- **Color:** warm off-white surfaces (a slightly darker warm sidebar) in light, neutral gray in dark. Orange is only
+  an accent: the active cluster, the selected sidebar item and the selected row (a 2 px bar and a light tint), plus
+  primary buttons and links. Focus rings are a neutral gray. Status colors (red, yellow, green) keep their usual meaning and must stay
   readable against both themes.
 - **Themes:** two built-in themes, Flint Light and Flint Dark, defined as gpui-component theme data. They follow the
   macOS appearance and change with it live. An `appearance` setting (`system` | `light` | `dark`) overrides this.
