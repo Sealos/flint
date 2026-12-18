@@ -2986,3 +2986,38 @@ fn an_alert_is_listed_under_its_cluster_only_while_open_would_accept_it() {
         panic!("a removed context's alert is listed apart");
     };
 }
+
+// #1332: Snooze from a problem row acts on the newest raise of its problem only. Once that one
+// is acknowledged an older raise left unacknowledged is another incident: none is offered.
+#[test]
+fn a_problem_rows_snooze_never_reaches_back_to_an_older_raise() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let first = raised(&mut tracker, &prod, "n1");
+    let key = match &tracker.find(&first.tag).unwrap().event {
+        AlertEvent::Raised(alert) => alert.key.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(feed(&mut tracker, &prod, vec![], at(610)).is_empty());
+    assert!(feed(&mut tracker, &prod, vec![], at(1209)).is_empty());
+    assert_eq!(
+        feed(&mut tracker, &prod, vec![], at(1210)).len(),
+        1,
+        "resolved"
+    );
+    let sent = feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(1225));
+    assert_eq!(sent.len(), 1);
+    let newest = sent[0].tag.clone();
+    assert_ne!(newest, first.tag);
+    assert_eq!(
+        tracker.problem_alert(PROD, SERVER, &key),
+        Some((newest.clone(), false))
+    );
+
+    assert!(tracker.acknowledge(&newest));
+    assert!(
+        !tracker.find(&first.tag).unwrap().acknowledged,
+        "left as it was"
+    );
+    assert_eq!(tracker.problem_alert(PROD, SERVER, &key), None);
+}

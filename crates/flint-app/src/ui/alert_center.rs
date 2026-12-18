@@ -1323,8 +1323,9 @@ impl AlertTracker {
         self.recent.iter().rev()
     }
 
-    /// The newest unacknowledged inbox entry raised for `key` on `cluster` at `server`: what a
-    /// problem row's Snooze acts on. Its tag, and whether it is snoozed now.
+    /// The newest inbox entry raised for `key` on `cluster` at `server`, if it is not
+    /// acknowledged: what a problem row's Snooze acts on. Its tag, and whether it is snoozed now.
+    /// An acknowledged newest raise offers none: an older raise is another incident.
     pub fn problem_alert(
         &self,
         cluster: &str,
@@ -1333,10 +1334,10 @@ impl AlertTracker {
     ) -> Option<(String, bool)> {
         self.recent()
             .find(|recent| {
-                !recent.acknowledged
-                    && recent.belongs(cluster, Some(server))
+                recent.belongs(cluster, Some(server))
                     && matches!(&recent.event, AlertEvent::Raised(alert) if alert.key == *key)
             })
+            .filter(|recent| !recent.acknowledged)
             .map(|recent| {
                 (
                     recent.notification.tag.clone(),

@@ -270,6 +270,10 @@ pub struct TabCluster {
     /// [`ClusterSummary::definition`]: flint_core::ClusterSummary::definition
     /// [`ClusterSummary::endpoint`]: flint_core::ClusterSummary::endpoint
     definition: u64,
+    /// What the tab's session is bound to beyond that, `0` for none: a problem row's logs are
+    /// bound to the connection the row was read on, so they never show in a tab that is not,
+    /// nor in one bound to another read.
+    bound: u64,
 }
 
 impl TabCluster {
@@ -278,7 +282,14 @@ impl TabCluster {
             context: context.into(),
             server: server.map(normalize_server),
             definition: 0,
+            bound: 0,
         }
+    }
+
+    /// This tab cluster, its session bound to `binding` too (a hash of what it is bound to).
+    pub fn bound_to(mut self, binding: u64) -> Self {
+        self.bound = binding;
+        self
     }
 
     /// This tab cluster, opened on the context's confirmed `definition`.

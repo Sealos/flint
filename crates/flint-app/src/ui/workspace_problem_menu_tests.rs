@@ -413,3 +413,82 @@ async fn a_row_read_again_on_another_connection_closes_its_menu(cx: &mut TestApp
     cx.run_until_parked();
     assert!(!menu_open(cx, &t, &row), "the menu closed with its read");
 }
+
+// #1332: a cluster kept watching in the background has no connection of its slot's own, but its
+// live kept feed reads: Logs open through it, and nothing connects.
+#[gpui_kit::test]
+async fn a_live_kept_feed_opens_logs_with_no_connection_of_its_own(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, row) = home_with_beta_crash(cx, dir.path(), ReadOn::Now).await;
+    t.model.update(cx, |model, cx| {
+        let up = KeepWatchView {
+            feed_up: true,
+            ..watching()
+        };
+        model.set_keep_watching_for_test([("kind-beta".to_owned(), up)].into());
+        cx.notify();
+    });
+    let entries = t.workspace.read_with(cx, |ws, cx| {
+        let target = ws
+            .problem_row::<registry::ShowProblemRowMenu>(&row, cx)
+            .unwrap();
+        ws.problem_menu_entries(&target, cx)
+    });
+    assert!(!entries.needs_open, "{:?}", entries.logs);
+    assert!(entries.logs.is_ok(), "{:?}", entries.logs);
+
+    t.dispatch(cx, "home::OpenProblemLogs", json!({ "row": row }))
+        .unwrap();
+    assert_eq!(
+        log_tabs(cx, &t),
+        [("kind-beta".to_owned(), beta_web_1(), false)]
+    );
+    t.workspace.read_with(cx, |ws, cx| {
+        let state = ws.cluster_summary("kind-beta", cx).map(|c| c.state.clone());
+        assert!(
+            matches!(state, Some(ConnectionState::Disconnected)),
+            "nothing connected: {state:?}"
+        );
+        assert_eq!(ws.shown_cluster(), Some("kind-alpha"));
+    });
+}
+
+// #1332: a problem row's logs never show in a log tab that is not bound to the row's read, such
+// as one opened from the cluster for the same container; opened again, they show their own tab.
+#[gpui_kit::test]
+async fn a_problem_rows_logs_never_reuse_an_unbound_tab(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, row) = home_with_beta_crash(cx, dir.path(), ReadOn::Now).await;
+    connect_beta(cx, &t);
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            let server = ws
+                .cluster_summary("kind-beta", cx)
+                .and_then(|summary| summary.info.server.clone());
+            let request = crate::ui::log_view::LogRequest {
+                cluster: "kind-beta".into(),
+                subject: beta_web_1(),
+                previous: false,
+            };
+            ws.open_logs_bound(request, None, server, true, window, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(log_tabs(cx, &t).len(), 1, "the cluster's own tab");
+
+    for _ in 0..2 {
+        t.dispatch(cx, "home::OpenProblemLogs", json!({ "row": row }))
+            .unwrap();
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        log_tabs(cx, &t),
+        [
+            ("kind-beta".to_owned(), beta_web_1(), false),
+            ("kind-beta".to_owned(), beta_web_1(), false)
+        ],
+        "one tab of its own, shown again the second time"
+    );
+}

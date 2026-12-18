@@ -21,7 +21,9 @@
 
 use std::rc::Rc;
 
+use flint_core::ConnectionState;
 use flint_core::handle::ReadOn;
+use flint_core::keep_watching::KeepWatching;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
 
@@ -149,6 +151,47 @@ impl Workspace {
         moved.then(|| format!("{shown} has changed since this row was read"))
     }
 
+    /// Why a problem row's logs can't run on its cluster now. Its own connection decides, or,
+    /// for a cluster kept watching in the background, its live kept feed, which the core reads
+    /// through. On Home, never what an open set says of its member
+    /// ([`Self::home_member_blocked`]); on the set dashboard, that too.
+    fn problem_logs_blocked(&self, cluster: &str, cx: &App) -> Option<String> {
+        let kept = self
+            .model
+            .read(cx)
+            .keep_watching(cluster)
+            .is_some_and(|view| view.status == KeepWatching::Watching && view.feed_up);
+        let disconnected = matches!(
+            self.cluster_summary(cluster, cx).map(|c| &c.state),
+            Some(ConnectionState::Disconnected)
+        );
+        // Paused or waiting for a confirmation blocks before a disconnected slot is looked at.
+        let own = self
+            .cluster_sessions_blocked(cluster, cx)
+            .filter(|_| !(kept && disconnected));
+        if self.home_shown(cx) {
+            return own;
+        }
+        own.or_else(|| {
+            self.sets
+                .member(cluster)
+                .and_then(|_| self.set_row_refusal(cluster, cx))
+        })
+    }
+
+    /// The set member a problem row's logs are bound to: none on Home, whose rows are read on
+    /// each cluster's own connection, else as [`Self::session_member`] says.
+    fn problem_member(
+        &self,
+        cluster: &str,
+        cx: &App,
+    ) -> Result<Option<flint_core::handle::AdmittedMember>, String> {
+        if self.home_shown(cx) {
+            return Ok(None);
+        }
+        self.session_member(cluster, cx)
+    }
+
     /// The log tab `a` opens, the set member it is bound to if its cluster is one, and the
     /// server it is pinned to; or why it can't open now.
     fn check_problem_logs(
@@ -175,11 +218,11 @@ impl Workspace {
             return Err(rejected(&why));
         }
         // The cluster's own connection, as it is: nothing here signs in.
-        if let Some(why) = self.sessions_blocked(&row.cluster, cx) {
+        if let Some(why) = self.problem_logs_blocked(&row.cluster, cx) {
             return Err(rejected(&format!("{why}. Open the cluster to sign in")));
         }
         let member = self
-            .session_member(&row.cluster, cx)
+            .problem_member(&row.cluster, cx)
             .map_err(|why| rejected(&why))?;
         let read = row.read.expect("checked above");
         if member
@@ -300,7 +343,7 @@ impl Workspace {
         // the way on, and where a sign-in may run.
         let needs_open = row.logs.is_ok()
             && self.problem_row_moved(row, cx).is_none()
-            && self.sessions_blocked(&row.cluster, cx).is_some();
+            && self.problem_logs_blocked(&row.cluster, cx).is_some();
         let snooze = row.read.as_ref().and_then(|read| {
             alert_center::problem_alert(cx, &row.cluster, &read.server, &row.alert.key)
         });

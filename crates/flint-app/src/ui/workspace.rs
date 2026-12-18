@@ -265,6 +265,15 @@ enum MainPanes {
 const PANE_SAVE_DELAY: Duration = Duration::from_millis(400);
 
 /// How long pane changes pause before they are saved: [`PANE_SAVE_DELAY`], or the test harness's.
+/// The tab binding ([`TabCluster::bound_to`]) of a session bound to `read_on`: never `0`, which
+/// is an unbound tab's.
+fn read_binding(read_on: &flint_core::handle::ReadOn) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (&read_on.server, read_on.definition, read_on.fingerprint).hash(&mut hasher);
+    hasher.finish().max(1)
+}
+
 fn pane_save_delay() -> Duration {
     #[cfg(feature = "automation")]
     if let Some(ms) = std::env::var(super::automation::PANE_SAVE_DELAY_ENV)
@@ -905,6 +914,7 @@ impl Workspace {
         self.open_log_tab(
             request,
             member,
+            0,
             |request, window, cx| LogView::at(core, request, server, window, cx),
             focus,
             window,
@@ -923,9 +933,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let core = self.session_core(member.as_ref(), cx);
+        let binding = read_binding(&read_on);
         self.open_log_tab(
             request,
             member,
+            binding,
             |request, window, cx| LogView::read_on(core, request, read_on, window, cx),
             true,
             window,
@@ -933,17 +945,21 @@ impl Workspace {
         );
     }
 
+    /// Opens a log tab, or shows the one reading the same on the same cluster with the same
+    /// `binding` ([`TabCluster::bound_to`], `0` for none).
+    #[allow(clippy::too_many_arguments)]
     fn open_log_tab(
         &mut self,
         request: LogRequest,
         member: Option<flint_core::handle::AdmittedMember>,
+        binding: u64,
         view: impl FnOnce(LogRequest, &mut Window, &mut Context<LogView>) -> LogView,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = TabKey::Logs(request.clone());
-        let cluster = self.tab_cluster(&key, cx);
+        let cluster = self.tab_cluster(&key, cx).bound_to(binding);
         let id = self.open_tab(
             key,
             cluster,

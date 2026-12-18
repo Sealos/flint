@@ -651,24 +651,33 @@ impl CrossClusterProblems {
     /// Gives each row the focus handle of the same problem in `previous`, or a new one, so a row
     /// keeps its focus across refreshes.
     pub fn with_focus(mut self, previous: &Self, cx: &mut App) -> Self {
-        self.view_all_handle = Some(
-            previous
-                .view_all_handle
-                .clone()
-                .unwrap_or_else(|| cx.focus_handle()),
-        );
+        self = self.keep_focus_of(previous);
+        if self.view_all_handle.is_none() {
+            self.view_all_handle = Some(cx.focus_handle());
+        }
+        for row in self.rows.iter_mut().filter(|row| row.handle.is_none()) {
+            row.handle = Some(cx.focus_handle());
+        }
+        self
+    }
+
+    /// Gives each row the focus handle and drawn bounds of the same problem in `previous`, where
+    /// it has them, and no new one: a list built where no handle can be made keeps what the
+    /// list it stands in for had, so a row menu still opens beside its row and gives focus back.
+    pub fn keep_focus_of(mut self, previous: &Self) -> Self {
+        self.view_all_handle = self
+            .view_all_handle
+            .or_else(|| previous.view_all_handle.clone());
         let old: HashMap<_, _> = previous
             .rows
             .iter()
             .filter_map(|row| Some((row.id(), (row.handle.clone()?, row.bounds.clone()))))
             .collect();
         for row in &mut self.rows {
-            let (handle, bounds) = old
-                .get(&row.id())
-                .cloned()
-                .unwrap_or_else(|| (cx.focus_handle(), RowBounds::default()));
-            row.handle = Some(handle);
-            row.bounds = bounds;
+            if let Some((handle, bounds)) = old.get(&row.id()).cloned() {
+                row.handle = Some(handle);
+                row.bounds = bounds;
+            }
         }
         self
     }
