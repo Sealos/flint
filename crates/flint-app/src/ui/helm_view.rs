@@ -486,6 +486,7 @@ impl HelmView {
             .selected_or_last()
             .map(|(name, namespace)| (name.to_owned(), namespace.to_owned()));
         self.refreshing = false;
+        let pending = self.wanted.take();
         let kept = matches!(self.releases, Load::Ready(_));
         // A list is not given up for a shorter part of one, whether or not it was part of one
         // itself: that read failed.
@@ -513,7 +514,7 @@ impl HelmView {
                 self.limited = (!notes.is_empty()).then(|| notes.join(" "));
                 self.read_at = Some(jiff::Timestamp::now());
                 self.read_error = None;
-                let wanted = self.wanted.take().and_then(|(namespace, name)| {
+                let wanted = pending.and_then(|(namespace, name)| {
                     releases
                         .iter()
                         .position(|r| r.name == name && r.namespace == namespace)
@@ -617,9 +618,9 @@ impl HelmView {
         name: &str,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.releases, Load::Ready(_)) {
+        // The previous list stays ready while a refresh is in flight.
+        if self.try_select_named(namespace, name, cx) {
             self.wanted = None;
-            self.select_named(namespace, name, cx);
         } else {
             self.wanted = Some((namespace.to_owned(), name.to_owned()));
         }
@@ -632,15 +633,21 @@ impl HelmView {
         name: &str,
         cx: &mut Context<Self>,
     ) {
+        self.try_select_named(namespace, name, cx);
+    }
+
+    fn try_select_named(&mut self, namespace: &str, name: &str, cx: &mut Context<Self>) -> bool {
         let Load::Ready(releases) = &self.releases else {
-            return;
+            return false;
         };
-        if let Some(ix) = releases
+        let Some(ix) = releases
             .iter()
             .position(|r| r.name == name && r.namespace == namespace)
-        {
-            self.select(ix, cx);
-        }
+        else {
+            return false;
+        };
+        self.select(ix, cx);
+        true
     }
 
     pub(in crate::ui) fn set_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
@@ -1627,8 +1634,43 @@ mod tests {
         view.update(cx, |view, cx| {
             view.select_when_ready("demo", "gone", cx);
             view.list_loaded(Ok(list()), cx);
+            assert!(view.wanted.is_none());
         });
         assert_eq!(selected(cx), Some(("demo".into(), "web".into())));
+    }
+
+    #[gpui_kit::test]
+    async fn a_requested_release_missing_from_the_cached_list_is_selected_on_refresh(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = open_helm(cx, &t);
+        t.wait_for_element(cx, "helm-releases-view").await;
+        let list = |names: &[&str]| HelmOutput::Releases {
+            releases: names.iter().map(|name| release(name, "demo")).collect(),
+            truncated: false,
+            timed_out: false,
+            limited: Vec::new(),
+        };
+
+        view.update(cx, |view, cx| {
+            view.list_loaded(Ok(list(&["api"])), cx);
+            view.refreshing = true;
+            view.select_when_ready("demo", "web", cx);
+            assert_eq!(view.selected, Some(0));
+            view.list_loaded(Ok(list(&["api", "web"])), cx);
+            assert_eq!(view.selected, Some(1));
+            assert!(view.wanted.is_none());
+
+            view.select_when_ready("demo", "api", cx);
+            assert_eq!(view.selected, Some(0));
+            assert!(view.wanted.is_none());
+
+            view.select_when_ready("demo", "missing", cx);
+            view.list_loaded(Err(HelmError::NotRead), cx);
+            assert!(view.wanted.is_none());
+        });
     }
 
     // A read that ran out of time shows its rows and says they are not all; a longer list read
