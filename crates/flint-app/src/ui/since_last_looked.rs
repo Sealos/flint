@@ -284,6 +284,10 @@ pub(super) fn matching_recording(
         .iter()
         .find(|rec| {
             rec.context == cluster
+                && rec
+                    .server
+                    .as_deref()
+                    .is_none_or(|server| alert.server() == Some(server))
                 && rec.namespace == namespace
                 && rec.target == target
                 && rec.started_ms <= at_ms.saturating_add(RECORDING_START_GRACE_MS)
@@ -844,6 +848,9 @@ mod tests {
             Some(RecordingId(42))
         );
         assert_eq!(matching_recording(&earlier_prod, &[unrelated_rec]), None);
+        let mut repointed = rec.clone();
+        repointed.server = Some("https://elsewhere.example".into());
+        assert_eq!(matching_recording(&earlier_prod, &[repointed]), None);
 
         let summary = build(
             [&fleet, &resolved_staging, &earlier_prod],

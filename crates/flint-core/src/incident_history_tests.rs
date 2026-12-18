@@ -7,7 +7,8 @@ use crate::problems::{ProblemKind, ProblemOwner, Scaler, ScalingIssue};
 const SERVER: &str = "https://prod.example:6443";
 
 fn at(minute: i64) -> Timestamp {
-    let start: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+    static START: std::sync::OnceLock<Timestamp> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(Timestamp::now);
     start + SignedDuration::from_secs(minute * 60)
 }
 
@@ -28,6 +29,11 @@ fn incident(cluster: &str, minute: i64, event: AlertEvent) -> Incident {
         cluster: Arc::from(cluster),
         server: SERVER.to_owned(),
         at: at(minute),
+        history: IncidentHistory {
+            resolved_at: matches!(event, AlertEvent::Resolved(_)).then_some(at(minute)),
+            ..IncidentHistory::new(at(minute))
+        },
+        recording: None,
         title: format!("Critical alert: {cluster}"),
         body: format!("Node is not ready: n{minute}"),
         delivery: IncidentDelivery::Off,
@@ -117,6 +123,7 @@ fn every_kind_of_incident_reads_back_as_it_was_saved() {
         .map(|(event, minute)| incident("prod", minute, event))
         .collect();
     saved[0].acknowledged = true;
+    saved[0].recording = Some(RecordingId(42));
     saved[1].snoozed_until = Some(at(90));
     saved[2].delivery = IncidentDelivery::NotPermitted;
     IncidentStore::new(dir.path())
@@ -150,21 +157,140 @@ fn only_flints_own_summaries_are_known() {
 }
 
 #[test]
-fn a_noisy_cluster_pushes_out_only_its_own_oldest() {
-    let mut all = vec![plain("quiet", 0)];
-    all.extend((1..=MAX_PER_CLUSTER as i64 + 5).map(|minute| plain("noisy", minute)));
-    let mut elsewhere = plain("noisy", 0);
-    elsewhere.server = "https://other.example".to_owned();
-    all.push(elsewhere.clone());
-    let kept = bounded(all);
-    assert_eq!(kept.len(), MAX_PER_CLUSTER + 2);
-    assert!(kept.iter().any(|i| &*i.cluster == "quiet"));
-    assert!(kept.contains(&elsewhere), "another server counts apart");
-    let oldest_noisy = kept
-        .iter()
-        .find(|i| &*i.cluster == "noisy" && i.server == SERVER)
+fn age_cutoff_is_inclusive_and_applies_across_clusters() {
+    let now = at(30 * 1440);
+    let mut all = vec![plain("quiet", -1), plain("quiet", 0)];
+    all.extend((1..=250).map(|minute| plain("noisy", minute)));
+    let kept = bounded_at(all, now, DEFAULT_MAX_AGE);
+    assert_eq!(kept.len(), 251);
+    assert_eq!(kept[0], plain("quiet", 0));
+    assert!(bounded_at(kept, now, SignedDuration::from_secs(60)).is_empty());
+}
+
+#[test]
+fn recurrence_requires_resolution_and_the_same_server_object_and_problem() {
+    let node = |name: &str| AlertSubject::Node { name: name.into() };
+    let problem = alert("prod", ProblemKind::NodeNotReady, node("n1"));
+    let raised = |minute| incident("prod", minute, AlertEvent::Raised(problem.clone()));
+    let mut elsewhere = raised(4);
+    elsewhere.server = "https://elsewhere".into();
+    let events = vec![
+        raised(0),
+        raised(1),
+        incident("prod", 2, AlertEvent::Resolved(problem.clone())),
+        incident(
+            "prod",
+            3,
+            AlertEvent::Raised(alert("prod", ProblemKind::NodeNotReady, node("n2"))),
+        ),
+        elsewhere,
+        incident(
+            "prod",
+            5,
+            AlertEvent::Raised(alert("prod", ProblemKind::CrashLoop, node("n1"))),
+        ),
+        raised(6),
+    ];
+    let rows = bounded(events);
+    let closed = IncidentHistory {
+        first_seen: at(0),
+        last_seen: at(1),
+        resolved_at: Some(at(2)),
+        recurrence_count: 0,
+    };
+    assert!(rows[..3].iter().all(|i| i.history == closed));
+    assert!(
+        rows[3..6]
+            .iter()
+            .all(|i| i.history == IncidentHistory::new(i.at))
+    );
+    assert_eq!(
+        rows[6].history,
+        IncidentHistory {
+            first_seen: at(0),
+            last_seen: at(6),
+            resolved_at: None,
+            recurrence_count: 1
+        }
+    );
+    let dir = tempfile::tempdir().unwrap();
+    IncidentStore::new(dir.path())
+        .save(1, rows.clone())
         .unwrap();
-    assert_eq!(oldest_noisy.at, at(6));
+    assert_eq!(load(dir.path()), rows);
+    assert_eq!(
+        bounded_at(rows.clone(), at(6), SignedDuration::from_secs(30)),
+        rows[6..]
+    );
+}
+
+#[test]
+fn old_records_default_to_the_event_time() {
+    let item = plain("prod", 2);
+    let mut table = toml::Table::try_from(Record::of(&item)).unwrap();
+    for field in [
+        "first_seen",
+        "last_seen",
+        "resolved_at",
+        "recurrence_count",
+        "recording",
+    ] {
+        table.remove(field);
+    }
+    assert_eq!(table.try_into::<Record>().unwrap().incident(), Some(item));
+}
+
+#[test]
+fn handover_keeps_context_identifiers_and_redacts_unsafe_names() {
+    for cluster in [
+        "cluster/prod",
+        "user@cluster",
+        "demo/api-example:6443/alice",
+    ] {
+        assert!(handover([&plain(cluster, 0)]).contains(&format!(" {cluster} ")));
+    }
+    for cluster in ["prod west", "prod\nwest", "prod;west", "https://prod"] {
+        let text = handover([&plain(cluster, 0)]);
+        assert!(text.contains(" [redacted] "));
+        assert!(!text.contains(cluster));
+    }
+}
+
+#[test]
+fn query_and_timeline_respect_cluster_pins_and_handover_uses_only_safe_fields() {
+    let mut row = incident("prod", 1, every_event("prod").remove(3));
+    row.title = "secret title".into();
+    row.body = "secret body".into();
+    row.server = "https://secret@prod".into();
+    if let AlertEvent::Resolved(a) = &mut row.event {
+        a.summary = "secret summary";
+    }
+    let mut other = row.clone();
+    other.server = SERVER.into();
+    let pin = ClusterPin::new("prod", &row.server);
+    let set = ClusterSet::new("pair", vec![pin.clone(), ClusterPin::new("other", SERVER)]).unwrap();
+    let mut later = plain("prod", 2);
+    later.server.clone_from(&row.server);
+    let rows = vec![later, other, row];
+    let mut filter = IncidentFilter {
+        cluster: Some("prod"),
+        set: Some(&set),
+        namespace: Some("demo"),
+        workload: Some("web"),
+        kind: Some(ProblemKind::CrashLoop),
+        from: Some(at(1)),
+        until: Some(at(1)),
+    };
+    assert_eq!(filter.query(&rows), vec![&rows[2]]);
+    assert_eq!(timeline(&rows, &pin), vec![&rows[2], &rows[0]]);
+    let text = handover(filter.query(&rows));
+    assert!(text.contains("demo/web") && text.contains("CrashLoop"));
+    assert!(!text.contains("secret"));
+    filter.from = Some(at(2));
+    assert!(filter.query(&rows).is_empty());
+    filter.from = None;
+    filter.workload = Some("worker");
+    assert!(filter.query(&rows).is_empty());
 }
 
 #[test]
@@ -245,7 +371,7 @@ fn one_bad_incident_is_left_out_alone() {
         ("summary = \"Node is not ready\"", "summary = \"Do this\""),
         ("name = \"n1\"", &format!("name = \"{long}\"")),
         (
-            "raised_at = \"2026-06-01T12:00:00Z\"",
+            &format!("raised_at = \"{}\"", at(0)),
             "raised_at = \"soon\"",
         ),
         ("body = \"Node is not ready: n0\"", "body = \"two\\nlines\""),

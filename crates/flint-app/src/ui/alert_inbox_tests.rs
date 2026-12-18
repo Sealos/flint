@@ -24,6 +24,10 @@ fn row(tag: &str, level: Level) -> Row {
         tag: tag.to_owned(),
         sets: vec![],
         namespace: None,
+        workload: None,
+        recording: None,
+        problem: None,
+        age_seconds: 60,
         age: "1m".into(),
         text: format!("alert {tag}"),
         level,
@@ -207,12 +211,17 @@ fn raised_says_the_day_only_when_it_is_not_today() {
 fn filters_intersect_on_the_same_alert() {
     let mut alert = row("one", Level::Critical);
     alert.namespace = Some("demo".into());
+    alert.workload = Some("web".into());
+    alert.problem = Some("Crash loop");
     alert.sets.push("production".into());
     let mut filters = super::Filters::default();
     for (field, value) in [
         (super::FilterField::Cluster, "alpha"),
         (super::FilterField::Set, "production"),
         (super::FilterField::Namespace, "demo"),
+        (super::FilterField::Workload, "web"),
+        (super::FilterField::Problem, "Crash loop"),
+        (super::FilterField::Time, "Last hour"),
         (super::FilterField::Severity, "Critical"),
     ] {
         filters.choices.insert(field, "different".into());
@@ -221,6 +230,8 @@ fn filters_intersect_on_the_same_alert() {
         assert!(filters.matches("alpha", &alert));
     }
     assert!(!filters.matches("beta", &alert));
+    alert.age_seconds = 3601;
+    assert!(!filters.matches("alpha", &alert));
 }
 
 #[test]
