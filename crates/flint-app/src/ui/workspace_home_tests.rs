@@ -169,7 +169,10 @@ async fn watched_clusters_get_cards(cx: &mut TestAppContext) {
     };
     assert_eq!(unwatched, [row("kind-alpha", true)]);
     assert_eq!(problems.not_covered, ["kind-beta"]);
-    assert_eq!(problems.status, "1 cluster needs sign-in.");
+    assert_eq!(
+        problems.status,
+        "Sign in to kind-beta to check its problems."
+    );
     assert!(shown(cx, &t, "cross-cluster-problems"));
     assert!(!shown(cx, &t, "set-card-kind-beta-failing_pods"));
     assert_eq!(watched.len(), 1);
@@ -1201,7 +1204,7 @@ async fn home_states_its_coverage_and_toggles_its_order_and_list(cx: &mut TestAp
     // Nothing was read in full, so an empty list never says "No problems found."
     assert_eq!(
         problems.status,
-        "1 cluster needs sign-in, 1 cluster is still starting."
+        "Sign in to kind-beta to check its problems. 1 cluster is still starting."
     );
     let line = cx
         .update_window(t.window, |_, window, _| {
