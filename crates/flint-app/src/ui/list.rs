@@ -2116,6 +2116,7 @@ impl ResourceList {
                         .id("list-placeholder-title")
                         .text_sm()
                         .text_color(color)
+                        .aria_label(title.clone())
                         .child(title)
                         .test_support(),
                 )
@@ -2126,6 +2127,7 @@ impl ResourceList {
                             .max_w(px(560.))
                             .text_xs()
                             .text_color(theme.muted_foreground)
+                            .aria_label(detail.clone())
                             .child(detail)
                             .test_support(),
                     )

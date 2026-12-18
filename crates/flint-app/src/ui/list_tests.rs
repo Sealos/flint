@@ -2240,6 +2240,19 @@ fn show_pod_with_problems_on(cx: &mut TestAppContext, list: &Entity<ResourceList
     });
 }
 
+/// The title and detail the list's placeholder shows.
+fn placeholder_texts(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> {
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, _| {
+        ["list-placeholder-title", "list-placeholder-detail"]
+            .into_iter()
+            .filter_map(|id| window.try_find(id))
+            .filter_map(|element| element.label().map(str::to_owned))
+            .collect()
+    })
+    .unwrap()
+}
+
 // covers #1227: turning off Problems would still leave the text filter with no matches.
 #[gpui_kit::test]
 async fn a_text_filter_with_no_matches_explains_the_empty_list_with_problems_on(
@@ -2261,8 +2274,7 @@ async fn a_text_filter_with_no_matches_explains_the_empty_list_with_problems_on(
         window.try_find("list-placeholder").is_some()
     })
     .await;
-    cx.run_until_parked();
-    let texts = painted_texts(cx, window);
+    let texts = placeholder_texts(cx, window);
     assert!(
         texts.iter().any(|text| text == "No Pods match the filters"),
         "{texts:?}"
@@ -2298,8 +2310,7 @@ async fn problems_reports_no_problems_for_a_healthy_pod_in_the_selected_namespac
         window.try_find("list-placeholder").is_some()
     })
     .await;
-    cx.run_until_parked();
-    let texts = painted_texts(cx, window);
+    let texts = placeholder_texts(cx, window);
     assert!(
         texts.iter().any(|text| text == "No problems found in Pods"),
         "{texts:?}"
@@ -2321,8 +2332,7 @@ async fn problems_alone_reports_no_problems_for_a_healthy_pod(cx: &mut TestAppCo
         window.try_find("list-placeholder").is_some()
     })
     .await;
-    cx.run_until_parked();
-    let texts = painted_texts(cx, window);
+    let texts = placeholder_texts(cx, window);
     assert!(
         texts.iter().any(|text| text == "No problems found in Pods"),
         "{texts:?}"
