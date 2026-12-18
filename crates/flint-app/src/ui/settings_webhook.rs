@@ -225,13 +225,19 @@ pub fn body(page: &SettingsPage, view: &WebhookView, theme: &Theme) -> Vec<AnyEl
     let saved = &view.saved;
     let mut rows = vec![
         group("What is sent", WHAT_IS_SENT, false, theme)
-            .child(div().id("settings-webhook-state").text_xs().child(
-                if saved.iter().any(|row| row.consented) {
+            .child({
+                let state = if saved.iter().any(|row| row.consented) {
                     "On for the webhooks below, for clusters whose notifications are on."
                 } else {
                     "Off: no webhook added. Nothing leaves this machine."
-                },
-            ))
+                };
+                div()
+                    .id("settings-webhook-state")
+                    .text_xs()
+                    .aria_label(state)
+                    .child(state)
+                    .test_support()
+            })
             .into_any_element(),
     ];
     let mut add = group("Add a webhook", ADD_TEXT, false, theme).child(h_flex().gap_1().children(

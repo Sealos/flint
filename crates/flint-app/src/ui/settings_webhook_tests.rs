@@ -206,15 +206,22 @@ async fn consent_holds_only_for_the_url_it_was_asked_over(cx: &mut TestAppContex
     .unwrap();
     t.click(cx, "settings-webhook-add");
     shown_dialog(cx, &t).await;
-    // The field changes under the open question, as automation can change it.
+    t.click(cx, "cancel");
+    no_dialog(cx, &t).await;
+    // The field changed under the question: its answer, for the first URL, adds nothing.
     t.dispatch(
         cx,
         "settings::EditWebhookUrl",
         json!({ "url": "https://ntfy.sh/second" }),
     )
     .unwrap();
-    t.click(cx, "ok");
-    no_dialog(cx, &t).await;
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.add_webhook_consented(Preset::Generic, "https://ntfy.sh/first".into(), window, cx)
+        })
+    })
+    .unwrap();
     assert!(store::load(dir.path()).unwrap().is_empty());
     assert!(
         state(cx, &t)
