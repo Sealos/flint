@@ -1942,17 +1942,17 @@ mod tests {
                         assert_eq!(group.size.height, set.size.height);
                         assert_eq!(card.size.height, first.size.height);
                         // Layout rounds fractional heights: half a pixel is the same row.
-                        let drift = bounds(&format!("set-card-{name}")).bottom()
-                            - bounds("set-card-west").bottom();
-                        assert!(drift.abs() <= px(0.5), "card bottoms differ by {drift:?}");
-                        assert_eq!(
-                            bounds(&format!("home-status-{name}")).top(),
-                            bounds("home-status-west").top()
+                        let near = |id: &str, west: &str, edge: fn(&Bounds<Pixels>) -> Pixels| {
+                            let drift = edge(&bounds(id)) - edge(&bounds(west));
+                            assert!(drift.abs() <= px(0.5), "{id} is {drift:?} off {west}");
+                        };
+                        near(&format!("set-card-{name}"), "set-card-west", Bounds::bottom);
+                        near(
+                            &format!("home-status-{name}"),
+                            "home-status-west",
+                            Bounds::top,
                         );
-                        assert_eq!(
-                            bounds(&format!("home-open-{name}")).top(),
-                            bounds("home-open-west").top()
-                        );
+                        near(&format!("home-open-{name}"), "home-open-west", Bounds::top);
                     }
                 }
             })
