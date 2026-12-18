@@ -1804,7 +1804,7 @@ impl Workspace {
     }
 
     /// Runs `apply` on the Helm releases tab shown.
-    fn on_helm(
+    pub(super) fn on_helm(
         &mut self,
         cx: &mut Context<Self>,
         apply: impl FnOnce(&mut HelmView, &mut Context<HelmView>),
