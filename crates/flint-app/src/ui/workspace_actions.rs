@@ -95,6 +95,7 @@ use super::super::registry::{
     ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
     StopAllPortForwards, StopPortForward,
 };
+use super::super::registry::{NextProblem, PreviousProblem, SelectProblem, ToggleProblemSwitcher};
 use super::super::resource_actions::{self, ResourceAction};
 use super::super::terminal_view::TerminalView;
 use super::super::ui_state;
@@ -149,6 +150,12 @@ impl Workspace {
         .bind::<ToggleClusterSwitcher>(|this, _, window, cx| {
             this.toggle_palette_in(Mode::Clusters, window, cx)
         })
+        .bind::<ToggleProblemSwitcher>(|this, _, window, cx| {
+            this.toggle_palette_in(Mode::Problems, window, cx)
+        })
+        .bind::<SelectProblem>(Self::select_problem)
+        .bind::<NextProblem>(|this, _, window, cx| this.step_problem(1, window, cx))
+        .bind::<PreviousProblem>(|this, _, window, cx| this.step_problem(-1, window, cx))
         .bind::<OpenObject>(Self::open_object)
         .bind::<RefreshExternalSecret>(Self::refresh_external_secret)
         .bind::<RefreshExternalSecretsBehindStore>(Self::refresh_behind_store)
@@ -954,7 +961,7 @@ impl Workspace {
         // closes by its open state.
         self.namespace_popover_open = false;
         let palette = match mode {
-            Mode::Actions | Mode::Clusters => {
+            Mode::Actions | Mode::Clusters | Mode::Problems => {
                 // Read while `previous` still has focus: the palette takes it next.
                 let contexts = contexts.unwrap_or_else(|| window.context_stack());
                 let this = cx.weak_entity();
@@ -1016,6 +1023,9 @@ impl Workspace {
         let model = self.model.read(cx);
         let choices = |items: Vec<Choice>| ArgInput::Choices { items, free: false };
         match arg.kind {
+            ArgKind::Text if spec.name == SelectProblem::name_for_type() => {
+                choices(self.problem_choices(cx))
+            }
             ArgKind::Cluster => choices({
                 let names = model.names();
                 // Clearing is offered only where there is a tag to clear.
@@ -1033,7 +1043,11 @@ impl Workspace {
                         let short = names.of(&name);
                         Choice {
                             aliases: Vec::new(),
-                            detail: (short != name).then(|| name.clone()),
+                            detail: if spec.name == SelectCluster::name_for_type() {
+                                Some(model.picker_detail(c, short != name))
+                            } else {
+                                (short != name).then(|| name.clone())
+                            },
                             label: short,
                             value: name,
                         }

@@ -449,7 +449,9 @@ fn state_of(read: &ClusterRead, status: &DashboardStatus) -> CardState {
 }
 
 /// `snapshot`'s counted problems, shared rather than copied while none is settling.
-fn counted_problems(snapshot: &flint_core::telemetry::TelemetrySnapshot) -> Arc<[Problem]> {
+pub(in crate::ui) fn counted_problems(
+    snapshot: &flint_core::telemetry::TelemetrySnapshot,
+) -> Arc<[Problem]> {
     if snapshot.settling.is_empty() {
         Arc::clone(&snapshot.problems)
     } else {

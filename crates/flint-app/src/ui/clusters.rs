@@ -612,6 +612,33 @@ impl ClustersModel {
             .and_then(ProblemBadge::from_counts)
     }
 
+    /// Keep the name separate so status changes never affect matching or recency.
+    pub(super) fn picker_detail(&self, cluster: &ClusterSummary, show_context: bool) -> String {
+        let coverage = self.coverage(cluster);
+        let health = match self.problem_counts(cluster, &coverage, true) {
+            Some(counts) if counts.critical > 0 => "Critical",
+            Some(counts) if counts.warning > 0 => "Warning",
+            Some(counts) if counts.incomplete => "Partial",
+            Some(_) => "Healthy",
+            None if coverage.watching() => "Unknown",
+            None => coverage.label(),
+        };
+        let mut parts = vec![health];
+        if let Some(view) = self.keep_watching(&cluster.info.name)
+            && view.status == KeepWatching::Watching
+            && view.session != Some(false)
+        {
+            parts.push("Keep Watching");
+        }
+        if self.protection(cluster) == Protection::Protected {
+            parts.push("Protected");
+        }
+        if show_context {
+            parts.push(&cluster.info.name);
+        }
+        parts.join(" · ")
+    }
+
     /// `cluster`'s problem counts, zero counts and their incomplete flag included. `None`
     /// while nothing reads it, or its feed has not checked it. `current_only`: also `None` for
     /// values an earlier feed read, carried over until the feed serving it now reads it.

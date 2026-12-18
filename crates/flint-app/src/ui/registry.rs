@@ -157,6 +157,8 @@ actions!(
         ToggleResourceSwitcher,
         /// Open the cluster picker, or close it when it is open.
         ToggleClusterSwitcher,
+        /// Search the problems across watched clusters.
+        ToggleProblemSwitcher,
         /// Move the palette's selection up.
         PaletteUp,
         /// Move the palette's selection down.
@@ -196,6 +198,10 @@ actions!(
         DefaultWatchAllKinds,
         /// Make "on view" the default watch mode.
         DefaultWatchOpenViewsOnly,
+        /// Step through problems on watched clusters in severity order.
+        NextProblem,
+        /// Step through the same problems in reverse order.
+        PreviousProblem,
         /// Go back to the kind and object shown before.
         GoBack,
         /// Go forward to the kind and object Go Back left.
@@ -910,6 +916,14 @@ pub struct OpenHomeProblemList {
     pub(in crate::ui) feed: Option<super::dashboard::FeedId>,
     #[serde(skip)]
     pub(in crate::ui) server: Option<String>,
+}
+
+/// A pick from Go to Problem, identified independently of its current rank.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct SelectProblem {
+    pub problem: String,
 }
 
 /// Open a problem drawn on Home or the set dashboard, selecting its cluster if needed.
@@ -2625,6 +2639,7 @@ const HOME_COLUMN: &[Arg] = &[arg(
         "health", "name", "coverage", "problems", "cpu", "memory", "updated",
     ]),
 )];
+const PROBLEM: &[Arg] = &[arg("problem", "go to a problem…", ArgKind::Text)];
 const CLUSTER: &[Arg] = &[arg("cluster", "kubeconfig context name", ArgKind::Cluster)];
 const SIDEBAR_PIN: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
@@ -3531,6 +3546,31 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::Workspace)
         .keys(&["secondary-k"], Some(WORKSPACE)),
+        Spec::unit::<ToggleProblemSwitcher>(
+            "Go to Problem",
+            "Search problems across watched clusters, most severe first.",
+        )
+        .of(C::View, S::Workspace)
+        .keys(&["secondary-shift-m"], Some(WORKSPACE)),
+        Spec::with_args::<SelectProblem>(
+            "Select Problem…",
+            "Open a problem on a watched cluster.",
+            PROBLEM,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::unit::<NextProblem>(
+            "Next Problem",
+            "Open the next problem across watched clusters, wrapping to the first.",
+        )
+        .of(C::View, S::Workspace)
+        .keys(&["secondary-alt-]"], Some(WORKSPACE)),
+        Spec::unit::<PreviousProblem>(
+            "Previous Problem",
+            "Open the previous problem across watched clusters, wrapping to the last.",
+        )
+        .of(C::View, S::Workspace)
+        .keys(&["secondary-alt-["], Some(WORKSPACE)),
         Spec::unit::<Hide>("Hide Flint", "Hide Flint's windows.")
             .of(C::Flint, S::App)
             .keys(HIDE, None),
