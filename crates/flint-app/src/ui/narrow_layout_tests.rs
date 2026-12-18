@@ -720,15 +720,15 @@ async fn the_back_key_only_acts_on_the_detail_alone(cx: &mut TestAppContext) {
     assert!(!t.available(cx).contains(&"workspace::BackToList"));
 }
 
-// #420: in a short window the dock gives way so the list keeps several rows, and a taller window
-// gets the remembered height back.
+// #420: in a short window the dock gives way so the list keeps several rows (five at the list's
+// row height), and a taller window gets the remembered height back.
 #[gpui_kit::test]
 async fn a_short_window_keeps_list_rows_beside_the_dock(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     let rows = [("a", "row-uid-a"), ("b", "row-uid-b"), ("c", "row-uid-c")]
         .into_iter()
-        .chain([("d", "row-uid-d"), ("e", "row-uid-e"), ("f", "row-uid-f")])
+        .chain([("d", "row-uid-d"), ("e", "row-uid-e")])
         .collect::<Vec<_>>();
     let pods: Vec<_> = rows.iter().map(|(name, _)| ("demo", *name, 0)).collect();
     t.open_pods(cx, &pods).await;
