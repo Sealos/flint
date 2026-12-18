@@ -488,48 +488,89 @@ fn a_card_keeps_its_sample_while_a_new_feed_waits_for_its_first_poll() {
 }
 
 #[test]
+fn a_live_card_mutes_missing_metrics_unless_another_note_warns() {
+    let theme = gpui_kit::component::Theme::default();
+    let now = Timestamp::from_second(1_800_000_000).unwrap();
+    for (check, note) in [
+        (MetricsCheck::Waiting, super::super::METRICS_WAITING),
+        (
+            MetricsCheck::Unavailable(MetricsError::NotInstalled),
+            "No metrics-server installed.",
+        ),
+    ] {
+        let mut card = card(member_with_metrics("member", check, None), now);
+        assert_eq!(card.state, CardState::Live);
+        assert_eq!(card.note().as_deref(), Some(note));
+        assert_eq!(card.note_color(&theme), theme.muted_foreground);
+
+        card.state = CardState::Partial("Could not check pods.".into());
+        assert_eq!(card.note(), Some(format!("Could not check pods. {note}")));
+        assert_eq!(card.note_color(&theme), theme.warning);
+
+        card.state = CardState::Live;
+        card.counts = ProblemCounts::from_fn(|category| {
+            (category == ProblemCategory::WarningEvents).then_some(100)
+        });
+        assert_eq!(
+            card.note(),
+            Some(format!("High warning-event rate. {note}"))
+        );
+        assert_eq!(card.note_color(&theme), theme.warning);
+    }
+}
+
+#[test]
 fn cards_explain_when_cpu_and_memory_are_unavailable() {
+    let theme = gpui_kit::component::Theme::default();
     let now = Timestamp::from_second(1_800_000_000).unwrap();
     let old = Timestamp::from_second(now.as_second() - 120).unwrap();
-    for (check, sample, reason) in [
+    for (check, sample, reason, color) in [
         (
             MetricsCheck::Waiting,
             None,
             "Waiting for the first metrics sample",
+            theme.muted_foreground,
         ),
         (
             MetricsCheck::Unavailable(MetricsError::NotInstalled),
             None,
             "No metrics-server installed",
+            theme.muted_foreground,
         ),
         (
             MetricsCheck::Unavailable(MetricsError::Forbidden(SafeErrorText::reduced("denied"))),
             Some((now, 250, 64)),
             "no permission to read metrics",
+            theme.warning,
         ),
         (
             MetricsCheck::Unavailable(MetricsError::Failed(SafeErrorText::reduced("timed out"))),
             Some((now, 250, 64)),
             "cannot be checked",
+            theme.warning,
         ),
         (
             MetricsCheck::Current { nodes: 0 },
             Some((now, 250, 64)),
             "No node metrics were returned",
+            theme.warning,
         ),
         (
             MetricsCheck::Current { nodes: 1 },
             None,
             "Waiting for fresh metrics from all nodes",
+            theme.warning,
         ),
         (
             MetricsCheck::Current { nodes: 1 },
             Some((old, 250, 64)),
             "Waiting for fresh metrics from all nodes",
+            theme.warning,
         ),
     ] {
         let card = card(member_with_metrics("member", check, sample), now);
         assert_eq!(card.state, CardState::Live);
+        assert_eq!(card.note_color(&theme), color, "{reason}");
         assert!(
             [card.cpu.as_ref(), card.memory.as_ref()]
                 .into_iter()
