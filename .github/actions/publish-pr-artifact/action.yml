@@ -32,7 +32,11 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-      run: gh extension install github/gh-pr-artifact --pin v0.5.1
+      # A job may have installed it already, for a read before publishing.
+      run: |
+        if ! gh extension list | grep -q 'github/gh-pr-artifact'; then
+          gh extension install github/gh-pr-artifact --pin v0.5.1
+        fi
 
     # Every input arrives through the environment, never interpolated into the script.
     - name: Publish artifact

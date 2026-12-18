@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # Prints a Markdown summary of a failed `cargo test` run: the failing tests and the start of
-# their output, or the end of the log when no test failed (a build error, a timeout, a smoke set
-# that ran too few tests). CI publishes it on the pull request's Artifacts tab.
+# each one's output, or the end of the log when no test failed (a build error, a timeout, a smoke
+# set that ran too few tests). CI publishes it on the pull request's Artifacts tab.
 #
 # Usage: scripts/ci-test-summary.sh <title> <log>
 set -euo pipefail
 title=${1:?usage: $0 <title> <log>}
 log=${2:?usage: $0 <title> <log>}
-# Lines of output shown per section, so one noisy failure cannot fill the report.
-max_lines=200
+# Output lines shown per failing test, and in all, so one noisy failure cannot crowd out the
+# others or fill the report.
+per_test=60
+total=400
 
 echo "## $title"
 echo
@@ -25,7 +27,7 @@ clean=$(sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g; s/^ {0,3}~~~/    ~~~/' "$log")
 failed=$(awk '/^test .* \.\.\. FAILED$/ { print $2 }' <<<"$clean" | sort -u)
 fence() {
   echo '~~~text'
-  head -n "$max_lines"
+  cat
   echo '~~~'
 }
 
@@ -37,19 +39,23 @@ if [ -n "$failed" ]; then
   done <<<"$failed"
   echo
   # libtest prints each failure's output between the first `failures:` line and the second,
-  # which starts the list of names.
-  details=$(awk '
+  # which starts the list of names (a run whose failures printed nothing has only the list).
+  # Each test's output starts with a `---- <name> stdout ----` line, always shown; the lines
+  # after it are cut at $per_test, and at $total in all.
+  details=$(awk -v per="$per_test" -v total="$total" '
+    function note() { if (cut > 0) print "[" cut " more lines]"; cut = 0 }
     /^failures:$/ { section++; next }
-    section == 1 { print }
+    section != 1 { next }
+    /^---- .* ----$/ { note(); print; n = 0; block = 1; next }
+    !block { next }
+    { if (n < per && shown < total) { print; n++; shown++ } else cut++ }
+    END { note() }
   ' <<<"$clean")
-  lines=$(wc -l <<<"$details" | tr -d ' ')
-  if [ "$lines" -gt "$max_lines" ]; then
-    echo "Their output (the first $max_lines of $lines lines):"
-  else
-    echo "Their output:"
+  if [ -n "${details//[[:space:]]/}" ]; then
+    echo "Their output (at most $per_test lines each):"
+    echo
+    fence <<<"$details"
   fi
-  echo
-  fence <<<"$details"
 else
   echo "No test failed; the end of the log:"
   echo
