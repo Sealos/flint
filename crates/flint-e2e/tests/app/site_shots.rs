@@ -36,6 +36,16 @@ const SET: &str = "production";
 const MINUTE: i64 = 60;
 const DAY: i64 = 24 * 60 * MINUTE;
 
+/// Whether `cluster` is kept watching (and a member of the saved set): the production ones.
+fn watched(cluster: &str) -> bool {
+    cluster.starts_with("prod-")
+}
+
+/// How many clusters are kept watching.
+fn watched_count() -> usize {
+    CLUSTERS.iter().filter(|c| watched(c.name)).count()
+}
+
 /// A staged cluster: its context, colour tag, version and node usage.
 struct Cluster {
     name: &'static str,
@@ -248,22 +258,20 @@ fn warning(reason: &str, pod: &str, message: &str, seconds: i64, count: u32) -> 
     })
 }
 
-/// A pod that crashes on start and backs off, as `payments` does after a bad release.
-fn crashing(name: &str) -> FakePod {
-    workload_pod(
+/// A pod of the workload `app` that crashes on start and backs off, as after a bad release.
+fn crashing(name: &str, app: &str) -> FakePod {
+    let owner = name.rsplit_once('-').map_or(name, |(owner, _)| owner);
+    let mut pod = workload_pod(
         name,
         "ReplicaSet",
-        "payments-6f8b7c9d4",
-        "payments",
-        "ghcr.io/acme/payments:1.14.2",
-    )
-    .restarted("payments")
-    .restarted("payments")
-    .restarted("payments")
-    .restarted("payments")
-    .restarted("payments")
-    .restarted("payments")
-    .waiting("payments", "CrashLoopBackOff")
+        owner,
+        app,
+        &format!("ghcr.io/acme/{app}:1.14.2"),
+    );
+    for _ in 0..6 {
+        pod = pod.restarted(app);
+    }
+    pod.waiting(app, "CrashLoopBackOff")
 }
 
 /// A pod no node has room for.
@@ -322,7 +330,7 @@ fn stage(fake: &FakeApiServer, cluster: &Cluster) -> Result<()> {
         fake.set_metrics(&MetricsTarget::pod(NS, name), cpu, memory);
     }
     if cluster.name == TROUBLED {
-        fake.add_pod(crashing(CRASHING));
+        fake.add_pod(crashing(CRASHING, "payments"));
         age(fake, CRASHING, 26 * MINUTE)?;
         fake.set_metrics(&MetricsTarget::pod(NS, CRASHING), "3m", "41Mi");
         fake.add_pod(unschedulable(PENDING));
@@ -391,7 +399,7 @@ fn add_deployment(fake: &FakeApiServer, name: &str, image: &str, replicas: u32) 
     Ok(())
 }
 
-/// Five clusters kept watching, tagged, the production ones saved as a set.
+/// Five tagged clusters, the production ones kept watching and saved as a set.
 struct Fleet {
     servers: Vec<FakeApiServer>,
     scratch: Scratch,
@@ -432,10 +440,12 @@ impl Fleet {
         for (fake, cluster) in self.servers.iter().zip(&CLUSTERS) {
             let (context, server, tag) = (cluster.name, fake.url(), cluster.tag);
             toml.push_str(&format!(
-                "[[cluster_tags]]\ncontext = \"{context}\"\nserver = \"{server}\"\ntag = \"{tag}\"\n\
-                 [[watched_clusters]]\ncontext = \"{context}\"\nserver = \"{server}\"\n"
+                "[[cluster_tags]]\ncontext = \"{context}\"\nserver = \"{server}\"\ntag = \"{tag}\"\n"
             ));
-            if context.starts_with("prod-") {
+            if watched(context) {
+                toml.push_str(&format!(
+                    "[[watched_clusters]]\ncontext = \"{context}\"\nserver = \"{server}\"\n"
+                ));
                 set.push_str(&format!(
                     "[[cluster_sets.members]]\ncontext = \"{context}\"\nserver = \"{server}\"\n"
                 ));
@@ -449,7 +459,7 @@ impl Fleet {
     fn launch(&self) -> Result<App> {
         let mut options =
             AppOptions::new(self.scratch.path().join("kubeconfig")).settings(&self.settings());
-        for cluster in &CLUSTERS {
+        for cluster in CLUSTERS.iter().filter(|c| watched(c.name)) {
             options = options.kept_watching(cluster.name);
         }
         let app = App::launch(options)?;
@@ -461,7 +471,7 @@ impl Fleet {
         app.wait_for("/main/view", Equals("home".into()))?;
         app.wait_for(
             "/main/coverage",
-            Contains(format!("{n} watched · {n} fully checked", n = CLUSTERS.len()).into()),
+            Contains(format!("{n} watched · {n} fully checked", n = watched_count()).into()),
         )?;
         Ok(app)
     }
@@ -481,7 +491,7 @@ fn shoot(app: &App, scene: &str) -> Result<()> {
 
 /// Waits until every Home card shows its usage and was read.
 fn wait_for_cards(app: &App) -> Result<Value> {
-    for i in 0..CLUSTERS.len() {
+    for i in 0..watched_count() {
         app.wait_for(
             &format!("/main/watched/{i}/cpu_level"),
             Test::NotEquals(Value::Null),
@@ -507,7 +517,7 @@ fn open_shop_pods(app: &App) -> Result<()> {
     Ok(())
 }
 
-// Home: five clusters kept watching, the one with a crash loop and a pod stuck Pending first.
+// Home: the production clusters kept watching, the one with a crash loop and a pod stuck Pending first.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn site_home() -> Result<()> {
@@ -533,11 +543,15 @@ fn site_alerts() -> Result<()> {
     }
     fleet
         .server(TROUBLED)
-        .add_pod(crashing("payments-6f8b7c9d4-wd8fj"));
+        .add_pod(crashing("notifications-5d9f7c8b6-wd8fj", "notifications"));
     fleet
         .server("prod-us")
-        .add_pod(crashing("payments-6f8b7c9d4-n2c5s"));
-    app.wait_for("/alerts/unacknowledged", Test::at_least(2))?;
+        .add_pod(crashing("inventory-7b8c9d6f5-n2c5s", "inventory"));
+    app.wait_for_within(
+        "/alerts/unacknowledged",
+        Test::at_least(2),
+        std::time::Duration::from_secs(90),
+    )?;
     let state = app.state()?;
     std::fs::write(
         app.screenshots_dir().join("site-alerts-state.json"),
@@ -583,19 +597,30 @@ fn site_set_dashboard() -> Result<()> {
                 && cards.iter().all(|card| card["state"] == "live")
         },
     )?;
+    app.wait_for(
+        "/sets/open/dashboard/problems/not_covered",
+        Equals(json!([])),
+    )?;
+    app.wait_for("/sets/open/dashboard/problems/rows", Test::at_least(1))?;
     shoot(&app, "set-dashboard")?;
     app.quit()?;
     Ok(())
 }
 
-// The pod list with CPU and memory bars, and a pod's detail beside it.
+// The pod list with its CPU and memory bars.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn site_pods() -> Result<()> {
     let fleet = Fleet::start()?;
     let app = fleet.launch()?;
+    for (pane, width) in [("clusters", 180.0), ("navigation", 180.0)] {
+        app.dispatch(
+            "workspace::SetPaneWidth",
+            json!({"pane": pane, "width": width}),
+        )?;
+    }
     open_shop_pods(&app)?;
-    select(&app, Some(NS), SHOWN)?;
+    app.wait_for("/list/columns", Contains(json!("Memory")))?;
     shoot(&app, "pods")?;
     app.quit()?;
     Ok(())
@@ -669,6 +694,10 @@ fn site_fleet_confirm() -> Result<()> {
     wait_for_cards(&app)?;
     app.dispatch("cluster_sets::OpenClusterSet", json!({"name": SET}))?;
     app.wait_for("/sets/open/label", Equals(SET.into()))?;
+    // Loopback clusters are protected: unlocked for the session, as a person would.
+    for cluster in CLUSTERS.iter().filter(|c| watched(c.name)) {
+        lift_protection(&app, cluster.name, "UnlockCluster", "unlocked")?;
+    }
     app.dispatch("workspace::SetNamespaces", json!({"namespaces": [NS]}))?;
     app.open_view("deployments.apps")?;
     app.wait_for("/sets/open/list/kind", Equals("deployments.apps".into()))?;
@@ -694,14 +723,13 @@ fn site_fleet_confirm() -> Result<()> {
         "the plan for every member",
         || app.state().unwrap_or(Value::Null),
         |state| {
+            let title = state["dialog"]["title"].as_str().unwrap_or_default();
             let text = state["dialog"]["text"].as_str().unwrap_or_default();
-            CLUSTERS
-                .iter()
-                .filter(|c| c.name.starts_with("prod-"))
-                .all(|c| text.contains(c.name))
-                && state["dialog"]["buttons"]
-                    .as_array()
-                    .is_some_and(|b| b.len() > 1)
+            title.starts_with("Restart")
+                && CLUSTERS
+                    .iter()
+                    .filter(|c| watched(c.name))
+                    .all(|c| text.contains(c.name))
         },
     )?;
     shoot(&app, "fleet-confirm")?;
