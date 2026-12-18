@@ -218,6 +218,39 @@ fn a_cluster_shows_its_newest_open_alerts_and_all_of_them_behind_one_entry() {
 }
 
 #[test]
+fn a_cluster_shows_an_older_critical_alert_before_newer_warnings() {
+    let mut rows: Vec<Row> = (0..9)
+        .map(|i| row(&format!("w{i}"), Level::Warning))
+        .collect();
+    rows.push(row("critical", Level::Critical));
+    let group = Group {
+        label: "prod".to_owned(),
+        rows,
+    };
+    let shown: Vec<&str> = group.shown().iter().map(|r| r.tag.as_str()).collect();
+    assert_eq!(
+        shown,
+        ["critical", "w0", "w1", "w2", "w3", "w4", "w5", "w6"]
+    );
+    assert!(group.has_more());
+}
+
+#[test]
+fn a_cluster_shows_snoozed_alerts_after_unsnoozed_ones() {
+    let mut snoozed = row("s", Level::Critical);
+    snoozed.snoozed = true;
+    let mut acknowledged = row("a", Level::Critical);
+    acknowledged.acknowledged = true;
+    let group = Group {
+        label: "prod".to_owned(),
+        rows: vec![snoozed, acknowledged, row("w", Level::Warning)],
+    };
+    let shown: Vec<&str> = group.shown().iter().map(|r| r.tag.as_str()).collect();
+    assert_eq!(shown, ["w", "s"]);
+    assert!(group.has_more(), "the acknowledged alert waits under All");
+}
+
+#[test]
 fn an_alert_submenu_is_named_by_its_state_and_text() {
     let mut r = row("x", Level::Warning);
     assert_eq!(r.label(), "alert x");

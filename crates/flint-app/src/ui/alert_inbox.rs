@@ -7,7 +7,7 @@
 //!   cut to leave room for their arrow; an alert's submenu starts with its whole text.
 //! - **Readable.** An action names only what it does ("Open", "Snooze 1 h"): the alert it acts
 //!   on names the submenu it is in, which is what a screen reader announces on entering it.
-//! - **Nothing hidden.** A cluster's submenu shows its newest open alerts. When it holds more, or
+//! - **Nothing hidden.** A cluster's submenu shows its most urgent open alerts. When it holds more, or
 //!   acknowledged ones, "All N alerts" lists every one.
 
 use std::rc::Rc;
@@ -252,18 +252,18 @@ impl Group {
         format!("{}{rest}", middle_truncate(&self.label, room))
     }
 
-    /// What its submenu lists first: the newest open alerts, at most [`SHOWN_OPEN`].
+    /// Up to [`SHOWN_OPEN`] open alerts, unsnoozed before snoozed, then most
+    /// urgent first, keeping the newest first within each level.
     pub(super) fn shown(&self) -> Vec<&Row> {
-        self.rows
-            .iter()
-            .filter(|r| r.open())
-            .take(SHOWN_OPEN)
-            .collect()
+        let mut rows: Vec<&Row> = self.rows.iter().filter(|r| r.open()).collect();
+        rows.sort_by_key(|r| (r.snoozed, r.level));
+        rows.truncate(SHOWN_OPEN);
+        rows
     }
 
     /// Whether "All N alerts" lists anything the submenu leaves out.
     pub(super) fn has_more(&self) -> bool {
-        self.shown().len() < self.rows.len()
+        self.rows.len() > SHOWN_OPEN || self.rows.iter().any(|r| !r.open())
     }
 }
 
@@ -511,7 +511,7 @@ pub(super) fn add_groups(
     menu
 }
 
-/// A cluster's submenu: its newest open alerts by level, then every alert when there are more.
+/// A cluster's submenu: its [`Group::shown`] alerts by level, then every alert when there are more.
 fn cluster_menu(
     mut menu: PopupMenu,
     group: &Rc<Group>,
