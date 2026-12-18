@@ -2243,6 +2243,11 @@ pub fn init(cx: &mut App) {
         NoAction,
         Some(super::settings_view::SIGN_IN_SWITCH_KEYS),
     ));
+    // Let the focused chart's key listener move its readout before Home can switch
+    // cards or the workspace can select a row in a list behind the chart.
+    for key in ["left", "right", "home", "end"] {
+        bindings.push(KeyBinding::new(key, NoAction, Some(SPARKLINE)));
+    }
     // The shortcut shown in both list headers works from the rows in either keymap.
     // Keep the workspace-wide Find shortcut and the terminal keymap's wider alias.
     bindings.push(KeyBinding::new("/", FocusFilter, Some(LIST_ALONE)));
@@ -2520,6 +2525,8 @@ const PLAIN: &str = "Workspace && !Input";
 const DASHBOARD_PLAIN: &str = "Dashboard && !Input";
 /// The home screen's key context.
 pub const HOME: &str = "Home";
+/// A focused history chart on a card or in the detail pane.
+pub const SPARKLINE: &str = "Sparkline";
 /// Plain keys on the home screen, outside a text field.
 const HOME_PLAIN: &str = "Home && !Input";
 /// A focused cross-cluster problem row: its menu key, and R where it can be recorded.

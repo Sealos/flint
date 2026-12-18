@@ -432,6 +432,7 @@ impl RenderOnce for Sparkline {
             .border_1()
             .border_color(theme.transparent)
             .role(Role::Slider)
+            .key_context(crate::ui::registry::SPARKLINE)
             .aria_label(self.keyboard_label)
             .when_some(readout_text, |el, text| el.aria_value(text))
             .focus(|style| style.border_color(theme.ring))
@@ -655,29 +656,41 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_focused_chart_reads_buckets_without_a_pointer(cx: &mut gpui_kit::TestAppContext) {
+    fn focused_card_chart_reads_buckets_instead_of_moving_cards_or_rows(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::ui::registry;
         use gpui_kit::component::ActiveTheme as _;
         use gpui_kit::test::TestWindowExt as _;
         use gpui_kit::{
-            AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _, Window,
-            div, px,
+            AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+            Render, Styled as _, Window, div, px,
         };
 
         struct Chart;
         impl Render for Chart {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                div()
+                let card = div()
+                    .key_context(registry::HOME)
+                    .on_action(|_: &registry::FocusPreviousHomeCard, _, _| panic!("moved left"))
+                    .on_action(|_: &registry::FocusNextHomeCard, _, _| panic!("moved right"))
                     .w(px(150.))
                     .h(px(40.))
                     .child(super::sparkline_keyboard(
                         shape(&[Some(10), Some(20), Some(30)]),
                         cx.theme().primary,
                         "CPU history".into(),
-                    ))
+                    ));
+                div()
+                    .key_context(registry::WORKSPACE)
+                    .on_action(|_: &registry::SelectFirst, _, _| panic!("selected first row"))
+                    .on_action(|_: &registry::SelectLast, _, _| panic!("selected last row"))
+                    .child(card)
             }
         }
 
         cx.update(gpui_kit::init);
+        cx.update(registry::init);
         let window = cx.add_window(|_, _| Chart);
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
