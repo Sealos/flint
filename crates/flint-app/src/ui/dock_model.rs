@@ -96,6 +96,10 @@ impl StripFit {
         self.total.saturating_sub(self.first + self.shown)
     }
 
+    pub fn first_hidden_after(self) -> Option<usize> {
+        (self.hidden_after() > 0).then_some(self.first + self.shown)
+    }
+
     pub fn hidden(self) -> usize {
         self.hidden_before() + self.hidden_after()
     }
@@ -815,6 +819,18 @@ mod tests {
             )),
             "Context prod\nAPI server https://10.0.0.1:6443"
         );
+    }
+
+    #[test]
+    fn revealing_a_wider_tab_keeps_as_many_previous_tabs_as_fit() {
+        use super::{BAR_BUTTONS, STRIP_CONTROLS, strip_fit};
+        let bar = 380. + STRIP_CONTROLS + BAR_BUTTONS;
+        let widths = [120., 120., 120., 160.];
+        let fit = strip_fit(&widths, 0, bar, BAR_BUTTONS, None);
+        let reveal = fit.first_hidden_after();
+        let next = strip_fit(&widths, fit.first, bar, BAR_BUTTONS, reveal);
+        assert_eq!((next.first, next.shown), (2, 2));
+        assert_eq!(next.first_hidden_after(), None);
     }
 
     // covers #270: the strip shows whole tabs from the first shown, fills what room it has, and

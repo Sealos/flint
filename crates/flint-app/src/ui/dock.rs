@@ -274,7 +274,13 @@ impl Strip {
     fn step(&mut self, edge: StripEdge) {
         self.first = match edge {
             StripEdge::Left => self.first.saturating_sub(1),
-            StripEdge::Right => (self.first + 1).min(self.tabs.saturating_sub(1)),
+            StripEdge::Right => {
+                // A wider next tab may need more than one visible tab to move out.
+                if let Some(tab) = self.fit.first_hidden_after() {
+                    self.reveal = Some(tab);
+                }
+                (self.first + 1).min(self.tabs.saturating_sub(1))
+            }
         };
     }
 }
@@ -1613,8 +1619,39 @@ mod state;
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_HEIGHT, MIN_HEIGHT, dock_height};
+    use super::{DEFAULT_HEIGHT, MIN_HEIGHT, Strip, StripEdge, dock_height, dock_model};
     use crate::ui::registry::{Scope, tests::assert_binds_scope};
+
+    fn step_strip(widths: &[f32], first: usize, edge: StripEdge) -> dock_model::StripFit {
+        let buttons = dock_model::BAR_BUTTONS;
+        let bar = 380. + dock_model::STRIP_CONTROLS + buttons;
+        let mut strip = Strip {
+            first,
+            tabs: widths.len(),
+            fit: dock_model::strip_fit(widths, first, bar, buttons, None),
+            ..Strip::default()
+        };
+        strip.step(edge);
+        dock_model::strip_fit(widths, strip.first, bar, buttons, strip.reveal)
+    }
+
+    #[test]
+    fn the_right_chevron_reveals_a_wider_hidden_tab_in_one_step() {
+        let widths = [120., 120., 120., 280.];
+        let right = step_strip(&widths, 0, StripEdge::Right);
+        assert_eq!((right.first, right.shown, right.width), (3, 1, Some(280.)));
+        let left = step_strip(&widths, right.first, StripEdge::Left);
+        assert_eq!(left.first, 2);
+    }
+
+    #[test]
+    fn equal_width_tabs_move_one_per_click() {
+        let widths = [120.; 5];
+        let right = step_strip(&widths, 0, StripEdge::Right);
+        assert_eq!((right.first, right.shown), (1, 3));
+        let left = step_strip(&widths, right.first, StripEdge::Left);
+        assert_eq!((left.first, left.shown), (0, 3));
+    }
 
     #[test]
     fn every_dock_action_is_bound() {
