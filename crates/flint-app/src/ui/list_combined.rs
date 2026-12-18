@@ -1535,10 +1535,7 @@ impl CombinedResourceList {
             .flex_none()
             .bg(theme.table_head)
             .text_color(theme.table_head_foreground)
-            .border_b_1()
-            .border_color(theme.border)
-            .text_xs()
-            .font_semibold();
+            .text_xs();
         let combined = self.shown.list.columns();
         for &(col, width) in &self.drawn {
             let column = &combined[col];
@@ -1576,7 +1573,7 @@ impl CombinedResourceList {
                     .w(px(width))
                     .flex_none()
                     .when(numeric, |el| el.justify_end())
-                    .child(div().truncate().child(name.to_uppercase()))
+                    .child(div().truncate().child(name))
                     .when_some(sorted, |el, descending| {
                         el.child(
                             Icon::new(if descending {

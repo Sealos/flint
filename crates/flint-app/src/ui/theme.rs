@@ -330,6 +330,13 @@ pub fn init(mode: ThemeMode, cx: &mut App) {
     theme.light_theme = Rc::new(light);
     theme.dark_theme = Rc::new(dark);
     Theme::change(mode, None, cx);
+    // The whole interface is set in the monospace family. It is taken from the installed
+    // monospace font gpui-component resolved above, never named here, so a machine without a
+    // given font cannot fail on it; the theme files name no UI family, so a later mode change
+    // keeps this one.
+    Theme::update(cx, |theme| {
+        theme.font_family = theme.mono_font_family.clone()
+    });
 }
 
 /// The appearance to force on the native window chrome (titlebar, border), so it matches the
