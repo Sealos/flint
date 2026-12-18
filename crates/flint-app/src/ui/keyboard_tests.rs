@@ -1401,3 +1401,237 @@ async fn tab_scrolls_sidebar_list_to_focused_pick_checkbox(cx: &mut TestAppConte
         scroll_y(cx)
     );
 }
+
+// covers #1343: Next Problem and Previous Problem step through problems across two watched
+// clusters in severity order (wrapping at either end) and open each problem's object.
+#[gpui_kit::test]
+async fn next_problem_moves_through_problems_on_two_watched_clusters_in_severity_order(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::Arc;
+
+    use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+    use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject, WorkloadKind};
+    use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
+    use flint_core::{ConnectionState, Event, ServerVersion};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let watch_view = || KeepWatchView {
+        status: KeepWatching::Watching,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: Some(1),
+        refusal: None,
+        may_need_browser: false,
+        waiting_turn: false,
+        feed_up: true,
+        connect_failure: None,
+        retry_at: None,
+        session: None,
+        saved: true,
+        route: None,
+        grant_route: None,
+    };
+    t.model.update(cx, |model, cx| {
+        model.set_keep_watching_for_test(
+            [
+                ("kind-alpha".to_owned(), watch_view()),
+                ("kind-beta".to_owned(), watch_view()),
+            ]
+            .into(),
+        );
+        cx.notify();
+    });
+
+    let make_card = |cluster: &str, problem: Problem| {
+        let server = t.workspace.read_with(cx, |ws, cx| {
+            ws.cluster_summary(cluster, cx)
+                .and_then(|s| s.info.server.clone())
+                .unwrap()
+        });
+        let mut telemetry =
+            ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+        let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+        snapshot.cluster = cluster.into();
+        snapshot.problems = vec![problem].into();
+        snapshot.unchecked.clear();
+        for (_, check) in &mut snapshot.kinds {
+            *check = KindCheck::Current;
+        }
+        snapshot.recount_problems();
+        snapshot.counts = *snapshot.objects.counts();
+        let mut card = crate::ui::home::build(
+            vec![crate::ui::home::HomeRead {
+                last_read: None,
+                read: crate::ui::dashboard::cluster_card::ClusterRead {
+                    definition: 0,
+                    fingerprint: 0,
+                    cluster: cluster.into(),
+                    shown: cluster.into(),
+                    tag: None,
+                    blocked: None,
+                    telemetry: Some(telemetry),
+                    server,
+                    thresholds: Default::default(),
+                },
+                status: KeepWatching::Watching,
+                latest_alert: None,
+            }],
+            jiff::Timestamp::now(),
+        )
+        .remove(0);
+        card.card.feed = None;
+        card
+    };
+
+    // kind-alpha is first in sidebar order with a Warning; kind-beta is second with a Critical.
+    // Severity order must visit kind-beta's Critical first, then kind-alpha's Warning.
+    let alpha_warning = make_card(
+        "kind-alpha",
+        Problem {
+            id: ProblemId {
+                cluster: "kind-alpha".into(),
+                kind: ProblemKind::WorkloadShort,
+                subject: ProblemSubject::Workload {
+                    kind: WorkloadKind::Deployment,
+                    namespace: "demo".into(),
+                    name: "web".into(),
+                    uid: None,
+                },
+            },
+            owner: None,
+            owner_known: true,
+            affected: 0,
+            reason: None,
+            since: None,
+        },
+    );
+    let beta_critical = make_card(
+        "kind-beta",
+        Problem {
+            id: ProblemId {
+                cluster: "kind-beta".into(),
+                kind: ProblemKind::CrashLoop,
+                subject: ProblemSubject::Container {
+                    namespace: "demo".into(),
+                    pod: "crasher".into(),
+                    pod_uid: None,
+                    container: "app".into(),
+                },
+            },
+            owner: None,
+            owner_known: true,
+            affected: 0,
+            reason: None,
+            since: None,
+        },
+    );
+    t.workspace.update(cx, |ws, cx| {
+        ws.show_home_cards_for_test(vec![alpha_warning, beta_critical], cx)
+    });
+    cx.run_until_parked();
+
+    let show_connected = |cx: &mut TestAppContext, cluster: &str| {
+        t.feed(
+            cx,
+            Event::ConnectionChanged {
+                cluster: cluster.into(),
+                state: ConnectionState::Connected(ServerVersion {
+                    git_version: "v1.33.1".into(),
+                    platform: "linux/arm64".into(),
+                }),
+            },
+        );
+        t.feed(
+            cx,
+            Event::DiscoveryChanged {
+                cluster: cluster.into(),
+                generation: crate::ui::support_tests::CURRENT_GENERATION,
+                discovery: Some(Arc::new(crate::ui::support_tests::discovery(
+                    standard_sections(),
+                ))),
+                error: None,
+            },
+        );
+    };
+
+    let step_and_expect = async |cx: &mut TestAppContext,
+                                 action: &str,
+                                 expected_cluster: &'static str,
+                                 expected_kind: KindId,
+                                 expected_name: &'static str| {
+        // A key finds the actions the last drawn frame handles.
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        t.press_key_of(cx, action);
+        let workspace = t.workspace.clone();
+        cx.wait_for(t.window, WAIT, move |_, cx| {
+            workspace.read(cx).home.activations_out == 0
+        })
+        .await;
+        if t.workspace
+            .read_with(cx, |ws, _| ws.problem_waiting_for_test())
+        {
+            show_connected(cx, expected_cluster);
+            cx.run_until_parked();
+        }
+        t.workspace.read_with(cx, |ws, cx| {
+            assert!(!ws.problem_waiting_for_test());
+            assert_eq!(
+                ws.shown_cluster(),
+                Some(expected_cluster),
+                "error: {:?} for {action}",
+                ws.action_error
+            );
+            let list = ws
+                .list
+                .as_ref()
+                .expect("opened problem's resource list")
+                .read(cx);
+            assert_eq!(list.kind(), &expected_kind);
+            assert_eq!(
+                list.pending_object(),
+                Some(&(Some("demo".to_owned()), expected_name.to_owned()))
+            );
+        });
+    };
+
+    // 1. First Next Problem opens the Critical problem on kind-beta.
+    step_and_expect(
+        cx,
+        "workspace::NextProblem",
+        "kind-beta",
+        KindId::pods(),
+        "crasher",
+    )
+    .await;
+    // 2. Second Next Problem moves to the Warning problem on kind-alpha.
+    step_and_expect(
+        cx,
+        "workspace::NextProblem",
+        "kind-alpha",
+        KindId::new("apps", "deployments"),
+        "web",
+    )
+    .await;
+    // 3. Third Next Problem wraps back to the Critical problem on kind-beta.
+    step_and_expect(
+        cx,
+        "workspace::NextProblem",
+        "kind-beta",
+        KindId::pods(),
+        "crasher",
+    )
+    .await;
+    // 4. Previous Problem wraps backward to the Warning problem on kind-alpha.
+    step_and_expect(
+        cx,
+        "workspace::PreviousProblem",
+        "kind-alpha",
+        KindId::new("apps", "deployments"),
+        "web",
+    )
+    .await;
+}

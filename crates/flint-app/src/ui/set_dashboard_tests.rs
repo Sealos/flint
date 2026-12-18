@@ -116,7 +116,6 @@ fn cards_rank_by_worst_severity_before_the_count() {
                 affected: 0,
                 reason: None,
                 since: None,
-                detail: None,
             })
             .collect();
         card.problems = Some(Arc::from(problems));
@@ -144,7 +143,6 @@ fn card_problem(kind: ProblemKind, subject: ProblemSubject) -> Problem {
         affected: 0,
         reason: None,
         since: None,
-        detail: None,
     }
 }
 
@@ -490,89 +488,48 @@ fn a_card_keeps_its_sample_while_a_new_feed_waits_for_its_first_poll() {
 }
 
 #[test]
-fn a_live_card_mutes_missing_metrics_unless_another_note_warns() {
-    let theme = gpui_kit::component::Theme::default();
-    let now = Timestamp::from_second(1_800_000_000).unwrap();
-    for (check, note) in [
-        (MetricsCheck::Waiting, super::super::METRICS_WAITING),
-        (
-            MetricsCheck::Unavailable(MetricsError::NotInstalled),
-            "No metrics-server installed.",
-        ),
-    ] {
-        let mut card = card(member_with_metrics("member", check, None), now);
-        assert_eq!(card.state, CardState::Live);
-        assert_eq!(card.note().as_deref(), Some(note));
-        assert_eq!(card.note_color(&theme), theme.muted_foreground);
-
-        card.state = CardState::Partial("Could not check pods.".into());
-        assert_eq!(card.note(), Some(format!("Could not check pods. {note}")));
-        assert_eq!(card.note_color(&theme), theme.warning);
-
-        card.state = CardState::Live;
-        card.counts = ProblemCounts::from_fn(|category| {
-            (category == ProblemCategory::WarningEvents).then_some(100)
-        });
-        assert_eq!(
-            card.note(),
-            Some(format!("High warning-event rate. {note}"))
-        );
-        assert_eq!(card.note_color(&theme), theme.warning);
-    }
-}
-
-#[test]
 fn cards_explain_when_cpu_and_memory_are_unavailable() {
-    let theme = gpui_kit::component::Theme::default();
     let now = Timestamp::from_second(1_800_000_000).unwrap();
     let old = Timestamp::from_second(now.as_second() - 120).unwrap();
-    for (check, sample, reason, color) in [
+    for (check, sample, reason) in [
         (
             MetricsCheck::Waiting,
             None,
             "Waiting for the first metrics sample",
-            theme.muted_foreground,
         ),
         (
             MetricsCheck::Unavailable(MetricsError::NotInstalled),
             None,
             "No metrics-server installed",
-            theme.muted_foreground,
         ),
         (
             MetricsCheck::Unavailable(MetricsError::Forbidden(SafeErrorText::reduced("denied"))),
             Some((now, 250, 64)),
             "no permission to read metrics",
-            theme.warning,
         ),
         (
             MetricsCheck::Unavailable(MetricsError::Failed(SafeErrorText::reduced("timed out"))),
             Some((now, 250, 64)),
             "cannot be checked",
-            theme.warning,
         ),
         (
             MetricsCheck::Current { nodes: 0 },
             Some((now, 250, 64)),
             "No node metrics were returned",
-            theme.warning,
         ),
         (
             MetricsCheck::Current { nodes: 1 },
             None,
             "Waiting for fresh metrics from all nodes",
-            theme.warning,
         ),
         (
             MetricsCheck::Current { nodes: 1 },
             Some((old, 250, 64)),
             "Waiting for fresh metrics from all nodes",
-            theme.warning,
         ),
     ] {
         let card = card(member_with_metrics("member", check, sample), now);
         assert_eq!(card.state, CardState::Live);
-        assert_eq!(card.note_color(&theme), color, "{reason}");
         assert!(
             [card.cpu.as_ref(), card.memory.as_ref()]
                 .into_iter()
@@ -1347,7 +1304,6 @@ fn crashing_card(pods: &[&str]) -> SetCard {
                 affected: 0,
                 reason: Some(ProblemReason::CrashLoopBackOff),
                 since: Some(Timestamp::from_second(1_000).unwrap()),
-                detail: None,
             })
             .collect(),
     );
@@ -1484,7 +1440,6 @@ fn up_141_set_totals_keep_unknown_members_and_prefer_a_store_link() {
             reason: None,
             since: None,
             affected: if kind == EsKind::ExternalSecret { 0 } else { 2 },
-            detail: None,
         });
         let mut card = SetCard {
             definition: 0,
@@ -1561,146 +1516,4 @@ async fn coming_back_to_the_overview_draws_what_it_last_showed(cx: &mut TestAppC
     };
     assert_eq!(cards(&drawn), cards(&shown));
     assert!(drawn.cards.iter().any(|card| card.state == CardState::Live));
-}
-
-// #1336: with more than 20 problems on the set dashboard, the list shows the top 20 and a
-// View all button that lists every row, keeps the expanded state across rebuilds, and collapses
-// back to the top 20.
-#[gpui_kit::test]
-async fn problem_list_shows_top_twenty_and_view_all_expands_and_collapses(cx: &mut TestAppContext) {
-    use flint_core::problem_list::MAX_PROBLEM_ROWS;
-    use gpui_kit::{SharedString, VisualTestContext, px, size};
-
-    let dir = tempfile::tempdir().unwrap();
-    let (t, view) = open_set(cx, dir.path()).await;
-    VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(1200.), px(2400.)));
-
-    let names: Vec<String> = (0..25).map(|n| format!("pod-{n:02}")).collect();
-    let pods: Vec<&str> = names.iter().map(String::as_str).collect();
-    show_pods(cx, &view, &pods);
-    render_frame(cx, &t);
-
-    let state = view.read_with(cx, |view, _| view.model.problems.view_state());
-    assert_eq!(state.rows.len(), MAX_PROBLEM_ROWS);
-    assert_eq!(state.total, 25);
-    assert!(!state.expanded);
-    assert_eq!(state.status, "Showing 20 of 25 problem rows.");
-    cx.update_window(t.window, |_, window, _| {
-        assert_eq!(
-            window
-                .try_find("cross-cluster-problems-view-all")
-                .expect("View all button is drawn")
-                .label(),
-            Some("View all 25 problem rows")
-        );
-    })
-    .unwrap();
-
-    t.click(cx, "cross-cluster-problems-view-all");
-    render_frame(cx, &t);
-
-    let expanded = view.read_with(cx, |view, _| view.model.problems.view_state());
-    assert_eq!(expanded.rows.len(), 25);
-    assert_eq!(expanded.total, 25);
-    assert!(expanded.expanded);
-    assert_eq!(expanded.status, "25 problem rows.");
-    let last_id = SharedString::from(expanded.rows[24].id.clone());
-    cx.update_window(t.window, |_, window, _| {
-        assert!(
-            window.try_find(last_id).is_some(),
-            "the 25th problem row is drawn"
-        );
-        assert_eq!(
-            window
-                .try_find("cross-cluster-problems-view-all")
-                .expect("collapse button is drawn")
-                .label(),
-            Some("Show only the top 20")
-        );
-    })
-    .unwrap();
-
-    // The expanded flag survives a model rebuild.
-    let more_names: Vec<String> = (0..26).map(|n| format!("pod-{n:02}")).collect();
-    let more_pods: Vec<&str> = more_names.iter().map(String::as_str).collect();
-    show_pods(cx, &view, &more_pods);
-    render_frame(cx, &t);
-
-    let rebuilt = view.read_with(cx, |view, _| view.model.problems.view_state());
-    assert_eq!(rebuilt.rows.len(), 26);
-    assert!(rebuilt.expanded);
-    assert_eq!(rebuilt.status, "26 problem rows.");
-
-    // Using the button again collapses back to the top 20.
-    t.click(cx, "cross-cluster-problems-view-all");
-    render_frame(cx, &t);
-
-    let collapsed = view.read_with(cx, |view, _| view.model.problems.view_state());
-    assert_eq!(collapsed.rows.len(), MAX_PROBLEM_ROWS);
-    assert!(!collapsed.expanded);
-    assert_eq!(collapsed.status, "Showing 20 of 26 problem rows.");
-    cx.update_window(t.window, |_, window, _| {
-        assert_eq!(
-            window
-                .try_find("cross-cluster-problems-view-all")
-                .expect("View all button is drawn again")
-                .label(),
-            Some("View all 26 problem rows")
-        );
-    })
-    .unwrap();
-}
-
-// #1336: toggling the set dashboard's problem list leaves Home's flag alone, and toggling
-// while Home is shown over the set dashboard leaves the set dashboard's flag alone.
-#[gpui_kit::test]
-async fn toggling_set_problems_and_home_problems_stay_independent(cx: &mut TestAppContext) {
-    use gpui_kit::{VisualTestContext, px, size};
-
-    let dir = tempfile::tempdir().unwrap();
-    let (t, view) = open_set(cx, dir.path()).await;
-    VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(1200.), px(2400.)));
-
-    let names: Vec<String> = (0..25).map(|n| format!("pod-{n:02}")).collect();
-    let pods: Vec<&str> = names.iter().map(String::as_str).collect();
-    show_pods(cx, &view, &pods);
-    render_frame(cx, &t);
-
-    t.click(cx, "cross-cluster-problems-view-all");
-    render_frame(cx, &t);
-    assert!(view.read_with(cx, |view, _| view.model.problems.view_state().expanded));
-
-    t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap();
-    render_frame(cx, &t);
-    assert!(
-        !t.workspace
-            .read_with(cx, |ws, cx| ws.home_problems(cx).view_state().expanded),
-        "Home starts collapsed"
-    );
-
-    t.dispatch(cx, "workspace::ToggleHomeProblems", Value::Null)
-        .unwrap();
-    render_frame(cx, &t);
-    assert!(
-        t.workspace
-            .read_with(cx, |ws, cx| ws.home_problems(cx).view_state().expanded),
-        "Home expanded"
-    );
-    assert!(
-        view.read_with(cx, |view, _| view.model.problems.view_state().expanded),
-        "set dashboard under Home stayed expanded"
-    );
-
-    t.dispatch(cx, "workspace::ToggleHomeProblems", Value::Null)
-        .unwrap();
-    render_frame(cx, &t);
-    assert!(
-        !t.workspace
-            .read_with(cx, |ws, cx| ws.home_problems(cx).view_state().expanded),
-        "Home collapsed again"
-    );
-    assert!(
-        view.read_with(cx, |view, _| view.model.problems.view_state().expanded),
-        "set dashboard under Home is still expanded"
-    );
 }

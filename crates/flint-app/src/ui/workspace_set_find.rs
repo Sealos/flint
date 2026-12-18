@@ -117,6 +117,7 @@ impl Workspace {
                         Some(badge) => format!("{} · {badge} clusters", entry.id),
                         None => entry.id.to_string(),
                     }),
+                    cluster_markers: None,
                 }
             })
             .collect()

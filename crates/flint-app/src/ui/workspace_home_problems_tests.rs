@@ -124,7 +124,6 @@ async fn home_with_problem(
         affected: 0,
         reason: None,
         since: None,
-        detail: None,
     }]
     .into();
     snapshot.unchecked.clear();

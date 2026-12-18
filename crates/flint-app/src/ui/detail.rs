@@ -39,9 +39,8 @@ use super::object::{
 use super::registry::{
     self, ApplyYamlEdit, BackToYamlEdit, CancelYamlEdit, Close, EditYaml, OpenContainerLogs,
     OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, RecordSelected, Refresh,
-    ReloadYamlEdit, ReviewYamlEdit, ShowHelmReleases, ShowOverview, ShowYaml,
-    StopSelectedRecording, ToggleAnnotations, ToggleLabels, ToggleManagedFields, ToggleSecretValue,
-    UnlockCluster,
+    ReloadYamlEdit, ReviewYamlEdit, ShowOverview, ShowYaml, StopSelectedRecording,
+    ToggleAnnotations, ToggleLabels, ToggleManagedFields, ToggleSecretValue, UnlockCluster,
 };
 use super::terminal_model::ShellRequest;
 use super::workspace::recording::RecordButton;
@@ -998,7 +997,6 @@ impl DetailView {
                 )
             })
             .children(self.render_managed_by(theme))
-            .children(self.render_held(theme))
             .children(self.render_captions(theme))
             .child(
                 TabBar::new("detail-tabs")
@@ -1023,9 +1021,7 @@ impl DetailView {
 
     /// "managed by Argo CD: shop" or "managed by Flux: flux-system/apps", for a loaded object a
     /// GitOps controller manages, on its own line so it never crowds the header's buttons. Long
-    /// names are cut; the tooltip has the whole text. Plain Helm reads "managed by Helm release:
-    /// shop/web"; when a Helm release is known, clicking the line opens it in the Helm releases
-    /// tab.
+    /// names are cut; the tooltip has the whole text.
     fn render_managed_by(&self, theme: &Theme) -> Option<AnyElement> {
         let Fetch::Loaded { overview, .. } = &self.fetch else {
             return None;
@@ -1036,64 +1032,23 @@ impl DetailView {
             "{} {managed}",
             if synced { "Synced by" } else { "managed by" }
         );
-        let full: SharedString = match &overview.helm_release {
-            Some(release) if managed.manager != flint_core::gitops::Manager::Helm => format!(
-                "{text}. Click to open Helm release {}/{}",
-                release.namespace, release.name
-            ),
-            Some(_) => format!("{text}. Click to open it in Helm releases"),
-            None => text.clone(),
-        }
-        .into();
-        let line = div()
-            .id(if synced {
-                "detail-synced-by"
-            } else {
-                "detail-managed-by"
-            })
-            .px_3()
-            .pb_1()
-            .min_w_0()
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .truncate()
-            .child(text.clone())
-            .test_text(text)
-            .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx));
-        let line = match &overview.helm_release {
-            Some(release) => {
-                line.cursor_pointer()
-                    .hover(|el| el.underline())
-                    .on_click(registry::on_click(ShowHelmReleases {
-                        cluster: self.object.cluster.clone(),
-                        namespace: Some(release.namespace.clone()),
-                        name: Some(release.name.clone()),
-                    }))
-            }
-            None => line,
-        };
-        Some(line.test_support().into_any_element())
-    }
-
-    /// "Protected from Karpenter disruption" on a node, or "Held at 3 replicas" on an
-    /// autoscaler, for a loaded object something holds in place ([`super::held::note`]): on its
-    /// own line under the manager, so the state shows without opening the actions menu.
-    fn render_held(&self, theme: &Theme) -> Option<AnyElement> {
-        let Fetch::Loaded { detail, .. } = &self.fetch else {
-            return None;
-        };
-        let text = super::held::note(&self.object.kind, &detail.object)?;
+        let full: SharedString = text.clone().into();
         Some(
             div()
-                .id("detail-held")
+                .id(if synced {
+                    "detail-synced-by"
+                } else {
+                    "detail-managed-by"
+                })
                 .px_3()
                 .pb_1()
                 .min_w_0()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .aria_label(text.clone())
+                .truncate()
                 .child(text.clone())
                 .test_text(text)
+                .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
                 .test_support()
                 .into_any_element(),
         )

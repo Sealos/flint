@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::problems::ProblemSeverity;
-use flint_core::settings::{ClusterTag, HomeLayout};
+use flint_core::settings::ClusterTag;
 use flint_core::telemetry::{Availability, VersionCheck};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -31,16 +31,11 @@ use super::dashboard::cross_cluster::CrossClusterProblems;
 use super::fleet_view::home::HomeFleet;
 use super::focus::{AfterMove, RevealBlocks, Reveals, cycle_focus_within, link_focus_then};
 use super::home_sets::{self, HomeSet};
-use super::home_table::{self, CoverageFilter, HomeFilter, SeverityFilter, TableRow, TableSort};
 use super::keep_watching;
 use super::registry::{
-    self, CancelSignIn, ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter,
-    CycleHomeSeverityFilter, FocusHomeProblems, FocusNextHomeCard, FocusPreviousHomeCard,
-    SelectCluster, ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder, ToggleKeepWatching,
+    self, CancelSignIn, FocusHomeProblems, FocusNextHomeCard, FocusPreviousHomeCard, SelectCluster,
+    ToggleHomeOrder, ToggleKeepWatching,
 };
-
-/// Horizontal padding on each side of the Home scroll area (`px_6` = 24 px).
-pub(super) const HOME_PAD_X: f32 = 24.;
 
 /// Which clusters get a card and which a row, each in sidebar order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -80,18 +75,7 @@ pub(super) fn state_word(coverage: &Coverage, session: Option<bool>) -> String {
     }
 }
 
-/// What a cluster needing sign-in asks of the reader: its row's Sign in once when it shows one
-/// (`button`), else its Open, where selecting the cluster asks for the sign-in.
-fn sign_in_step(button: bool) -> &'static str {
-    if button {
-        "Sign in once to resume watching."
-    } else {
-        "Open it to sign in."
-    }
-}
-
-/// Why a watched cluster's feed may not be read now, if so: its card then shows no values. A
-/// cluster needing sign-in says what its row's buttons do (#1296).
+/// Why a watched cluster's feed may not be read now, if so: its card then shows no values.
 pub(super) fn blocked_text(
     coverage: &Coverage,
     view: Option<&KeepWatchView>,
@@ -100,25 +84,20 @@ pub(super) fn blocked_text(
     if let Some(Err(why)) = sign_in {
         return Some((*why).to_owned());
     }
-    let button = matches!(sign_in, Some(Ok(_)));
     match coverage {
         Coverage::NeedsSignIn {
             may_need_browser: true,
             confirming: false,
             ..
         } => Some(format!(
-            "{} {}",
-            keep_watching::OUT_OF_TIME,
-            sign_in_step(button)
+            "Sign-in needed: {} Select the cluster to sign in.",
+            keep_watching::OUT_OF_TIME
         )),
         Coverage::NeedsSignIn {
             confirming: false, ..
-        // Its background sign-in failed, was cancelled, or its credential expired: the state
-        // does not say which, so the note does not either.
-        } => Some(format!("Sign-in needed. {}", sign_in_step(button))),
-        _ if button => Some(
-            "Sign-in needed. Sign in once to resume watching, or open it to allow background \
-             sign-in."
+        } => Some("Sign-in needed: its sign-in failed. Select the cluster to sign in.".to_owned()),
+        _ if matches!(sign_in, Some(Ok(_))) => Some(
+            "Sign-in needed. Sign in here once, or select the cluster to allow background sign-in."
                 .to_owned(),
         ),
         Coverage::NeedsSignIn { .. }
@@ -129,10 +108,10 @@ pub(super) fn blocked_text(
         Coverage::NeedsSignIn { .. }
             if view.is_some_and(|v| v.sign_in == BackgroundSignIn::Unavailable) =>
         {
-            Some(format!("Sign-in needed. {}", sign_in_step(false)))
+            Some("Sign-in needed. Select the cluster to sign in.".to_owned())
         }
         Coverage::NeedsSignIn { .. } => {
-            Some("Sign-in needed. Open it to allow its background sign-in.".to_owned())
+            Some("Sign-in needed: select the cluster and allow its background sign-in.".to_owned())
         }
         Coverage::Paused { .. } => {
             Some("Paused: a kubeconfig file defining it can't be read.".to_owned())
@@ -573,108 +552,8 @@ impl FleetCoverage {
     }
 }
 
-/// Where Home draws its watched clusters, as indices into `watched`: the Needs attention rows
-/// first (sign-in needed, paused or unreachable, in `watched`'s order, with each row's reason from
-/// [`WatchedCard::needs_attention`]), then the cards or the compact table's rows. Healthy, fully
-/// checked clusters may fold into one line.
-pub(super) struct DrawnOrder {
-    pub reasons: Vec<Option<String>>,
-    /// The Needs attention rows.
-    pub rows: Vec<usize>,
-    /// The cards drawn, in `watched`'s order (cards layout only).
-    pub grid: Vec<usize>,
-    /// The table's rows with something to show, then its healthy rows, each sorted (compact only).
-    pub table_attention: Vec<usize>,
-    pub table_healthy: Vec<usize>,
-    /// Every healthy, fully checked cluster, drawn or folded.
-    pub healthy: Vec<usize>,
-    /// The healthy clusters fold into one line.
-    pub fold: bool,
-    /// One table row per watched cluster (compact only).
-    pub table_rows: Vec<TableRow>,
-}
-
-impl DrawnOrder {
-    /// `may_fold` is [`home_table::should_fold_healthy`] for the current filter.
-    pub(super) fn new(
-        watched: &[WatchedCard<'_>],
-        compact: bool,
-        sort: home_table::TableSort,
-        may_fold: bool,
-        healthy_expanded: bool,
-    ) -> Self {
-        let reasons: Vec<Option<String>> =
-            watched.iter().map(WatchedCard::needs_attention).collect();
-        let rows: Vec<usize> = (0..watched.len())
-            .filter(|&i| reasons[i].is_some())
-            .collect();
-        let (attention, healthy) = home_table::partition_healthy(watched);
-        let attention: Vec<usize> = attention
-            .into_iter()
-            .filter(|&i| reasons[i].is_none())
-            .collect();
-        let healthy: Vec<usize> = healthy
-            .into_iter()
-            .filter(|&i| reasons[i].is_none())
-            .collect();
-        let fold = !healthy.is_empty() && may_fold;
-        let table_rows: Vec<TableRow> = if compact {
-            watched.iter().map(TableRow::from_watched).collect()
-        } else {
-            Vec::new()
-        };
-        // The table sorts its rows (see [`home_table::table_row_groups`]); the cards keep
-        // `watched`'s order.
-        let (grid, table_attention, table_healthy) = if compact {
-            let (attention, healthy) = home_table::table_row_groups(
-                &table_rows,
-                &attention,
-                &healthy,
-                fold,
-                healthy_expanded,
-                sort,
-            );
-            (Vec::new(), attention, healthy)
-        } else {
-            let grid = (0..watched.len())
-                .filter(|&i| reasons[i].is_none())
-                .filter(|i| !(fold && healthy.contains(i)))
-                .collect();
-            (grid, Vec::new(), Vec::new())
-        };
-        Self {
-            reasons,
-            rows,
-            grid,
-            table_attention,
-            table_healthy,
-            healthy,
-            fold,
-            table_rows,
-        }
-    }
-
-    /// Every drawn cluster, in the order drawn; folded healthy clusters are left out.
-    pub(super) fn drawn(&self) -> impl Iterator<Item = usize> + '_ {
-        self.rows
-            .iter()
-            .chain(&self.grid)
-            .chain(&self.table_attention)
-            .chain(self.table_healthy.iter().filter(|_| !self.fold))
-            .copied()
-    }
-}
-
-/// The first of `drawn` (in drawn order) that a summary link to `filter` jumps to.
-fn first_drawn<T>(drawn: &[(Standing, T)], filter: Option<Standing>) -> Option<&T> {
-    drawn
-        .iter()
-        .find(|(state, _)| filter.is_none_or(|wanted| wanted == *state))
-        .map(|(_, item)| item)
-}
-
 impl WatchedCard<'_> {
-    pub(super) fn standing(&self) -> Standing {
+    fn standing(&self) -> Standing {
         standing(
             matches!(self.coverage, Coverage::NeedsSignIn { .. }),
             matches!(self.coverage, Coverage::Paused { .. } | Coverage::Failed(_)),
@@ -811,58 +690,19 @@ pub(super) struct WatchedCard<'a> {
     pub unreachable: Option<String>,
 }
 
-impl WatchedCard<'_> {
-    /// Why it is a compact row under "Needs attention" rather than a card, if so (#1296): it
-    /// needs a sign-in, it is paused, or its feed can't reach it and it shows no values. Decided
-    /// by its state in the store, so a card's own brief read hiccup never moves it out of the
-    /// grid; one waiting for its turn to connect, or showing values carried from an earlier
-    /// feed, stays a card.
-    pub fn needs_attention(&self) -> Option<String> {
-        let reason = || {
-            self.unreachable
-                .clone()
-                .or_else(|| self.card.and_then(|card| card.card.state.note()))
-        };
-        let shows_values = self.card.is_some_and(|card| card.card.state.counts());
-        match &self.coverage {
-            Coverage::NeedsSignIn { .. } => Some(reason().unwrap_or_else(|| {
-                format!(
-                    "Sign-in needed. {}",
-                    sign_in_step(matches!(self.sign_in, Some(Ok(_))))
-                )
-            })),
-            Coverage::Paused { .. } => reason(),
-            Coverage::Unreachable { .. } | Coverage::Failed(_) if !shows_values => reason(),
-            _ => None,
-        }
-    }
-}
-
 /// What the home screen draws.
 pub(super) struct HomeView<'a> {
-    /// Watched clusters matching the active filter, in display order.
+    /// One per watched cluster, in sidebar order.
     pub watched: Vec<WatchedCard<'a>>,
-    /// Total watched clusters before filtering.
-    pub total_watched: usize,
     pub coverage: FleetCoverage,
     /// The saved cluster sets, worst first.
     pub sets: Vec<HomeSet>,
-    /// Names of saved cluster sets, for the Set filter control.
-    pub set_names: Vec<String>,
     pub unwatched: Vec<HomeRow>,
     pub problems: CrossClusterProblems,
     /// The workloads with a problem on several clusters, and the fleet actions on each.
     pub fleet: Vec<HomeFleet>,
     /// The cards are ordered worst first, and not in the sidebar's order.
     pub worst_first: bool,
-    /// Active layout (cards or compact table).
-    pub layout: HomeLayout,
-    /// Active sort for compact table mode.
-    pub sort: TableSort,
-    /// Whether healthy, fully checked clusters are expanded instead of folded.
-    pub healthy_expanded: bool,
-    /// Active Home filter (name follows the sidebar filter; set/severity/coverage are local).
-    pub filter: HomeFilter,
     /// Why the last Sign in was refused.
     pub error: Option<String>,
 }
@@ -891,7 +731,7 @@ fn open_button(id: String, cluster: &str, shown: &str) -> Button {
 
 /// A card's Sign in. Deliberately not a registered action: no command palette entry, key
 /// binding or automation `dispatch` reaches it, only a click (or Enter or Space on it).
-pub(super) fn sign_in_button(target: &CardSignIn, shown: &str, on_sign_in: &OnSignIn) -> Button {
+fn sign_in_button(target: &CardSignIn, shown: &str, on_sign_in: &OnSignIn) -> Button {
     let (target, on_sign_in) = (target.clone(), Rc::clone(on_sign_in));
     Button::new(SharedString::from(format!(
         "home-sign-in-{}",
@@ -899,8 +739,8 @@ pub(super) fn sign_in_button(target: &CardSignIn, shown: &str, on_sign_in: &OnSi
     )))
     .xsmall()
     .primary()
-    .label("Sign in once")
-    .accessibility_label(format!("Sign in once to {shown}"))
+    .label("Sign in")
+    .accessibility_label(format!("Sign in to {shown}"))
     .tooltip(format!(
         "Run {shown}'s sign-in command once, now. Nothing is saved, and nothing runs it again."
     ))
@@ -912,19 +752,19 @@ pub(super) fn sign_in_button(target: &CardSignIn, shown: &str, on_sign_in: &OnSi
 }
 
 /// A card's Sign in that can't be used now, saying why ([`card_sign_in`]).
-pub(super) fn disabled_sign_in_button(cluster: &str, shown: &str, why: &'static str) -> Button {
+fn disabled_sign_in_button(cluster: &str, shown: &str, why: &'static str) -> Button {
     Button::new(SharedString::from(format!("home-sign-in-{cluster}")))
         .xsmall()
         .outline()
-        .label("Sign in once")
-        .accessibility_label(format!("Sign in once to {shown}, unavailable"))
+        .label("Sign in")
+        .accessibility_label(format!("Sign in to {shown}, unavailable"))
         .disabled(true)
         .tooltip(why)
 }
 
 /// The Cancel of a card whose Sign in click waits for the sign-in slot: it withdraws the click,
 /// and nothing runs.
-pub(super) fn cancel_sign_in_button(cluster: &str, shown: &str) -> Button {
+fn cancel_sign_in_button(cluster: &str, shown: &str) -> Button {
     Button::new(SharedString::from(format!("home-cancel-sign-in-{cluster}")))
         .xsmall()
         .ghost()
@@ -949,155 +789,6 @@ pub(super) fn card_column() -> Div {
         .gap_1()
 }
 
-/// A watched cluster's state word, or what its sign-in waits for, with its tooltip.
-fn status_of(watched: &WatchedCard<'_>) -> (SharedString, String) {
-    let text = SharedString::from(match &watched.waiting_for {
-        Some(wait) => keep_watching::for_session(wait, watched.session),
-        None => state_word(&watched.coverage, watched.session),
-    });
-    let tip = match watched.session_tip {
-        Some(tip) => format!("{text}. {tip}"),
-        None => text.to_string(),
-    };
-    (text, tip)
-}
-
-/// A watched cluster's status dot and state word.
-fn status_element(watched: &WatchedCard<'_>, theme: &Theme) -> Div {
-    let cluster = &watched.cluster;
-    let (status_text, status_tip) = status_of(watched);
-    // Red and amber dots on Home mean problem severity only (#1297): a cluster that is not
-    // currently watching gets a muted ring rather than a warning-coloured dot.
-    let status_color = if !watched.coverage.watching() {
-        theme.muted_foreground
-    } else {
-        theme.success
-    };
-    h_flex()
-        .gap_1()
-        .min_w_0()
-        .child(super::theme::status_dot(
-            status_color,
-            watched.coverage.watching(),
-        ))
-        .child(
-            div()
-                .id(SharedString::from(format!("home-status-{cluster}")))
-                .aria_label(status_text.clone())
-                .text_color(theme.muted_foreground)
-                .truncate()
-                .child(status_text)
-                .tooltip(move |window, cx| Tooltip::new(status_tip.clone()).build(window, cx))
-                .test_support(),
-        )
-}
-
-/// A watched cluster's Cancel, Sign in once and Keep Watching, those it shows.
-fn watched_actions(watched: &WatchedCard<'_>, on_sign_in: &OnSignIn) -> Div {
-    let WatchedCard {
-        cluster,
-        shown,
-        keep,
-        sign_in,
-        waiting_for,
-        cancel,
-        ..
-    } = watched;
-    h_flex()
-        .flex_none()
-        .gap_1()
-        // A click waiting for the sign-in slot can be withdrawn, and is never clicked again
-        // meanwhile.
-        .when(*cancel, |el| {
-            el.child(cancel_sign_in_button(cluster, shown))
-        })
-        .when_some(
-            sign_in.as_ref().filter(|_| waiting_for.is_none()),
-            |el, sign_in| match sign_in {
-                Ok(target) => el.child(sign_in_button(target, shown, on_sign_in)),
-                Err(why) => el.child(disabled_sign_in_button(cluster, shown, why)),
-            },
-        )
-        .when_some(keep.as_ref(), |el, keep| {
-            el.child(keep_button_element(cluster, shown, keep))
-        })
-}
-
-/// A watched cluster that needs attention, as one compact row (#1296): its name, `reason`, its
-/// state, Open and Sign in once (or Cancel). The row itself takes no click: only its buttons act,
-/// so nothing but Sign in once starts a sign-in.
-/// The least width of an attention row's reason, beside a long name and state.
-const NOTE_MIN_WIDTH: f32 = 80.;
-
-fn render_attention(
-    watched: &WatchedCard<'_>,
-    reason: String,
-    on_sign_in: &OnSignIn,
-    handle: &FocusHandle,
-    theme: &Theme,
-) -> Stateful<Div> {
-    let cluster = &watched.cluster;
-    let shown = &watched.shown;
-    let (status_text, _) = status_of(watched);
-    let tag = watched.card.and_then(|card| card.card.tag);
-    let tip = reason.clone();
-    let label = format!("{shown}: {reason} ({status_text})");
-    // The name, reason and state share what the buttons leave and truncate; in a pane too narrow
-    // for them and the buttons, the buttons wrap below rather than past the edge.
-    let info = h_flex()
-        .flex_1()
-        .min_w(px(180.))
-        .gap_2()
-        .child(
-            h_flex()
-                .flex_shrink(1.)
-                .max_w(px(200.))
-                .min_w(px(60.))
-                .gap_1()
-                .text_sm()
-                .child(div().min_w_0().truncate().child(shown.clone()))
-                .when_some(tag, |el, tag| el.child(tag_dot(cluster, tag, theme))),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("home-note-{cluster}")))
-                .aria_label(reason.clone())
-                .flex_1()
-                // Always some of the reason to read and to hover for the whole of it.
-                .min_w(px(NOTE_MIN_WIDTH))
-                .truncate()
-                .text_color(theme.warning)
-                .child(reason)
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .test_support(),
-        )
-        .child(
-            status_element(watched, theme)
-                .flex_shrink(1.)
-                .max_w(px(160.)),
-        );
-    h_flex()
-        .id(SharedString::from(format!("home-attention-{cluster}")))
-        .track_focus(handle)
-        .aria_label(label)
-        .w_full()
-        .flex_wrap()
-        .gap_2()
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .text_xs()
-        .child(info)
-        .child(
-            h_flex()
-                .flex_none()
-                .gap_1()
-                // Open first: moving across Home's clusters lands on it, never on Sign in once.
-                .child(open_button(format!("home-open-{cluster}"), cluster, shown))
-                .child(watched_actions(watched, on_sign_in)),
-        )
-}
-
 fn render_watched(
     watched: &WatchedCard<'_>,
     actions: &CardActions,
@@ -1111,11 +802,31 @@ fn render_watched(
     let WatchedCard {
         cluster,
         shown,
+        coverage,
+        keep,
+        session,
+        session_tip,
         card,
+        sign_in,
+        waiting_for,
+        cancel,
         unreachable,
-        ..
     } = watched;
-    let (status_text, _) = status_of(watched);
+    let status_text = SharedString::from(match waiting_for {
+        Some(wait) => keep_watching::for_session(wait, *session),
+        None => state_word(coverage, *session),
+    });
+    let status_tip = match session_tip {
+        Some(tip) => format!("{status_text}. {tip}"),
+        None => status_text.to_string(),
+    };
+    // Red and amber dots on Home mean problem severity only (#1297): a cluster that is not
+    // currently watching gets a muted ring rather than a warning-coloured dot.
+    let status_color = if !coverage.watching() {
+        theme.muted_foreground
+    } else {
+        theme.success
+    };
     let placeholder = unreachable
         .as_deref()
         .unwrap_or(super::dashboard::CHECKING_CLUSTER);
@@ -1253,8 +964,48 @@ fn render_watched(
                     .gap_2()
                     .justify_between()
                     .text_xs()
-                    .child(status_element(watched, theme))
-                    .child(watched_actions(watched, on_sign_in)),
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .min_w_0()
+                            .child(super::theme::status_dot(status_color, coverage.watching()))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("home-status-{cluster}")))
+                                    .aria_label(status_text.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(status_text)
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(status_tip.clone()).build(window, cx)
+                                    })
+                                    .test_support(),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap_1()
+                            // A click waiting for the sign-in slot can be withdrawn, and is never
+                            // clicked again meanwhile.
+                            .when(*cancel, |el| {
+                                el.child(cancel_sign_in_button(cluster, shown))
+                            })
+                            .when_some(
+                                sign_in.as_ref().filter(|_| waiting_for.is_none()),
+                                |el, sign_in| match sign_in {
+                                    Ok(target) => {
+                                        el.child(sign_in_button(target, shown, on_sign_in))
+                                    }
+                                    Err(why) => {
+                                        el.child(disabled_sign_in_button(cluster, shown, why))
+                                    }
+                                },
+                            )
+                            .when_some(keep.as_ref(), |el, keep| {
+                                el.child(keep_button_element(cluster, shown, keep))
+                            }),
+                    ),
                 cx,
             ),
         )
@@ -1273,25 +1024,6 @@ fn order_label(worst_first: bool) -> &'static str {
     } else {
         "Card order: sidebar order. Activate for worst first."
     }
-}
-
-/// The toggle between worst first and sidebar order, over the rows and cards alike.
-fn order_button(worst_first: bool) -> Button {
-    Button::new("home-order")
-        .xsmall()
-        .ghost()
-        .label(if worst_first {
-            "Worst first"
-        } else {
-            "Sidebar order"
-        })
-        .accessibility_label(order_label(worst_first))
-        .tooltip(if worst_first {
-            "Clusters with the worst problems come first. Click for the sidebar's order."
-        } else {
-            "Clusters follow the sidebar's order. Click to put the worst problems first."
-        })
-        .on_click(registry::on_click(ToggleHomeOrder))
 }
 
 fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
@@ -1340,7 +1072,7 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
 }
 
 /// A cluster's Keep Watching button on Home, on its row or its card.
-pub(super) fn keep_button_element(cluster: &str, label: &str, keep: &KeepButton) -> Button {
+fn keep_button_element(cluster: &str, label: &str, keep: &KeepButton) -> Button {
     Button::new(SharedString::from(format!("home-keep-{cluster}")))
         .xsmall()
         .ghost()
@@ -1447,8 +1179,6 @@ struct SummaryLinks {
     critical: ScrollAnchor,
     warning: ScrollAnchor,
     expand_warnings: bool,
-    expand_healthy: bool,
-    healthy_anchor: Option<ScrollAnchor>,
     cards: Vec<(Standing, ScrollAnchor)>,
 }
 
@@ -1464,12 +1194,11 @@ impl SummaryLinks {
         match target {
             Target::Problems(ProblemSeverity::Critical) => Some(self.critical.clone()),
             Target::Problems(ProblemSeverity::Warning) => Some(self.warning.clone()),
-            Target::Cards(filter) => first_drawn(&self.cards, filter).cloned().or_else(|| {
-                // Healthy clusters folded into one line: the link lands on that line.
-                (filter == Some(Standing::Checked) || filter.is_none())
-                    .then(|| self.healthy_anchor.clone())
-                    .flatten()
-            }),
+            Target::Cards(filter) => self
+                .cards
+                .iter()
+                .find(|(state, _)| filter.is_none_or(|wanted| wanted == *state))
+                .map(|(_, anchor)| anchor.clone()),
         }
     }
 
@@ -1495,10 +1224,8 @@ impl SummaryLinks {
                 row = row.child(segment.text);
                 continue;
             };
-            let expand_warnings = self.expand_warnings
+            let expand = self.expand_warnings
                 && segment.target == Some(Target::Problems(ProblemSeverity::Warning));
-            let expand_healthy = self.expand_healthy
-                && segment.target == Some(Target::Cards(Some(Standing::Checked)));
             row = row.child(
                 div()
                     .id((id, index))
@@ -1508,13 +1235,9 @@ impl SummaryLinks {
                     .hover(|el| el.underline())
                     .child(segment.text)
                     .on_click(move |event, window, cx| {
-                        if expand_warnings {
+                        if expand {
                             registry::on_click(registry::ToggleHomeProblems)(event, window, cx);
                             // Let the expanded rows lay out before reading the warning's position.
-                            let anchor = anchor.clone();
-                            window.on_next_frame(move |window, cx| Self::jump(&anchor, window, cx));
-                        } else if expand_healthy {
-                            registry::on_click(ToggleHomeHealthy)(event, window, cx);
                             let anchor = anchor.clone();
                             window.on_next_frame(move |window, cx| Self::jump(&anchor, window, cx));
                         } else {
@@ -1602,31 +1325,14 @@ pub(super) fn render(
 ) -> AnyElement {
     let theme = cx.theme();
     let mut reveals = Reveals::new(blocks, scroll);
-    let compact = view.layout == HomeLayout::Compact;
-    let order = DrawnOrder::new(
-        &view.watched,
-        compact,
-        view.sort,
-        home_table::should_fold_healthy(&view.filter, view.healthy_expanded),
-        view.healthy_expanded,
-    );
-    let fold_healthy = order.fold;
-    let fold_anchor = (!order.healthy.is_empty()).then(|| ScrollAnchor::for_handle(scroll.clone()));
-    let anchors: Vec<ScrollAnchor> = view
-        .watched
-        .iter()
-        .map(|_| ScrollAnchor::for_handle(scroll.clone()))
-        .collect();
     let links = SummaryLinks {
         critical: ScrollAnchor::for_handle(scroll.clone()),
         warning: warning_anchor,
         expand_warnings: view.problems.warnings_hidden(),
-        expand_healthy: fold_healthy,
-        healthy_anchor: fold_anchor.clone(),
-        // Summary links jump to the first cluster in the order drawn.
-        cards: order
-            .drawn()
-            .map(|i| (view.watched[i].standing(), anchors[i].clone()))
+        cards: view
+            .watched
+            .iter()
+            .map(|card| (card.standing(), ScrollAnchor::for_handle(scroll.clone())))
             .collect(),
     };
     let mut content = v_flex()
@@ -1649,7 +1355,7 @@ pub(super) fn render(
                 cx,
             ),
         )
-        .when(view.total_watched > 0, |el| {
+        .when(!view.watched.is_empty(), |el| {
             el.child(
                 v_flex()
                     .gap_1()
@@ -1672,7 +1378,7 @@ pub(super) fn render(
                     .test_support(),
             )
         });
-    let (problems_handle, reveal): (Option<FocusHandle>, AfterMove) = if view.total_watched > 0 {
+    let (problems_handle, reveal): (Option<FocusHandle>, AfterMove) = if !view.watched.is_empty() {
         let handle = reveals.handle("problems-section", cx);
         let (problems, reveal) = view.problems.render_with_anchors(
             scope,
@@ -1694,7 +1400,7 @@ pub(super) fn render(
         );
     }
     let mut card_handles = Vec::with_capacity(view.watched.len());
-    if view.total_watched == 0 && !view.filter.is_active() {
+    if view.watched.is_empty() {
         content = content.child(
             div()
                 .id("home-no-watched")
@@ -1707,240 +1413,59 @@ pub(super) fn render(
                 .test_support(),
         );
     } else {
-        let severity_btn = {
-            let active = view.filter.severity != SeverityFilter::All;
-            let btn = Button::new("home-filter-severity")
-                .xsmall()
-                .label(view.filter.severity.label())
-                .accessibility_label(format!(
-                    "Filter by severity: {}. Activate to cycle.",
-                    view.filter.severity.label()
-                ))
-                .tooltip("Filter watched clusters by health severity.")
-                .on_click(registry::on_click(CycleHomeSeverityFilter));
-            if active { btn.outline() } else { btn.ghost() }
-        };
-        let coverage_btn = {
-            let active = view.filter.coverage != CoverageFilter::All;
-            let btn = Button::new("home-filter-coverage")
-                .xsmall()
-                .label(view.filter.coverage.label())
-                .accessibility_label(format!(
-                    "Filter by coverage: {}. Activate to cycle.",
-                    view.filter.coverage.label()
-                ))
-                .tooltip("Filter watched clusters by telemetry coverage.")
-                .on_click(registry::on_click(CycleHomeCoverageFilter));
-            if active { btn.outline() } else { btn.ghost() }
-        };
-        let toolbar = h_flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(section_title("WATCHED", theme))
-            // The table sorts by its column headers instead.
-            .when(!compact, |el| el.child(order_button(view.worst_first)))
-            .child(
-                Button::new("home-layout")
-                    .xsmall()
-                    .ghost()
-                    .label(if compact { "Compact table" } else { "Cards" })
-                    .accessibility_label(if compact {
-                        "Layout: compact table. Activate for cards."
-                    } else {
-                        "Layout: cards. Activate for compact table."
-                    })
-                    .tooltip(if compact {
-                        "Showing compact table. Click to switch to cluster cards."
-                    } else {
-                        "Showing cluster cards. Click to switch to compact table."
-                    })
-                    .on_click(registry::on_click(ToggleHomeLayout)),
-            )
-            .child(severity_btn)
-            .child(coverage_btn)
-            .when(!view.set_names.is_empty(), |el| {
-                let active = view.filter.set.is_some();
-                let label = match &view.filter.set {
-                    Some(name) => format!("Set: {name}"),
-                    None => "All sets".to_owned(),
-                };
-                let btn = Button::new("home-filter-set")
-                    .xsmall()
-                    .label(label.clone())
-                    .accessibility_label(format!(
-                        "Filter by cluster set: {label}. Activate to cycle."
-                    ))
-                    .tooltip("Filter watched clusters to a saved cluster set.")
-                    .on_click(registry::on_click(CycleHomeSetFilter));
-                el.child(if active { btn.outline() } else { btn.ghost() })
-            })
-            .when(!view.filter.query.trim().is_empty(), |el| {
-                let query = view.filter.query.trim().to_owned();
-                el.child(
-                    div()
-                        .id("home-filter-query")
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("Sidebar filter: {query}"))
-                        .test_support(),
-                )
-            })
-            .when(view.filter.has_local_filters(), |el| {
-                el.child(
-                    Button::new("home-filter-clear")
-                        .xsmall()
-                        .ghost()
-                        .label("Clear filters")
-                        .accessibility_label("Clear Home filters")
-                        .tooltip("Reset Home severity, coverage, and set filters.")
-                        .on_click(registry::on_click(ClearHomeFilters)),
-                )
-            })
-            .when(view.total_watched > 0 && view.filter.is_active(), |el| {
-                el.child(
-                    div()
-                        .id("home-filter-count")
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "Showing {} of {}",
-                            view.watched.len(),
-                            view.total_watched
-                        ))
-                        .test_support(),
-                )
-            });
-
-        let mut watched_section = v_flex().gap_2().child(reveals.block("order", toolbar, cx));
-
-        if view.total_watched == 0 {
-            watched_section = watched_section.child(
-                div()
-                    .id("home-no-watched")
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(
-                        "No cluster is kept watching. Keep one watching to see its health here \
-                         without selecting it.",
-                    )
-                    .test_support(),
-            );
-        } else if view.watched.is_empty() {
-            watched_section = watched_section.child(
-                div()
-                    .id("home-filter-empty")
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("No watched clusters match the current filter.")
-                    .test_support(),
-            );
-        }
-        // Those that need attention are compact rows above the cards or table, in the view's
-        // order, and Home's filters apply to them as to the rest.
-        if !order.rows.is_empty() {
-            let rows: Vec<_> = order
-                .rows
-                .iter()
-                .map(|&idx| {
-                    let watched = &view.watched[idx];
-                    let handle = reveals.handle(format!("attention-{}", watched.cluster), cx);
-                    // Left and Right move across these rows too, before the cards.
-                    card_handles.push(handle.clone());
-                    let row = render_attention(
-                        watched,
-                        order.reasons[idx].clone().unwrap_or_default(),
-                        on_sign_in,
-                        &handle,
-                        theme,
-                    )
-                    // A summary link to its standing scrolls here.
-                    .anchor_scroll(Some(anchors[idx].clone()))
-                    .test_support();
-                    reveals.block(format!("attention-row-{}", watched.cluster), row, cx)
-                })
-                .collect();
-            watched_section = watched_section.child(
-                v_flex()
-                    .gap_1()
-                    .max_w(px(720.))
-                    .child(section_title("NEEDS ATTENTION", theme))
-                    .child(
-                        v_flex()
-                            .id("home-attention")
-                            .gap_px()
-                            .children(rows)
-                            .test_support(),
-                    ),
-            );
-        }
-        if compact && !(order.table_attention.is_empty() && order.table_healthy.is_empty()) {
-            let group = |indices: &[usize]| -> Vec<(&WatchedCard<'_>, TableRow, ScrollAnchor)> {
-                indices
-                    .iter()
-                    .map(|&idx| {
-                        (
-                            &view.watched[idx],
-                            order.table_rows[idx].clone(),
-                            anchors[idx].clone(),
-                        )
-                    })
-                    .collect()
-            };
-            let attention_rows = group(&order.table_attention);
-            let healthy_rows = group(&order.table_healthy);
-            watched_section = watched_section.child(home_table::render_table(
-                &attention_rows,
-                &healthy_rows,
-                fold_healthy,
-                view.healthy_expanded,
-                fold_anchor,
-                view.sort,
-                on_sign_in,
-                &mut card_handles,
-                &mut reveals,
-                theme,
-                cx,
-            ));
-        } else if !compact {
-            if !order.grid.is_empty() {
-                let cards: Vec<_> = order
-                    .grid
-                    .iter()
-                    .map(|&idx| {
-                        let watched = &view.watched[idx];
-                        let card_handle = reveals.handle(format!("card-{}", watched.cluster), cx);
-                        card_handles.push(card_handle.clone());
-                        render_watched(
-                            watched,
-                            actions,
-                            on_sign_in,
-                            focus,
-                            &card_handle,
-                            &mut reveals,
-                            cx,
-                        )
-                        .anchor_scroll(Some(anchors[idx].clone()))
-                        .test_support()
-                    })
-                    .collect();
-                watched_section = watched_section
-                    .child(card_grid().id("home-cards").children(cards).test_support());
-            }
-            if !order.healthy.is_empty() && (fold_healthy || view.healthy_expanded) {
-                watched_section = watched_section.child(reveals.block(
-                    "healthy-fold",
-                    home_table::render_healthy_fold(
-                        order.healthy.len(),
-                        !fold_healthy,
-                        fold_anchor,
-                        theme,
-                    ),
+        let cards: Vec<_> = view
+            .watched
+            .iter()
+            .zip(links.cards)
+            .map(|(watched, (_, anchor))| {
+                let card_handle = reveals.handle(format!("card-{}", watched.cluster), cx);
+                card_handles.push(card_handle.clone());
+                render_watched(
+                    watched,
+                    actions,
+                    on_sign_in,
+                    focus,
+                    &card_handle,
+                    &mut reveals,
                     cx,
-                ));
-            }
-        }
-        content = content.child(watched_section);
+                )
+                .anchor_scroll(Some(anchor))
+                .test_support()
+            })
+            .collect();
+        content = content.child(
+            v_flex()
+                .gap_2()
+                .child(
+                    reveals.block(
+                        "order",
+                        h_flex()
+                            .gap_2()
+                            .child(section_title("WATCHED", theme))
+                            .child(
+                                Button::new("home-order")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if view.worst_first {
+                                        "Worst first"
+                                    } else {
+                                        "Sidebar order"
+                                    })
+                                    .accessibility_label(order_label(view.worst_first))
+                                    .tooltip(if view.worst_first {
+                                        "Cards with the worst problems come first. Click for the \
+                                     sidebar's order."
+                                    } else {
+                                        "Cards follow the sidebar's order. Click to put the worst \
+                                     problems first."
+                                    })
+                                    .on_click(registry::on_click(ToggleHomeOrder)),
+                            ),
+                        cx,
+                    ),
+                )
+                .child(card_grid().id("home-cards").children(cards).test_support()),
+        );
     }
     if !view.fleet.is_empty() {
         content = content.child(render_fleet(&view.fleet, focus, &mut reveals, theme, cx));
@@ -1971,7 +1496,7 @@ pub(super) fn render(
         .w_full()
         .overflow_y_scroll()
         .track_scroll(scroll)
-        .px(px(HOME_PAD_X))
+        .px_6()
         .pb_6()
         // Under the blank band on macOS, which replaces the top padding.
         .pt(px(if cfg!(target_os = "macos") { 16. } else { 24. }))
@@ -2234,26 +1759,32 @@ mod tests {
         assert_eq!(plan.unwatched, ["left"]);
     }
 
-    // #1296: the note says what the row's buttons do, and never asks to select the cluster: with
-    // no Sign in once on the row, its Open is the way to sign in.
+    // The card says what the tooltip and the core say: select the cluster to sign in.
     #[test]
-    fn the_note_names_the_row_buttons_not_selecting_the_cluster() {
-        for coverage in [
-            sign_in(true, false),
-            sign_in(false, false),
-            sign_in(false, true),
+    fn the_card_names_the_same_step_as_the_tooltip() {
+        for (status, may_need_browser) in [
+            (KeepWatching::SignInNeeded, true),
+            (KeepWatching::SignInNeeded, false),
+            (KeepWatching::NeedsConfirming, false),
         ] {
+            let coverage = match status {
+                KeepWatching::NeedsConfirming => sign_in(may_need_browser, true),
+                _ => sign_in(may_need_browser, false),
+            };
             let reason = blocked_text(&coverage, None, None).unwrap();
-            assert!(reason.contains("Open it"), "{reason}");
             assert!(
-                !reason.to_lowercase().contains("select the cluster"),
+                reason.to_lowercase().contains("select the cluster"),
                 "{reason}"
             );
+            assert!(
+                !reason.to_lowercase().contains("open the cluster"),
+                "{reason}"
+            );
+            let tip = super::keep_watching::toggle_tip(status, may_need_browser);
+            if status == KeepWatching::SignInNeeded {
+                assert!(tip.contains("Select the cluster to sign in"), "{tip}");
+            }
         }
-        assert_eq!(
-            blocked_text(&sign_in(false, false), None, None).as_deref(),
-            Some("Sign-in needed. Open it to sign in.")
-        );
     }
 
     #[test]
@@ -2367,14 +1898,13 @@ mod tests {
         plugin.sign_in = BackgroundSignIn::Unavailable;
         assert_eq!(
             reason(&plugin, server),
-            "Sign-in needed. Open it to sign in."
+            "Sign-in needed. Select the cluster to sign in."
         );
         plugin.sign_in = BackgroundSignIn::Off;
         plugin.shown_sign_in = Some(9);
         assert_eq!(
             reason(&plugin, server),
-            "Sign-in needed. Sign in once to resume watching, or open it to allow background \
-             sign-in."
+            "Sign-in needed. Sign in here once, or select the cluster to allow background sign-in."
         );
         for status in [KeepWatching::NeedsConfirming, KeepWatching::SignInNeeded] {
             plugin.status = status;
@@ -2399,12 +1929,14 @@ mod tests {
         assert!(button.is_ok());
         for (may_need_browser, explanation) in [
             (true, super::keep_watching::OUT_OF_TIME),
-            (false, "Sign-in needed."),
+            (false, "its sign-in failed."),
         ] {
             plugin.may_need_browser = may_need_browser;
             assert_eq!(
                 blocked_text(&coverage_for(&plugin), Some(&plugin), Some(&button)),
-                Some(format!("{explanation} Sign in once to resume watching."))
+                Some(format!(
+                    "Sign-in needed: {explanation} Select the cluster to sign in."
+                ))
             );
         }
     }
@@ -2502,7 +2034,6 @@ mod tests {
             affected: 0,
             reason: Some(ProblemReason::CrashLoopBackOff),
             since: None,
-            detail: None,
         }
     }
 
@@ -2561,61 +2092,47 @@ mod tests {
             .collect()
     }
 
-    // #1296: a cluster needing sign-in, and one paused, are compact rows under "Needs attention"
-    // above the healthy cards, each with its name, reason and Open; the one that can sign in here
-    // offers Sign in once, and its note says what that does. A click on the row runs nothing:
-    // only Sign in once does.
     #[gpui_kit::test]
-    fn a_cluster_needing_sign_in_is_a_compact_row_above_the_cards(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        use super::{CardActions, CardSignIn, HomeScroll, HomeView, OnSignIn, registry};
+    fn home_aligns_mixed_cards_and_wraps_both_grids_together(cx: &mut gpui_kit::TestAppContext) {
+        use super::{CardActions, HomeScroll, HomeSet, HomeView, OnSignIn, cluster_card, registry};
         use gpui_kit::test::TestWindowExt as _;
         use gpui_kit::*;
-        use std::cell::Cell;
         use std::rc::Rc;
 
-        struct TestHome(Vec<HomeCard>, Rc<Cell<usize>>, Option<String>);
-
-        fn target() -> CardSignIn {
-            CardSignIn {
-                cluster: "east".to_owned(),
-                server: "https://127.0.0.1:6443".to_owned(),
-                definition: Some(7),
-                shown: Some(9),
-            }
-        }
+        struct TestHome(Vec<HomeCard>);
 
         impl Render for TestHome {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let mut watched = views(&self.0);
-                watched[1].sign_in = Some(Ok(target()));
-                if let Some(shown) = &self.2 {
-                    watched[1].shown = shown.clone();
-                }
-                let actions: CardActions = Rc::new(|_, _| None);
-                let runs = Rc::clone(&self.1);
-                let sign_in: OnSignIn = Rc::new(move |clicked, _| {
-                    assert_eq!(clicked, target());
-                    runs.set(runs.get() + 1);
+                watched[1].sign_in = Some(Err("Select the cluster to sign in."));
+                let sets = self
+                    .0
+                    .iter()
+                    .map(|card| HomeSet {
+                        name: card.cluster().to_owned(),
+                        line: card.card.description(),
+                        worry: 0,
+                        tone: card.card.tone(),
+                        problems: 0,
+                    })
+                    .collect();
+                let actions: CardActions = Rc::new(|card, target| match target {
+                    cluster_card::CardTarget::Cluster => Some(Box::new(registry::SelectCluster {
+                        cluster: card.cluster.clone(),
+                    })),
+                    _ => None,
                 });
+                let sign_in: OnSignIn = Rc::new(|_, _| {});
                 let focus = cx.focus_handle();
-                let total_watched = watched.len();
                 super::render(
                     &HomeView {
                         coverage: FleetCoverage::of(&watched),
                         watched,
-                        total_watched,
-                        sets: vec![],
-                        set_names: vec![],
+                        sets,
                         unwatched: vec![],
                         problems: Default::default(),
                         fleet: vec![],
                         worst_first: false,
-                        layout: super::HomeLayout::Cards,
-                        sort: Default::default(),
-                        healthy_expanded: true,
-                        filter: Default::default(),
                         error: None,
                     },
                     &actions,
@@ -2634,202 +2151,15 @@ mod tests {
             }
         }
 
-        let expired = blocked_text(&sign_in(false, false), None, Some(&Ok(target()))).unwrap();
-        assert_eq!(expired, "Sign-in needed. Sign in once to resume watching.");
-        let paused = blocked_text(&Coverage::Paused { connected: false }, None, None).unwrap();
-        let cards = cards(&[
-            spec("west", KeepWatching::Watching, CardState::Live, None),
-            spec(
-                "east",
-                KeepWatching::SignInNeeded,
-                CardState::Blocked(expired.clone()),
-                None,
-            ),
-            spec(
-                "north",
-                KeepWatching::Paused,
-                CardState::Blocked(paused.clone()),
-                None,
-            ),
-        ]);
-        let runs = Rc::new(Cell::new(0));
-        let (window, home) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            registry::init(cx);
-            let runs = Rc::clone(&runs);
-            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| TestHome(cards, runs, None))
-            })
-            .unwrap()
-        });
-        VisualTestContext::from_window(window, cx).simulate_resize(size(px(1100.), px(900.)));
-        let (row, note) = cx
-            .update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                let find = |id: &str| window.try_find(SharedString::from(id.to_owned()));
-                let bounds = |id: &str| find(id).unwrap_or_else(|| panic!("missing {id}")).bounds();
-                for name in ["east", "north"] {
-                    assert!(
-                        find(&format!("home-card-{name}")).is_none(),
-                        "{name} is no card"
-                    );
-                    bounds(&format!("home-open-{name}"));
-                }
-                let card = bounds("home-card-west");
-                let row = bounds("home-attention-east");
-                // Compact: one line, well short of a card, and above the healthy cards.
-                assert!(row.size.height < px(48.), "{row:?}");
-                assert!(
-                    row.size.height * 3. < card.size.height,
-                    "{row:?} vs {card:?}"
-                );
-                assert!(bounds("home-attention-north").bottom() <= card.top());
-                assert!(bounds("home-attention").top() < bounds("home-cards").top());
-                let note = find("home-note-east").unwrap();
-                assert_eq!(note.label(), Some(expired.as_str()));
-                assert_eq!(
-                    find("home-note-north").unwrap().label(),
-                    Some(paused.as_str())
-                );
-                let button = find("home-sign-in-east").unwrap();
-                assert_eq!(button.label(), Some("Sign in once to east"));
-                assert!(find("home-sign-in-north").is_none());
-                (row, (note.bounds(), button.bounds()))
-            })
-            .unwrap();
-        let (note, button) = note;
-        // Beside a long name, as an EKS ARN is, in a medium pane, the reason keeps some width.
-        let long = "arn:aws:eks:eu-north-1:123456789012:cluster/production-platform-primary";
-        home.update(cx, |home, cx| {
-            home.2 = Some(long.to_owned());
-            cx.notify();
-        });
-        VisualTestContext::from_window(window, cx).simulate_resize(size(px(500.), px(900.)));
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            let note = window
-                .try_find("home-note-east")
-                .expect("the reason")
-                .bounds();
-            assert!(note.size.width >= px(80.), "{note:?}");
-            let row = window
-                .try_find("home-attention-east")
-                .expect("the row")
-                .bounds();
-            assert!(
-                note.right() <= row.right() + px(0.5),
-                "{note:?} past {row:?}"
-            );
-        })
-        .unwrap();
-        // In a narrow pane the buttons wrap inside the row, never past its edge.
-        VisualTestContext::from_window(window, cx).simulate_resize(size(px(300.), px(900.)));
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            let bounds = |id: &str| {
-                window
-                    .try_find(SharedString::from(id.to_owned()))
-                    .unwrap_or_else(|| panic!("missing {id}"))
-                    .bounds()
-            };
-            let row = bounds("home-attention-east");
-            assert!(row.right() <= px(300.), "{row:?}");
-            for id in ["home-open-east", "home-sign-in-east", "home-note-east"] {
-                let at = bounds(id);
-                assert!(
-                    at.right() <= row.right() + px(0.5),
-                    "{id} at {at:?} past {row:?}"
-                );
-            }
-        })
-        .unwrap();
-        VisualTestContext::from_window(window, cx).simulate_resize(size(px(1100.), px(900.)));
-        cx.update_window(window, |_, window, cx| window.render_frame(cx))
-            .unwrap();
-        let mut visual = VisualTestContext::from_window(window, cx);
-        // The row and its note take no click that signs in.
-        visual.simulate_click(note.center(), Modifiers::none());
-        visual.simulate_click(
-            point(row.left() + px(4.), row.center().y),
-            Modifiers::none(),
-        );
-        assert_eq!(runs.get(), 0, "clicking the row runs no sign-in");
-        visual.simulate_click(button.center(), Modifiers::none());
-        assert_eq!(runs.get(), 1, "Sign in once runs it, once");
-    }
-
-    #[gpui_kit::test]
-    fn home_aligns_mixed_cards_and_wraps_both_grids_together(cx: &mut gpui_kit::TestAppContext) {
-        use super::{
-            CardActions, HomeLayout, HomeScroll, HomeSet, HomeView, cluster_card, registry,
-        };
-        use gpui_kit::test::TestWindowExt as _;
-        use gpui_kit::*;
-        use std::rc::Rc;
-
-        struct TestHome(Vec<HomeCard>);
-
-        impl Render for TestHome {
-            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let watched = views(&self.0);
-                let sets = self
-                    .0
-                    .iter()
-                    .map(|card| HomeSet {
-                        name: card.cluster().to_owned(),
-                        line: card.card.description(),
-                        worry: 0,
-                        tone: card.card.tone(),
-                        problems: 0,
-                    })
-                    .collect();
-                let actions: CardActions = Rc::new(|card, target| match target {
-                    cluster_card::CardTarget::Cluster => Some(Box::new(registry::SelectCluster {
-                        cluster: card.cluster.clone(),
-                    })),
-                    _ => None,
-                });
-                let on_sign_in: super::OnSignIn = Rc::new(|_, _| {});
-                let focus = cx.focus_handle();
-                let total_watched = watched.len();
-                super::render(
-                    &HomeView {
-                        coverage: FleetCoverage::of(&watched),
-                        watched,
-                        total_watched,
-                        sets,
-                        set_names: vec![],
-                        unwatched: vec![],
-                        problems: Default::default(),
-                        fleet: vec![],
-                        worst_first: false,
-                        layout: HomeLayout::Cards,
-                        sort: Default::default(),
-                        healthy_expanded: true,
-                        filter: Default::default(),
-                        error: None,
-                    },
-                    &actions,
-                    &on_sign_in,
-                    &focus,
-                    HomeScroll {
-                        scope: &focus,
-                        scroll: &ScrollHandle::new(),
-                        warning_anchor: ScrollAnchor::for_handle(ScrollHandle::new()),
-                        blocks: &Default::default(),
-                        focused: false,
-                    },
-                    None,
-                    cx,
-                )
-            }
-        }
-
-        // A cluster needing sign-in is a row above the grid now (#1296): see
-        // `a_cluster_needing_sign_in_is_a_compact_row_above_the_cards`.
+        let status = KeepWatching::NeedsConfirming;
         let mut cards = cards(&[
             spec("west", KeepWatching::Watching, CardState::Waiting, None),
-            spec("east", KeepWatching::Watching, CardState::Waiting, None),
+            spec(
+                "east",
+                status,
+                CardState::Blocked(blocked_text(&sign_in(false, true), None, None).unwrap()),
+                None,
+            ),
             spec("north", KeepWatching::Watching, CardState::Live, None),
         ]);
         cards[2].inventory = Some((2, 10));
@@ -2862,6 +2192,7 @@ mod tests {
                 bounds("set-card-north-failing_pods");
                 let first = bounds("home-card-west");
                 let set = bounds("home-set-west");
+                assert!(bounds("home-sign-in-east").top() >= bounds("home-open-east").bottom());
                 for (index, name) in ["west", "east", "north"].into_iter().enumerate() {
                     let card = bounds(&format!("home-card-{name}"));
                     let group = bounds(&format!("home-set-{name}"));
@@ -2902,7 +2233,7 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use super::{
-            CardActions, CrossClusterProblems, HomeLayout, HomeScroll, HomeSet, HomeView,
+            CardActions, CrossClusterProblems, HomeScroll, HomeSet, HomeView, OnSignIn,
             RevealBlocks, cluster_card, registry,
         };
         use gpui_kit::test::TestWindowExt as _;
@@ -2933,27 +2264,20 @@ mod tests {
                     })),
                     _ => None,
                 });
-                let on_sign_in: super::OnSignIn = Rc::new(|_, _| {});
-                let total_watched = watched.len();
+                let sign_in: OnSignIn = Rc::new(|_, _| {});
                 super::render(
                     &HomeView {
                         coverage: FleetCoverage::of(&watched),
                         watched,
-                        total_watched,
                         sets,
-                        set_names: vec![],
                         unwatched: vec![],
                         problems: self.problems.clone(),
                         fleet: vec![],
                         worst_first: false,
-                        layout: HomeLayout::Cards,
-                        sort: Default::default(),
-                        healthy_expanded: true,
-                        filter: Default::default(),
                         error: None,
                     },
                     &actions,
-                    &on_sign_in,
+                    &sign_in,
                     &self.focus,
                     HomeScroll {
                         scope: &self.focus,
@@ -3061,7 +2385,7 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use super::{
-            CardActions, CrossClusterProblems, HomeLayout, HomeScroll, HomeView, RevealBlocks,
+            CardActions, CrossClusterProblems, HomeScroll, HomeView, OnSignIn, RevealBlocks,
             cluster_card, registry,
         };
         use gpui_kit::test::TestWindowExt as _;
@@ -3093,27 +2417,20 @@ mod tests {
                         }))
                     }
                 });
-                let on_sign_in: super::OnSignIn = Rc::new(|_, _| {});
-                let total_watched = watched.len();
+                let sign_in: OnSignIn = Rc::new(|_, _| {});
                 super::render(
                     &HomeView {
                         coverage: FleetCoverage::of(&watched),
                         watched,
-                        total_watched,
                         sets: vec![],
-                        set_names: vec![],
                         unwatched: vec![],
                         problems: self.problems.clone(),
                         fleet: vec![],
                         worst_first: false,
-                        layout: HomeLayout::Cards,
-                        sort: Default::default(),
-                        healthy_expanded: true,
-                        filter: Default::default(),
                         error: None,
                     },
                     &actions,
-                    &on_sign_in,
+                    &sign_in,
                     &self.focus,
                     HomeScroll {
                         scope: &self.focus,
@@ -3479,72 +2796,6 @@ mod tests {
     // A watched cluster whose background connection failed says why and when it tries again; one
     // queued behind others says it waits its turn. Both count as unavailable, not starting, and
     // draw a warning dot.
-    // #1296: summary links jump to the first cluster as drawn, Needs attention rows before the
-    // cards, not in sidebar order.
-    #[test]
-    fn summary_links_follow_the_drawn_order() {
-        use super::{DrawnOrder, Standing, first_drawn};
-        let jump = |watched: &[WatchedCard<'_>], filter| {
-            let drawn: Vec<_> = DrawnOrder::new(watched, false, Default::default(), false, false)
-                .drawn()
-                .map(|i| (watched[i].standing(), watched[i].cluster.clone()))
-                .collect();
-            first_drawn(&drawn, filter).cloned()
-        };
-        let row = |cluster: &str, coverage, unreachable: Option<&str>| WatchedCard {
-            cluster: cluster.to_owned(),
-            shown: cluster.to_owned(),
-            coverage,
-            keep: None,
-            session: None,
-            session_tip: None,
-            card: None,
-            sign_in: None,
-            waiting_for: None,
-            cancel: false,
-            unreachable: unreachable.map(str::to_owned),
-        };
-        // A healthy card first in the sidebar, a sign-in row after it: "2 watched" lands on the
-        // row, which is drawn first.
-        let healthy = cards(&[spec("prod", KeepWatching::Watching, CardState::Live, None)]);
-        let mut watched = views(&healthy);
-        watched.push(row(
-            "staging",
-            sign_in(false, false),
-            Some("Sign-in needed. Open it to sign in."),
-        ));
-        assert!(watched[0].needs_attention().is_none());
-        assert_eq!(jump(&watched, None).as_deref(), Some("staging"));
-        assert_eq!(
-            jump(&watched, Some(Standing::SignIn)).as_deref(),
-            Some("staging")
-        );
-        // A card waiting its turn first, an unreachable row after it: "unavailable" lands on the
-        // row.
-        let watched = [
-            row(
-                "alpha",
-                Coverage::WaitingTurn,
-                Some("Waiting for its turn to connect."),
-            ),
-            row(
-                "beta",
-                Coverage::Unreachable {
-                    reason: flint_core::SafeErrorText::reduced("connection refused."),
-                    retry_at: None,
-                },
-                Some("Can't reach the cluster: connection refused. Trying again now."),
-            ),
-        ];
-        assert!(watched[0].needs_attention().is_none());
-        assert!(watched[1].needs_attention().is_some());
-        assert_eq!(watched[0].standing(), Standing::Unavailable);
-        assert_eq!(
-            jump(&watched, Some(Standing::Unavailable)).as_deref(),
-            Some("beta")
-        );
-    }
-
     #[test]
     fn a_watched_cluster_with_no_feed_says_why_and_counts_as_unavailable() {
         let now = std::time::Instant::now();

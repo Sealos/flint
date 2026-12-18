@@ -17,6 +17,7 @@ use gpui_kit::*;
 use super::super::Workspace;
 use super::super::forwards::{Confirmed, SWITCH_QUESTION};
 use crate::ui::clusters::PickedCluster;
+use crate::ui::dashboard::cross_cluster::ProblemItem;
 use crate::ui::dashboard::{HELM_RELEASES_KIND, ProblemList, counted_list, set::category_named};
 use crate::ui::registry::{
     ActionError, OpenCrossClusterProblem, OpenHomeProblemList, OpenObject, ShowHelmReleases,
@@ -48,6 +49,12 @@ pub(in crate::ui) struct ProblemActivation {
     /// Home was opened while an activation was out: the cluster it moves to is no one's
     /// navigation, so Home stays, until the next navigation.
     pub(in crate::ui) adopt: bool,
+    /// The last problem object opened through the cross-cluster problem path, cleared on any
+    /// other navigation.
+    pub(in crate::ui::workspace) last_problem: Option<OpenObject>,
+    /// The problem being opened came from a key or the problem picker: when it opens, focus
+    /// goes back to the workspace, so the next key reaches it.
+    refocus_workspace: bool,
     _activate_problem: Vec<Task<()>>,
     /// Ends the wait for a fuller discovery.
     _partial_wait: Option<Task<()>>,
@@ -65,6 +72,7 @@ pub(in crate::ui) struct Reselect {
 #[derive(Clone)]
 enum ProblemClick {
     Row(OpenCrossClusterProblem),
+    Watched(OpenCrossClusterProblem),
     Count(OpenHomeProblemList),
 }
 
@@ -107,6 +115,7 @@ impl ProblemActivation {
     pub(super) fn navigated(&mut self) {
         self.epoch += 1;
         self.opening_problem = None;
+        self.last_problem = None;
         self.reselect = None;
         self.adopt = false;
         self._partial_wait = None;
@@ -155,6 +164,129 @@ impl Workspace {
             return Err(refused());
         }
         Ok((summary.read_pin(), summary.slot_binding()))
+    }
+
+    /// Checks a problem chosen from Go to Problem or Next / Previous Problem against the live
+    /// watched-cluster problem list, from any screen.
+    fn check_watched_problem(
+        &self,
+        action: &OpenCrossClusterProblem,
+        cx: &App,
+    ) -> Result<(ReadPin, SlotBinding), ActionError> {
+        let refused = || {
+            ActionError::rejected::<OpenCrossClusterProblem>(
+                "this problem is no longer reported on a watched cluster",
+            )
+        };
+        let cluster = action.object.cluster.as_deref().ok_or_else(refused)?;
+        let summary = self.cluster_summary(cluster, cx).ok_or_else(refused)?;
+        if summary.paused
+            || summary.info.server.is_none()
+            || summary.info.server != action.object.server
+        {
+            return Err(refused());
+        }
+        if !self.watched_problems(cx).contains_any(action) {
+            return Err(refused());
+        }
+        Ok((summary.read_pin(), summary.slot_binding()))
+    }
+
+    /// Whether there is at least one problem across watched clusters to step to.
+    pub(in crate::ui::workspace) fn can_step_problems(&self, cx: &App) -> bool {
+        !self.watched_problems(cx).items().is_empty()
+    }
+
+    /// Opens the next (`step = 1`) or previous (`step = -1`) problem across watched clusters in
+    /// severity order, wrapping around.
+    pub(in crate::ui::workspace) fn step_problem(
+        &mut self,
+        step: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = self.watched_problems(cx).items();
+        if items.is_empty() {
+            return;
+        }
+        let next = match self.current_problem_index(&items, cx) {
+            Some(at) => (at as isize + step).rem_euclid(items.len() as isize) as usize,
+            None if step >= 0 => 0,
+            None => items.len() - 1,
+        };
+        let action = items[next].action.clone();
+        self.open_watched_problem(&action, window, cx);
+    }
+
+    fn current_problem_index(&self, items: &[ProblemItem], cx: &App) -> Option<usize> {
+        if let Some(pending) = &self.home.opening_problem
+            && let Destination::Object(open) = &pending.destination
+            && let Some(at) = items.iter().position(|item| item.action.object == *open)
+        {
+            return Some(at);
+        }
+        if self.home_shown(cx) {
+            return None;
+        }
+        let cluster = self.cluster.as_deref()?;
+        let shown = self
+            .detail
+            .as_ref()
+            .map(|detail| {
+                let obj = detail.read(cx).object();
+                (obj.kind.clone(), obj.namespace.clone(), obj.name.clone())
+            })
+            .or_else(|| {
+                let list = self.list.as_ref()?.read(cx);
+                let (ns, name) = list.pending_object()?;
+                Some((list.kind().clone(), ns.clone(), name.clone()))
+            });
+        if let Some((kind, namespace, name)) = shown {
+            if let Some(last) = &self.home.last_problem
+                && last.cluster.as_deref() == Some(cluster)
+                && last.namespace == namespace
+                && last.name == name
+                && let Some(at) = items.iter().position(|item| item.action.object == *last)
+            {
+                return Some(at);
+            }
+            if let Some(at) = items.iter().position(|item| {
+                let obj = &item.action.object;
+                obj.cluster.as_deref() == Some(cluster)
+                    && obj.namespace == namespace
+                    && obj.name == name
+                    && self
+                        .nav_entry(&obj.kind, cx)
+                        .is_some_and(|entry| entry.id == kind)
+            }) {
+                return Some(at);
+            }
+        }
+        if let Some(last) = &self.home.last_problem
+            && last.kind == HELM_RELEASES_KIND
+            && last.cluster.as_deref() == Some(cluster)
+            && let Some(at) = items.iter().position(|item| item.action.object == *last)
+        {
+            return Some(at);
+        }
+        None
+    }
+
+    /// Opens a problem from Go to Problem or Next / Previous Problem through the existing
+    /// cross-cluster problem path.
+    pub(in crate::ui::workspace) fn open_watched_problem(
+        &mut self,
+        action: &OpenCrossClusterProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.home.refocus_workspace = true;
+        self.open_problem_confirmed(
+            &ProblemClick::Watched(action.clone()),
+            &Confirmed::none(),
+            window,
+            cx,
+        );
     }
 
     /// Recheck the visible card, including after any confirmation. Its lists and
@@ -259,6 +391,9 @@ impl Workspace {
             ProblemClick::Row(row) => self
                 .check_cross_cluster_problem(row, cx)
                 .map(|(pin, slot)| (pin, slot, Destination::Object(row.object.clone()))),
+            ProblemClick::Watched(row) => self
+                .check_watched_problem(row, cx)
+                .map(|(pin, slot)| (pin, slot, Destination::Object(row.object.clone()))),
             ProblemClick::Count(count) => self.check_home_problem_list(count, cx),
         };
         let Ok((pin, slot, destination)) = checked else {
@@ -277,7 +412,9 @@ impl Workspace {
             return;
         }
         let cluster = match action {
-            ProblemClick::Row(row) => row.object.cluster.as_deref().expect("checked above"),
+            ProblemClick::Row(row) | ProblemClick::Watched(row) => {
+                row.object.cluster.as_deref().expect("checked above")
+            }
             ProblemClick::Count(count) => &count.cluster,
         };
         let mv = self.switch_move(cluster, self.sets.is_open());
@@ -324,6 +461,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.navigated(cx);
+        self.home.last_problem = match &destination {
+            Destination::Object(object) => Some(object.clone()),
+            _ => None,
+        };
         let epoch = self.home.epoch;
         self.home.opening_problem = Some(PendingProblem {
             cluster: cluster.to_owned(),
@@ -539,9 +680,16 @@ impl Workspace {
             Destination::Object(object) => self.open_object(&object, window, cx),
             Destination::List(list) => self.open_problem_list(list, window, cx),
             Destination::Overview => self.open_dashboard(window, cx),
-            Destination::Helm => {
-                self.show_helm_releases(&ShowHelmReleases::of(pending.cluster), window, cx)
-            }
+            Destination::Helm => self.show_helm_releases(
+                &ShowHelmReleases {
+                    cluster: pending.cluster,
+                },
+                window,
+                cx,
+            ),
+        }
+        if std::mem::take(&mut self.home.refocus_workspace) {
+            window.focus(&self.focus, cx);
         }
         cx.notify();
         true

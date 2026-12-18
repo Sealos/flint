@@ -37,16 +37,9 @@ libc.workspace = true
 # The automation channel only (feature `automation`).
 image = { workspace = true, optional = true }
 
-# GPUI has no status item API. Use the existing session-bus stack on Linux.
-[target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "5.19", default-features = false, features = ["async-io"] }
-futures.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# The menu bar item.
-tray-icon = { version = "0.27", default-features = false }
 # Asks macOS for the notification permission and reports what it answers. GPUI's own call
 # does not say whether a notification was refused.
+[target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString"] }

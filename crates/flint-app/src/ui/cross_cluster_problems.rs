@@ -168,6 +168,17 @@ pub(in crate::ui) struct WorkloadOn {
     pub uid: Option<String>,
 }
 
+/// One problem row across watched clusters, in severity order, for the problem picker and
+/// Next / Previous Problem navigation.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::ui) struct ProblemItem {
+    pub action: OpenCrossClusterProblem,
+    pub cluster: String,
+    pub object: String,
+    pub severity: ProblemSeverity,
+    pub details: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
     open: OpenObject,
@@ -186,8 +197,6 @@ struct Row {
     handle: Option<FocusHandle>,
     severity: ProblemSeverity,
     summary: &'static str,
-    /// The summary with its limit or condition message, cleaned for display.
-    description: String,
     reason: Option<&'static str>,
     age: String,
     count: usize,
@@ -201,7 +210,6 @@ impl Row {
             workload.as_ref().map(|(w, uid)| (w, uid.as_deref())),
             (&card.server, card.definition, card.fingerprint),
         );
-        let description = cleaned(&row.description());
         let scope = OpenScope {
             cluster: row.cluster,
             server: (!card.server.is_empty()).then(|| card.server.clone()),
@@ -241,7 +249,6 @@ impl Row {
             feed: card.feed.clone(),
             severity: row.severity,
             summary: row.summary,
-            description,
             reason: row.reason.map(ProblemReason::as_str),
             age: row.age.map_or_else(|| "Unknown age".to_owned(), age),
             count: row.count,
@@ -256,7 +263,7 @@ impl Row {
     }
 
     fn details(&self) -> String {
-        let mut text = format!("{} · {} · {}", self.severity(), self.description, self.age);
+        let mut text = format!("{} · {} · {}", self.severity(), self.summary, self.age);
         if let Some(reason) = self.reason {
             text.push_str(&format!(" · {reason}"));
         }
@@ -550,6 +557,34 @@ impl CrossClusterProblems {
         })
     }
 
+    /// Whether `action` matches any problem row in this list (shown or beyond the collapsed cap).
+    pub fn contains_any(&self, action: &OpenCrossClusterProblem) -> bool {
+        self.rows.iter().any(|row| {
+            row.open == action.object
+                && action
+                    .feed
+                    .as_ref()
+                    .is_none_or(|feed| row.feed.as_ref() == Some(feed))
+        })
+    }
+
+    /// Every problem row across watched clusters, in severity order.
+    pub fn items(&self) -> Vec<ProblemItem> {
+        self.rows
+            .iter()
+            .map(|row| ProblemItem {
+                action: OpenCrossClusterProblem {
+                    object: row.open.clone(),
+                    feed: row.feed.clone(),
+                },
+                cluster: row.cluster.clone(),
+                object: row.object.clone(),
+                severity: row.severity,
+                details: row.details(),
+            })
+            .collect()
+    }
+
     /// Each workload that has a problem row on more than one cluster, with those clusters in the
     /// list's order, the worst first. Every row counts, shown or not: the plan names every
     /// cluster before anything runs. Worked out when the list is built, not on each call.
@@ -754,7 +789,6 @@ impl Row {
                 "Open {} on {}. {details}",
                 self.object, self.cluster
             ))
-            .tooltip(details.clone())
             .ghost()
             .w_full()
             .child(
@@ -834,7 +868,6 @@ impl CrossClusterProblems {
                     object: row.object.clone(),
                     severity: row.severity(),
                     summary: row.summary,
-                    description: row.description.clone(),
                     reason: row.reason,
                     age: row.age.clone(),
                     count: row.count,

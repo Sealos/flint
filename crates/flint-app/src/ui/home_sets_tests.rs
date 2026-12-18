@@ -54,7 +54,6 @@ fn card_of(cluster: &str, state: CardState, kinds: &[ProblemKind]) -> ClusterCar
             affected: 0,
             reason: None,
             since: None,
-            detail: None,
         })
         .collect();
     card.problems = state.counts().then(|| Arc::from(problems));

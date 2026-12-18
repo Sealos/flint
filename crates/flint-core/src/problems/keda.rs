@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use crate::autoscaler_hold::{HoldState, keda_state_of};
 
 use super::{
-    Classifier, Problem, ProblemDetail, ProblemKind, ProblemReason, ProblemSubject,
-    SCALER_CANNOT_SCALE_GRACE, Scaler, ScalerHistory, ScalingIssue, api_group, scaler_subject,
+    Classifier, Problem, ProblemKind, ProblemReason, ProblemSubject, SCALER_CANNOT_SCALE_GRACE,
+    Scaler, ScalerHistory, ScalingIssue, api_group, scaler_subject,
 };
 
 /// KEDA's API group.
@@ -121,25 +121,19 @@ impl ScaledObject {
             || self.condition(PAUSED).is_some_and(|c| c.status == "True")
     }
 
-    /// Why it cannot scale now, if it cannot, and that condition's message: `Ready` False first,
-    /// then `Fallback` True. A paused one never fails.
-    fn failure(&self) -> Option<(Option<ProblemReason>, Option<&str>)> {
+    /// Why it cannot scale now, if it cannot: `Ready` False first, then `Fallback` True. A
+    /// paused one never fails.
+    fn failure(&self) -> Option<Option<ProblemReason>> {
         if self.is_paused() {
             return None;
         }
         let failed = |type_: &str, status: &str| {
             self.condition(type_)
                 .filter(|c| c.status == status)
-                .map(|c| {
-                    (
-                        ProblemReason::of_keda(c.reason.as_deref()),
-                        c.message.as_deref(),
-                    )
-                })
+                .map(|c| ProblemReason::of_keda(c.reason.as_deref()))
         };
         failed(READY, "False").or_else(|| {
-            failed(FALLBACK, "True")
-                .map(|(reason, message)| (reason.or(Some(ProblemReason::FallbackExists)), message))
+            failed(FALLBACK, "True").map(|reason| reason.or(Some(ProblemReason::FallbackExists)))
         })
     }
 }
@@ -260,12 +254,7 @@ impl Classifier {
             return None;
         }
         let kind = ProblemKind::Scaling(Scaler::Keda, ScalingIssue::CannotScale);
-        let reason = failure.and_then(|(reason, _)| reason);
-        let detail = failure.and_then(|(_, message)| ProblemDetail::message(message));
-        Some(Problem {
-            detail,
-            ..self.problem(kind, subject, None, reason, Some(since))
-        })
+        Some(self.problem(kind, subject, None, failure.flatten(), Some(since)))
     }
 }
 

@@ -842,7 +842,6 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
         affected: 1,
         reason: None,
         since: None,
-        detail: None,
     };
     let crit = problem(ProblemKind::CrashLoop, "api");
     let warn = problem(ProblemKind::PodPending, "worker");

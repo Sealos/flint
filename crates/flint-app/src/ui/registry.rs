@@ -111,20 +111,8 @@ actions!(
         OpenHome,
         /// Order the home screen's cluster cards worst first, or in the sidebar's order.
         ToggleHomeOrder,
-        /// Switch the home screen between compact table and cards, saving the choice.
-        ToggleHomeLayout,
-        /// Expand or fold healthy, fully checked clusters on the home screen.
-        ToggleHomeHealthy,
         /// Show every row of the home screen's problem list, or only its top rows.
         ToggleHomeProblems,
-        /// Cycle the home screen's severity filter: all, critical, warning, healthy.
-        CycleHomeSeverityFilter,
-        /// Cycle the home screen's coverage filter.
-        CycleHomeCoverageFilter,
-        /// Cycle the home screen's cluster set filter.
-        CycleHomeSetFilter,
-        /// Clear the home screen's severity, coverage and set filters.
-        ClearHomeFilters,
         /// Collapse the cluster sidebar to its status markers or expand it.
         ToggleClusterSidebar,
         /// Hide or show the navigation pane.
@@ -156,6 +144,8 @@ actions!(
         ToggleResourceSwitcher,
         /// Open the cluster picker, or close it when it is open.
         ToggleClusterSwitcher,
+        /// Open the problem picker across watched clusters, or close it when it is open.
+        ToggleProblemSwitcher,
         /// Move the palette's selection up.
         PaletteUp,
         /// Move the palette's selection down.
@@ -199,6 +189,10 @@ actions!(
         GoBack,
         /// Go forward to the kind and object Go Back left.
         GoForward,
+        /// Open the next problem across watched clusters, in severity order.
+        NextProblem,
+        /// Open the previous problem across watched clusters, in severity order.
+        PreviousProblem,
         /// In a narrow window, return from the detail to the list, keeping the selection.
         BackToList,
         /// Move focus to the next pane: clusters, navigation, list, detail, dock.
@@ -511,16 +505,6 @@ pub struct SelectCluster {
     pub cluster: String,
 }
 
-/// Sort the home screen's compact table by a column, flipping the direction when it is already
-/// the sorted one.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
-#[action(namespace = workspace, no_json)]
-#[serde(deny_unknown_fields)]
-pub struct SortHomeTable {
-    /// `health`, `name`, `coverage`, `problems`, `cpu`, `memory` or `updated`.
-    pub column: String,
-}
-
 /// Turn keeping a cluster watched in the background on or off. This never lets a sign-in command
 /// run: that is the cluster's own toggle, which is deliberately not a registered action.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -574,27 +558,12 @@ pub struct DisconnectCluster {
 }
 
 /// Show a cluster's Helm releases, read-only, in a dock tab: details, history, values with
-/// secrets masked, and the manifest. With a release's namespace and name, that release is
-/// selected once the list holds it.
+/// secrets masked, and the manifest.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct ShowHelmReleases {
     pub cluster: String,
-    #[serde(default)]
-    pub namespace: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-}
-
-impl ShowHelmReleases {
-    /// The cluster's Helm releases, selecting nothing new.
-    pub fn of(cluster: impl Into<String>) -> Self {
-        ShowHelmReleases {
-            cluster: cluster.into(),
-            ..Default::default()
-        }
-    }
 }
 
 /// Select a release in the Helm releases tab shown, as clicking it does.
@@ -2617,13 +2586,6 @@ const fn arg(name: &'static str, description: &'static str, kind: ArgKind) -> Ar
     }
 }
 
-const HOME_COLUMN: &[Arg] = &[arg(
-    "column",
-    "health, name, coverage, problems, cpu, memory or updated",
-    ArgKind::Choice(&[
-        "health", "name", "coverage", "problems", "cpu", "memory", "updated",
-    ]),
-)];
 const CLUSTER: &[Arg] = &[arg("cluster", "kubeconfig context name", ArgKind::Cluster)];
 const SIDEBAR_PIN: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
@@ -2996,21 +2958,6 @@ const RECORDING_EVENT: &[Arg] = &[arg(
     "the event's place on the timeline, from 0",
     ArgKind::Number,
 )];
-const HELM_RELEASES: &[Arg] = &[
-    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
-    Arg {
-        name: "namespace",
-        description: "a release's namespace, to select it with name",
-        required: false,
-        kind: ArgKind::Namespace,
-    },
-    Arg {
-        name: "name",
-        description: "a release's name, to select it with namespace",
-        required: false,
-        kind: ArgKind::Text,
-    },
-];
 const HELM_RELEASE: &[Arg] = &[
     arg("namespace", "the release's namespace", ArgKind::Namespace),
     arg("name", "release name", ArgKind::Text),
@@ -3522,6 +3469,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::Workspace)
         .keys(&["secondary-k"], Some(WORKSPACE)),
+        Spec::unit::<ToggleProblemSwitcher>(
+            "Go to Problem",
+            "Search problems across watched clusters and open one.",
+        )
+        .of(C::View, S::Workspace)
+        .keys(&["secondary-shift-m"], Some(WORKSPACE)),
         Spec::unit::<Hide>("Hide Flint", "Hide Flint's windows.")
             .of(C::Flint, S::App)
             .keys(HIDE, None),
@@ -3610,45 +3563,9 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Order the home screen's cluster cards worst problem first, or in the sidebar's order.",
         )
         .of(C::Cluster, S::Workspace),
-        Spec::unit::<ToggleHomeLayout>(
-            "Toggle Home Layout",
-            "Switch the home screen between compact table and cards, saving the choice.",
-        )
-        .of(C::Cluster, S::Workspace),
-        Spec::unit::<ToggleHomeHealthy>(
-            "Toggle Healthy Home Clusters",
-            "Expand or fold healthy, fully checked clusters on the home screen.",
-        )
-        .of(C::Cluster, S::Workspace),
         Spec::unit::<ToggleHomeProblems>(
             "Toggle All Home Problems",
             "Show every row of the home screen's problem list, or only its top rows.",
-        )
-        .of(C::Cluster, S::Workspace),
-        Spec::unit::<CycleHomeSeverityFilter>(
-            "Cycle Home Severity Filter",
-            "Cycle the home screen's severity filter.",
-        )
-        .of(C::Cluster, S::Workspace),
-        Spec::unit::<CycleHomeCoverageFilter>(
-            "Cycle Home Coverage Filter",
-            "Cycle the home screen's coverage filter.",
-        )
-        .of(C::Cluster, S::Workspace),
-        Spec::unit::<CycleHomeSetFilter>(
-            "Cycle Home Set Filter",
-            "Cycle the home screen's cluster set filter.",
-        )
-        .of(C::Cluster, S::Workspace),
-        Spec::unit::<ClearHomeFilters>(
-            "Clear Home Filters",
-            "Clear the home screen's severity, coverage and set filters.",
-        )
-        .of(C::Cluster, S::Workspace),
-        Spec::with_args::<SortHomeTable>(
-            "Sort Home Table…",
-            "Sort the home screen's compact table by a column.",
-            HOME_COLUMN,
         )
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<SelectCluster>(
@@ -3727,7 +3644,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::with_args::<ShowHelmReleases>(
             "Show Helm Releases…",
             "See a cluster's Helm releases: details, history, masked values and manifest.",
-            HELM_RELEASES,
+            CLUSTER,
         )
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<SelectHelmRelease>(
@@ -4117,6 +4034,18 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<GoForward>("Go Forward", "Go forward to the kind and object Go Back left.")
             .of(C::View, S::Workspace)
             .keys(&["secondary-]"], Some(WORKSPACE)),
+        Spec::unit::<NextProblem>(
+            "Next Problem",
+            "Open the next problem across watched clusters, in severity order.",
+        )
+        .of(C::View, S::Workspace)
+        .keys(&["secondary-alt-]"], Some(WORKSPACE)),
+        Spec::unit::<PreviousProblem>(
+            "Previous Problem",
+            "Open the previous problem across watched clusters, in severity order.",
+        )
+        .of(C::View, S::Workspace)
+        .keys(&["secondary-alt-["], Some(WORKSPACE)),
         Spec::unit::<ToggleClusterSidebar>(
             "Toggle Cluster Sidebar",
             "Collapse the cluster sidebar to status markers or expand it.",

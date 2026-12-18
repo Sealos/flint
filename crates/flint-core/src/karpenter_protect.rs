@@ -18,11 +18,6 @@ pub const DO_NOT_DISRUPT: &str = "karpenter.sh/do-not-disrupt";
 /// The label Karpenter v1 puts on every node it launched: the NodePool it came from.
 pub const NODE_POOL_LABEL: &str = "karpenter.sh/nodepool";
 
-/// The key under which a list row of a protected node carries its protection, beside its
-/// labels, as [`crate::Row::protected_from_disruption`] reads it. Not a label: a node's own
-/// label of this name is dropped from its row.
-pub const ROW_PROTECTED_KEY: &str = "flint:karpenter-protected";
-
 /// Karpenter's API group, which a cluster running it serves.
 pub const GROUP: &str = "karpenter.sh";
 

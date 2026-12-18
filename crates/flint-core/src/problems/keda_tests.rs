@@ -437,34 +437,3 @@ fn a_scaled_object_reads_from_its_api_with_only_what_problems_need() {
     assert_eq!(Scaler::Keda.resource(), "scaledobjects");
     assert_eq!(Scaler::ALL[Scaler::Keda.index()], Scaler::Keda);
 }
-
-#[test]
-fn a_scaled_object_that_cannot_scale_shows_its_condition_message() {
-    let broken = scaled(
-        "web",
-        vec![
-            json!({"type": "Ready", "status": "False", "reason": "SomethingNew",
-                    "message": "Target resource doesn't exist"}),
-        ],
-    );
-    let mut history = ScalerHistory::default();
-    at(0).scaled_object_seen(&broken, &mut history);
-    let problem = at(5).scaled_object_seen(&broken, &mut history).unwrap();
-    assert_eq!(
-        problem.description(),
-        "ScaledObject cannot scale: Target resource doesn't exist"
-    );
-    // Notifications keep Flint's own words.
-    assert_eq!(
-        problem.summary(),
-        "ScaledObject cannot scale: see its conditions"
-    );
-
-    let silent = scaled(
-        "api",
-        vec![json!({"type": "Ready", "status": "False", "reason": "SomethingNew"})],
-    );
-    at(0).scaled_object_seen(&silent, &mut history);
-    let problem = at(5).scaled_object_seen(&silent, &mut history).unwrap();
-    assert_eq!(problem.detail, None);
-}

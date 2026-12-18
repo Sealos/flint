@@ -5,14 +5,14 @@ use flint_core::karpenter_protect::{DO_NOT_DISRUPT, NODE_POOL_LABEL, ProtectChan
 use flint_core::write::{
     ResourceChange, Stored, WriteAction, WriteError, WriteProposal, WriteReview, WriteTarget,
 };
-use flint_core::{ColumnRole, KindId, Settings, SyncState, WriteRefusal};
+use flint_core::{KindId, Settings, WriteRefusal};
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Fault, Gvr, Options, Verb};
 use serde_json::{Value, json};
 
 #[allow(dead_code, reason = "this binary uses only the started core")]
 mod core_support;
 
-use core_support::{Core, WAIT};
+use core_support::Core;
 
 const NODE: &str = "ip-10-0-1-7";
 const PATH: &str = "/api/v1/nodes/ip-10-0-1-7";
@@ -375,43 +375,4 @@ async fn a_dropped_annotation_is_an_altered_outcome() {
         outcome.stored
     );
     assert_eq!(annotations(&server), json!({}));
-}
-
-// covers UP-140: the node list shows the NodePool each Karpenter node came from and marks a
-// protected one, from the list's own metadata, before any node is opened.
-#[tokio::test]
-async fn up_140_the_node_list_shows_node_pools_and_protection() {
-    let server = server_with(json!({DO_NOT_DISRUPT: "true"})).await;
-    let core = Core::start_with(&server, None, Settings::default()).await;
-    let mut nodes = core.handle.subscribe(CONTEXT, &KindId::new("", "nodes"));
-    let snapshot = tokio::time::timeout(WAIT, async {
-        loop {
-            let snapshot = nodes.latest();
-            if snapshot.state == SyncState::Synced
-                && snapshot.rows.iter().any(|row| &*row.name == NODE)
-            {
-                return snapshot;
-            }
-            assert!(nodes.changed().await, "core stopped");
-        }
-    })
-    .await
-    .expect("the node list syncs");
-    let pool = snapshot
-        .columns
-        .iter()
-        .position(|column| column.role == ColumnRole::NodePool)
-        .expect("a NodePool column");
-    let (karpenter, others): (Vec<_>, Vec<_>) =
-        snapshot.rows.iter().partition(|row| &*row.name == NODE);
-    assert_eq!(karpenter[0].cell_text(pool, 0), "general");
-    assert!(karpenter[0].protected_from_disruption());
-    // The recorded cluster's own nodes have no NodePool and no protection.
-    assert!(!others.is_empty());
-    for row in others {
-        assert_eq!(row.cell_text(pool, 0), "", "{}", row.name);
-        assert!(!row.protected_from_disruption(), "{}", row.name);
-    }
-    // Reading the list wrote nothing.
-    assert!(server.writes().is_empty());
 }

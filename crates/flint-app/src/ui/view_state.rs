@@ -441,8 +441,6 @@ pub struct CrossClusterProblemState {
     pub object: String,
     pub severity: &'static str,
     pub summary: &'static str,
-    /// The summary with the problem's limit or condition message.
-    pub description: String,
     pub reason: Option<&'static str>,
     pub age: String,
     pub count: usize,
@@ -598,7 +596,8 @@ impl Banner {
 /// The open command palette: what was typed, what it asks for, and the rows it lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PaletteState {
-    /// `actions` (Cmd-Shift-P), `resources` (Cmd-P), or `clusters` (Cmd-K).
+    /// `actions` (Cmd-Shift-P), `resources` (Cmd-P), `clusters` (Cmd-K), or `problems`
+    /// (Cmd-Shift-M).
     pub mode: &'static str,
     pub query: String,
     /// The action whose argument it asks for, by name (`logs::OpenSelectorLogs`), or `null`
@@ -640,8 +639,23 @@ pub struct PaletteRowState {
     pub shortcut: Option<String>,
     /// In the resource switcher: the kind's id (`deployments.apps`).
     pub kind: Option<String>,
-    /// In the resource switcher: the cluster, as the sidebar names it.
+    /// In the resource switcher or problem picker: the cluster, as the sidebar names it.
     pub cluster: Option<String>,
+    /// In the cluster picker: health, Keep Watching, and protected (locked) markers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_markers: Option<PaletteClusterMarkers>,
+}
+
+/// Health, Keep Watching, and protected markers on a cluster picker row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PaletteClusterMarkers {
+    /// Health text: problem count when problems exist, `Healthy` when watching cleanly, else the
+    /// cluster's coverage label (`Not watched`, `Can't reach`, `Unavailable`, ...).
+    pub health: String,
+    /// Whether the cluster is kept watching in the background.
+    pub keep_watching: bool,
+    /// Whether the cluster is protected (locked, read-only).
+    pub protected: bool,
 }
 
 /// An open dialog: what it says and the buttons it offers.
@@ -708,12 +722,6 @@ pub enum Main {
         coverage: String,
         /// The cards are ordered worst first, and not in the sidebar's order.
         worst_first: bool,
-        /// Whether Home is showing the compact table instead of cards.
-        compact: bool,
-        /// Whether healthy, fully checked clusters are expanded instead of folded.
-        healthy_expanded: bool,
-        /// How many healthy, fully checked clusters are currently folded into the summary line.
-        folded_healthy: usize,
         /// The saved cluster sets, worst first.
         sets: Vec<HomeSetState>,
         /// The clusters kept watching, in sidebar order, each with its card.
@@ -797,9 +805,6 @@ pub struct HomeCardState {
     pub note: Option<String>,
     /// Its status dot: `watching`, or `warning` for any other state or no feed it can read.
     pub dot: &'static str,
-    /// Shown as a compact row under "Needs attention" in place of a card: it needs a sign-in,
-    /// or shows no values while it can't be read.
-    pub attention: bool,
 }
 
 /// A cluster not kept watching, in the home screen's list.

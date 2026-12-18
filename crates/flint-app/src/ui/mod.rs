@@ -41,11 +41,9 @@ mod external_secrets_set;
 mod fleet_plan;
 mod fleet_view;
 mod focus;
-mod held;
 mod helm_view;
 mod home;
 mod home_sets;
-mod home_table;
 mod icons;
 mod keep_watching;
 mod keymap;
@@ -114,8 +112,6 @@ mod terminal_palette;
 mod terminal_view;
 mod theme;
 mod tooltip_text;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod tray;
 mod ui_state;
 mod validated_field;
 #[cfg(any(test, feature = "automation"))]
@@ -277,8 +273,6 @@ pub fn run(boot: Bootstrap) {
             relaunch_reaches,
             cx,
         );
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        tray::install(&model, cx);
         let ui_state = UiState::load(settings_dir.clone());
         match open_main_window(model, ui_state, startup_view, forced_appearance, cx) {
             #[cfg(feature = "automation")]

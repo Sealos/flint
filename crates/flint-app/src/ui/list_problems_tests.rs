@@ -144,7 +144,6 @@ fn crash_loop(name: &str, uid: &str) -> Problem {
         affected: 0,
         reason: None,
         since: None,
-        detail: None,
     }
 }
 
@@ -269,7 +268,6 @@ fn a_stuck_pending_pod_is_kept_by_the_filter_and_counted() {
         affected: 0,
         reason: None,
         since: None,
-        detail: None,
     };
     let problems = ClusterProblems::read(Some(&snapshot_judging(
         vec![problem],
@@ -461,7 +459,6 @@ fn pending_member(threshold_passed: bool) -> ClusterProblems {
         affected: 0,
         reason: None,
         since: None,
-        detail: None,
     };
     ClusterProblems::read(Some(&snapshot_judging(
         threshold_passed.then_some(problem).into_iter().collect(),
@@ -565,7 +562,6 @@ fn filtering_ten_thousand_rows_stays_responsive() {
             affected: 0,
             reason: None,
             since: None,
-            detail: None,
         })
         .collect();
     let base = ClusterProblems::read(Some(&snapshot_judging(

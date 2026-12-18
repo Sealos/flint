@@ -456,10 +456,8 @@ fn problem_row(
         ProblemSeverity::Critical => "Critical",
         ProblemSeverity::Warning => "Warning",
     };
-    let description = row.description().into_owned();
     Button::new(("dashboard-problem", index))
         .accessibility_label(format!("Open {}", row.label()))
-        .tooltip(description.clone())
         .ghost()
         .small()
         .w_full()
@@ -490,7 +488,7 @@ fn problem_row(
                         .min_w_0()
                         .truncate()
                         .text_color(theme.muted_foreground)
-                        .child(description),
+                        .child(row.description().into_owned()),
                 ),
         )
         .on_click(links.on_click(

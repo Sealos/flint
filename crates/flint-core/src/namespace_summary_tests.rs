@@ -81,7 +81,6 @@ fn problem(kind: ProblemKind, namespace: &str, name: &str) -> Problem {
         affected: 0,
         reason: None,
         since: None,
-        detail: None,
     }
 }
 

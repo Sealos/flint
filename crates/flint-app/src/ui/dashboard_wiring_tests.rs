@@ -125,7 +125,6 @@ fn short(kind: WorkloadKind, name: &str) -> Problem {
         affected: 0,
         reason: None,
         since: None,
-        detail: None,
     }
 }
 
@@ -501,7 +500,6 @@ fn show_problem_row(
         affected: 0,
         severity: ProblemSeverity::Critical,
         summary: "Container keeps crashing and restarting",
-        detail: None,
         object: "Pod demo/web-0 (app)".to_owned(),
         open: OpenObject {
             kind: "pods".to_owned(),
@@ -1410,7 +1408,6 @@ fn a_pod_with_two_crash_looping_containers_counts_once_everywhere() {
         affected: 0,
         reason: None,
         since: None,
-        detail: None,
     };
     let problems = [crash("app"), crash("side")];
     let at = Timestamp::UNIX_EPOCH;

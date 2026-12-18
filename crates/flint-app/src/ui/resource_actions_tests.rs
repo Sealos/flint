@@ -204,17 +204,10 @@ async fn a_nodes_protection_is_offered_only_where_karpenter_manages_it(cx: &mut 
         ]
     );
     t.press(cx, "escape");
-    assert_eq!(t.label(cx, "detail-held"), None, "not protected");
     show_fetched(cx, &t, karpenter_node(json!({DO_NOT_DISRUPT: "true"})));
     assert_eq!(offered(cx), [false, true]);
-    // The header says so without opening the menu.
-    assert_eq!(
-        t.label(cx, "detail-held").as_deref(),
-        Some("Protected from Karpenter disruption (karpenter.sh/do-not-disrupt)")
-    );
     show_fetched(cx, &t, karpenter_node(json!({DO_NOT_DISRUPT: "false"})));
     assert_eq!(offered(cx), [true, false], "only \"true\" protects");
-    assert_eq!(t.label(cx, "detail-held"), None, "only \"true\" protects");
 }
 
 /// Answers the detail pane's pod lists with one ready pod, `web-1`.

@@ -190,7 +190,12 @@ pub(super) fn cluster_menu(inputs: &MenuInputs, enabled: Enabled) -> Menu {
     }
     Menu::new("Cluster").items([
         item(OpenClusterOverview, enabled),
-        item(ShowHelmReleases::of(cluster.clone()), enabled),
+        item(
+            ShowHelmReleases {
+                cluster: cluster.clone(),
+            },
+            enabled,
+        ),
         item(ShowPortForwards, enabled),
         MenuItem::separator(),
         item(RetryConnection, enabled),

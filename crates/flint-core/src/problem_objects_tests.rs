@@ -23,7 +23,6 @@ fn problem(kind: ProblemKind, subject: ProblemSubject) -> Problem {
         affected: 0,
         reason: None,
         since: None,
-        detail: None,
     }
 }
 

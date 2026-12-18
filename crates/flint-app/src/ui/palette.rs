@@ -21,6 +21,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use flint_core::problems::ProblemSeverity;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{self, Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -28,12 +29,16 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Map, Value};
 
+use super::clusters::{Coverage, CoverageView as _, ProblemBadge};
+use super::dashboard::cross_cluster::ProblemItem;
+use super::icons::FlintIcon;
 use super::palette_model::{self, Candidate, Recents};
 use super::registry::{
-    self, ActionError, ActionSpec, Arg, ArgKind, Bind, Category, CloseWindow, OnView, OpenObject,
-    OpenView, PaletteBack, PaletteConfirm, PaletteDismiss, PaletteDown, PalettePick, PaletteUp,
-    PasteText, Quit, Scope, SelectCluster, ShowDrainReport, ToggleClusterSwitcher,
-    ToggleCommandPalette, ToggleResourceSwitcher, Visibility,
+    self, ActionError, ActionSpec, Arg, ArgKind, Bind, Category, CloseWindow, OnView,
+    OpenCrossClusterProblem, OpenObject, OpenView, PaletteBack, PaletteConfirm, PaletteDismiss,
+    PaletteDown, PalettePick, PaletteUp, PasteText, Quit, Scope, SelectCluster, ShowDrainReport,
+    ToggleClusterSwitcher, ToggleCommandPalette, ToggleProblemSwitcher, ToggleResourceSwitcher,
+    Visibility,
 };
 use super::switcher_model::{Index, Search};
 
@@ -49,6 +54,8 @@ const SHORTCUT_WIDTH: f32 = 64.;
 const SEARCH: &str = "Search actions…";
 /// The field's placeholder in the resource switcher.
 const SEARCH_RESOURCES: &str = "Go to a kind or object…";
+/// The field's placeholder in the problem picker.
+const SEARCH_PROBLEMS: &str = "Go to a problem…";
 /// The cluster column's width in the resource switcher.
 const CLUSTER_WIDTH: f32 = 120.;
 
@@ -61,6 +68,31 @@ pub enum Mode {
     Resources,
     /// The cluster argument of Select Cluster (Cmd-K).
     Clusters,
+    /// Problems across watched clusters, in severity order (Cmd-Shift-M).
+    Problems,
+}
+
+/// Health, Keep Watching, and protected (locked) state for a cluster row in the palette.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterMarkers {
+    pub coverage: Coverage,
+    pub problems: Option<ProblemBadge>,
+    pub keep_watching: bool,
+    pub keep_badge: Option<String>,
+    pub protected: bool,
+}
+
+impl ClusterMarkers {
+    /// Short health text for the row's accessible label and automation state.
+    pub fn health_text(&self) -> String {
+        if let Some(badge) = self.problems {
+            badge.text()
+        } else if self.coverage.watching() {
+            "Healthy".to_owned()
+        } else {
+            self.coverage.label().to_owned()
+        }
+    }
 }
 
 /// One value an argument can take, as the palette lists it.
@@ -74,6 +106,8 @@ pub struct Choice {
     pub detail: Option<String>,
     /// Additional names to match when searching for a resource kind.
     pub aliases: Vec<String>,
+    /// Health, Keep Watching, and protected markers for cluster choices.
+    pub cluster_markers: Option<ClusterMarkers>,
 }
 
 impl Choice {
@@ -85,6 +119,7 @@ impl Choice {
             value,
             detail: None,
             aliases: Vec::new(),
+            cluster_markers: None,
         }
     }
 }
@@ -102,6 +137,12 @@ pub enum ArgInput {
 /// Where the palette gets an argument's choices: the workspace, which knows the clusters,
 /// namespaces, kinds, columns and containers.
 pub type ChoiceSource = Rc<dyn Fn(&ActionSpec, &Arg, &App) -> ArgInput>;
+
+/// Where the problem picker gets problems across watched clusters, in severity order.
+pub(in crate::ui) type ProblemSource = Rc<dyn Fn(&App) -> Vec<ProblemItem>>;
+
+/// Opens a chosen problem through the workspace's cross-cluster problem path.
+pub(in crate::ui) type OpenProblem = Rc<dyn Fn(OpenCrossClusterProblem, &mut Window, &mut App)>;
 
 /// What the palette tells its owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +179,8 @@ enum Step {
     Actions,
     /// Which kind or object (the resource switcher).
     Resources,
+    /// Which problem across watched clusters (Go to Problem).
+    Problems,
     /// The argument `spec.args[arg]` of `spec`, with the ones given so far in `args`, and for
     /// each earlier step the argument it asked for and the text shown for its pick.
     Argument {
@@ -168,6 +211,11 @@ enum Row {
     /// bytes.
     Resource {
         item: u32,
+        ranges: Vec<Range<usize>>,
+    },
+    /// A problem across watched clusters, by its index in [`CommandPalette::problems`].
+    Problem {
+        index: usize,
         ranges: Vec<Range<usize>>,
     },
 }
@@ -297,6 +345,10 @@ pub struct CommandPalette {
     mode: Mode,
     /// The resource switcher's index and search, in [`Mode::Resources`].
     resources: Option<Resources>,
+    /// The problem picker's source, items, and opener, in [`Mode::Problems`].
+    problem_source: Option<ProblemSource>,
+    open_problem: Option<OpenProblem>,
+    problems: Vec<ProblemItem>,
     /// Why the last Enter did nothing (a selector that does not parse, a cluster that went away).
     error: Option<String>,
     scroll: UniformListScrollHandle,
@@ -306,6 +358,31 @@ pub struct CommandPalette {
 impl EventEmitter<PaletteEvent> for CommandPalette {}
 
 impl CommandPalette {
+    /// The problem picker over watched clusters' problems, in severity order.
+    pub(in crate::ui) fn problems(
+        previous: FocusHandle,
+        fallback: FocusHandle,
+        source: ProblemSource,
+        open: OpenProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let choices: ChoiceSource = Rc::new(|_, _, _| ArgInput::Text);
+        let mut palette = Self::new(
+            previous,
+            fallback,
+            Vec::new(),
+            choices,
+            Mode::Problems,
+            window,
+            cx,
+        );
+        palette.problem_source = Some(source);
+        palette.open_problem = Some(open);
+        palette.step = Step::Problems;
+        palette
+    }
+
     /// The resource switcher over `scope`. Enter runs Open Kind… or Open Object… from
     /// `previous` (or `fallback`), as the palette runs any action. The objects come later,
     /// through [`CommandPalette::set_index`].
@@ -481,6 +558,9 @@ impl CommandPalette {
             scope_generation: 0,
             mode,
             resources: None,
+            problem_source: None,
+            open_problem: None,
+            problems: Vec::new(),
             error: None,
             scroll: UniformListScrollHandle::new(),
             _subscriptions: vec![on_query, on_leave],
@@ -502,6 +582,10 @@ impl CommandPalette {
     /// Lists the actions available from where the palette came from, with their shortcuts
     /// there. Must not run while the workspace is being updated (the guards read it).
     pub fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode == Mode::Problems {
+            self.load_problems(String::new(), window, cx);
+            return;
+        }
         if self.mode == Mode::Clusters {
             let spec = registry::find(SelectCluster::name_for_type())
                 .expect("Select Cluster is registered");
@@ -556,6 +640,18 @@ impl CommandPalette {
         self.show_actions(String::new(), window, cx);
     }
 
+    /// Lists the problems across watched clusters, in severity order, with `query` in the field.
+    fn load_problems(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.problems = self
+            .problem_source
+            .as_ref()
+            .map(|source| source(cx))
+            .unwrap_or_default();
+        self.candidates = problem_candidates(&self.problems);
+        self.step = Step::Problems;
+        self.set_query(query, SEARCH_PROBLEMS.to_owned(), window, cx);
+    }
+
     /// Lists the actions, with `query` in the field.
     fn show_actions(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         let recents = cx.try_global::<RecentActions>();
@@ -600,6 +696,44 @@ impl CommandPalette {
     /// Asks the source again for the current step's choices; when they changed, lists the new
     /// ones for the same query, keeping the selected row where it is still listed.
     fn refresh_choices(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.step, Step::Problems) {
+            let Some(source) = &self.problem_source else {
+                return;
+            };
+            let fresh = source(cx);
+            if fresh == self.problems {
+                return;
+            }
+            let kept = self
+                .rows
+                .get(self.selected)
+                .filter(|_| self.chosen)
+                .and_then(|row| match row {
+                    Row::Problem { index, .. } => {
+                        self.problems.get(*index).map(|p| p.action.clone())
+                    }
+                    _ => None,
+                });
+            self.problems = fresh;
+            self.candidates = problem_candidates(&self.problems);
+            let error = self.error.take();
+            self.refilter(cx);
+            self.error = error;
+            if let Some(kept) = kept
+                && let Some(at) = self.rows.iter().position(|row| match row {
+                    Row::Problem { index, .. } => {
+                        self.problems.get(*index).is_some_and(|p| p.action == kept)
+                    }
+                    _ => false,
+                })
+            {
+                self.selected = at;
+                self.chosen = true;
+                self.scroll.scroll_to_item(at, ScrollStrategy::Nearest);
+            }
+            cx.notify();
+            return;
+        }
         let Step::Argument {
             spec, arg, input, ..
         } = &self.step
@@ -715,6 +849,13 @@ impl CommandPalette {
                 let typed_row = offer_typed.then(|| Row::Typed(typed.to_owned()));
                 listed.chain(typed_row).collect()
             }
+            Step::Problems => palette_model::rank(&query, &self.candidates)
+                .into_iter()
+                .map(|h| Row::Problem {
+                    index: h.index,
+                    ranges: h.ranges,
+                })
+                .collect(),
             Step::Resources => Vec::new(),
         };
         self.rows_version += 1;
@@ -801,6 +942,19 @@ impl CommandPalette {
                 } else {
                     self.run(spec, Value::Null, true, window, cx);
                 }
+            }
+            (Step::Problems, Row::Problem { index, .. }) => {
+                let Some(problem) = self.problems.get(index) else {
+                    return;
+                };
+                let Some(open) = self.open_problem.clone() else {
+                    return;
+                };
+                let action = problem.action.clone();
+                let origin = self.origin(window);
+                window.focus(&origin, cx);
+                cx.emit(PaletteEvent::Dismissed);
+                window.defer(cx, move |window, cx| open(action, window, cx));
             }
             (Step::Resources, Row::Resource { item, .. }) => {
                 let Some(resources) = &self.resources else {
@@ -926,7 +1080,7 @@ impl CommandPalette {
     /// Goes back a step: to the argument asked before, with the earlier picks kept, or to the
     /// actions, with the query that found this one. `false` while it lists actions.
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.mode == Mode::Clusters {
+        if matches!(self.mode, Mode::Clusters | Mode::Problems) {
             return false;
         }
         let Step::Argument {
@@ -1004,7 +1158,7 @@ impl CommandPalette {
     /// Backspace: in the empty field of an argument step, goes back a step; else the field
     /// deletes, as usual.
     fn backspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.query_text.is_empty() && self.mode == Mode::Clusters {
+        if self.query_text.is_empty() && matches!(self.mode, Mode::Clusters | Mode::Problems) {
             self.dismiss(window, cx);
         } else if !self.query_text.is_empty() || !self.back(window, cx) {
             cx.propagate();
@@ -1036,6 +1190,8 @@ impl CommandPalette {
                     action: Some(entry.spec.name),
                     kind: None,
                     cluster: None,
+                    cluster_markers: None,
+                    problem_severity: None,
                 }
             }
             (
@@ -1054,6 +1210,8 @@ impl CommandPalette {
                     action: None,
                     kind: None,
                     cluster: None,
+                    cluster_markers: choice.cluster_markers.clone(),
+                    problem_severity: None,
                 }
             }
             (Row::Typed(text), _) => RowTexts {
@@ -1064,6 +1222,8 @@ impl CommandPalette {
                 action: None,
                 kind: None,
                 cluster: None,
+                cluster_markers: None,
+                problem_severity: None,
             },
             (Row::Resource { item, ranges }, Step::Resources) => {
                 let resources = self.resources.as_ref()?;
@@ -1088,6 +1248,22 @@ impl CommandPalette {
                         .member_of(item)
                         .map(|m| SharedString::from(m.shown.clone()))
                         .or_else(|| resources.cluster.clone()),
+                    cluster_markers: None,
+                    problem_severity: None,
+                }
+            }
+            (Row::Problem { index, ranges }, Step::Problems) => {
+                let problem = self.problems.get(*index)?;
+                RowTexts {
+                    label: problem.object.clone().into(),
+                    ranges: ranges.clone(),
+                    detail: Some(problem.details.clone().into()),
+                    shortcut: None,
+                    action: None,
+                    kind: Some(problem.action.object.kind.clone()),
+                    cluster: Some(problem.cluster.clone().into()),
+                    cluster_markers: None,
+                    problem_severity: Some(problem.severity),
                 }
             }
             _ => return None,
@@ -1107,7 +1283,7 @@ impl CommandPalette {
             ..Default::default()
         };
         let actions = matches!(self.step, Step::Actions);
-        let resources = matches!(self.step, Step::Resources);
+        let with_cluster_col = matches!(self.step, Step::Resources | Step::Problems);
         range
             .filter_map(|ix| {
                 let texts = self.row_texts(ix)?;
@@ -1117,6 +1293,8 @@ impl CommandPalette {
                     .iter()
                     .map(|r| (r.clone(), highlight))
                     .collect::<Vec<_>>();
+                let cluster_markers = texts.cluster_markers;
+                let problem_severity = texts.problem_severity;
                 Some(
                     h_flex()
                         .id(("palette-row", ix))
@@ -1140,6 +1318,21 @@ impl CommandPalette {
                                 rows: Some(self.rows_version),
                             },
                         ))
+                        .when_some(cluster_markers.as_ref(), |el, markers| {
+                            el.child(
+                                markers
+                                    .coverage
+                                    .marker(theme)
+                                    .id(("palette-cluster-health", ix))
+                                    .aria_label(markers.health_text())
+                                    .flex_none()
+                                    .test_support(),
+                            )
+                        })
+                        .when_some(problem_severity, |el, severity| {
+                            let color = super::theme::severity_color(Some(severity), theme);
+                            el.child(super::theme::status_dot(color, true).size_2().flex_none())
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -1148,18 +1341,83 @@ impl CommandPalette {
                                 .child(StyledText::new(texts.label).with_highlights(runs)),
                         )
                         .when_some(texts.detail, |el, detail| {
+                            let color = problem_severity.map_or(theme.muted_foreground, |s| {
+                                super::theme::severity_color(Some(s), theme)
+                            });
                             el.child(
                                 div()
                                     .flex_none()
                                     .max_w(px(220.))
                                     .truncate()
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(color)
                                     .child(detail),
                             )
                         })
-                        // The switcher's rows name their cluster, in a column of its own.
-                        .when(resources, |el| {
+                        .when_some(cluster_markers, |el, markers| {
+                            let health_note = (markers.problems.is_none()
+                                && !markers.coverage.watching()
+                                && !matches!(
+                                    markers.coverage,
+                                    Coverage::NotWatched | Coverage::Idle
+                                ))
+                            .then(|| markers.coverage.label());
+                            let watch_label = markers.keep_watching.then(|| {
+                                markers.keep_badge.unwrap_or_else(|| "Watching".to_owned())
+                            });
+                            el.when_some(markers.problems, |el, badge| {
+                                let color = badge.color(theme);
+                                el.child(
+                                    div()
+                                        .id(("palette-cluster-problems", ix))
+                                        .aria_label(badge.label())
+                                        .flex_none()
+                                        .text_xs()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(color.opacity(0.14))
+                                        .text_color(color)
+                                        .child(badge.text())
+                                        .test_support(),
+                                )
+                            })
+                            .when_some(health_note, |el, label| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(label),
+                                )
+                            })
+                            .when_some(watch_label, |el, label| {
+                                el.child(
+                                    h_flex()
+                                        .id(("palette-cluster-watching", ix))
+                                        .aria_label("Keep Watching")
+                                        .flex_none()
+                                        .gap_1()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(Icon::new(IconName::Eye).size_3())
+                                        .child(label)
+                                        .test_support(),
+                                )
+                            })
+                            .when(markers.protected, |el| {
+                                el.child(
+                                    div()
+                                        .id(("palette-cluster-locked", ix))
+                                        .aria_label("Protected")
+                                        .flex_none()
+                                        .text_color(theme.muted_foreground)
+                                        .child(Icon::new(FlintIcon::Lock).size_3())
+                                        .test_support(),
+                                )
+                            })
+                        })
+                        // The switcher's and problem picker's rows name their cluster.
+                        .when(with_cluster_col, |el| {
                             el.child(
                                 div()
                                     .flex_none()
@@ -1201,6 +1459,18 @@ impl CommandPalette {
         if let (Step::Resources, Some(resources)) = (&self.step, &self.resources) {
             return Some((resources_footer(resources, self.rows.len()), false));
         }
+        if matches!(self.step, Step::Problems) {
+            let text: SharedString = if self.problems.is_empty() {
+                "No problems across watched clusters".into()
+            } else if self.rows.is_empty() {
+                "Nothing matches".into()
+            } else {
+                let n = self.problems.len();
+                let noun = if n == 1 { "problem" } else { "problems" };
+                format!("{n} {noun} across watched clusters").into()
+            };
+            return Some((text, false));
+        }
         match (&self.step, self.rows.get(self.selected)) {
             (Step::Actions, Some(_)) if self.nothing_selected() => {
                 Some(("Press an arrow key to select it, then Enter".into(), false))
@@ -1234,20 +1504,23 @@ impl CommandPalette {
 impl CommandPalette {
     /// What the palette shows, as data.
     pub fn view_state(&self) -> super::view_state::PaletteState {
-        use super::view_state::{PALETTE_ROWS, PaletteRowState, PaletteState};
+        use super::view_state::{
+            PALETTE_ROWS, PaletteClusterMarkers, PaletteRowState, PaletteState,
+        };
         let (action, step, argument) = match &self.step {
             Step::Argument { spec, arg, .. } => (
                 Some(spec.name.to_owned()),
                 Some(self.heading()),
                 Some(spec.args[*arg].name.to_owned()),
             ),
-            Step::Actions | Step::Resources => (None, None, None),
+            Step::Actions | Step::Resources | Step::Problems => (None, None, None),
         };
         PaletteState {
             mode: match self.mode {
                 Mode::Actions => "actions",
                 Mode::Resources => "resources",
                 Mode::Clusters => "clusters",
+                Mode::Problems => "problems",
             },
             query: self.query_text.clone(),
             action,
@@ -1262,6 +1535,11 @@ impl CommandPalette {
                     shortcut: t.shortcut.map(|s| s.to_string()),
                     kind: t.kind,
                     cluster: t.cluster.map(|c| c.to_string()),
+                    cluster_markers: t.cluster_markers.map(|m| PaletteClusterMarkers {
+                        health: m.health_text(),
+                        keep_watching: m.keep_watching,
+                        protected: m.protected,
+                    }),
                 })
                 .collect(),
             total: self.rows.len(),
@@ -1292,7 +1570,7 @@ impl CommandPalette {
                 .chain(picked.iter().map(|(_, shown)| shown.as_str()))
                 .collect::<Vec<_>>()
                 .join(" · "),
-            Step::Actions | Step::Resources => String::new(),
+            Step::Actions | Step::Resources | Step::Problems => String::new(),
         }
     }
 }
@@ -1315,8 +1593,24 @@ struct RowTexts {
         expect(dead_code, reason = "for the automation state")
     )]
     kind: Option<String>,
-    /// The cluster, on a switcher row.
+    /// The cluster, on a switcher or problem row.
     cluster: Option<SharedString>,
+    /// Health, Keep Watching, and protected markers on a cluster choice row.
+    cluster_markers: Option<ClusterMarkers>,
+    /// Severity of a problem row, for its dot and detail color.
+    problem_severity: Option<ProblemSeverity>,
+}
+
+fn problem_candidates(problems: &[ProblemItem]) -> Vec<Candidate> {
+    problems
+        .iter()
+        .map(|p| Candidate {
+            label: p.object.clone(),
+            alt: Some(format!("{} {} {}", p.cluster, p.details, p.object)),
+            recent: None,
+            last: false,
+        })
+        .collect()
 }
 
 /// The switcher's line under the rows: what it searches, or why nothing is listed.
@@ -1521,7 +1815,7 @@ impl Render for CommandPalette {
         let list_height = rows.min(ROWS_SHOWN) as f32 * ROW_HEIGHT;
         let heading = match &self.step {
             Step::Argument { .. } => Some(SharedString::from(self.heading())),
-            Step::Actions | Step::Resources => None,
+            Step::Actions | Step::Resources | Step::Problems => None,
         };
         let footer = self.footer();
         let note = match (&self.step, &self.resources) {
@@ -1555,6 +1849,9 @@ impl Render for CommandPalette {
                 }
                 Mode::Resources => {
                     el.on_mouse_down_out(registry::on_click_passing(ToggleResourceSwitcher))
+                }
+                Mode::Problems => {
+                    el.on_mouse_down_out(registry::on_click_passing(ToggleProblemSwitcher))
                 }
             })
             .when_some(heading, |el, label| {

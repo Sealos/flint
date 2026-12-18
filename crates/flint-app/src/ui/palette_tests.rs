@@ -1469,15 +1469,9 @@ async fn the_panel_takes_its_own_clicks_only(cx: &mut TestAppContext) {
     t.type_text(cx, "select cluster");
     t.press(cx, "enter");
     assert!(shown(cx, &t).argument.is_some());
-    // The row before the last one drawn (which the window may clip), whatever the row height.
-    let row = |i: usize| gpui_kit::SharedString::from(format!("row-uid-pod-{i:02}"));
-    let last = (1..30)
-        .rev()
-        .find(|&i| t.find(cx, row(i)).is_some())
-        .expect("a row is drawn");
-    let below = t.find(cx, row(last - 1)).expect("drawn").bounds();
+    let below = t.find(cx, "row-uid-pod-25").expect("drawn").bounds();
     assert!(below.top() > panel.bottom(), "{below:?} under {panel:?}");
-    t.click(cx, row(last - 1));
+    t.click(cx, "row-uid-pod-25");
     assert!(palette_closed(cx, &t));
 }
 
@@ -1560,6 +1554,7 @@ fn exactness_ranks_stored_values_then_labels_case_first() {
         label: "cluster/prod".into(),
         detail: None,
         aliases: Vec::new(),
+        cluster_markers: None,
     };
     let plain = Choice::plain("cluster/prod");
     let rank = |typed: &str, choice: &Choice| exactness(typed, &typed.to_lowercase(), choice);
@@ -1822,4 +1817,233 @@ async fn palette_and_switcher_keys_and_menu_items_leave_a_dialog_alone(cx: &mut 
     // Without the dialog the same key opens the switcher again.
     t.press_key_of(cx, "palette::ToggleResourceSwitcher");
     assert!(palette(cx, &t).is_some());
+}
+
+// covers #1343: Cmd-K cluster rows show health, Keep Watching, and protected (locked) markers,
+// driven by the model's existing state.
+#[gpui_kit::test]
+async fn cluster_picker_rows_show_health_keep_watching_and_protected_markers(
+    cx: &mut TestAppContext,
+) {
+    use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("settings.toml"),
+        "protect_local_clusters = true\n",
+    )
+    .unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let beta_server = t.workspace.read_with(cx, |ws, cx| {
+        ws.cluster_summary("kind-beta", cx)
+            .and_then(|s| s.info.server.clone())
+            .expect("kind-beta has a server")
+    });
+    t.model.update(cx, |model, cx| {
+        let watching = KeepWatchView {
+            status: KeepWatching::Watching,
+            sign_in: BackgroundSignIn::NotNeeded,
+            command: None,
+            shown_sign_in: None,
+            definition: Some(1),
+            refusal: None,
+            may_need_browser: false,
+            waiting_turn: false,
+            feed_up: true,
+            connect_failure: None,
+            retry_at: None,
+            session: None,
+            saved: true,
+            route: None,
+            grant_route: None,
+        };
+        model.set_keep_watching_for_test([("kind-alpha".to_owned(), watching)].into());
+        model.set_presence_for_test(
+            "kind-alpha",
+            crate::ui::clusters::Coverage::Watching {
+                source: flint_core::cluster_status::FeedSource::Kept,
+            },
+        );
+        model.set_presence_for_test(
+            "kind-beta",
+            crate::ui::clusters::Coverage::Failed(flint_core::SafeErrorText::reduced(
+                "connection refused",
+            )),
+        );
+        model.unlock("kind-beta", &beta_server, cx);
+        cx.notify();
+    });
+
+    t.press_key_of(cx, "palette::ToggleClusterSwitcher");
+    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    let picker = shown(cx, &t);
+    assert_eq!(picker.mode, "clusters");
+    assert_eq!(labels(&picker), ["kind-alpha", "kind-beta"]);
+
+    let alpha = picker.rows[0]
+        .cluster_markers
+        .as_ref()
+        .expect("kind-alpha has cluster markers");
+    assert_eq!(alpha.health, "Healthy");
+    assert!(alpha.keep_watching);
+    assert!(alpha.protected);
+
+    let beta = picker.rows[1]
+        .cluster_markers
+        .as_ref()
+        .expect("kind-beta has cluster markers");
+    assert_eq!(beta.health, "Unavailable");
+    assert!(!beta.keep_watching);
+    assert!(!beta.protected);
+
+    // The drawn rows include the health, Keep Watching, and locked markers only where they apply.
+    assert!(t.find(cx, ("palette-cluster-health", 0usize)).is_some());
+    assert!(t.find(cx, ("palette-cluster-watching", 0usize)).is_some());
+    assert!(t.find(cx, ("palette-cluster-locked", 0usize)).is_some());
+    assert!(t.find(cx, ("palette-cluster-health", 1usize)).is_some());
+    assert!(t.find(cx, ("palette-cluster-watching", 1usize)).is_none());
+    assert!(t.find(cx, ("palette-cluster-locked", 1usize)).is_none());
+}
+
+// covers #1343: Go to Problem lists problems across watched clusters in severity order and
+// filters by cluster or object name.
+#[gpui_kit::test]
+async fn problem_picker_lists_watched_problems_in_severity_order(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+
+    use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+    use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject, WorkloadKind};
+    use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let watch_view = || KeepWatchView {
+        status: KeepWatching::Watching,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: Some(1),
+        refusal: None,
+        may_need_browser: false,
+        waiting_turn: false,
+        feed_up: true,
+        connect_failure: None,
+        retry_at: None,
+        session: None,
+        saved: true,
+        route: None,
+        grant_route: None,
+    };
+    t.model.update(cx, |model, cx| {
+        model.set_keep_watching_for_test(
+            [
+                ("kind-alpha".to_owned(), watch_view()),
+                ("kind-beta".to_owned(), watch_view()),
+            ]
+            .into(),
+        );
+        cx.notify();
+    });
+
+    let make_card = |cluster: &str, problem: Problem| {
+        let server = t.workspace.read_with(cx, |ws, cx| {
+            ws.cluster_summary(cluster, cx)
+                .and_then(|s| s.info.server.clone())
+                .unwrap()
+        });
+        let mut telemetry =
+            ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+        let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+        snapshot.cluster = cluster.into();
+        snapshot.problems = vec![problem].into();
+        snapshot.unchecked.clear();
+        for (_, check) in &mut snapshot.kinds {
+            *check = KindCheck::Current;
+        }
+        snapshot.recount_problems();
+        snapshot.counts = *snapshot.objects.counts();
+        let mut card = crate::ui::home::build(
+            vec![crate::ui::home::HomeRead {
+                last_read: None,
+                read: crate::ui::dashboard::cluster_card::ClusterRead {
+                    definition: 0,
+                    fingerprint: 0,
+                    cluster: cluster.into(),
+                    shown: cluster.into(),
+                    tag: None,
+                    blocked: None,
+                    telemetry: Some(telemetry),
+                    server,
+                    thresholds: Default::default(),
+                },
+                status: KeepWatching::Watching,
+                latest_alert: None,
+            }],
+            jiff::Timestamp::now(),
+        )
+        .remove(0);
+        card.card.feed = None;
+        card
+    };
+
+    let alpha_warning = make_card(
+        "kind-alpha",
+        Problem {
+            id: ProblemId {
+                cluster: "kind-alpha".into(),
+                kind: ProblemKind::WorkloadShort,
+                subject: ProblemSubject::Workload {
+                    kind: WorkloadKind::Deployment,
+                    namespace: "demo".into(),
+                    name: "web".into(),
+                    uid: None,
+                },
+            },
+            owner: None,
+            owner_known: true,
+            affected: 0,
+            reason: None,
+            since: None,
+        },
+    );
+    let beta_critical = make_card(
+        "kind-beta",
+        Problem {
+            id: ProblemId {
+                cluster: "kind-beta".into(),
+                kind: ProblemKind::CrashLoop,
+                subject: ProblemSubject::Container {
+                    namespace: "demo".into(),
+                    pod: "crasher".into(),
+                    pod_uid: None,
+                    container: "app".into(),
+                },
+            },
+            owner: None,
+            owner_known: true,
+            affected: 0,
+            reason: None,
+            since: None,
+        },
+    );
+    t.workspace.update(cx, |ws, cx| {
+        ws.show_home_cards_for_test(vec![alpha_warning, beta_critical], cx)
+    });
+    cx.run_until_parked();
+
+    t.press_key_of(cx, "palette::ToggleProblemSwitcher");
+    let picker = shown(cx, &t);
+    assert_eq!(picker.mode, "problems");
+    assert_eq!(picker.rows.len(), 2);
+    // Critical on kind-beta comes before Warning on kind-alpha.
+    assert_eq!(picker.rows[0].cluster.as_deref(), Some("kind-beta"));
+    assert!(picker.rows[0].label.contains("demo/crasher"));
+    assert_eq!(picker.rows[1].cluster.as_deref(), Some("kind-alpha"));
+    assert!(picker.rows[1].label.contains("demo/web"));
+
+    t.type_text(cx, "web");
+    let filtered = shown(cx, &t);
+    assert_eq!(filtered.rows.len(), 1);
+    assert_eq!(filtered.rows[0].cluster.as_deref(), Some("kind-alpha"));
 }

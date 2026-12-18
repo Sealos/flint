@@ -2355,10 +2355,9 @@ fn the_keyboard_row_menu_anchors_inside_the_shown_table() {
         px(232.),
         "the shown table's left edge, not the scrolled rows'"
     );
-    let row = super::ROW_HEIGHT;
-    assert_eq!(p.y, px(64. + 3. * row), "under the row");
+    assert_eq!(p.y, px(64. + 48. + 24.), "under the row");
     // A row scrolled out above or below is kept inside the shown rows.
-    assert_eq!(at(-480., 0).y, px(64. + row));
+    assert_eq!(at(-480., 0).y, px(64. + 24.));
     assert_eq!(at(0., 40).y, px(340.));
 }
 

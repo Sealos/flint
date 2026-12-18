@@ -23,8 +23,9 @@ use super::super::registry::{
     ShowHelmValues,
 };
 use flint_core::compare::CompareTarget;
-use flint_core::keep_watching::SessionKeepWatching;
+use flint_core::keep_watching::{KeepWatching, SessionKeepWatching};
 
+use super::super::clusters::CoverageView as _;
 use super::super::compare::{self, CompareView};
 use super::super::confirm::{self, DialogText};
 use super::super::detail::{DetailView, Opening, refused};
@@ -37,7 +38,8 @@ use super::super::list::ResourceList;
 use super::super::log_view::{LogRequest, LogView};
 use super::super::nav::NavPanel;
 use super::super::palette::{
-    self, ArgInput, Choice, ChoiceSource, CommandPalette, Mode, PaletteEvent,
+    self, ArgInput, Choice, ChoiceSource, ClusterMarkers, CommandPalette, Mode, OpenProblem,
+    PaletteEvent, ProblemSource,
 };
 use super::super::registry::{
     About, ActionError, ActionSpec, ActivateTab, AddNamespace, ApplyYamlEdit, Arg, ArgKind,
@@ -46,22 +48,22 @@ use super::super::registry::{
     DefaultWatchOpenViewsOnly, DragSelection, EditYaml, ExtendSelectionDown, ExtendSelectionUp,
     FocusClusterFilter, FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward,
     ForwardCurrent, GoBack, GoForward, Guards, Hide, HideOthers, JumpToEnd, JumpToStart,
-    LeaveSearch, MaximizeDock, NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell,
-    OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs,
-    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText,
-    PrevMatch, PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret,
-    RefreshExternalSecretsBehindStore, ReloadYamlEdit, RestartShell, RetryConnection,
-    RetryPodStream, ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
-    SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollTabsLeft, ScrollTabsRight,
+    LeaveSearch, MaximizeDock, NextMatch, NextProblem, NextTab, OnView, OpenContainerLogs,
+    OpenContainerShell, OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs,
+    OpenObject, OpenPodLogs, OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell,
+    OpenView, PaneName, PasteText, PrevMatch, PrevTab, PreviousProblem, ReconnectLogs, Refresh,
+    RefreshExternalSecret, RefreshExternalSecretsBehindStore, ReloadYamlEdit, RestartShell,
+    RetryConnection, RetryPodStream, ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines,
+    SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollTabsLeft, ScrollTabsRight,
     ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst, SelectLast,
     SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow, SelectText,
     SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
     ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy, SortByAscending,
     SortByDescending, ToggleAnnotations, ToggleClusterSidebar, ToggleClusterSwitcher,
-    ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleHomeHealthy, ToggleHomeLayout,
-    ToggleHomeOrder, ToggleHomeProblems, ToggleLabels, ToggleLogRegex, ToggleManagedFields,
-    ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation, ToggleOldRevisions,
-    TogglePause, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
+    ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleHomeOrder, ToggleHomeProblems,
+    ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace,
+    ToggleNavSection, ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemSwitcher,
+    ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
     ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
     WatchAllKinds, WatchOpenViewsOnly,
 };
@@ -76,10 +78,6 @@ use super::super::registry::{
 use super::super::registry::{
     ClearClusterTag, LockCluster, RenameCluster, SetClusterPinned, SetClusterTag, TrustCluster,
     UnlockCluster, UntrustCluster,
-};
-use super::super::registry::{
-    ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter, CycleHomeSeverityFilter,
-    SortHomeTable,
 };
 use super::super::registry::{
     CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
@@ -149,6 +147,9 @@ impl Workspace {
         .bind::<ToggleClusterSwitcher>(|this, _, window, cx| {
             this.toggle_palette_in(Mode::Clusters, window, cx)
         })
+        .bind::<ToggleProblemSwitcher>(|this, _, window, cx| {
+            this.toggle_palette_in(Mode::Problems, window, cx)
+        })
         .bind::<OpenObject>(Self::open_object)
         .bind::<RefreshExternalSecret>(Self::refresh_external_secret)
         .bind::<RefreshExternalSecretsBehindStore>(Self::refresh_behind_store)
@@ -159,6 +160,8 @@ impl Workspace {
         })
         .bind::<GoBack>(Self::go_back)
         .bind::<GoForward>(Self::go_forward)
+        .bind::<NextProblem>(|this, _, window, cx| this.step_problem(1, window, cx))
+        .bind::<PreviousProblem>(|this, _, window, cx| this.step_problem(-1, window, cx))
         .bind::<BackToList>(Self::back_to_list)
         .bind::<FocusNextPane>(|this, _, window, cx| this.focus_pane(1, window, cx))
         .bind::<FocusPreviousPane>(|this, _, window, cx| this.focus_pane(-1, window, cx))
@@ -166,13 +169,6 @@ impl Workspace {
         .bind::<About>(Self::about)
         .bind::<OpenHome>(|ws, _, window, cx| ws.open_home(window, cx))
         .bind::<ToggleHomeOrder>(|ws, _, _, cx| ws.toggle_home_order(cx))
-        .bind::<ToggleHomeLayout>(|ws, _, _, cx| ws.toggle_home_layout(cx))
-        .bind::<ToggleHomeHealthy>(|ws, _, _, cx| ws.toggle_home_healthy(cx))
-        .bind::<CycleHomeSeverityFilter>(|ws, _, _, cx| ws.cycle_home_severity_filter(cx))
-        .bind::<CycleHomeCoverageFilter>(|ws, _, _, cx| ws.cycle_home_coverage_filter(cx))
-        .bind::<CycleHomeSetFilter>(|ws, _, _, cx| ws.cycle_home_set_filter(cx))
-        .bind::<ClearHomeFilters>(|ws, _, _, cx| ws.clear_home_filters(cx))
-        .bind::<SortHomeTable>(|ws, a, _, cx| ws.sort_home_table(&a.column, cx))
         .bind::<ToggleHomeProblems>(|ws, _, _, cx| ws.toggle_home_problems(cx))
         .bind::<SelectCluster>(Self::select_cluster)
         .bind::<ToggleKeepWatching>(Self::toggle_keep_watching)
@@ -500,6 +496,8 @@ impl Workspace {
             )
             .when::<GoBack>(|ws, cx| ws.can_go_back(cx))
             .when::<GoForward>(|ws, cx| ws.can_go_forward(cx))
+            .when::<NextProblem>(|ws, cx| ws.can_step_problems(cx))
+            .when::<PreviousProblem>(|ws, cx| ws.can_step_problems(cx))
             .add::<SetNamespaces>(
                 |ws, cx| ws.namespace_filter_applies(cx),
                 |_, a, _| match a.namespaces.iter().any(|n| n.trim().is_empty()) {
@@ -968,6 +966,21 @@ impl Workspace {
                 })
             }
             Mode::Resources => self.new_switcher(previous, window, cx),
+            Mode::Problems => {
+                let this = cx.weak_entity();
+                let source: ProblemSource = Rc::new(move |cx| match this.upgrade() {
+                    Some(ws) => ws.read(cx).watched_problems(cx).items(),
+                    None => Vec::new(),
+                });
+                let this = cx.weak_entity();
+                let open: OpenProblem = Rc::new(move |action, window, cx| {
+                    if let Some(ws) = this.upgrade() {
+                        ws.update(cx, |ws, cx| ws.open_watched_problem(&action, window, cx));
+                    }
+                });
+                let fallback = self.focus.clone();
+                cx.new(|cx| CommandPalette::problems(previous, fallback, source, open, window, cx))
+            }
         };
         let dismissed = cx.subscribe_in(
             &palette,
@@ -1031,11 +1044,25 @@ impl Workspace {
                     .map(|c| {
                         let name = c.info.name.clone();
                         let short = names.of(&name);
+                        let status = model.sidebar_status(c);
+                        let keep_view = model.keep_watching(&name);
+                        let keep_watching = keep_view.is_some_and(|v| {
+                            v.status == KeepWatching::Watching && v.session != Some(false)
+                        });
+                        let keep_badge = keep_view.and_then(|v| status.coverage.keep_badge(v));
+                        let protected = model.protection(c) == Protection::Protected;
                         Choice {
                             aliases: Vec::new(),
                             detail: (short != name).then(|| name.clone()),
                             label: short,
                             value: name,
+                            cluster_markers: Some(ClusterMarkers {
+                                coverage: status.coverage,
+                                problems: status.problems,
+                                keep_watching,
+                                keep_badge,
+                                protected,
+                            }),
                         }
                     })
                     .collect()
@@ -1077,6 +1104,7 @@ impl Workspace {
                             label: e.label.clone(),
                             aliases: e.aliases().map(str::to_owned).collect(),
                             detail: Some(e.id.to_string()),
+                            cluster_markers: None,
                         })
                         .collect(),
                 )
@@ -1105,6 +1133,7 @@ impl Workspace {
                                     label: c.clone(),
                                     aliases: Vec::new(),
                                     detail: (*c == pod.default).then(|| "default".to_owned()),
+                                    cluster_markers: None,
                                 })
                                 .collect()
                         })
@@ -1121,6 +1150,7 @@ impl Workspace {
                         label: c.name.clone(),
                         aliases: Vec::new(),
                         detail: c.init.then(|| "init".to_owned()),
+                        cluster_markers: None,
                     })
                     .collect(),
             ),
@@ -1131,12 +1161,14 @@ impl Workspace {
                     label: "Yes".into(),
                     aliases: Vec::new(),
                     detail: None,
+                    cluster_markers: None,
                 },
                 Choice {
                     value: "false".into(),
                     label: "No".into(),
                     aliases: Vec::new(),
                     detail: None,
+                    cluster_markers: None,
                 },
             ]),
             ArgKind::Text | ArgKind::Number | ArgKind::List => ArgInput::Text,
@@ -1851,8 +1883,7 @@ impl Workspace {
         }
     }
 
-    /// Opens (or shows) the cluster's Helm releases tab, focused, and selects the release named,
-    /// now or once the list holds it. Strictly read-only.
+    /// Opens (or shows) the cluster's Helm releases tab, focused. Strictly read-only.
     pub(super) fn show_helm_releases(
         &mut self,
         action: &ShowHelmReleases,
@@ -1877,9 +1908,6 @@ impl Workspace {
         );
         // A problem can show an existing tab. A new tab reads when its pin arrives.
         self.on_helm(cx, HelmView::refresh);
-        if let (Some(namespace), Some(name)) = (&action.namespace, &action.name) {
-            self.on_helm(cx, |view, cx| view.select_when_ready(namespace, name, cx));
-        }
     }
 
     /// Whether the selected object can be compared across clusters now: `Err` says why not.

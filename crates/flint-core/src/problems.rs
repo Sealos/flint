@@ -23,12 +23,6 @@
 //! [`Problem::summary`] is Flint's own wording and returns `&'static str`, so it cannot carry a
 //! server-supplied message. Reasons are read only by matching known Kubernetes values
 //! ([`ProblemReason`]); any other value is dropped.
-//!
-//! A problem may also carry a [`ProblemDetail`] for display: the limit a NodePool reached, or
-//! the failing condition's message reduced to [`SafeErrorText`]. [`Problem::description`] adds
-//! it to the summary. Alerts, incidents and every other text stay with the summary alone.
-
-use std::borrow::Cow;
 
 // module-tests: problems_tests.rs
 
@@ -46,7 +40,6 @@ use k8s_openapi::api::core::v1::{ContainerStateTerminated, ContainerStatus, Node
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference, Time};
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
-use crate::cluster::SafeErrorText;
 use crate::discovery::api_group;
 use crate::external_secrets::EsKind;
 use crate::thresholds::ThresholdMetric;
@@ -908,66 +901,6 @@ pub struct Problem {
     /// DaemonSet shortfalls have no time in their status, so this is `None`. Never part of the
     /// identity.
     pub since: Option<Timestamp>,
-    /// What the object says beyond the reason, for [`Problem::description`]. Never part of the
-    /// identity.
-    pub detail: Option<ProblemDetail>,
-}
-
-/// What a problem's object says beyond its reason, shown after its summary.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProblemDetail {
-    /// The limit a NodePool has reached.
-    Limit(ResourceLimit),
-    /// The failing condition's message, reduced as [`SafeErrorText::server`] does.
-    Message(SafeErrorText),
-}
-
-impl ProblemDetail {
-    /// The message of a failing condition, if it has one worth showing.
-    pub(crate) fn message(message: Option<&str>) -> Option<Self> {
-        let message = message.map(str::trim).filter(|m| !m.is_empty())?;
-        let reduced = SafeErrorText::server(message);
-        (!reduced.as_str().trim().is_empty()).then_some(Self::Message(reduced))
-    }
-}
-
-/// One of a NodePool's `spec.limits` that what it has provisioned has reached, as Karpenter
-/// writes them: `cpu`, `96` of `96`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResourceLimit {
-    pub resource: String,
-    pub used: String,
-    pub limit: String,
-}
-
-/// The longest resource name a [`ResourceLimit`] keeps: a qualified name's 63-character name
-/// part, a slash and its 253-character prefix.
-const MOST_RESOURCE_CHARS: usize = 317;
-/// The longest quantity a [`ResourceLimit`] keeps; any real one is far shorter.
-const MOST_QUANTITY_CHARS: usize = 32;
-
-impl ResourceLimit {
-    /// The limit, if each part reads as a resource name and quantities: anything else is not
-    /// shown.
-    pub(crate) fn new(resource: &str, used: &str, limit: &str) -> Option<Self> {
-        let named = resource.len() <= MOST_RESOURCE_CHARS
-            && !resource.is_empty()
-            && resource
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'));
-        let quantity = |text: &str| {
-            text.len() <= MOST_QUANTITY_CHARS
-                && !text.is_empty()
-                && text
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'))
-        };
-        (named && quantity(used) && quantity(limit)).then(|| Self {
-            resource: resource.to_owned(),
-            used: used.to_owned(),
-            limit: limit.to_owned(),
-        })
-    }
 }
 
 impl Problem {
@@ -1016,33 +949,6 @@ impl Problem {
     /// Flint's description of the problem. Never contains server-supplied text.
     pub fn summary(&self) -> &'static str {
         summary_of(self.id.kind, self.reason)
-    }
-
-    /// [`Problem::summary`] with its [`ProblemDetail`]: "… — now at its cpu limit (96 of 96)",
-    /// or the condition's message after the summary. For the window only: the detail
-    /// is server text, reduced, so notifications and incidents keep the summary.
-    pub fn description(&self) -> Cow<'static, str> {
-        describe(self.summary(), self.detail.as_ref())
-    }
-}
-
-/// What a summary says before a condition's message replaces it.
-const SEE_CONDITIONS: &str = ": see its conditions";
-
-/// [`Problem::description`] of a problem with `summary` and `detail`.
-pub fn describe(summary: &'static str, detail: Option<&ProblemDetail>) -> Cow<'static, str> {
-    match detail {
-        None => summary.into(),
-        // The wait is the pool's, over all of its limits: the one named is where it is now.
-        Some(ProblemDetail::Limit(limit)) => format!(
-            "{summary} \u{2014} now at its {} limit ({} of {})",
-            limit.resource, limit.used, limit.limit
-        )
-        .into(),
-        Some(ProblemDetail::Message(message)) => match summary.strip_suffix(SEE_CONDITIONS) {
-            Some(head) => format!("{head}: {message}").into(),
-            None => format!("{summary} \u{2014} {message}").into(),
-        },
     }
 }
 
@@ -1743,7 +1649,6 @@ impl Classifier {
             affected: 0,
             reason,
             since,
-            detail: None,
         }
     }
 

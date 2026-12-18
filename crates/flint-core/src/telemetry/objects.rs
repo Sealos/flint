@@ -662,8 +662,8 @@ impl Tracked for ScaledObject {
         &mut stores.scaled_objects
     }
 
-    /// Keeps the conditions, with only a failing one's message and that reduced
-    /// ([`failing_message`]), and KEDA's pause annotations. The spec is not read.
+    /// Keeps the conditions without their messages, which carry server-supplied text, and KEDA's
+    /// pause annotations. The spec is not read.
     fn trim(&mut self) {
         let annotations = self.metadata.annotations.take().map(|mut all| {
             all.retain(|name, _| KEDA_PAUSE_ANNOTATIONS.contains(&name.as_str()));
@@ -673,12 +673,7 @@ impl Tracked for ScaledObject {
         self.metadata.annotations = annotations.filter(|kept| !kept.is_empty());
         if let Some(status) = &mut self.status {
             for condition in status.conditions.iter_mut().flatten() {
-                let failing = match condition.type_.as_str() {
-                    "Ready" => condition.status == "False",
-                    "Fallback" => condition.status == "True",
-                    _ => false,
-                };
-                condition.message = failing_message(condition.message.take(), failing);
+                condition.message = None;
             }
         }
     }
@@ -699,9 +694,8 @@ impl Tracked for NodePool {
         &mut stores.node_pools
     }
 
-    /// Keeps the limits, whether it is static, what it has provisioned and the conditions, with
-    /// only a failing one's message and that reduced ([`failing_message`]). The templates are
-    /// not read.
+    /// Keeps the limits, whether it is static, what it has provisioned and the conditions
+    /// without their messages, which carry server-supplied text. The templates are not read.
     fn trim(&mut self) {
         trim_meta(&mut self.metadata);
         if let Some(status) = &mut self.status {
@@ -725,8 +719,8 @@ impl Tracked for NodeClaim {
         &mut stores.node_claims
     }
 
-    /// Keeps the conditions, with only a failing one's message and that reduced
-    /// ([`failing_message`]), and the owner reference naming its NodePool. The spec is not read.
+    /// Keeps the conditions without their messages, which carry server-supplied text, and the
+    /// owner reference naming its NodePool. The spec is not read.
     fn trim(&mut self) {
         trim_meta(&mut self.metadata);
         if let Some(status) = &mut self.status {
@@ -735,22 +729,10 @@ impl Tracked for NodeClaim {
     }
 }
 
-/// A Karpenter condition is failing when it is not `True`: `Unknown` is how a NodeClaim waits.
 fn trim_karpenter_conditions(conditions: Option<&mut Vec<crate::problems::KarpenterCondition>>) {
     for condition in conditions.into_iter().flatten() {
-        let failing = condition.status != "True";
-        condition.message = failing_message(condition.message.take(), failing);
+        condition.message = None;
     }
-}
-
-/// The message a problem may show of a condition: none unless it is `failing`, and then only
-/// what [`crate::redact::safe_server_error`] keeps (credentials, bearer and quoted values
-/// hidden, one line of at most 200 characters), so the feed holds no more server text than the
-/// window shows.
-fn failing_message(message: Option<String>, failing: bool) -> Option<String> {
-    message
-        .filter(|_| failing)
-        .map(|message| crate::redact::safe_server_error(&message))
 }
 
 /// The annotations that pause a KEDA ScaledObject.
@@ -835,7 +817,7 @@ mod tests {
     #[test]
     fn trimmed_karpenter_objects_keep_their_limits_and_conditions_and_no_server_text() {
         let condition = json!({"type": "Ready", "status": "False", "reason": "NodeClassReady",
-                               "message": "token \"hunter2\" refused\nsecond line"});
+                               "message": "server text"});
         let mut pool: NodePool = serde_json::from_value(json!({
             "metadata": {"name": "general", "uid": "u", "labels": {"team": "secret-looking"}},
             "spec": {"limits": {"cpu": "100"},
@@ -854,33 +836,9 @@ mod tests {
         .unwrap();
         claim.trim();
         let text = serde_json::to_string(&(&pool, &claim)).unwrap();
-        for gone in [
-            "secret-looking",
-            "hunter2",
-            "second line",
-            "private-class",
-            "i-secret",
-        ] {
+        for gone in ["secret-looking", "server text", "private-class", "i-secret"] {
             assert!(!text.contains(gone), "{gone} was kept: {text}");
         }
-        // A failing condition keeps its message as the window shows it, reduced.
-        let pool_conditions = pool.status.as_ref().unwrap().conditions.as_ref().unwrap();
-        assert_eq!(
-            pool_conditions[0].message.as_deref(),
-            Some("token \"…\" refused")
-        );
-        let mut healthy: NodePool = serde_json::from_value(json!({
-            "metadata": {"name": "ok", "uid": "ok"},
-            "status": {"conditions": [{"type": "Ready", "status": "True", "reason": "Ready",
-                                       "message": "server text"}]}
-        }))
-        .unwrap();
-        healthy.trim();
-        let healthy = healthy.status.unwrap().conditions.unwrap();
-        assert_eq!(
-            healthy[0].message, None,
-            "a healthy condition keeps no message"
-        );
         assert!(pool.spec.limits.is_some());
         assert!(pool.status.unwrap().resources.is_some());
         assert_eq!(claim.metadata.owner_references.unwrap().len(), 1);
@@ -898,8 +856,6 @@ mod tests {
                      "triggers": [{"type": "kafka", "metadata": {"topic": "queue"}}]},
             "status": {"conditions": [{
                 "type": "Ready", "status": "False", "reason": "TriggerError",
-                "message": "trigger \"queue\" failed"}, {
-                "type": "Active", "status": "False", "reason": "ScalerNotActive",
                 "message": "server text"}]}
         }))
         .unwrap();
@@ -908,7 +864,6 @@ mod tests {
         for gone in ["secret-looking", "server text", "queue", "kafka"] {
             assert!(!text.contains(gone), "{gone} was kept: {text}");
         }
-        assert!(text.contains("trigger \\\"…\\\" failed"), "{text}");
         let annotations = scaled.metadata.annotations.unwrap();
         assert_eq!(annotations.len(), 1);
         let conditions = scaled.status.unwrap().conditions.unwrap();

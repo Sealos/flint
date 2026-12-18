@@ -4,7 +4,6 @@
 use std::cmp::Ordering;
 
 use crate::gitops::ROW_MANAGER_KEY;
-use crate::karpenter_protect::ROW_PROTECTED_KEY;
 use crate::problems::{StatusHealth, status_health};
 use crate::redact::{is_masked_column, is_secret_list};
 use crate::replicas::ReplicaFacts;
@@ -17,8 +16,8 @@ pub struct ViewQuery {
     /// kinds.
     pub namespaces: Vec<String>,
     /// Case-insensitive substring of the name, namespace, any cell text, a `key=value` label, or
-    /// `managed by <manager>` (so `managed` finds every object GitOps or a Helm release manages,
-    /// `argo`, `flux` or `helm release` those of one). A Secret's masked columns and its manager are not searched.
+    /// `managed by <manager>` (so `managed` finds every GitOps-managed object, `argo` or `flux`
+    /// those of one controller). A Secret's masked columns and its manager are not searched.
     pub text: String,
     pub sort: Option<SortBy>,
 }
@@ -113,11 +112,11 @@ fn matches_text(row: &Row, needle: &str, now: i64, masked: impl Fn(usize) -> boo
     }
     row.labels
         .iter()
-        .filter(|(k, _)| &**k != ROW_MANAGER_KEY && &**k != ROW_PROTECTED_KEY)
+        .filter(|(k, _)| &**k != ROW_MANAGER_KEY)
         .any(|(k, v)| contains_ignore_case(&format!("{k}={v}"), needle))
 }
 
-/// Whether the row's manager (GitOps or a Helm release), read as `managed by <manager>`, holds `needle`.
+/// Whether the row's GitOps manager, read as `managed by <manager>`, holds `needle`.
 fn matches_manager(row: &Row, needle: &str) -> bool {
     row.managed_by()
         .is_some_and(|manager| contains_ignore_case(&format!("managed by {manager}"), needle))
@@ -332,20 +331,6 @@ mod tests {
         idx.iter()
             .map(|&i| s.rows[i as usize].name.to_string())
             .collect()
-    }
-
-    #[test]
-    fn a_row_s_protection_marker_is_not_matched_as_a_label() {
-        let mut protected = (*row("a", "node-1", "Ready", 0, 100)).clone();
-        protected.labels = vec![
-            (Arc::from("app"), Arc::from("web")),
-            (Arc::from(ROW_PROTECTED_KEY), Arc::from("true")),
-        ]
-        .into();
-        assert!(matches_text(&protected, "app=web", 0, |_| false));
-        assert!(!matches_text(&protected, "karpenter-protected", 0, |_| {
-            false
-        }));
     }
 
     #[test]

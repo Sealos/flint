@@ -19,7 +19,7 @@ pub struct Accent {
 /// One theme's shades of an accent, as `#rrggbb`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shades {
-    /// Fills and marks: primary buttons, the selection, the active cluster.
+    /// Fills and marks: primary buttons, focus rings, the selection, the active cluster.
     pub fill: &'static str,
     pub hover: &'static str,
     pub active: &'static str,

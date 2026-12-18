@@ -143,8 +143,8 @@ async fn before_the_first_card_read_home_is_checking_the_cluster(cx: &mut TestAp
     .unwrap();
 }
 
-// Clusters kept watching get a card, in sidebar order, or a row under Needs attention when they
-// need a sign-in; the rest stay in the list.
+// Clusters kept watching get a card, in sidebar order, saying whether they watch or need a
+// sign-in; the rest stay in the list.
 #[gpui_kit::test]
 async fn watched_clusters_get_cards(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -177,16 +177,10 @@ async fn watched_clusters_get_cards(cx: &mut TestAppContext) {
     assert!(!shown(cx, &t, "set-card-kind-beta-failing_pods"));
     assert_eq!(watched.len(), 1);
     let HomeCardState {
-        cluster,
-        status,
-        attention,
-        ..
+        cluster, status, ..
     } = &watched[0];
     assert_eq!((cluster.as_str(), *status), ("kind-beta", "sign-in needed"));
-    // #1296: a compact row under Needs attention, not a card.
-    assert!(*attention);
-    assert!(shown(cx, &t, "home-attention-kind-beta"));
-    assert!(!shown(cx, &t, "home-card-kind-beta"));
+    assert!(shown(cx, &t, "home-card-kind-beta"));
     assert!(shown(cx, &t, "home-open-kind-beta"));
     assert!(!shown(cx, &t, "home-no-watched"));
 }
@@ -469,10 +463,9 @@ async fn a_home_card_selects_its_cluster_from_the_keyboard(cx: &mut TestAppConte
     );
     dispatch(cx, &t, "workspace::OpenHome", json!(null));
     render(cx, &t);
-    // The first stops are the order, layout, severity and coverage buttons over the cards.
-    for _ in 0..5 {
-        t.press(cx, "down");
-    }
+    // The first stop is the order button over the cards.
+    t.press(cx, "down");
+    t.press(cx, "down");
     t.press(cx, "enter");
     let workspace = t.workspace.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| {
@@ -607,11 +600,10 @@ async fn a_cards_sign_in_is_reachable_from_the_keyboard(cx: &mut TestAppContext)
     render(cx, &t);
     assert!(offers_sign_in(cx, &t, "kind-beta"));
 
-    // The first stops are the order, layout, severity and coverage buttons over the cards, then
-    // the card's Open header.
-    for _ in 0..6 {
-        t.press(cx, "down");
-    }
+    // The first stop is the order button over the cards, then the card's Open header.
+    t.press(cx, "down");
+    t.press(cx, "down");
+    t.press(cx, "down");
     t.press(cx, "enter");
 
     let workspace = t.workspace.clone();
@@ -1176,8 +1168,7 @@ async fn a_helm_release_problem_keeps_its_server_pin(cx: &mut TestAppContext) {
     );
 }
 
-// #1299: the coverage link scrolls to the sign-in cluster without starting a sign-in; since
-// #1296 that is its compact row under Needs attention.
+// #1299: the coverage link scrolls to the sign-in card without starting a sign-in.
 #[gpui_kit::test]
 async fn home_sign_in_count_jumps_to_the_first_matching_card(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -1185,30 +1176,20 @@ async fn home_sign_in_count_jumps_to_the_first_matching_card(cx: &mut TestAppCon
     keep_watching(cx, &t, &[("kind-alpha", KeepWatching::SignInNeeded)]);
     dispatch(cx, &t, "workspace::OpenHome", json!(null));
     VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(900.), px(300.)));
-    assert!(t.find(cx, "home-card-kind-alpha").is_none());
     assert_eq!(
         t.label(cx, ("home-coverage", 2usize)).as_deref(),
         Some("1 needs sign-in")
     );
-    let view = t.find(cx, "home").unwrap().bounds();
-    let before = t.find(cx, "home-attention-kind-alpha").unwrap().bounds();
+    let before = t.find(cx, "home-card-kind-alpha").unwrap().bounds();
     t.click(cx, ("home-coverage", 2usize));
     cx.update_window(t.window, |_, window, cx| {
         window.simulate_next_frame(cx);
     })
     .unwrap();
-    let after = t.find(cx, "home-attention-kind-alpha").unwrap().bounds();
-    // Scrolled into view, if it was below it.
-    if before.bottom() > view.bottom() {
-        assert!(after.top() < before.top());
-    }
-    assert!(after.top() < view.bottom(), "{after:?} below {view:?}");
+    let after = t.find(cx, "home-card-kind-alpha").unwrap().bounds();
+    assert!(after.top() < before.top());
+    assert!(after.top() < t.find(cx, "home").unwrap().bounds().bottom());
     assert!(matches!(state(cx, &t).main, Main::Home { .. }));
-    assert_eq!(
-        state(cx, &t).active_cluster,
-        None,
-        "the link selected nothing"
-    );
 }
 
 // covers UP-128: Home says how many watched clusters were fully checked, need sign-in or are
@@ -1407,16 +1388,8 @@ async fn closing_a_dialog_over_home_returns_focus_to_home(cx: &mut TestAppContex
             Some(true),
             "Down moves into Home's controls after the dialog closes"
         );
-        // Step past the toolbar buttons (layout, severity, coverage) to the card header.
-        for _ in 0..4 {
-            t.press(cx, "down");
-            render(cx, &t);
-            if t.find(cx, "home-open-kind-beta")
-                .is_some_and(|el| el.focused() == Some(true))
-            {
-                break;
-            }
-        }
+        t.press(cx, "down");
+        render(cx, &t);
         assert_eq!(
             t.find(cx, "home-open-kind-beta").unwrap().focused(),
             Some(true),
@@ -1506,180 +1479,4 @@ async fn a_selected_cluster_needing_confirmation_is_watching_with_its_counts(
         render(cx, &t);
         std::thread::sleep(Duration::from_millis(50));
     }
-}
-
-// #1300: toggling Home's layout switches between cards and compact table and saves the choice.
-#[gpui_kit::test]
-async fn home_toggles_compact_table_and_persists_choice(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let t = open_workspace(cx, dir.path()).await;
-    keep_watching(
-        cx,
-        &t,
-        &[
-            ("kind-alpha", KeepWatching::Watching),
-            ("kind-beta", KeepWatching::SignInNeeded),
-        ],
-    );
-    render(cx, &t);
-    let compact = |cx: &mut TestAppContext| {
-        let Main::Home { compact, .. } = state(cx, &t).main else {
-            panic!("not the home screen");
-        };
-        compact
-    };
-    assert!(!compact(cx));
-    assert!(shown(cx, &t, "home-cards"));
-    assert!(!shown(cx, &t, "home-table"));
-
-    dispatch(cx, &t, "workspace::ToggleHomeLayout", json!(null));
-    render(cx, &t);
-    assert!(compact(cx));
-    assert!(shown(cx, &t, "home-table"));
-    assert!(shown(cx, &t, "home-table-row-kind-alpha"));
-    // A cluster that needs sign-in stays a Needs attention row above the table.
-    assert!(shown(cx, &t, "home-attention-kind-beta"));
-    assert!(!shown(cx, &t, "home-table-row-kind-beta"));
-    assert!(!shown(cx, &t, "home-cards"));
-
-    // Persisted in UiState.
-    let saved = t.workspace.read_with(cx, |ws, _| ws.ui_state.home_layout());
-    assert_eq!(saved, Some(flint_core::settings::HomeLayout::Compact));
-
-    dispatch(cx, &t, "workspace::ToggleHomeLayout", json!(null));
-    render(cx, &t);
-    assert!(!compact(cx));
-    assert!(shown(cx, &t, "home-cards"));
-    let saved = t.workspace.read_with(cx, |ws, _| ws.ui_state.home_layout());
-    assert_eq!(saved, Some(flint_core::settings::HomeLayout::Cards));
-}
-
-// #1300: healthy, fully checked clusters fold into one "N healthy clusters" line and expand on
-// ToggleHomeHealthy.
-#[gpui_kit::test]
-async fn home_folds_and_expands_healthy_clusters(cx: &mut TestAppContext) {
-    use crate::ui::dashboard::cluster_card::{CardState, ClusterRead};
-    use crate::ui::home::{self, HomeRead};
-    use jiff::Timestamp;
-
-    let dir = tempfile::tempdir().unwrap();
-    let t = open_workspace(cx, dir.path()).await;
-    keep_watching(
-        cx,
-        &t,
-        &[
-            ("kind-alpha", KeepWatching::Watching),
-            ("kind-beta", KeepWatching::SignInNeeded),
-        ],
-    );
-    let mut healthy = home::build(
-        vec![HomeRead {
-            read: ClusterRead {
-                cluster: "kind-alpha".into(),
-                shown: "kind-alpha".into(),
-                tag: None,
-                blocked: None,
-                telemetry: None,
-                server: "https://alpha.example:6443".into(),
-                definition: 0,
-                fingerprint: 0,
-                thresholds: Default::default(),
-            },
-            status: KeepWatching::Watching,
-            latest_alert: None,
-            last_read: None,
-        }],
-        Timestamp::now(),
-    )
-    .remove(0);
-    healthy.card.state = CardState::Live;
-    healthy.card.complete = true;
-    t.workspace
-        .update(cx, |ws, cx| ws.show_home_cards_for_test(vec![healthy], cx));
-    render(cx, &t);
-
-    let Main::Home {
-        healthy_expanded,
-        folded_healthy,
-        ..
-    } = state(cx, &t).main
-    else {
-        panic!("not the home screen");
-    };
-    assert!(!healthy_expanded);
-    assert_eq!(folded_healthy, 1);
-    assert!(shown(cx, &t, "home-healthy-fold"));
-    assert!(!shown(cx, &t, "home-card-kind-alpha"));
-    assert!(shown(cx, &t, "home-attention-kind-beta"));
-
-    dispatch(cx, &t, "workspace::ToggleHomeHealthy", json!(null));
-    render(cx, &t);
-    let Main::Home {
-        healthy_expanded,
-        folded_healthy,
-        ..
-    } = state(cx, &t).main
-    else {
-        panic!("not the home screen");
-    };
-    assert!(healthy_expanded);
-    assert_eq!(folded_healthy, 0);
-    assert!(shown(cx, &t, "home-card-kind-alpha"));
-}
-
-// #1300: Home follows the sidebar's cluster filter.
-#[gpui_kit::test]
-async fn home_follows_sidebar_filter(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let t = open_workspace(cx, dir.path()).await;
-    keep_watching(
-        cx,
-        &t,
-        &[
-            ("kind-alpha", KeepWatching::Watching),
-            ("kind-beta", KeepWatching::SignInNeeded),
-        ],
-    );
-    render(cx, &t);
-    assert!(shown(cx, &t, "home-card-kind-alpha"));
-    assert!(shown(cx, &t, "home-attention-kind-beta"));
-
-    t.click(cx, "cluster-filter");
-    t.type_text(cx, "alpha");
-    render(cx, &t);
-    assert!(shown(cx, &t, "home-card-kind-alpha"));
-    // Home filters apply to the Needs attention rows too.
-    assert!(!shown(cx, &t, "home-attention-kind-beta"));
-    assert!(shown(cx, &t, "home-filter-query"));
-    assert!(shown(cx, &t, "home-filter-count"));
-}
-
-// #1300: disabling the last watch while a Home filter is active keeps Clear filters reachable.
-#[gpui_kit::test]
-async fn home_keeps_filter_controls_visible_when_last_watch_removed_with_active_filter(
-    cx: &mut TestAppContext,
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let t = open_workspace(cx, dir.path()).await;
-    keep_watching(cx, &t, &[("kind-alpha", KeepWatching::Watching)]);
-    render(cx, &t);
-
-    dispatch(cx, &t, "workspace::CycleHomeSeverityFilter", json!(null));
-    render(cx, &t);
-    assert!(shown(cx, &t, "home-filter-clear"));
-
-    // Disabling the last background watch leaves zero watched clusters while the severity filter
-    // still hides every unwatched row; the toolbar and Clear filters must stay visible.
-    keep_watching(cx, &t, &[]);
-    render(cx, &t);
-    assert!(shown(cx, &t, "home-no-watched"));
-    assert!(shown(cx, &t, "home-filter-clear"));
-    assert!(!shown(cx, &t, "home-unwatched"));
-
-    // Clearing filters from Home restores the unwatched list and hides the toolbar again.
-    dispatch(cx, &t, "workspace::ClearHomeFilters", json!(null));
-    render(cx, &t);
-    assert!(shown(cx, &t, "home-no-watched"));
-    assert!(!shown(cx, &t, "home-filter-clear"));
-    assert!(shown(cx, &t, "home-unwatched"));
 }

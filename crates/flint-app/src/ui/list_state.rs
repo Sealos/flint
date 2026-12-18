@@ -45,7 +45,7 @@ impl CombinedResourceList {
     pub fn view_state(&self) -> ListState {
         let list = &self.shown.list;
         let columns: Vec<usize> = if self.drawn.is_empty() {
-            list_model::drawn_columns(&self.shown.columns, self.show_wide, self.node_pools)
+            list_model::visible_columns(&self.shown.columns, self.show_wide)
         } else {
             self.drawn.iter().map(|&(col, _)| col).collect()
         };
@@ -206,7 +206,7 @@ impl ResourceList {
         let snapshot = &self.shown;
         let shown_columns = &self.shown_columns;
         let columns: Vec<usize> = if self.drawn.is_empty() {
-            list_model::drawn_columns(shown_columns, self.show_wide, self.node_pools)
+            list_model::visible_columns(shown_columns, self.show_wide)
         } else {
             self.drawn.iter().map(|&(col, _)| col).collect()
         };

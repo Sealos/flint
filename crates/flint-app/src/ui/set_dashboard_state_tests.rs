@@ -89,7 +89,7 @@ fn a_partially_checked_member_reports_its_metrics_notice_too() {
         CardState::Partial("Could not check pods.".into()),
         Some(0),
     );
-    member.metrics_notice = Some(super::super::cluster_card::MetricsNotice::NotInstalled);
+    member.metrics_notice = Some("No metrics-server installed.".into());
     let state = assemble(vec![member]).view_state();
     assert_eq!(
         state.cards[0].note.as_deref(),
