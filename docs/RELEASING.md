@@ -68,6 +68,14 @@ The `publish` job already checks that all 16 files (the eight binaries and SBOMs
 that the release ends up published (and Latest when it should be). This step confirms what someone downloading it
 sees.
 
+### The Homebrew tap
+
+After `publish`, the `homebrew-tap` job sets the new version and the tarball's checksum (from its `.sha256`) in
+`Formula/flint.rb` of [Sealos/homebrew-tap](https://github.com/Sealos/homebrew-tap) and pushes the change. It pushes
+with the `HOMEBREW_TAP_TOKEN` repository secret, a fine-grained token with contents read and write on
+`Sealos/homebrew-tap` only. Without the secret the job skips with a notice and the release still succeeds; then update
+the formula by hand. Check that `brew upgrade flint` (or `brew install sealos/tap/flint`) installs the new version.
+
 ### If the `release-commit` job fails
 
 The run stopped because the release tag is not the commit the run was triggered by, which happens when release-please

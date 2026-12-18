@@ -4,7 +4,8 @@ name: Release
 # Conventional Commits on master. Merging that PR tags the release as a draft; `release-commit`
 # stops the run unless the tag is this run's commit, and the build jobs below build the macOS binary, Flint.app's DMG and the Linux
 # AppImages, `sbom` writes their SBOMs, `attest` signs build provenance for all of them, `upload` attaches
-# them all to it, and `publish` publishes it once all of them have been uploaded.
+# them all to it, `publish` publishes it once all of them have been uploaded, and `homebrew-tap` points
+# the Homebrew formula at it.
 on:
   push:
     branches: [master]
@@ -473,3 +474,82 @@ jobs:
             got=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
             [ "$got" = "$TAG" ] || { echo "::error::Latest is $got, not $TAG"; exit 1; }
           fi
+
+  # Points the Homebrew formula in Sealos/homebrew-tap at the published release: the new
+  # tarball URL and the checksum from its .sha256. It runs no project code and pushes with
+  # HOMEBREW_TAP_TOKEN, a token scoped to that repository; without the secret it skips with a
+  # notice, so the release itself never fails here (docs/RELEASING.md).
+  homebrew-tap:
+    needs: [release-please, publish]
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Downloads a checksum from the published release; the push uses HOMEBREW_TAP_TOKEN.
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.release-please.outputs.tag_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check for the tap token
+        id: token
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not set, so the Homebrew tap was not updated for $TAG"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Read the tarball checksum
+        if: steps.token.outputs.present == 'true'
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::unexpected tag $TAG"; exit 1; }
+          archive="flint-${TAG}-macos-universal.tar.gz"
+          gh release download "$TAG" --pattern "$archive.sha256" --dir "$RUNNER_TEMP"
+          read -r sha name < "$RUNNER_TEMP/$archive.sha256"
+          [ "$name" = "$archive" ] || { echo "::error::$archive.sha256 names $name"; exit 1; }
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::$archive.sha256 holds no SHA-256"; exit 1; }
+          {
+            echo "ARCHIVE=$archive"
+            echo "SHA256=$sha"
+          } >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.token.outputs.present == 'true'
+        with:
+          repository: Sealos/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+      - name: Update and push the formula
+        if: steps.token.outputs.present == 'true'
+        working-directory: homebrew-tap
+        run: |
+          formula=Formula/flint.rb
+          current=$(sed -nE 's|^  url ".*/releases/download/(v[^/]+)/.*"$|\1|p' "$formula")
+          [ -n "$current" ] || { echo "::error::$formula has no release URL"; exit 1; }
+          # Only forward: re-publishing an older release must not take the formula back.
+          newest=$(printf '%s\n%s\n' "${current#v}" "${TAG#v}" | sort -V | tail -n1)
+          if [ "$current" != "$TAG" ] && [ "$newest" != "${TAG#v}" ]; then
+            echo "::notice::the tap is at $current, newer than $TAG; left unchanged"
+            exit 0
+          fi
+          url="https://github.com/${GH_REPO}/releases/download/${TAG}/${ARCHIVE}"
+          sed -i -E \
+            -e "s|^  url \".*\"$|  url \"${url}\"|" \
+            -e "s|^  sha256 \"[0-9a-f]{64}\"$|  sha256 \"${SHA256}\"|" \
+            "$formula"
+          if ! grep -qxF "  url \"${url}\"" "$formula" || ! grep -qxF "  sha256 \"${SHA256}\"" "$formula"; then
+            echo "::error::could not update $formula"
+            exit 1
+          fi
+          if git diff --quiet; then
+            echo "the formula is already at $TAG"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore: update flint to ${TAG#v}"
+          git push origin HEAD:main

@@ -101,6 +101,18 @@ What each release added is in the [changelog](CHANGELOG.md); every user path, wi
 
 ## Install from a release
 
+On a Mac, Homebrew installs the `flint` command, which opens the Flint window, from the
+[Sealos/homebrew-tap](https://github.com/Sealos/homebrew-tap) tap. It is the
+[command-line archive](#macos-command-line-archive) below, and the tap updates on each release:
+
+```sh
+brew install sealos/tap/flint
+flint --version
+flint                                   # opens the window
+```
+
+`brew upgrade flint` moves to a newer release. The app itself comes as a DMG for now.
+
 Download from the [latest release](https://github.com/Sealos/flint/releases/latest), or with `gh release download`,
 which takes the latest release when given no tag. Run the commands below in an empty directory, so each pattern
 matches only the files you just downloaded.
@@ -148,9 +160,10 @@ Dock. Use **Go > Go to Folder** in Finder to open `~/Library/Logs/Flint/`. Befor
 remove cluster names, server URLs and other private details. See [Build and run](#build-and-run) for log levels and rotation.
 
 **The command-line binary.** The app's executable is also the `flint` command, for `flint --version`.
-`flint --help` lists its commands, options and the environment variables it reads. Until the Homebrew cask puts it on
-your `PATH`, link it to `/usr/local/bin/flint`, one stable path for your shell. `-f` replaces a
-`flint` installed earlier from the command-line archive below:
+`flint --help` lists its commands, options and the environment variables it reads. To put it on your `PATH`, either
+install the same binary with Homebrew (`brew install sealos/tap/flint`, above) or link the app's copy to
+`/usr/local/bin/flint`, one stable path for your shell. `-f` replaces a `flint` installed earlier from the
+command-line archive below:
 
 ```sh
 sudo mkdir -p /usr/local/bin
