@@ -372,6 +372,12 @@ flowchart LR
   marked `<!-- flint-app-e2e-screenshots -->` and edits it on later pushes, naming the commit, the e2e outcome and the
   artifact link. It skips PRs from forks (their token cannot write; the artifact is on the run page) and runs only if
   the e2e step ran.
+- **Pull request artifacts.** Two more Linux jobs publish to the PR's Artifacts tab with the `gh pr-artifact`
+  extension (`.github/actions/publish-pr-artifact`), under the same same-repo rule: `app e2e screenshots report`
+  publishes the screenshots as `app-e2e-screenshots`, a table with light and dark side by side, and
+  `test failures report` publishes `test-failures` when `test (*)`, `linux (flint-app)` or `macos tests (flint-app)`
+  fails: each failing test and the start of its output (`scripts/ci-test-summary.sh`). Both are tied to the commit
+  they tested, and a publishing failure never fails CI.
 - **Display.** The app is the real binary on the real macOS platform, so it opens a window: it needs a logged-in
   WindowServer session and a Metal device. GitHub's macOS runners auto-log in their user (UI tests run there), so a
   session is present. Screenshots are rendered offscreen (`render_to_image`), so a hidden or occluded window is fine,
