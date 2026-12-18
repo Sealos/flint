@@ -437,7 +437,7 @@ pub(super) fn standing(
 
 /// How the watched clusters stand, for the line on top of Home. Every watched cluster counts in
 /// exactly one of them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct FleetCoverage {
     pub watched: usize,
     /// Every kind could be read.
@@ -446,6 +446,8 @@ pub(super) struct FleetCoverage {
     pub partial: usize,
     /// Waiting for a sign-in the cluster can't do by itself.
     pub sign_in: usize,
+    /// Shown names of watched clusters waiting for sign-in, in card order.
+    pub sign_in_names: Vec<String>,
     /// Its feed shows nothing yet.
     pub starting: usize,
     /// Paused, its feed can't read it now, or it has no feed it can read
@@ -460,7 +462,7 @@ impl FleetCoverage {
             ..Self::default()
         };
         for watched in watched {
-            let count = match standing(
+            match standing(
                 matches!(watched.coverage, Coverage::NeedsSignIn { .. }),
                 matches!(
                     watched.coverage,
@@ -470,13 +472,15 @@ impl FleetCoverage {
                 watched.card.is_some_and(|card| card.carried),
                 watched.card.map(|card| &card.card),
             ) {
-                Standing::Checked => &mut coverage.checked,
-                Standing::Partial => &mut coverage.partial,
-                Standing::SignIn => &mut coverage.sign_in,
-                Standing::Starting => &mut coverage.starting,
-                Standing::Unavailable => &mut coverage.unavailable,
-            };
-            *count += 1;
+                Standing::Checked => coverage.checked += 1,
+                Standing::Partial => coverage.partial += 1,
+                Standing::SignIn => {
+                    coverage.sign_in += 1;
+                    coverage.sign_in_names.push(watched.shown.clone());
+                }
+                Standing::Starting => coverage.starting += 1,
+                Standing::Unavailable => coverage.unavailable += 1,
+            }
         }
         coverage
     }
@@ -506,9 +510,16 @@ impl FleetCoverage {
         if self.starting == self.watched {
             return "No watched cluster has been read yet.".to_owned();
         }
+        let mut sentences = Vec::new();
+        let fallback_sign_in = if self.sign_in_names.is_empty() {
+            self.sign_in
+        } else {
+            sentences.push(sign_in_sentence(&self.sign_in_names));
+            0
+        };
         let mut reasons = Vec::new();
         for (count, singular, plural) in [
-            (self.sign_in, "needs sign-in", "need sign-in"),
+            (fallback_sign_in, "needs sign-in", "need sign-in"),
             (self.starting, "is still starting", "are still starting"),
             (self.unavailable, "is unavailable", "are unavailable"),
             (
@@ -525,12 +536,31 @@ impl FleetCoverage {
                 n => reasons.push(format!("{n} {plural}")),
             }
         }
-        format!("{}.", reasons.join(", "))
+        if !reasons.is_empty() {
+            sentences.push(format!("{}.", reasons.join(", ")));
+        }
+        sentences.join(" ")
     }
 
     /// Starting alone is expected while the first reads arrive.
     pub fn warns(&self) -> bool {
         self.partial + self.sign_in + self.unavailable > 0
+    }
+}
+
+/// Sentence naming the watched clusters waiting for sign-in, capped at three.
+fn sign_in_sentence(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => format!("Sign in to {only} to check its problems."),
+        [first, second] => format!("Sign in to {first} and {second} to check their problems."),
+        [first, second, third] => {
+            format!("Sign in to {first}, {second} and {third} to check their problems.")
+        }
+        [first, second, third, rest @ ..] => format!(
+            "Sign in to {first}, {second}, {third} and {} more to check their problems.",
+            rest.len()
+        ),
     }
 }
 
@@ -1089,7 +1119,7 @@ pub(super) fn render(
             ),
         )
         .when(!view.watched.is_empty(), |el| {
-            let coverage = view.coverage;
+            let coverage = &view.coverage;
             let line = coverage.line();
             el.child(
                 div()
@@ -2040,6 +2070,7 @@ mod tests {
                 checked: 2,
                 partial: 1,
                 sign_in: 2,
+                sign_in_names: vec!["auth".into(), "ask".into()],
                 starting: 1,
                 unavailable: 2,
             }
@@ -2048,6 +2079,52 @@ mod tests {
         assert_eq!(
             coverage.line(),
             "8 watched · 2 fully checked · 1 partly checked · 1 starting · 2 need sign-in · 2 unavailable"
+        );
+    }
+
+    // #1218: when no watched cluster has problem data and some need sign-in, name them using
+    // their shown card names (capped at 3) and append any other reasons afterwards.
+    #[test]
+    fn no_problem_data_names_sign_in_clusters_up_to_three() {
+        let sign_in_only = |names: &[&str]| FleetCoverage {
+            watched: names.len(),
+            sign_in: names.len(),
+            sign_in_names: names.iter().map(|name| (*name).to_owned()).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            sign_in_only(&["n-prod"]).no_problem_data(),
+            "Sign in to n-prod to check its problems."
+        );
+        assert_eq!(
+            sign_in_only(&["n-prod", "n-qa"]).no_problem_data(),
+            "Sign in to n-prod and n-qa to check their problems."
+        );
+        assert_eq!(
+            sign_in_only(&["a", "b", "c"]).no_problem_data(),
+            "Sign in to a, b and c to check their problems."
+        );
+        assert_eq!(
+            sign_in_only(&["a", "b", "c", "d", "e"]).no_problem_data(),
+            "Sign in to a, b, c and 2 more to check their problems."
+        );
+
+        let cards = cards(&[
+            spec(
+                "arn:aws:eks:eu-west-1:123:cluster/prod",
+                KeepWatching::SignInNeeded,
+                CardState::Blocked("sign in".into()),
+                None,
+            ),
+            spec("starting", KeepWatching::Watching, CardState::Waiting, None),
+        ]);
+        let mut watched = views(&cards);
+        watched[0].shown = "prod".to_owned();
+        let coverage = FleetCoverage::of(&watched);
+        assert_eq!(coverage.sign_in_names, ["prod"]);
+        assert_eq!(
+            coverage.no_problem_data(),
+            "Sign in to prod to check its problems. 1 cluster is still starting."
         );
     }
 

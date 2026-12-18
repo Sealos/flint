@@ -566,7 +566,7 @@ impl Workspace {
             .expandable(self.home.problems_expanded)
         };
         let coverage = home::FleetCoverage::of(&watched);
-        let problems = problems.with_home_coverage(coverage);
+        let problems = problems.with_home_coverage(coverage.clone());
         let fleet = super::super::fleet_view::home::offers(self, problems.workload_groups(), cx);
         let sets = home_sets::rank(self.sets.saved(), |cluster| {
             watched

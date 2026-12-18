@@ -192,7 +192,7 @@ fn home_explains_why_no_watched_cluster_has_problem_data() {
     use crate::ui::home::FleetCoverage as Coverage;
 
     let status = |coverage: Coverage| {
-        let clusters = ["west", "east", "north", "south"];
+        let clusters = ["west", "east", "north", "south", "central"];
         CrossClusterProblems::build(
             clusters
                 .into_iter()
@@ -203,6 +203,7 @@ fn home_explains_why_no_watched_cluster_has_problem_data() {
         .with_home_coverage(coverage)
         .status()
     };
+    let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
     assert_eq!(
         status(Coverage {
             watched: 2,
@@ -213,21 +214,50 @@ fn home_explains_why_no_watched_cluster_has_problem_data() {
     );
     assert_eq!(
         status(Coverage {
+            watched: 1,
+            sign_in: 1,
+            sign_in_names: names(&["n-prod"]),
+            ..Default::default()
+        }),
+        "Sign in to n-prod to check its problems."
+    );
+    assert_eq!(
+        status(Coverage {
             watched: 4,
             sign_in: 2,
+            sign_in_names: names(&["a", "b"]),
             starting: 2,
             ..Default::default()
         }),
-        "2 clusters need sign-in, 2 are still starting."
+        "Sign in to a and b to check their problems. 2 clusters are still starting."
+    );
+    assert_eq!(
+        status(Coverage {
+            watched: 3,
+            sign_in: 3,
+            sign_in_names: names(&["a", "b", "c"]),
+            ..Default::default()
+        }),
+        "Sign in to a, b and c to check their problems."
+    );
+    assert_eq!(
+        status(Coverage {
+            watched: 5,
+            sign_in: 5,
+            sign_in_names: names(&["a", "b", "c", "d", "e"]),
+            ..Default::default()
+        }),
+        "Sign in to a, b, c and 2 more to check their problems."
     );
     assert_eq!(
         status(Coverage {
             watched: 2,
             sign_in: 1,
+            sign_in_names: names(&["west"]),
             unavailable: 1,
             ..Default::default()
         }),
-        "1 cluster needs sign-in, 1 cluster is unavailable."
+        "Sign in to west to check its problems. 1 cluster is unavailable."
     );
     assert_eq!(
         status(Coverage {
