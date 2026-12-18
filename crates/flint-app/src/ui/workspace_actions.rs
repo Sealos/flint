@@ -47,22 +47,22 @@ use super::super::registry::{
     FocusClusterFilter, FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward,
     ForwardCurrent, GoBack, GoForward, Guards, Hide, HideOthers, JumpToEnd, JumpToStart,
     LeaveSearch, MaximizeDock, NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell,
-    OpenCrossClusterProblem, OpenHome, OpenLogs, OpenObject, OpenPodLogs, OpenPreviousLogs,
-    OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText, PrevMatch,
-    PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
-    ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit, SaveLines,
-    SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp,
-    ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst, SelectLast,
-    SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow, SelectText,
-    SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
-    ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy, SortByAscending,
-    SortByDescending, ToggleAnnotations, ToggleClusterSidebar, ToggleClusterSwitcher,
-    ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleHomeOrder, ToggleHomeProblems,
-    ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace,
-    ToggleNavSection, ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemsOnly,
-    ToggleResourceSwitcher, ToggleSecretValue, ToggleSources, ToggleTabErrorDetails,
-    ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds,
-    WatchOpenViewsOnly,
+    OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs,
+    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText,
+    PrevMatch, PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret,
+    RefreshExternalSecretsBehindStore, ReloadYamlEdit, RestartShell, RetryConnection,
+    RetryPodStream, ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
+    SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines,
+    SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
+    SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince,
+    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml,
+    SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleClusterSidebar,
+    ToggleClusterSwitcher, ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleHomeOrder,
+    ToggleHomeProblems, ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly,
+    ToggleNamespace, ToggleNavSection, ToggleNavigation, ToggleOldRevisions, TogglePause,
+    ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
+    ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
+    WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{
     ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, FleetFromHomeProblem,
@@ -146,6 +146,7 @@ impl Workspace {
         .bind::<OpenObject>(Self::open_object)
         .bind::<RefreshExternalSecret>(Self::refresh_external_secret)
         .bind::<RefreshExternalSecretsBehindStore>(Self::refresh_behind_store)
+        .bind::<OpenHomeProblemList>(Self::open_home_problem_list)
         .bind::<OpenCrossClusterProblem>(Self::open_cross_cluster_problem)
         .bind::<FleetFromHomeProblem>(|this, action, window, cx| {
             fleet_view::home::request(this, action, window, cx)
@@ -463,6 +464,10 @@ impl Workspace {
             .add::<RefreshExternalSecretsBehindStore>(
                 |ws, _| ws.external_secrets.is_some(),
                 |ws, a, cx| ws.refresh_store_targets(a, cx).map(drop),
+            )
+            .add::<OpenHomeProblemList>(
+                |ws, cx| ws.home_shown(cx),
+                |ws, action, cx| ws.check_home_problem_list(action, cx).map(drop),
             )
             .add::<OpenCrossClusterProblem>(
                 |ws, cx| ws.home_shown(cx) || ws.set_dashboard().is_some(),

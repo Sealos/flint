@@ -600,7 +600,8 @@ async fn a_cards_sign_in_is_reachable_from_the_keyboard(cx: &mut TestAppContext)
     render(cx, &t);
     assert!(offers_sign_in(cx, &t, "kind-beta"));
 
-    // The first stop is the order button over the cards.
+    // The first stop is the order button over the cards, then the card's Open header.
+    t.press(cx, "down");
     t.press(cx, "down");
     t.press(cx, "down");
     t.press(cx, "enter");
@@ -1275,7 +1276,7 @@ async fn tab_reaches_the_home_screen(cx: &mut TestAppContext) {
 }
 
 // covers UP-33 (#1075): in a window too short for the home screen, the control Up and Down move
-// to is inside the view, down to a card's bottom button.
+// to is inside the view, including each card's Open header.
 #[gpui_kit::test]
 async fn up_and_down_scroll_home_to_the_focused_control(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

@@ -500,7 +500,7 @@ impl TestWorkspace {
         self.show_connected_alpha(cx, sections);
     }
 
-    fn show_connected_alpha(&self, cx: &mut TestAppContext, sections: Vec<NavSection>) {
+    pub(super) fn show_connected_alpha(&self, cx: &mut TestAppContext, sections: Vec<NavSection>) {
         self.feed(
             cx,
             Event::ConnectionChanged {

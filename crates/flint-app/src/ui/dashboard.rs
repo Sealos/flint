@@ -74,6 +74,23 @@ use overview::{
 };
 use sparkline::SparklineShape;
 
+/// Home cards and the cluster overview resolve a count to the same resource list.
+pub(in crate::ui) fn counted_list<'a>(
+    lists: &'a ProblemLists,
+    category: ProblemCategory,
+    kind: Option<&str>,
+) -> Option<&'a ProblemList> {
+    let lists = lists.get(&category)?;
+    match (category, kind, lists.as_slice()) {
+        (ProblemCategory::ShortWorkloads, Some(kind), _) => {
+            lists.iter().find(|list| list.kind == kind)
+        }
+        (ProblemCategory::ExternalSecrets, None, _) => feed::preferred_external_secrets_list(lists),
+        (_, None, [list]) => Some(list),
+        _ => None,
+    }
+}
+
 /// The most Warning events listed.
 pub const MAX_WARNING_ROWS: usize = 20;
 /// The longest event message kept, in characters.
@@ -1455,22 +1472,12 @@ impl DashboardView {
 
     /// The objects behind `category`'s tile, as last read.
     pub fn problem_list(&self, category: ProblemCategory) -> Option<&ProblemList> {
-        let lists = self.lists.get(&category)?;
-        if category == ProblemCategory::ExternalSecrets {
-            return feed::preferred_external_secrets_list(lists);
-        }
-        match lists.as_slice() {
-            [list] => Some(list),
-            _ => None,
-        }
+        counted_list(&self.lists, category, None)
     }
 
     /// The short workloads of `kind`, as last read.
     pub fn short_workloads(&self, kind: &str) -> Option<&ProblemList> {
-        self.lists
-            .get(&ProblemCategory::ShortWorkloads)?
-            .iter()
-            .find(|list| list.kind == kind)
+        counted_list(&self.lists, ProblemCategory::ShortWorkloads, Some(kind))
     }
 
     /// Shows `model` and the objects behind its tiles.

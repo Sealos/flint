@@ -1854,6 +1854,15 @@ impl Workspace {
         let Some(problems) = problems.cloned() else {
             return;
         };
+        self.open_problem_list(problems, window, cx);
+    }
+
+    fn open_problem_list(
+        &mut self,
+        problems: super::dashboard::ProblemList,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(entry) = self.nav_entry(problems.kind, cx) else {
             // A kept feed may show its counts before the cluster's own connection has listed
             // its kinds: its lists open once that connection is made.

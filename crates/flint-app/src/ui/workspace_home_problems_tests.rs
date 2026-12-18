@@ -4,13 +4,13 @@ use std::sync::Arc;
 
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use gpui_kit::test::TestAppContextExt as _;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext, px, size};
 use serde_json::json;
 
 use super::{ProblemActivation, Reselect};
 use crate::ui::clusters::PickedCluster;
 use crate::ui::registry::{OpenCrossClusterProblem, OpenObject};
-use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace};
+use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace, standard_sections};
 
 fn picked() -> PickedCluster {
     PickedCluster {
@@ -57,10 +57,19 @@ fn navigating_forgets_the_pick_and_keeps_counting_activations() {
 
 /// Home showing one card for `kind-alpha`, on its own server, with `demo/web` short there.
 async fn home_with_a_row(cx: &mut TestAppContext, dir: &std::path::Path) -> TestWorkspace {
+    home_with_problem(cx, dir, false).await
+}
+
+async fn home_with_problem(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    helm: bool,
+) -> TestWorkspace {
     use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject, WorkloadKind};
     use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
 
     let t = open_workspace(cx, dir).await;
+    VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(1100.), px(1000.)));
     t.model.update(cx, |model, cx| {
         let view = KeepWatchView {
             status: KeepWatching::Watching,
@@ -91,12 +100,23 @@ async fn home_with_a_row(cx: &mut TestAppContext, dir: &std::path::Path) -> Test
     snapshot.problems = vec![Problem {
         id: ProblemId {
             cluster: "kind-alpha".into(),
-            kind: ProblemKind::WorkloadShort,
-            subject: ProblemSubject::Workload {
-                kind: WorkloadKind::Deployment,
-                namespace: "demo".into(),
-                name: "web".into(),
-                uid: None,
+            kind: if helm {
+                ProblemKind::HelmRelease(flint_core::problems::HelmIssue::Failed)
+            } else {
+                ProblemKind::WorkloadShort
+            },
+            subject: if helm {
+                ProblemSubject::HelmRelease {
+                    namespace: "demo".into(),
+                    name: "web".into(),
+                }
+            } else {
+                ProblemSubject::Workload {
+                    kind: WorkloadKind::Deployment,
+                    namespace: "demo".into(),
+                    name: "web".into(),
+                    uid: None,
+                }
             },
         },
         owner: None,
@@ -111,6 +131,7 @@ async fn home_with_a_row(cx: &mut TestAppContext, dir: &std::path::Path) -> Test
         *check = KindCheck::Current;
     }
     snapshot.recount_problems();
+    snapshot.counts = *snapshot.objects.counts();
     let server = row(cx, &t).object.server.expect("kind-alpha has a server");
     let mut card = crate::ui::home::build(
         vec![crate::ui::home::HomeRead {
@@ -182,6 +203,63 @@ async fn a_row_opens_only_while_the_dashboard_shows_it_for_its_server(cx: &mut T
                 "This problem is no longer on the dashboard."
             );
         }
+    });
+}
+
+async fn click_background_count(cx: &mut TestAppContext, t: &TestWorkspace, id: &'static str) {
+    t.click(cx, id);
+    t.wait_for_state(cx, "kind-alpha", |state| {
+        matches!(state, flint_core::ConnectionState::Connecting)
+    })
+    .await;
+    answered(cx, t).await;
+    t.workspace
+        .read_with(cx, |ws, _| assert!(ws.problem_waiting_for_test()));
+    t.show_connected_alpha(cx, standard_sections());
+    t.workspace.read_with(cx, |ws, cx| {
+        assert_eq!(ws.shown_cluster(), Some("kind-alpha"));
+        assert!(!ws.home_shown(cx));
+        assert!(!ws.problem_waiting_for_test());
+    });
+}
+
+#[gpui_kit::test]
+async fn a_background_card_count_opens_only_its_counted_workloads(cx: &mut TestAppContext) {
+    use crate::ui::list::CountedObjects;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = home_with_a_row(cx, dir.path()).await;
+    assert_eq!(
+        t.label(cx, "set-card-kind-alpha-failing_pods").as_deref(),
+        Some("Failing pods: 0")
+    );
+    t.click(cx, "set-card-kind-alpha-failing_pods");
+    t.workspace.read_with(cx, |ws, _| {
+        assert!(ws.cluster.is_none());
+        assert!(!ws.problem_waiting_for_test());
+    });
+
+    click_background_count(cx, &t, "set-card-kind-alpha-short_workloads").await;
+    let mut counted = CountedObjects::default();
+    counted.insert(Some("demo"), "web", None);
+    t.list(cx)
+        .expect("opened the list")
+        .read_with(cx, |list, _| {
+            assert_eq!(list.kind(), &flint_core::KindId::new("apps", "deployments"));
+            assert_eq!(*list.only().expect("filtered").objects, counted);
+        });
+}
+
+#[gpui_kit::test]
+async fn a_background_helm_count_opens_the_clusters_releases(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = home_with_problem(cx, dir.path(), true).await;
+    let before = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.dock.read(cx).tab_count());
+    click_background_count(cx, &t, "set-card-kind-alpha-helm-releases").await;
+    t.workspace.read_with(cx, |ws, cx| {
+        assert_eq!(ws.dock.read(cx).tab_count(), before + 1);
     });
 }
 

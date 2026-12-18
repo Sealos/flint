@@ -284,6 +284,7 @@ pub(super) struct HomeRead {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct HomeCard {
     pub card: ClusterCard,
+    pub lists: super::dashboard::ProblemLists,
     pub status: KeepWatching,
     pub version: Option<String>,
     /// Nodes and pods its feed counted.
@@ -372,10 +373,11 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
                 }
             });
             let carried = telemetry.is_some_and(|t| t.carried);
-            let card = cluster_card::card(home.read, now);
+            let (card, lists) = cluster_card::card_with_lists(home.read, now);
             let live = card.state.counts();
             HomeCard {
                 card,
+                lists,
                 status: home.status,
                 version: version.filter(|_| live),
                 inventory: inventory.filter(|_| live),
@@ -815,11 +817,24 @@ fn render_watched(
             .border_1()
             .border_color(theme.border)
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .truncate()
-                    .child(shown.clone()),
+                reveals.block(
+                    format!("set-card-open-{cluster}"),
+                    cluster_card::home_header(
+                        cluster,
+                        shown,
+                        div()
+                            .min_w_0()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(shown.clone()),
+                        focus,
+                        Box::new(SelectCluster {
+                            cluster: cluster.clone(),
+                        }),
+                    ),
+                    cx,
+                ),
             )
             .child(
                 div()
@@ -900,7 +915,6 @@ fn render_watched(
                                     }
                                 },
                             )
-                            .child(open_button(format!("home-open-{cluster}"), cluster, shown))
                             .when_some(keep.as_ref(), |el, keep| {
                                 el.child(keep_button_element(cluster, shown, keep))
                             }),
@@ -1840,9 +1854,9 @@ mod tests {
                         problems: 0,
                     })
                     .collect();
-                let actions: CardActions = Rc::new(|cluster, target| match target {
+                let actions: CardActions = Rc::new(|card, target| match target {
                     cluster_card::CardTarget::Cluster => Some(Box::new(registry::SelectCluster {
-                        cluster: cluster.into(),
+                        cluster: card.cluster.clone(),
                     })),
                     _ => None,
                 });
@@ -1915,10 +1929,7 @@ mod tests {
                 bounds("set-card-north-failing_pods");
                 let first = bounds("home-card-west");
                 let set = bounds("home-set-west");
-                assert_eq!(
-                    bounds("home-sign-in-east").top(),
-                    bounds("home-open-east").top()
-                );
+                assert!(bounds("home-sign-in-east").top() >= bounds("home-open-east").bottom());
                 for (index, name) in ["west", "east", "north"].into_iter().enumerate() {
                     let card = bounds(&format!("home-card-{name}"));
                     let group = bounds(&format!("home-set-{name}"));
@@ -1933,18 +1944,18 @@ mod tests {
                     if !wrapped {
                         assert_eq!(group.size.height, set.size.height);
                         assert_eq!(card.size.height, first.size.height);
-                        assert_eq!(
-                            bounds(&format!("set-card-{name}")).bottom(),
-                            bounds("set-card-west").bottom()
+                        // Layout rounds fractional heights: half a pixel is the same row.
+                        let near = |id: &str, west: &str, edge: fn(&Bounds<Pixels>) -> Pixels| {
+                            let drift = edge(&bounds(id)) - edge(&bounds(west));
+                            assert!(drift.abs() <= px(0.5), "{id} is {drift:?} off {west}");
+                        };
+                        near(&format!("set-card-{name}"), "set-card-west", Bounds::bottom);
+                        near(
+                            &format!("home-status-{name}"),
+                            "home-status-west",
+                            Bounds::top,
                         );
-                        assert_eq!(
-                            bounds(&format!("home-status-{name}")).top(),
-                            bounds("home-status-west").top()
-                        );
-                        assert_eq!(
-                            bounds(&format!("home-open-{name}")).top(),
-                            bounds("home-open-west").top()
-                        );
+                        near(&format!("home-open-{name}"), "home-open-west", Bounds::top);
                     }
                 }
             })

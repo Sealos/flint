@@ -833,6 +833,21 @@ pub struct RefreshExternalSecretsBehindStore {
     pub server: Option<String>,
 }
 
+/// Open a count on a watched Home card.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenHomeProblemList {
+    pub cluster: String,
+    pub category: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(skip)]
+    pub(in crate::ui) feed: Option<super::dashboard::FeedId>,
+    #[serde(skip)]
+    pub(in crate::ui) server: Option<String>,
+}
+
 /// Open a problem drawn on Home or the set dashboard, selecting its cluster if needed.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
@@ -2724,6 +2739,20 @@ const HOME_FLEET: &[Arg] = &[
         ArgKind::List,
     ),
 ];
+const HOME_PROBLEM: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "category",
+        "which problem count",
+        ArgKind::Choice(&super::dashboard::CATEGORY_NAMES),
+    ),
+    Arg {
+        name: "kind",
+        description: "which kind of short workload",
+        required: false,
+        kind: ArgKind::Choice(&super::dashboard::SHORT_WORKLOAD_KINDS),
+    },
+];
 const SET_PROBLEM: &[Arg] = &[
     arg(
         "category",
@@ -3897,6 +3926,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Open Object…",
             "Open a kind's list with one of its objects selected and its details shown.",
             OBJECT,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<OpenHomeProblemList>(
+            "Open Home Problem List…",
+            "Open the problems counted on a watched cluster's card.",
+            HOME_PROBLEM,
         )
         .of(C::View, S::Workspace)
         .hidden(),
