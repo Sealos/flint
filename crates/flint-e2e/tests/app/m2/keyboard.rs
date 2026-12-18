@@ -21,9 +21,9 @@ fn launch(cluster: &TestCluster) -> Result<App> {
     Ok(app)
 }
 
-/// Presses Tab until `pane` has focus.
+/// Presses Tab until `pane` has focus, stepping past the sidebar's buttons on the way.
 fn tab_to(app: &App, pane: &str) -> Result<()> {
-    for _ in 0..6 {
+    for _ in 0..16 {
         if app.state()?["focus"] == pane {
             return Ok(());
         }

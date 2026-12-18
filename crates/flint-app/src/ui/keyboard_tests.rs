@@ -108,6 +108,7 @@ async fn tab_and_shift_tab_cycle_the_panes(cx: &mut TestAppContext) {
             Some(true),
             "Tab reaches {id}"
         );
+        assert_eq!(focus(cx, &t), Focus::SidebarButton);
     }
     for wanted in [
         Focus::Navigation,

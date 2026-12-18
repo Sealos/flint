@@ -333,6 +333,10 @@ impl Workspace {
         if menu_open {
             return Focus::Menu;
         }
+        // Home, Recordings, a saved set, New Cluster Set, Settings or a pick checkbox.
+        if self.sidebar_focus.contains_focused(window, cx) {
+            return Focus::SidebarButton;
+        }
         Focus::Other
     }
 }
