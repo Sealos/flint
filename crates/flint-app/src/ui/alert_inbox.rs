@@ -687,6 +687,42 @@ pub(in crate::ui) fn render(
         .min_h_0()
         .overflow_y_scroll()
         .gap_2();
+    if history.is_none() {
+        let rules = center.model.read(cx).core().problem_suppressions();
+        if !rules.is_empty() {
+            list = list.child(div().pt_2().child("Suppressed"));
+        }
+        for rule in rules {
+            let target = match &rule.scope {
+                flint_core::suppressions::Scope::Object(subject) => {
+                    crate::ui::dashboard::overview::subject_label(subject)
+                }
+                flint_core::suppressions::Scope::Owner { namespace, owner } => {
+                    if namespace.is_empty() {
+                        format!("{} {}", owner.kind, owner.name)
+                    } else {
+                        format!("{} {} in {namespace}", owner.kind, owner.name)
+                    }
+                }
+                flint_core::suppressions::Scope::Namespace(ns) => format!("Namespace {ns}"),
+            };
+            let label = format!(
+                "{} · {} · {} · {} by {} · until {}",
+                rule.cluster,
+                target,
+                rule.summary(),
+                rule.reason,
+                rule.who,
+                rule.expires_at
+            );
+            list = list.child(
+                div()
+                    .flex_none()
+                    .text_sm()
+                    .child(flint_core::display::single_line(&label)),
+            );
+        }
+    }
     let mut empty = true;
     for (index, mut group) in groups.into_iter().enumerate() {
         if let Some(chosen) = history {

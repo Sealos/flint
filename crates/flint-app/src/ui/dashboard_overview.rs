@@ -147,7 +147,7 @@ pub(super) fn object_label(shown: &str, namespace: &str, name: &str) -> String {
     format!("{} {place}", cleaned(shown))
 }
 
-pub(super) fn subject_label(subject: &ProblemSubject) -> String {
+pub(in crate::ui) fn subject_label(subject: &ProblemSubject) -> String {
     let (_, shown, namespace, name) = subject_parts(subject);
     let object = object_label(shown, namespace, name);
     match subject {
@@ -191,6 +191,7 @@ pub fn problems_panel<'a>(
     readable: bool,
     incomplete: bool,
     scope: &OpenScope,
+    now: jiff::Timestamp,
 ) -> ProblemsPanel {
     if !readable {
         return ProblemsPanel::Unknown;
@@ -200,8 +201,7 @@ pub fn problems_panel<'a>(
     listed.sort_by_cached_key(|problem| {
         let (kind, _, namespace, name) = subject_parts(&problem.id.subject);
         (
-            Reverse(problem.severity()),
-            Reverse(problem.since),
+            flint_core::problem_list::rank(problem, now),
             kind,
             namespace.to_owned(),
             name.to_owned(),
@@ -614,7 +614,14 @@ mod tests {
         broken.detail = Some(ProblemDetail::Message(SafeErrorText::server(
             "quota\u{202e} exceeded",
         )));
-        let panel = problems_panel(&[limited, broken], 0, true, false, &scope());
+        let panel = problems_panel(
+            &[limited, broken],
+            0,
+            true,
+            false,
+            &scope(),
+            Timestamp::UNIX_EPOCH,
+        );
         let descriptions: Vec<String> = rows(&panel)
             .iter()
             .map(|row| row.description().into_owned())
@@ -636,7 +643,7 @@ mod tests {
     #[test]
     fn problems_rank_by_severity_then_newest_and_open_their_exact_object() {
         let problems = [job("old", 10), job("new", 20), node_problem("node-1")];
-        let panel = problems_panel(&problems, 0, true, false, &scope());
+        let panel = problems_panel(&problems, 0, true, false, &scope(), Timestamp::UNIX_EPOCH);
         let rows = rows(&panel);
         assert_eq!(rows[0].object, "Node node-1");
         assert_eq!(rows[1].object, "Job shop/new");
@@ -666,7 +673,7 @@ mod tests {
             },
             None,
         );
-        let panel = problems_panel(&[crash], 0, true, false, &scope());
+        let panel = problems_panel(&[crash], 0, true, false, &scope(), Timestamp::UNIX_EPOCH);
         let row = &rows(&panel)[0];
         assert_eq!(row.object, "Pod shop/web-0 (app)");
         assert_eq!(row.open.kind, "pods");
@@ -676,7 +683,7 @@ mod tests {
     #[test]
     fn a_problem_still_settling_is_counted_apart_and_not_listed() {
         let problems = [job("b", 2)];
-        let panel = problems_panel(&problems, 1, true, false, &scope());
+        let panel = problems_panel(&problems, 1, true, false, &scope(), Timestamp::UNIX_EPOCH);
         let ProblemsPanel::Rows {
             rows,
             total,
@@ -695,7 +702,7 @@ mod tests {
         let problems: Vec<Problem> = (0..MAX_PROBLEM_ROWS as i64 + 5)
             .map(|i| job(&format!("job-{i}"), i))
             .collect();
-        let panel = problems_panel(&problems, 0, true, false, &scope());
+        let panel = problems_panel(&problems, 0, true, false, &scope(), Timestamp::UNIX_EPOCH);
         let ProblemsPanel::Rows { rows, total, .. } = panel else {
             panic!("unknown");
         };
@@ -706,7 +713,7 @@ mod tests {
     #[test]
     fn an_unreadable_cluster_has_no_problem_list_rather_than_an_empty_one() {
         assert_eq!(
-            problems_panel(&[], 0, false, true, &scope()),
+            problems_panel(&[], 0, false, true, &scope(), Timestamp::UNIX_EPOCH),
             ProblemsPanel::Unknown
         );
     }

@@ -308,7 +308,7 @@ pub enum HelmIssue {
     /// Its status is `failed`.
     Failed,
     /// It has been `pending-install`, `pending-upgrade` or `pending-rollback` for longer than
-    /// the wait a Pending pod gets.
+    /// the Helm pending threshold.
     StuckPending,
 }
 
@@ -678,7 +678,9 @@ impl ProblemReason {
 }
 
 /// A kind of workload that keeps a number of replicas running.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum WorkloadKind {
     Deployment,
     StatefulSet,
@@ -686,7 +688,7 @@ pub enum WorkloadKind {
 }
 
 /// The object a problem concerns. UIDs are optional only because the API types make them so.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ProblemSubject {
     /// One container of a pod, including init, sidecar and ephemeral containers.
     Container {
@@ -1062,7 +1064,7 @@ pub fn describe(summary: &'static str, detail: Option<&ProblemDetail>) -> Cow<'s
 }
 
 /// [`Problem::summary`] of a problem of `kind` with `reason`.
-fn summary_of(kind: ProblemKind, reason: Option<ProblemReason>) -> &'static str {
+pub(crate) fn summary_of(kind: ProblemKind, reason: Option<ProblemReason>) -> &'static str {
     use ProblemReason as R;
     match (kind, reason) {
         (ProblemKind::CrashLoop, Some(R::OomKilled)) => {
@@ -1186,6 +1188,7 @@ pub struct Classifier {
     cluster: Arc<str>,
     now: Timestamp,
     pending_after: SignedDuration,
+    helm_pending_after: SignedDuration,
     at_limit_after: SignedDuration,
 }
 
@@ -1198,6 +1201,7 @@ impl Classifier {
             cluster: cluster.into(),
             now,
             pending_after: SignedDuration::ZERO,
+            helm_pending_after: SignedDuration::ZERO,
             at_limit_after: SignedDuration::ZERO,
         }
         .with_waits(ProblemWaits::default())
@@ -1220,7 +1224,8 @@ impl Classifier {
 
     /// This classifier with every wait of `waits`.
     #[must_use]
-    pub fn with_waits(self, waits: ProblemWaits) -> Self {
+    pub fn with_waits(mut self, waits: ProblemWaits) -> Self {
+        self.helm_pending_after = SignedDuration::from_secs(waits.helm_pending_after.into());
         self.with_pending_after(waits.pending_after)
             .with_at_limit_after(waits.at_limit_after)
     }
@@ -1774,6 +1779,8 @@ impl Classifier {
 pub struct ProblemWaits {
     /// How long a pod may stay Pending.
     pub pending_after: u32,
+    /// How long a Helm release may stay pending.
+    pub helm_pending_after: u32,
     /// How long an autoscaler may stay at its limit.
     pub at_limit_after: u32,
 }
@@ -1788,6 +1795,7 @@ impl ProblemWaits {
     /// The waits `thresholds` set.
     pub fn of(thresholds: &crate::thresholds::Thresholds) -> Self {
         Self {
+            helm_pending_after: thresholds.get(ThresholdMetric::PendingHelmSeconds),
             pending_after: thresholds.get(ThresholdMetric::PendingPodSeconds),
             at_limit_after: thresholds.get(ThresholdMetric::AtLimitSeconds),
         }

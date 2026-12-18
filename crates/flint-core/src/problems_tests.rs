@@ -2319,6 +2319,7 @@ fn an_hpa_at_its_maximum_is_a_problem_only_past_the_at_limit_wait() {
     let long = classifier().with_waits(ProblemWaits {
         pending_after: 300,
         at_limit_after: 3600,
+        ..Default::default()
     });
     assert_eq!(hpa_problem(&long, &limited(16)), None);
 

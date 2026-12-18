@@ -145,10 +145,18 @@ impl ProblemList {
     }
 }
 
+/// Prefer known recent starts, then undated problems, then known long-standing ones.
+pub fn rank(problem: &Problem, now: Timestamp) -> impl Ord + use<> {
+    let old = problem
+        .since
+        .is_some_and(|start| now.duration_since(start) > SignedDuration::from_secs(86_400));
+    (Reverse(problem.severity()), old, Reverse(problem.since))
+}
+
 /// Group and rank the current problems from one input per cluster.
 ///
 /// Groups use the known controller within its namespace, or the exact subject when there is no
-/// known controller. They rank by severity and newest known start (unknown starts last), then
+/// known controller. They rank by severity and age (see [`rank`]), then
 /// by cluster ID, problem kind and group name. The newest problem supplies the row's subject,
 /// summary and reason. Equal starts are resolved by subject identity and reason code.
 ///
@@ -220,9 +228,7 @@ pub fn build_capped<'a>(
 
     let total = groups.len();
     let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_unstable_by_key(|(key, (problem, _))| {
-        (Reverse(problem.severity()), Reverse(problem.since), *key)
-    });
+    groups.sort_unstable_by_key(|(key, (problem, _))| (rank(problem, now), *key));
     not_covered.sort_unstable();
     ProblemList {
         rows: groups
@@ -250,7 +256,7 @@ pub fn build_capped<'a>(
     }
 }
 
-fn known_owner(problem: &Problem) -> Option<&ProblemOwner> {
+pub(crate) fn known_owner(problem: &Problem) -> Option<&ProblemOwner> {
     problem.owner.as_ref().filter(|_| problem.owner_known)
 }
 
@@ -563,6 +569,19 @@ mod tests {
         assert_eq!(list.total, 2);
         assert_eq!(list.rows[0].severity, ProblemSeverity::Critical);
         assert_eq!(list.rows[1].severity, ProblemSeverity::Warning);
+    }
+
+    #[test]
+    fn only_known_starts_older_than_a_day_fall_behind_undated_problems() {
+        let problems = [
+            unready_node("old", Some(1)),
+            unready_node("unknown", None),
+            unready_node("day", Some(2)),
+        ];
+        let list = build([covered("dev", &problems)], at(86_402));
+        assert_eq!(list.rows[0].subject, problems[2].id.subject);
+        assert_eq!(list.rows[1].subject, problems[1].id.subject);
+        assert_eq!(list.rows[2].subject, problems[0].id.subject);
     }
 
     // Home: among equally severe problems the newest comes first; unknown ages go last.

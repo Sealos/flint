@@ -95,6 +95,7 @@ fn bad_node(cluster: &str, name: &str) -> Problem {
 fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) -> TelemetrySnapshot {
     let counts = ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), now);
     let mut snapshot = TelemetrySnapshot {
+        suppressed: Vec::new(),
         cluster: Arc::from(cluster),
         at: now,
         availability: Availability::Checked,
@@ -229,6 +230,33 @@ fn a_new_problem_notifies_once_and_names_the_cluster() {
     assert!(tracker.find(&sent.tag).is_some());
     let again = feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(615));
     assert!(again.is_empty(), "{again:?}");
+}
+
+#[test]
+fn suppressing_an_open_group_clears_the_badge_without_notifying_recovery() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let first = raised(&mut tracker, &prod, "n1");
+    let mut hidden = snapshot(PROD, vec![], at(615));
+    let AlertEvent::Raised(alert) = &tracker.find(&first.tag).unwrap().event else {
+        panic!("expected a raised alert")
+    };
+    hidden.suppressed.push(alert.key.clone());
+    let discovery = complete();
+    let reading = Reading::Feed {
+        snapshot: &hidden,
+        discovery: Some(&discovery),
+    };
+    assert!(
+        tracker
+            .observe(&[input(&prod, reading)], at(615))
+            .is_empty()
+    );
+    assert_eq!(tracker.unacknowledged_count(), 0);
+    assert_eq!(
+        feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(630)).len(),
+        1
+    );
 }
 
 #[test]

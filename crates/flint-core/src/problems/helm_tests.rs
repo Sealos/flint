@@ -64,8 +64,8 @@ fn a_failed_latest_revision_is_a_problem_at_once() {
 }
 
 #[test]
-fn each_pending_status_past_the_pod_pending_wait_is_stuck() {
-    let wait = i64::from(ProblemWaits::default().pending_after) / 60;
+fn each_pending_status_past_the_helm_pending_wait_is_stuck() {
+    let wait = i64::from(ProblemWaits::default().helm_pending_after) / 60;
     for status in ["pending-install", "pending-upgrade", "pending-rollback"] {
         assert_eq!(
             issues(&[record("web", 2, status, wait + 1)]),
@@ -81,11 +81,15 @@ fn each_pending_status_past_the_pod_pending_wait_is_stuck() {
 }
 
 #[test]
-fn the_pending_wait_follows_the_classifier() {
+fn the_helm_wait_is_independent_of_the_pod_wait() {
     let pending = [record("web", 1, "pending-install", 2)];
     let found = |seconds| {
         classifier()
-            .with_pending_after(seconds)
+            .with_waits(ProblemWaits {
+                helm_pending_after: seconds,
+                ..Default::default()
+            })
+            .with_pending_after(1)
             .helm_releases(&pending)
             .len()
     };

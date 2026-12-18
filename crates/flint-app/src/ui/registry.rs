@@ -999,6 +999,14 @@ pub struct InvestigateProblem {
     pub row: String,
 }
 
+/// Suppress a current problem on this machine after entering a reason and expiry.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = home, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct SuppressProblem {
+    pub row: String,
+}
+
 /// Restart or scale a workload on the clusters Home's problem list shows it on (UP-103), through
 /// the same review, plan, confirmation and run as a fleet action from a cluster set. Refused
 /// unless Home shows the workload's problem on exactly these clusters, each still on the
@@ -2783,6 +2791,7 @@ const THRESHOLD_METRICS: &[&str] = &[
     "memory_percent",
     "warning_events_last_hour",
     "pending_pod_seconds",
+    "pending_helm_seconds",
 ];
 const EDIT_THRESHOLD: &[Arg] = &[
     Arg {
@@ -2793,8 +2802,8 @@ const EDIT_THRESHOLD: &[Arg] = &[
     },
     arg(
         "metric",
-        "cpu_percent, memory_percent, warning_events_last_hour or \
-         pending_pod_seconds",
+        "cpu_percent, memory_percent, warning_events_last_hour, \
+         pending_pod_seconds or pending_helm_seconds",
         ArgKind::Choice(THRESHOLD_METRICS),
     ),
     Arg {
@@ -2813,8 +2822,8 @@ const TYPE_THRESHOLD: &[Arg] = &[
     },
     arg(
         "metric",
-        "cpu_percent, memory_percent, warning_events_last_hour or \
-         pending_pod_seconds",
+        "cpu_percent, memory_percent, warning_events_last_hour, \
+         pending_pod_seconds or pending_helm_seconds",
         ArgKind::Choice(THRESHOLD_METRICS),
     ),
 ];
@@ -4372,6 +4381,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Open the logs of the pod or workload a problem row names, on its cluster's own \
              connection, without selecting the cluster.",
             PROBLEM_LOGS,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<SuppressProblem>(
+            "Suppress Problem…",
+            "Hide a problem locally until its suppression expires.",
+            PROBLEM_ROW_ARG,
         )
         .of(C::Detail, S::Workspace)
         .hidden(),

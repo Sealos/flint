@@ -938,6 +938,21 @@ impl AlertTracker {
                     } else {
                         self.checked.remove(&input.cluster);
                     }
+                    self.engine_of(&input.cluster)
+                        .suppress(&input.cluster, &snapshot.suppressed);
+                    if let Some(server) = input.origin.pin.server.as_deref() {
+                        for key in &snapshot.suppressed {
+                            if let Some((tag, _)) = self.problem_alert(&input.cluster, server, key)
+                            {
+                                self.acknowledge(&tag);
+                                if self.find(&tag).is_some_and(|entry| {
+                                    matches!(entry.delivery, Delivery::AwaitingPermission)
+                                }) {
+                                    self.delivered(&tag, Delivery::Cancelled);
+                                }
+                            }
+                        }
+                    }
                     match snapshot.alert_snapshot() {
                         ClusterSnapshot::Available {
                             problems,
@@ -1225,9 +1240,14 @@ impl AlertTracker {
         incident_history::bounded(listed.chain(self.waiting.iter().cloned()).collect())
     }
 
-    /// Changes whenever an entry is added or removed.
-    fn inbox_version(&self) -> (u64, usize, usize) {
-        (self.next, self.recent.len(), self.waiting.len())
+    /// Changes whenever an entry is added, removed or acknowledged.
+    fn inbox_version(&self) -> (u64, usize, usize, usize) {
+        (
+            self.next,
+            self.recent.len(),
+            self.waiting.len(),
+            self.unacknowledged_count(),
+        )
     }
 
     pub fn find(&self, tag: &str) -> Option<&RecentAlert> {
@@ -1413,6 +1433,7 @@ pub struct AlertCenter {
     /// The number of the newest automatic recording start announced, or seen before this center
     /// was made ([`ClustersModel::auto_recordings`]).
     announced: u64,
+    next_suppression_expiry: Option<Timestamp>,
     note: Option<&'static str>,
     /// Where the inbox is saved. `None` keeps it for this run only.
     history: Option<IncidentStore>,
@@ -1664,6 +1685,7 @@ impl AlertCenter {
             awaiting_permission: false,
             held: VecDeque::new(),
             announced,
+            next_suppression_expiry: None,
             note: None,
             history,
             saved,
@@ -1882,13 +1904,26 @@ impl AlertCenter {
             .collect();
         let before = self.tracker.inbox_version();
         let now = Timestamp::now();
+        let next_expiry = core
+            .problem_suppressions()
+            .iter()
+            .map(|rule| rule.expires_at)
+            .min();
+        let rules_changed = self.next_suppression_expiry != next_expiry;
+        self.next_suppression_expiry = next_expiry;
         let expired = self.tracker.expire_snoozes(now);
         let notifications = self.tracker.observe(&inputs, now);
         drop(inputs);
+        self.held.retain(|n| {
+            !self
+                .tracker
+                .find(&n.tag)
+                .is_some_and(|entry| matches!(entry.delivery, Delivery::Cancelled))
+        });
         // What is posted as a notification also goes to the webhooks with consent (#1303).
         super::alert_webhook::forward(&self.tracker.take_outbox(), now, cx);
         // The badge and the list follow the inbox, which changes even when nothing is sent.
-        if expired || self.tracker.inbox_version() != before {
+        if rules_changed || expired || self.tracker.inbox_version() != before {
             cx.notify();
         }
         if notifications.is_empty() {

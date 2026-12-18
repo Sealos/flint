@@ -64,6 +64,7 @@ fn snapshot_judging(
     let mut checked = CheckedObjects::default();
     checked.record_uids(WatchedKind::Pods, judged);
     let mut snapshot = TelemetrySnapshot {
+        suppressed: Vec::new(),
         cluster: "fixture".into(),
         at,
         availability,

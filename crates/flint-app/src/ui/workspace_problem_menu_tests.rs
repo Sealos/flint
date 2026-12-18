@@ -11,9 +11,56 @@ use flint_core::{ConnectionState, Event, LogSubject, LogTarget, ServerVersion};
 use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext, px, size};
 use serde_json::json;
 
-use super::PROMPT_COPIED;
+use super::{PROMPT_COPIED, suppression_scope};
 use crate::ui::registry;
 use crate::ui::support_tests::{TestWorkspace, open_workspace, standard_sections};
+
+#[test]
+fn suppression_follows_the_group_unless_the_namespace_is_selected() {
+    use flint_core::problems::{ProblemOwner, Scaler, WorkloadKind};
+    use flint_core::suppressions::Scope;
+
+    let pod = ProblemSubject::Pod {
+        namespace: "shop".into(),
+        name: "web-1".into(),
+        uid: None,
+    };
+    let deployment = ProblemOwner::workload(WorkloadKind::Deployment, "web");
+    assert_eq!(
+        suppression_scope(&pod, Some(&deployment), 3, false),
+        Scope::Owner {
+            namespace: "shop".into(),
+            owner: deployment.clone(),
+        }
+    );
+    assert_eq!(
+        suppression_scope(&pod, Some(&deployment), 3, true),
+        Scope::Namespace("shop".into())
+    );
+    assert_eq!(
+        suppression_scope(&pod, Some(&deployment), 1, false),
+        Scope::Object(pod)
+    );
+
+    let claim = ProblemSubject::Scaler {
+        scaler: Scaler::NodeClaim,
+        namespace: String::new(),
+        name: "default-1".into(),
+        uid: None,
+    };
+    let pool = ProblemOwner {
+        group: "karpenter.sh".into(),
+        kind: "NodePool".into(),
+        name: "default".into(),
+    };
+    assert_eq!(
+        suppression_scope(&claim, Some(&pool), 2, false),
+        Scope::Owner {
+            namespace: String::new(),
+            owner: pool,
+        }
+    );
+}
 
 fn watching() -> KeepWatchView {
     KeepWatchView {

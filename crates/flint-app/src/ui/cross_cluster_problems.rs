@@ -10,7 +10,7 @@ use flint_core::alerts::{Alert, AlertKey};
 use flint_core::display::ClusterNames;
 use flint_core::problem_list::{self, ClusterInput, MAX_PROBLEM_ROWS, ProblemEntry};
 use flint_core::problems::{
-    ProblemKind, ProblemReason, ProblemSeverity, ProblemSubject, WorkloadKind,
+    ProblemKind, ProblemOwner, ProblemReason, ProblemSeverity, ProblemSubject, WorkloadKind,
 };
 use flint_core::{LogSubject, LogTarget, PodSet, WorkloadTarget};
 use gpui_kit::base::TestSupportExt as _;
@@ -292,6 +292,8 @@ pub(in crate::ui) struct WorkloadOn {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
+    subject: ProblemSubject,
+    owner: Option<ProblemOwner>,
     open: OpenObject,
     /// Record for the workload or pod the row names, on the server its card was read from.
     record: Option<RecordObject>,
@@ -400,6 +402,10 @@ impl PartialEq for RowBounds {
 /// What a problem row's menu needs of it, taken when the menu opens.
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct ProblemRowTarget {
+    pub subject: ProblemSubject,
+    pub owner: Option<ProblemOwner>,
+    pub count: usize,
+    pub kind: ProblemKind,
     /// The row's element id, which its menu's actions name it by.
     pub id: String,
     /// The kubeconfig context.
@@ -504,6 +510,8 @@ impl Row {
         let (object, open) =
             problem_target(&row, (!card.server.is_empty()).then(|| card.server.clone()));
         Self {
+            subject: row.subject.clone(),
+            owner: row.owner,
             cluster: cleaned(&card.shown),
             object,
             open,
@@ -894,6 +902,10 @@ impl CrossClusterProblems {
     pub fn row_target(&self, id: &str) -> Option<ProblemRowTarget> {
         let row = self.members().find(|row| row.id() == id)?;
         Some(ProblemRowTarget {
+            owner: row.owner.clone(),
+            count: row.count,
+            subject: row.subject.clone(),
+            kind: row.kind,
             id: id.to_owned(),
             cluster: row.open.cluster.clone()?,
             shown: row.cluster.clone(),

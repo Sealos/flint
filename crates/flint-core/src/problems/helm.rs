@@ -6,8 +6,8 @@
 //!
 //! The latest revision is the one Helm shows: a Secret's over a ConfigMap's, as Helm's default
 //! driver, then the highest version. It is a problem when it has `failed`, or when it has stayed
-//! `pending-install`, `pending-upgrade` or `pending-rollback` for longer than the wait a Pending
-//! pod gets. An older revision never counts, so a failed upgrade that a later one fixed has no
+//! `pending-install`, `pending-upgrade` or `pending-rollback` for longer than the Helm pending
+//! threshold. An older revision never counts, so a failed upgrade that a later one fixed has no
 //! problem. A release whose latest record is being deleted (an uninstall under way) has none
 //! either, while a deleted older record, such as one Helm prunes from history, changes nothing.
 
@@ -125,7 +125,7 @@ impl Classifier {
             "failed" => HelmIssue::Failed,
             "pending-install" | "pending-upgrade" | "pending-rollback" => {
                 let since = record.changed?;
-                if self.within(since, self.pending_after) {
+                if self.within(since, self.helm_pending_after) {
                     return None;
                 }
                 HelmIssue::StuckPending

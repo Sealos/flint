@@ -21,10 +21,17 @@
 
 use std::rc::Rc;
 
+use crate::ui::confirm::{self, DialogText};
+use crate::ui::registry::SuppressProblem;
 use flint_core::ConnectionState;
 use flint_core::handle::ReadOn;
 use flint_core::keep_watching::KeepWatching;
+use flint_core::problems::{ProblemOwner, ProblemSubject};
+use flint_core::suppressions::{Scope, Suppression, namespace};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
 use super::super::alert_center::{self, SNOOZE_HOURS, SnoozeAlert, UnsnoozeAlert};
@@ -79,6 +86,7 @@ impl RowMenuHost for Workspace {
 impl Workspace {
     pub(super) fn bind_problem_menu_actions<B: Bind<Self>>(bind: B) -> B {
         bind.bind::<ShowProblemRowMenu>(Self::show_problem_row_menu)
+            .bind::<SuppressProblem>(Self::ask_suppress)
             .bind::<OpenProblemLogs>(Self::open_problem_logs)
             .bind::<InvestigateProblem>(|ws, a, _, cx| ws.investigate_problem(a, cx))
     }
@@ -88,6 +96,10 @@ impl Workspace {
             .add::<ShowProblemRowMenu>(
                 |ws, cx| ws.shown_problems(cx).is_some(),
                 |ws, a, cx| ws.problem_row::<ShowProblemRowMenu>(&a.row, cx).map(drop),
+            )
+            .add::<SuppressProblem>(
+                |ws, cx| ws.shown_problems(cx).is_some(),
+                |ws, a, cx| ws.problem_row::<SuppressProblem>(&a.row, cx).map(drop),
             )
             .add::<OpenProblemLogs>(
                 |ws, cx| ws.shown_problems(cx).is_some(),
@@ -468,6 +480,10 @@ fn problem_menu(entries: MenuEntries) -> RowMenu {
             &e.investigate,
             InvestigateProblem { row: e.row.clone() },
         ));
+        menu = menu.item(
+            PopupMenuItem::new("Suppress problem…")
+                .on_click(registry::on_click(SuppressProblem { row: e.row.clone() })),
+        );
         match &e.snooze {
             None => menu.item(
                 PopupMenuItem::new("Snooze unavailable: no alert is open for this problem")
@@ -487,4 +503,179 @@ fn problem_menu(entries: MenuEntries) -> RowMenu {
             }),
         }
     })
+}
+
+struct SuppressionForm {
+    reason: Entity<InputState>,
+    hours: Entity<InputState>,
+    who: Entity<InputState>,
+    namespace: Option<String>,
+    all: bool,
+    error: Option<String>,
+}
+
+impl Render for SuppressionForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut fields = v_flex()
+            .gap_2()
+            .child("Reason")
+            .child(Input::new(&self.reason))
+            .child("Suppressed by")
+            .child(Input::new(&self.who))
+            .child("Duration in hours")
+            .child(Input::new(&self.hours));
+        if let Some(ns) = &self.namespace {
+            fields = fields.child(
+                Checkbox::new("suppress-namespace")
+                    .label(format!("All problems of this kind in {ns}"))
+                    .checked(self.all)
+                    // not-an-action: a form field; the Suppress button performs the action
+                    .on_click(cx.listener(|form, _, _, cx| {
+                        form.all = !form.all;
+                        cx.notify();
+                    })),
+            );
+        }
+        fields.children(self.error.clone())
+    }
+}
+
+fn suppression_scope(
+    subject: &ProblemSubject,
+    owner: Option<&ProblemOwner>,
+    count: usize,
+    all_in_namespace: bool,
+) -> Scope {
+    let ns = namespace(subject);
+    if let Some(ns) = ns.filter(|_| all_in_namespace) {
+        return Scope::Namespace(ns.to_owned());
+    }
+    match owner {
+        Some(owner) if count > 1 => Scope::Owner {
+            namespace: ns.unwrap_or_default().to_owned(),
+            owner: owner.clone(),
+        },
+        _ => Scope::Object(subject.clone()),
+    }
+}
+
+impl Workspace {
+    fn ask_suppress(
+        &mut self,
+        action: &SuppressProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(row) = self.problem_row::<SuppressProblem>(&action.row, cx) else {
+            return;
+        };
+        if let Some(why) = self.problem_row_moved(&row, cx) {
+            self.refuse(why, cx);
+            return;
+        }
+        let Some(read) = &row.read else { return };
+        let server = read.server.clone();
+        let reason = cx.new(|cx| InputState::new(window, cx));
+        let hours = cx.new(|cx| InputState::new(window, cx).default_value("24"));
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_default();
+        let who = cx.new(|cx| InputState::new(window, cx).default_value(user));
+        let form = cx.new(|_| SuppressionForm {
+            reason: reason.clone(),
+            hours,
+            who,
+            namespace: namespace(&row.subject).map(str::to_owned),
+            all: false,
+            error: None,
+        });
+        let target = if row.owner.is_some() && row.count > 1 {
+            format!("All {} problems for {}", row.count, row.object)
+        } else {
+            row.object.clone()
+        };
+        let dialog = DialogText {
+            title: "Suppress problem".into(),
+            text: format!(
+                "{target} on {} · {}. Hidden locally from counts and alerts until expiry.",
+                row.shown, row.alert.summary
+            ),
+            ok: "Suppress".into(),
+            cancel: "Cancel".into(),
+            id: "suppress-problem",
+            default_cancel: false,
+        };
+        let workspace = cx.weak_entity();
+        confirm::open_with(
+            window,
+            cx,
+            dialog,
+            Some(form.clone().into()),
+            move |_, cx| {
+                let draft = form.read(cx);
+                let reason = draft.reason.read(cx).value().trim().to_owned();
+                let who = draft.who.read(cx).value().trim().to_owned();
+                let hours = draft.hours.read(cx).value().trim().parse::<u32>();
+                let Some(expires_at) = hours
+                    .ok()
+                    .filter(|h| *h > 0 && !reason.is_empty() && !who.is_empty())
+                    .and_then(|h| {
+                        jiff::Timestamp::now()
+                            .checked_add(jiff::SignedDuration::from_secs(i64::from(h) * 3600))
+                            .ok()
+                    })
+                else {
+                    form.update(cx, |draft, cx| {
+                        draft.error = Some(
+                            "Enter a reason, a name and a valid duration in whole hours.".into(),
+                        );
+                        cx.notify();
+                    });
+                    return false;
+                };
+                let scope =
+                    suppression_scope(&row.subject, row.owner.as_ref(), row.count, draft.all);
+                let rule = Suppression {
+                    cluster: row.cluster.clone(),
+                    server: server.clone(),
+                    scope,
+                    kind: row.kind,
+                    reason,
+                    who,
+                    expires_at,
+                };
+                let _ = workspace.update(cx, |ws, cx| ws.save_suppression(&row, rule, cx));
+                true
+            },
+        );
+        reason.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    fn save_suppression(
+        &mut self,
+        row: &ProblemRowTarget,
+        rule: Suppression,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(why) = self.problem_row_moved(row, cx) {
+            self.refuse(why, cx);
+            return;
+        }
+        let core = self.model.read(cx).core().clone();
+        let save = cx.background_spawn(async move { core.suppress_problem(rule) });
+        cx.spawn(async move |ws, cx| {
+            let result = save.await;
+            let _ = ws.update(cx, |ws, cx| {
+                if result.is_err() {
+                    ws.refuse(
+                        "Could not save suppressions.toml. Check the file and its permissions."
+                            .into(),
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }

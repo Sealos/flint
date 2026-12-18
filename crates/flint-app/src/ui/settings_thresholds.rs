@@ -230,6 +230,7 @@ pub fn metric_label(metric: ThresholdMetric) -> &'static str {
         ThresholdMetric::MemoryPercent => "Memory",
         ThresholdMetric::WarningEventsLastHour => "Warning events",
         ThresholdMetric::PendingPodSeconds => "Pending pods",
+        ThresholdMetric::PendingHelmSeconds => "Pending Helm releases",
         ThresholdMetric::AtLimitSeconds => "Autoscalers at limit",
         ThresholdMetric::HistoryHours => "History",
     }
@@ -243,6 +244,7 @@ fn metric_unit(metric: ThresholdMetric) -> &'static str {
         }
         ThresholdMetric::WarningEventsLastHour => "Warning events in the last hour",
         ThresholdMetric::PendingPodSeconds => "seconds Pending",
+        ThresholdMetric::PendingHelmSeconds => "seconds pending",
         ThresholdMetric::AtLimitSeconds => "seconds an HPA stays at its maximum",
         ThresholdMetric::HistoryHours => "hours of CPU and memory history: 1, 3, 6, 12 or 24",
     }
@@ -255,6 +257,7 @@ fn metric_heading(metric: ThresholdMetric) -> &'static str {
         ThresholdMetric::MemoryPercent => "Memory %",
         ThresholdMetric::WarningEventsLastHour => "Warnings/h",
         ThresholdMetric::PendingPodSeconds => "Pending s",
+        ThresholdMetric::PendingHelmSeconds => "Helm pending s",
         ThresholdMetric::AtLimitSeconds => "At limit s",
         ThresholdMetric::HistoryHours => "History h",
     }
@@ -636,7 +639,7 @@ pub fn render_global(page: &SettingsPage, shown: &Settings, theme: &Theme) -> Ve
         .any(|metric| page.draft.is_edited(&Field::threshold(None, metric)));
     let heading = group(
         "Warning thresholds",
-        "CPU, memory and Warning events colour the cluster overview; Pending pods and \
+        "CPU, memory and Warning events colour the cluster overview; Pending pods, pending Helm releases and \
          Autoscalers at limit decide what counts as a problem; History sets how much trend \
          is kept. They apply to every cluster without its own (Cluster overrides). Leave a \
          field empty for the built-in default.",

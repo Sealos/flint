@@ -218,6 +218,7 @@ mod tests {
             RequestGate::default(),
             crate::problems::ProblemWaits::default(),
             tokio::sync::watch::channel(super::super::SideDemand::EVERYTHING).1,
+            Default::default(),
         );
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -288,6 +289,7 @@ mod tests {
             RequestGate::default(),
             crate::problems::ProblemWaits::default(),
             tokio::sync::watch::channel(super::super::SideDemand::EVERYTHING).1,
+            Default::default(),
         );
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {

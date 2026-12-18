@@ -195,6 +195,9 @@ impl ClusterManager {
                     requests,
                     slot.watches.scope_updates(),
                     waits,
+                    self.telemetry
+                        .suppressions
+                        .feed(slot.info.server.as_deref()),
                 );
             }
         }
@@ -241,8 +244,7 @@ impl ClusterManager {
             .retain(|cluster| running.contains(&cluster) || keep.holds_board_entry(cluster));
     }
 
-    /// How long a pod on `id` may stay Pending and an autoscaler at its limit, at the server the
-    /// context points to now.
+    /// The pod, Helm and autoscaler waits at the server this context points to now.
     pub(super) fn problem_waits(&self, id: &str) -> crate::problems::ProblemWaits {
         let server = self
             .cluster(id)
@@ -291,6 +293,9 @@ impl ClusterManager {
             requests,
             waits,
             self.telemetry.side_demand(id),
+            self.telemetry
+                .suppressions
+                .feed(slot.info.server.as_deref()),
         );
         self.telemetry
             .publish(id, generation, pin, &mut feed, trends);
