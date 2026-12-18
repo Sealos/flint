@@ -1183,6 +1183,13 @@ struct SummaryLinks {
 }
 
 impl SummaryLinks {
+    fn jump(anchor: &ScrollAnchor, window: &mut Window, cx: &mut App) {
+        anchor.scroll_to(window, cx);
+        window.refresh();
+        // GPUI applies the offset in its own next-frame callback. Redraw after it runs.
+        window.on_next_frame(|window, _| window.refresh());
+    }
+
     fn anchor(&self, target: Target) -> Option<ScrollAnchor> {
         match target {
             Target::Problems(ProblemSeverity::Critical) => Some(self.critical.clone()),
@@ -1232,9 +1239,9 @@ impl SummaryLinks {
                             registry::on_click(registry::ToggleHomeProblems)(event, window, cx);
                             // Let the expanded rows lay out before reading the warning's position.
                             let anchor = anchor.clone();
-                            window.on_next_frame(move |window, cx| anchor.scroll_to(window, cx));
+                            window.on_next_frame(move |window, cx| Self::jump(&anchor, window, cx));
                         } else {
-                            anchor.scroll_to(window, cx);
+                            Self::jump(&anchor, window, cx);
                         }
                     })
                     .test_support(),
@@ -2619,6 +2626,46 @@ mod tests {
                 .all(|s| s.target.is_none() && s.severity().is_none())
         );
         assert_eq!(empty[2].severity(), Some(ProblemSeverity::Warning));
+    }
+
+    #[gpui_kit::test]
+    fn deferred_warning_jump_requests_redraw_after_layout_and_scroll(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::*;
+        use std::{cell::Cell, rc::Rc};
+
+        struct Counting(Rc<Cell<usize>>);
+        impl Render for Counting {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div()
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let renders = renders.clone();
+            move |_, _| Counting(renders)
+        });
+        let anchor = ScrollAnchor::for_handle(ScrollHandle::new());
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.on_next_frame(move |window, cx| super::SummaryLinks::jump(&anchor, window, cx));
+        })
+        .unwrap();
+        // The jump runs after the expanded rows lay out, then once more after GPUI applies the
+        // scroll offset; each must leave a redraw behind.
+        for phase in ["expanded layout", "scroll offset"] {
+            let before = renders.get();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.simulate_next_frame(cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(renders.get() > before, "missing redraw for {phase}");
+        }
     }
 
     #[test]
