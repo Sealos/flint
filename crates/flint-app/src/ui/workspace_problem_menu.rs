@@ -326,6 +326,30 @@ impl Workspace {
         row_menu::show_row_menu_with(self, row.id.clone(), position, build, window, cx);
     }
 
+    /// An older raise with the same key is a different incident. Match the exact tag
+    /// that the live problem row would snooze before offering its logs or recording.
+    pub(in crate::ui) fn alert_live_actions(
+        &self,
+        menu: PopupMenu,
+        tag: &str,
+        cx: &App,
+    ) -> PopupMenu {
+        let problems = self.home_problems(cx);
+        for id in problems.row_ids() {
+            let Some(row) = problems.row_target(&id) else {
+                continue;
+            };
+            let Some(read) = &row.read else { continue };
+            if alert_center::problem_alert(cx, &row.cluster, &read.server, &row.alert.key)
+                .is_some_and(|(current, _)| current == tag)
+                && self.problem_row_moved(&row, cx).is_none()
+            {
+                return live_actions(menu, &self.problem_menu_entries(&row, cx));
+            }
+        }
+        menu
+    }
+
     /// What the menu of `row` offers now, each entry with its action or why it can't run.
     fn problem_menu_entries(&self, row: &ProblemRowTarget, cx: &App) -> MenuEntries {
         let logs = |previous| {
@@ -400,6 +424,32 @@ fn entry(label: &str, ready: &Result<(), String>, action: impl Action + Clone) -
     }
 }
 
+/// Logs and recording require a live problem row with its original connection and object pins.
+fn live_actions(menu: PopupMenu, e: &MenuEntries) -> PopupMenu {
+    let mut menu = menu.item(entry(
+        "Logs",
+        &e.logs,
+        OpenProblemLogs {
+            row: e.row.clone(),
+            previous: false,
+        },
+    ));
+    if let Some(previous) = &e.previous {
+        menu = menu.item(entry(
+            "Previous Logs",
+            previous,
+            OpenProblemLogs {
+                row: e.row.clone(),
+                previous: true,
+            },
+        ));
+    }
+    if let Some(record) = &e.record {
+        menu = menu.item(PopupMenuItem::new("Record").on_click(registry::on_click(record.clone())));
+    }
+    menu
+}
+
 /// The builder of a problem row's menu.
 fn problem_menu(entries: MenuEntries) -> RowMenu {
     Rc::new(move |menu: PopupMenu, _, _| {
@@ -409,31 +459,10 @@ fn problem_menu(entries: MenuEntries) -> RowMenu {
         } else {
             "Open"
         };
-        let mut menu = menu
+        let menu = menu
             .label(e.object.clone())
-            .item(PopupMenuItem::new(open).on_click(registry::on_click(e.open.clone())))
-            .item(entry(
-                "Logs",
-                &e.logs,
-                OpenProblemLogs {
-                    row: e.row.clone(),
-                    previous: false,
-                },
-            ));
-        if let Some(previous) = &e.previous {
-            menu = menu.item(entry(
-                "Previous Logs",
-                previous,
-                OpenProblemLogs {
-                    row: e.row.clone(),
-                    previous: true,
-                },
-            ));
-        }
-        if let Some(record) = &e.record {
-            menu = menu
-                .item(PopupMenuItem::new("Record").on_click(registry::on_click(record.clone())));
-        }
+            .item(PopupMenuItem::new(open).on_click(registry::on_click(e.open.clone())));
+        let mut menu = live_actions(menu, e);
         menu = menu.item(entry(
             "Investigate with agent (copies a prompt)",
             &e.investigate,

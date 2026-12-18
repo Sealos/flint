@@ -29,8 +29,9 @@ the pickers.
 
 ## Alerts
 
-Cmd-Shift-A (Ctrl-Shift-A on Linux) opens the Alerts inbox with the first row selected. This is the same as
-View > Show Alerts and works with either keymap. Press Escape to return to the Alerts button.
+Cmd-Shift-A (Ctrl-Shift-A on Linux) opens the sidebar Alerts view, as do View > Show Alerts,
+the command palette and the tray. Both keymaps support it. Tab and Shift-Tab move between filters and row
+actions. Open Actions to acknowledge or snooze an alert. Escape dismisses the menu.
 
 ## Where the keys work
 

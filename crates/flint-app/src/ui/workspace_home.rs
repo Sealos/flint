@@ -16,6 +16,7 @@ use flint_core::telemetry::SideNeed;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Selectable as _, Sizable as _, Theme};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 
@@ -61,6 +62,7 @@ pub(in crate::ui) struct MainKey {
 pub(in crate::ui) struct HomePage {
     /// Opened from the Home entry, over what the main area showed.
     pub open: bool,
+    pub alerts: Option<crate::ui::alert_center::inbox::Filters>,
     /// What the main area showed when it opened: another cluster or set opened meanwhile
     /// leaves it.
     opened_over: Option<MainKey>,
@@ -223,6 +225,26 @@ impl Workspace {
 
     /// Shows the home screen over the main area. The active cluster stays connected.
     pub(super) fn open_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_fleet_page(window, cx);
+        self.home.alerts = None;
+        self.home.recordings_dirty = true;
+        self.refresh_home(cx);
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn can_open_alerts(&self) -> bool {
+        !self.settings_page.open
+    }
+
+    pub(in crate::ui) fn open_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_fleet_page(window, cx);
+        self.home.alerts.get_or_insert_default();
+        self.refresh_home(cx);
+        cx.notify();
+    }
+
+    /// Home and Alerts cover the same panes and give way to the same navigation.
+    fn open_fleet_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigated(cx);
         // Home is a view of the main area: a maximized dock gives it back.
         self.dock_maximized = false;
@@ -230,12 +252,18 @@ impl Workspace {
         self.home.adopt = self.home.activations_out > 0;
         self.home.open = true;
         self.home.opened_over = Some(self.main_key());
-        // Out of a list or detail now hidden, onto the home screen, so keys reach the workspace
-        // and Up and Down move between the cards' links.
         window.focus(&self.home_focus, cx);
-        self.home.recordings_dirty = true;
-        self.refresh_home(cx);
-        cx.notify();
+    }
+
+    pub(in crate::ui) fn change_alert_filters(
+        &mut self,
+        change: impl FnOnce(&mut crate::ui::alert_center::inbox::Filters),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(filters) = &mut self.home.alerts {
+            change(filters);
+            cx.notify();
+        }
     }
 
     /// Initializes the "Since you last looked" cutoff from `state.toml` and current window focus.
@@ -414,6 +442,7 @@ impl Workspace {
         // Every way to the main area (a kind, an object, an overview) leaves home first, and
         // asks to see it: a maximized dock gives it back.
         self.dock_maximized = false;
+        self.home.alerts = None;
         self.home.open = false;
         self.home.opened_over = None;
     }
@@ -449,7 +478,11 @@ impl Workspace {
         {
             self.refresh_home(cx);
         }
-        if self.home_shown(cx) && self.home.recordings_dirty && !self.home.loading_recordings {
+        if self.home.alerts.is_none()
+            && self.home_shown(cx)
+            && self.home.recordings_dirty
+            && !self.home.loading_recordings
+        {
             self.refresh_home_recordings(cx);
         }
     }
@@ -458,6 +491,9 @@ impl Workspace {
     /// an empty main area.
     pub(in crate::ui) fn home_shown(&self, cx: &App) -> bool {
         let model = self.model.read(cx);
+        if self.home.alerts.is_some() {
+            return true;
+        }
         // With no context at all, the main area keeps saying where Flint looked.
         if self.recordings.is_some() || !model.loaded || model.clusters.is_empty() {
             return false;
@@ -853,7 +889,13 @@ impl Workspace {
 
     /// The problem list Home shows now.
     pub(in crate::ui) fn home_problems(&self, cx: &App) -> CrossClusterProblems {
-        self.home_view(cx).problems
+        let problems = self.home_view(cx).problems;
+        if self.home.alerts.is_some() {
+            // Alerts can refer to live rows below Home's fold.
+            problems.expandable(true)
+        } else {
+            problems
+        }
     }
 
     /// Shows `cards` on Home as if its feeds had read them, and reads none again, for tests.
@@ -937,6 +979,14 @@ impl Workspace {
         if !self.home_shown(cx) {
             return None;
         }
+        if let Some(filters) = &self.home.alerts {
+            return Some(crate::ui::alert_center::inbox::render(
+                filters,
+                self.sets.saved(),
+                &self.home_focus,
+                cx,
+            ));
+        }
         let actions: CardActions = Rc::new(|card, target| match target {
             CardTarget::Cluster => Some(Box::new(SelectCluster {
                 cluster: card.cluster.clone(),
@@ -982,7 +1032,7 @@ impl Workspace {
             .ghost()
             .w_full()
             .label("Home")
-            .selected(self.home_shown(cx))
+            .selected(self.home_shown(cx) && self.home.alerts.is_none())
             .tooltip("Every cluster at a glance. The active cluster stays connected.")
             .on_click(registry::on_click(OpenHome))
     }
@@ -999,6 +1049,25 @@ impl Workspace {
             .border_b_1()
             .border_color(theme.sidebar_border)
             .child(self.open_home_button(cx))
+            .when_some(
+                cx.try_global::<crate::ui::alert_center::Alerts>(),
+                |entry, alerts| {
+                    let count = alerts.0.read(cx).view_count();
+                    entry.child(
+                        Button::new("open-alerts")
+                            .xsmall()
+                            .ghost()
+                            .w_full()
+                            .label(if count == 0 {
+                                "Alerts".to_owned()
+                            } else {
+                                format!("Alerts ({count})")
+                            })
+                            .selected(self.home.alerts.is_some())
+                            .on_click(registry::on_click(crate::ui::alert_center::ShowAlerts)),
+                    )
+                },
+            )
             .test_support()
     }
 
@@ -1007,6 +1076,9 @@ impl Workspace {
         use super::super::view_state::{
             HomeCardState, HomeRowState, HomeSetState, Main, level_name,
         };
+        if self.home.alerts.is_some() {
+            return Main::Alerts;
+        }
         let view = self.home_view(cx);
         let (_, healthy) = home_table::partition_healthy(&view.watched);
         let folded_healthy = if home_table::should_fold_healthy(&view.filter, view.healthy_expanded)

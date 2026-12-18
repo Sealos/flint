@@ -38,6 +38,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use super::alert_center::inbox::{
+    ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory,
+};
 pub use super::alert_center::{
     AcknowledgeAlert, AcknowledgeAlerts, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert,
     SendTestNotification, SetClusterAlerts, ShowAlerts, SnoozeAlert, ToggleDesktopNotifications,
@@ -2690,6 +2693,19 @@ const SIDEBAR_PIN: &[Arg] = &[
     arg("pinned", "true or false", ArgKind::Bool),
 ];
 const FOLLOW_ID: &[Arg] = &[arg("id", "the followed rollout's line", ArgKind::Number)];
+const ALERT_FILTER: &[Arg] = &[
+    arg(
+        "field",
+        "alert filter",
+        ArgKind::Choice(&["Cluster", "Set", "Namespace", "Severity"]),
+    ),
+    Arg {
+        name: "value",
+        description: "selected value, or omit to show all",
+        required: false,
+        kind: ArgKind::Text,
+    },
+];
 const ALERT: &[Arg] = &[arg("tag", "the alert's tag", ArgKind::Text)];
 const ALERTS: &[Arg] = &[arg("tags", "the alerts' tags", ArgKind::List)];
 const SNOOZE_ALERT: &[Arg] = &[
@@ -3322,10 +3338,36 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Flint, S::App),
         Spec::unit::<ShowAlerts>(
             "Show Alerts",
-            "Open the alerts inbox with the first item selected.",
+            "Show alerts across watched clusters and filter incident history.",
         )
         .of(C::Flint, S::App)
         .keys(&["secondary-shift-a"], Some(WORKSPACE)),
+        Spec::with_args::<SetAlertFilter>(
+            "Set Alert Filter…",
+            "Set or remove one filter in Alerts.",
+            ALERT_FILTER,
+        )
+        .of(C::Flint, S::Workspace)
+        .hidden(),
+        Spec::unit::<ClearAlertFilters>(
+            "Clear Alert Filters",
+            "Remove all filters in Alerts.",
+        )
+        .of(C::Flint, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowAlertHistory>(
+            "Show Alert History…",
+            "Show incident history for an alert's cluster.",
+            ALERT,
+        )
+        .of(C::Flint, S::Workspace)
+        .hidden(),
+        Spec::unit::<CloseAlertHistory>(
+            "Close Alert History",
+            "Return to the filtered alerts list.",
+        )
+        .of(C::Flint, S::Workspace)
+        .hidden(),
         Spec::with_args::<AcknowledgeAlert>(
             "Acknowledge Alert…",
             "Mark one alert as acknowledged.",
@@ -5592,6 +5634,10 @@ pub mod tests {
             .map(|s| s.name)
             .collect();
         for name in [
+            "workspace::SetAlertFilter",
+            "workspace::ClearAlertFilters",
+            "workspace::ShowAlertHistory",
+            "workspace::CloseAlertHistory",
             "workspace::SetPaneWidth",
             "workspace::SetClusterPinned",
             "resource_list::SelectRow",
@@ -5679,6 +5725,21 @@ pub mod tests {
             assert_eq!(spec.key_context, Some(super::TEXT_FIELD));
             assert_ne!(spec.key_context, Some(super::TERMINAL));
         }
+    }
+
+    #[test]
+    fn alert_filter_accepts_each_registered_field_with_or_without_a_value() {
+        let filter = find("workspace::SetAlertFilter").unwrap();
+        let ArgKind::Choice(fields) = filter.args[0].kind else {
+            panic!("expected alert filter fields");
+        };
+        for field in fields {
+            filter
+                .build(json!({"field": field, "value": "demo"}))
+                .unwrap();
+            filter.build(json!({"field": field})).unwrap();
+        }
+        assert!(filter.build(json!({"field": "unknown"})).is_err());
     }
 
     #[test]

@@ -606,7 +606,7 @@ fn site_home() -> Result<()> {
     Ok(())
 }
 
-// The Alerts inbox, open, with new incidents on two clusters.
+// The sidebar Alerts view with new incidents on two clusters.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn site_alerts() -> Result<()> {
@@ -632,18 +632,15 @@ fn site_alerts() -> Result<()> {
         app.screenshots_dir().join("site-alerts-state.json"),
         serde_json::to_string_pretty(&state)?,
     )?;
-    // The menu closes when the appearance changes, so it opens again for each theme.
+    app.click("open-alerts")?;
+    app.wait_for("/main/view", Equals("alerts".into()))?;
     for (action, theme) in [
         ("flint::AppearanceLight", "light"),
         ("flint::AppearanceDark", "dark"),
     ] {
         app.dispatch(action, Value::Null)?;
         app.wait_for("/appearance", Equals(theme.into()))?;
-        app.click("alerts-menu")?;
-        app.wait_for("/menu/entries", Test::at_least(2))?;
         app.screenshot(&format!("site-alerts-{theme}"))?;
-        app.press_key("escape")?;
-        app.wait_for("/menu", Equals(Value::Null))?;
     }
     app.quit()?;
     Ok(())

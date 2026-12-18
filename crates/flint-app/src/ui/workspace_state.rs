@@ -282,7 +282,11 @@ impl Workspace {
             return Focus::Overview;
         }
         if self.home_shown(cx) && self.home_focus.contains_focused(window, cx) {
-            return Focus::Home;
+            return if self.home.alerts.is_some() {
+                Focus::Alerts
+            } else {
+                Focus::Home
+            };
         }
         if self.sign_in_focus.contains_focused(window, cx) {
             return Focus::SignInSwitch;

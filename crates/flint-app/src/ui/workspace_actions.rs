@@ -25,6 +25,9 @@ use super::super::registry::{
 use flint_core::compare::CompareTarget;
 use flint_core::keep_watching::SessionKeepWatching;
 
+use super::super::alert_center::inbox::{
+    ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory,
+};
 use super::super::compare::{self, CompareView};
 use super::super::confirm::{self, DialogText};
 use super::super::detail::{DetailView, Opening, refused};
@@ -144,6 +147,7 @@ impl Workspace {
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
         let bind = Self::bind_recording_actions(Self::bind_row_actions(bind));
         let bind = Self::bind_problem_menu_actions(bind);
+        let bind = Self::bind_alert_actions(bind);
         bind.bind::<ToggleCommandPalette>(|this, _, window, cx| {
             this.toggle_palette_in(Mode::Actions, window, cx)
         })
@@ -413,7 +417,12 @@ impl Workspace {
     /// The guards the registry checks before dispatching: when each action is enabled, and
     /// whether its arguments would do anything. The handlers use the same checks.
     pub(super) fn guards(this: WeakEntity<Self>) -> Guards<Self> {
+        let alerts_open = |ws: &Self, _: &App| ws.home.alerts.is_some();
         Self::recording_guards(Self::guard_row_actions(Guards::new(this)))
+            .when::<SetAlertFilter>(alerts_open)
+            .when::<ClearAlertFilters>(alerts_open)
+            .when::<ShowAlertHistory>(alerts_open)
+            .when::<CloseAlertHistory>(alerts_open)
             // macOS has these in its app menu; Linux desktops have nothing they would do.
             .when::<BackToList>(|ws, cx| ws.main_panes(cx) == MainPanes::DetailAlone)
             .when::<Hide>(|_, _| cfg!(target_os = "macos"))
