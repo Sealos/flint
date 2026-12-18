@@ -1,7 +1,23 @@
-use gpui_kit::TestAppContext;
+use gpui_kit::{TestAppContext, VisualTestContext};
 
-use super::{Choice, Icon, ProblemBadge, alert_center, state};
-use crate::ui::support_tests::open_workspace;
+use super::{Choice, Icon, ProblemBadge, alert_center, rebuild_sign_in_rows, state};
+use crate::ui::closing::Quits;
+use crate::ui::support_tests::{open_fake_shell_in, open_workspace};
+
+#[test]
+fn only_changed_sign_in_names_rebuild_the_menu_rows() {
+    let names = vec!["alpha".to_owned(), "beta".to_owned()];
+    let warning = ProblemBadge {
+        warning: 1,
+        ..Default::default()
+    };
+    let mut next = state(1, [warning].into_iter(), names.clone()).unwrap();
+    assert!(!rebuild_sign_in_rows(&names, &next));
+    next.sign_in.reverse();
+    assert!(rebuild_sign_in_rows(&names, &next));
+    next.sign_in.clear();
+    assert!(rebuild_sign_in_rows(&names, &next));
+}
 
 #[test]
 fn the_item_follows_kept_watches_and_the_worst_problem() {
@@ -33,6 +49,33 @@ fn the_item_follows_kept_watches_and_the_worst_problem() {
         assert_eq!(worst.count, "4+");
         assert_eq!(worst.summary, "Flint · Critical · at least 4 problems");
     }
+}
+
+#[gpui_kit::test]
+async fn quit_brings_the_shell_confirmation_forward(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let (_, _shell) = open_fake_shell_in(cx, &t, "web");
+    VisualTestContext::from_window(t.window, cx).deactivate_window();
+    assert_eq!(cx.update(|cx| cx.active_window()), None);
+
+    cx.update(|cx| Choice::Quit.perform(cx));
+    t.wait_for_element(cx, "quit-description").await;
+    assert_eq!(cx.update(|cx| cx.active_window()), Some(t.window));
+    assert_eq!(cx.update(|cx| cx.default_global::<Quits>().0), 0);
+}
+
+#[gpui_kit::test]
+async fn quit_without_a_window_does_not_open_one(cx: &mut TestAppContext) {
+    use crate::ui::background_tests::{close_all, installed};
+    use flint_core::keep_watching::KeepWatching;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_t, _) = installed(cx, dir.path(), &[("kind-alpha", KeepWatching::Watching)]).await;
+    close_all(cx);
+    cx.update(|cx| Choice::Quit.perform(cx));
+    assert!(cx.windows().is_empty());
+    assert_eq!(cx.update(|cx| cx.default_global::<Quits>().0), 1);
 }
 
 #[gpui_kit::test]

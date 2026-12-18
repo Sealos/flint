@@ -28,6 +28,11 @@ struct State {
     sign_in: Vec<String>,
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn rebuild_sign_in_rows(previous: &[String], next: &State) -> bool {
+    previous != next.sign_in
+}
+
 fn state(
     watching: usize,
     problems: impl Iterator<Item = ProblemBadge>,
@@ -100,7 +105,13 @@ impl Choice {
         match self {
             Self::Open => background::show_window(cx),
             Self::Alerts => alert_center::open_inbox(cx),
-            Self::Quit => cx.dispatch_action(&registry::Quit),
+            Self::Quit => {
+                // Bring any confirmation forward without opening a window just to quit.
+                if !cx.windows().is_empty() {
+                    background::show_window(cx);
+                }
+                cx.dispatch_action(&registry::Quit);
+            }
         }
     }
 }

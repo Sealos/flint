@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{NativeIcon, TrayIcon, TrayIconBuilder};
 
-use super::{ACTIONS, Choice, Icon, State};
+use super::{ACTIONS, Choice, Icon, State, rebuild_sign_in_rows};
 
 fn command(id: &str) -> Option<Choice> {
     ACTIONS
@@ -30,21 +30,38 @@ pub(super) fn start(send: async_channel::Sender<Choice>) -> impl FnMut(Option<St
     }
 }
 
-fn show(item: &mut Option<TrayIcon>, state: State) -> gpui_kit::Result<()> {
+// Replacing the menu cancels tracking while the dropdown is open.
+struct Item {
+    tray: TrayIcon,
+    menu: Menu,
+    summary: MenuItem,
+    sign_in: Vec<String>,
+}
+
+fn show(item: &mut Option<Item>, state: State) -> gpui_kit::Result<()> {
     let icon = match state.icon {
         Icon::Watching => NativeIcon::StatusAvailable,
         Icon::Warning => NativeIcon::StatusPartiallyAvailable,
         Icon::Critical => NativeIcon::StatusUnavailable,
     };
-    let menu = Menu::new();
-    menu.append(&MenuItem::new(&state.summary, false, None))?;
-    for name in state.sign_in {
-        menu.append(&MenuItem::new(
-            format!("Sign in needed: {name}"),
-            false,
-            None,
-        ))?;
+    if let Some(item) = item {
+        item.tray.set_native_icon(Some(icon))?;
+        item.tray.set_title(Some(&state.count));
+        item.tray.set_tooltip(Some(&state.summary))?;
+        item.summary.set_text(&state.summary);
+        if rebuild_sign_in_rows(&item.sign_in, &state) {
+            while item.sign_in.pop().is_some() {
+                item.menu.remove_at(1);
+            }
+            insert_sign_in_rows(&item.menu, &mut item.sign_in, state.sign_in)?;
+        }
+        return Ok(());
     }
+    let menu = Menu::new();
+    let summary = MenuItem::new(&state.summary, false, None);
+    menu.append(&summary)?;
+    let mut sign_in = Vec::new();
+    insert_sign_in_rows(&menu, &mut sign_in, state.sign_in)?;
     menu.append(&PredefinedMenuItem::separator())?;
     for (choice, label) in ACTIONS {
         if choice == Choice::Quit {
@@ -52,20 +69,30 @@ fn show(item: &mut Option<TrayIcon>, state: State) -> gpui_kit::Result<()> {
         }
         menu.append(&MenuItem::with_id(label, label, true, None))?;
     }
-    if let Some(item) = item {
-        item.set_native_icon(Some(icon))?;
-        item.set_title(Some(state.count));
-        item.set_tooltip(Some(state.summary))?;
-        item.set_menu(Some(Box::new(menu)));
-    } else {
-        *item = Some(
-            TrayIconBuilder::new()
-                .with_native_icon(icon)
-                .with_title(state.count)
-                .with_tooltip(state.summary)
-                .with_menu(Box::new(menu))
-                .build()?,
-        );
+    let tray = TrayIconBuilder::new()
+        .with_native_icon(icon)
+        .with_title(state.count)
+        .with_tooltip(state.summary)
+        .with_menu(Box::new(menu.clone()))
+        .build()?;
+    *item = Some(Item {
+        tray,
+        menu,
+        summary,
+        sign_in,
+    });
+    Ok(())
+}
+
+fn insert_sign_in_rows(
+    menu: &Menu,
+    rows: &mut Vec<String>,
+    names: Vec<String>,
+) -> gpui_kit::Result<()> {
+    for name in names {
+        let row = MenuItem::new(format!("Sign in needed: {name}"), false, None);
+        menu.insert(&row, 1 + rows.len())?;
+        rows.push(name);
     }
     Ok(())
 }
