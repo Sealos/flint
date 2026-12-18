@@ -1390,7 +1390,15 @@ pub(super) mod tests {
                             ));
                         }
                     }
-                    for (name, fg) in [("text", t.foreground), ("muted text", t.muted_foreground)] {
+                    // Status cells are colored text, so they must stay readable under the pointer too.
+                    for (name, fg) in [
+                        ("text", t.foreground),
+                        ("muted text", t.muted_foreground),
+                        ("success", t.success),
+                        ("warning", t.warning),
+                        ("danger", t.danger),
+                        ("info", t.info),
+                    ] {
                         let ratio = contrast(fg, style.hover_fill, base);
                         if ratio < BODY {
                             failures.push(format!(
