@@ -1148,6 +1148,13 @@ pub(super) fn render(
                     .test_support(),
             )
         });
+    let reveal: super::focus::AfterMove = if !view.watched.is_empty() {
+        let (problems, reveal) = view.problems.render_scrolling(scope, scroll, theme);
+        content = content.child(problems);
+        reveal
+    } else {
+        Rc::new(|_, _| {})
+    };
     if !view.sets.is_empty() {
         content = content.child(
             v_flex()
@@ -1156,7 +1163,7 @@ pub(super) fn render(
                 .child(reveals.block("home-sets", home_sets::render(&view.sets, theme), cx)),
         );
     }
-    let reveal: super::focus::AfterMove = if view.watched.is_empty() {
+    if view.watched.is_empty() {
         content = content.child(
             div()
                 .id("home-no-watched")
@@ -1168,7 +1175,6 @@ pub(super) fn render(
                 )
                 .test_support(),
         );
-        Rc::new(|_, _| {})
     } else {
         content = content.child(
             v_flex()
@@ -1210,10 +1216,7 @@ pub(super) fn render(
                         .test_support(),
                 ),
         );
-        let (problems, reveal) = view.problems.render_scrolling(scope, scroll, theme);
-        content = content.child(problems);
-        reveal
-    };
+    }
     if !view.fleet.is_empty() {
         content = content.child(render_fleet(&view.fleet, focus, &mut reveals, theme, cx));
     }
@@ -1947,6 +1950,151 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    // #1295: "Problems across clusters" sits directly below the coverage line and above cluster
+    // sets and the watched card grid, and Up/Down follow that order.
+    #[gpui_kit::test]
+    fn home_shows_problems_above_sets_and_cards_in_visual_and_keyboard_order(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::{
+            CardActions, CrossClusterProblems, HomeScroll, HomeSet, HomeView, OnSignIn,
+            RevealBlocks, cluster_card, registry,
+        };
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::*;
+        use std::rc::Rc;
+
+        struct TestHome {
+            cards: Vec<HomeCard>,
+            problems: CrossClusterProblems,
+            focus: FocusHandle,
+            scroll: ScrollHandle,
+            blocks: RevealBlocks,
+        }
+
+        impl Render for TestHome {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let watched = views(&self.cards);
+                let sets = vec![HomeSet {
+                    name: "west".to_owned(),
+                    line: self.cards[0].card.description(),
+                    worry: 0,
+                    tone: self.cards[0].card.tone(),
+                    problems: 1,
+                }];
+                let actions: CardActions = Rc::new(|cluster, target| match target {
+                    cluster_card::CardTarget::Cluster => Some(Box::new(registry::SelectCluster {
+                        cluster: cluster.into(),
+                    })),
+                    _ => None,
+                });
+                let sign_in: OnSignIn = Rc::new(|_, _| {});
+                super::render(
+                    &HomeView {
+                        coverage: FleetCoverage::of(&watched),
+                        watched,
+                        sets,
+                        unwatched: vec![],
+                        problems: self.problems.clone(),
+                        fleet: vec![],
+                        worst_first: false,
+                        error: None,
+                    },
+                    &actions,
+                    &sign_in,
+                    &self.focus,
+                    HomeScroll {
+                        scope: &self.focus,
+                        scroll: &self.scroll,
+                        blocks: &self.blocks,
+                        focused: false,
+                    },
+                    None,
+                    cx,
+                )
+            }
+        }
+
+        let cards = cards(&[spec(
+            "west",
+            KeepWatching::Watching,
+            CardState::Live,
+            Some(vec![problem(ProblemKind::CrashLoop, "web-0")]),
+        )]);
+        let (window, home) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            registry::init(cx);
+            let problems =
+                CrossClusterProblems::build([("west", Some(&cards[0].card))], Timestamp::now())
+                    .expandable(false)
+                    .with_focus(&CrossClusterProblems::default(), cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let focus = cx.focus_handle();
+                    window.focus(&focus, cx);
+                    TestHome {
+                        cards,
+                        problems,
+                        focus,
+                        scroll: ScrollHandle::new(),
+                        blocks: RevealBlocks::default(),
+                    }
+                })
+            })
+            .unwrap()
+        });
+        let problem_id =
+            home.read_with(cx, |home, _| home.problems.view_state().rows[0].id.clone());
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let bounds = |id: &str| {
+                window
+                    .try_find(SharedString::from(id.to_owned()))
+                    .unwrap_or_else(|| panic!("missing {id}"))
+                    .bounds()
+            };
+            let coverage = bounds("home-coverage");
+            let problems = bounds("cross-cluster-problems");
+            let set = bounds("home-set-west");
+            let card = bounds("home-card-west");
+            assert!(
+                coverage.top() < problems.top(),
+                "coverage ({coverage:?}) should be above problems ({problems:?})"
+            );
+            assert!(
+                problems.top() < set.top(),
+                "problems ({problems:?}) should be above sets ({set:?})"
+            );
+            assert!(
+                set.top() < card.top(),
+                "sets ({set:?}) should be above cards ({card:?})"
+            );
+
+            let expect_focused = |window: &Window, id: &str| {
+                assert_eq!(
+                    window
+                        .try_find(SharedString::from(id.to_owned()))
+                        .unwrap_or_else(|| panic!("missing {id}"))
+                        .focused(),
+                    Some(true),
+                    "expected {id} to be focused"
+                );
+            };
+            for expected in [problem_id.as_str(), "home-open-set-west", "home-order"] {
+                window.press("down", cx);
+                window.render_frame(cx);
+                expect_focused(window, expected);
+            }
+            for expected in ["home-open-set-west", problem_id.as_str()] {
+                window.press("up", cx);
+                window.render_frame(cx);
+                expect_focused(window, expected);
+            }
+        })
+        .unwrap();
     }
 
     #[test]
