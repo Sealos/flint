@@ -86,8 +86,10 @@ impl Render for TestDashboard {
         link_focus(v_flex().id("test-dashboard"), &self.focus)
             .track_focus(&self.focus)
             .on_action(
-                cx.listener(|this, action: &registry::ToggleProblemGroup, _, cx| {
-                    this.problems.toggle_group(&action.row);
+                cx.listener(|this, action: &registry::ToggleProblemGroup, window, cx| {
+                    if let Some(header) = this.problems.toggle_group(&action.row, window, cx) {
+                        window.focus(&header, cx);
+                    }
                     cx.notify();
                 }),
             )
@@ -695,7 +697,8 @@ fn expanding_a_problem_keeps_actions_on_each_member(cx: &mut TestAppContext) {
         }
     })
     .unwrap();
-    view.read_with(cx, |view, _| {
+    cx.update_window(window, |_, window, cx| {
+        let view = view.read(cx);
         assert_eq!(view.menus, [first, second.clone()]);
         assert_eq!(view.opened.len(), 1);
         assert_eq!(view.opened[0].cluster.as_deref(), Some("b"));
@@ -706,10 +709,41 @@ fn expanding_a_problem_keeps_actions_on_each_member(cx: &mut TestAppContext) {
         assert_eq!(target.read.unwrap().server, "https://b");
         assert_eq!(target.alert.cluster.as_ref(), "b");
         assert!(refreshed.contains(&target.open));
-        refreshed.toggle_group(&state.rows[0].id);
+        let _ = refreshed.toggle_group(&state.rows[0].id, window, cx);
         assert!(refreshed.row_target(&second).is_none());
         assert!(!refreshed.contains(&target.open));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn clicking_to_collapse_a_group_returns_member_focus_to_its_header(cx: &mut TestAppContext) {
+    let a = card("a", vec![short("a", "web", None, 120)], vec![]);
+    let b = card("b", vec![short("b", "web", None, 100)], vec![]);
+    let problems = cx.update(|cx| {
+        CrossClusterProblems::build([("a", Some(&a)), ("b", Some(&b))], at(180))
+            .with_focus(&CrossClusterProblems::default(), cx)
     });
+    let header = problems.entries[0].header().unwrap();
+    let id = gpui_kit::SharedString::from(header.id.clone());
+    let handle = header.handle.clone().unwrap();
+    let member = problems.handle_for_test(header.members[0]);
+    let member_id = problems.row_id(header.members[0]);
+    let (window, view) = open(cx, problems);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for key in ["down", "enter", "down"] {
+            window.press(key, cx);
+            window.render_frame(cx);
+        }
+        assert!(member.is_focused(window));
+        window.click(id, cx);
+        window.render_frame(cx);
+        assert!(window.try_find(member_id).is_none());
+        assert!(handle.is_focused(window));
+        assert!(view.read(cx).focus.contains_focused(window, cx));
+    })
+    .unwrap();
 }
 
 // covers UP-103: each cluster of a group carries the workload's uid where one of its rows says

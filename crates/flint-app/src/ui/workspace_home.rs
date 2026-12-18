@@ -394,15 +394,26 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn toggle_problem_group(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.home_shown(cx) {
-            self.home.problems.toggle_group(id);
+    pub(super) fn toggle_problem_group(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let header = if self.home_shown(cx) {
             cx.notify();
-        } else if let Some(view) = self.set_dashboard() {
+            self.home.problems.toggle_group(id, window, cx)
+        } else {
+            let Some(view) = self.set_dashboard() else {
+                return;
+            };
             view.update(cx, |view, cx| {
-                view.model.problems.toggle_group(id);
                 cx.notify();
-            });
+                view.model.problems.toggle_group(id, window, cx)
+            })
+        };
+        if let Some(header) = header {
+            window.focus(&header, cx);
         }
     }
 

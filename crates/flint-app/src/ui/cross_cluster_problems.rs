@@ -780,15 +780,29 @@ impl CrossClusterProblems {
             .map(|&i| &self.rows[i])
     }
 
-    pub(in crate::ui) fn toggle_group(&mut self, id: &str) {
-        if let Some(header) = self
+    /// Returns the header to focus if collapsing the group hides the focused row.
+    pub(in crate::ui) fn toggle_group(
+        &mut self,
+        id: &str,
+        window: &Window,
+        cx: &App,
+    ) -> Option<FocusHandle> {
+        let header = self
             .entries
             .iter_mut()
             .filter_map(Entry::header_mut)
-            .find(|h| h.id == id)
+            .find(|h| h.id == id)?;
+        header.expanded = !header.expanded;
+        if !header.expanded
+            && header
+                .members
+                .iter()
+                .filter_map(|&i| self.rows[i].handle.as_ref())
+                .any(|handle| handle.contains_focused(window, cx))
         {
-            header.expanded = !header.expanded;
+            return header.handle.clone();
         }
+        None
     }
 
     /// Gives each row the focus handle of the same problem in `previous`, or a new one, so a row
