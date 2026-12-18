@@ -25,14 +25,14 @@ const CLUSTERS: [(&str, KeepWatching, Option<&str>); 5] = [
     ("auth", KeepWatching::SignInNeeded, None),
 ];
 
-const CRITICAL: (&str, usize) = ("home-health", 0);
-const WARNINGS: (&str, usize) = ("home-health", 1);
-const NOT_CHECKED: (&str, usize) = ("home-health", 2);
-const WATCHED: (&str, usize) = ("home-coverage", 0);
-const CHECKED: (&str, usize) = ("home-coverage", 1);
-const PARTIAL: (&str, usize) = ("home-coverage", 2);
-const STARTING: (&str, usize) = ("home-coverage", 3);
-const SIGN_IN: (&str, usize) = ("home-coverage", 4);
+const CRITICAL: &str = "home-health-critical";
+const WARNINGS: &str = "home-health-warning";
+const NOT_CHECKED: &str = "home-health-not-checked";
+const WATCHED: &str = "home-coverage-all";
+const CHECKED: &str = "home-coverage-checked";
+const PARTIAL: &str = "home-coverage-partial";
+const STARTING: &str = "home-coverage-starting";
+const SIGN_IN: &str = "home-coverage-sign-in";
 const NEWEST: &str = "kubernetes-versions-1.37";
 const OLDER: &str = "kubernetes-versions-1.35";
 const UNREAD: &str = "kubernetes-versions-unread";
@@ -303,6 +303,12 @@ async fn watched_clears_the_filter_and_shows_every_cluster(cx: &mut TestAppConte
         assert!(t.find(cx, "home-filter-clear").is_none());
         // Focus goes to the first cluster, so the click shows also when nothing was hidden.
         assert!(focused(cx, &t, "home-open-auth"));
+        // A filter that shows the healthy clusters anyway offers no fold that would do nothing.
+        assert!(t.find(cx, "home-healthy-fold").is_some());
+        click(cx, &t, CHECKED);
+        assert_eq!(drawn(cx, &t), ["new", "old"]);
+        assert!(t.find(cx, "home-healthy-fold").is_none());
+        click(cx, &t, CHECKED);
     }
     untouched(cx, &t);
 }
@@ -397,6 +403,37 @@ async fn the_links_work_from_the_keyboard(cx: &mut TestAppContext) {
         assert_eq!(drawn(cx, &t), ["auth", "part", "start"], "{key} again");
     }
     untouched(cx, &t);
+}
+
+// Counts come and go as clusters are read: focus stays with the count it was on.
+#[gpui_kit::test]
+async fn focus_stays_with_its_count_when_another_goes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_home(cx, dir.path(), 1).await;
+    let home = t.workspace.read_with(cx, |ws, _| ws.home_focus.clone());
+    cx.update_window(t.window, |_, window, cx| window.focus(&home, cx))
+        .unwrap();
+    for _ in 0..20 {
+        t.press(cx, "down");
+        if focused(cx, &t, SIGN_IN) {
+            break;
+        }
+    }
+    assert!(focused(cx, &t, SIGN_IN));
+    // The starting cluster is no longer watched, and its count before this one goes.
+    t.model.update(cx, |model, cx| {
+        model.set_keep_watching_for_test(
+            CLUSTERS
+                .into_iter()
+                .filter(|(name, ..)| *name != "start")
+                .map(|(name, status, _)| (name.to_owned(), keep_watching(status)))
+                .collect(),
+        );
+        cx.notify();
+    });
+    settle(cx, &t);
+    assert!(t.find(cx, STARTING).is_none());
+    assert!(focused(cx, &t, SIGN_IN));
 }
 
 // In a window too short for all of Home, a filter's result is brought into view.

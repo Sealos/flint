@@ -1188,12 +1188,12 @@ async fn home_sign_in_count_shows_the_first_matching_row(cx: &mut TestAppContext
     VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(900.), px(300.)));
     assert!(t.find(cx, "home-card-kind-alpha").is_none());
     assert_eq!(
-        t.label(cx, ("home-coverage", 2usize)).as_deref(),
+        t.label(cx, "home-coverage-sign-in").as_deref(),
         Some("1 needs sign-in")
     );
     let view = t.find(cx, "home").unwrap().bounds();
     let before = t.find(cx, "home-attention-kind-alpha").unwrap().bounds();
-    t.click(cx, ("home-coverage", 2usize));
+    t.click(cx, "home-coverage-sign-in");
     render(cx, &t);
     let after = t.find(cx, "home-attention-kind-alpha").unwrap().bounds();
     // Scrolled into view, if it was below it.
@@ -1401,7 +1401,7 @@ async fn closing_a_dialog_over_home_returns_focus_to_home(cx: &mut TestAppContex
         t.press(cx, "down");
         render(cx, &t);
         assert_eq!(
-            t.find(cx, ("home-health", 2usize)).unwrap().focused(),
+            t.find(cx, "home-health-not-checked").unwrap().focused(),
             Some(true),
             "Down moves into Home's controls after the dialog closes"
         );

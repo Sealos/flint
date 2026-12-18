@@ -28,6 +28,18 @@ enum Target {
     Clusters(CoverageFilter),
 }
 
+impl Target {
+    /// Names its link by what it counts and not its place, so focus stays with the same count
+    /// as others come and go.
+    fn link_id(self, line: &str) -> SharedString {
+        let what = match self {
+            Self::Problems(severity) => severity_word(severity),
+            Self::Clusters(filter) => filter.id(),
+        };
+        format!("{line}-{what}").into()
+    }
+}
+
 /// One count of a summary line. A count of 0 has no target: it is plain text.
 pub(super) struct Segment {
     count: usize,
@@ -178,14 +190,13 @@ pub(super) fn render_counts(
             target,
             severity,
         } = segment;
-        let key = (id, index);
         let button = match target {
             None => {
                 el = el.child(text);
                 continue;
             }
-            Some(Target::Problems(severity)) => link(
-                key,
+            Some(target @ Target::Problems(severity)) => link(
+                target.link_id(id),
                 text,
                 format!("Go to the first {} problem.", severity_word(severity)),
                 None,
@@ -193,8 +204,8 @@ pub(super) fn render_counts(
                     severity: severity_word(severity).to_owned(),
                 },
             ),
-            Some(Target::Clusters(CoverageFilter::All)) => link(
-                key,
+            Some(target @ Target::Clusters(CoverageFilter::All)) => link(
+                target.link_id(id),
                 text,
                 "Show every watched cluster.".to_owned(),
                 None,
@@ -202,10 +213,10 @@ pub(super) fn render_counts(
                     coverage: CoverageFilter::All.id().to_owned(),
                 },
             ),
-            Some(Target::Clusters(wanted)) => {
+            Some(target @ Target::Clusters(wanted)) => {
                 let active = *filter == HomeFilter::by_coverage(wanted);
                 link(
-                    key,
+                    target.link_id(id),
                     text,
                     filter_tip(count, active),
                     Some(active),

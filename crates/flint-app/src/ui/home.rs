@@ -791,8 +791,14 @@ impl HomeView<'_> {
             self.layout == HomeLayout::Compact,
             self.sort,
             home_table::should_fold_healthy(&self.filter, self.healthy_expanded),
-            self.healthy_expanded,
+            self.offers_fold(),
         )
+    }
+
+    /// Whether the healthy clusters are expanded and could fold: a filter that shows them all
+    /// anyway offers no fold.
+    fn offers_fold(&self) -> bool {
+        self.healthy_expanded && home_table::should_fold_healthy(&self.filter, false)
     }
 
     /// The watched clusters drawn, in the order drawn: not one filtered out or folded.
@@ -1807,7 +1813,7 @@ pub(super) fn render(
                 &attention_rows,
                 &healthy_rows,
                 fold_healthy,
-                view.healthy_expanded,
+                view.offers_fold(),
                 view.sort,
                 on_sign_in,
                 &mut card_handles,
@@ -1839,7 +1845,7 @@ pub(super) fn render(
                 watched_section = watched_section
                     .child(card_grid().id("home-cards").children(cards).test_support());
             }
-            if !order.healthy.is_empty() && (fold_healthy || view.healthy_expanded) {
+            if !order.healthy.is_empty() && (fold_healthy || view.offers_fold()) {
                 watched_section = watched_section.child(reveals.block(
                     "healthy-fold",
                     home_table::render_healthy_fold(order.healthy.len(), !fold_healthy, theme),
@@ -2973,9 +2979,9 @@ mod tests {
             };
             // The summary's links first: critical, watched and fully checked.
             for link in [
-                ("home-health", 0usize),
-                ("home-coverage", 0),
-                ("home-coverage", 1),
+                "home-health-critical",
+                "home-coverage-all",
+                "home-coverage-checked",
             ] {
                 window.press("down", cx);
                 window.render_frame(cx);
