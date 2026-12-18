@@ -143,7 +143,8 @@ async fn the_item_tracks_changes_even_after_the_last_window_closes(cx: &mut Test
     cx.update(|cx| super::observe(&t.model, move |item| recorded.borrow_mut().push(item), cx));
     close_all(cx);
     assert_eq!(changes.borrow().len(), 1);
-    assert_eq!(changes.borrow()[0].as_ref().unwrap().icon, Icon::Watching);
+    // No feed reads it in this test, so it is kept watching but not checked.
+    assert_eq!(changes.borrow()[0].as_ref().unwrap().icon, Icon::NotChecked);
 
     t.model.update(cx, |model, cx| {
         model.set_keep_watching_for_test(views(&[
