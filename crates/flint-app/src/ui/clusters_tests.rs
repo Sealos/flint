@@ -748,6 +748,65 @@ async fn a_background_watch_agrees_with_its_badge_in_both_sidebar_widths(cx: &mu
     assert!(t.find(cx, "cluster-filter").is_none());
 }
 
+// The owner saw rows jump as a cluster connected: a connecting row had no chip under its name
+// while watching ones did. Every state keeps the chip's slot, filled or empty.
+#[gpui_kit::test]
+async fn a_sidebar_row_keeps_its_height_as_its_cluster_connects(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let set = |cx: &mut TestAppContext, state: ConnectionState, kept: bool| {
+        t.model.update(cx, |m, cx| {
+            // The selected cluster, so its own connection is what the row shows.
+            m.active = Some("kind-beta".into());
+            let beta = m
+                .clusters
+                .iter_mut()
+                .find(|c| c.info.name == "kind-beta")
+                .unwrap();
+            beta.state = state;
+            let kept = kept.then(|| {
+                (
+                    "kind-beta".into(),
+                    keep_view(flint_core::keep_watching::KeepWatching::Watching, None),
+                )
+            });
+            m.set_keep_watching_for_test(kept.into_iter().collect());
+            cx.notify();
+        });
+    };
+    let height = |cx: &mut TestAppContext| {
+        t.find(cx, "cluster-kind-beta")
+            .expect("the row is drawn")
+            .bounds()
+            .size
+            .height
+    };
+
+    set(cx, ConnectionState::Disconnected, false);
+    let disconnected = height(cx);
+    assert!(
+        t.label(cx, "cluster-state-kind-beta").is_none(),
+        "an empty slot"
+    );
+
+    set(cx, ConnectionState::Connecting, false);
+    assert_eq!(
+        t.label(cx, "cluster-state-kind-beta").as_deref(),
+        Some("connecting…")
+    );
+    assert_eq!(height(cx), disconnected, "connecting");
+
+    set(cx, connected(), true);
+    assert_eq!(
+        t.label(cx, "cluster-watching-kind-beta").as_deref(),
+        Some("watching")
+    );
+    assert_eq!(height(cx), disconnected, "connected and watching");
+
+    set(cx, connected(), false);
+    assert_eq!(height(cx), disconnected, "connected, not kept watching");
+}
+
 #[gpui_kit::test]
 async fn sidebar_search_ranks_both_names_and_moves_over_visible_rows(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

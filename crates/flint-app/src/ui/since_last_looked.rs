@@ -5,6 +5,12 @@
 //! Read-only display: each entry links to its alert ([`OpenAlert`]), to its recording when one
 //! exists ([`OpenRecording`]), and acknowledges through the existing inbox acknowledge
 //! ([`AcknowledgeAlert`] / [`AcknowledgeAlerts`]). Hidden when there is nothing new.
+//!
+//! Each cluster is one line of counts ("homelab 19 new, 1 resolved") until it is expanded
+//! ([`ToggleSinceLastLookedCluster`]), so a busy night never pushes Home's problem list below the
+//! fold; an expanded cluster shows its newest few incidents, and at most a few clusters are
+//! listed. "Earlier run" is said once in the header when every incident is from an earlier run,
+//! and on a row only when it differs from the others.
 
 use flint_core::alerts::{AlertEvent, AlertSubject};
 use flint_core::problems::ProblemSeverity;
@@ -12,20 +18,26 @@ use flint_core::recordings::{RecordingId, RecordingSummary, RecordingTarget};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{Icon, IconName, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 
 use super::alert_center::{AcknowledgeAlert, AcknowledgeAlerts, OpenAlert, RecentAlert};
-use super::registry::{self, OpenRecording};
+use super::registry::{self, OpenRecording, ToggleSinceLastLookedCluster};
 use crate::notifications::clean;
 
 /// Label for fleet-wide summaries, matching the alert inbox.
 const FLEET_LABEL: &str = "Several clusters";
 
-/// Most incident rows drawn per cluster before "+ N more in Alerts".
+/// Most incident rows drawn per expanded cluster before "+ N more in Alerts".
 const MAX_PER_CLUSTER_SHOWN: usize = 5;
+
+/// Most cluster lines drawn before "+ N more clusters in Alerts".
+const MAX_CLUSTERS_SHOWN: usize = 6;
+
+/// The key of the fleet-wide group, for [`ToggleSinceLastLookedCluster`].
+pub(super) const FLEET_KEY: &str = "*";
 
 /// How long after an incident a matching recording may have started (an automatic recording can
 /// begin on the next telemetry pass).
@@ -90,7 +102,7 @@ pub(super) struct StripIncident {
     /// Short summary text of the incident.
     pub text: String,
     pub kind: IncidentKind,
-    /// Formatted timestamp (marked when loaded from an earlier run).
+    /// Formatted timestamp.
     pub when: String,
     pub earlier_run: bool,
     /// Matching recording in the local store, when one exists.
@@ -100,8 +112,13 @@ pub(super) struct StripIncident {
 /// One cluster's incidents since last looked, newest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ClusterIncidents {
+    /// The cluster's context name, or [`FLEET_KEY`] for fleet summaries: what
+    /// [`ToggleSinceLastLookedCluster`] names.
+    pub key: String,
     /// Display name of the cluster (or `"Several clusters"` for fleet summaries).
     pub cluster: String,
+    /// Its incident rows are shown, not only its counts.
+    pub expanded: bool,
     pub new_count: usize,
     pub resolved_count: usize,
     pub incidents: Vec<StripIncident>,
@@ -125,6 +142,8 @@ pub(super) struct SinceLastLooked {
     pub clusters: Vec<ClusterIncidents>,
     pub total_new: usize,
     pub total_resolved: usize,
+    /// Every incident is from an earlier run of the app: the header says so once, and no row.
+    pub all_earlier_run: bool,
 }
 
 impl SinceLastLooked {
@@ -133,6 +152,24 @@ impl SinceLastLooked {
         match &self.since_label {
             Some(since) => format!("Since you last looked ({since}): {counts}"),
             None => format!("Since you last looked: {counts}"),
+        }
+    }
+
+    /// Expands the clusters whose keys `expanded` holds, folding the others.
+    pub(super) fn expand(mut self, expanded: impl Fn(&str) -> bool) -> Self {
+        for cluster in &mut self.clusters {
+            cluster.expanded = expanded(&cluster.key);
+        }
+        self
+    }
+
+    /// What a row says about when: its time, after "Earlier run" only when not every row is
+    /// from an earlier run (the header says that once).
+    pub(super) fn when(&self, incident: &StripIncident) -> String {
+        if incident.earlier_run && !self.all_earlier_run {
+            format!("Earlier run · {}", incident.when)
+        } else {
+            incident.when.clone()
         }
     }
 
@@ -184,7 +221,7 @@ pub(super) fn build<'a>(
             tag: alert.notification.tag.clone(),
             text: incident_text(alert),
             kind,
-            when: format_when(alert.at, alert.earlier_run, now, zone),
+            when: format_time(alert.at, now, zone),
             earlier_run: alert.earlier_run,
             recording: matching_recording(alert, recordings),
         };
@@ -199,9 +236,11 @@ pub(super) fn build<'a>(
                 None => FLEET_LABEL.to_owned(),
             };
             groups.push((
-                key,
+                key.clone(),
                 ClusterIncidents {
+                    key: key.unwrap_or_else(|| FLEET_KEY.to_owned()),
                     cluster,
+                    expanded: false,
                     new_count,
                     resolved_count,
                     incidents: vec![incident],
@@ -215,6 +254,10 @@ pub(super) fn build<'a>(
     }
 
     let mut clusters: Vec<ClusterIncidents> = groups.into_iter().map(|(_, g)| g).collect();
+    let all_earlier_run = clusters
+        .iter()
+        .flat_map(|c| &c.incidents)
+        .all(|i| i.earlier_run);
     // Stable: clusters of the same urgency keep the order of their newest incident.
     clusters.sort_by_key(ClusterIncidents::urgency);
 
@@ -224,6 +267,7 @@ pub(super) fn build<'a>(
         clusters,
         total_new,
         total_resolved,
+        all_earlier_run,
     })
 }
 
@@ -314,28 +358,18 @@ fn format_time(at: Timestamp, now: Timestamp, zone: &jiff::tz::TimeZone) -> Stri
     at.strftime(format).to_string()
 }
 
-fn format_when(
-    at: Timestamp,
-    earlier_run: bool,
-    now: Timestamp,
-    zone: &jiff::tz::TimeZone,
-) -> String {
-    let time = format_time(at, now, zone);
-    if earlier_run {
-        format!("Earlier run · {time}")
-    } else {
-        time
-    }
-}
-
 /// Draws the "Since you last looked" strip. Fits above both Cards and Compact table layouts.
 pub(super) fn render(summary: &SinceLastLooked, theme: &Theme) -> impl IntoElement {
     let heading = summary.heading();
     let counts = format_counts(summary.total_new, summary.total_resolved);
-    let header_title = match &summary.since_label {
+    let mut header_title = match &summary.since_label {
         Some(since) => format!("SINCE YOU LAST LOOKED · since {since}"),
         None => "SINCE YOU LAST LOOKED".to_owned(),
     };
+    if summary.all_earlier_run {
+        header_title.push_str(" · earlier run");
+    }
+    let more_clusters = summary.clusters.len().saturating_sub(MAX_CLUSTERS_SHOWN);
 
     v_flex()
         .id("home-since-last-looked")
@@ -388,49 +422,95 @@ pub(super) fn render(summary: &SinceLastLooked, theme: &Theme) -> impl IntoEleme
                         })),
                 ),
         )
-        .children(
-            summary
-                .clusters
-                .iter()
-                .map(|cluster| render_cluster(cluster, theme)),
+        .child(
+            v_flex().gap_1().children(
+                summary
+                    .clusters
+                    .iter()
+                    .take(MAX_CLUSTERS_SHOWN)
+                    .map(|cluster| render_cluster(summary, cluster, theme)),
+            ),
         )
+        .when(more_clusters > 0, |el| {
+            el.child(
+                div()
+                    .id("home-since-more-clusters")
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("+{more_clusters} more clusters in Alerts"))
+                    .test_support(),
+            )
+        })
         .test_support()
 }
 
-fn render_cluster(cluster: &ClusterIncidents, theme: &Theme) -> impl IntoElement {
+/// A cluster's line of counts, a press on which shows or hides its incident rows, and those rows
+/// when it is expanded.
+fn render_cluster(
+    summary: &SinceLastLooked,
+    cluster: &ClusterIncidents,
+    theme: &Theme,
+) -> impl IntoElement {
     let counts = format_counts(cluster.new_count, cluster.resolved_count);
     let extra = cluster
         .incidents
         .len()
         .saturating_sub(MAX_PER_CLUSTER_SHOWN);
+    let key = &cluster.key;
+    let (verb, icon) = if cluster.expanded {
+        ("Hide", IconName::ChevronDown)
+    } else {
+        ("Show", IconName::ChevronRight)
+    };
+    let label = format!("{} {counts}", cluster.cluster);
     v_flex()
         .gap_1()
         .child(
             h_flex()
+                .id(SharedString::from(format!("home-since-cluster-{key}")))
+                .aria_label(label)
+                .w_full()
                 .items_center()
                 .gap_2()
+                // A button, so the keyboard reaches it: Tab stops on it and Enter or Space
+                // shows or hides the cluster's incidents.
                 .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(cluster.cluster.clone()),
+                    Button::new(SharedString::from(format!("home-since-toggle-{key}")))
+                        .xsmall()
+                        .ghost()
+                        .icon(Icon::new(icon))
+                        .label(cluster.cluster.clone())
+                        .tab_stop(true)
+                        .accessibility_label(format!(
+                            "{verb} incidents of {}: {counts}",
+                            cluster.cluster
+                        ))
+                        .tooltip(format!("{verb} this cluster's incidents."))
+                        .on_click(registry::on_click(ToggleSinceLastLookedCluster {
+                            cluster: key.clone(),
+                        })),
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(counts),
-                ),
+                        .child(counts.clone()),
+                )
+                .test_support(),
         )
-        .children(
-            cluster
-                .incidents
-                .iter()
-                .take(MAX_PER_CLUSTER_SHOWN)
-                .map(|incident| render_incident(incident, theme)),
-        )
-        .when(extra > 0, |el| {
+        .when(cluster.expanded, |el| {
+            el.children(
+                cluster
+                    .incidents
+                    .iter()
+                    .take(MAX_PER_CLUSTER_SHOWN)
+                    .map(|incident| render_incident(summary, incident, theme)),
+            )
+        })
+        .when(cluster.expanded && extra > 0, |el| {
             el.child(
                 div()
                     .pl_3()
@@ -441,7 +521,11 @@ fn render_cluster(cluster: &ClusterIncidents, theme: &Theme) -> impl IntoElement
         })
 }
 
-fn render_incident(incident: &StripIncident, theme: &Theme) -> impl IntoElement {
+fn render_incident(
+    summary: &SinceLastLooked,
+    incident: &StripIncident,
+    theme: &Theme,
+) -> impl IntoElement {
     let dot_color = match incident.kind {
         IncidentKind::Critical => theme.danger,
         IncidentKind::Warning => theme.warning,
@@ -449,7 +533,8 @@ fn render_incident(incident: &StripIncident, theme: &Theme) -> impl IntoElement 
     };
     let tag = &incident.tag;
     let tip = incident.text.clone();
-    let label = format!("{} ({})", incident.text, incident.when);
+    let when = summary.when(incident);
+    let label = format!("{} ({when})", incident.text);
 
     h_flex()
         .id(SharedString::from(format!("home-since-row-{tag}")))
@@ -485,7 +570,7 @@ fn render_incident(incident: &StripIncident, theme: &Theme) -> impl IntoElement 
                         .flex_none()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(incident.when.clone()),
+                        .child(when),
                 ),
         )
         .child(
@@ -800,6 +885,46 @@ mod tests {
             IncidentKind::Resolved
         );
         assert_eq!(summary.clusters[2].incidents[0].recording, None);
+    }
+
+    // The owner's screenshot: rows of one earlier run each said "Earlier run ·"; it is said once.
+    #[test]
+    fn earlier_run_is_said_once_unless_rows_differ_and_clusters_start_folded() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+        let alert = |tag: &str, cluster: &str, at: &str, earlier: bool| {
+            recent(
+                tag,
+                cluster,
+                workload_alert(cluster, "web", "Deployment", tag, false),
+                at,
+                earlier,
+                false,
+            )
+        };
+        let old_a = alert("a", "homelab", "2026-12-18T09:00:00Z", true);
+        let old_b = alert("b", "homelab", "2026-12-18T09:05:00Z", true);
+        let all_old = build([&old_a, &old_b], None, &[], str::to_owned, now, &zone).unwrap();
+        assert!(all_old.all_earlier_run);
+        let row = &all_old.clusters[0].incidents[0];
+        assert_eq!(row.when, "09:00");
+        assert_eq!(all_old.when(row), "09:00");
+        assert_eq!(all_old.clusters[0].key, "homelab");
+        assert!(
+            !all_old.clusters[0].expanded,
+            "a cluster starts as one line"
+        );
+
+        let new = alert("c", "homelab", "2026-12-18T15:00:00Z", false);
+        let mixed = build([&new, &old_a], None, &[], str::to_owned, now, &zone).unwrap();
+        assert!(!mixed.all_earlier_run);
+        let incidents = &mixed.clusters[0].incidents;
+        assert_eq!(mixed.when(&incidents[0]), "15:00");
+        assert_eq!(mixed.when(&incidents[1]), "Earlier run · 09:00");
+
+        let expanded = mixed.expand(|key| key == "homelab");
+        assert!(expanded.clusters[0].expanded);
+        assert!(!expanded.expand(|_| false).clusters[0].expanded);
     }
 
     #[test]

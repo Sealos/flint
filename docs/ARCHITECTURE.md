@@ -945,6 +945,12 @@ generous rows, and the keyboard is a primary way to use the app.
 - **Themes:** two built-in themes, Flint Light and Flint Dark, defined as gpui-component theme data. They follow the
   macOS appearance and change with it live. An `appearance` setting (`system` | `light` | `dark`) overrides this.
   User theme files are not supported in v1, but because themes are data, they could be added later.
+- **Text size:** one base size, 15 px by default, set by the `text_size` setting and View > Bigger Text (Cmd-=),
+  Smaller Text (Cmd--) and Actual Size (Cmd-0), from 11 to 22 px (`ui/text_size.rs`). It is the theme's font size,
+  which gpui-component makes each window's rem size, so `text_xs`, `text_sm` and every rem length follow it; the shell
+  and log tabs' monospace size follows at the same ratio (12 px at 15). Lengths that hold text (row heights, list
+  column widths, a tag's text) are written as their size at 15 px and scaled (`text_size::at_base`,
+  `text_size::zoom`), never fixed pixels.
 - **Theme tokens only:** views take every color from theme tokens and never hard-code one. This applies from M0
   onward, so the M1.5 theme work does not mean restyling every view.
 - **Keys:** default keys use GPUI's `secondary-` modifier, which is Cmd on macOS and Ctrl on Linux, so the shortcuts
@@ -954,7 +960,7 @@ generous rows, and the keyboard is a primary way to use the app.
   Flint, Hide Flint (Cmd-H), Hide Others (Option-Cmd-H), Show All and Quit; Edit has Cut, Copy, Paste and Select All,
   which the focused text field handles (the list filter, the namespace field, the log search, the palette), and
   Copy and Paste also a shell tab; View has
-  Show Command Palette, Go to Resource, Go Back and Appearance; Window has Close Dock Tab and Close Window. The Edit actions are bound only in
+  Show Command Palette, Go to Resource, Go Back, Appearance, Bigger Text, Smaller Text and Actual Size; Window has Close Dock Tab and Close Window. The Edit actions are bound only in
   a text field's key context (`Input`), so a shell tab keeps Cmd-C and Cmd-V for itself (and Linux shells keep Ctrl-C,
   Ctrl-V, Ctrl-X and Ctrl-A, which are in `TERMINAL_PASSTHROUGH`). Hide has no key on Linux, where Ctrl-H is a
   shell's backspace.

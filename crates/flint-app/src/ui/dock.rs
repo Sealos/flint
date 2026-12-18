@@ -1304,7 +1304,7 @@ pub fn cluster_chip(
         .border_1()
         .border_color(theme.border)
         .whitespace_nowrap()
-        .text_size(px(10.))
+        .text_size(crate::ui::text_size::at_base(10.))
         .text_color(if repointed {
             theme.warning
         } else {

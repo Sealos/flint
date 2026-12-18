@@ -134,6 +134,7 @@ pub(super) fn open_kind_remembered(
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::ui::text_size::use_default_for_test(cx);
         crate::ui::registry::init(cx);
     });
     cx.update(|cx| {
@@ -2348,7 +2349,9 @@ fn the_keyboard_row_menu_anchors_inside_the_shown_table() {
     let shown = Bounds::new(point(px(200.), px(40.)), size(px(600.), px(300.)));
     // The rows are wider than the pane and scrolled 120 px to the left.
     let rows = Bounds::new(point(px(80.), px(64.)), size(px(1200.), px(276.)));
-    let at = |scrolled: f32, ix: usize| super::row_menu_anchor(shown, rows, px(scrolled), ix);
+    let at = |scrolled: f32, ix: usize| {
+        super::row_menu_anchor(shown, rows, px(scrolled), ix, px(super::ROW_HEIGHT))
+    };
     let p = at(0., 2);
     assert_eq!(
         p.x,

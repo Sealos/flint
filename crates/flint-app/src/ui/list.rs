@@ -14,6 +14,7 @@ use super::detail::DetailView;
 use super::list_namespaces::{self, NamespaceCell};
 use super::list_usage::{self, ListUsage, UsageSource, UsageSubject};
 use super::list_usage_bar;
+use crate::ui::text_size::{self, at_base};
 use flint_core::namespace_summary::NamespaceSummary;
 use flint_core::redact::{is_masked_column, is_secret_list};
 use flint_core::replicas::{Health, ReplicaFacts};
@@ -355,9 +356,11 @@ pub struct ResourceList {
     /// The columns drawn this frame and their widths, computed once in `render` for the header
     /// and every row.
     drawn: Vec<(usize, f32)>,
-    /// The pane width this frame was laid out for. The width is known only after layout, so
-    /// when it changed, the next frame draws again with the new one.
+    /// The pane width this frame was laid out for, at the default text size. The width is known
+    /// only after layout, so when it changed, the next frame draws again with the new one.
     laid_out_width: Option<f32>,
+    /// How much bigger than the default the text was last drawn ([`text_size::zoom`]).
+    zoom: f32,
     /// Whether the rows on screen were computed for exactly one namespace. A newly chosen scope
     /// does not count until its rows arrive: the old ones may still span several namespaces.
     rows_in_one_namespace: bool,
@@ -550,6 +553,7 @@ impl ResourceList {
             hscroll: ScrollHandle::new(),
             drawn: Vec::new(),
             laid_out_width: None,
+            zoom: 1.,
             rows_in_one_namespace: false,
             sort_drawn: false,
             installed_sorted: false,
@@ -654,6 +658,7 @@ impl ResourceList {
             rows.bounds(),
             rows.offset().y,
             ix,
+            px(ROW_HEIGHT * self.zoom),
         ))
     }
 
@@ -1707,7 +1712,7 @@ impl ResourceList {
             };
             let mut el = h_flex()
                 .id(SharedString::from(format!("row-{}", row.uid)))
-                .h(px(ROW_HEIGHT))
+                .h(at_base(ROW_HEIGHT))
                 .w_full()
                 .relative()
                 .when(is_selected, |el| {
@@ -1811,7 +1816,7 @@ impl ResourceList {
                     .items_center()
                     .px_2()
                     .min_w_0()
-                    .w(px(width))
+                    .w(at_base(width))
                     .flex_none()
                     .when(mono, |el| el.font_family(theme.mono_font_family.clone()))
                     .map(|el| match tone {
@@ -1891,7 +1896,7 @@ impl ResourceList {
 
     fn render_header(&self, theme: &Theme, _cx: &Context<Self>) -> impl IntoElement {
         let mut header = h_flex()
-            .h(px(COLUMN_HEADER_HEIGHT))
+            .h(at_base(COLUMN_HEADER_HEIGHT))
             .w_full()
             .flex_none()
             .bg(theme.table_head)
@@ -1925,7 +1930,7 @@ impl ResourceList {
                             .hover(|el| el.bg(theme.table_hover))
                             .on_click(registry::on_click(click))
                     })
-                    .w(px(width))
+                    .w(at_base(width))
                     .flex_none()
                     .map(|el| {
                         if list_usage::is_usage(column.role) {
@@ -2800,7 +2805,7 @@ fn value_slot(
         .flex()
         .flex_none()
         // Keep the value beside its bar and leave unused space between metric groups.
-        .w(px(chars as f32 * CHAR_WIDTH))
+        .w(at_base(chars as f32 * CHAR_WIDTH))
         .children(marker)
         .child(text)
         .into_any_element()
@@ -2824,7 +2829,7 @@ fn usage_bar_sized(
         .test_support()
         .relative()
         .flex_none()
-        .w(px(width))
+        .w(at_base(width))
         .h(px(6.))
         .rounded(theme.radius)
         .bg(theme.muted)
@@ -2913,19 +2918,21 @@ fn sign_in_chip(theme: &Theme) -> AnyElement {
 
 /// Where the menu of row `ix` opens from the keyboard. `shown` is the table as the pane shows
 /// it (its left edge stays put when the columns are scrolled sideways, while the `rows` inside
-/// it move with them) and `scrolled` how far the rows are scrolled up (negative).
+/// it move with them), `scrolled` how far the rows are scrolled up (negative) and `row_height`
+/// the height a row is drawn at.
 pub(super) fn row_menu_anchor(
     shown: Bounds<Pixels>,
     rows: Bounds<Pixels>,
     scrolled: Pixels,
     ix: usize,
+    row_height: Pixels,
 ) -> Point<Pixels> {
     let top = rows.top().max(shown.top());
     let bottom = rows.bottom().min(shown.bottom());
-    let row = (rows.top() + scrolled + px(ROW_HEIGHT * ix as f32))
+    let row = (rows.top() + scrolled + row_height * ix as f32)
         .max(top)
-        .min(bottom - px(ROW_HEIGHT));
-    point(shown.left() + px(32.), row + px(ROW_HEIGHT))
+        .min(bottom - row_height);
+    point(shown.left() + px(32.), row + row_height)
 }
 
 impl RowMenuHost for ResourceList {
@@ -3097,7 +3104,7 @@ fn list_scrollbars(
             div()
                 .absolute()
                 .inset_0()
-                .top(px(COLUMN_HEADER_HEIGHT))
+                .top(at_base(COLUMN_HEADER_HEIGHT))
                 // Leave the corner to the horizontal bar.
                 .bottom(px(SCROLLBAR_TRACK))
                 .child(
@@ -3120,8 +3127,10 @@ impl Render for ResourceList {
         // The pane width from the last layout sets the widths of Name and Namespace. While it keeps
         // changing (a pane drag, a window resize), draw again next frame with the new width,
         // until it settles.
+        // Column widths are laid out at the default text size and drawn scaled with the text.
+        self.zoom = text_size::zoom(window);
         let width = self.hscroll.bounds().size.width;
-        let available = (width > px(0.)).then(|| f32::from(width));
+        let available = (width > px(0.)).then(|| f32::from(width) / self.zoom);
         if available != self.laid_out_width {
             self.laid_out_width = available;
             // Weak: a closed list must not live on until the next frame.
@@ -3154,7 +3163,7 @@ impl Render for ResourceList {
                             v_flex()
                                 .h_full()
                                 .w_full()
-                                .min_w(px(total_width + SCROLLBAR_TRACK))
+                                .min_w(at_base(total_width + SCROLLBAR_TRACK))
                                 .child(self.render_header(theme, cx))
                                 .child(
                                     uniform_list(

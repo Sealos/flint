@@ -802,7 +802,7 @@ impl RecordingsView {
                 Some(match row {
                     ListRow::Cluster(name) => div()
                         .id(("recordings-cluster", ix))
-                        .h(px(ROW_HEIGHT))
+                        .h(crate::ui::text_size::at_base(ROW_HEIGHT))
                         .px_3()
                         .pt_2()
                         .text_xs()
@@ -818,7 +818,7 @@ impl RecordingsView {
                             .id(("recording-row", ix))
                             .role(gpui_kit::accesskit::Role::Button)
                             .aria_label(row_label(recording, &self.names, today, &zone))
-                            .h(px(ROW_HEIGHT))
+                            .h(crate::ui::text_size::at_base(ROW_HEIGHT))
                             .px_3()
                             .gap_2()
                             .text_sm()
@@ -902,7 +902,7 @@ impl RecordingsView {
                 Some(
                     h_flex()
                         .id(("recording-line", ix))
-                        .h(px(LINE_HEIGHT))
+                        .h(crate::ui::text_size::at_base(LINE_HEIGHT))
                         .px_2()
                         .gap_2()
                         .whitespace_nowrap()

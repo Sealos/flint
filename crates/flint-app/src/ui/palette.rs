@@ -1132,7 +1132,7 @@ impl CommandPalette {
                     h_flex()
                         .id(("palette-row", ix))
                         .aria_label(texts.label.clone())
-                        .h(px(ROW_HEIGHT))
+                        .h(crate::ui::text_size::at_base(ROW_HEIGHT))
                         .w_full()
                         .px_3()
                         .gap_2()
@@ -1529,12 +1529,26 @@ impl Focusable for CommandPalette {
     }
 }
 
+/// How much of the window's height, at the default text size, the palette's own parts take
+/// besides its rows: its distance from the top, the search field, a heading, the footer.
+const PALETTE_CHROME: f32 = 200.;
+
+/// How many palette rows fit a window `height` tall at the default text size: at least three.
+fn rows_that_fit(height: f32) -> usize {
+    (((height - PALETTE_CHROME) / ROW_HEIGHT).floor().max(3.)) as usize
+}
+
 impl Render for CommandPalette {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cx: &Context<Self> = cx;
         let theme = cx.theme();
         let rows = self.rows.len();
-        let list_height = rows.min(ROWS_SHOWN) as f32 * ROW_HEIGHT;
+        // Large text in a short window: fewer rows, so the last one shown is still on screen
+        // (the list scrolls the selection into view within them).
+        let window_rows = rows_that_fit(
+            f32::from(window.viewport_size().height) / crate::ui::text_size::zoom(window),
+        );
+        let list_height = rows.min(ROWS_SHOWN).min(window_rows) as f32 * ROW_HEIGHT;
         let heading = match &self.step {
             Step::Argument { .. } => Some(SharedString::from(self.heading())),
             Step::Actions | Step::Resources => None,
@@ -1603,7 +1617,7 @@ impl Render for CommandPalette {
                     div().border_t_1().border_color(theme.border).py_1().child(
                         uniform_list("palette-rows", rows, cx.processor(Self::render_rows))
                             .track_scroll(&self.scroll)
-                            .h(px(list_height)),
+                            .h(crate::ui::text_size::at_base(list_height)),
                     ),
                 )
             })

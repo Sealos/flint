@@ -271,6 +271,7 @@ pub(super) fn open_window_over(
     cx.update(|cx| {
         gpui_kit::init(cx);
         registry::init(cx);
+        crate::ui::text_size::use_default_for_test(cx);
         // The app menu's actions (Quit, Close Window), handled as in the app.
         super::install_menus(appearance, cx);
     });

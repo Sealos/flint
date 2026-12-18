@@ -34,6 +34,7 @@ fn open_dock(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Dock>) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_kit::init(cx);
+        crate::ui::text_size::use_default_for_test(cx);
         registry::init(cx);
     });
     let (window, dock) = cx.update(|cx| {
@@ -796,7 +797,8 @@ fn open_long_tab_list(
     active: usize,
 ) -> (AnyWindowHandle, Entity<Dock>, Vec<FakeExec>) {
     let (window, dock) = open_dock(cx);
-    cx.simulate_window_resize(window, size(px(700.), px(420.)));
+    // Shorter than the 17 rows at the app's 15 px text.
+    cx.simulate_window_resize(window, size(px(700.), px(380.)));
     let mut tabs = Vec::new();
     let mut fakes = Vec::new();
     for n in 1..=17 {

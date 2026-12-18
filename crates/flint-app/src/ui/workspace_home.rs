@@ -115,6 +115,8 @@ pub(in crate::ui) struct HomePage {
     held_row: Option<FocusHandle>,
     /// Cutoff for Home's "Since you last looked" strip (#1307), initialized from `state.toml`.
     pub(in crate::ui) since_last_looked: Option<Timestamp>,
+    /// The clusters of that strip whose incident rows are shown, by context name.
+    since_expanded: std::collections::BTreeSet<String>,
     /// Whether this window was active on the last activation check.
     pub(in crate::ui) window_active: bool,
     /// Recordings cached for linking incidents in the strip to their recordings.
@@ -289,6 +291,8 @@ impl Workspace {
         }
         let now = Timestamp::now();
         self.home.since_last_looked = Some(now);
+        // A new strip starts with every cluster folded again.
+        self.home.since_expanded.clear();
         let save = self.ui_state.set_last_looked_at(Some(now));
         self.persist(save, cx);
     }
@@ -331,6 +335,19 @@ impl Workspace {
             Timestamp::now(),
             &jiff::tz::TimeZone::system(),
         )
+        .map(|summary| summary.expand(|key| self.home.since_expanded.contains(key)))
+    }
+
+    /// Shows or hides one cluster's incident rows in the "Since you last looked" strip.
+    pub(super) fn toggle_since_last_looked_cluster(
+        &mut self,
+        cluster: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.home.since_expanded.remove(cluster) {
+            self.home.since_expanded.insert(cluster.to_owned());
+        }
+        cx.notify();
     }
 
     fn refresh_home_recordings(&mut self, cx: &mut Context<Self>) {

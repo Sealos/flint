@@ -233,6 +233,13 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Status colors stay readable.
 - Tests: ui (screenshots of both themes).
 
+### UP-165 Make the text bigger or smaller
+- **When** I choose View > Bigger Text (Cmd-=), Smaller Text (Cmd--) or Actual Size (Cmd-0), Ctrl on Linux.
+- **Then** the text in every window, shell and log tabs included, changes size by one pixel at once, between 11 and
+  22 px (15 by default), with list rows and columns growing with it, and the next start opens at the same size.
+- Tests: unit (steps and range, the setting written and read back), ui (the size reaching small text and rows, the
+  menu actions applied live and written to `settings.toml`, kept across an appearance change).
+
 ### UP-33 Use the app from the keyboard
 - **Then** I can move through clusters and lists with the arrow keys, open with Enter, and quit with Cmd-Q. Tab and
   Shift-Tab move focus between the panes: the cluster sidebar, its cluster filter, the navigation, the list, the detail pane and the

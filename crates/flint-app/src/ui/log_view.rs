@@ -64,6 +64,7 @@ use super::registry::{
     ToggleTimestamps, ToggleWrap,
 };
 use super::theme;
+use crate::ui::text_size::at_base;
 use save::{OffThread, SaveSlot, SaveSlots};
 
 /// The height of one unwrapped log line.
@@ -127,6 +128,8 @@ pub struct Note {
 
 pub struct LogView {
     request: LogRequest,
+    /// The text size the lines were last measured at: a change measures them again.
+    measured_rem: Pixels,
     /// How far back the session reads. Part of the tab, not of its request: changing it reopens
     /// the stream in place ([`LogView::set_range`]).
     range: LogRange,
@@ -386,6 +389,7 @@ impl LogView {
                 ..(*snapshot).clone()
             }),
             list,
+            measured_rem: window.rem_size(),
             timestamps: false,
             sources: true,
             grouped: false,
@@ -1428,12 +1432,12 @@ impl LogView {
             .px_2()
             .items_start()
             .text_color(color)
-            .line_height(px(LINE_HEIGHT))
+            .line_height(at_base(LINE_HEIGHT))
             .map(|el| {
                 if self.wrap {
-                    el.min_h(px(LINE_HEIGHT))
+                    el.min_h(at_base(LINE_HEIGHT))
                 } else {
-                    el.h(px(LINE_HEIGHT)).overflow_hidden()
+                    el.h(at_base(LINE_HEIGHT)).overflow_hidden()
                 }
             })
             .when(selected, |el| el.bg(theme.table_active))
@@ -1529,7 +1533,7 @@ impl LogView {
                 .child(
                     div()
                         .id(("log-day", id as usize))
-                        .h(px(LINE_HEIGHT))
+                        .h(at_base(LINE_HEIGHT))
                         .px_2()
                         .flex_none()
                         .border_t_1()
@@ -2578,6 +2582,10 @@ fn starts_before(lines: &flint_core::logs::LogLines, cutoff: u64) -> bool {
 impl Render for LogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drop_trimmed_rows(cx);
+        if self.measured_rem != window.rem_size() {
+            self.measured_rem = window.rem_size();
+            self.list.remeasure();
+        }
         let mut scan_budget = filter::UiScanBudget::default();
         self.catch_up_search(&mut scan_budget, cx);
         self.catch_up_filter(&mut scan_budget, cx);

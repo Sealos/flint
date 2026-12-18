@@ -2216,7 +2216,7 @@ fn key_value(
     let full = value.clone();
     h_flex()
         .id(id)
-        .h(px(22.))
+        .h(crate::ui::text_size::at_base(22.))
         .gap_2()
         .text_sm()
         .child(

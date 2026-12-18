@@ -119,6 +119,9 @@ mod terminal_keys;
 mod terminal_model;
 mod terminal_palette;
 mod terminal_view;
+mod text_size;
+#[cfg(test)]
+mod text_size_tests;
 mod theme;
 mod tooltip_text;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -145,9 +148,9 @@ use gpui_kit::*;
 use clusters::ClustersModel;
 use gpui_kit::component::input;
 use registry::{
-    About, AppearanceDark, AppearanceLight, AppearanceSystem, GoBack, GoForward, Hide, HideOthers,
-    MinimizeWindow, OpenHelp, OpenSettings, Quit, ShowAll, ToggleClusterSwitcher,
-    ToggleCommandPalette, ToggleResourceSwitcher, ZoomWindow,
+    About, ActualSize, AppearanceDark, AppearanceLight, AppearanceSystem, BiggerText, GoBack,
+    GoForward, Hide, HideOthers, MinimizeWindow, OpenHelp, OpenSettings, Quit, ShowAll,
+    SmallerText, ToggleClusterSwitcher, ToggleCommandPalette, ToggleResourceSwitcher, ZoomWindow,
 };
 use ui_state::UiState;
 use workspace::Workspace;
@@ -266,6 +269,7 @@ pub fn run(boot: Bootstrap) {
 
         let model = cx.new(|cx| ClustersModel::new(core, settings, startup_cluster, cx));
         handle_appearance_menu(&model, cx);
+        text_size::install(&model, cx);
         alert_center::install(&model, cx);
         alert_webhook::install(cx);
         // A window opened later (after the last one closed while clusters are kept watching)
@@ -515,6 +519,9 @@ fn view_menu(
         app_menus::item(alert_center::ShowAlerts, enabled),
         MenuItem::separator(),
         MenuItem::submenu(appearance_menu(appearance)),
+        MenuItem::action(registry::label::<BiggerText>(), BiggerText),
+        MenuItem::action(registry::label::<SmallerText>(), SmallerText),
+        MenuItem::action(registry::label::<ActualSize>(), ActualSize),
         MenuItem::separator(),
     ];
     items.extend(app_menus::pane_items(panes, enabled));

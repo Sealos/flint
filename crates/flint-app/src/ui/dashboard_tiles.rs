@@ -86,7 +86,7 @@ pub fn status_banner(status: &DashboardStatus, theme: &Theme) -> impl IntoElemen
 }
 
 /// One `text_sm` line.
-const STATUS_LINE_HEIGHT: Pixels = px(20.);
+const STATUS_LINE_HEIGHT: Rems = Rems(20. / crate::ui::text_size::BASE);
 
 pub fn problem_tiles(
     tiles: &[ProblemTile],
@@ -665,7 +665,7 @@ fn allocation_table(rows: &[NodeRow], theme: &Theme) -> impl IntoElement {
         .w_full()
         .min_w_0()
         .gap_3()
-        .h(px(24.))
+        .h(crate::ui::text_size::at_base(24.))
         .text_xs()
         .text_color(theme.muted_foreground)
         .child(table_cell("Node"))
@@ -687,7 +687,7 @@ fn allocation_table(rows: &[NodeRow], theme: &Theme) -> impl IntoElement {
                 .w_full()
                 .min_w_0()
                 .gap_3()
-                .h(px(24.))
+                .h(crate::ui::text_size::at_base(24.))
                 .text_xs()
                 .child(table_cell(row.name.clone()))
                 .child(table_cell(row.cpu_requested.clone()))
@@ -840,7 +840,7 @@ fn warning_cells(row: &WarningRow, theme: &Theme) -> Div {
     h_flex()
         .w_full()
         .min_w_0()
-        .h(px(24.))
+        .h(crate::ui::text_size::at_base(24.))
         .gap_3()
         .text_xs()
         .child(

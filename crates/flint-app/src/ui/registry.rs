@@ -91,6 +91,12 @@ actions!(
         AppearanceLight,
         /// Always use Flint Dark.
         AppearanceDark,
+        /// Draw every window's text one pixel bigger (the `text_size` setting).
+        BiggerText,
+        /// Draw every window's text one pixel smaller (the `text_size` setting).
+        SmallerText,
+        /// Draw every window's text at the default size again.
+        ActualSize,
         /// Say which Flint this is: its version, in a dialog.
         About,
         /// Hide Flint's windows (macOS).
@@ -532,6 +538,16 @@ pub struct SelectCluster {
 pub struct SortHomeTable {
     /// `health`, `name`, `coverage`, `problems`, `cpu`, `memory` or `updated`.
     pub column: String,
+}
+
+/// Show or hide one cluster's incident rows in Home's "Since you last looked" strip; folded, the
+/// cluster is one line of counts.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ToggleSinceLastLookedCluster {
+    /// The cluster's context name, or `*` for the fleet-wide summaries.
+    pub cluster: String,
 }
 
 /// Turn keeping a cluster watched in the background on or off. This never lets a sign-in command
@@ -2722,6 +2738,11 @@ const ALERT_FILTER: &[Arg] = &[
     },
 ];
 const ALERT: &[Arg] = &[arg("tag", "the alert's tag", ArgKind::Text)];
+const SINCE_CLUSTER: &[Arg] = &[arg(
+    "cluster",
+    "the cluster's context name, or * for the fleet-wide summaries",
+    ArgKind::Text,
+)];
 const ALERTS: &[Arg] = &[arg("tags", "the alerts' tags", ArgKind::List)];
 const SNOOZE_ALERT: &[Arg] = &[
     arg("tag", "the alert's tag", ArgKind::Text),
@@ -3341,6 +3362,20 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             .of(C::Flint, S::App),
         Spec::unit::<AppearanceDark>("Use Dark Appearance", "Always use Flint Dark.")
             .of(C::Flint, S::App),
+        // Not bound in any context: they work in every window, shell and log tabs included,
+        // whose own keys leave Cmd (Ctrl-Shift and Ctrl with a digit or symbol elsewhere) alone.
+        Spec::unit::<BiggerText>("Bigger Text", "Draw the text in every window bigger.")
+            .of(C::View, S::App)
+            .keys(&["secondary-=", "secondary-+"], None),
+        Spec::unit::<SmallerText>("Smaller Text", "Draw the text in every window smaller.")
+            .of(C::View, S::App)
+            .keys(&["secondary--"], None),
+        Spec::unit::<ActualSize>(
+            "Actual Size",
+            "Draw the text in every window at the default size.",
+        )
+        .of(C::View, S::App)
+        .keys(&["secondary-0"], None),
         Spec::unit::<ToggleDesktopNotifications>(
             "Toggle Desktop Notifications",
             "Notify about new problems on clusters watching all kinds.",
@@ -3859,6 +3894,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             HOME_COLUMN,
         )
         .of(C::Cluster, S::Workspace),
+        Spec::with_args::<ToggleSinceLastLookedCluster>(
+            "Toggle Since You Last Looked Cluster…",
+            "Show or hide one cluster's incidents in the home screen's Since you last looked strip.",
+            SINCE_CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace)
+        .hidden(),
         Spec::with_args::<SelectCluster>(
             "Select Cluster…",
             "Make a cluster the active one and connect to it.",

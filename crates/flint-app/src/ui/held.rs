@@ -64,7 +64,9 @@ pub(super) fn marker(row: &Row, theme: &Theme) -> Option<AnyElement> {
         div()
             .id(SharedString::from(format!("held-{}", row.uid)))
             .ml(px(MARKER_GAP))
-            .w(px(MARKER_CHARS as f32 * CHAR_WIDTH - MARKER_GAP))
+            .w(crate::ui::text_size::at_base(
+                MARKER_CHARS as f32 * CHAR_WIDTH - MARKER_GAP,
+            ))
             .flex()
             .justify_center()
             .flex_none()

@@ -732,7 +732,7 @@ impl HelmView {
                     h_flex()
                         .id(("helm-release", ix))
                         .aria_label(release_label(release))
-                        .h(px(ROW_HEIGHT))
+                        .h(crate::ui::text_size::at_base(ROW_HEIGHT))
                         .w_full()
                         .px_2()
                         .gap_2()
@@ -789,7 +789,7 @@ impl HelmView {
             .map(|ix| {
                 div()
                     .id(("helm-line", ix))
-                    .h(px(LINE_HEIGHT))
+                    .h(crate::ui::text_size::at_base(LINE_HEIGHT))
                     .px_2()
                     .whitespace_nowrap()
                     .text_xs()

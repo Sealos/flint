@@ -281,6 +281,11 @@ pub const DEFAULT_LOG_TOTAL_MIB: u32 = 512;
 /// The range [`Settings::log_total_bytes`] keeps the setting in, in MiB.
 pub const LOG_TOTAL_MIB_RANGE: std::ops::RangeInclusive<u32> = 64..=16_384;
 
+/// The text size, in pixels, Flint starts at and Actual Size returns to ([`Settings::text_size`]).
+pub const DEFAULT_TEXT_SIZE: u32 = 15;
+/// The range [`Settings::text_size_px`] keeps the setting in.
+pub const TEXT_SIZE_RANGE: std::ops::RangeInclusive<u32> = 11..=22;
+
 /// The range [`Settings::recording_retention`] keeps [`RecordingSettings::days`] in.
 pub const RECORDING_DAYS_RANGE: std::ops::RangeInclusive<u32> = 1..=90;
 /// The range [`Settings::recording_retention`] keeps [`RecordingSettings::recording_mb`] in.
@@ -498,6 +503,9 @@ pub struct Settings {
     pub appearance: Appearance,
     /// The keymap in use. The app's own (`default`) unless chosen in Settings.
     pub keymap: Keymap,
+    /// The base text size in pixels, which every other text size follows (View > Bigger Text,
+    /// Smaller Text, Actual Size). Read it through [`Settings::text_size_px`].
+    pub text_size: u32,
     /// Clusters Flint may change without a session unlock (ADR-0015), as context name plus API
     /// server URL. Empty by default: every cluster but a known local one is protected.
     pub trusted_clusters: Vec<TrustedCluster>,
@@ -672,6 +680,7 @@ impl Default for Settings {
         Settings {
             appearance: Appearance::default(),
             keymap: Keymap::default(),
+            text_size: DEFAULT_TEXT_SIZE,
             trusted_clusters: Vec::new(),
             protect_local_clusters: false,
             kubeconfig_paths: Vec::new(),
@@ -745,6 +754,12 @@ impl Settings {
             *LOG_BUFFER_LINES_RANGE.start(),
             *LOG_BUFFER_LINES_RANGE.end(),
         ) as usize
+    }
+
+    /// [`Settings::text_size`] kept within [`TEXT_SIZE_RANGE`], so a hand-edited file can make
+    /// the text neither unreadable nor too big to lay out.
+    pub fn text_size_px(&self) -> u32 {
+        clamp_text_size(self.text_size)
     }
 
     /// [`Settings::log_buffer_mib`] in bytes, kept within [`LOG_BUFFER_MIB_RANGE`].
@@ -1124,6 +1139,7 @@ pub fn load_settings(dir: &Path) -> Result<Settings, SettingsError> {
 const SETTINGS_KEYS: &[&str] = &[
     "appearance",
     "keymap",
+    "text_size",
     "trusted_clusters",
     "protect_local_clusters",
     "kubeconfig_paths",
@@ -1651,6 +1667,25 @@ fn edit_threshold(
 pub fn set_appearance(dir: &Path, appearance: Appearance) -> Result<Settings, SettingsError> {
     edit_settings(dir, |table, _| {
         table.insert("appearance".into(), toml::Value::try_from(appearance)?);
+        Ok(())
+    })
+}
+
+/// `size` kept within [`TEXT_SIZE_RANGE`].
+pub fn clamp_text_size(size: u32) -> u32 {
+    size.clamp(*TEXT_SIZE_RANGE.start(), *TEXT_SIZE_RANGE.end())
+}
+
+/// Sets the base text size, kept within [`TEXT_SIZE_RANGE`], and writes `settings.toml`. The
+/// default size removes the key. Returns the settings as written.
+pub fn set_text_size(dir: &Path, size: u32) -> Result<Settings, SettingsError> {
+    let size = clamp_text_size(size);
+    edit_settings(dir, |table, _| {
+        if size == DEFAULT_TEXT_SIZE {
+            table.remove("text_size");
+        } else {
+            table.insert("text_size".into(), toml::Value::Integer(size.into()));
+        }
         Ok(())
     })
 }
@@ -4282,6 +4317,34 @@ mod tests {
         assert!(!SettingsWrite::Keymap(Keymap::Terminal).holds_in(&settings));
         SettingsWrite::Keymap(Keymap::Terminal).apply(&mut settings);
         assert!(SettingsWrite::Keymap(Keymap::Terminal).holds_in(&settings));
+    }
+
+    #[test]
+    fn the_text_size_is_clamped_and_remembered_as_one_typed_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = load_settings(dir.path()).unwrap();
+        assert_eq!(fresh.text_size_px(), DEFAULT_TEXT_SIZE);
+        assert_eq!(DEFAULT_TEXT_SIZE, 15);
+
+        let saved = set_text_size(dir.path(), 18).unwrap();
+        assert_eq!(saved.text_size_px(), 18);
+        let text = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        assert_eq!(text.trim(), "text_size = 18");
+        assert_eq!(load_settings(dir.path()).unwrap().text_size_px(), 18);
+
+        // Out of range, the write keeps it within the range.
+        assert_eq!(set_text_size(dir.path(), 99).unwrap().text_size, 22);
+        assert_eq!(set_text_size(dir.path(), 3).unwrap().text_size, 11);
+        // A hand-edited file out of range reads as the nearest size in range.
+        std::fs::write(dir.path().join(SETTINGS_FILE), "text_size = 40\n").unwrap();
+        assert_eq!(load_settings(dir.path()).unwrap().text_size_px(), 22);
+        assert!(toml::from_str::<Settings>("text_size = \"big\"").is_err());
+
+        // The default size leaves no key behind.
+        let reset = set_text_size(dir.path(), DEFAULT_TEXT_SIZE).unwrap();
+        assert_eq!(reset.text_size, DEFAULT_TEXT_SIZE);
+        let text = std::fs::read_to_string(dir.path().join(SETTINGS_FILE)).unwrap();
+        assert!(!text.contains("text_size"), "{text}");
     }
 
     // covers UP-126
