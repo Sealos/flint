@@ -623,6 +623,15 @@ impl TestWorkspace {
         self.press(cx, key);
     }
 
+    /// Presses the quit shortcut twice, as someone does who means it: with nothing to ask about,
+    /// the first press only says to press it again.
+    pub fn quit_by_key(&self, cx: &mut TestAppContext) {
+        self.press_key_of(cx, "flint::Quit");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        self.press_key_of(cx, "flint::Quit");
+    }
+
     /// Types `text` where focus is.
     pub fn type_text(&self, cx: &mut TestAppContext, text: &str) {
         cx.update_window(self.window, |_, window, cx| window.input(text, cx))
