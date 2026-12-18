@@ -760,7 +760,7 @@ async fn the_quit_message_names_the_bound_key(cx: &mut TestAppContext) {
     let t = open(cx, dir.path()).await;
     cx.update(|cx| {
         cx.bind_keys([gpui_kit::KeyBinding::new(
-            "secondary-shift-u",
+            "ctrl-shift-u",
             registry::Quit,
             None,
         )]);
@@ -768,14 +768,11 @@ async fn the_quit_message_names_the_bound_key(cx: &mut TestAppContext) {
     cx.update_window(t.window, |_, window, cx| window.blur(cx))
         .unwrap();
     cx.run_until_parked();
-    t.press(cx, "secondary-shift-u");
-    assert_eq!(
-        quit_message(cx, &t),
-        press_again_to_quit("secondary-shift-u")
-    );
+    t.press(cx, "ctrl-shift-u");
+    assert_eq!(quit_message(cx, &t), press_again_to_quit("ctrl-shift-u"));
     assert_eq!(quits(cx), 0);
     cx.executor().advance_clock(SHOWN_FOR / 2);
-    t.press(cx, "secondary-shift-u");
+    t.press(cx, "ctrl-shift-u");
     assert_eq!(quits(cx), 1);
 }
 

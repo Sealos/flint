@@ -34,6 +34,9 @@ const PRIORITY: usize = 1000;
 struct QuitKey {
     press: Press,
     shown: Option<Shown>,
+    /// When a key was last let go since the press that brought the message. macOS reports no
+    /// release while Cmd is down.
+    released: Option<Instant>,
 }
 
 impl Global for QuitKey {}
@@ -53,9 +56,6 @@ enum Press {
 struct Shown {
     window: AnyWindowHandle,
     keys: SharedString,
-    /// When a key was last let go since the message came. macOS reports no release while Cmd is
-    /// down.
-    released: Option<Instant>,
     /// Takes the message away. Dropped, and so stopped, with it.
     _timeout: Task<()>,
 }
@@ -96,27 +96,29 @@ pub(super) fn listen(el: Div) -> Div {
         if event.is_held || repeats(cx) {
             return;
         }
+        cx.global_mut::<QuitKey>().released = None;
         let window = window.window_handle();
         cx.defer(move |cx| closing::quit_key_pressed(window, keys, cx));
     })
     .capture_key_up(|_, _, cx| {
         // Any key: the modifier may be up already, so the keystroke need not be the shortcut.
-        if cx.global::<QuitKey>().shown.is_some() {
+        // The message comes once the press has been handled, which may be after this.
+        let key = cx.global::<QuitKey>();
+        if key.shown.is_some() || matches!(key.press, Press::Quits(_)) {
             let now = cx.background_executor().now();
-            if let Some(shown) = &mut cx.global_mut::<QuitKey>().shown {
-                shown.released = Some(now);
-            }
+            cx.global_mut::<QuitKey>().released = Some(now);
         }
     })
 }
 
 /// Whether a press now, not marked as held, is still a held key repeating under the message.
 fn repeats(cx: &App) -> bool {
-    let Some(shown) = &cx.global::<QuitKey>().shown else {
+    let key = cx.global::<QuitKey>();
+    if key.shown.is_none() {
         return false;
-    };
+    }
     let now = cx.background_executor().now();
-    let since_release = shown.released.map(|at| now.duration_since(at));
+    let since_release = key.released.map(|at| now.duration_since(at));
     is_repeat(since_release, cx.platform_info().os)
 }
 
@@ -146,7 +148,6 @@ pub(super) fn show(window: AnyWindowHandle, keys: SharedString, cx: &mut App) {
     cx.global_mut::<QuitKey>().shown = Some(Shown {
         window,
         keys,
-        released: None,
         _timeout: timeout,
     });
 }
