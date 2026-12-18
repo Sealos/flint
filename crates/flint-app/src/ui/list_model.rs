@@ -808,6 +808,8 @@ impl<T: CellText> CellStyle<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Normal,
+    /// Healthy and running: Running, Ready, Bound. Shown as the success colour in the Status column.
+    Success,
     /// Failed or broken: CrashLoopBackOff, Error, NotReady, a failed pull, ...
     Danger,
     /// Not there yet, or partly: Pending, ContainerCreating, Terminating, `1/2` ready, restarts.
@@ -902,7 +904,8 @@ fn status_tone(text: &str) -> Tone {
         StatusHealth::Problem => Tone::Danger,
         StatusHealth::Waiting => Tone::Warning,
         StatusHealth::Finished => Tone::Muted,
-        StatusHealth::Healthy | StatusHealth::Unrecognized => Tone::Normal,
+        StatusHealth::Healthy => Tone::Success,
+        StatusHealth::Unrecognized => Tone::Normal,
     }
 }
 
@@ -1876,7 +1879,7 @@ mod tests {
     fn status_cells_are_toned_by_how_healthy_they_read() {
         use Tone::*;
         let cases = [
-            ("Status", "Running", Normal),
+            ("Status", "Running", Success),
             ("Status", "Completed", Muted),
             ("Status", "Pending", Warning),
             ("Status", "ContainerCreating", Warning),
@@ -1888,10 +1891,10 @@ mod tests {
             ("Status", "ImagePullBackOff", Danger),
             ("Status", "CreateContainerConfigError", Danger),
             ("Status", "OOMKilled", Danger),
-            ("Status", "Ready", Normal),
+            ("Status", "Ready", Success),
             ("Status", "Ready,SchedulingDisabled", Warning),
             ("Status", "NotReady", Danger),
-            ("Status", "Bound", Normal),
+            ("Status", "Bound", Success),
             ("Status", "Lost", Danger),
             ("Phase", "Failed", Danger),
             ("Phase", "Succeeded", Muted),
@@ -1899,7 +1902,7 @@ mod tests {
             ("Ready", "1/2", Warning),
             ("Ready", "0/1", Warning),
             ("Ready", "0/0", Normal),
-            ("Ready", "True", Normal),
+            ("Ready", "True", Success),
             ("Ready", "False", Danger),
             ("Restarts", "0", Normal),
             ("Restarts", "3", Warning),

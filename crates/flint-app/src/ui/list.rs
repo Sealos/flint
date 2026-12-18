@@ -1800,6 +1800,7 @@ impl ResourceList {
                     .when(mono, |el| el.font_family(theme.mono_font_family.clone()))
                     .map(|el| match tone {
                         list_model::Tone::Normal => el,
+                        list_model::Tone::Success => el.text_color(theme.success),
                         list_model::Tone::Danger => el.text_color(theme.danger),
                         list_model::Tone::Warning => el.text_color(theme.warning),
                         list_model::Tone::Muted => el.text_color(theme.muted_foreground),
