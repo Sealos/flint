@@ -234,14 +234,6 @@ pub struct CombinedResourceList {
     _subscriptions: Vec<Subscription>,
 }
 
-/// Whether some member's rows fill their NodePool column ([`list_model::fills_node_pools`]).
-fn fills_node_pools(source: &CombinedSource) -> bool {
-    source.list.members().iter().any(|member| {
-        let snapshot = member.snapshot();
-        list_model::fills_node_pools(&snapshot.columns, snapshot.rows.iter().map(|row| &**row))
-    })
-}
-
 impl CombinedResourceList {
     /// A combined list titled `label`. Build `source` with [`CombinedSource::new`].
     pub fn new(
@@ -284,7 +276,7 @@ impl CombinedResourceList {
             signed_out: HashSet::new(),
             member_sign_in: None,
             sign_in_waits: std::collections::HashMap::new(),
-            node_pools: fills_node_pools(&source),
+            node_pools: source.fills_node_pools(),
             shown: source.clone(),
             latest: source,
             view: Arc::new(CombinedView::default()),
@@ -913,7 +905,7 @@ impl CombinedResourceList {
             .update(&source.columns, &computed.measured.widths, restart);
         self.remember_widths(&source, &computed.measured, cx);
         self.measured = Some(computed.measured);
-        self.node_pools = fills_node_pools(&source);
+        self.node_pools = source.fills_node_pools();
         self.shown = source;
         self.view = Arc::new(computed.view);
         let sort_changed = self.applied_sort != sort;

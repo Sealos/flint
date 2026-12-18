@@ -965,7 +965,7 @@ pub mod combined {
     use crate::ui::list_combined_usage::{CombinedUsage, MemberSources};
     use crate::ui::list_usage;
 
-    use super::{listing_proves_gone, next_sort_direction, visible_columns};
+    use super::{listing_proves_gone, next_sort_direction};
 
     /// What one member's rows cover, which the core keeps private to it.
     #[derive(Debug, Clone, Default)]
@@ -1020,6 +1020,15 @@ pub mod combined {
     }
 
     impl CombinedSource {
+        /// Whether some member's rows fill their NodePool column
+        /// ([`super::fills_node_pools`]), so it is drawn.
+        pub fn fills_node_pools(&self) -> bool {
+            self.list.members().iter().any(|member| {
+                let snapshot = member.snapshot();
+                super::fills_node_pools(&snapshot.columns, snapshot.rows.iter().map(|row| &**row))
+            })
+        }
+
         /// Merges `members`. What a later caller hands the list to open or update it.
         pub fn new(members: Vec<CombinedMember>) -> Result<Self, CombineError> {
             Self::with_usage(members, &MemberSources::default())
@@ -1141,7 +1150,8 @@ pub mod combined {
     ) -> Option<CombinedSort> {
         let sort = sort?;
         let column = source.list.column_index(&sort.column)?;
-        let drawn = visible_columns(&source.columns, show_wide).contains(&column);
+        let drawn = super::drawn_columns(&source.columns, show_wide, source.fills_node_pools())
+            .contains(&column);
         (drawn && !source.masked[column]).then(|| sort.clone())
     }
 

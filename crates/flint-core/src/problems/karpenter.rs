@@ -268,8 +268,6 @@ struct Failure<'a> {
     since: Option<Timestamp>,
 }
 
-impl NodePool {}
-
 impl NodeClaim {
     fn condition(&self, type_: &str) -> Option<&KarpenterCondition> {
         condition(self.status.as_ref()?.conditions.as_ref(), type_)
