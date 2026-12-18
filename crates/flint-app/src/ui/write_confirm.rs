@@ -725,7 +725,8 @@ pub(in crate::ui) fn confirmation(
             let followed = cx.update(|cx| {
                 let followed = match &result {
                     Ok(outcome) if open => {
-                        say_done(&target, &action, outcome, follow.is_some(), cx)
+                        let shown_in = window.map(|window| window.window_id());
+                        say_done(&target, &action, outcome, follow.is_some(), shown_in, cx)
                     }
                     _ => None,
                 };
@@ -862,12 +863,13 @@ impl Global for DoneNotice {}
 
 /// Shows what a write that went through did. A drain's report has its own strip. With
 /// `following`, its rollout is followed instead, on a line of the following strip
-/// ([`write_follow`]), which says the rest once the rollout ends.
+/// ([`write_follow`]) of `window`, which says the rest once the rollout ends.
 fn say_done(
     target: &WriteTarget,
     action: &WriteAction,
     outcome: &WriteOutcome,
     following: bool,
+    window: Option<WindowId>,
     cx: &mut App,
 ) -> Option<write_follow::Followed> {
     if outcome.drain.is_some() {
@@ -875,7 +877,7 @@ fn say_done(
     }
     let (done, altered) = done_text(target, action, &outcome.stored);
     if following && !altered {
-        return Some(write_follow::start(WriteKey::of(target), done, cx));
+        return Some(write_follow::start(WriteKey::of(target), done, window, cx));
     }
     let tone = if altered { Tone::Warning } else { Tone::Done };
     show(done, tone, Some(DONE_SHOWN), cx);

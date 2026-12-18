@@ -5092,6 +5092,7 @@ impl Render for Workspace {
                     // Over the dock too, so a refusal or a drain is seen with the dock maximized.
                     .children(resource_actions::drain_strips(
                         || self.cluster_names(cx),
+                        window.window_handle().window_id(),
                         theme,
                         cx,
                     ))

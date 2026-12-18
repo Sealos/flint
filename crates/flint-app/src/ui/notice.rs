@@ -32,14 +32,20 @@ pub(in crate::ui) fn clamped(text: Div) -> Div {
 /// The tinted strip every notice is drawn in, at least `least` tall and within its share of
 /// the pane.
 fn strip(id: impl Into<ElementId>, color: Hsla, least: Pixels) -> Stateful<Div> {
+    tinted(id, color, least)
+        .max_h(relative(MAX_PANE_SHARE))
+        .overflow_y_scroll()
+}
+
+/// [`strip`] without its height cap and scroll: a line of a [`notice_stack`], which caps and
+/// scrolls them all, so a line that wraps is never cut inside it.
+fn tinted(id: impl Into<ElementId>, color: Hsla, least: Pixels) -> Stateful<Div> {
     div()
         .id(id)
         .px_3()
         .py_1()
         .flex_none()
         .min_h(least)
-        .max_h(relative(MAX_PANE_SHARE))
-        .overflow_y_scroll()
         .text_xs()
         .bg(color.opacity(0.08))
         .border_b_1()
@@ -148,6 +154,23 @@ pub fn notice(
         .tooltip_show_delay(SHOW_DELAY)
 }
 
+/// Notices stacked under one another within one notice's share of the pane: past it, the stack
+/// scrolls, so many lines never push the content under them out of the window. Its lines are
+/// [`stacked_notice_with`]s, which neither cap nor scroll on their own.
+pub(in crate::ui) fn notice_stack(
+    id: impl Into<ElementId>,
+    notices: impl IntoIterator<Item = AnyElement>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .flex_col()
+        .max_h(relative(MAX_PANE_SHARE))
+        .overflow_y_scroll()
+        .children(notices)
+}
+
 /// A [`notice`] with a control at its end (a Reconnect or Restart button).
 pub fn notice_with(
     id: impl Into<ElementId>,
@@ -155,18 +178,36 @@ pub fn notice_with(
     color: Hsla,
     control: impl IntoElement,
 ) -> Stateful<Div> {
+    text_with_control(strip(id, color, ONE_LINE_HEIGHT), text, color, control)
+}
+
+/// A line of a [`notice_stack`]: a [`notice_with`] as tall as its text, which only the stack
+/// scrolls.
+pub(in crate::ui) fn stacked_notice_with(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    color: Hsla,
+    control: impl IntoElement,
+) -> Stateful<Div> {
+    text_with_control(tinted(id, color, ONE_LINE_HEIGHT), text, color, control)
+}
+
+fn text_with_control(
+    strip: Stateful<Div>,
+    text: impl Into<SharedString>,
+    color: Hsla,
+    control: impl IntoElement,
+) -> Stateful<Div> {
     let text: SharedString = text.into();
     let full = text.clone();
-    strip(id, color, ONE_LINE_HEIGHT)
-        .text_color(color)
-        .child(with_control(
-            clamped(div().flex_1().min_w_0())
-                .child(text)
-                .id("notice-text")
-                .tooltip(move |window, cx| cap_width(Tooltip::new(full.clone())).build(window, cx))
-                .tooltip_show_delay(SHOW_DELAY),
-            control,
-        ))
+    strip.text_color(color).child(with_control(
+        clamped(div().flex_1().min_w_0())
+            .child(text)
+            .id("notice-text")
+            .tooltip(move |window, cx| cap_width(Tooltip::new(full.clone())).build(window, cx))
+            .tooltip_show_delay(SHOW_DELAY),
+        control,
+    ))
 }
 
 /// The active context's move to another API server, as exact URLs: sanitize them to show them.
@@ -300,7 +341,9 @@ mod server_move_tests {
 #[cfg(test)]
 mod tests {
     // Named, not a glob: `gpui_kit::*` would make the `#[test]` the macro expands to its own.
-    use super::{MAX_NOTICE_LINES, clamped, notice, notice_with};
+    use super::{
+        MAX_NOTICE_LINES, clamped, notice, notice_stack, notice_with, stacked_notice_with,
+    };
     use gpui_kit::base::TestSupportExt as _;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
@@ -400,6 +443,69 @@ mod tests {
                 "{banners} notices in {height}: body {body:?}"
             );
         }
+    }
+
+    /// A narrow pane with a stack of two long lines over its body.
+    struct Stacked;
+
+    impl Render for Stacked {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let color = Hsla::default();
+            let line = |ix: usize| {
+                stacked_notice_with(
+                    ("stacked-line", ix),
+                    BANNER,
+                    color,
+                    div().w(px(48.)).h(px(16.)),
+                )
+                .test_support()
+                .into_any_element()
+            };
+            div()
+                .w(px(220.))
+                .h(px(600.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("whole-text")
+                        .test_support()
+                        .text_xs()
+                        .child(BANNER),
+                )
+                .child(notice_stack("stack", [line(0), line(1)]).test_support())
+                .child(div().flex_1().min_h_0())
+        }
+    }
+
+    // #1330: a stacked line that wraps keeps all its lines: the stack scrolls, never the line.
+    #[gpui_kit::test]
+    fn a_wrapped_stacked_line_is_not_cut(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Stacked);
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let height = |cx: &mut TestAppContext, id: &'static str| {
+            cx.update_window(window.into(), |_, window, _| {
+                window.find(id).bounds().size.height
+            })
+            .unwrap()
+        };
+        let whole = height(cx, "whole-text");
+        assert!(whole > px(32.), "the text needs over two lines: {whole:?}");
+        let stack = height(cx, "stack");
+        assert!(
+            stack <= px(150.),
+            "the stack keeps its share of the pane: {stack:?}"
+        );
+        let line = cx
+            .update_window(window.into(), |_, window, _| {
+                window.find(("stacked-line", 0usize)).bounds().size.height
+            })
+            .unwrap();
+        assert!(
+            line >= whole,
+            "the line fits its text: {line:?} < {whole:?}"
+        );
     }
 
     struct Clamped(Option<StyledText>);
