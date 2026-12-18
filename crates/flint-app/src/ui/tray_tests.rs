@@ -119,7 +119,7 @@ async fn quit_without_a_window_does_not_open_one(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn alerts_opens_the_inbox_without_an_extra_keypress(cx: &mut TestAppContext) {
+async fn alerts_opens_the_view_without_an_extra_keypress(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     cx.update(|cx| alert_center::install(&t.model, cx));
@@ -127,7 +127,7 @@ async fn alerts_opens_the_inbox_without_an_extra_keypress(cx: &mut TestAppContex
         .unwrap();
     assert!(t.find(cx, "alerts-menu").is_some());
     cx.update(|cx| Choice::Alerts.perform(cx));
-    t.wait_for_element(cx, "popup-menu").await;
+    t.wait_for_element(cx, "alerts-view").await;
 }
 
 #[gpui_kit::test]
@@ -170,17 +170,17 @@ async fn the_item_tracks_changes_even_after_the_last_window_closes(cx: &mut Test
 }
 
 #[gpui_kit::test]
-async fn alerts_from_the_tray_keeps_an_open_inbox_open(cx: &mut TestAppContext) {
+async fn alerts_from_the_tray_keeps_the_alerts_view_open(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     cx.update(|cx| alert_center::install(&t.model, cx));
     t.dispatch(cx, "workspace::OpenHome", serde_json::Value::Null)
         .unwrap();
     cx.update(|cx| Choice::Alerts.perform(cx));
-    t.wait_for_element(cx, "popup-menu").await;
+    t.wait_for_element(cx, "alerts-view").await;
     cx.update(|cx| Choice::Alerts.perform(cx));
     cx.run_until_parked();
-    assert!(t.find(cx, "popup-menu").is_some());
+    assert!(t.find(cx, "alerts-view").is_some());
 }
 
 #[gpui_kit::test]

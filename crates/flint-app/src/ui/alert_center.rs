@@ -27,7 +27,7 @@
 
 // module-tests: alert_center_tests.rs
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,7 +49,7 @@ use flint_core::telemetry::{
     Availability, ClusterTelemetry, FailureCause, FeedDiscovery, KeptCoverage, KindCheck,
     TelemetrySnapshot,
 };
-use gpui_kit::base::actions::{Cancel, Confirm, SelectDown};
+use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Sizable as _, WindowExt as _};
@@ -120,7 +120,7 @@ const ALL_KINDS: [ProblemKind; ProblemKind::ALL.len()] = ProblemKind::ALL;
 #[serde(deny_unknown_fields)]
 pub struct ToggleDesktopNotifications;
 
-/// Open the alerts inbox with the first item selected.
+/// Open the sidebar Alerts view.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
@@ -1383,8 +1383,6 @@ pub struct AlertRowState {
 /// The running notifications of the app.
 pub struct AlertCenter {
     model: Entity<ClustersModel>,
-    button_focus: FocusHandle,
-    select_first_on_open: Cell<bool>,
     sender: Arc<dyn NotificationSender>,
     tracker: AlertTracker,
     /// Whether any cluster may alert.
@@ -1651,8 +1649,6 @@ impl AlertCenter {
         tracker.restore(saved.clone());
         let mut this = Self {
             model,
-            button_focus: cx.focus_handle(),
-            select_first_on_open: Cell::new(false),
             sender,
             tracker,
             enabled: false,
@@ -2358,18 +2354,32 @@ impl AlertCenter {
         investigation_in(recent, model, &model.names())
     }
 
+    pub(in crate::ui) fn view_count(&self) -> usize {
+        self.tracker.unacknowledged_count()
+    }
+
     /// The inbox, by cluster, with the cluster names built once for every alert in it.
-    fn inbox(&self, cx: &App) -> Vec<inbox::Group> {
+    fn inbox(&self, sets: &[flint_core::cluster_sets::ClusterSet], cx: &App) -> Vec<inbox::Group> {
         let model = self.model.read(cx);
         let names = model.names();
         let (now, zone) = (Timestamp::now(), jiff::tz::TimeZone::system());
         let rows = self.tracker.recent().map(|alert| {
             let investigate = investigation_in(alert, model, &names).map(drop);
-            let row = inbox::Row::of(alert, investigate, now, &zone);
+
             let source = match &alert.event {
                 AlertEvent::FleetSummary(_) => inbox::Source::Fleet,
                 _ => source_of(alert, &model.clusters),
             };
+            let mut row = inbox::Row::of(alert, investigate, now, &zone);
+            if let inbox::Source::Cluster(context) = &source
+                && let Some(server) = &alert.origin.pin.server
+            {
+                row.sets = sets
+                    .iter()
+                    .filter(|set| set.members.iter().any(|pin| pin.matches(context, server)))
+                    .map(|set| set.name.clone())
+                    .collect();
+            }
             (source, row)
         });
         inbox::group(rows, |source| match source {
@@ -2526,23 +2536,24 @@ pub fn test_status(cx: &App) -> Option<String> {
     })
 }
 
-const NO_BUTTON: &str = "The alerts button is not shown in this view.";
+const NO_VIEW: &str = "Alerts are unavailable in this view.";
 
 /// The window Show Alerts acts in.
 fn alerts_window(cx: &App) -> Option<AnyWindowHandle> {
     cx.active_window().or_else(|| cx.windows().first().copied())
 }
 
-/// Why Show Alerts cannot focus the button in `window` now: a dialog holds the keys, or the
-/// view draws no alerts button.
-fn button_blocker(focus: &FocusHandle, window: &mut Window, cx: &mut App) -> Option<&'static str> {
+/// The tray may have just reopened the window, before any buttons have rendered.
+fn alerts_workspace(
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<Entity<super::workspace::Workspace>, &'static str> {
     if window.has_active_dialog(cx) {
-        Some("Close the open dialog to show alerts.")
-    } else if !focus.is_rendered(window) {
-        Some(NO_BUTTON)
-    } else {
-        None
+        return Err("Close the open dialog to show alerts.");
     }
+    super::closing::workspace(window, cx)
+        .filter(|ws| ws.read(cx).can_open_alerts())
+        .ok_or(NO_VIEW)
 }
 
 /// Opens the inbox, as Show Alerts does, for the tray.
@@ -2553,47 +2564,36 @@ pub(super) fn open_inbox(cx: &mut App) {
 /// Shows the window and opens its inbox, or focuses the inbox when it is open already.
 fn show_alerts(center: &Entity<AlertCenter>, cx: &mut App) {
     super::background::show_window(cx);
-    let focus = center.read(cx).button_focus.clone();
     let refused = match alerts_window(cx) {
         Some(window) => window
             .update(cx, |_, window, cx| {
-                let why = button_blocker(&focus, window, cx);
-                if why.is_none() && !inbox::focus_open_inbox(window, cx) {
-                    // Like the command palette, dismiss the popup before it loses focus.
-                    if window.context_stack().iter().any(|context| {
-                        context.contains("PopupMenu") || context.contains("PopoverContent")
-                    }) && let Some(previous) = window.focused(cx)
-                    {
-                        previous.dispatch_action(&Cancel, window, cx);
-                    }
-                    focus.focus(window, cx);
-                    center.read(cx).select_first_on_open.set(true);
-                    focus.dispatch_action(&Confirm { secondary: false }, window, cx);
+                let workspace = alerts_workspace(window, cx)?;
+                // Like the command palette, dismiss the popup before it loses focus.
+                if window.context_stack().iter().any(|context| {
+                    context.contains("PopupMenu") || context.contains("PopoverContent")
+                }) && let Some(previous) = window.focused(cx)
+                {
+                    previous.dispatch_action(&Cancel, window, cx);
                 }
-                why
+                workspace.update(cx, |ws, cx| ws.open_alerts(window, cx));
+                Ok(())
             })
-            .unwrap_or(Some(NO_BUTTON)),
-        None => Some(NO_BUTTON),
+            .unwrap_or(Err(NO_VIEW)),
+        None => Err(NO_VIEW),
     };
-    if let Some(why) = refused {
+    if let Err(why) = refused {
         center.update(cx, |center, cx| center.refuse(why.to_owned(), cx));
     }
 }
 
-/// Whether Show Alerts would reach the button, for its menu item. With no window it would open
-/// one.
+/// A closed workspace can be reopened by Show Alerts.
 pub(in crate::ui) fn can_show(cx: &mut App) -> bool {
-    let Some(center) = cx.try_global::<Alerts>() else {
-        return true;
-    };
-    let focus = center.0.read(cx).button_focus.clone();
-    alerts_window(cx).is_none_or(|window| {
-        window
-            .update(cx, |_, window, cx| {
-                button_blocker(&focus, window, cx).is_none()
-            })
-            .unwrap_or(true)
-    })
+    !cx.has_global::<Alerts>()
+        || alerts_window(cx).is_none_or(|window| {
+            window
+                .update(cx, |_, window, cx| alerts_workspace(window, cx).is_ok())
+                .unwrap_or(true)
+        })
 }
 
 /// Starts notifications for the app and routes a click on one back to its alert.
@@ -2835,7 +2835,7 @@ fn menu_row(notification: &Notification) -> String {
 }
 
 /// The header's notifications menu: the setting, what it covers, what the OS last answered, and
-/// the latest alerts. `None` in a window without a running center.
+/// a link to Alerts. `None` in a window without a running center.
 pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
     let center = cx.try_global::<Alerts>()?.0.clone();
     let state = center.read(cx);
@@ -2855,20 +2855,10 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
             .xsmall()
             .ghost()
             .label(label)
-            .track_focus(&state.button_focus)
             .tab_stop(true)
             .tooltip("Desktop notifications for problems on watched clusters")
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 menu_fit::dismiss_when_shrunk(window, cx);
-                if center.read(cx).select_first_on_open.take() {
-                    // The popup can receive actions once its first frame has been drawn.
-                    let focus = menu.focus_handle(cx);
-                    window.defer(cx, move |window, cx| {
-                        if focus.is_focused(window) {
-                            focus.dispatch_action(&SelectDown, window, cx);
-                        }
-                    });
-                }
                 let state = center.read(cx);
                 let pending = pending_threshold::PendingChoices::of(state.model.read(cx));
                 let menu = menu_fit::fit_menu(menu, window)
@@ -2911,20 +2901,9 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
                 if let Some(delivery) = &state.delivery {
                     menu = menu.separator().label(delivery.text());
                 }
-                let count = state.tracker.unacknowledged_count();
-                if !state.tracker.recent.is_empty() {
-                    menu = menu
-                        .separator()
-                        .label(inbox::heading(count, state.tracker.recent.len()));
-                }
-                if count > 0 {
-                    menu = menu.item(
-                        PopupMenuItem::new("Acknowledge all")
-                            .on_click(registry::on_click(AcknowledgeAllAlerts)),
-                    );
-                }
-                let groups = state.inbox(cx);
-                inbox::add_groups(menu, groups, window, cx)
+                menu.separator().item(
+                    PopupMenuItem::new("Show Alerts").on_click(registry::on_click(ShowAlerts)),
+                )
             }),
     )
 }
@@ -2940,7 +2919,7 @@ pub(super) fn register_leaf_submenu(
 }
 
 #[path = "alert_inbox.rs"]
-mod inbox;
+pub(super) mod inbox;
 
 #[cfg(test)]
 #[path = "alert_center_tests.rs"]

@@ -367,6 +367,11 @@ impl Workspace {
         let home = self.home_shown(cx) && !self.dock_maximized;
         if home {
             panes.push((Pane::Home, self.home_focus.clone()));
+            if self.home.alerts.is_some() {
+                for stop in tab_stops_within(&self.home_focus, window, cx) {
+                    panes.push((Pane::Home, stop));
+                }
+            }
         }
         let covered = self.home.open || home || self.dock_maximized;
         if let Some(set) = self.set_body_pane(cx).filter(|_| !covered) {

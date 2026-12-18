@@ -1,26 +1,22 @@
-//! The inbox at the bottom of the header's Alerts menu: one submenu per cluster, named with what
-//! is new on it, then its alerts by severity, each a submenu of labelled actions.
-//!
-//! - **Short.** The menu itself lists one entry per cluster, never one per alert. A summary of
-//!   several clusters, and a context's alerts from an identity it no longer has (as Open checks
-//!   it), get entries of their own, so they count against no cluster as it is now. Entries are
-//!   cut to leave room for their arrow; an alert's submenu starts with its whole text.
-//! - **Readable.** An action names only what it does ("Open", "Snooze 1 h"): the alert it acts
-//!   on names the submenu it is in, which is what a screen reader announces on entering it.
-//! - **Nothing hidden.** A cluster's submenu shows its most urgent open alerts. When it holds more, or
-//!   acknowledged ones, "All N alerts" lists every one.
+//! Sidebar Alerts view, grouped by the identity that raised each incident.
 
-use std::rc::Rc;
+use crate::ui::workspace::Workspace;
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use flint_core::alerts::AlertEvent;
 use flint_core::display::middle_truncate;
 use flint_core::handle::ClusterSummary;
 use flint_core::problems::ProblemSeverity;
-use gpui_kit::base::actions::{Confirm, SelectLeft, SelectRight};
+use gpui_kit::base::actions::{SelectLeft, SelectRight};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
 use jiff::Timestamp;
+use serde::Deserialize;
 
 use super::{
     AcknowledgeAlert, AlertOrigin, InvestigateAlert, OpenAlert, RecentAlert, SNOOZE_HOURS,
@@ -30,9 +26,6 @@ use crate::ui::{menu_fit, registry};
 
 /// The least of a cluster's name its entry shows.
 const MIN_NAME_CHARS: usize = 8;
-
-/// How many open alerts a cluster's submenu shows before "All N alerts".
-pub(super) const SHOWN_OPEN: usize = 8;
 
 /// How urgent an inbox entry is, most urgent first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -83,12 +76,15 @@ impl Level {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Row {
     pub tag: String,
+    pub sets: Vec<String>,
+    namespace: Option<String>,
+    age: String,
     /// Its title and shortened body.
     pub text: String,
     pub level: Level,
     pub acknowledged: bool,
     pub snoozed: bool,
-    /// When it was raised, as the submenu says.
+    /// When it was raised.
     pub when: String,
     /// Why no notification was shown for it, when none was.
     pub unsent: Option<String>,
@@ -145,6 +141,12 @@ impl Row {
     ) -> Self {
         Self {
             tag: alert.notification.tag.clone(),
+            sets: Vec::new(),
+            namespace: match super::AlertGoal::of(&alert.event) {
+                super::AlertGoal::Object(object) => object.namespace,
+                _ => None,
+            },
+            age: age(now.duration_since(alert.at).as_secs()),
             text: menu_row(&alert.notification),
             level: Level::of(&alert.event),
             acknowledged: alert.acknowledged,
@@ -174,7 +176,7 @@ impl Row {
         self.open() && !self.snoozed && self.level.needs_attention()
     }
 
-    /// The submenu's name: its state, then the alert.
+    /// The row starts with its state when acknowledged or snoozed.
     pub(super) fn label(&self) -> String {
         if self.acknowledged {
             format!("Acknowledged: {}", self.text)
@@ -250,20 +252,6 @@ impl Group {
             .saturating_sub(rest.chars().count())
             .max(MIN_NAME_CHARS);
         format!("{}{rest}", middle_truncate(&self.label, room))
-    }
-
-    /// Up to [`SHOWN_OPEN`] open alerts, unsnoozed before snoozed, then most
-    /// urgent first, keeping the newest first within each level.
-    pub(super) fn shown(&self) -> Vec<&Row> {
-        let mut rows: Vec<&Row> = self.rows.iter().filter(|r| r.open()).collect();
-        rows.sort_by_key(|r| (r.snoozed, r.level));
-        rows.truncate(SHOWN_OPEN);
-        rows
-    }
-
-    /// Whether "All N alerts" lists anything the submenu leaves out.
-    pub(super) fn has_more(&self) -> bool {
-        self.rows.len() > SHOWN_OPEN || self.rows.iter().any(|r| !r.open())
     }
 }
 
@@ -342,66 +330,30 @@ pub(super) fn heading(new: usize, all: usize) -> String {
 enum MenuKind {
     /// The top-level Alerts menu: no parent, mixes regular items with submenus.
     Root,
-    /// A cluster or "All N alerts" submenu: every clickable item is a submenu.
-    Branch,
-    /// An alert's action menu (or Pending Pods): has no submenus.
+    /// Pending Pods.
     Leaf,
 }
 
 struct RegisteredMenu {
     focus: WeakFocusHandle,
-    parent: Option<WeakFocusHandle>,
     kind: MenuKind,
 }
 
 /// The open Alerts menus whose Left/Right Arrow navigation is kept consistent across opposite-side
 /// submenu layouts (each handle dies with its menu).
 #[derive(Default)]
-struct InboxMenus(Vec<RegisteredMenu>);
+struct SettingsMenus(Vec<RegisteredMenu>);
 
-impl Global for InboxMenus {}
+impl Global for SettingsMenus {}
 
-/// Reuse an open inbox. Confirm on its trigger would close it.
-pub(super) fn focus_open_inbox(window: &mut Window, cx: &mut App) -> bool {
-    let root = cx.try_global::<InboxMenus>().and_then(|menus| {
-        menus.0.iter().find_map(|menu| {
-            let focus = menu.focus.upgrade()?;
-            (menu.kind == MenuKind::Root && focus.is_rendered(window)).then_some(focus)
-        })
-    });
-    if let Some(root) = root {
-        root.focus(window, cx);
-        return true;
-    }
-    false
-}
-
-/// Registers `menu` so Right Arrow enters and Left Arrow leaves every level of the Alerts menu
-/// whichever side each submenu opens on.
-///
-/// In `gpui-component` 0.12, `PopupMenu::select_left` and `select_right` choose enter vs. leave
-/// from the menu's own `submenu_anchor` and its parent's side independently. When the root menu
-/// is anchored top right, a cluster submenu opens to the left while an alert submenu opens to the
-/// right; Right Arrow in the cluster submenu then focuses the alert actions and at once hands
-/// focus back to the root menu (`parent_side().is_right()`).
-fn register_menu(
-    menu: &PopupMenu,
-    parent: Option<WeakFocusHandle>,
-    kind: MenuKind,
-    cx: &mut Context<PopupMenu>,
-) {
-    if !cx.has_global::<InboxMenus>() {
-        cx.set_global(InboxMenus::default());
+fn register_menu(focus: WeakFocusHandle, kind: MenuKind, cx: &mut Context<PopupMenu>) {
+    if !cx.has_global::<SettingsMenus>() {
+        cx.set_global(SettingsMenus::default());
         cx.intercept_keystrokes(handle_arrow).detach();
     }
-    let focus = menu.focus_handle(cx).downgrade();
-    let menus = cx.global_mut::<InboxMenus>();
+    let menus = cx.global_mut::<SettingsMenus>();
     menus.0.retain(|m| m.focus.upgrade().is_some());
-    menus.0.push(RegisteredMenu {
-        focus,
-        parent,
-        kind,
-    });
+    menus.0.push(RegisteredMenu { focus, kind });
 }
 
 /// Registers a leaf submenu of the Alerts menu (such as Pending Pods) so Left Arrow leaves it and
@@ -411,7 +363,8 @@ pub(super) fn register_leaf_submenu(
     parent: WeakFocusHandle,
     cx: &mut Context<PopupMenu>,
 ) {
-    register_menu(menu, Some(parent), MenuKind::Leaf, cx);
+    register_menu(parent, MenuKind::Root, cx);
+    register_menu(menu.focus_handle(cx).downgrade(), MenuKind::Leaf, cx);
 }
 
 fn handle_arrow(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
@@ -420,23 +373,17 @@ fn handle_arrow(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
         return;
     }
     let found = {
-        if !cx.has_global::<InboxMenus>() {
+        if !cx.has_global::<SettingsMenus>() {
             return;
         }
-        let menus = cx.global_mut::<InboxMenus>();
+        let menus = cx.global_mut::<SettingsMenus>();
         menus.0.retain(|m| m.focus.upgrade().is_some());
         menus.0.iter().find_map(|m| {
             let focus = m.focus.upgrade()?;
-            focus.is_focused(window).then(|| {
-                (
-                    focus,
-                    m.parent.as_ref().and_then(WeakFocusHandle::upgrade),
-                    m.kind,
-                )
-            })
+            focus.is_focused(window).then_some((focus, m.kind))
         })
     };
-    let Some((focus, parent, kind)) = found else {
+    let Some((focus, kind)) = found else {
         return;
     };
 
@@ -451,47 +398,6 @@ fn handle_arrow(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
             }
         }
         (MenuKind::Root, false) | (MenuKind::Leaf, true) => {}
-        (MenuKind::Branch, true) => {
-            // Every clickable entry in a branch menu is a submenu, and Confirm enters it
-            // unconditionally without consulting `submenu_anchor` or `parent_side`.
-            focus.dispatch_action(&Confirm { secondary: false }, window, cx);
-        }
-        (MenuKind::Branch, false) => {
-            focus.dispatch_action(&SelectLeft, window, cx);
-            if parent.as_ref().is_some_and(|p| !p.is_focused(window)) {
-                let stayed_here = focus.is_focused(window);
-                focus.dispatch_action(&SelectRight, window, cx);
-                if stayed_here {
-                    // Opposite-side branch: `SelectRight` focused the open child before returning
-                    // to `parent`, leaving the child's first item selected. Clear any rendered
-                    // leaf child and keep focus on `parent`.
-                    let leaf_children: Vec<FocusHandle> = cx
-                        .try_global::<InboxMenus>()
-                        .map(|menus| {
-                            menus
-                                .0
-                                .iter()
-                                .filter(|m| m.kind == MenuKind::Leaf)
-                                .filter(|m| {
-                                    m.parent
-                                        .as_ref()
-                                        .and_then(WeakFocusHandle::upgrade)
-                                        .is_some_and(|p| p == focus)
-                                })
-                                .filter_map(|m| m.focus.upgrade())
-                                .filter(|h| h.is_rendered(window))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for child in leaf_children {
-                        child.dispatch_action(&SelectLeft, window, cx);
-                    }
-                    if let Some(parent) = &parent {
-                        parent.focus(window, cx);
-                    }
-                }
-            }
-        }
         (MenuKind::Leaf, false) => {
             focus.dispatch_action(&SelectLeft, window, cx);
             if focus.is_focused(window) {
@@ -503,84 +409,19 @@ fn handle_arrow(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     cx.stop_propagation();
 }
 
-/// Adds a submenu per cluster in `groups` to `menu`. Every submenu stays inside the window, as
-/// the menu does, and scrolls when it is taller.
-pub(super) fn add_groups(
-    mut menu: PopupMenu,
-    groups: Vec<Group>,
-    window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) -> PopupMenu {
-    register_menu(&menu, None, MenuKind::Root, cx);
-    let root = menu.focus_handle(cx).downgrade();
-    let most = menu_fit::submenu_chars(window);
-    for group in groups {
-        let group = Rc::new(group);
-        let root = root.clone();
-        menu = menu.submenu(group.title(most), window, cx, move |sub, window, cx| {
-            let sub = menu_fit::fit_menu(sub, window);
-            register_menu(&sub, Some(root.clone()), MenuKind::Branch, cx);
-            cluster_menu(sub, &group, window, cx)
-        });
-    }
-    menu
-}
-
-/// A cluster's submenu: its [`Group::shown`] alerts by level, then every alert when there are more.
-fn cluster_menu(
-    mut menu: PopupMenu,
-    group: &Rc<Group>,
-    window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) -> PopupMenu {
-    let cluster = menu.focus_handle(cx).downgrade();
-    let shown = group.shown();
-    if shown.is_empty() {
-        menu = menu.label("Nothing open");
-    }
-    menu = add_by_level(menu, &cluster, shown.into_iter(), window, cx);
-    if group.has_more() {
-        let all = Rc::clone(group);
-        menu = menu.separator().submenu(
-            format!("All {} alerts", group.rows.len()),
-            window,
-            cx,
-            move |sub, window, cx| {
-                let sub = menu_fit::fit_menu(sub, window);
-                let all_focus = sub.focus_handle(cx).downgrade();
-                register_menu(&sub, Some(cluster.clone()), MenuKind::Branch, cx);
-                add_by_level(sub, &all_focus, all.rows.iter(), window, cx)
-            },
-        );
-    }
-    menu
-}
-
-/// Adds `rows`, under a heading per level, most urgent first and newest first within a level.
-fn add_by_level<'a>(
-    mut menu: PopupMenu,
-    parent: &WeakFocusHandle,
-    rows: impl Iterator<Item = &'a Row>,
-    window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) -> PopupMenu {
-    let mut rows: Vec<&Row> = rows.collect();
-    rows.sort_by_key(|r| r.level);
-    let mut level = None;
-    for row in rows {
-        if level != Some(row.level) {
-            level = Some(row.level);
-            menu = menu.label(row.level.heading());
-        }
-        let row = row.clone();
-        let parent = parent.clone();
-        let label = menu_fit::shorten(&row.label(), menu_fit::submenu_chars(window));
-        menu = menu.submenu(label, window, cx, move |sub, window, cx| {
+fn actions(row: Row) -> impl IntoElement + use<> {
+    Button::new(SharedString::from(format!("alert-actions-{}", row.tag)))
+        .xsmall()
+        .label("Actions")
+        .tooltip(row.text.clone())
+        .tab_stop(true)
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |sub, window, cx| {
+            menu_fit::dismiss_when_shrunk(window, cx);
             let mut open = row.can_open(cx);
-            let sub = alert_menu(menu_fit::fit_menu(sub, window), &row, &open);
-            register_menu(&sub, Some(parent.clone()), MenuKind::Leaf, cx);
-            // PopupMenu builds even hidden leaves immediately. Rebuild in place only
-            // when availability changes, so unrelated updates don't reset selection.
+            let sub = alert_menu(menu_fit::fit_menu(sub, window), &row, &open, window, cx);
+
+            // Rebuild only when availability changes, so unrelated updates
+            // don't reset selection.
             if let Some(alerts) = cx.try_global::<super::Alerts>() {
                 let model = alerts.0.read(cx).model.clone();
                 let row = row.clone();
@@ -588,33 +429,26 @@ fn add_by_level<'a>(
                     let current = row.can_open(cx);
                     if current != open {
                         open = current;
-                        menu.rebuild(window, cx, |menu, _, _| alert_menu(menu, &row, &open));
+                        menu.rebuild(window, cx, |menu, window, cx| {
+                            alert_menu(menu, &row, &open, window, cx)
+                        });
                     }
                 })
                 .detach();
             }
             sub
-        });
-    }
-    menu
+        })
 }
 
 /// What can be done with one alert, each entry saying only what it does.
-fn alert_menu(mut menu: PopupMenu, row: &Row, open: &Result<(), String>) -> PopupMenu {
+fn alert_menu(
+    mut menu: PopupMenu,
+    row: &Row,
+    open: &Result<(), String>,
+    window: &Window,
+    cx: &App,
+) -> PopupMenu {
     let tag = row.tag.clone();
-    // The whole alert, which its entry may show cut short, then when it was raised.
-    let text = SharedString::from(row.text.clone());
-    menu = menu
-        .item(
-            PopupMenuItem::element(move |window, _| {
-                menu_fit::wrapped_label(text.clone()).max_w(menu_fit::note_width(window))
-            })
-            .disabled(true),
-        )
-        .label(row.when.clone());
-    if let Some(unsent) = &row.unsent {
-        menu = menu.label(unsent.clone());
-    }
     menu = menu.item(match open {
         Ok(()) => {
             PopupMenuItem::new("Open").on_click(registry::on_click(OpenAlert { tag: tag.clone() }))
@@ -642,11 +476,286 @@ fn alert_menu(mut menu: PopupMenu, row: &Row, open: &Result<(), String>) -> Popu
             }
         }
     }
+    if open.is_ok()
+        && !row.acknowledged
+        && row.level.needs_attention()
+        && let Some(workspace) = crate::ui::closing::workspace(window, cx)
+    {
+        menu = workspace.read(cx).alert_live_actions(menu, &tag, cx);
+    }
     menu.item(match open.as_ref().and(row.investigate.as_ref()) {
         Ok(_) => PopupMenuItem::new("Investigate with agent (copies a prompt)")
             .on_click(registry::on_click(InvestigateAlert { tag })),
         Err(why) => PopupMenuItem::new(format!("Investigate unavailable: {why}")).disabled(true),
     })
+}
+
+fn age(seconds: i64) -> String {
+    match seconds {
+        ..=59 => "<1m".into(),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86400 => format!("{}h {}m", seconds / 3600, seconds / 60 % 60),
+        _ => format!("{}d {}h", seconds / 86400, seconds / 3600 % 24),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+enum FilterField {
+    #[default]
+    Cluster,
+    Set,
+    Namespace,
+    Severity,
+}
+
+impl FilterField {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cluster => "Cluster",
+            Self::Set => "Set",
+            Self::Namespace => "Namespace",
+            Self::Severity => "Severity",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub(in crate::ui) struct SetAlertFilter {
+    field: FilterField,
+    value: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub(in crate::ui) struct ClearAlertFilters;
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub(in crate::ui) struct ShowAlertHistory {
+    tag: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub(in crate::ui) struct CloseAlertHistory;
+
+impl Workspace {
+    pub(in crate::ui) fn bind_alert_actions<B: registry::Bind<Self>>(bind: B) -> B {
+        bind.bind::<SetAlertFilter>(|ws, action, _, cx| {
+            ws.change_alert_filters(
+                |f| {
+                    if let Some(value) = &action.value {
+                        f.choices.insert(action.field, value.clone());
+                    } else {
+                        f.choices.remove(&action.field);
+                    }
+                },
+                cx,
+            )
+        })
+        .bind::<ClearAlertFilters>(|ws, _, _, cx| {
+            ws.change_alert_filters(|f| f.choices.clear(), cx)
+        })
+        .bind::<ShowAlertHistory>(|ws, action, _, cx| {
+            ws.change_alert_filters(|f| f.history_tag = Some(action.tag.clone()), cx)
+        })
+        .bind::<CloseAlertHistory>(|ws, _, _, cx| {
+            ws.change_alert_filters(|f| f.history_tag = None, cx)
+        })
+    }
+}
+
+#[derive(Default)]
+pub(in crate::ui) struct Filters {
+    choices: BTreeMap<FilterField, String>,
+    /// Follow the recovery tag, even when changed identities are renumbered.
+    history_tag: Option<String>,
+}
+
+impl Filters {
+    fn matches(&self, cluster: &str, row: &Row) -> bool {
+        self.choices.iter().all(|(&field, value)| match field {
+            FilterField::Cluster => cluster == value,
+            FilterField::Set => row.sets.contains(value),
+            FilterField::Namespace => row.namespace.as_ref() == Some(value),
+            FilterField::Severity => row.level.heading() == value,
+        })
+    }
+
+    fn picker(&self, field: FilterField, options: BTreeSet<String>) -> impl IntoElement + use<> {
+        let current = self.choices.get(&field).cloned();
+        let title = field.label();
+        let label = current.as_deref().unwrap_or("All");
+        Button::new(SharedString::from(format!("alerts-filter-{title}")))
+            .xsmall()
+            .tab_stop(true)
+            .label(format!("{title}: {}", middle_truncate(label, 22)))
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, window, cx| {
+                menu_fit::dismiss_when_shrunk(window, cx);
+                let mut menu = menu_fit::fit_menu(menu, window);
+                for value in std::iter::once(None).chain(options.iter().cloned().map(Some)) {
+                    let name = value.as_deref().unwrap_or("All");
+                    menu = menu.item(
+                        PopupMenuItem::new(menu_fit::shorten(
+                            name,
+                            menu_fit::submenu_chars(window),
+                        ))
+                        .checked(current == value)
+                        .on_click(registry::on_click(SetAlertFilter { field, value })),
+                    );
+                }
+                menu
+            })
+    }
+}
+
+pub(in crate::ui) fn render(
+    filters: &Filters,
+    sets: &[flint_core::cluster_sets::ClusterSet],
+    focus: &FocusHandle,
+    cx: &Context<Workspace>,
+) -> AnyElement {
+    let center = cx.global::<super::Alerts>().0.read(cx);
+    let groups = center.inbox(sets, cx);
+    let rows = || groups.iter().flat_map(|group| group.rows.iter());
+    let mut bar = h_flex()
+        .flex_wrap()
+        .gap_2()
+        .flex_none()
+        .child(heading(center.view_count(), rows().count()))
+        .children(super::render_button(cx));
+    let history = filters.history_tag.as_ref().and_then(|tag| {
+        groups
+            .iter()
+            .position(|group| group.rows.iter().any(|row| row.tag == *tag))
+    });
+    if let Some(index) = history {
+        let cluster = &groups[index].label;
+        bar = bar.child(format!("Incident history · {cluster}")).child(
+            Button::new("alerts-back")
+                .xsmall()
+                .tab_stop(true)
+                .label("Back to alerts")
+                .on_click(registry::on_click(CloseAlertHistory)),
+        );
+    } else {
+        bar = bar
+            .child(filters.picker(
+                FilterField::Cluster,
+                groups.iter().map(|g| g.label.clone()).collect(),
+            ))
+            .child(filters.picker(
+                FilterField::Set,
+                sets.iter().map(|s| s.name.clone()).collect(),
+            ))
+            .child(filters.picker(
+                FilterField::Namespace,
+                rows().filter_map(|r| r.namespace.clone()).collect(),
+            ))
+            .child(filters.picker(
+                FilterField::Severity,
+                rows().map(|r| r.level.heading().to_owned()).collect(),
+            ))
+            .child(
+                Button::new("alerts-clear")
+                    .xsmall()
+                    .ghost()
+                    .tab_stop(true)
+                    .label("Clear filters")
+                    .on_click(registry::on_click(ClearAlertFilters)),
+            );
+        if center.view_count() > 0 {
+            bar = bar.child(
+                Button::new("alerts-ack-all")
+                    .xsmall()
+                    .tab_stop(true)
+                    .label("Acknowledge all")
+                    .tooltip("Acknowledge every alert, including those hidden by filters")
+                    .on_click(registry::on_click(super::AcknowledgeAllAlerts)),
+            );
+        }
+    }
+
+    let mut list = v_flex()
+        .id("alerts-list")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .gap_2();
+    let mut empty = true;
+    for (index, mut group) in groups.into_iter().enumerate() {
+        if let Some(chosen) = history {
+            if chosen != index {
+                continue;
+            }
+        } else {
+            group.rows.retain(|row| filters.matches(&group.label, row));
+        }
+        if group.rows.is_empty() {
+            continue;
+        }
+        empty = false;
+        list = list.child(div().flex_none().pt_2().child(group.title(80)));
+        if history.is_none() {
+            group.rows.sort_by_key(|row| (!row.is_new(), row.level));
+        }
+        for row in group.rows {
+            let mut controls = h_flex()
+                .flex_wrap()
+                .gap_2()
+                .text_xs()
+                .child(row.level.heading())
+                .child(format!("{} ago · {}", row.age, row.when))
+                .children(row.unsent.clone());
+            if row.level == Level::Other && history.is_none() {
+                let tag = row.tag.clone();
+                controls = controls.child(
+                    Button::new(SharedString::from(format!("alert-history-{}", row.tag)))
+                        .xsmall()
+                        .tab_stop(true)
+                        .label("Incident history")
+                        .on_click(registry::on_click(ShowAlertHistory { tag })),
+                );
+            }
+            let label = row.label();
+            list = list.child(
+                v_flex()
+                    .id(SharedString::from(format!("alert-row-{}", row.tag)))
+                    .aria_label(label.clone())
+                    .flex_none()
+                    .gap_1()
+                    .p_2()
+                    .border_1()
+                    .rounded_md()
+                    .border_color(cx.theme().border)
+                    .child(div().min_w_0().child(label))
+                    .child(controls.child(actions(row)))
+                    .test_support(),
+            );
+        }
+    }
+    if empty {
+        list = list.child(if center.recent_alerts().next().is_none() {
+            "No alerts recorded yet."
+        } else {
+            "No alerts match these filters."
+        });
+    }
+    v_flex()
+        .id("alerts-view")
+        .test_support()
+        .track_focus(focus)
+        .size_full()
+        .p_3()
+        .gap_2()
+        .child(bar)
+        .child(list)
+        .into_any_element()
 }
 
 #[cfg(test)]

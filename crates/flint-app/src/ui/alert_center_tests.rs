@@ -1563,12 +1563,7 @@ async fn show_alerts_dismisses_the_namespace_popover(cx: &mut TestAppContext) {
     t.dispatch(cx, "workspace::ShowAlerts", serde_json::Value::Null)
         .unwrap();
     assert!(t.find(cx, "ns-all").is_none());
-    assert_eq!(t.find(cx, "popup-menu").unwrap().focused(), Some(true));
-
-    t.press(cx, "escape");
-    assert!(t.find(cx, "popup-menu").is_none());
-    assert!(t.find(cx, "ns-all").is_none());
-    assert_eq!(t.find(cx, "alerts-menu").unwrap().focused(), Some(true));
+    assert_eq!(t.find(cx, "alerts-view").unwrap().focused(), Some(true));
 }
 
 #[gpui_kit::test]
@@ -1603,14 +1598,10 @@ async fn acknowledging_in_the_inbox_updates_the_rows_and_count(cx: &mut TestAppC
     );
     t.dispatch(cx, "workspace::ShowAlerts", serde_json::Value::Null)
         .unwrap();
-    assert_eq!(t.find(cx, "popup-menu").unwrap().focused(), Some(true));
-    t.press(cx, "escape");
-    t.dispatch(
-        cx,
-        "workspace::AcknowledgeAlert",
-        serde_json::json!({"tag": tag}),
-    )
-    .unwrap();
+    t.click(cx, format!("alert-actions-{tag}"));
+    for key in ["down", "down", "enter"] {
+        t.press(cx, key);
+    }
     let after = state(cx);
     assert_eq!(after.unacknowledged, 1);
     assert_eq!(after.recent[0].tag, tag);
@@ -2547,18 +2538,19 @@ fn alerts_off_everywhere_record_incidents_and_send_nothing() {
 }
 
 #[gpui_kit::test]
-async fn show_alerts_reaches_the_inbox_on_home(cx: &mut TestAppContext) {
+async fn show_alerts_reaches_the_view_on_home(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     cx.update(|cx| super::install(&t.model, cx));
     t.dispatch(cx, "workspace::OpenHome", serde_json::Value::Null)
         .unwrap();
-    assert!(t.find(cx, "alerts-menu").is_some(), "Home shows the inbox");
+    assert!(
+        t.find(cx, "alerts-menu").is_some(),
+        "Home shows notification settings"
+    );
     t.dispatch(cx, "workspace::ShowAlerts", serde_json::Value::Null)
         .unwrap();
-    assert_eq!(t.find(cx, "popup-menu").unwrap().focused(), Some(true));
-    t.press(cx, "escape");
-    assert_eq!(t.find(cx, "alerts-menu").unwrap().focused(), Some(true));
+    assert_eq!(t.find(cx, "alerts-view").unwrap().focused(), Some(true));
 }
 
 /// The history `tracker` would save, read back by a tracker of a new run.
@@ -3020,4 +3012,40 @@ fn a_problem_rows_snooze_never_reaches_back_to_an_older_raise() {
         "left as it was"
     );
     assert_eq!(tracker.problem_alert(PROD, SERVER, &key), None);
+}
+
+#[gpui_kit::test]
+async fn a_recovery_links_to_its_clusters_incident_history(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let center = cx.update(|cx| {
+        super::install(&t.model, cx);
+        cx.global::<super::Alerts>().0.clone()
+    });
+    let (alpha, beta, recovery) = center.update(cx, |center, cx| {
+        let alpha = center.summary_alert_for_test("kind-alpha", cx);
+        let beta = center.summary_alert_for_test("kind-beta", cx);
+        let cluster = center
+            .model
+            .read(cx)
+            .clusters
+            .iter()
+            .find(|c| c.info.name == "kind-alpha")
+            .unwrap();
+        let event = AlertEvent::ClusterAvailable {
+            cluster: "kind-alpha".into(),
+        };
+        let recovery =
+            center
+                .tracker
+                .record(event, &input(cluster, Reading::Lost), Timestamp::now());
+        (alpha, beta, recovery.tag)
+    });
+    t.dispatch(cx, "workspace::ShowAlerts", serde_json::Value::Null)
+        .unwrap();
+    t.click(cx, format!("alert-history-{recovery}"));
+    assert!(t.find(cx, format!("alert-actions-{alpha}")).is_some());
+    assert!(t.find(cx, format!("alert-actions-{beta}")).is_none());
+    t.click(cx, "alerts-back");
+    assert!(t.find(cx, format!("alert-actions-{beta}")).is_some());
 }

@@ -198,59 +198,27 @@ fn acknowledging_a_crashing_pod_leaves_the_next_pods_alert_unacknowledged() -> R
     Ok(())
 }
 
-/// Opens the Alerts menu and the actions of the newest alert of the last cluster it lists, by
-/// keyboard: Up wraps to the menu's last entry, and Enter opens a submenu with its first entry
-/// selected. `heading` is the inbox's, which shows once the menu is drawn.
-fn open_alert_actions(app: &App, heading: &str) -> Result<()> {
-    app.click("alerts-menu")?;
-    app.wait_for("/menu/entries", Any(json!({"label": heading})))?;
-    app.wait_for("/focus", Equals("menu".into()))?;
-    // The cluster's entry, then its newest alert, whose first action is Open.
-    app.press_key("up")?;
-    app.press_key("enter")?;
-    app.press_key("enter")?;
-    Ok(())
-}
-
-// covers #1159: the inbox groups alerts by cluster, and its labelled actions snooze and open one.
+// covers #1342: the sidebar lists the watched cluster's alert and acts on its exact tag.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
-fn the_inbox_groups_by_cluster_and_snoozes_and_opens_an_alert() -> Result<()> {
+fn the_alerts_view_snoozes_and_opens_an_alert() -> Result<()> {
     let two = TwoClusters::start()?;
-    let app =
-        App::launch(AppOptions::new(two.kubeconfig()).settings("desktop_notifications = true\n"))?;
-    connect(&app, TwoClusters::A)?;
+    let app = App::launch(
+        AppOptions::new(two.kubeconfig())
+            .settings(&watching_settings(&two, ""))
+            .kept_watching(TwoClusters::A),
+    )?;
+    connect(&app, TwoClusters::B)?;
+    app.click("open-alerts")?;
+    app.wait_for("/main/view", Equals("alerts".into()))?;
     app.wait_for("/alerts/checked", Contains(TwoClusters::A.into()))?;
     two.a.add_pod(crashing_pod("inbox-crash"));
     let state = app.wait_for("/alerts/unacknowledged", Equals(1.into()))?;
     let tag = only_alert_tag(&state)?;
 
-    // One entry for the cluster, saying what is new on it, instead of one per alert.
-    app.click("alerts-menu")?;
-    let state = app.wait_for("/menu/entries", Any(json!({"label": "Alerts: 1 new of 1"})))?;
-    let entries = state["menu"]["entries"]
-        .as_array()
-        .context("menu entries")?;
-    let cluster = entries
-        .iter()
-        .filter_map(|e| e["label"].as_str())
-        .find(|label| label.ends_with(": 1 critical (1 alert)"))
-        .context("the cluster's entry")?;
-    anyhow::ensure!(cluster.contains("fake-a"), "{cluster}");
-    anyhow::ensure!(
-        !entries
-            .iter()
-            .any(|e| e["label"] == "Snooze 1 h" || e["label"] == "Open"),
-        "an alert's actions stay in its own submenu: {entries:?}"
-    );
-    app.press_key("escape")?;
-    app.wait_for("/menu", Equals(Value::Null))?;
-
-    // Open, Acknowledge, then Snooze 1 h.
-    open_alert_actions(&app, "Alerts: 1 new of 1")?;
-    app.press_key("down")?;
-    app.press_key("down")?;
-    app.press_key("enter")?;
+    anyhow::ensure!(state["active_cluster"] == TwoClusters::B, "{state}");
+    app.click(&format!("alert-actions-{tag}"))?;
+    choose_menu_entry(&app, "Snooze 1 h")?;
     app.wait_for("/alerts/unacknowledged", Equals(0.into()))?;
     app.wait_for(
         "/alerts/recent",
@@ -258,10 +226,12 @@ fn the_inbox_groups_by_cluster_and_snoozes_and_opens_an_alert() -> Result<()> {
     )?;
 
     // From another cluster, Open goes to the pod.
-    connect(&app, TwoClusters::B)?;
-    app.wait_for("/menu", Equals(Value::Null))?;
-    open_alert_actions(&app, "Alerts: 0 new of 1")?;
-    app.press_key("enter")?;
+    app.dispatch("workspace::OpenHome", Value::Null)?;
+    app.wait_for("/main/view", Equals("home".into()))?;
+    app.dispatch("workspace::ShowAlerts", Value::Null)?;
+    app.wait_for("/main/view", Equals("alerts".into()))?;
+    app.click(&format!("alert-actions-{tag}"))?;
+    choose_menu_entry(&app, "Open")?;
     app.wait_for("/active_cluster", Equals(TwoClusters::A.into()))?;
     app.wait_for("/detail/name", Equals("inbox-crash".into()))?;
     anyhow::ensure!(two.a.writes().is_empty() && two.b.writes().is_empty());
