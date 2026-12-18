@@ -1317,6 +1317,63 @@ async fn up_and_down_scroll_home_to_the_focused_control(cx: &mut TestAppContext)
     }
 }
 
+// #1302: closing a dialog over Home returns focus to Home (home_focus), not the workspace, so
+// Down moves through Home's controls without clicking first.
+#[gpui_kit::test]
+async fn closing_a_dialog_over_home_returns_focus_to_home(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    keep_watching(
+        cx,
+        &t,
+        &[
+            ("kind-alpha", KeepWatching::Off),
+            ("kind-beta", KeepWatching::NeedsConfirming),
+        ],
+    );
+    render(cx, &t);
+
+    // Launch Home (home.open is false, home_shown is true) and Home opened via OpenHome.
+    for open_explicitly in [false, true] {
+        if open_explicitly {
+            dispatch(cx, &t, "workspace::OpenHome", json!(null));
+            render(cx, &t);
+        }
+        // Focus sits on Home itself when the dialog opens, as it does for a user on Home.
+        t.focus_workspace(cx);
+        for _ in 0..12 {
+            if focus(cx, &t) == Focus::Home {
+                break;
+            }
+            t.press(cx, "tab");
+        }
+        assert_eq!(focus(cx, &t), Focus::Home);
+        dispatch(cx, &t, "flint::About", json!(null));
+        cx.wait_for(t.window, WAIT, |window, cx| window.has_active_dialog(cx))
+            .await;
+        dispatch(cx, &t, "ui::Confirm", json!(null));
+        cx.wait_for(t.window, WAIT, |window, cx| !window.has_active_dialog(cx))
+            .await;
+        assert_eq!(focus(cx, &t), Focus::Home);
+        t.press(cx, "down");
+        render(cx, &t);
+        assert_eq!(
+            t.find(cx, "home-order").unwrap().focused(),
+            Some(true),
+            "Down moves into Home's controls after the dialog closes"
+        );
+        t.press(cx, "down");
+        render(cx, &t);
+        assert_eq!(
+            t.find(cx, "home-open-kind-beta").unwrap().focused(),
+            Some(true),
+            "Down reaches the card header"
+        );
+    }
+}
+
 // #1157 and #1261: a cluster whose Keep Watching needs confirming, selected and read by its own
 // feed, is watching on Home as in the sidebar, and its card shows the counts that feed reads.
 // Against the fake API server: `b` is selected, but its Keep Watching was turned on for another

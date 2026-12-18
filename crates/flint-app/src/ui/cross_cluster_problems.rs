@@ -20,7 +20,7 @@ use jiff::{SignedDuration, Timestamp};
 
 use super::super::focus::AfterMove;
 use super::super::registry::{
-    self, OpenCrossClusterProblem, OpenObject, RecordObject, ToggleHomeProblems,
+    self, OpenCrossClusterProblem, OpenObject, RecordObject, RecordProblemRow, ToggleHomeProblems,
 };
 use super::FeedId;
 use super::cleaned;
@@ -738,6 +738,7 @@ impl Row {
                     feed: self.feed.clone(),
                 },
             ));
+        let record_action = self.record.clone();
         let record = self.record.clone().map(|record| {
             Button::new(format!("{id}-record"))
                 .accessibility_label(format!("Record {} on {}", self.object, self.cluster))
@@ -746,11 +747,21 @@ impl Row {
                 .label("Record")
                 // Down and Up move between the rows, not onto their buttons.
                 .tab_stop(false)
-                .tooltip("Keep its logs, events and usage on this computer while Flint runs")
+                .tooltip("Keep its logs, events and usage on this computer while Flint runs (R)")
                 .on_click(registry::on_click_in(focus.clone(), record))
         });
         h_flex()
             .id(format!("{id}-row"))
+            .when_some(record_action, |el, record| {
+                let target = focus.clone();
+                el.key_context(registry::PROBLEM_ROW).on_action(
+                    move |_: &RecordProblemRow, window, cx| {
+                        if let Err(e) = registry::dispatch_in(&target, &record, window, cx) {
+                            registry::report_refusal(&e, cx);
+                        }
+                    },
+                )
+            })
             .w_full()
             .min_w_0()
             .gap_1()
