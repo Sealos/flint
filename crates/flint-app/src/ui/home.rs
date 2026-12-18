@@ -2435,6 +2435,7 @@ mod tests {
                     HomeScroll {
                         scope: &self.focus,
                         scroll: &self.scroll,
+                        warning_anchor: ScrollAnchor::for_handle(self.scroll.clone()),
                         blocks: &self.blocks,
                         focused: false,
                     },
