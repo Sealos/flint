@@ -560,6 +560,9 @@ pub struct Settings {
     /// Covers only clusters with a telemetry feed, which watch mode On view never has.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop_notifications: Option<bool>,
+    /// Seconds without a full check before a kept cluster reports loss of coverage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage_loss_after_seconds: Option<u32>,
     /// Clusters kept watched in the background (ADR-0012), each bound to its server, with the
     /// background sign-in consent given for it, if any ([`crate::keep_watching::SavedSignIn`]).
     /// Change them through [`set_watched_cluster`] and [`set_watched_sign_in`].
@@ -678,6 +681,7 @@ impl Default for Settings {
             log_total_mib: DEFAULT_LOG_TOTAL_MIB,
             recordings: RecordingSettings::default(),
             desktop_notifications: None,
+            coverage_loss_after_seconds: None,
             watched_clusters: Vec::new(),
             cluster_alerts: Vec::new(),
             auto_record_clusters: Vec::new(),
@@ -1121,6 +1125,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "log_total_mib",
     "recordings",
     "desktop_notifications",
+    "coverage_loss_after_seconds",
     "cluster_alerts",
     "auto_record_clusters",
     "proxy",

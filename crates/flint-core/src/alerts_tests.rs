@@ -21,6 +21,7 @@ fn config() -> AlertConfig {
         burst_limit: 3,
         burst_window: SignedDuration::from_secs(5 * 60),
         unavailable_after: SignedDuration::from_secs(2 * 60),
+        coverage_loss_after: SignedDuration::from_secs(2 * 60),
         alert_on_existing: false,
     }
 }
@@ -821,6 +822,50 @@ fn unavailable_before_any_read_tracks_nothing() {
 }
 
 #[test]
+fn a_watched_feed_reports_once_after_ten_minutes_and_recovers_on_a_full_check() {
+    let mut engine = AlertEngine::new(AlertConfig::default());
+    let name = cluster();
+    let full = ClusterSnapshot::complete(&[]);
+    assert!(engine.observe(&name, at(0), full).unwrap().is_empty());
+    for minute in [1, 10] {
+        assert!(
+            engine
+                .observe_expected_unavailable(&name, at(minute))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let partial = ClusterSnapshot::Available {
+        problems: &[],
+        unchecked: &[ProblemKind::NodeNotReady],
+        unverified: &[],
+        partial: &[],
+    };
+    let down = engine
+        .observe_coverage_loss(&name, at(11), partial, CoverageLoss::Forbidden)
+        .unwrap();
+    assert!(matches!(
+        down.as_slice(),
+        [AlertEvent::ClusterUnavailable {
+            reason: Some(CoverageLoss::Forbidden),
+            ..
+        }]
+    ));
+    assert!(
+        engine
+            .observe_coverage_loss(&name, at(20), partial, CoverageLoss::Forbidden)
+            .unwrap()
+            .is_empty()
+    );
+    let back = engine.observe(&name, at(21), full).unwrap();
+    assert!(matches!(
+        back.as_slice(),
+        [AlertEvent::ClusterAvailable { .. }]
+    ));
+    assert!(engine.observe(&name, at(22), full).unwrap().is_empty());
+}
+
+#[test]
 fn an_expected_cluster_never_read_reports_unavailable_and_then_recovery() {
     let mut engine = AlertEngine::new(config());
     let name = cluster();
@@ -1071,6 +1116,7 @@ fn text_is_flints_wording_without_names() {
         highest: Some(ProblemSeverity::Critical),
     };
     let unavailable = |open| AlertEvent::ClusterUnavailable {
+        reason: None,
         cluster: name(),
         open,
     };

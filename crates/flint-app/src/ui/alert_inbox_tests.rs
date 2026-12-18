@@ -82,6 +82,7 @@ fn levels_follow_the_problem_severity_and_recoveries_need_nothing() {
     };
     assert_eq!(Level::of(&AlertEvent::Resolved(alert)), Level::Other);
     let unavailable = AlertEvent::ClusterUnavailable {
+        reason: None,
         cluster: "c".into(),
         open: 2,
     };

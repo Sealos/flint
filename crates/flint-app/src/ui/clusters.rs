@@ -1617,11 +1617,17 @@ mod tests {
 #[path = "clusters_tests.rs"]
 mod view_tests;
 
+/// A sign-in failure leaves Keep Watching on. A changed route must not inherit
+/// the previous server's watch.
+pub(super) fn watch_enabled(view: &KeepWatchView) -> bool {
+    match view.status {
+        KeepWatching::Watching | KeepWatching::SignInNeeded => true,
+        KeepWatching::NeedsConfirming => view.route.is_some() && view.route == view.grant_route,
+        KeepWatching::Paused | KeepWatching::Off => false,
+    }
+}
+
 /// Whether any of `views` is a cluster kept watching now.
-pub fn any_watching(
-    views: &std::collections::BTreeMap<ClusterId, flint_core::keep_watching::KeepWatchView>,
-) -> bool {
-    views
-        .values()
-        .any(|v| v.status == flint_core::keep_watching::KeepWatching::Watching)
+pub fn any_watching(views: &std::collections::BTreeMap<ClusterId, KeepWatchView>) -> bool {
+    views.values().any(watch_enabled)
 }

@@ -2034,6 +2034,7 @@ fn an_outage_leaves_crash_oom_and_image_pull_unchecked_rather_than_healthy() {
         burst_limit: 10,
         burst_window: SignedDuration::from_secs(5 * 60),
         unavailable_after: SignedDuration::from_secs(2 * 60),
+        coverage_loss_after: SignedDuration::from_secs(10 * 60),
         alert_on_existing: false,
     });
     let cluster: Arc<str> = Arc::from("cluster-a");

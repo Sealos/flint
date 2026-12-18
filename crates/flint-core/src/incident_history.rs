@@ -122,6 +122,8 @@ enum EventRecord {
     },
     ClusterUnavailable {
         open: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<crate::alerts::CoverageLoss>,
     },
     ClusterAvailable,
 }
@@ -156,8 +158,11 @@ impl Record {
                 untracked: s.untracked,
                 highest: s.highest,
             },
-            AlertEvent::ClusterUnavailable { open, .. } => {
-                EventRecord::ClusterUnavailable { open: *open }
+            AlertEvent::ClusterUnavailable { open, reason, .. } => {
+                EventRecord::ClusterUnavailable {
+                    open: *open,
+                    reason: *reason,
+                }
             }
             AlertEvent::ClusterAvailable { .. } => EventRecord::ClusterAvailable,
         };
@@ -231,9 +236,10 @@ impl Record {
                 untracked,
                 highest,
             }),
-            EventRecord::ClusterUnavailable { open } => AlertEvent::ClusterUnavailable {
+            EventRecord::ClusterUnavailable { open, reason } => AlertEvent::ClusterUnavailable {
                 cluster: Arc::clone(&cluster),
                 open,
+                reason,
             },
             EventRecord::ClusterAvailable => AlertEvent::ClusterAvailable {
                 cluster: Arc::clone(&cluster),

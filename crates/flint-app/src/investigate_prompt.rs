@@ -141,7 +141,7 @@ pub fn event_prompt(event: &AlertEvent) -> InvestigatePrompt {
         AlertEvent::Summary(summary) if summary.new > 0 || summary.untracked > 0 => {
             cluster_prompt(&summary.cluster, || render_summary(summary))
         }
-        AlertEvent::ClusterUnavailable { cluster, open } => {
+        AlertEvent::ClusterUnavailable { cluster, open, .. } => {
             cluster_prompt(cluster, || render_unavailable(cluster, *open))
         }
         AlertEvent::FleetSummary(_) => InvestigatePrompt::Disabled(DisabledReason::SeveralClusters),
@@ -324,6 +324,7 @@ mod tests {
             (summary_on("prod", 3, 2), "New problem groups: 3"),
             (
                 AlertEvent::ClusterUnavailable {
+                    reason: None,
                     cluster: Arc::from("prod"),
                     open: 4,
                 },
