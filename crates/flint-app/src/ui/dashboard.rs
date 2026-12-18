@@ -483,6 +483,8 @@ pub struct MetricTile {
     pub label: &'static str,
     /// `None` when there is no current sample.
     pub value: Option<String>,
+    /// Whole percent of allocatable for the displayed sample.
+    pub used_percent: Option<u64>,
     /// The current sample against this cluster's allocatable and threshold.
     pub level: ThresholdLevel,
     pub kept_steps: usize,
@@ -498,21 +500,27 @@ impl MetricTile {
         self.value.as_deref().unwrap_or(NO_VALUE)
     }
 
-    /// The current reading, also used on compact cluster cards.
-    fn current_description(&self) -> String {
+    fn current_description(&self, value: &str) -> String {
         let warning = if self.level == ThresholdLevel::Warning {
             " (over its threshold)"
         } else {
             ""
         };
-        format!("{}: {}{warning}", self.label, self.shown_value())
+        format!("{}: {value}{warning}", self.label)
     }
 
     pub fn description(&self) -> String {
         format!(
             "{}, threshold {}%",
-            self.current_description(),
+            self.current_description(self.shown_value()),
             self.threshold_percent
+        )
+    }
+
+    fn chart_label(&self, span: &str) -> String {
+        format!(
+            "{} history, {span}. Left and Right step through the chart; Home and End jump to the ends.",
+            self.label
         )
     }
 
@@ -539,6 +547,14 @@ pub(in crate::ui) fn history_span(steps: usize) -> String {
     }
 }
 
+/// Count slots from the first reading, including missed polls since then.
+fn collected_steps(values: &[Option<u64>]) -> usize {
+    values
+        .iter()
+        .position(Option::is_some)
+        .map_or(0, |first| values.len() - first)
+}
+
 /// Explain a retention cap first, otherwise report the span since the first collected sample.
 /// Missed polls inside that span remain visible as gaps.
 fn history_note(range_steps: usize, kept_steps: usize, values: &[Option<u64>]) -> Option<String> {
@@ -554,10 +570,7 @@ fn history_note(range_steps: usize, kept_steps: usize, values: &[Option<u64>]) -
         ));
     }
     let values = &values[values.len().saturating_sub(range_steps)..];
-    let collected = values
-        .iter()
-        .position(Option::is_some)
-        .map_or(0, |first| values.len() - first);
+    let collected = collected_steps(values);
     (collected < range_steps).then(|| {
         format!(
             "{} of {} collected so far",
@@ -1108,6 +1121,7 @@ fn metric_tile(
     let value = (current && recent)
         .then(|| latest_poll_total(input, resource))
         .flatten();
+    let used_percent = value.and_then(|used| used_percent(used, whole));
     let threshold_percent = input.thresholds.get(metric);
     let threshold = whole
         .filter(|&whole| whole > 0)
@@ -1118,9 +1132,8 @@ fn metric_tile(
         threshold_percent,
         threshold,
         value: value.map(format),
-        level: input
-            .thresholds
-            .evaluate(metric, value.and_then(|used| used_percent(used, whole))),
+        used_percent,
+        level: input.thresholds.evaluate(metric, used_percent),
         shape: Arc::new(SparklineShape::new(
             samples,
             times,

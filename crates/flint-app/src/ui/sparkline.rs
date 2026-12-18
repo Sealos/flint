@@ -1,7 +1,7 @@
 //! A small chart of a series with gaps, drawn as a min-max band with a line through it. A series
 //! with more samples than the chart has pixels is downsampled ([`downsample`]), so that a short
 //! spike stays visible at any window. [`SparklineShape`] is the pure geometry and text;
-//! [`sparkline`] paints it and shows a readout of the bucket under the pointer. A gap in the data
+//! [`sparkline_keyboard`] paints it and shows a readout of the bucket under the pointer. A gap in the data
 //! stays a gap in the line, never a drop to zero.
 
 use std::cell::Cell;
@@ -99,7 +99,7 @@ pub struct Plot {
 
 /// A series, oldest sample first, with `None` for each gap.
 ///
-/// The vertical scale runs from zero to the larger of the highest sample and the threshold.
+/// The scale runs from zero to the peak, extending to a nearby threshold.
 #[derive(Clone, Debug)]
 pub struct SparklineShape {
     values: Arc<[Option<u64>]>,
@@ -167,14 +167,14 @@ impl SparklineShape {
 
     /// The line and bands at `buckets` buckets.
     pub fn plot(&self, buckets: usize) -> Plot {
-        let top = self
-            .values()
-            .iter()
-            .flatten()
-            .copied()
-            .chain(self.threshold)
-            .max()
-            .unwrap_or(0);
+        let Some(peak) = self.values().iter().flatten().copied().max() else {
+            return Plot::default();
+        };
+        // Show the guide once usage reaches 80% of the threshold, including any breach.
+        let threshold = self
+            .threshold
+            .filter(|&limit| u128::from(peak) * 5 >= u128::from(limit) * 4);
+        let top = peak.max(threshold.unwrap_or_default());
         let scale = |value: u64| {
             if top == 0 {
                 0.
@@ -185,7 +185,7 @@ impl SparklineShape {
         let buckets = downsample(self.values(), buckets);
         let last = buckets.len().saturating_sub(1).max(1) as f64;
         let mut plot = Plot {
-            threshold: self.threshold.map(scale),
+            threshold: threshold.map(scale),
             ..Plot::default()
         };
         let mut run = Vec::new();
@@ -294,7 +294,7 @@ struct Hover {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Pixels from the left edge of the chart to the pointer, while it is over the chart.
     at: Option<f32>,
-    focus: Option<FocusHandle>,
+    focus: FocusHandle,
     cursor: Option<usize>,
 }
 
@@ -320,27 +320,18 @@ fn step_cursor(cursor: Option<usize>, key: CursorKey, buckets: usize) -> Option<
     }
 }
 
-/// `shape` painted in `color`, filling the element's bounds, with a readout under the pointer.
-pub fn sparkline(shape: SparklineShape, color: Hsla) -> impl IntoElement {
-    Sparkline {
-        shape: Arc::new(shape),
-        color,
-        keyboard_label: None,
-    }
-}
-
 /// A dashboard chart with a focusable readout for the same buckets the pointer inspects.
 pub fn sparkline_keyboard(shape: SparklineShape, color: Hsla, label: String) -> impl IntoElement {
     Sparkline {
         shape: Arc::new(shape),
         color,
-        keyboard_label: Some(label),
+        keyboard_label: label,
     }
 }
 
 #[derive(IntoElement)]
 struct Sparkline {
-    keyboard_label: Option<String>,
+    keyboard_label: String,
     shape: Arc<SparklineShape>,
     color: Hsla,
 }
@@ -350,10 +341,7 @@ impl RenderOnce for Sparkline {
         let hover = window.use_keyed_state("sparkline-hover", cx, |_, cx| Hover {
             bounds: Rc::default(),
             at: None,
-            focus: self
-                .keyboard_label
-                .as_ref()
-                .map(|_| cx.focus_handle().tab_stop(true)),
+            focus: cx.focus_handle().tab_stop(true),
             cursor: None,
         });
         let state = hover.read(cx);
@@ -362,9 +350,7 @@ impl RenderOnce for Sparkline {
         let samples = self.shape.values().len();
         let buckets = bucket_count(samples, width);
         let focus = state.focus.clone();
-        let cursor = state
-            .cursor
-            .filter(|_| focus.as_ref().is_some_and(|f| f.is_focused(window)));
+        let cursor = state.cursor.filter(|_| focus.is_focused(window));
         let pointer = state.at.map(|x| {
             (
                 bucket_at(x, width, buckets),
@@ -441,60 +427,56 @@ impl RenderOnce for Sparkline {
                         .test_support(),
                 )
             });
-        if let Some((label, focus)) = self.keyboard_label.zip(focus) {
-            // The border is always there, clear until focused, so that the plot does not shift.
-            chart
-                .border_1()
-                .border_color(theme.transparent)
-                .role(Role::Slider)
-                .aria_label(label)
-                .when_some(readout_text, |el, text| el.aria_value(text))
-                .focus(|style| style.border_color(theme.ring))
-                // Esc is Close Detail in the keymap, and bindings run before key listeners: take
-                // it here while a readout is open, and let it go on when none is.
-                .on_action(move |_: &crate::ui::registry::Close, _, cx| {
-                    let open = on_close.update(cx, |hover, cx| {
-                        let open = hover.cursor.take().is_some();
-                        if open {
-                            cx.notify();
-                        }
-                        open
-                    });
-                    if !open {
-                        cx.propagate();
-                    }
-                })
-                .on_key_down(move |event, _, cx| {
-                    if event.keystroke.modifiers.modified() {
-                        return;
-                    }
-                    let key = match event.keystroke.key.as_str() {
-                        "left" => CursorKey::Left,
-                        "right" => CursorKey::Right,
-                        "home" => CursorKey::Home,
-                        "end" => CursorKey::End,
-                        "escape" => CursorKey::Escape,
-                        _ => return,
-                    };
-                    let handled = on_key.update(cx, |hover, cx| {
-                        // Esc with no readout open is not the chart's: it goes on to close the
-                        // detail pane, as it does anywhere else.
-                        let handled = !matches!(key, CursorKey::Escape) || hover.cursor.is_some();
-                        let buckets = bucket_count(samples, plot_width(hover.bounds.get()));
-                        hover.cursor = step_cursor(hover.cursor, key, buckets);
+        // The border is always there, clear until focused, so that the plot does not shift.
+        chart
+            .border_1()
+            .border_color(theme.transparent)
+            .role(Role::Slider)
+            .key_context(crate::ui::registry::SPARKLINE)
+            .aria_label(self.keyboard_label)
+            .when_some(readout_text, |el, text| el.aria_value(text))
+            .focus(|style| style.border_color(theme.ring))
+            // Esc is Close Detail in the keymap, and bindings run before key listeners: take
+            // it here while a readout is open, and let it go on when none is.
+            .on_action(move |_: &crate::ui::registry::Close, _, cx| {
+                let open = on_close.update(cx, |hover, cx| {
+                    let open = hover.cursor.take().is_some();
+                    if open {
                         cx.notify();
-                        handled
-                    });
-                    if handled {
-                        cx.stop_propagation();
                     }
-                })
-                .test_support()
-                .track_focus(&focus)
-                .into_any_element()
-        } else {
-            chart.into_any_element()
-        }
+                    open
+                });
+                if !open {
+                    cx.propagate();
+                }
+            })
+            .on_key_down(move |event, _, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let key = match event.keystroke.key.as_str() {
+                    "left" => CursorKey::Left,
+                    "right" => CursorKey::Right,
+                    "home" => CursorKey::Home,
+                    "end" => CursorKey::End,
+                    "escape" => CursorKey::Escape,
+                    _ => return,
+                };
+                let handled = on_key.update(cx, |hover, cx| {
+                    // Esc with no readout open is not the chart's: it goes on to close the
+                    // detail pane, as it does anywhere else.
+                    let handled = !matches!(key, CursorKey::Escape) || hover.cursor.is_some();
+                    let buckets = bucket_count(samples, plot_width(hover.bounds.get()));
+                    hover.cursor = step_cursor(hover.cursor, key, buckets);
+                    cx.notify();
+                    handled
+                });
+                if handled {
+                    cx.stop_propagation();
+                }
+            })
+            .test_support()
+            .track_focus(&focus)
     }
 }
 
@@ -613,9 +595,15 @@ mod tests {
     fn threshold_and_samples_share_the_scale() {
         let series = shape(&[Some(20), Some(40)]);
         assert_eq!(series.plot(2).threshold, None);
-        let above = series.clone().with_threshold(Some(80)).plot(2);
-        assert_eq!(above.threshold, Some(1.));
-        assert_eq!(above.runs[0], [(0., 0.25), (1., 0.5)]);
+        let far = series.clone().with_threshold(Some(51)).plot(2);
+        assert_eq!(far, series.plot(2));
+        let near = series.clone().with_threshold(Some(50)).plot(2);
+        assert_eq!(near.threshold, Some(1.));
+        assert_eq!(near.runs[0], [(0., 0.4), (1., 0.8)]);
+        assert_eq!(
+            shape(&[None]).with_threshold(Some(0)).plot(1).threshold,
+            None
+        );
         let below = series.with_threshold(Some(20)).plot(2);
         assert_eq!(below.threshold, Some(0.5));
         assert_eq!(below.runs[0], [(0., 0.5), (1., 1.)]);
@@ -668,29 +656,41 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_focused_chart_reads_buckets_without_a_pointer(cx: &mut gpui_kit::TestAppContext) {
+    fn focused_card_chart_reads_buckets_instead_of_moving_cards_or_rows(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::ui::registry;
         use gpui_kit::component::ActiveTheme as _;
         use gpui_kit::test::TestWindowExt as _;
         use gpui_kit::{
-            AppContext as _, Context, IntoElement, ParentElement as _, Render, Styled as _, Window,
-            div, px,
+            AppContext as _, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+            Render, Styled as _, Window, div, px,
         };
 
         struct Chart;
         impl Render for Chart {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                div()
+                let card = div()
+                    .key_context(registry::HOME)
+                    .on_action(|_: &registry::FocusPreviousHomeCard, _, _| panic!("moved left"))
+                    .on_action(|_: &registry::FocusNextHomeCard, _, _| panic!("moved right"))
                     .w(px(150.))
                     .h(px(40.))
                     .child(super::sparkline_keyboard(
                         shape(&[Some(10), Some(20), Some(30)]),
                         cx.theme().primary,
                         "CPU history".into(),
-                    ))
+                    ));
+                div()
+                    .key_context(registry::WORKSPACE)
+                    .on_action(|_: &registry::SelectFirst, _, _| panic!("selected first row"))
+                    .on_action(|_: &registry::SelectLast, _, _| panic!("selected last row"))
+                    .child(card)
             }
         }
 
         cx.update(gpui_kit::init);
+        cx.update(registry::init);
         let window = cx.add_window(|_, _| Chart);
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);

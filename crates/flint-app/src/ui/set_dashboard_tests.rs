@@ -661,8 +661,8 @@ fn sparkline_color_uses_primary_when_healthy_and_level_color_otherwise() {
 }
 
 #[test]
-fn card_sparkline_uses_one_hour_window_span_label_and_threshold() {
-    use super::super::cluster_card::{CARD_HISTORY_RANGE, metric_span_label};
+fn card_metrics_use_allocatable_even_while_collecting() {
+    use super::super::cluster_card::CARD_HISTORY_RANGE;
     use flint_core::metrics_trend::STEPS_PER_HOUR;
     use flint_core::telemetry::{Allocatable, ClusterCapacity, NodeCapacity};
 
@@ -691,23 +691,64 @@ fn card_sparkline_uses_one_hour_window_span_label_and_threshold() {
     let cpu = card.cpu.unwrap();
     let memory = card.memory.unwrap();
 
-    // Retained series spans 6 h, while the card draws the last 1 h with its threshold guide.
+    // The full window is available to the dashboard, but one reading is not a chart.
     assert!(cpu.shape.values().len() > STEPS_PER_HOUR);
     let cpu_shape = cpu.history(CARD_HISTORY_RANGE);
     assert_eq!(cpu_shape.values().len(), STEPS_PER_HOUR);
     assert!(cpu_shape.plot(1).threshold.is_some());
     assert_eq!(cpu.level, ThresholdLevel::Warning);
-    assert_eq!(metric_span_label(&cpu, CARD_HISTORY_RANGE), "last 1 h");
+    assert_eq!(cpu.used_percent, Some(90));
+    assert!(cpu.card_history().is_none());
 
     let mem_shape = memory.history(CARD_HISTORY_RANGE);
     assert_eq!(mem_shape.values().len(), STEPS_PER_HOUR);
-    assert!(mem_shape.plot(1).threshold.is_some());
+    assert!(mem_shape.plot(1).threshold.is_none());
     assert_eq!(memory.level, ThresholdLevel::Healthy);
-    assert_eq!(metric_span_label(&memory, CARD_HISTORY_RANGE), "last 1 h");
+    assert_eq!(memory.used_percent, Some(6));
+    assert!(memory.card_history().is_none());
+}
 
-    let mut short = cpu;
-    short.kept_steps = STEPS_PER_HOUR / 2;
-    assert_eq!(metric_span_label(&short, CARD_HISTORY_RANGE), "last 30 min");
+fn card_series(now: Timestamp, values: Vec<Option<u64>>) -> Arc<super::super::SparklineShape> {
+    Arc::new(super::super::SparklineShape::new(
+        values,
+        Vec::new(),
+        now,
+        flint_core::metrics::POLL_INTERVAL,
+        super::super::format_cpu,
+    ))
+}
+
+#[test]
+fn card_history_counts_readings_and_preserves_gaps_inside_the_collected_span() {
+    use flint_core::metrics_trend::STEPS_PER_HOUR;
+    let now = Timestamp::from_second(1_800_000_000).unwrap();
+    let mut cpu = card(
+        member_with_metrics(
+            "a",
+            MetricsCheck::Current { nodes: 1 },
+            Some((now, 250, 64)),
+        ),
+        now,
+    )
+    .cpu
+    .unwrap();
+    let mut values = vec![None; STEPS_PER_HOUR + 1];
+    values[0] = Some(1); // Outside the card window.
+    values[STEPS_PER_HOUR - 3] = Some(2);
+    values[STEPS_PER_HOUR - 1] = Some(3);
+    cpu.shape = card_series(now, values.clone());
+    assert!(cpu.card_history().is_none());
+    values[STEPS_PER_HOUR - 2] = Some(4);
+    cpu.shape = card_series(now, values);
+    assert_eq!(
+        cpu.card_history().unwrap().values(),
+        &[Some(2), Some(4), Some(3), None]
+    );
+
+    cpu.shape = card_series(now, vec![Some(1); STEPS_PER_HOUR * 2]);
+    assert_eq!(cpu.card_history().unwrap().values().len(), STEPS_PER_HOUR);
+    cpu.kept_steps = STEPS_PER_HOUR / 2;
+    assert_eq!(cpu.card_history().unwrap().values().len(), cpu.kept_steps);
 }
 
 // View tests.
@@ -767,7 +808,7 @@ fn versions_follow_the_members_with_readable_feeds(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn draws_metrics_and_an_unavailable_reason_on_their_own_cards(cx: &mut TestAppContext) {
     let now = Timestamp::from_second(1_800_000_000).unwrap();
-    let model = build(
+    let mut model = build(
         vec![
             member_with_metrics(
                 "a",
@@ -782,6 +823,17 @@ async fn draws_metrics_and_an_unavailable_reason_on_their_own_cards(cx: &mut Tes
         ],
         now,
     );
+    let cpu = model
+        .cards
+        .iter_mut()
+        .find_map(|card| card.cpu.as_mut())
+        .unwrap();
+    let mut values = vec![None; 10];
+    values.extend([Some(100_000_000); 16]);
+    values[12] = None;
+    values[25] = Some(250_000_000);
+    cpu.shape = card_series(now, values);
+    cpu.used_percent = Some(25);
     cx.update(gpui_kit::init);
     let (window, _) = cx
         .update(|cx| {
@@ -797,18 +849,30 @@ async fn draws_metrics_and_an_unavailable_reason_on_their_own_cards(cx: &mut Tes
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         for (id, label) in [
-            ("set-card-cpu-a", "CPU: 250m, last 1 h"),
-            ("set-card-memory-a", "Memory: 64 MiB, last 1 h"),
+            ("set-card-cpu-a", "CPU: 250m · 25%, last 4 min"),
+            ("set-card-memory-a", "Memory: 64 MiB, Collecting"),
             ("set-card-note-b", "No metrics-server installed."),
         ] {
             assert_eq!(window.try_find(id).unwrap().label(), Some(label));
         }
-        for id in ["set-card-cpu-a", "set-card-memory-a"] {
-            assert_eq!(
-                window.within(id).find("history-window").label(),
-                Some("last 1 h")
-            );
+        let memory = window.within("set-card-memory-a");
+        assert_eq!(memory.find("history-window").label(), Some("Collecting"));
+        assert!(memory.try_find("sparkline").is_none());
+        let cpu = window.within("set-card-cpu-a");
+        assert_eq!(cpu.find("history-window").label(), Some("last 4 min"));
+        assert_eq!(
+            cpu.find("sparkline").label(),
+            Some("a, CPU history, last 4 min. Left and Right step through the chart; Home and End jump to the ends.")
+        );
+        for _ in 0..40 {
+            if window.within("set-card-cpu-a").find("sparkline").focused() == Some(true) {
+                break;
+            }
+            window.focus_next(cx);
+            window.render_frame(cx);
         }
+        window.press("left", cx);
+        assert!(window.within("set-card-cpu-a").find("sparkline-readout").label().unwrap().ends_with("  250m"));
     })
     .unwrap();
 }

@@ -8,7 +8,7 @@ use gpui_kit::component::{Selectable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::cluster_card::{level_color, metric_span_label, sparkline_color};
+use super::cluster_card::{level_color, sparkline_color};
 use super::overview::{
     CAPACITY_UNKNOWN, CapacityCard, CapacityPanel, InventoryCount, InventoryPanel, MAX_NODE_ROWS,
     MAX_PROBLEM_ROWS, NO_PROBLEMS, NO_PROBLEMS_SO_FAR, NodeRow, PROBLEMS_UNKNOWN, ProblemRow,
@@ -325,13 +325,13 @@ fn metric_tile(
     let color = level_color(tile.level, theme);
     let line = sparkline_color(tile.level, theme);
     let shape = tile.history(range);
-    let span = metric_span_label(tile, range);
-    let chart_label = format!(
-        "{} history, {span}. Left and Right step through the chart; Home and End jump to the ends.",
-        tile.label
+    let span = format!(
+        "last {}",
+        super::history_span(range.steps().min(tile.kept_steps))
     );
+    let chart_label = tile.chart_label(&span);
     let collection = history_note(range.steps(), tile.kept_steps, shape.values());
-    // The line is drawn only where the cluster's capacity gives it a place on the scale.
+    // Keep the configured threshold visible even when the guide is outside the plot.
     let threshold = tile
         .threshold
         .map(|_| format!("threshold {}%", tile.threshold_percent));

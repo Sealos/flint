@@ -32,7 +32,7 @@ use super::super::registry;
 use super::super::theme::severity_color;
 use super::super::tooltip_text::cap_width;
 use super::feed::{FeedId, ProblemLists, read};
-use super::sparkline::sparkline;
+use super::sparkline::{SparklineShape, sparkline_keyboard};
 use super::{
     DashboardStatus, HistoryRange, METRICS_WAITING, MetricTile, MetricsPanel, Missing, NO_VALUE,
     ProblemTile, category_name, history_span,
@@ -590,12 +590,20 @@ pub(in crate::ui) fn sparkline_color(level: ThresholdLevel, theme: &Theme) -> Hs
     }
 }
 
-/// The visible span label for `metric` at `range`, e.g. `last 1 h`.
-pub(in crate::ui) fn metric_span_label(metric: &MetricTile, range: HistoryRange) -> String {
-    format!(
-        "last {}",
-        history_span(range.steps().min(metric.kept_steps))
-    )
+impl MetricTile {
+    fn card_value(&self) -> String {
+        match self.used_percent {
+            Some(percent) => format!("{} · {percent}%", self.shown_value()),
+            None => self.shown_value().to_owned(),
+        }
+    }
+
+    /// Require three actual readings, then drop only the padding before the first.
+    pub(super) fn card_history(&self) -> Option<SparklineShape> {
+        let shape = self.history(CARD_HISTORY_RANGE);
+        shape.values().iter().flatten().nth(2)?;
+        Some(shape.tail(super::collected_steps(shape.values())))
+    }
 }
 
 /// The visible label of a short-workloads row for one kind, such as `Deployments short of replicas`.
@@ -685,13 +693,35 @@ pub(in crate::ui) fn count_link(
     }
 }
 
-fn metric_row(id: String, metric: &MetricTile, theme: &Theme) -> impl IntoElement {
-    let span = metric_span_label(metric, CARD_HISTORY_RANGE);
-    let shape = metric.history(CARD_HISTORY_RANGE);
-    let line = sparkline_color(metric.level, theme);
+fn metric_row(
+    card: &ClusterCard,
+    resource: &str,
+    metric: &MetricTile,
+    theme: &Theme,
+    part: &mut CardPart<'_>,
+) -> AnyElement {
+    let id = format!("set-card-{resource}-{}", card.cluster);
+    let value = metric.card_value();
+    let shape = metric.card_history();
+    let span = shape.as_ref().map_or_else(
+        || "Collecting".to_owned(),
+        |shape| format!("last {}", history_span(shape.values().len())),
+    );
+    let chart = shape.map(|shape| {
+        let label = format!("{}, {}", card.shown, metric.chart_label(&span));
+        let line = sparkline_color(metric.level, theme);
+        part(
+            id.clone(),
+            div()
+                .h(px(SPARKLINE_HEIGHT))
+                .w_full()
+                .child(sparkline_keyboard(shape, line, label))
+                .into_any_element(),
+        )
+    });
     v_flex()
         .id(SharedString::from(id))
-        .aria_label(format!("{}, {span}", metric.current_description()))
+        .aria_label(format!("{}, {span}", metric.current_description(&value)))
         .flex_1()
         .min_w_0()
         .gap_0p5()
@@ -699,29 +729,25 @@ fn metric_row(id: String, metric: &MetricTile, theme: &Theme) -> impl IntoElemen
             h_flex()
                 .justify_between()
                 .text_xs()
-                .child(div().text_color(theme.muted_foreground).child(metric.label))
+                .text_color(theme.muted_foreground)
+                .child(metric.label)
                 .child(
                     div()
-                        .text_color(level_color(metric.level, theme))
-                        .child(metric.shown_value().to_owned()),
+                        .id("history-window")
+                        .aria_label(span.clone())
+                        .child(span)
+                        .test_support(),
                 ),
         )
         .child(
             div()
-                .id("history-window")
-                .aria_label(span.clone())
                 .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(span)
-                .test_support(),
+                .text_color(level_color(metric.level, theme))
+                .child(value),
         )
-        .child(
-            div()
-                .h(px(SPARKLINE_HEIGHT))
-                .w_full()
-                .child(sparkline(shape, line)),
-        )
+        .children(chart)
         .test_support()
+        .into_any_element()
 }
 
 /// Wraps each control of a card, by a key of its own, so the screen can scroll to it.
@@ -909,19 +935,11 @@ pub(in crate::ui) fn render_card(
         .children(note)
         .children(rows)
         .when(card.cpu.is_some() || card.memory.is_some(), |el| {
-            el.child(
-                h_flex()
-                    .gap_2()
-                    .children(
-                        card.cpu
-                            .as_ref()
-                            .map(|m| metric_row(format!("set-card-cpu-{cluster}"), m, theme)),
-                    )
-                    .children(
-                        card.memory
-                            .as_ref()
-                            .map(|m| metric_row(format!("set-card-memory-{cluster}"), m, theme)),
-                    ),
-            )
+            let metrics = [("cpu", &card.cpu), ("memory", &card.memory)]
+                .into_iter()
+                .filter_map(|(resource, tile)| {
+                    Some(metric_row(card, resource, tile.as_ref()?, theme, part))
+                });
+            el.child(h_flex().gap_2().children(metrics))
         })
 }
