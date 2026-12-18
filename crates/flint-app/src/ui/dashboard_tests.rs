@@ -1035,6 +1035,14 @@ fn open(
     cx: &mut TestAppContext,
     model: DashboardModel,
 ) -> (AnyWindowHandle, Entity<DashboardView>) {
+    open_at(cx, model, size(px(900.), px(800.)))
+}
+
+fn open_at(
+    cx: &mut TestAppContext,
+    model: DashboardModel,
+    size: Size<Pixels>,
+) -> (AnyWindowHandle, Entity<DashboardView>) {
     cx.update(gpui_kit::init);
     let mut view = None;
     let window = cx
@@ -1043,7 +1051,7 @@ fn open(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
-                        size: size(px(900.), px(800.)),
+                        size,
                     })),
                     ..Default::default()
                 },
@@ -1092,6 +1100,51 @@ impl Render for KeyHost {
             .on_action(move |_: &crate::ui::registry::Close, _, _| closed.set(closed.get() + 1))
             .child(self.dashboard.clone())
     }
+}
+
+// Tab switches panes. Down and Up walk the tab stops within the dashboard.
+#[gpui_kit::test]
+async fn keyboard_focus_scrolls_to_the_last_inventory_row(cx: &mut TestAppContext) {
+    let mut model = full_model();
+    for count in &mut model.inventory.counts {
+        count.count = Some(1);
+    }
+    let last = ("dashboard-count", model.inventory.counts.len() - 1);
+    let (window, view) = open_at(cx, model, size(px(360.), px(200.)));
+    cx.update(crate::ui::registry::init);
+    cx.update_window(window, |_, window, cx| {
+        let dashboard = view.read(cx);
+        let scroll = dashboard.scroll.clone();
+        let focus = dashboard.focus.clone();
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        let viewport = scroll.bounds();
+        let assert_visible = |window: &Window| {
+            let count = window.find(last);
+            assert_eq!(count.focused(), Some(true));
+            let bounds = count.bounds();
+            assert!(
+                bounds.top() >= viewport.top() - px(1.)
+                    && bounds.bottom() <= viewport.bottom() + px(1.),
+                "last inventory count at {bounds:?}, outside {viewport:?}"
+            );
+        };
+
+        assert!(window.find(last).bounds().top() >= viewport.bottom());
+        for _ in crate::ui::focus::tab_stops_within(&focus, window, cx) {
+            window.press("down", cx);
+        }
+        assert_visible(window);
+        let bottom = scroll.offset().y;
+        assert!(bottom < px(0.));
+
+        // Wrap to the first control, then back to the last inventory count.
+        window.press("down", cx);
+        assert!(scroll.offset().y > bottom);
+        window.press("up", cx);
+        assert_visible(window);
+    })
+    .unwrap();
 }
 
 // covers UP-66: through the real keymap, where Home, End and Esc are the workspace's own keys, a

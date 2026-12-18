@@ -32,7 +32,7 @@ use jiff::Timestamp;
 use k8s_openapi::api::core::v1::{Event as KubeEvent, PersistentVolumeClaim};
 use serde::{Deserialize, Deserializer, de};
 
-use super::focus::cycle_focus_within;
+use super::focus::{RevealBlocks, Reveals, cycle_focus_within};
 use super::registry::{Bind, OnView, OpenObject, OpenView};
 
 #[path = "cluster_card.rs"]
@@ -1455,9 +1455,7 @@ pub struct DashboardView {
     lists: ProblemLists,
     focus: FocusHandle,
     scroll: ScrollHandle,
-    /// The history section, so that moving focus into it with the arrows brings it into view.
-    metrics_focus: FocusHandle,
-    metrics_anchor: ScrollAnchor,
+    blocks: RevealBlocks,
     /// Keeps the model current while the view is open.
     feed: feed::Feed,
 }
@@ -1466,15 +1464,13 @@ impl EventEmitter<DashboardEvent> for DashboardView {}
 
 impl DashboardView {
     pub fn new(model: DashboardModel, cx: &mut Context<Self>) -> Self {
-        let scroll = ScrollHandle::new();
         Self {
             model,
             range: HistoryRange::default(),
             lists: ProblemLists::new(),
             focus: cx.focus_handle(),
-            metrics_focus: cx.focus_handle(),
-            metrics_anchor: ScrollAnchor::for_handle(scroll.clone()),
-            scroll,
+            blocks: RevealBlocks::default(),
+            scroll: ScrollHandle::new(),
             feed: feed::Feed::default(),
         }
     }
@@ -1492,13 +1488,9 @@ impl DashboardView {
             .bind::<FocusPreviousLink>(|this, _, window, cx| this.move_focus(false, window, cx))
     }
 
-    /// Moves focus to the next or previous control, scrolling to the history section when that is
-    /// where it lands, as its controls may lie below the fold.
     fn move_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         cycle_focus_within(&self.focus, forward, window, cx);
-        if self.metrics_focus.contains_focused(window, cx) {
-            self.metrics_anchor.scroll_to(window, cx);
-        }
+        self.blocks.reveal_focused(&self.scroll, window, cx);
     }
 
     /// The objects behind `category`'s tile, as last read.
@@ -1595,6 +1587,7 @@ impl Render for DashboardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame_drawn();
         let links = self.drawn_links(cx);
+        let mut reveals = Reveals::new(&self.blocks, &self.scroll);
         let theme = cx.theme();
         let starting = self.model.status == DashboardStatus::Starting;
         v_flex()
@@ -1619,14 +1612,24 @@ impl Render for DashboardView {
                 &self.lists,
                 self.focus.clone(),
                 theme,
+                &mut reveals,
+                cx,
             ))
             .child(tiles::problems_section(
                 &self.model.problems,
                 &links,
                 starting,
                 theme,
+                &mut reveals,
+                cx,
             ))
-            .child(tiles::warnings_section(&self.model.warnings, &links, theme))
+            .child(tiles::warnings_section(
+                &self.model.warnings,
+                &links,
+                theme,
+                &mut reveals,
+                cx,
+            ))
             .child(tiles::capacity_section(
                 &self.model.capacity,
                 starting,
@@ -1636,13 +1639,16 @@ impl Render for DashboardView {
                 &self.model.metrics,
                 self.range,
                 self.focus.clone(),
-                (&self.metrics_focus, self.metrics_anchor.clone()),
                 theme,
+                &mut reveals,
+                cx,
             ))
             .child(tiles::inventory_section(
                 &self.model.inventory,
                 &links,
                 theme,
+                &mut reveals,
+                cx,
             ))
             .when(self.focus.is_focused(window), |el| {
                 el.child(super::theme::pane_focus_ring(theme))
