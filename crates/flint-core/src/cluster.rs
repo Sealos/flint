@@ -381,6 +381,13 @@ impl SafeErrorText {
         SafeErrorText(redact::safe_error_summary(text))
     }
 
+    /// An API server's own text, such as a condition's message, reduced as
+    /// [`redact::safe_server_error`] does: credentials, bearer values and quoted values hidden,
+    /// cut to one short line.
+    pub fn server(text: &str) -> Self {
+        SafeErrorText(redact::safe_server_error(text))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

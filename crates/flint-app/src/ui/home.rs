@@ -2034,6 +2034,7 @@ mod tests {
             affected: 0,
             reason: Some(ProblemReason::CrashLoopBackOff),
             since: None,
+            detail: None,
         }
     }
 

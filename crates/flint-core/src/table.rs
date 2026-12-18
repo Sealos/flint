@@ -22,6 +22,7 @@ use crate::api_error::{ApiError, ApiErrorKind};
 use crate::api_path::{self, PathError};
 use crate::cluster::{self, ClusterError};
 use crate::gitops;
+use crate::karpenter_protect;
 use crate::paging;
 use crate::read::{KindInfo, ListQuery};
 use crate::replicas::{ReplicaFacts, ReplicaKind};
@@ -77,6 +78,9 @@ pub enum ColumnRole {
     NamespacePods,
     NamespaceCpu,
     NamespaceMemory,
+    /// The Karpenter NodePool a node came from, from its `karpenter.sh/nodepool` label. Added by
+    /// Flint to node lists; a list draws it only while some row has one.
+    NodePool,
 }
 
 impl ColumnRole {
@@ -128,6 +132,7 @@ impl Column {
             ColumnRole::NamespacePods => "flint:namespace-pods".to_owned(),
             ColumnRole::NamespaceCpu => "flint:namespace-cpu".to_owned(),
             ColumnRole::NamespaceMemory => "flint:namespace-memory".to_owned(),
+            ColumnRole::NodePool => "flint:node-pool".to_owned(),
         }
     }
 
@@ -249,6 +254,13 @@ impl Row {
             .iter()
             .find(|(k, _)| &**k == key)
             .map(|(_, v)| &**v)
+    }
+
+    /// Whether Karpenter manages this node and its `karpenter.sh/do-not-disrupt` annotation
+    /// protects it ([`karpenter_protect::Protection::Protected`]). Read from the list's own
+    /// metadata; always false for a row that is not a node.
+    pub fn protected_from_disruption(&self) -> bool {
+        self.label(karpenter_protect::ROW_PROTECTED_KEY).is_some()
     }
 
     /// The Argo CD or Flux object managing this one, as [`gitops::ManagedBy`] prints it. Read from
@@ -543,6 +555,12 @@ pub(crate) struct MarkerAnnotations {
         deserialize_with = "text_or_none"
     )]
     flux_helm_namespace: Option<String>,
+    #[serde(
+        default,
+        rename = "karpenter.sh/do-not-disrupt",
+        deserialize_with = "text_or_none"
+    )]
+    karpenter_do_not_disrupt: Option<String>,
 }
 
 impl MarkerAnnotations {
@@ -888,6 +906,8 @@ enum CellSource {
     Namespace,
     Replicas,
     Aggregate,
+    /// The row's `karpenter.sh/nodepool` label.
+    NodePool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -984,6 +1004,7 @@ impl Layout {
         namespaced: bool,
         replica: Option<ReplicaKind>,
         namespace_totals: bool,
+        node_pool: bool,
         previous: Option<&Layout>,
     ) -> Layout {
         let mut columns: Vec<_> = defs
@@ -1023,6 +1044,9 @@ impl Layout {
         let replica = replica.map(|kind| ReplicaColumns::new(kind, defs));
         if let Some(replica) = replica {
             replica.add_column(&mut columns);
+        }
+        if node_pool {
+            add_node_pool_column(&mut columns);
         }
         let (columns, sources): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
         let columns = match previous {
@@ -1067,6 +1091,7 @@ impl Layout {
         &self,
         mut wire_cells: Vec<Value>,
         mut facts: Option<ReplicaFacts>,
+        node_pool: Option<&str>,
         interner: &mut Interner,
         now: i64,
     ) -> Box<[Cell]> {
@@ -1088,6 +1113,9 @@ impl Layout {
             .map(|(column, source)| match *source {
                 CellSource::Namespace => Cell::Namespace,
                 CellSource::Aggregate => Cell::Null,
+                CellSource::NodePool => {
+                    node_pool.map_or(Cell::Null, |pool| Cell::Text(interner.intern(pool)))
+                }
                 CellSource::Replicas => {
                     Cell::Replicas(Box::new(facts.take().expect("replica facts")))
                 }
@@ -1101,6 +1129,22 @@ impl Layout {
             })
             .collect()
     }
+}
+
+/// Inserts the NodePool column before Age, or last when there is no Age.
+fn add_node_pool_column(columns: &mut Vec<(Column, CellSource)>) {
+    let pool = (
+        Column {
+            description: "The Karpenter NodePool the node came from".into(),
+            ..Column::synthetic("NodePool", ColumnType::String, ColumnRole::NodePool)
+        },
+        CellSource::NodePool,
+    );
+    let at = columns
+        .iter()
+        .position(|(c, _)| c.role == ColumnRole::Age)
+        .unwrap_or(columns.len());
+    columns.insert(at, pool);
 }
 
 fn cell(value: Value, ty: ColumnType, role: ColumnRole, interner: &mut Interner, now: i64) -> Cell {
@@ -1141,6 +1185,14 @@ fn build_row(
     let facts = layout.replica.map(|replica| replica.facts(&cells, &object));
     let meta = object.metadata;
     let manager = row_manager(kind, &meta);
+    let nodes = kind.is_nodes();
+    let node_pool = meta
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get(karpenter_protect::NODE_POOL_LABEL))
+        .filter(|pool| nodes && !pool.is_empty())
+        .cloned();
+    let protected = nodes && row_protected(&meta, node_pool.is_some());
     let name = meta.name.filter(|n| !n.is_empty())?;
     let namespace = meta
         .namespace
@@ -1157,9 +1209,18 @@ fn build_row(
         .labels
         .unwrap_or_default()
         .iter()
-        .filter(|(k, _)| k.as_str() != gitops::ROW_MANAGER_KEY)
+        .filter(|(k, _)| {
+            k.as_str() != gitops::ROW_MANAGER_KEY
+                && k.as_str() != karpenter_protect::ROW_PROTECTED_KEY
+        })
         .map(|(k, v)| (interner.intern(k), interner.intern(v)))
         .collect();
+    if protected {
+        labels.push((
+            interner.intern(karpenter_protect::ROW_PROTECTED_KEY),
+            interner.intern("true"),
+        ));
+    }
     if let Some(manager) = manager {
         labels.push((
             interner.intern(gitops::ROW_MANAGER_KEY),
@@ -1185,7 +1246,7 @@ fn build_row(
         created: meta.creation_timestamp.as_deref().and_then(parse_timestamp),
         labels: labels.into_boxed_slice(),
         controller_owner,
-        cells: layout.cells(cells, facts, interner, now),
+        cells: layout.cells(cells, facts, node_pool.as_deref(), interner, now),
     })
 }
 
@@ -1207,6 +1268,33 @@ impl<'a> RowKind<'a> {
             replica: None,
         }
     }
+
+    /// Whether the rows are core Nodes, which get the NodePool column and protection marker.
+    pub fn is_nodes(self) -> bool {
+        is_nodes(self.group, self.kind)
+    }
+}
+
+/// Whether `group` and `kind` name core Nodes.
+pub(crate) fn is_nodes(group: Option<&str>, kind: &str) -> bool {
+    group == Some("") && kind == "Node"
+}
+
+/// Whether the node `meta` describes is protected from Karpenter disruption, as
+/// [`karpenter_protect::state`] reads a whole object: Karpenter manages it (`labelled` with a
+/// NodePool, or owned by a NodeClaim) and its `do-not-disrupt` is exactly `"true"`.
+fn row_protected(meta: &WireMeta, labelled: bool) -> bool {
+    let protects = meta
+        .annotations
+        .as_ref()
+        .and_then(|a| a.karpenter_do_not_disrupt.as_deref())
+        == Some("true");
+    let owned = || {
+        meta.owner_references.iter().flatten().any(|owner| {
+            owner.kind == "NodeClaim" && owner.api_version.starts_with("karpenter.sh/")
+        })
+    };
+    protects && (labelled || owned())
 }
 
 /// Who manages the object `meta` describes, as text.
@@ -1235,6 +1323,7 @@ pub(crate) fn next_layout(
     namespaced: bool,
     replica: Option<ReplicaKind>,
     namespace_totals: bool,
+    node_pool: bool,
     current: Option<&Layout>,
 ) -> Option<Layout> {
     if object.is_table() {
@@ -1242,7 +1331,14 @@ pub(crate) fn next_layout(
             .column_definitions
             .as_deref()
             .filter(|d| !d.is_empty())?;
-        let next = Layout::from_table(defs, namespaced, replica, namespace_totals, current);
+        let next = Layout::from_table(
+            defs,
+            namespaced,
+            replica,
+            namespace_totals,
+            node_pool,
+            current,
+        );
         let same = current.is_some_and(|c| {
             Arc::ptr_eq(&c.columns, &next.columns)
                 && c.sources == next.sources
@@ -1316,7 +1412,14 @@ pub(crate) fn object_rows(
     interner: &mut Interner,
     now: i64,
 ) -> Vec<Row> {
-    if let Some(next) = next_layout(&object, namespaced, kind.replica, false, layout.as_ref()) {
+    if let Some(next) = next_layout(
+        &object,
+        namespaced,
+        kind.replica,
+        false,
+        kind.is_nodes(),
+        layout.as_ref(),
+    ) {
         *layout = Some(next);
     }
     rows_with(object, kind, layout.as_ref(), interner, now)
@@ -2104,6 +2207,139 @@ pub(crate) mod tests {
         assert_eq!(rows[0].cell_text(3, 1000 + 75), "6m");
     }
 
+    fn node_table(rows: Vec<Value>) -> Value {
+        json!({"kind":"Table","metadata":{"resourceVersion":"5"},
+            "columnDefinitions":[
+                {"name":"Name","type":"string","format":"name","priority":0},
+                {"name":"Status","type":"string","format":"","priority":0},
+                {"name":"Roles","type":"string","format":"","priority":0},
+                {"name":"Age","type":"date","format":"","priority":0},
+                {"name":"Version","type":"string","format":"","priority":0}],
+            "rows": rows})
+    }
+
+    fn node_row(name: &str, metadata: Value) -> Value {
+        let mut metadata = metadata;
+        metadata["name"] = json!(name);
+        metadata["uid"] = json!(format!("uid-{name}"));
+        json!({"cells":[name,"Ready","<none>","5m","v1.31"],"object":{"metadata": metadata}})
+    }
+
+    fn node_rows(kind: RowKind<'_>, rows: Vec<Value>) -> (Layout, Vec<Row>) {
+        let mut layout = None;
+        let rows = object_rows(
+            parse(node_table(rows)),
+            false,
+            kind,
+            &mut layout,
+            &mut Interner::default(),
+            1000,
+        );
+        (layout.unwrap(), rows)
+    }
+
+    const NODES: RowKind<'static> = RowKind {
+        group: Some(""),
+        kind: "Node",
+        replica: None,
+    };
+
+    #[test]
+    fn node_lists_have_a_node_pool_column_from_karpenter_s_label() {
+        let (layout, rows) = node_rows(
+            NODES,
+            vec![
+                node_row("a", json!({"labels": {"karpenter.sh/nodepool": "general"}})),
+                node_row("b", json!({"labels": {"karpenter.sh/nodepool": ""}})),
+                node_row("c", json!({})),
+            ],
+        );
+        let names: Vec<&str> = layout.columns.iter().map(|c| &*c.name).collect();
+        assert_eq!(
+            names,
+            ["Name", "Status", "Roles", "NodePool", "Age", "Version"]
+        );
+        let pool = &layout.columns[3];
+        assert_eq!(pool.role, ColumnRole::NodePool);
+        assert_eq!(pool.key(), "flint:node-pool");
+        assert_eq!(pool.priority, 0);
+        assert_eq!(rows[0].cell_text(3, 0), "general");
+        assert_eq!(rows[1].cells[3], Cell::Null);
+        assert_eq!(rows[2].cells[3], Cell::Null);
+        // The server's own cells keep their places around it.
+        assert_eq!(rows[0].cells[4], Cell::Age);
+        assert_eq!(rows[0].cell_text(5, 0), "v1.31");
+    }
+
+    #[test]
+    fn other_lists_have_no_node_pool_column() {
+        let labelled = vec![node_row(
+            "a",
+            json!({"labels": {"karpenter.sh/nodepool": "general"}}),
+        )];
+        let other = RowKind {
+            group: Some("example.com"),
+            kind: "Node",
+            replica: None,
+        };
+        for kind in [RowKind::default(), other] {
+            let (layout, _) = node_rows(kind, labelled.clone());
+            assert!(
+                layout
+                    .columns
+                    .iter()
+                    .all(|c| c.role != ColumnRole::NodePool)
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_row_says_whether_karpenter_protection_holds_it() {
+        let pool = json!({"karpenter.sh/nodepool": "general"});
+        let protects = json!({"karpenter.sh/do-not-disrupt": "true"});
+        let claim = json!([{"apiVersion": "karpenter.sh/v1", "kind": "NodeClaim",
+                            "name": "c", "uid": "c"}]);
+        let (_, rows) = node_rows(
+            NODES,
+            vec![
+                node_row("labelled", json!({"labels": pool, "annotations": protects})),
+                node_row(
+                    "owned",
+                    json!({"annotations": protects, "ownerReferences": claim}),
+                ),
+                node_row("unmanaged", json!({"annotations": protects})),
+                node_row(
+                    "not-true",
+                    json!({"labels": pool,
+                           "annotations": {"karpenter.sh/do-not-disrupt": "yes"}}),
+                ),
+                node_row("unprotected", json!({"labels": pool})),
+                // A label of the marker's own name is not protection.
+                node_row(
+                    "forged",
+                    json!({"labels": {"karpenter.sh/nodepool": "general",
+                                      "flint:karpenter-protected": "true"}}),
+                ),
+            ],
+        );
+        let protected: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.protected_from_disruption())
+            .map(|row| &*row.name)
+            .collect();
+        assert_eq!(protected, ["labelled", "owned"]);
+
+        // Only nodes are read for it.
+        let (_, rows) = node_rows(
+            RowKind::default(),
+            vec![node_row(
+                "pod-like",
+                json!({"labels": pool, "annotations": protects}),
+            )],
+        );
+        assert!(!rows[0].protected_from_disruption());
+    }
+
     // covers UP-28
     #[test]
     fn non_table_responses_fall_back_to_name_namespace_age() {
@@ -2253,8 +2489,8 @@ mod namespace_columns_tests {
             {"name": "CPU", "type": "number"},
         ]))
         .unwrap();
-        let live = Layout::from_table(&defs, false, None, true, None);
-        let once = Layout::from_table(&defs, false, None, false, None);
+        let live = Layout::from_table(&defs, false, None, true, false, None);
+        let once = Layout::from_table(&defs, false, None, false, false, None);
         assert_eq!(live.columns.len(), once.columns.len() + 4);
         assert_eq!(live.columns[2].key(), "server:CPU");
         assert_eq!(live.columns[5].key(), "flint:namespace-cpu");
@@ -2262,13 +2498,14 @@ mod namespace_columns_tests {
         let cells = live.cells(
             vec!["ns".into(), "Active".into(), 5.into()],
             None,
+            None,
             &mut Interner::default(),
             0,
         );
         assert!(cells[3..].iter().all(|cell| *cell == Cell::Null));
 
         let fallback = Layout::fallback(false, true);
-        let cells = fallback.cells(Vec::new(), None, &mut Interner::default(), 0);
+        let cells = fallback.cells(Vec::new(), None, None, &mut Interner::default(), 0);
         assert_eq!(
             cells.as_ref(),
             [

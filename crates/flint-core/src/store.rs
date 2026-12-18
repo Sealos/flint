@@ -233,6 +233,8 @@ pub(crate) struct Store {
     kind: Box<str>,
     replica: Option<ReplicaKind>,
     namespace_totals: bool,
+    /// Its rows are core Nodes: their layout has the NodePool column.
+    nodes: bool,
     layout: Option<Layout>,
     rows: HashMap<Box<str>, Arc<Row>>,
     /// Rows of a list in progress; swapped in when it completes, so a relist never shows a
@@ -283,6 +285,7 @@ impl Store {
             kind: Box::default(),
             replica: None,
             namespace_totals: false,
+            nodes: false,
             layout: None,
             rows: HashMap::new(),
             pending: None,
@@ -299,6 +302,7 @@ impl Store {
         self.kind = kind.kind().into();
         self.replica = ReplicaKind::detect(Some(kind.group()), kind.kind());
         self.namespace_totals = kind.id() == KindId::namespaces();
+        self.nodes = crate::table::is_nodes(Some(kind.group()), kind.kind());
         self
     }
 
@@ -373,6 +377,7 @@ impl Store {
             self.namespaced,
             self.replica,
             self.namespace_totals,
+            self.nodes,
             slot.as_ref(),
         ) {
             if visible
@@ -461,6 +466,7 @@ impl Store {
             self.namespaced,
             self.replica,
             self.namespace_totals,
+            self.nodes,
             slot.as_ref(),
         ) else {
             return false;

@@ -41,6 +41,7 @@ mod external_secrets_set;
 mod fleet_plan;
 mod fleet_view;
 mod focus;
+mod held;
 mod helm_view;
 mod home;
 mod home_sets;

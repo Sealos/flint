@@ -186,6 +186,8 @@ struct Row {
     handle: Option<FocusHandle>,
     severity: ProblemSeverity,
     summary: &'static str,
+    /// The summary with its limit or condition message, cleaned for display.
+    description: String,
     reason: Option<&'static str>,
     age: String,
     count: usize,
@@ -199,6 +201,7 @@ impl Row {
             workload.as_ref().map(|(w, uid)| (w, uid.as_deref())),
             (&card.server, card.definition, card.fingerprint),
         );
+        let description = cleaned(&row.description());
         let scope = OpenScope {
             cluster: row.cluster,
             server: (!card.server.is_empty()).then(|| card.server.clone()),
@@ -238,6 +241,7 @@ impl Row {
             feed: card.feed.clone(),
             severity: row.severity,
             summary: row.summary,
+            description,
             reason: row.reason.map(ProblemReason::as_str),
             age: row.age.map_or_else(|| "Unknown age".to_owned(), age),
             count: row.count,
@@ -252,7 +256,7 @@ impl Row {
     }
 
     fn details(&self) -> String {
-        let mut text = format!("{} · {} · {}", self.severity(), self.summary, self.age);
+        let mut text = format!("{} · {} · {}", self.severity(), self.description, self.age);
         if let Some(reason) = self.reason {
             text.push_str(&format!(" · {reason}"));
         }
@@ -750,6 +754,7 @@ impl Row {
                 "Open {} on {}. {details}",
                 self.object, self.cluster
             ))
+            .tooltip(details.clone())
             .ghost()
             .w_full()
             .child(
@@ -829,6 +834,7 @@ impl CrossClusterProblems {
                     object: row.object.clone(),
                     severity: row.severity(),
                     summary: row.summary,
+                    description: row.description.clone(),
                     reason: row.reason,
                     age: row.age.clone(),
                     count: row.count,

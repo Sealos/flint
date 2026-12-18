@@ -11,8 +11,8 @@ use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
 use crate::cluster::ClusterId;
 use crate::problems::{
-    Problem, ProblemKind, ProblemOwner, ProblemReason, ProblemSeverity, ProblemSubject, Scaler,
-    WorkloadKind,
+    Problem, ProblemDetail, ProblemKind, ProblemOwner, ProblemReason, ProblemSeverity,
+    ProblemSubject, Scaler, WorkloadKind,
 };
 
 /// The most problem rows shown in a dashboard.
@@ -44,10 +44,19 @@ pub struct ProblemRow {
     pub summary: &'static str,
     /// The known reason from the same problem as `summary`.
     pub reason: Option<ProblemReason>,
+    /// The same problem's detail, for [`ProblemRow::description`].
+    pub detail: Option<ProblemDetail>,
     /// Age of the newest known start, clamped to zero for future timestamps.
     pub age: Option<SignedDuration>,
     /// Number of problems in this group, or affected ExternalSecrets for a grouped finding.
     pub count: usize,
+}
+
+impl ProblemRow {
+    /// `summary` with the problem's detail, as [`Problem::description`] says it.
+    pub fn description(&self) -> std::borrow::Cow<'static, str> {
+        crate::problems::describe(self.summary, self.detail.as_ref())
+    }
 }
 
 /// The ranked groups and coverage for the requested clusters.
@@ -156,6 +165,7 @@ pub fn build_capped<'a>(
                 owner: known_owner(problem).cloned(),
                 summary: problem.summary(),
                 reason: problem.reason,
+                detail: problem.detail.clone(),
                 age: problem
                     .since
                     .map(|since| now.duration_since(since).max(SignedDuration::ZERO)),
@@ -307,6 +317,7 @@ mod tests {
             affected: 0,
             reason: Some(ProblemReason::CrashLoopBackOff),
             since: since.map(at),
+            detail: None,
         }
     }
 
@@ -325,6 +336,7 @@ mod tests {
             affected: 0,
             reason: None,
             since: since.map(at),
+            detail: None,
         }
     }
 

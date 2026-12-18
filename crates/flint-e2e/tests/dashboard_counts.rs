@@ -616,10 +616,9 @@ async fn up_137_karpenter_problems_are_counted_together() {
         condition("NodeRegistrationHealthy", "True", "Ready"),
     ]);
     server.set_object(&node_pools(), node_pool("general", healthy));
-    let broken = json!([
-        condition("Ready", "False", "NodeClassReady"),
-        condition("NodeClassReady", "False", "NodeClassNotFound"),
-    ]);
+    let mut class = condition("NodeClassReady", "False", "NodeClassNotFound");
+    class["message"] = json!("EC2NodeClass \"gpu\" not found");
+    let broken = json!([condition("Ready", "False", "NodeClassReady"), class]);
     server.set_object(&node_pools(), node_pool("gpu", broken));
     let stuck = condition("Initialized", "Unknown", "StartupTaintsExist");
     server.set_object(&node_claims(), node_claim("general-stuck", stuck));
@@ -633,6 +632,16 @@ async fn up_137_karpenter_problems_are_counted_together() {
     assert_eq!(snapshot.counts.get(ProblemCategory::Karpenter), Some(2));
     let pool_cannot = ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::CannotScale);
     assert_eq!(named(&snapshot, pool_cannot), ["scaler/gpu"]);
+    // The problem says what the NodeClass condition says, its quoted name hidden.
+    let gpu = snapshot
+        .problems
+        .iter()
+        .find(|p| p.kind() == pool_cannot)
+        .unwrap();
+    assert_eq!(
+        gpu.description(),
+        "NodePool cannot launch nodes: its NodeClass is not ready \u{2014} EC2NodeClass \"…\" not found"
+    );
     let claim_stuck = ProblemKind::Scaling(Scaler::NodeClaim, ScalingIssue::CannotScale);
     assert_eq!(named(&snapshot, claim_stuck), ["scaler/general-stuck"]);
     assert!(server.writes().is_empty());

@@ -178,6 +178,8 @@ pub struct CombinedResourceList {
     /// The source being drawn and its view. Always replaced together: a [`RowRef`] means
     /// nothing in any other list.
     pub(in super::super) shown: CombinedSource,
+    /// Some member row of `shown` has a NodePool, so its column is drawn.
+    pub(in super::super) node_pools: bool,
     pub(in super::super) view: Arc<CombinedView>,
     /// The filters, and the sort asked for.
     pub(in super::super) query: CombinedQuery,
@@ -232,6 +234,14 @@ pub struct CombinedResourceList {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Whether some member's rows fill their NodePool column ([`list_model::fills_node_pools`]).
+fn fills_node_pools(source: &CombinedSource) -> bool {
+    source.list.members().iter().any(|member| {
+        let snapshot = member.snapshot();
+        list_model::fills_node_pools(&snapshot.columns, snapshot.rows.iter().map(|row| &**row))
+    })
+}
+
 impl CombinedResourceList {
     /// A combined list titled `label`. Build `source` with [`CombinedSource::new`].
     pub fn new(
@@ -274,6 +284,7 @@ impl CombinedResourceList {
             signed_out: HashSet::new(),
             member_sign_in: None,
             sign_in_waits: std::collections::HashMap::new(),
+            node_pools: fills_node_pools(&source),
             shown: source.clone(),
             latest: source,
             view: Arc::new(CombinedView::default()),
@@ -902,6 +913,7 @@ impl CombinedResourceList {
             .update(&source.columns, &computed.measured.widths, restart);
         self.remember_widths(&source, &computed.measured, cx);
         self.measured = Some(computed.measured);
+        self.node_pools = fills_node_pools(&source);
         self.shown = source;
         self.view = Arc::new(computed.view);
         let sort_changed = self.applied_sort != sort;
@@ -973,10 +985,11 @@ impl CombinedResourceList {
     fn layout(&self, available: Option<f32>) -> Vec<(usize, f32)> {
         let columns = &self.shown.columns;
         let width = |chars: usize| chars as f32 * CHAR_WIDTH + CELL_PADDING;
-        let mut drawn: Vec<(usize, f32)> = list_model::visible_columns(columns, self.show_wide)
-            .into_iter()
-            .map(|i| (i, width(self.widths.chars(i, &columns[i]))))
-            .collect();
+        let mut drawn: Vec<(usize, f32)> =
+            list_model::drawn_columns(columns, self.show_wide, self.node_pools)
+                .into_iter()
+                .map(|i| (i, width(self.widths.chars(i, &columns[i]))))
+                .collect();
         if let Some(room) = available
             && let Some(name) = columns
                 .iter()

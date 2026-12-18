@@ -68,6 +68,7 @@ fn crash(pod: &str, container: &str) -> Problem {
         affected: 0,
         reason: None,
         since: None,
+        detail: None,
     }
 }
 

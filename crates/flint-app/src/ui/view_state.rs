@@ -441,6 +441,8 @@ pub struct CrossClusterProblemState {
     pub object: String,
     pub severity: &'static str,
     pub summary: &'static str,
+    /// The summary with the problem's limit or condition message.
+    pub description: String,
     pub reason: Option<&'static str>,
     pub age: String,
     pub count: usize,

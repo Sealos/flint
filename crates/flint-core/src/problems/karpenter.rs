@@ -45,9 +45,9 @@ use serde::{Deserialize, Serialize};
 use crate::metrics::quantity_nanos;
 
 use super::{
-    Classifier, NODE_JOIN_GRACE, Problem, ProblemKind, ProblemOwner, ProblemReason,
-    SCALER_CANNOT_SCALE_GRACE, Scaler, ScalerHistory, ScalingIssue, api_group, scaler_subject,
-    time,
+    Classifier, NODE_JOIN_GRACE, Problem, ProblemDetail, ProblemKind, ProblemOwner, ProblemReason,
+    ResourceLimit, SCALER_CANNOT_SCALE_GRACE, Scaler, ScalerHistory, ScalingIssue, api_group,
+    scaler_subject, time,
 };
 
 /// Karpenter's API group.
@@ -195,51 +195,80 @@ impl NodePool {
         condition(self.status.as_ref()?.conditions.as_ref(), type_)
     }
 
-    /// Why it cannot scale now, if it cannot, and since when its oldest failing condition says.
-    /// `NodeRegistrationHealthy` counts only when `launching`: see [`LAUNCH_SEEN_WITHIN`].
-    fn failure(&self, launching: bool) -> Option<(Option<ProblemReason>, Option<Timestamp>)> {
+    /// Why it cannot scale now, if it cannot, the message of the condition that says why, and
+    /// since when its oldest failing condition says. `NodeRegistrationHealthy` counts only when
+    /// `launching`: see [`LAUNCH_SEEN_WITHIN`].
+    fn failure(&self, launching: bool) -> Option<Failure<'_>> {
         let is_false = |type_: &str| self.condition(type_).filter(|c| c.status == "False");
         let not_ready = is_false(READY).map(|ready| {
-            let reason = if is_false(NODE_CLASS_READY).is_some() {
-                Some(ProblemReason::NodeClassNotReady)
-            } else if is_false(VALIDATION_SUCCEEDED).is_some() {
-                Some(ProblemReason::NodePoolValidationFailed)
+            // The condition that names the cause says more than `Ready`, which only points at it.
+            let (reason, told) = if let Some(class) = is_false(NODE_CLASS_READY) {
+                (Some(ProblemReason::NodeClassNotReady), class)
+            } else if let Some(validation) = is_false(VALIDATION_SUCCEEDED) {
+                (Some(ProblemReason::NodePoolValidationFailed), validation)
             } else {
-                None
+                (None, ready)
             };
-            (reason, ready)
+            (reason, told, ready)
         });
         let unhealthy = is_false(NODE_REGISTRATION_HEALTHY)
             .filter(|_| launching)
-            .map(|c| (Some(ProblemReason::NodeRegistrationUnhealthy), c));
-        let reason = not_ready.or(unhealthy)?.0;
+            .map(|c| (Some(ProblemReason::NodeRegistrationUnhealthy), c, c));
+        let (reason, told, _) = not_ready.or(unhealthy)?;
         let since = [not_ready, unhealthy]
             .into_iter()
             .flatten()
-            .filter_map(|(_, c)| time(&c.last_transition_time))
+            .filter_map(|(_, _, c)| time(&c.last_transition_time))
             .min();
-        Some((reason, since))
+        Some(Failure {
+            reason,
+            message: told.message.as_deref(),
+            since,
+        })
     }
 
     /// Whether what it has provisioned has reached one of its non-zero limits. A quantity Flint
     /// cannot read never counts.
     pub fn at_limit(&self) -> bool {
+        self.limit_reached().is_some()
+    }
+
+    /// The first of its non-zero limits, by resource name, that what it has provisioned has
+    /// reached, as `(resource, used, limit)` in Karpenter's own text.
+    fn limit_reached(&self) -> Option<(&str, &str, &str)> {
         if self.spec.replicas.is_some() {
-            return false;
+            return None;
         }
-        let (Some(limits), Some(used)) = (
-            self.spec.limits.as_ref(),
-            self.status.as_ref().and_then(|s| s.resources.as_ref()),
-        ) else {
-            return false;
-        };
-        limits.iter().any(|(name, limit)| {
-            let limit = quantity_nanos(&limit.0).ok().filter(|limit| *limit > 0);
-            let used = used.get(name).and_then(|used| quantity_nanos(&used.0).ok());
-            limit.zip(used).is_some_and(|(limit, used)| used >= limit)
+        let limits = self.spec.limits.as_ref()?;
+        let used = self.status.as_ref()?.resources.as_ref()?;
+        limits.iter().find_map(|(name, limit)| {
+            let used = used.get(name)?;
+            let limit_nanos = quantity_nanos(&limit.0).ok().filter(|limit| *limit > 0)?;
+            let used_nanos = quantity_nanos(&used.0).ok()?;
+            (used_nanos >= limit_nanos).then_some((
+                name.as_str(),
+                used.0.as_str(),
+                limit.0.as_str(),
+            ))
         })
     }
+
+    /// The limit it has reached, as a problem shows it.
+    fn limit_detail(&self) -> Option<ProblemDetail> {
+        let (resource, used, limit) = self.limit_reached()?;
+        ResourceLimit::new(resource, used, limit).map(ProblemDetail::Limit)
+    }
 }
+
+/// Why a NodePool cannot scale: see [`NodePool::failure`].
+#[derive(Clone, Copy, Debug)]
+struct Failure<'a> {
+    reason: Option<ProblemReason>,
+    message: Option<&'a str>,
+    since: Option<Timestamp>,
+}
+
+impl NodePool {}
 
 impl NodeClaim {
     fn condition(&self, type_: &str) -> Option<&KarpenterCondition> {
@@ -248,7 +277,8 @@ impl NodeClaim {
 
     /// Why it is stuck now, if it is, and since when: when it registered, or when Karpenter
     /// found several nodes for it. Without a time, its creation. A drifted one is being replaced.
-    fn stuck(&self) -> Option<(ProblemReason, Option<Timestamp>)> {
+    /// The message is that of the condition that says it is stuck.
+    fn stuck(&self) -> Option<(ProblemReason, Option<&str>, Option<Timestamp>)> {
         if self
             .condition(DRIFTED)
             .is_some_and(|drifted| drifted.status == "True")
@@ -265,7 +295,7 @@ impl NodeClaim {
                 } else {
                     ProblemReason::NodeClaimNotRegistered
                 };
-                Some((reason, since))
+                Some((reason, registered.message.as_deref(), since))
             }
             "True" => {
                 let initialized = self.condition(INITIALIZED);
@@ -273,7 +303,8 @@ impl NodeClaim {
                     c.status != "True"
                         && !matches!(c.reason.as_deref(), Some(NODE_NOT_READY | REBOOTING))
                 });
-                waiting.then_some((ProblemReason::NodeClaimNotInitialized, since))
+                let message = initialized.and_then(|c| c.message.as_deref());
+                waiting.then_some((ProblemReason::NodeClaimNotInitialized, message, since))
             }
             _ => None,
         }
@@ -355,7 +386,7 @@ impl Classifier {
         let failure = pool.failure(launched_lately);
         let created = time(&meta.creation_timestamp);
         let failing = seen.failing(
-            failure.map(|(_, since)| since.or(created).unwrap_or(self.now)),
+            failure.map(|failure| failure.since.or(created).unwrap_or(self.now)),
             self,
         );
         // Karpenter says nothing of when a limit was reached: the first pass to see it decides.
@@ -364,26 +395,31 @@ impl Classifier {
         // Each is judged on its own, so a fresh failure in its grace hides no older limit.
         let cannot_scale = failing.filter(|since| !self.within(*since, SCALER_CANNOT_SCALE_GRACE));
         let limited = at_limit.filter(|since| !self.within(*since, self.at_limit_after));
-        let (issue, reason, since) = match (cannot_scale, limited) {
-            (Some(failing), Some(limited)) if limited < failing => (
+        let at_maximum = || {
+            (
                 ScalingIssue::AtMaximum,
                 Some(ProblemReason::AtResourceLimit),
-                limited,
-            ),
+                pool.limit_detail(),
+            )
+        };
+        let ((issue, reason, detail), since) = match (cannot_scale, limited) {
+            (Some(failing), Some(limited)) if limited < failing => (at_maximum(), limited),
             (Some(failing), _) => (
-                ScalingIssue::CannotScale,
-                failure.and_then(|(reason, _)| reason),
+                (
+                    ScalingIssue::CannotScale,
+                    failure.and_then(|failure| failure.reason),
+                    failure.and_then(|failure| ProblemDetail::message(failure.message)),
+                ),
                 failing,
             ),
-            (None, Some(limited)) => (
-                ScalingIssue::AtMaximum,
-                Some(ProblemReason::AtResourceLimit),
-                limited,
-            ),
+            (None, Some(limited)) => (at_maximum(), limited),
             (None, None) => return None,
         };
         let kind = ProblemKind::Scaling(Scaler::NodePool, issue);
-        Some(self.problem(kind, subject, None, reason, Some(since)))
+        Some(Problem {
+            detail,
+            ..self.problem(kind, subject, None, reason, Some(since))
+        })
     }
 
     /// The problems of every NodeClaim of a complete list, and `history` brought up to date.
@@ -419,9 +455,9 @@ impl Classifier {
         let stuck = claim.stuck();
         let seen = history.seen.entry(subject.clone()).or_default();
         seen.at = Some(self.now);
-        let since = seen.failing(stuck.map(|(_, since)| since.unwrap_or(self.now)), self)?;
+        let since = seen.failing(stuck.map(|(_, _, since)| since.unwrap_or(self.now)), self)?;
         let grace = match stuck {
-            Some((ProblemReason::MultipleNodesFound, _)) => SCALER_CANNOT_SCALE_GRACE,
+            Some((ProblemReason::MultipleNodesFound, ..)) => SCALER_CANNOT_SCALE_GRACE,
             _ => NODE_CLAIM_INITIALIZE_GRACE,
         };
         if self.within(since, grace) {
@@ -429,8 +465,12 @@ impl Classifier {
         }
         let kind = ProblemKind::Scaling(Scaler::NodeClaim, ScalingIssue::CannotScale);
         let owner = node_pool_of(meta);
-        let reason = stuck.map(|(reason, _)| reason);
-        Some(self.problem(kind, subject, owner, reason, Some(since)))
+        let reason = stuck.map(|(reason, ..)| reason);
+        let detail = stuck.and_then(|(_, message, _)| ProblemDetail::message(message));
+        Some(Problem {
+            detail,
+            ..self.problem(kind, subject, owner, reason, Some(since))
+        })
     }
 }
 

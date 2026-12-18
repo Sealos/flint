@@ -3885,6 +3885,7 @@ fn home_card(cluster: &str, server: &str) -> crate::ui::home::HomeCard {
         affected: 0,
         reason: None,
         since: None,
+        detail: None,
     }]
     .into();
     snapshot.unchecked.clear();
