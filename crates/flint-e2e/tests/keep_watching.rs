@@ -7,6 +7,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use flint_core::cluster_status::Presence;
 use flint_core::handle::{Command, Event, MemberStatus};
 use flint_core::keep_watching::{
     BackgroundSignIn, KeepWatching, MAX_WATCHED_CLUSTERS, PluginOffer, WatchedCluster,
@@ -1277,6 +1278,72 @@ async fn a_switch_hands_the_warm_feed_over_and_back() {
     settle().await;
     assert!(kept_feed_serves(&f), "the feed stays warm");
     assert_eq!(pod_lists(&f.b), listed, "nothing listed on leaving");
+    assert!(f.b.writes().is_empty(), "{:?}", f.b.writes());
+}
+
+/// Runs `clusters` as the set, waits until `b` is live in it (or it is empty), and then a little
+/// longer. Every state `b` was shown in meanwhile that is not watching.
+async fn states_through_set(f: &Fixture, clusters: &[&str]) -> Vec<Presence> {
+    let shown = || {
+        f.core
+            .handle
+            .cluster_status("b")
+            .expect("b's slot")
+            .presence
+    };
+    let events = f.core.handle.events();
+    let ids = clusters.iter().map(|id| (*id).to_owned()).collect();
+    f.core.handle.send(Command::SetRunningSet(ids));
+    let mut other = Vec::new();
+    let mut settled_at = None;
+    tokio::time::timeout(WAIT, async {
+        while settled_at.is_none_or(|at: tokio::time::Instant| at.elapsed().as_millis() < 400) {
+            // The state right after each event, and between events.
+            let _ = tokio::time::timeout(Duration::from_millis(2), events.recv()).await;
+            let presence = shown();
+            if !presence.watching() && other.last() != Some(&presence) {
+                other.push(presence);
+            }
+            if settled_at.is_none() {
+                let reports = f.core.handle.running_set().await;
+                let live = |r: &flint_core::handle::MemberReport| {
+                    r.cluster == "b" && r.status == MemberStatus::Live
+                };
+                if reports.len() == clusters.len()
+                    && (clusters.is_empty() || reports.iter().any(live))
+                {
+                    settled_at = Some(tokio::time::Instant::now());
+                }
+            }
+        }
+    })
+    .await
+    .expect("the set should settle");
+    other
+}
+
+// Opening a set with a watched cluster and leaving it never shows it connecting, and the same
+// feed reads it throughout. The member's own connection signs in once when the set opens; leaving
+// connects nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watched_cluster_stays_watched_through_a_set() {
+    let f = fixture(LASTING, Settings::default()).await;
+    f.turn_on().await;
+    f.until_feed().await;
+    f.until_read().await;
+    let feed = || f.core.handle.telemetry("b").expect("a feed").snapshot;
+    let first = feed();
+
+    for opened in 1..=2 {
+        assert_eq!(states_through_set(&f, &["a", "b"]).await, [], "opening");
+        assert_eq!(run_lines(&f.runs).len(), 1 + opened, "the member's own");
+        assert!(std::sync::Arc::ptr_eq(&first.cluster, &feed().cluster));
+        assert!(kept_feed_serves(&f), "no feed on the slot");
+
+        assert_eq!(states_through_set(&f, &[]).await, [], "leaving");
+        assert_eq!(run_lines(&f.runs).len(), 1 + opened, "connects nothing");
+        assert!(std::sync::Arc::ptr_eq(&first.cluster, &feed().cluster));
+    }
     assert!(f.b.writes().is_empty(), "{:?}", f.b.writes());
 }
 
