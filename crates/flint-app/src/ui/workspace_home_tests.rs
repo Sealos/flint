@@ -1174,7 +1174,8 @@ async fn a_helm_release_problem_keeps_its_server_pin(cx: &mut TestAppContext) {
     );
 }
 
-// #1299: the coverage link scrolls to the sign-in card without starting a sign-in.
+// #1299: the coverage link scrolls to the sign-in cluster without starting a sign-in; since
+// #1296 that is its compact row under Needs attention.
 #[gpui_kit::test]
 async fn home_sign_in_count_jumps_to_the_first_matching_card(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -1182,20 +1183,30 @@ async fn home_sign_in_count_jumps_to_the_first_matching_card(cx: &mut TestAppCon
     keep_watching(cx, &t, &[("kind-alpha", KeepWatching::SignInNeeded)]);
     dispatch(cx, &t, "workspace::OpenHome", json!(null));
     VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(900.), px(300.)));
+    assert!(t.find(cx, "home-card-kind-alpha").is_none());
     assert_eq!(
         t.label(cx, ("home-coverage", 2usize)).as_deref(),
         Some("1 needs sign-in")
     );
-    let before = t.find(cx, "home-card-kind-alpha").unwrap().bounds();
+    let view = t.find(cx, "home").unwrap().bounds();
+    let before = t.find(cx, "home-attention-kind-alpha").unwrap().bounds();
     t.click(cx, ("home-coverage", 2usize));
     cx.update_window(t.window, |_, window, cx| {
         window.simulate_next_frame(cx);
     })
     .unwrap();
-    let after = t.find(cx, "home-card-kind-alpha").unwrap().bounds();
-    assert!(after.top() < before.top());
-    assert!(after.top() < t.find(cx, "home").unwrap().bounds().bottom());
+    let after = t.find(cx, "home-attention-kind-alpha").unwrap().bounds();
+    // Scrolled into view, if it was below it.
+    if before.bottom() > view.bottom() {
+        assert!(after.top() < before.top());
+    }
+    assert!(after.top() < view.bottom(), "{after:?} below {view:?}");
     assert!(matches!(state(cx, &t).main, Main::Home { .. }));
+    assert_eq!(
+        state(cx, &t).active_cluster,
+        None,
+        "the link selected nothing"
+    );
 }
 
 // covers UP-128: Home says how many watched clusters were fully checked, need sign-in or are
