@@ -1082,6 +1082,7 @@ fn default_cancel_footer(dialog: &DialogText, focus: &FocusHandle, cx: &App) -> 
                 .flex_1()
                 .min_w_0()
                 .text_xs()
+                .truncate()
                 .text_color(cx.theme().muted_foreground)
                 .aria_label(ENTER_CANCELS_HINT)
                 .child(ENTER_CANCELS_HINT)
@@ -1098,7 +1099,7 @@ fn default_cancel_footer(dialog: &DialogText, focus: &FocusHandle, cx: &App) -> 
                     .child(
                         Button::new("ok")
                             .label(dialog.ok.clone())
-                            .with_variant(ok_variant(dialog.default_cancel))
+                            .with_variant(ok_variant(true))
                             .on_click(registry::on_click_in(
                                 focus.clone(),
                                 Confirm { secondary: false },
@@ -1154,7 +1155,8 @@ fn gated_footer(
                     .child(
                         Button::new("ok")
                             .label(dialog.ok.clone())
-                            .with_variant(ok_variant(dialog.default_cancel))
+                            // Never a `default_cancel` one (`open_gated_guarded`): Enter confirms.
+                            .with_variant(ok_variant(false))
                             .disabled(state.blocked)
                             .on_click(registry::on_click_in(
                                 focus.clone(),
