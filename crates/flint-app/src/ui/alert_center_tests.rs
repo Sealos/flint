@@ -1191,6 +1191,29 @@ fn coverage_changes_are_listed_even_when_muted_and_forwarded_only_when_enabled()
 }
 
 #[test]
+fn coverage_loss_uses_the_latest_failure_over_last_values() {
+    use flint_core::alerts::CoverageLoss;
+    use flint_core::telemetry::{CheckFailure, FailureCause};
+
+    let failure = |cause| CheckFailure {
+        cause,
+        detail: flint_core::SafeErrorText::reduced("denied"),
+    };
+    let mut aged = snapshot(PROD, Vec::new(), at(0));
+    for (cause, expected) in [
+        (FailureCause::LoginFailed, CoverageLoss::SignIn),
+        (FailureCause::Forbidden, CoverageLoss::Forbidden),
+        (FailureCause::Failed, CoverageLoss::Unreachable),
+    ] {
+        aged.availability = Availability::CannotBeChecked(Some(failure(cause)));
+        aged.kinds[0].1 = KindCheck::Current;
+        assert_eq!(super::coverage_loss(&aged), expected);
+        aged.kinds[0].1 = KindCheck::Failed(failure(FailureCause::LoginFailed));
+        assert_eq!(super::coverage_loss(&aged), expected);
+    }
+}
+
+#[test]
 fn a_partial_watch_reports_denied_access_until_the_full_check_returns() {
     let prod = connected(PROD);
     let discovery = complete();

@@ -420,8 +420,15 @@ fn coverage_loss(snapshot: &TelemetrySnapshot) -> CoverageLoss {
         Availability::CannotBeChecked(Some(failure)) => Some(failure.cause),
         _ => None,
     };
+    // Current kinds on an unavailable snapshot mean the board kept last values.
+    // Any kind failures then belong to that earlier pass too.
+    let aged = matches!(snapshot.availability, Availability::CannotBeChecked(_))
+        && snapshot
+            .kinds
+            .iter()
+            .any(|(_, check)| *check == KindCheck::Current);
     let failures = snapshot.kinds.iter().filter_map(|(_, check)| match check {
-        KindCheck::Failed(failure) => Some(failure.cause),
+        KindCheck::Failed(failure) if !aged => Some(failure.cause),
         _ => None,
     });
     let mut denied = false;
