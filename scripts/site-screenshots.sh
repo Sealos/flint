@@ -5,16 +5,17 @@
 #
 # <shots-dir> holds site-<scene>-light.png and site-<scene>-dark.png, as written by
 # `crates/flint-e2e/tests/app/site_shots.rs` into FLINT_AUTOMATION_SCREENSHOTS. For each it writes
-# into site/img/: <scene>-<theme>-1280.webp, <scene>-<theme>-<width>.webp at the native width
-# when wider, and <scene>-<theme>.png at 1280 wide; and og.png (1200x630) from the dark Home shot.
-# Metadata is stripped, files are mode 0644. Needs cwebp (brew install webp) and sips.
+# into site/img/: <scene>-<theme>-<width>.png at the native width, <scene>-<theme>-1280.webp and
+# -<width>.webp when cwebp is installed (brew install webp), and og.png (1200x630)
+# from the dark Home shot. Metadata is stripped, files are mode 0644. Needs sips (macOS).
 set -euo pipefail
 
 [ $# -eq 1 ] && [ -d "$1" ] || { sed -n '2,10p' "$0"; exit 2; }
 shots=$1
-for tool in cwebp sips; do
-  command -v "$tool" >/dev/null || { echo "missing $tool (cwebp: brew install webp)" >&2; exit 1; }
-done
+command -v sips >/dev/null || { echo "missing sips: run this on macOS" >&2; exit 1; }
+webp=0
+command -v cwebp >/dev/null && webp=1
+[ "$webp" = 1 ] || echo "cwebp not found: writing PNG only (brew install webp for WebP)" >&2
 out="$(cd "$(dirname "$0")/.." && pwd)/site/img"
 mkdir -p "$out"
 tmp=$(mktemp -d)
@@ -35,14 +36,17 @@ for png in "$shots"/site-*-light.png "$shots"/site-*-dark.png; do
   base=$(basename "$png" .png)
   name=${base#site-}
   width=$(width_of "$png")
-  webp_at "$png" 1280 "$out/$name-1280.webp"
-  written+=("$name-1280.webp")
-  if [ "$width" -gt 1280 ]; then
-    webp_at "$png" "$width" "$out/$name-$width.webp"
-    written+=("$name-$width.webp")
-  fi
-  png_at "$png" 1280 "$out/$name.png"
-  written+=("$name.png")
+  widths=(1280)
+  [ "$width" -le 1280 ] || widths+=("$width")
+  # A downscaled PNG comes out larger than the render, so PNG stays at the native width only.
+  png_at "$png" "$width" "$out/$name-$width.png"
+  written+=("$name-$width.png")
+  for w in "${widths[@]}"; do
+    if [ "$webp" = 1 ]; then
+      webp_at "$png" "$w" "$out/$name-$w.webp"
+      written+=("$name-$w.webp")
+    fi
+  done
 done
 [ "$found" = 1 ] || { echo "no site-*-light.png or site-*-dark.png in $shots" >&2; exit 1; }
 

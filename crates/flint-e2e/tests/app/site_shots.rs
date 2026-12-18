@@ -14,6 +14,7 @@ use flint_e2e::fake_api::clock::{self, FIXTURE_NOW_SECONDS};
 use flint_e2e::fake_api::{
     ContainerLog, FakeApiServer, FakePod, Gvr, MetricsTarget, Options, write_kubeconfigs,
 };
+use flint_e2e::record::normalize::stable_uid;
 use flint_e2e::scratch::Scratch;
 use serde_json::{Value, json};
 
@@ -35,6 +36,16 @@ const SET: &str = "production";
 
 const MINUTE: i64 = 60;
 const DAY: i64 = 24 * 60 * MINUTE;
+
+/// Whether `cluster` is kept watching (and a member of the saved set): the production ones.
+fn watched(cluster: &str) -> bool {
+    cluster.starts_with("prod-")
+}
+
+/// How many clusters are kept watching.
+fn watched_count() -> usize {
+    CLUSTERS.iter().filter(|c| watched(c.name)).count()
+}
 
 /// A staged cluster: its context, colour tag, version and node usage.
 struct Cluster {
@@ -248,22 +259,20 @@ fn warning(reason: &str, pod: &str, message: &str, seconds: i64, count: u32) -> 
     })
 }
 
-/// A pod that crashes on start and backs off, as `payments` does after a bad release.
-fn crashing(name: &str) -> FakePod {
-    workload_pod(
+/// A pod of the workload `app` that crashes on start and backs off, as after a bad release.
+fn crashing(name: &str, app: &str) -> FakePod {
+    let owner = name.rsplit_once('-').map_or(name, |(owner, _)| owner);
+    let mut pod = workload_pod(
         name,
         "ReplicaSet",
-        "payments-6f8b7c9d4",
-        "payments",
-        "ghcr.io/acme/payments:1.14.2",
-    )
-    .restarted("payments")
-    .restarted("payments")
-    .restarted("payments")
-    .restarted("payments")
-    .restarted("payments")
-    .restarted("payments")
-    .waiting("payments", "CrashLoopBackOff")
+        owner,
+        app,
+        &format!("ghcr.io/acme/{app}:1.14.2"),
+    );
+    for _ in 0..6 {
+        pod = pod.restarted(app);
+    }
+    pod.waiting(app, "CrashLoopBackOff")
 }
 
 /// A pod no node has room for.
@@ -322,7 +331,7 @@ fn stage(fake: &FakeApiServer, cluster: &Cluster) -> Result<()> {
         fake.set_metrics(&MetricsTarget::pod(NS, name), cpu, memory);
     }
     if cluster.name == TROUBLED {
-        fake.add_pod(crashing(CRASHING));
+        fake.add_pod(crashing(CRASHING, "payments"));
         age(fake, CRASHING, 26 * MINUTE)?;
         fake.set_metrics(&MetricsTarget::pod(NS, CRASHING), "3m", "41Mi");
         fake.add_pod(unschedulable(PENDING));
@@ -348,11 +357,121 @@ fn stage(fake: &FakeApiServer, cluster: &Cluster) -> Result<()> {
             ),
         );
     }
+    add_deployment(
+        fake,
+        "checkout",
+        "checkout-5c8d7f9b6",
+        "ghcr.io/acme/checkout:2.8.1",
+        2,
+    )?;
+    // Every ReplicaSet a staged pod names, the alerts' ones included.
+    let mut owners: Vec<&str> = HEALTHY
+        .iter()
+        .filter(|pod| pod.1 == "ReplicaSet")
+        .map(|pod| pod.2)
+        .chain([
+            "payments-6f8b7c9d4",
+            "report-builder-5d6c7b8a9",
+            "notifications-5d9f7c8b6",
+            "inventory-7b8c9d6f5",
+        ])
+        .collect();
+    owners.sort_unstable();
+    owners.dedup();
+    for owner in owners {
+        let replicas = HEALTHY.iter().filter(|pod| pod.2 == owner).count().max(1);
+        add_replicaset(fake, owner, replicas)?;
+    }
     fake.set_metrics(&MetricsTarget::node(NODE), cluster.cpu, cluster.memory);
     Ok(())
 }
 
-/// Five clusters kept watching, tagged, the production ones saved as a set.
+/// The ReplicaSet `name` of its Deployment, with `replicas` pods, so alerts can tell which
+/// workload a pod belongs to: made from the fixtures' `web` one, with the uid the pods' owner
+/// references carry.
+fn add_replicaset(fake: &FakeApiServer, name: &str, replicas: usize) -> Result<()> {
+    let replicasets = fake.gvr("replicasets");
+    let mut object = fake
+        .object(&replicasets, Some("demo"), "web-69c6f74b8b")
+        .context("the fixtures' web ReplicaSet")?;
+    let deployment = name.rsplit_once('-').map_or(name, |(d, _)| d);
+    let uid = |kind: &str, of: &str| stable_uid(&format!("fake-owner/{NS}/{kind}/{of}"));
+    let meta = &mut object["metadata"];
+    meta["name"] = name.into();
+    meta["namespace"] = NS.into();
+    meta["uid"] = uid("ReplicaSet", name).into();
+    meta["labels"] = json!({"app.kubernetes.io/name": deployment});
+    meta["ownerReferences"][0]["name"] = deployment.into();
+    meta["ownerReferences"][0]["uid"] = uid("Deployment", deployment).into();
+    if let Some(meta) = meta.as_object_mut() {
+        meta.remove("resourceVersion");
+        meta.remove("managedFields");
+    }
+    let count = replicas.to_string();
+    let row = fake.new_row(
+        &replicasets,
+        Some(NS),
+        name,
+        &[("Desired", &count), ("Current", &count), ("Ready", &count)],
+    );
+    fake.set_row(&replicasets, row);
+    fake.set_object(&replicasets, object);
+    Ok(())
+}
+
+/// A Deployment `name` of `image`, running as `replicaset`, in the shop with `replicas` ready, made from the fixtures' `web`.
+fn add_deployment(
+    fake: &FakeApiServer,
+    name: &str,
+    replicaset: &str,
+    image: &str,
+    replicas: u32,
+) -> Result<()> {
+    let deployments = fake.gvr("deployments");
+    let web = fake
+        .object(&deployments, Some("demo"), "web")
+        .context("the fixtures' web Deployment")?;
+    // Its labels, selector and conditions name the new Deployment and its ReplicaSet.
+    let text = serde_json::to_string(&web)?
+        .replace(
+            r#""app":"web""#,
+            &format!(r#""app.kubernetes.io/name":"{name}""#),
+        )
+        .replace("web-69c6f74b8b", replicaset);
+    let mut object: Value = serde_json::from_str(&text)?;
+    object["metadata"]["name"] = name.into();
+    object["metadata"]["namespace"] = NS.into();
+    object["metadata"]["uid"] = format!("uid-deployment-{name}").into();
+    object["metadata"]["creationTimestamp"] = ago(40 * DAY).into();
+    if let Some(meta) = object["metadata"].as_object_mut() {
+        meta.remove("resourceVersion");
+    }
+    object["spec"]["replicas"] = replicas.into();
+    let container = &mut object["spec"]["template"]["spec"]["containers"][0];
+    container["name"] = name.into();
+    container["image"] = image.into();
+    let count = replicas.to_string();
+    let ready = format!("{replicas}/{replicas}");
+    let selector = format!("app.kubernetes.io/name={name}");
+    let row = fake.new_row(
+        &deployments,
+        Some(NS),
+        name,
+        &[
+            ("Ready", &ready),
+            ("Up-to-date", &count),
+            ("Available", &count),
+            ("Containers", name),
+            ("Images", image),
+            ("Selector", &selector),
+        ],
+    );
+    fake.set_row(&deployments, row);
+    fake.set_object(&deployments, object);
+    Ok(())
+}
+
+/// Five tagged clusters, the production ones kept watching and saved as a set.
 struct Fleet {
     servers: Vec<FakeApiServer>,
     scratch: Scratch,
@@ -393,10 +512,12 @@ impl Fleet {
         for (fake, cluster) in self.servers.iter().zip(&CLUSTERS) {
             let (context, server, tag) = (cluster.name, fake.url(), cluster.tag);
             toml.push_str(&format!(
-                "[[cluster_tags]]\ncontext = \"{context}\"\nserver = \"{server}\"\ntag = \"{tag}\"\n\
-                 [[watched_clusters]]\ncontext = \"{context}\"\nserver = \"{server}\"\n"
+                "[[cluster_tags]]\ncontext = \"{context}\"\nserver = \"{server}\"\ntag = \"{tag}\"\n"
             ));
-            if context.starts_with("prod-") {
+            if watched(context) {
+                toml.push_str(&format!(
+                    "[[watched_clusters]]\ncontext = \"{context}\"\nserver = \"{server}\"\n"
+                ));
                 set.push_str(&format!(
                     "[[cluster_sets.members]]\ncontext = \"{context}\"\nserver = \"{server}\"\n"
                 ));
@@ -410,7 +531,7 @@ impl Fleet {
     fn launch(&self) -> Result<App> {
         let mut options =
             AppOptions::new(self.scratch.path().join("kubeconfig")).settings(&self.settings());
-        for cluster in &CLUSTERS {
+        for cluster in CLUSTERS.iter().filter(|c| watched(c.name)) {
             options = options.kept_watching(cluster.name);
         }
         let app = App::launch(options)?;
@@ -422,7 +543,7 @@ impl Fleet {
         app.wait_for("/main/view", Equals("home".into()))?;
         app.wait_for(
             "/main/coverage",
-            Contains(format!("{n} watched · {n} fully checked", n = CLUSTERS.len()).into()),
+            Contains(format!("{n} watched · {n} fully checked", n = watched_count()).into()),
         )?;
         Ok(app)
     }
@@ -442,7 +563,7 @@ fn shoot(app: &App, scene: &str) -> Result<()> {
 
 /// Waits until every Home card shows its usage and was read.
 fn wait_for_cards(app: &App) -> Result<Value> {
-    for i in 0..CLUSTERS.len() {
+    for i in 0..watched_count() {
         app.wait_for(
             &format!("/main/watched/{i}/cpu_level"),
             Test::NotEquals(Value::Null),
@@ -468,7 +589,7 @@ fn open_shop_pods(app: &App) -> Result<()> {
     Ok(())
 }
 
-// Home: five clusters kept watching, the one with a crash loop and a pod stuck Pending first.
+// Home: the production clusters kept watching, the one with a crash loop and a pod stuck Pending first.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn site_home() -> Result<()> {
@@ -494,11 +615,15 @@ fn site_alerts() -> Result<()> {
     }
     fleet
         .server(TROUBLED)
-        .add_pod(crashing("payments-6f8b7c9d4-wd8fj"));
+        .add_pod(crashing("notifications-5d9f7c8b6-wd8fj", "notifications"));
     fleet
         .server("prod-us")
-        .add_pod(crashing("payments-6f8b7c9d4-n2c5s"));
-    app.wait_for("/alerts/unacknowledged", Test::at_least(2))?;
+        .add_pod(crashing("inventory-7b8c9d6f5-n2c5s", "inventory"));
+    app.wait_for_within(
+        "/alerts/unacknowledged",
+        Test::at_least(2),
+        std::time::Duration::from_secs(90),
+    )?;
     let state = app.state()?;
     std::fs::write(
         app.screenshots_dir().join("site-alerts-state.json"),
@@ -512,7 +637,7 @@ fn site_alerts() -> Result<()> {
         app.dispatch(action, Value::Null)?;
         app.wait_for("/appearance", Equals(theme.into()))?;
         app.click("alerts-menu")?;
-        app.wait_for("/focus", Equals("menu".into()))?;
+        app.wait_for("/menu/entries", Test::at_least(2))?;
         app.screenshot(&format!("site-alerts-{theme}"))?;
         app.press_key("escape")?;
         app.wait_for("/menu", Equals(Value::Null))?;
@@ -544,19 +669,26 @@ fn site_set_dashboard() -> Result<()> {
                 && cards.iter().all(|card| card["state"] == "live")
         },
     )?;
+    app.wait_for(
+        "/sets/open/dashboard/problems/not_covered",
+        Equals(json!([])),
+    )?;
+    app.wait_for("/sets/open/dashboard/problems/rows", Test::at_least(1))?;
     shoot(&app, "set-dashboard")?;
     app.quit()?;
     Ok(())
 }
 
-// The pod list with CPU and memory bars, and a pod's detail beside it.
+// The pod list with its CPU and memory bars.
 #[test]
 #[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
 fn site_pods() -> Result<()> {
     let fleet = Fleet::start()?;
     let app = fleet.launch()?;
     open_shop_pods(&app)?;
-    select(&app, Some(NS), SHOWN)?;
+    // The navigation's room goes to the usage columns.
+    app.dispatch("workspace::ToggleNavigation", Value::Null)?;
+    app.wait_for("/list/columns", Contains(json!("Memory")))?;
     shoot(&app, "pods")?;
     app.quit()?;
     Ok(())
@@ -616,6 +748,71 @@ fn site_logs() -> Result<()> {
         |dock| dock.contains(last),
     )?;
     shoot(&app, "logs")?;
+    app.quit()?;
+    Ok(())
+}
+
+// Rollout Restart across the production set: the one confirmation, listing each member.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn site_fleet_confirm() -> Result<()> {
+    const ROWS: &str = "/sets/open/list/rows";
+    let fleet = Fleet::start()?;
+    let app = fleet.launch()?;
+    wait_for_cards(&app)?;
+    app.dispatch("cluster_sets::OpenClusterSet", json!({"name": SET}))?;
+    app.wait_for("/sets/open/label", Equals(SET.into()))?;
+    // Loopback clusters are protected: unlocked for the session, as a person would.
+    for cluster in CLUSTERS.iter().filter(|c| watched(c.name)) {
+        lift_protection(&app, cluster.name, "UnlockCluster", "unlocked")?;
+    }
+    app.dispatch("workspace::SetNamespaces", json!({"namespaces": [NS]}))?;
+    app.open_view("deployments.apps")?;
+    app.wait_for("/sets/open/list/kind", Equals("deployments.apps".into()))?;
+    let state = app.wait_for(
+        ROWS,
+        Any(json!({"name": "checkout", "cells_by_column": {"Cluster": TROUBLED}})),
+    )?;
+    app.wait_for(ROWS, Test::at_least(3))?;
+    let id = state["sets"]["open"]["list"]["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["name"] == "checkout" && row["cells_by_column"]["Cluster"] == TROUBLED)
+        .and_then(|row| row["id"].as_str())
+        .context("the troubled cluster's checkout row")?
+        .to_owned();
+    app.click(&id)?;
+    app.wait_for("/detail/name", Equals("checkout".into()))?;
+    app.wait_for("/detail/fetch", Equals("loaded".into()))?;
+    wait_offered(&app, "cluster_sets::RestartAcrossSet")?;
+    app.dispatch("cluster_sets::RestartAcrossSet", Value::Null)?;
+    until(
+        "the plan for every member",
+        || app.state().unwrap_or(Value::Null),
+        |state| {
+            let title = state["dialog"]["title"].as_str().unwrap_or_default();
+            let text = state["dialog"]["text"].as_str().unwrap_or_default();
+            title.starts_with("Restart")
+                && CLUSTERS
+                    .iter()
+                    .filter(|c| watched(c.name))
+                    .all(|c| text.contains(c.name))
+        },
+    )?;
+    shoot(&app, "fleet-confirm")?;
+    app.dispatch("ui::Cancel", Value::Null)?;
+    app.wait_for("/dialog", Equals(Value::Null))?;
+    // Only the preview's dry runs reached the clusters.
+    for cluster in &CLUSTERS {
+        let fake = fleet.server(cluster.name);
+        anyhow::ensure!(
+            fake.writes().iter().all(|w| w.query.contains("dryRun=All")),
+            "{}: {:?}",
+            cluster.name,
+            fake.writes()
+        );
+    }
     app.quit()?;
     Ok(())
 }
