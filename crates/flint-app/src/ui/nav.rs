@@ -326,9 +326,9 @@ impl NavPanel {
             self.states.clear();
             self.problems.clear();
             self.selected = None;
-            self.overview = false;
             self.external_secrets = false;
             // The set's screen stays open as its active cluster changes.
+            self.overview &= self.set.is_some();
             self.external_secrets_open &= self.set.is_some();
             self.cursor = None;
         }
@@ -847,6 +847,12 @@ impl NavPanel {
     #[cfg(test)]
     pub fn overview_open(&self) -> bool {
         self.overview
+    }
+
+    /// The selected kind, if any.
+    #[cfg(test)]
+    pub fn selected(&self) -> Option<&KindId> {
+        self.selected.as_ref()
     }
 
     /// The navigation's own focus: Tab cycles to it, and its keys work while it has it.

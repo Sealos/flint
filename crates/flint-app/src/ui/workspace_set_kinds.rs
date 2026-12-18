@@ -27,7 +27,7 @@ impl Workspace {
         };
         let members = self.member_kinds(&run.members, cx);
         let (kind, list) = (run.kind.clone(), run.list.clone());
-        let selected = run.external_secrets.is_none().then(|| kind.clone());
+        let selected = (!run.covers_list()).then(|| kind.clone());
         let ready: Vec<AdmittedMember> = run
             .members
             .iter()
@@ -510,5 +510,38 @@ mod tests {
             .workspace
             .read_with(cx, |ws, cx| ws.nav.read(cx).set_kinds().is_none());
         assert!(cleared);
+    }
+
+    #[gpui_kit::test]
+    async fn opening_the_set_dashboard_selects_overview_in_the_sidebar(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        open_set(cx, &t).await;
+        t.dispatch(cx, "workspace::OpenClusterOverview", Value::Null)
+            .unwrap();
+        cx.run_until_parked();
+
+        // A discovery event triggers refresh_set_kinds while the set dashboard is open.
+        discovered(cx, &t, "kind-alpha", false);
+        cx.run_until_parked();
+        t.workspace
+            .update(cx, |ws, cx| ws.refresh_set_kinds_for_test(cx));
+        cx.run_until_parked();
+
+        t.workspace.read_with(cx, |ws, cx| {
+            let nav = ws.nav.read(cx);
+            assert!(nav.overview_open());
+            assert_eq!(nav.selected(), None);
+        });
+
+        // Closing the dashboard selects the set's open kind again.
+        t.dispatch(cx, "cluster_sets::ShowClusterSetList", Value::Null)
+            .unwrap();
+        cx.run_until_parked();
+        t.workspace.read_with(cx, |ws, cx| {
+            let nav = ws.nav.read(cx);
+            assert!(!nav.overview_open());
+            assert_eq!(nav.selected(), Some(&KindId::pods()));
+        });
     }
 }
