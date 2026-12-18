@@ -130,6 +130,15 @@ async fn home_with_beta_crash(
 /// Home showing kind-alpha's quiet card and kind-beta's, read on `read`, with container `app`
 /// of pod `demo/web-1` crash looping.
 fn show_home(cx: &mut TestAppContext, t: &TestWorkspace, read: ReadOn) {
+    show_crash(cx, t, read, None);
+}
+
+fn show_crash(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    read: ReadOn,
+    since: Option<jiff::Timestamp>,
+) {
     let mut telemetry =
         ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
     let snapshot = Arc::make_mut(&mut telemetry.snapshot);
@@ -151,7 +160,7 @@ fn show_home(cx: &mut TestAppContext, t: &TestWorkspace, read: ReadOn) {
         affected: 0,
         reason: Some(ProblemReason::CrashLoopBackOff),
         detail: None,
-        since: None,
+        since,
     }]
     .into();
     snapshot.unchecked.clear();
@@ -540,5 +549,61 @@ async fn a_problem_rows_logs_never_reuse_an_unbound_tab(cx: &mut TestAppContext)
             ("kind-beta".to_owned(), beta_web_1(), false)
         ],
         "one tab of its own, shown again the second time"
+    );
+}
+
+// covers #1309
+#[gpui_kit::test]
+async fn replay_is_only_on_the_matching_problem_and_carries_its_start(cx: &mut TestAppContext) {
+    use flint_core::recordings::{RecordingId, RecordingSummary, RecordingTarget};
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = home_with_beta_crash(cx, dir.path(), ReadOn::Now).await;
+    show_crash(
+        cx,
+        &t,
+        ReadOn::Now,
+        Some(jiff::Timestamp::from_millisecond(60_000).unwrap()),
+    );
+    let id = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.home_problems(cx).row_ids()[0].clone());
+    let replay = |cx: &mut TestAppContext| {
+        t.workspace.read_with(cx, |ws, cx| {
+            let row = ws.home_problems(cx).row_target(&id).unwrap();
+            ws.problem_menu_entries(&row, cx).replay
+        })
+    };
+    assert_eq!(replay(cx), None);
+    let mut recording = RecordingSummary {
+        id: RecordingId(42),
+        cluster: 1,
+        context: "kind-alpha".into(),
+        namespace: "demo".into(),
+        target: RecordingTarget::Pod {
+            name: "web-1".into(),
+        },
+        started_ms: 0,
+        ended_ms: Some(90_000),
+        starred: false,
+        paused: false,
+        bytes: 100,
+        server: None,
+        object: None,
+        abandoned: false,
+    };
+    t.workspace.update(cx, |ws, cx| {
+        ws.set_home_recordings_for_test(vec![recording.clone()], cx)
+    });
+    assert_eq!(replay(cx), None);
+    recording.context = "kind-beta".into();
+    t.workspace.update(cx, |ws, cx| {
+        ws.set_home_recordings_for_test(vec![recording], cx)
+    });
+    assert_eq!(
+        replay(cx),
+        Some(registry::OpenRecording {
+            id: 42,
+            at_ms: Some(60_000)
+        })
     );
 }

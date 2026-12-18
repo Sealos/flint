@@ -104,6 +104,7 @@ pub(super) struct StripIncident {
     pub kind: IncidentKind,
     /// Formatted timestamp.
     pub when: String,
+    pub at_ms: i64,
     pub earlier_run: bool,
     /// Matching recording in the local store, when one exists.
     pub recording: Option<RecordingId>,
@@ -221,6 +222,7 @@ pub(super) fn build<'a>(
             tag: alert.notification.tag.clone(),
             text: incident_text(alert),
             kind,
+            at_ms: alert.at.as_millisecond(),
             when: format_time(alert.at, now, zone),
             earlier_run: alert.earlier_run,
             recording: matching_recording(alert, recordings),
@@ -277,9 +279,24 @@ pub(super) fn matching_recording(
     alert: &RecentAlert,
     recordings: &[RecordingSummary],
 ) -> Option<RecordingId> {
-    let (namespace, target) = alert_target(&alert.event)?;
-    let cluster = alert.notification.cluster.as_ref();
-    let at_ms = alert.at.as_millisecond();
+    matching_subject(
+        alert_subject(&alert.event)?,
+        &alert.notification.cluster,
+        alert.origin.pin.server.as_deref(),
+        Some(alert.at.as_millisecond()),
+        recordings,
+    )
+}
+
+pub(super) fn matching_subject(
+    subject: &AlertSubject,
+    cluster: &str,
+    server: Option<&str>,
+    at: Option<i64>,
+    recordings: &[RecordingSummary],
+) -> Option<RecordingId> {
+    let (namespace, target) = subject_target(subject)?;
+
     recordings
         .iter()
         .find(|rec| {
@@ -287,19 +304,22 @@ pub(super) fn matching_recording(
                 && rec
                     .server
                     .as_deref()
-                    .is_none_or(|server| alert.server() == Some(server))
+                    .is_none_or(|actual| server == Some(actual))
                 && rec.namespace == namespace
                 && rec.target == target
-                && rec.started_ms <= at_ms.saturating_add(RECORDING_START_GRACE_MS)
-                && match rec.ended_ms {
-                    Some(end) => end >= at_ms.saturating_sub(RECORDING_END_GRACE_MS),
-                    None => !rec.abandoned,
-                }
+                && (rec.ended_ms.is_some() || !rec.abandoned)
+                && at.is_none_or(|at_ms| {
+                    rec.started_ms <= at_ms.saturating_add(RECORDING_START_GRACE_MS)
+                        && match rec.ended_ms {
+                            Some(end) => end >= at_ms.saturating_sub(RECORDING_END_GRACE_MS),
+                            None => true,
+                        }
+                })
         })
         .map(|rec| rec.id)
 }
 
-fn alert_target(event: &AlertEvent) -> Option<(&str, RecordingTarget)> {
+fn alert_subject(event: &AlertEvent) -> Option<&AlertSubject> {
     let alert = match event {
         AlertEvent::Raised(alert) | AlertEvent::Resolved(alert) => alert,
         AlertEvent::Summary(_)
@@ -307,7 +327,11 @@ fn alert_target(event: &AlertEvent) -> Option<(&str, RecordingTarget)> {
         | AlertEvent::ClusterUnavailable { .. }
         | AlertEvent::ClusterAvailable { .. } => return None,
     };
-    match &alert.key.subject {
+    Some(&alert.key.subject)
+}
+
+fn subject_target(subject: &AlertSubject) -> Option<(&str, RecordingTarget)> {
+    match subject {
         AlertSubject::Workload { namespace, owner } => Some((
             namespace.as_str(),
             RecordingTarget::Workload {
@@ -597,10 +621,13 @@ fn render_incident(
                         Button::new(SharedString::from(format!("home-since-recording-{tag}")))
                             .xsmall()
                             .outline()
-                            .label("Recording")
+                            .label("Replay")
                             .accessibility_label(format!("Open recording for: {}", incident.text))
                             .tooltip("Open the recording captured for this incident.")
-                            .on_click(registry::on_click(OpenRecording { id: rec_id.0 })),
+                            .on_click(registry::on_click(OpenRecording {
+                                id: rec_id.0,
+                                at_ms: Some(incident.at_ms),
+                            })),
                     )
                 })
                 .child(

@@ -36,6 +36,25 @@ pub struct KindInfo {
     pub scale: ScaleSubresource,
 }
 
+/// Only the apps/v1 workloads watched by telemetry, for a read through a kept feed.
+pub(crate) fn watched_workload(kind: &KindId) -> Option<KindInfo> {
+    use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
+    let resource = match (kind.group(), kind.plural()) {
+        ("apps", "deployments") => ApiResource::erase::<Deployment>(&()),
+        ("apps", "daemonsets") => ApiResource::erase::<DaemonSet>(&()),
+        ("apps", "statefulsets") => ApiResource::erase::<StatefulSet>(&()),
+        _ => return None,
+    };
+    Some(KindInfo {
+        resource,
+        namespaced: true,
+        verbs: vec!["get".into()],
+        singular: String::new(),
+        short_names: Vec::new(),
+        scale: Default::default(),
+    })
+}
+
 impl KindInfo {
     pub fn group(&self) -> &str {
         &self.resource.group

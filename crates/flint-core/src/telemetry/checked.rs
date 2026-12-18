@@ -1,4 +1,4 @@
-//! Which objects a telemetry pass judged, in eight bytes each, so a list can tell a healthy row
+//! Which objects a telemetry pass judged, by hashed identity, so a list can tell a healthy row
 //! from one the feed has not seen yet.
 
 use std::borrow::Cow;
@@ -7,11 +7,36 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::Resource;
 
-use super::WatchedKind;
+use super::{Availability, KindCheck, TelemetrySnapshot, WatchedKind};
+use crate::problems::WorkloadKind;
+
+impl TelemetrySnapshot {
+    /// A comparison needs positive evidence of the workload and current checks of its pods.
+    /// Include settling problems, even when they have yet to appear on the dashboard.
+    pub fn healthy_workload(&self, kind: WorkloadKind, namespace: &str, name: &str) -> bool {
+        let watched = match kind {
+            WorkloadKind::Deployment => WatchedKind::Deployments,
+            WorkloadKind::StatefulSet => WatchedKind::StatefulSets,
+            WorkloadKind::DaemonSet => WatchedKind::DaemonSets,
+        };
+        matches!(
+            self.availability,
+            Availability::Checked | Availability::Partial
+        ) && *self.kind(watched) == KindCheck::Current
+            && *self.kind(WatchedKind::Pods) == KindCheck::Current
+            && self.checked.saw_workload(watched, namespace, name)
+            && !self.problems.iter().any(|problem| {
+                problem.workload().is_some_and(|(ns, owner)| {
+                    ns == namespace && owner.workload_kind() == Some(kind) && owner.name == name
+                })
+            })
+    }
+}
 
 /// The identities of the objects judged, per kind, sorted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CheckedObjects {
+    workloads: [Box<[u64]>; WatchedKind::ALL.len()],
     by_kind: [Box<[u64]>; WatchedKind::ALL.len()],
 }
 
@@ -23,6 +48,32 @@ impl CheckedObjects {
             .flatten()
             .map(|item| identity(item.meta()));
         self.record_uids(kind, keys);
+        // UIDs differ across clusters. Compare needs the namespace and name too.
+        if matches!(
+            kind,
+            WatchedKind::Deployments | WatchedKind::DaemonSets | WatchedKind::StatefulSets
+        ) {
+            let mut names: Vec<_> = items
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    let meta = item.meta();
+                    Some(workload_key(
+                        meta.namespace.as_deref()?,
+                        meta.name.as_deref()?,
+                    ))
+                })
+                .collect();
+            names.sort_unstable();
+            self.workloads[kind as usize] = names.into();
+        }
+    }
+
+    /// Whether this pass saw the named apps workload on this cluster.
+    fn saw_workload(&self, kind: WatchedKind, namespace: &str, name: &str) -> bool {
+        self.workloads[kind as usize]
+            .binary_search(&workload_key(namespace, name))
+            .is_ok()
     }
 
     /// Records objects by the identity a list row carries as its uid.
@@ -55,6 +106,12 @@ pub(super) fn identity(meta: &ObjectMeta) -> Cow<'_, str> {
     }
 }
 
+fn workload_key(namespace: &str, name: &str) -> u64 {
+    let mut hash = DefaultHasher::new();
+    (namespace, name).hash(&mut hash);
+    hash.finish()
+}
+
 fn key(uid: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     uid.hash(&mut hasher);
@@ -77,6 +134,30 @@ mod tests {
             },
             ..Pod::default()
         }
+    }
+
+    #[test]
+    fn comparison_looks_up_a_workload_by_kind_namespace_and_name_even_with_a_uid() {
+        use k8s_openapi::api::apps::v1::Deployment;
+        let mut checked = CheckedObjects::default();
+        let deployment = Deployment {
+            metadata: pod("demo", "web", Some("uid")).metadata,
+            ..Default::default()
+        };
+        let kind = WatchedKind::Deployments;
+        checked.record(kind, Some(&[deployment]));
+        assert!(checked.saw_workload(kind, "demo", "web"));
+        assert!(!checked.saw_workload(kind, "other", "web"));
+        assert!(!checked.saw_workload(WatchedKind::DaemonSets, "demo", "web"));
+        let mut snapshot = TelemetrySnapshot::starting("east".into(), jiff::Timestamp::now());
+        snapshot.availability = Availability::Partial;
+        snapshot.checked = checked.clone().into();
+        snapshot.kinds[kind as usize].1 = KindCheck::Current;
+        assert!(!snapshot.healthy_workload(WorkloadKind::Deployment, "demo", "web"));
+        snapshot.kinds[WatchedKind::Pods as usize].1 = KindCheck::Current;
+        assert!(snapshot.healthy_workload(WorkloadKind::Deployment, "demo", "web"));
+        checked.record::<Deployment>(kind, None);
+        assert!(!checked.saw_workload(kind, "demo", "web"));
     }
 
     #[test]

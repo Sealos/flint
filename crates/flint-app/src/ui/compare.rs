@@ -50,6 +50,9 @@ actions!(
 #[action(namespace = compare, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct CompareObject {
+    /// A problem menu names both its row and the healthy peer. Rechecked on dispatch.
+    #[serde(skip)]
+    pub problem: Option<(String, String)>,
     pub cluster: String,
     /// `plural`, or `plural.group`.
     pub kind: String,
@@ -413,6 +416,7 @@ pub struct CompareView {
     pins: Vec<Option<ReadPin>>,
     /// The set members the columns were chosen among ([`CompareCandidates::scope`]).
     scope: Option<Vec<String>>,
+    problem_pair: bool,
     names: ClusterNames,
     reads: Vec<SideRead>,
     options: CompareOptions,
@@ -435,6 +439,7 @@ impl CompareView {
         origin: String,
         target: CompareTarget,
         clusters: Vec<String>,
+        problem_pair: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let clusters = distinct(clusters);
@@ -457,6 +462,7 @@ impl CompareView {
             clusters,
             pins,
             scope: None,
+            problem_pair,
             names,
             options: CompareOptions::default(),
             show_same: false,
@@ -516,12 +522,11 @@ impl CompareView {
                 let Some(pin) = self.pins[side].as_ref().filter(|_| held[side].is_none()) else {
                     return Task::ready(());
                 };
-                let fetch = self.core.fetch_pinned_object(
+                let fetch = self.core.fetch_compare_object(
                     cluster,
                     pin,
-                    &self.target.kind,
-                    self.target.namespace.as_deref(),
-                    &self.target.name,
+                    self.target.clone(),
+                    self.problem_pair,
                 );
                 cx.spawn(async move |this, cx| {
                     let fetched = fetch.await;
@@ -543,6 +548,7 @@ impl CompareView {
         &mut self,
         clusters: Vec<String>,
         scope: Option<Vec<String>>,
+        problem_pair: bool,
         cx: &mut Context<Self>,
     ) {
         let stale = {
@@ -552,10 +558,15 @@ impl CompareView {
                 .zip(&self.pins)
                 .any(|(c, pin)| column_held(c, pin.as_ref(), known) == Some(CHANGED))
         };
-        if !stale && scope == self.scope {
+        if !stale
+            && scope == self.scope
+            && self.problem_pair == problem_pair
+            && (!problem_pair || self.clusters == clusters)
+        {
             return;
         }
         self.scope = scope;
+        self.problem_pair = problem_pair;
         self.clusters = distinct(clusters);
         self.pins = column_pins(&self.clusters, &self.source.read(cx).clusters);
         self.follow_names(cx);

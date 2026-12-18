@@ -1,5 +1,5 @@
 //! The menu of a problem row on Home and the set dashboard (#1332): Open, Logs, Previous Logs,
-//! Record, Investigate and Snooze, from the row's menu button or the row-menu key
+//! Record, Replay, Compare, Investigate and Snooze, from the row's menu button or the row-menu key
 //! (Shift-F10, the Menu key) while the row has focus. It opens beside the row and gives focus
 //! back to it when it closes.
 //!
@@ -389,6 +389,97 @@ impl Workspace {
         menu
     }
 
+    pub(super) fn check_compare_object(
+        &self,
+        action: &registry::CompareObject,
+        cx: &App,
+    ) -> Result<(), String> {
+        let Some((id, _)) = &action.problem else {
+            return self
+                .compare_candidates(&action.cluster, cx)
+                .can_compare(&action.cluster);
+        };
+        let row = self.shown_problems(cx).and_then(|list| list.row_target(id));
+        if row
+            .and_then(|row| self.problem_compare(&row, cx))
+            .is_some_and(|(_, current)| current == *action)
+        {
+            Ok(())
+        } else {
+            Err("the problem or its healthy comparison changed".into())
+        }
+    }
+
+    fn problem_compare(
+        &self,
+        row: &ProblemRowTarget,
+        cx: &App,
+    ) -> Option<(String, registry::CompareObject)> {
+        let workload = row.workload.as_ref()?;
+        let candidates = self.compare_candidates(&row.cluster, cx);
+        if self.problem_row_moved(row, cx).is_some()
+            || self.problem_logs_blocked(&row.cluster, cx).is_some()
+            || !candidates
+                .clusters
+                .iter()
+                .any(|c| c.info.name == row.cluster)
+        {
+            return None;
+        }
+        let model = self.model.read(cx);
+        let peer = candidates.clusters.iter().find(|cluster| {
+            let name = &cluster.info.name;
+            if name == &row.cluster || self.problem_logs_blocked(name, cx).is_some() {
+                return false;
+            }
+            if cluster.paused || !model.coverage(cluster).watching() {
+                return false;
+            }
+            let Some(feed) = model.core().telemetry(name) else {
+                return false;
+            };
+            let snapshot = &feed.snapshot;
+            !feed.stopped
+                && !feed.carried
+                && feed.generation == cluster.generation
+                && snapshot.healthy_workload(workload.kind, &workload.namespace, &workload.name)
+        })?;
+        Some((
+            self.cluster_names(cx).exact(&peer.info.name),
+            registry::CompareObject {
+                problem: Some((row.id.clone(), peer.info.name.clone())),
+                cluster: row.cluster.clone(),
+                kind: format!("{}.apps", workload.plural()),
+                namespace: Some(workload.namespace.clone()),
+                name: workload.name.clone(),
+            },
+        ))
+    }
+
+    fn problem_replay(&self, row: &ProblemRowTarget) -> Option<registry::OpenRecording> {
+        let find = |subject: &flint_core::alerts::AlertSubject| {
+            crate::ui::since_last_looked::matching_subject(
+                subject,
+                &row.cluster,
+                row.read.as_ref().map(|r| r.server.as_str()),
+                row.at_ms,
+                self.incident_recordings(),
+            )
+        };
+        // Auto-record follows the owner. A manual recording can follow the pod itself.
+        let id = find(&row.alert.key.subject).or_else(|| {
+            if row.count != 1 || row.owner.is_none() {
+                return None;
+            }
+            let direct = flint_core::alerts::AlertKey::of(row.kind, &row.subject, None);
+            find(&direct.subject)
+        })?;
+        Some(registry::OpenRecording {
+            id: id.0,
+            at_ms: row.at_ms,
+        })
+    }
+
     /// What the menu of `row` offers now, each entry with its action or why it can't run.
     fn problem_menu_entries(&self, row: &ProblemRowTarget, cx: &App) -> MenuEntries {
         let logs = |previous| {
@@ -423,6 +514,8 @@ impl Workspace {
             previous: row.has_previous().then(|| logs(true)),
             across: self.across_entry(&row.id, cx),
             row: row.id.clone(),
+            replay: self.problem_replay(row),
+            compare: self.problem_compare(row, cx),
             record: row.record.clone(),
             investigate: self
                 .problem_prompt(
@@ -453,6 +546,8 @@ struct MenuEntries {
     /// Its workload's logs merged across clusters (#1345): the label and whether it can run.
     /// `None` for a row with no other cluster to merge.
     across: Option<(String, Result<(), String>)>,
+    replay: Option<registry::OpenRecording>,
+    compare: Option<(String, registry::CompareObject)>,
     record: Option<registry::RecordObject>,
     investigate: Result<(), String>,
     /// The inbox entry the problem raised, and whether it is snoozed.
@@ -513,6 +608,16 @@ fn problem_menu(entries: MenuEntries) -> RowMenu {
             .label(e.object.clone())
             .item(PopupMenuItem::new(open).on_click(registry::on_click(e.open.clone())));
         let mut menu = live_actions(menu, e);
+        if let Some(action) = &e.replay {
+            menu = menu
+                .item(PopupMenuItem::new("Replay").on_click(registry::on_click(action.clone())));
+        }
+        if let Some((peer, action)) = &e.compare {
+            menu = menu.item(
+                PopupMenuItem::new(format!("Compare with {peer}"))
+                    .on_click(registry::on_click(action.clone())),
+            );
+        }
         menu = menu.item(entry(
             "Investigate with agent (copies a prompt)",
             &e.investigate,

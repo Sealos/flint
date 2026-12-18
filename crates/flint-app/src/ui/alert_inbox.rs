@@ -95,6 +95,7 @@ pub(super) struct Row {
     /// Why no notification was shown for it, when none was.
     pub unsent: Option<String>,
     /// Prompt restrictions independent of the live cluster check.
+    pub replay: Option<crate::ui::registry::OpenRecording>,
     pub investigate: Result<(), String>,
 }
 
@@ -180,6 +181,7 @@ impl Row {
             unsent: (alert.delivery == super::Delivery::Off).then(|| alert.delivery.text()),
             // A kubeconfig refusal can mask a prompt restriction. Keep only the latter
             // here, since both actions also require the live Open check below.
+            replay: None,
             investigate: investigate.or_else(|_| match super::event_prompt(&alert.event) {
                 super::InvestigatePrompt::Ready(_) => Ok(()),
                 super::InvestigatePrompt::Disabled(reason) => Err(reason.message().to_owned()),
@@ -476,6 +478,9 @@ fn alert_menu(
         }
         Err(why) => PopupMenuItem::new(format!("Open unavailable: {why}")).disabled(true),
     });
+    if let Some(action) = &row.replay {
+        menu = menu.item(PopupMenuItem::new("Replay").on_click(registry::on_click(action.clone())));
+    }
     if !row.acknowledged {
         menu = menu.item(
             PopupMenuItem::new("Acknowledge")
@@ -654,12 +659,13 @@ impl Filters {
 
 pub(in crate::ui) fn render(
     filters: &Filters,
+    recordings: &[flint_core::recordings::RecordingSummary],
     sets: &[flint_core::cluster_sets::ClusterSet],
     focus: &FocusHandle,
     cx: &Context<Workspace>,
 ) -> AnyElement {
     let center = cx.global::<super::Alerts>().0.read(cx);
-    let groups = center.inbox(sets, cx);
+    let groups = center.inbox(sets, recordings, cx);
     let rows = || groups.iter().flat_map(|group| group.rows.iter());
     let mut bar = h_flex()
         .flex_wrap()

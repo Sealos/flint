@@ -94,6 +94,8 @@ impl RecordedAt {
 /// The recordings the workspace knows to be running, and the starts and stops on their way.
 #[derive(Default)]
 pub(in crate::ui) struct RecordingActions {
+    /// A saved Keep Watching click awaiting the core's acknowledgement.
+    pub(super) offer: Option<(String, String)>,
     /// As the core last published them ([`Workspace::follow_running_recordings`]).
     running: Arc<[RunningRecording]>,
     starting: Vec<RecordedAt>,
@@ -596,12 +598,13 @@ impl Workspace {
         if let Some(view) = self.recordings.clone() {
             view.update(cx, |view, cx| view.refresh_running(cx));
         }
+        self.home.recordings_dirty = true;
+        cx.notify();
         if self.recording_actions.running == running {
             return;
         }
         self.recording_actions.running = running;
         self.tell_detail_recording(cx);
-        cx.notify();
     }
 
     /// Tells the detail pane what its recording button offers.

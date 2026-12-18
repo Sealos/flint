@@ -133,7 +133,7 @@ pub struct RecordingsView {
     cursor: Option<RecordingId>,
     list_scroll: UniformListScrollHandle,
     /// A recording asked for before the list arrived.
-    pending: Option<RecordingId>,
+    pending: Option<(RecordingId, Option<i64>)>,
     /// The open timeline is read again once the list read now brings its state.
     reread: bool,
     /// Read the open recording's timeline again only if the list read now shows it changed:
@@ -452,8 +452,8 @@ impl RecordingsView {
             .cursor
             .filter(|id| self.row_of(*id).is_some())
             .or_else(|| self.recording_ids().next());
-        if let Some(id) = self.pending.take() {
-            self.open(id, cx);
+        if let Some((id, moment)) = self.pending.take() {
+            self.open_at(id, moment, cx);
         }
         if std::mem::take(&mut self.reread) {
             self.read_timeline(cx);
@@ -477,10 +477,14 @@ impl RecordingsView {
     /// Opens recording `id` as a timeline. Asked for before the list is read, it opens once the
     /// list arrives; a recording no longer listed opens nothing.
     pub fn open(&mut self, id: RecordingId, cx: &mut Context<Self>) {
+        self.open_at(id, None, cx);
+    }
+
+    pub fn open_at(&mut self, id: RecordingId, moment: Option<i64>, cx: &mut Context<Self>) {
         let Load::Ready(recordings) = &self.list else {
             // Only a read on its way opens it later: a failed list waits for the next ask.
             if matches!(self.list, Load::Loading) {
-                self.pending = Some(id);
+                self.pending = Some((id, moment));
             }
             return;
         };
@@ -496,7 +500,7 @@ impl RecordingsView {
             timeline: Load::Loading,
             lines: Load::Loading,
             event_cursor: None,
-            moment: None,
+            moment,
             moment_line: None,
             log_scroll: UniformListScrollHandle::new(),
             read_task: None,
@@ -597,6 +601,9 @@ impl RecordingsView {
                     .event_cursor
                     .take()
                     .filter(|event| stretch.timeline.events.contains(event));
+                if first {
+                    opened.moment = opened.moment.map(|at| at.clamp(shown.from_ms, shown.to_ms));
+                }
                 if opened.moment.is_some_and(|at| !shown.contains(at)) {
                     opened.moment = None;
                     opened.moment_line = None;
@@ -827,7 +834,10 @@ impl RecordingsView {
                             .border_color(super::theme::cursor_ring(&theme, cursor))
                             .when(cursor, |el| el.bg(theme.list_active))
                             .when(!cursor, |el| el.hover(|el| el.bg(theme.list_hover)))
-                            .on_click(registry::on_click(OpenRecording { id: recording.id.0 }))
+                            .on_click(registry::on_click(OpenRecording {
+                                id: recording.id.0,
+                                at_ms: None,
+                            }))
                             .children(state_text(recording).map(|state| {
                                 div()
                                     .flex_none()
@@ -1450,7 +1460,17 @@ async fn read_stretch(core: &CoreHandle, ask: StretchAsk) -> Result<Stretch, Str
         Answer::Usage(usage) => usage,
         _ => return Err(OTHER_ANSWER.to_owned()),
     };
-    let lines = match ask.moment.filter(|at| shown.contains(*at)) {
+    let lines = match ask
+        .moment
+        .map(|at| {
+            if ask.span.is_none() {
+                at.clamp(shown.from_ms, shown.to_ms)
+            } else {
+                at
+            }
+        })
+        .filter(|at| shown.contains(*at))
+    {
         Some(at_ms) => read_around(core, id, at_ms, shown).await?,
         None if ask.live && shown.to_ms == span.to_ms => {
             let newest = lines_of(

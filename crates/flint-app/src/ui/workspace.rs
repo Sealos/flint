@@ -486,6 +486,7 @@ impl Workspace {
             this.show_appearance(window, cx);
             this.sync(window, cx);
             this.follow_problem_connections(cx);
+            this.offer_auto_record(window, cx);
             cx.notify();
         });
         let nav = cx.new(NavPanel::new);

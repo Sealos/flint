@@ -1380,6 +1380,7 @@ impl ClusterManager {
                 let _ = reply.send(result);
             }
             Request::FetchPinnedObject {
+                allow_kept,
                 cluster,
                 pin,
                 kind,
@@ -1392,14 +1393,26 @@ impl ClusterManager {
                     let _ = reply.send(Err(why));
                     return;
                 }
-                let Some(client) = self.client(&cluster) else {
+                let kept = || {
+                    if !allow_kept || self.paused(&cluster) || namespace.is_none() {
+                        return None;
+                    }
+                    // Kept feeds watch these typed resources without slot discovery.
+                    let info = read::watched_workload(&kind)?;
+                    let (_, client) = self.kept_read_client(&cluster)?;
+                    Some((client, Some(info)))
+                };
+                let slot = self.client(&cluster).map(|client| {
+                    let info = self
+                        .cluster(&cluster)
+                        .and_then(|c| c.discovery.as_ref())
+                        .and_then(|d| d.kind(&kind).cloned());
+                    (client, info)
+                });
+                let Some((client, info)) = slot.or_else(kept) else {
                     let _ = reply.send(Err(format!("\"{cluster}\" is not connected")));
                     return;
                 };
-                let info = self
-                    .cluster(&cluster)
-                    .and_then(|c| c.discovery.as_ref())
-                    .and_then(|d| d.kind(&kind).cloned());
                 let Some(info) = info else {
                     let _ = reply.send(Err(format!("\"{cluster}\" does not serve {kind}")));
                     return;

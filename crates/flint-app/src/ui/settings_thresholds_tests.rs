@@ -954,3 +954,46 @@ async fn record_trouble_needs_a_cluster_in_the_kubeconfig(cx: &mut TestAppContex
     );
     assert!(!state(cx, &t).settings.dirty);
 }
+
+async fn watch_with_recording_offer(cx: &mut TestAppContext, t: &TestWorkspace) {
+    t.connect_alpha(cx, super::support_tests::standard_sections())
+        .await;
+    t.focus_workspace(cx);
+    t.dispatch(
+        cx,
+        "workspace::ToggleKeepWatching",
+        json!({"cluster":"kind-alpha"}),
+    )
+    .unwrap();
+    cx.wait_for(t.window, WAIT, |window, cx| {
+        super::confirm::any_open(window, cx)
+    })
+    .await;
+    let dialog = state(cx, t).dialog.unwrap();
+    assert_eq!(dialog.title, "Record failures automatically");
+    assert!(dialog.text.contains("secrets") && dialog.text.contains("this computer"));
+    assert!(!t.settings_toml().contains("auto_record_clusters"));
+}
+
+#[gpui_kit::test]
+async fn declining_recording_keeps_the_watch(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch_with_recording_offer(cx, &t).await;
+    t.click(cx, "cancel");
+    t.wait_for_no_confirmation(cx).await;
+    assert!(t.settings_toml().contains("watched_clusters"));
+    assert!(!t.settings_toml().contains("auto_record_clusters"));
+}
+
+// covers #1309
+#[gpui_kit::test]
+async fn keep_watching_offers_recording_pinned_to_the_grant_server(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let server = grant_server(cx, &t, "kind-alpha");
+    watch_with_recording_offer(cx, &t).await;
+    t.click(cx, "ok");
+    wait_for_file(cx, &t, move |s| s.auto_record("kind-alpha", Some(&server))).await;
+    assert!(t.settings_toml().contains("auto_record_clusters"));
+}

@@ -512,6 +512,7 @@ pub(crate) enum Request {
     },
     /// One object, no events, refused unless the context still matches `pin`.
     FetchPinnedObject {
+        allow_kept: bool,
         cluster: ClusterId,
         pin: ReadPin,
         kind: KindId,
@@ -1866,13 +1867,34 @@ impl CoreHandle {
         namespace: Option<&str>,
         name: &str,
     ) -> impl Future<Output = Result<Arc<ObjectDetail>, String>> + Send + 'static {
+        self.fetch_compare_object(
+            cluster,
+            pin,
+            crate::compare::CompareTarget {
+                kind: kind.clone(),
+                namespace: namespace.map(str::to_owned),
+                name: name.to_owned(),
+            },
+            false,
+        )
+    }
+
+    /// Like fetch_pinned_object, allowing a watched workload comparison to use a live kept feed.
+    pub fn fetch_compare_object(
+        &self,
+        cluster: &str,
+        pin: &ReadPin,
+        target: crate::compare::CompareTarget,
+        allow_kept: bool,
+    ) -> impl Future<Output = Result<Arc<ObjectDetail>, String>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
         let sent = self.requests.push(Request::FetchPinnedObject {
+            allow_kept,
             cluster: cluster.to_owned(),
             pin: pin.clone(),
-            kind: kind.clone(),
-            namespace: namespace.map(str::to_owned),
-            name: name.to_owned(),
+            kind: target.kind,
+            namespace: target.namespace,
+            name: target.name,
             reply,
         });
         async move {

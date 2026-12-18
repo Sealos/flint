@@ -474,6 +474,7 @@ fn compare_entry(ws: &Workspace, object: CompareObject, cx: &App) -> Option<Comp
 /// The object of a detail view, as the Compare entry names it.
 fn compare_object(object: &ObjectRef) -> CompareObject {
     CompareObject {
+        problem: None,
         cluster: object.cluster.clone(),
         kind: object.kind.as_str().to_owned(),
         namespace: object.namespace.clone(),
