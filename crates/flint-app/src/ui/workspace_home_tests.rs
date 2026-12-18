@@ -1341,6 +1341,15 @@ async fn closing_a_dialog_over_home_returns_focus_to_home(cx: &mut TestAppContex
             dispatch(cx, &t, "workspace::OpenHome", json!(null));
             render(cx, &t);
         }
+        // Focus sits on Home itself when the dialog opens, as it does for a user on Home.
+        t.focus_workspace(cx);
+        for _ in 0..12 {
+            if focus(cx, &t) == Focus::Home {
+                break;
+            }
+            t.press(cx, "tab");
+        }
+        assert_eq!(focus(cx, &t), Focus::Home);
         dispatch(cx, &t, "flint::About", json!(null));
         cx.wait_for(t.window, WAIT, |window, cx| window.has_active_dialog(cx))
             .await;

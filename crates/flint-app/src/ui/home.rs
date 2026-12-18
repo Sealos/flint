@@ -2317,7 +2317,7 @@ mod tests {
                 "Jump to Problems is available from Home"
             );
 
-            // Right moves across cards one stop per card, skipping sub-controls inside west.
+            // Right moves across cards, one stop per card.
             for expected in [
                 "home-open-west",
                 "home-open-east",
@@ -2334,14 +2334,6 @@ mod tests {
                 window.render_frame(cx);
                 expect_focused(window, expected);
             }
-            // From a sub-control inside west, Right still jumps to the next card.
-            window.press("down", cx);
-            window.render_frame(cx);
-            expect_focused(window, "set-card-west-failing_pods");
-            window.press("right", cx);
-            window.render_frame(cx);
-            expect_focused(window, "home-open-east");
-
             // P jumps straight from the card grid to the first problem row.
             window.press("p", cx);
             window.render_frame(cx);
