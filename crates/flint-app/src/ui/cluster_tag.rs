@@ -24,16 +24,21 @@ pub fn tag_text(tag: ClusterTag) -> String {
     format!("Colour tag: {}", tag.label())
 }
 
-/// The dot in a cluster's sidebar row.
+/// The colour swatch of a cluster's tag: a rounded square, never a round status dot.
+fn tag_swatch(tag: ClusterTag, theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .size_2()
+        .rounded_sm()
+        .bg(cluster_tag_color(tag, theme))
+}
+
+/// The colour tag swatch in a cluster's sidebar row, Home card, or combined list.
 pub fn tag_dot(cluster: &str, tag: ClusterTag, theme: &Theme) -> impl IntoElement {
     let text = SharedString::from(tag_text(tag));
     let tip = text.clone();
-    div()
+    tag_swatch(tag, theme)
         .id(SharedString::from(format!("cluster-tag-{cluster}")))
-        .flex_none()
-        .size_2()
-        .rounded_full()
-        .bg(cluster_tag_color(tag, theme))
         .role(Role::Image)
         .aria_label(text)
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -208,14 +213,7 @@ pub(in crate::ui) fn mark_chip(
             )
         })
         .when_some(mark.tag, |el, tag| {
-            el.child(
-                div()
-                    .flex_none()
-                    .size_2()
-                    .rounded_full()
-                    .bg(cluster_tag_color(tag, theme)),
-            )
-            .child(
+            el.child(tag_swatch(tag, theme)).child(
                 div()
                     .flex_none()
                     .whitespace_nowrap()
@@ -289,12 +287,7 @@ fn tag_choice(tag: ClusterTag, theme: &Theme) -> impl IntoElement + use<> {
         .id(SharedString::from(format!("menu-cluster-tag-{label}")))
         .gap_2()
         .items_center()
-        .child(
-            div()
-                .size_2()
-                .rounded_full()
-                .bg(cluster_tag_color(tag, theme)),
-        )
+        .child(tag_swatch(tag, theme))
         .child(choice_label(tag))
         .test_support()
 }
@@ -342,8 +335,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ClusterTag, choice_label, shown_server, tag_choice, tag_dot, tag_strip, tag_text,
-        while_showing,
+        ClusterTag, choice_label, shown_server, tag_choice, tag_dot, tag_strip, tag_swatch,
+        tag_text, while_showing,
     };
     use crate::ui::palette::ArgInput;
     use crate::ui::registry::{self, ClearClusterTag, SetClusterTag, spec_of};
@@ -452,6 +445,28 @@ mod tests {
             assert_eq!(
                 node.label(),
                 Some("prod: colour tag Red, protected: read-only")
+            );
+        });
+    }
+
+    // #1297: a colour tag draws as a rounded square, never a round status dot.
+    #[gpui_kit::test]
+    fn tag_swatch_is_a_rounded_square_not_a_status_dot(cx: &mut TestAppContext) {
+        use gpui_kit::{Styled as _, div};
+
+        use crate::ui::theme::{cluster_tag_color, status_dot};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let theme = cx.theme().clone();
+            let color = cluster_tag_color(ClusterTag::Red, &theme);
+            assert_eq!(
+                tag_swatch(ClusterTag::Red, &theme).style(),
+                div().flex_none().size_2().rounded_sm().bg(color).style(),
+            );
+            assert_ne!(
+                tag_swatch(ClusterTag::Red, &theme).style(),
+                status_dot(color, true).size_2().flex_none().style(),
             );
         });
     }

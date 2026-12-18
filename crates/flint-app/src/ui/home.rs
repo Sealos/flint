@@ -702,8 +702,10 @@ fn render_watched(
         Some(tip) => format!("{status_text}. {tip}"),
         None => status_text.to_string(),
     };
+    // Red and amber dots on Home mean problem severity only (#1297): a cluster that is not
+    // currently watching gets a muted ring rather than a warning-coloured dot.
     let status_color = if !coverage.watching() {
-        theme.warning
+        theme.muted_foreground
     } else {
         theme.success
     };
@@ -914,8 +916,8 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
                 .min_w_0()
                 .gap_1()
                 .text_sm()
-                .when_some(row.tag, |el, tag| el.child(tag_dot(cluster, tag, theme)))
-                .child(div().truncate().child(row.label.clone())),
+                .child(div().min_w_0().truncate().child(row.label.clone()))
+                .when_some(row.tag, |el, tag| el.child(tag_dot(cluster, tag, theme))),
         )
         .when_some(row.state, |el, state| {
             el.child(

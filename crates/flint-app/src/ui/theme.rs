@@ -17,7 +17,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Action, App, Div, ElementId, Hsla, InteractiveElement, MouseButton, Pixels, SharedString,
-    Styled as _, Window, WindowAppearance, div, px,
+    Styled as _, Window, WindowAppearance, div, px, rgb,
 };
 
 use super::accent::{ACCENT, Accent, Shades};
@@ -307,15 +307,29 @@ pub fn log_source_colors(theme: &Theme) -> [Hsla; 4] {
     [theme.blue, theme.magenta, theme.cyan, theme.green].map(shade)
 }
 
-/// The colour of a cluster's tag, from the theme's base palette.
+/// The colour of a cluster's tag. Red and Yellow use dedicated tag colours rather than
+/// `theme.red`/`theme.yellow`, so a colour tag never looks like a danger or warning severity
+/// colour (#1297).
 pub fn cluster_tag_color(tag: ClusterTag, theme: &Theme) -> Hsla {
     match tag {
         ClusterTag::Blue => theme.blue,
         ClusterTag::Purple => theme.magenta,
         ClusterTag::Teal => theme.cyan,
         ClusterTag::Green => theme.green,
-        ClusterTag::Yellow => theme.yellow,
-        ClusterTag::Red => theme.red,
+        ClusterTag::Yellow => {
+            if theme.mode.is_dark() {
+                rgb(0xf5f06c).into()
+            } else {
+                rgb(0x787800).into()
+            }
+        }
+        ClusterTag::Red => {
+            if theme.mode.is_dark() {
+                rgb(0xec4899).into()
+            } else {
+                rgb(0xb5266b).into()
+            }
+        }
     }
 }
 
@@ -1131,8 +1145,9 @@ pub(super) mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// A tag's dot and strip are graphics, so they need 3:1 on the sidebar and the detail pane,
-    /// and the palette's colours must differ from each other, in both themes.
+    /// A tag's swatch and strip are graphics, so they need 3:1 on the sidebar and the detail pane,
+    /// the palette's colours must differ from each other, and no tag colour may read as danger or
+    /// warning severity, in both themes (#1297).
     // covers UP-83
     #[test]
     fn cluster_tag_colors_are_visible_and_distinct_in_both_themes() {
@@ -1143,11 +1158,26 @@ pub(super) mod tests {
         let mut failures = Vec::new();
         for t in [resolved(light), resolved(dark)] {
             let colors = ClusterTag::ALL.map(|tag| (tag, super::cluster_tag_color(tag, &t)));
+            let severity = [
+                ("danger", t.danger),
+                ("warning", t.warning),
+                ("red", t.red),
+                ("yellow", t.yellow),
+            ];
             for (i, (tag, color)) in colors.iter().enumerate() {
                 for surface in [t.sidebar, t.background] {
                     let ratio = contrast(*color, surface, surface);
                     if ratio < 3. {
                         failures.push(format!("{}: {tag:?} at {ratio:.2}:1", t.theme_name()));
+                    }
+                }
+                for (name, status) in severity {
+                    let difference = delta_e(*color, status);
+                    if difference < APART {
+                        failures.push(format!(
+                            "{}: {tag:?} and {name} differ by {difference:.1}, need {APART}",
+                            t.theme_name()
+                        ));
                     }
                 }
                 for (other, second) in &colors[i + 1..] {
