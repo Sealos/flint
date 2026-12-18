@@ -6,6 +6,7 @@
 
 pub mod access;
 pub mod action_kinds;
+pub mod alert_webhook;
 pub mod alerts;
 pub mod api_error;
 mod api_path;
