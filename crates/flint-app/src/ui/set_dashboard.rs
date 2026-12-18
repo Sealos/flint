@@ -1,9 +1,9 @@
 //! The dashboard of a running cluster set (#103, ADR-0017): under a totals strip, the ranked
 //! problem list, then a card per member, worst first.
 //!
-//! It reads only the telemetry the core already holds, through
-//! [`flint_core::CoreHandle::member_telemetry`], and so adds no watch or feed; while it shows,
-//! the members' feeds poll their Warning events and claims for its counts. A member with
+//! The Helm matrix uses native release lists; Compare versions reads the visible page's records.
+//! Cards use [`flint_core::CoreHandle::member_telemetry`] without adding a watch or feed.
+//! The members' feeds poll Warning events and claims for the counts. A member with
 //! no usable feed shows why, counts as unknown and is never healthy, and a total that lacks a
 //! member says so. A card keeps counts and two sparklines, never the objects behind them: those
 //! are read from the member's feed when a count is clicked.
@@ -35,6 +35,9 @@ pub(in crate::ui) use super::cluster_card::{kind_entry, unreadable_state};
 use super::feed::FeedId;
 use super::feed::{ProblemLists, problem_lists};
 use super::{CATEGORY_NAMES, NO_VALUE, category_name};
+
+#[path = "set_helm.rs"]
+pub(in crate::ui) mod helm;
 
 /// How often an open dashboard reads again with no change from any feed.
 pub(in crate::ui) const AGE_OUT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
@@ -310,6 +313,7 @@ pub struct SetDashboardView {
     pub(in crate::ui) model: SetDashboardModel,
     /// Moves whenever a card's feed changes, so a link drawn before that opens nothing.
     pub(in crate::ui) drawn_feeds: u64,
+    pub(in crate::ui) helm: helm::Matrix,
     focus: FocusHandle,
     scroll: ScrollHandle,
     /// Its totals and cards, scrolled into view as Up and Down reach them.
@@ -347,6 +351,7 @@ impl SetDashboardView {
         Self {
             model: SetDashboardModel::default(),
             drawn_feeds: 0,
+            helm: Default::default(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             blocks: RevealBlocks::default(),
@@ -391,6 +396,7 @@ impl SetDashboardView {
                 self.drawn_feeds += 1;
             }
             self.model = model;
+            self.sync_helm(cx);
             cx.notify();
         }
     }
@@ -558,6 +564,7 @@ impl Render for SetDashboardView {
         // The worst incidents come first, the cards under them.
         .child(problems)
         .child(cards)
+        .child(self.render_helm(cx))
         .test_support();
         div()
             .size_full()

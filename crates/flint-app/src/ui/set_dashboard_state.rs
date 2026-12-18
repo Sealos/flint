@@ -17,9 +17,19 @@ fn state_name(card: &SetCard) -> &'static str {
     }
 }
 
+impl super::set::SetDashboardView {
+    pub(in crate::ui) fn view_state(&self) -> SetDashboardState {
+        SetDashboardState {
+            helm: self.helm.rows(),
+            ..self.model.view_state()
+        }
+    }
+}
+
 impl SetDashboardModel {
     pub(in crate::ui) fn view_state(&self) -> SetDashboardState {
         SetDashboardState {
+            helm: Vec::new(),
             problems: self.problems.view_state(),
             cards: self
                 .cards
