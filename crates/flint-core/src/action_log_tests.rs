@@ -324,6 +324,19 @@ fn a_file_that_cannot_be_moved_away_goes_on() {
 }
 
 #[tokio::test]
+async fn a_file_past_the_read_bound_shows_its_newest_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut text = "x".repeat(2 * MAX_FILE_BYTES as usize);
+    text.push('\n');
+    text.push_str(&line(&entry("newest")));
+    text.push('\n');
+    std::fs::write(dir.path().join(FILE), text).unwrap();
+    let read = ActionLog::new(dir.path()).read().await.unwrap();
+    assert_eq!(names(&read), ["newest"]);
+    assert_eq!(read.unreadable, 1);
+}
+
+#[tokio::test]
 async fn a_flush_waits_for_what_was_logged_before_it() {
     let dir = tempfile::tempdir().unwrap();
     let log = ActionLog::new(dir.path());

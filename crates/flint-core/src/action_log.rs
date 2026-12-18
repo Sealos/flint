@@ -956,7 +956,8 @@ fn read(dir: &Path) -> io::Result<ActionLogRead> {
     })
 }
 
-/// The file's bytes, none if there is no file. Bounded, whatever is there.
+/// The file's bytes, none if there is no file. Bounded, whatever is there: of a file past the
+/// bound the end, which holds the newest lines. Its first line is then cut short.
 fn read_lines(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     match std::fs::metadata(path) {
@@ -965,13 +966,16 @@ fn read_lines(path: &Path) -> io::Result<Vec<u8>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(bytes),
         Err(error) => return Err(error),
     }
-    // A file appended to without its lock can pass the limit.
-    let file = match std::fs::File::open(path) {
+    let mut file = match std::fs::File::open(path) {
         // Moved away since.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(bytes),
         file => file?,
     };
-    file.take(2 * MAX_FILE_BYTES).read_to_end(&mut bytes)?;
+    // A file appended to without its lock, or that cannot be moved away, passes the limit.
+    let bound = 2 * MAX_FILE_BYTES;
+    let past = file.metadata()?.len().saturating_sub(bound);
+    file.seek(SeekFrom::Start(past))?;
+    file.take(bound).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
