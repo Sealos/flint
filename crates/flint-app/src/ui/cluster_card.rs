@@ -243,6 +243,7 @@ pub struct ClusterCard {
     pub state: CardState,
     pub tiles: Vec<ProblemTile>,
     pub counts: ProblemCounts,
+    pub(super) thresholds: Thresholds,
     /// Against this member's own thresholds.
     pub level: ThresholdLevel,
     pub cpu: Option<MetricTile>,
@@ -268,10 +269,23 @@ pub struct ClusterCard {
 
 impl ClusterCard {
     pub(super) fn note(&self) -> Option<String> {
-        match (self.state.note(), &self.metrics_notice) {
+        let note = match (self.state.note(), &self.metrics_notice) {
             (Some(state), Some(metrics)) => Some(format!("{state} {metrics}")),
             (None, Some(metrics)) => Some(metrics.clone()),
             (state, None) => state,
+        };
+        if self
+            .counts
+            .level(ProblemCategory::WarningEvents, &self.thresholds)
+            == ThresholdLevel::Warning
+        {
+            let reason = "High warning-event rate.";
+            Some(match note {
+                Some(note) => format!("{reason} {note}"),
+                None => reason.to_owned(),
+            })
+        } else {
+            note
         }
     }
 
@@ -305,7 +319,7 @@ impl ClusterCard {
         let badge = self.badge.unwrap_or_default();
         if badge.critical > 0 {
             WORRY_CRITICAL
-        } else if badge.warning > 0 || self.counts.known_total() > 0 {
+        } else if badge.warning > 0 || self.counts.problem_total(&self.thresholds) > 0 {
             WORRY_WARNING
         } else if self.checked_in_full() {
             WORRY_NONE
@@ -499,6 +513,7 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
         state,
         tiles,
         counts,
+        thresholds: member.thresholds,
         level,
         cpu,
         memory,
