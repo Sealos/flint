@@ -6,7 +6,7 @@ use std::path::Path;
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::{AppContext as _, ElementId, TestAppContext, VisualTestContext, point, px, size};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
@@ -277,6 +277,16 @@ async fn a_count_replaces_every_other_filter(cx: &mut TestAppContext) {
     assert!(t.find(cx, "home-filter-version").is_none());
     click(cx, &t, "home-filter-clear");
     assert_eq!(drawn(cx, &t), ["auth", "part", "start"]);
+
+    // Text left in a collapsed sidebar's filter does not come back to hide them.
+    t.click(cx, "cluster-filter");
+    t.type_text(cx, "old");
+    let toggle_sidebar = "workspace::ToggleClusterSidebar";
+    t.dispatch(cx, toggle_sidebar, Value::Null).unwrap();
+    click(cx, &t, NEWEST);
+    t.dispatch(cx, toggle_sidebar, Value::Null).unwrap();
+    settle(cx, &t);
+    assert_eq!(drawn(cx, &t), ["new", "part"]);
     untouched(cx, &t);
 }
 
@@ -307,12 +317,7 @@ async fn a_cluster_behind_is_focused_though_folded_or_filtered_out(cx: &mut Test
         assert_eq!(drawn(cx, &t), ["auth"]);
         click(cx, &t, BEHIND);
         assert!(drawn(cx, &t).contains(&"old"));
-        let card = if in_table {
-            "home-open-old"
-        } else {
-            "set-card-open-old"
-        };
-        assert!(focused(cx, &t, card), "table: {in_table}");
+        assert!(focused(cx, &t, "home-open-old"), "table: {in_table}");
     }
     untouched(cx, &t);
 }
@@ -345,6 +350,12 @@ async fn problem_counts_go_to_the_first_problem_of_their_severity(cx: &mut TestA
     };
     click(cx, &t, WARNINGS);
     focused_row(cx, true);
+    // Back up to the summary, as the person scrolls to click it.
+    t.workspace.update(cx, |ws, cx| {
+        ws.home.scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    });
+    settle(cx, &t);
     click(cx, &t, CRITICAL);
     focused_row(cx, false);
     assert_eq!(drawn(cx, &t), ["auth", "part", "start"], "no cluster hides");

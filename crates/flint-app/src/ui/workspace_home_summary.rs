@@ -66,7 +66,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.home_filter(cx).query.is_empty() {
+        // A collapsed sidebar's too, or it would apply again once the sidebar is back.
+        if !self.cluster_filter.read(cx).value().is_empty() {
             self.cluster_filter
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
