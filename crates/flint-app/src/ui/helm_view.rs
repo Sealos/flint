@@ -1271,8 +1271,7 @@ mod tests {
     // releases with that release selected once the list is read.
     #[gpui_kit::test]
     async fn the_managed_by_line_opens_its_helm_release(cx: &mut TestAppContext) {
-        use crate::ui::support_tests::WAIT;
-        use gpui_kit::test::TestAppContextExt as _;
+        use gpui_kit::test::TestWindowExt as _;
 
         let dir = tempfile::tempdir().unwrap();
         let t = open_workspace(cx, dir.path()).await;
@@ -1305,27 +1304,41 @@ mod tests {
         cx.run_until_parked();
         assert!(t.find(cx, "detail-managed-by").is_some());
 
-        t.click(cx, "detail-managed-by");
-        let view = t
-            .workspace
-            .read_with(cx, |ws, cx| ws.dock_view().read(cx).active_helm().cloned())
-            .expect("the Helm releases tab is open");
-        view.update(cx, |view, cx| {
-            assert_eq!(view.cluster, "kind-alpha");
-            view.list_loaded(
-                Ok(HelmOutput::Releases {
-                    releases: [release("api", "shop"), release("web", "shop")].into(),
-                    truncated: false,
-                    timed_out: false,
-                    limited: Vec::new(),
-                }),
-                cx,
-            );
-        });
-        cx.wait_for(t.window, WAIT, |_, cx| {
-            selected_release(&view, cx) == Some(("shop".into(), "web".into()))
+        // Clicked, and the list fed, before the test parks: the new tab's pin, which this
+        // cluster's core cannot give, may come back then, and its failed read use up the request.
+        cx.update_window(t.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("detail-managed-by", cx);
         })
-        .await;
+        .unwrap();
+        cx.update_window(t.window, |_, _, cx| {
+            let view = t
+                .workspace
+                .read(cx)
+                .dock_view()
+                .read(cx)
+                .active_helm()
+                .cloned()
+                .expect("the Helm releases tab is open");
+            view.update(cx, |view, cx| {
+                assert_eq!(view.cluster, "kind-alpha");
+                assert_eq!(view.wanted, Some(("shop".into(), "web".into())));
+                view.list_loaded(
+                    Ok(HelmOutput::Releases {
+                        releases: [release("api", "shop"), release("web", "shop")].into(),
+                        truncated: false,
+                        timed_out: false,
+                        limited: Vec::new(),
+                    }),
+                    cx,
+                );
+            });
+            assert_eq!(
+                selected_release(&view, cx),
+                Some(("shop".into(), "web".into()))
+            );
+        })
+        .unwrap();
     }
 
     // A failed read leaves the last list on screen, says when it was read and why the new read
