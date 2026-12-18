@@ -1022,6 +1022,13 @@ pub fn toolbar_fit(width: Option<f32>) -> ToolbarFit {
     }
 }
 
+/// Whether the search's "3 of 17" count fits beside the search input: hidden below
+/// [`FIT_MATCH_COUNT`] or while the active-filter chip is shown so the search and match buttons
+/// keep their room.
+pub fn match_count_fits(fit: ToolbarFit, chip_active: bool) -> bool {
+    fit.match_count && !chip_active
+}
+
 /// The history that a save or the displayed buffer can still cover.
 pub fn retention_text(lines: &LogLines, tz: &TimeZone) -> Option<String> {
     let retention = lines.retention;
@@ -2683,6 +2690,17 @@ mod tests {
         assert!(!mid.toggles && !mid.pinned && !mid.counts && mid.match_count);
         let narrow = toolbar_fit(Some(470.));
         assert!(!narrow.toggles && !narrow.pinned && !narrow.counts && !narrow.match_count);
+    }
+
+    #[test]
+    fn match_count_fits_yields_to_active_filter_chip() {
+        let at_640 = toolbar_fit(Some(FIT_COUNTS));
+        assert!(!match_count_fits(at_640, true));
+        assert!(match_count_fits(at_640, false));
+
+        let below_match_count = toolbar_fit(Some(FIT_MATCH_COUNT - 1.));
+        assert!(!match_count_fits(below_match_count, false));
+        assert!(!match_count_fits(below_match_count, true));
     }
 
     #[test]

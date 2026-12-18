@@ -1584,6 +1584,7 @@ impl LogView {
         let filter_chip = (!fit.toggles)
             .then(|| log_model::active_filter_chip(&facts))
             .flatten();
+        let show_match_count = log_model::match_count_fits(fit, filter_chip.is_some());
         let has_lines = !lines.is_empty();
         // Save writes the rows shown: none when a filter hides every line.
         let can_save = facts.can_save;
@@ -1707,7 +1708,7 @@ impl LogView {
                             ),
                     )
                     .when(has_query, |el| {
-                        el.when(fit.match_count, |el| {
+                        el.when(show_match_count, |el| {
                             el.child(
                                 div()
                                     .id("log-matches")
@@ -1731,7 +1732,7 @@ impl LogView {
                         })
                         // Beside the count while it shows; else among the controls, which
                         // are never cut.
-                        .when(fit.match_count, |el| {
+                        .when(show_match_count, |el| {
                             el.children(Self::match_buttons(has_matches))
                         })
                     })
@@ -1750,7 +1751,7 @@ impl LogView {
                                 .id("log-filter-chip")
                                 .aria_label(chip.clone())
                                 .flex_none()
-                                .max_w(px(if fit.counts { 160. } else { 96. }))
+                                .max_w(px(96.))
                                 .px_1p5()
                                 .rounded_sm()
                                 .border_1()
@@ -1820,7 +1821,7 @@ impl LogView {
                             )
                         })
                     })
-                    .when(has_query && !fit.match_count, |el| {
+                    .when(has_query && !show_match_count, |el| {
                         el.children(Self::match_buttons(has_matches))
                     })
                     .when(fit.toggles, |el| el.child(self.range_button()))
