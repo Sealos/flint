@@ -1717,9 +1717,9 @@ async fn home_since_last_looked_shows_earlier_run_incidents_and_clears_on_acknow
     use crate::ui::alert_center::{Alerts, install_full};
 
     let dir = tempfile::tempdir().unwrap();
-    let last_looked: Timestamp = "2026-12-18T14:00:00Z".parse().unwrap();
-    let before_looked: Timestamp = "2026-12-18T13:00:00Z".parse().unwrap();
-    let after_looked: Timestamp = "2026-12-18T14:30:00Z".parse().unwrap();
+    let last_looked = Timestamp::now() - jiff::SignedDuration::from_secs(3600);
+    let before_looked = last_looked - jiff::SignedDuration::from_secs(3600);
+    let after_looked = last_looked + jiff::SignedDuration::from_secs(1800);
 
     // Persist typed `last_looked_at` before opening the workspace, as an earlier run would.
     let mut ui_state = crate::ui::ui_state::UiState::load(dir.path().to_owned());
@@ -1740,6 +1740,8 @@ async fn home_since_last_looked_shows_earlier_run_incidents_and_clears_on_acknow
     // (shown in the strip, even with notifications muted).
     let make_incident = |id: &str, name: &str, at: Timestamp| Incident {
         id: id.to_owned(),
+        history: flint_core::incident_history::IncidentHistory::new(at),
+        recording: None,
         revision: 1,
         cluster: Arc::from("kind-alpha"),
         server: server.clone(),

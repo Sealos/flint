@@ -901,18 +901,21 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** one notification names the cluster, and opening the alert opens that cluster and no other.
 - Select **Alerts** in the sidebar, choose **Show Alerts** in View or the command palette, use the tray,
   or press Cmd-Shift-A (Ctrl-Shift-A on Linux). The active cluster stays connected.
-- Filter by cluster, saved set, namespace and severity. The view groups alerts by cluster, with critical
+- Filter by cluster, saved set, namespace, workload, problem, time and severity. The view groups alerts by cluster, with critical
   problems first. Each row shows how long ago it was raised. Snoozed and acknowledged alerts stay visible.
   **Several clusters** holds fleet summaries. Alerts from a changed context are listed separately,
-  excluded from current sets and unavailable to open. **Incident history** on a recovery shows the
+  excluded from current sets and unavailable to open. **Incident history** on a row shows the
   cluster's retained events newest first. **Back to alerts** restores the filters.
+  **Copy handover** copies the visible incidents as plain text with names, times, counts and Flint's own
+  descriptions. It excludes notification text, server URLs and recording contents.
 - Each row's **Actions** menu offers **Open**, **Acknowledge**, **Snooze 1 h**, **Snooze 4 h**,
   **Snooze 24 h** (or **Unsnooze**) and **Investigate with agent** when available.
   When the alert matches a live problem, its menu also offers the problem row's Logs, Previous Logs and Record actions where supported.
   Snoozing removes only that entry from the badge until the snooze ends. New problems still notify.
   **Acknowledge all** applies across clusters, including alerts hidden by filters.
-- Alert history is kept across restarts, incidents of clusters with alerts off included: up to 20 for each cluster and 100 in
-  all. Each entry says when it was raised. One from an earlier run says so too, keeps its acknowledgement and
+- Alert history includes clusters with alerts off and lasts up to 30 days, subject to limits of 4096 events
+  and 4 MiB on disk. A problem that returns on the same object after resolution counts as a recurrence.
+  Each entry says when it was raised. One from an earlier run says so too, keeps its acknowledgement and
   snooze, and shows once its context points at the API server it was raised on; opening it goes to that context only while it still does. A
   history file that cannot be read starts the view empty and never stops Flint from starting.
 - **Send test notification** in Settings > Alerts (or the command palette, which opens that page) works even with desktop alerts off, and never asks the system for permission: only turning notifications on does. Settings shows the system's answer beside the test button and reports delivery for real alerts separately. The last permission answer and the last real delivery stay shown after alerts are turned off; a refusal is shown once. Clicking a test notification does not bring Flint forward.

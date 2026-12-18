@@ -28,9 +28,9 @@ use flint_core::incident_history::IncidentStore;
 
 use super::inbox::Source;
 use super::{
-    ALL_KINDS, AlertCenter, AlertOrigin, AlertTracker, Delivery, Discovered, MAX_PER_CLUSTER,
-    MAX_RECENT, MutedClusters, Reading, TrackerInput, check_origin, kept_reading, kept_watching,
-    menu_row, out_of_scope_kinds, reading, send_batch, source_of, verified_discovery,
+    ALL_KINDS, AlertCenter, AlertOrigin, AlertTracker, Delivery, Discovered, MAX_INCIDENTS,
+    MutedClusters, Reading, TrackerInput, check_origin, kept_reading, kept_watching, menu_row,
+    out_of_scope_kinds, reading, send_batch, source_of, verified_discovery,
 };
 use crate::notifications::{DeliveryError, FreedesktopSender, Notification, NotificationSender};
 
@@ -38,7 +38,8 @@ const PROD: &str = "prod";
 const SERVER: &str = "https://prod.example:6443";
 
 fn at(seconds: i64) -> Timestamp {
-    Timestamp::from_second(1_800_000_000 + seconds).unwrap()
+    static START: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    Timestamp::from_second(*START.get_or_init(|| Timestamp::now().as_second()) + seconds).unwrap()
 }
 
 fn summary(name: &str, state: ConnectionState) -> ClusterSummary {
@@ -1723,7 +1724,7 @@ fn eviction_prefers_the_oldest_acknowledged_then_non_raised_then_raised_alert() 
     let newer_ack = tracker.record(event.clone(), &input, at(600));
     tracker.acknowledge(&newer_ack.tag);
     tracker.acknowledge(&older_ack.tag);
-    while tracker.recent.len() < MAX_PER_CLUSTER {
+    while tracker.recent.len() < MAX_INCIDENTS {
         tracker.record(event.clone(), &input, at(600));
     }
 
@@ -1731,7 +1732,7 @@ fn eviction_prefers_the_oldest_acknowledged_then_non_raised_then_raised_alert() 
         assert!(tracker.find(&next.tag).is_some());
         tracker.record(event.clone(), &input, at(600));
         assert!(tracker.find(&next.tag).is_none());
-        assert_eq!(tracker.recent.len(), MAX_PER_CLUSTER);
+        assert_eq!(tracker.recent.len(), MAX_INCIDENTS);
     }
 }
 
@@ -1879,7 +1880,7 @@ fn delivery_records_the_refusal_and_the_list_is_bounded() {
     assert!(!Delivery::Accepted.text().contains("shown"));
 
     let input = input(&prod, Reading::Lost);
-    for _ in 0..MAX_PER_CLUSTER + 5 {
+    for _ in 0..MAX_INCIDENTS + 5 {
         tracker.record(
             AlertEvent::ClusterAvailable {
                 cluster: Arc::from(PROD),
@@ -1888,7 +1889,7 @@ fn delivery_records_the_refusal_and_the_list_is_bounded() {
             at(600),
         );
     }
-    assert_eq!(tracker.recent().count(), MAX_PER_CLUSTER);
+    assert_eq!(tracker.recent().count(), MAX_INCIDENTS);
 }
 
 #[test]
@@ -2704,7 +2705,7 @@ fn a_removed_context_leaves_the_history() {
 }
 
 #[test]
-fn a_full_cluster_keeps_every_incident_of_the_others() {
+fn a_noisy_cluster_does_not_displace_recent_history() {
     let mut tracker = tracker();
     let other = connected("other");
     let prod = connected(PROD);
@@ -2712,11 +2713,11 @@ fn a_full_cluster_keeps_every_incident_of_the_others() {
         cluster: Arc::from(cluster),
     };
     tracker.record(recovery("other"), &input(&other, Reading::Lost), at(0));
-    for second in 1..=MAX_RECENT as i64 {
+    for second in 1..=250 {
         tracker.record(recovery(PROD), &input(&prod, Reading::Lost), at(second));
     }
-    assert_eq!(tracker.recent().count(), MAX_PER_CLUSTER + 1);
-    assert_eq!(tracker.incidents().len(), MAX_PER_CLUSTER + 1);
+    assert_eq!(tracker.recent().count(), 251);
+    assert_eq!(tracker.incidents().len(), 251);
 }
 
 #[gpui_kit::test]
@@ -2878,11 +2879,11 @@ fn each_server_of_a_context_keeps_its_own_incidents() {
         cluster: Arc::from(PROD),
     };
     tracker.record(recovery(), &input(&prod, Reading::Lost), at(0));
-    for second in 1..=MAX_PER_CLUSTER as i64 + 3 {
+    for second in 1..=250 {
         tracker.record(recovery(), &input(&repointed, Reading::Lost), at(second));
     }
-    assert_eq!(tracker.recent().count(), MAX_PER_CLUSTER + 1);
-    assert_eq!(tracker.incidents().len(), MAX_PER_CLUSTER + 1);
+    assert_eq!(tracker.recent().count(), 251);
+    assert_eq!(tracker.incidents().len(), 251);
 }
 
 #[test]
@@ -2896,12 +2897,12 @@ fn a_restored_incident_is_weighed_with_those_already_listed() {
     before.acknowledge(&old.tag);
 
     let mut tracker = restarted(&before);
-    for second in 1..=MAX_PER_CLUSTER as i64 {
+    for second in 1..=MAX_INCIDENTS as i64 {
         tracker.record(event(), &input(&prod, Reading::Lost), at(second));
     }
     tracker.resume(at(700), |_| Some(AlertOrigin::of(&prod)));
     // The restored one is acknowledged, so it is the one to go, not a live one.
-    assert_eq!(tracker.recent().count(), MAX_PER_CLUSTER);
+    assert_eq!(tracker.recent().count(), MAX_INCIDENTS);
     assert!(tracker.recent().all(|r| !r.earlier_run));
 }
 
@@ -3074,6 +3075,13 @@ async fn a_recovery_links_to_its_clusters_incident_history(cx: &mut TestAppConte
     t.click(cx, format!("alert-history-{recovery}"));
     assert!(t.find(cx, format!("alert-actions-{alpha}")).is_some());
     assert!(t.find(cx, format!("alert-actions-{beta}")).is_none());
+    t.click(cx, "alerts-copy-handover");
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap();
+    assert!(copied.contains("kind-alpha"));
+    assert!(!copied.contains("kind-beta"));
     t.click(cx, "alerts-back");
     assert!(t.find(cx, format!("alert-actions-{beta}")).is_some());
 }

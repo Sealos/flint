@@ -1166,8 +1166,9 @@ generous rows, and the keyboard is a primary way to use the app.
   direction). A column that is gone falls back to the kind's default order. The expanded "… N more" rows are saved
   per cluster in `[nav_more]`, keyed by context name, with section titles and `#empty-groups` for the empty groups
   row. The old-revisions toggle is planned.
-- `incidents.toml`: the alert inbox across restarts (`incident_history`). Typed records under a format `version`, at
-  most 20 per context and API server and 200 in all, owner-only because each keeps its server URL. Saved on each
+- `incidents.toml`: the alert inbox across restarts (`incident_history`). Typed records under a format `version`,
+  retained for 30 days with ceilings of 4096 events and 4 MiB. Each context and exact server tracks recurrence
+  by `AlertKey` across raise and resolution events. The file is owner-only because it keeps server URLs. Saved on each
   change and on quit, merged with the file under a cross-process lock, since Flint processes on different
   kubeconfigs share the directory. A file that is unreadable, too large or of another version reads as empty, and one
   bad record is skipped alone. A record is listed once its context shows the same server, compared exactly, and gets
