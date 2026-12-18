@@ -17,7 +17,7 @@ they can open.
 - **Section headers:** a collapsed section's count is the number of its kinds in use. A built-in section with nothing
   in use keeps its header, shows 0 when collapsed, and holds only its "… N more" row, so sections never move.
 - **The open kind stays:** the kind currently open always stays visible, in use or not, until the user navigates
-  away.
+  away. An empty kind opened from an expanded "… N more" row stays under that row, so opening it moves nothing.
 - **Kinds Flint may not list** (RBAC forbidden, so their use is unknown) count as not in use. They sit under
   "N more" with today's markers for them: the dimmed "cannot be listed" text and the red failed dot, with the reason
   on hover. There is no new icon.

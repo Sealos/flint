@@ -160,6 +160,9 @@ async fn single_empty_kind_shows_inline_without_more_row(cx: &mut TestAppContext
     assert_eq!(workloads.more, 0);
     let kinds: Vec<&str> = workloads.entries.iter().map(|e| e.kind.as_str()).collect();
     assert_eq!(kinds, ["pods", "deployments.apps"]);
+    // Shown inline, the empty kind is still drawn dimmed.
+    let empty: Vec<bool> = workloads.entries.iter().map(|e| e.empty).collect();
+    assert_eq!(empty, [false, true]);
 }
 
 #[gpui_kit::test]
@@ -275,9 +278,24 @@ async fn expanding_opens_empty_kinds_below_their_row_dimmed(cx: &mut TestAppCont
         ]
     );
 
-    // Collapsing and selecting a hidden kind shows it in its discovery place, still dimmed.
-    t.click(cx, "nav-more-Workloads");
+    // Opening an empty kind under the expanded row keeps it there: nothing moves.
     nav.update(cx, |nav, cx| nav.set_selected(Some(rc.clone()), cx));
+    assert_eq!(workload_kinds(cx), expected_all);
+    assert_eq!(
+        t.label(cx, "nav-more-Workloads").as_deref(),
+        Some("3 empty")
+    );
+    let rows = nav.read_with(cx, |n, _| n.rows());
+    assert_eq!(
+        rows[3..6],
+        [
+            NavRow::More("Workloads".into()),
+            NavRow::Kind(deployments.clone()),
+            NavRow::Kind(rc.clone()),
+        ]
+    );
+
+    // Collapsing with a hidden kind open shows it in its discovery place, still dimmed.
     assert_eq!(
         workload_kinds(cx),
         ["pods", "replicationcontrollers", "cronjobs.batch"]
@@ -288,18 +306,9 @@ async fn expanding_opens_empty_kinds_below_their_row_dimmed(cx: &mut TestAppCont
         Some("2 empty")
     );
 
-    // Expanding again opens the two still hidden below the row.
+    // Expanding again puts the open empty kind back under the row with the others.
     t.click(cx, "nav-more-Workloads");
-    assert_eq!(
-        workload_kinds(cx),
-        [
-            "pods",
-            "replicationcontrollers",
-            "cronjobs.batch",
-            "deployments.apps",
-            "jobs.batch",
-        ]
-    );
+    assert_eq!(workload_kinds(cx), expected_all);
 }
 
 // covers UP-57: On view mode shows the full tree, and nothing is folded while folding is off.

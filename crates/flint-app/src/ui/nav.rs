@@ -728,13 +728,20 @@ impl NavPanel {
     /// Folds sections by kind usage. Kinds whose watch state is no-access are reported as
     /// [`KindUse::Unknown`] rather than [`KindUse::NotInUse`], so an inaccessible kind stays
     /// visible (with its no-access tooltip) instead of being folded into the "N empty" row.
+    ///
+    /// The open kind is kept out of its section's "N empty" row, except while that row is
+    /// expanded: then it stays under the row, so opening an empty kind does not move it.
     fn folded<'a>(&self, sections: &'a [NavSection]) -> Folded<'a> {
-        fold::fold(
-            sections,
-            &|kind| self.fold_use(kind),
-            self.selected.as_ref(),
-            self.folding,
-        )
+        let cluster = self.tree().map(|(cluster, _)| cluster);
+        let open = self.selected.as_ref().filter(|kind| {
+            !cluster.is_some_and(|cluster| {
+                sections
+                    .iter()
+                    .find(|section| section.entries.iter().any(|entry| &entry.id == *kind))
+                    .is_some_and(|section| self.more_expanded(cluster, &section.title))
+            })
+        });
+        fold::fold(sections, &|kind| self.fold_use(kind), open, self.folding)
     }
 
     /// How folding sees `kind`: as [`Self::use_of`], except that a no-access kind is unknown.
