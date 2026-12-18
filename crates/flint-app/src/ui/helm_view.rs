@@ -502,6 +502,7 @@ impl HelmView {
             .selected_or_last()
             .map(|(name, namespace)| (name.to_owned(), namespace.to_owned()));
         self.refreshing = false;
+        let pending = self.wanted.take();
         let kept = matches!(self.releases, Load::Ready(_));
         // A list is not given up for a shorter part of one, whether or not it was part of one
         // itself: that read failed.
@@ -521,7 +522,6 @@ impl HelmView {
                 timed_out,
                 limited,
             }) => {
-                let pending = self.wanted.take();
                 let notes: Vec<String> = timed_out
                     .then(|| TIMED_OUT_NOTE.to_owned())
                     .into_iter()
