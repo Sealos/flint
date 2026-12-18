@@ -102,6 +102,7 @@ fn show_home(cx: &mut TestAppContext, t: &TestWorkspace, read: ReadOn) {
         owner_known: true,
         affected: 0,
         reason: Some(ProblemReason::CrashLoopBackOff),
+        detail: None,
         since: None,
     }]
     .into();
