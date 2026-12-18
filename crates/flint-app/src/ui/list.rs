@@ -2111,21 +2111,14 @@ impl ResourceList {
                 .justify_center()
                 .gap_1()
                 .p_6()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(color)
-                        .child(title)
-                        .test_support(),
-                )
+                .child(div().text_sm().text_color(color).child(title))
                 .when_some(detail, |el, detail| {
                     el.child(
                         div()
                             .max_w(px(560.))
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(detail)
-                            .test_support(),
+                            .child(detail),
                     )
                 })
                 .test_support()
