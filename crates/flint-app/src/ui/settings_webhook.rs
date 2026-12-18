@@ -121,6 +121,12 @@ pub fn stops(saved: usize) -> Vec<Stop> {
     stops
 }
 
+/// What the Add a webhook group says, where the URL is kept included.
+pub const ADD_TEXT: &str = "Slack: an incoming webhook URL. ntfy: a topic URL. Webhook: any https:// URL that takes \
+    a JSON POST. http:// only to this machine. Each one asks for consent first. The URL is \
+    kept in alert-webhooks.toml beside settings.toml, readable only by you, and never \
+    shown or logged past its host.";
+
 /// The consent dialog's title.
 pub const CONSENT_TITLE: &str = "Send alerts to this webhook?";
 
@@ -228,26 +234,21 @@ pub fn body(page: &SettingsPage, view: &WebhookView, theme: &Theme) -> Vec<AnyEl
             ))
             .into_any_element(),
     ];
-    let mut add = group(
-        "Add a webhook",
-        "Slack: an incoming webhook URL. ntfy: a topic URL. Webhook: any https:// URL that takes \
-         a JSON POST. http:// only to this machine. Each one asks for consent first.",
-        false,
-        theme,
-    )
-    .child(h_flex().gap_1().children(Preset::ALL.map(|preset| {
-        let stop = Stop::Webhook(WebhookStop::Preset(preset));
-        ring(
-            page,
-            stop,
-            theme,
-            Button::new(stop.id())
-                .small()
-                .label(preset.label())
-                .selected(fields.preset == preset)
-                .on_click(registry::on_click(EditWebhookPreset { preset })),
-        )
-    })));
+    let mut add = group("Add a webhook", ADD_TEXT, false, theme).child(h_flex().gap_1().children(
+        Preset::ALL.map(|preset| {
+            let stop = Stop::Webhook(WebhookStop::Preset(preset));
+            ring(
+                page,
+                stop,
+                theme,
+                Button::new(stop.id())
+                    .small()
+                    .label(preset.label())
+                    .selected(fields.preset == preset)
+                    .on_click(registry::on_click(EditWebhookPreset { preset })),
+            )
+        }),
+    ));
     if let Some(input) = fields.input() {
         add = add.child(field_frame(
             &page.focus,

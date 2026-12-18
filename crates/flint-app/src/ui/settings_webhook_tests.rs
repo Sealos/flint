@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::alert_webhook;
 use super::settings_view::{Section, stops};
-use super::settings_webhook::{CONSENT_TITLE, consent_text};
+use super::settings_webhook::{ADD_TEXT, CONSENT_TITLE, consent_text};
 use super::support_tests::{TestWorkspace, WAIT, open_workspace};
 use super::view_state::{AppState, DialogState};
 
@@ -223,4 +223,10 @@ async fn consent_holds_only_for_the_url_it_was_asked_over(cx: &mut TestAppContex
             .note
             .is_some_and(|note| note.contains("changed"))
     );
+}
+
+#[test]
+fn the_section_says_where_the_url_is_kept() {
+    assert!(ADD_TEXT.contains("alert-webhooks.toml"), "{ADD_TEXT}");
+    assert!(ADD_TEXT.contains(store::STORE_FILE));
 }
