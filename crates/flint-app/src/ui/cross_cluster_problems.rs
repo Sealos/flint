@@ -31,6 +31,9 @@ use super::overview::{OpenScope, object_label, subject_label, subject_parts};
 pub(in crate::ui) struct CrossClusterProblems {
     rows: Vec<Row>,
     total: usize,
+    /// Individual problems before grouping by controller or limiting the visible rows.
+    critical: usize,
+    warnings: usize,
     covered: usize,
     home_coverage: Option<crate::ui::home::FleetCoverage>,
     not_covered: CoverageNote,
@@ -388,9 +391,16 @@ impl CrossClusterProblems {
         names: &ClusterNames,
     ) -> Self {
         let cards: HashMap<_, _> = cards.into_iter().collect();
+        let mut critical = 0;
         let inputs = cards.iter().map(|(&cluster, card)| {
             match card.and_then(|card| card.problems.as_deref()) {
-                Some(problems) => ClusterInput::Covered { cluster, problems },
+                Some(problems) => {
+                    critical += problems
+                        .iter()
+                        .filter(|p| p.severity() == ProblemSeverity::Critical)
+                        .count();
+                    ClusterInput::Covered { cluster, problems }
+                }
                 None => ClusterInput::NoData { cluster },
             }
         });
@@ -434,6 +444,8 @@ impl CrossClusterProblems {
             groups: workload_groups(&rows).into(),
             rows,
             total: list.total,
+            critical,
+            warnings: list.total_problems - critical,
             covered: list.covered_clusters,
             home_coverage: None,
             not_covered: note("Not covered", list.not_covered),
@@ -446,6 +458,18 @@ impl CrossClusterProblems {
         self.expandable = true;
         self.expanded = expanded;
         self
+    }
+
+    pub fn problem_counts(&self) -> (usize, usize) {
+        (self.critical, self.warnings)
+    }
+
+    pub fn warnings_hidden(&self) -> bool {
+        self.warnings > 0
+            && !self
+                .shown()
+                .iter()
+                .any(|row| row.severity == ProblemSeverity::Warning)
     }
 
     /// The rows drawn: all of them when expanded, else the top [`MAX_PROBLEM_ROWS`].
@@ -595,12 +619,28 @@ impl CrossClusterProblems {
         scroll: &ScrollHandle,
         theme: &Theme,
     ) -> (AnyElement, AfterMove) {
+        self.render_with_anchors(focus, scroll, theme, None)
+    }
+
+    /// Home links its counts to the first row of each severity.
+    pub fn render_with_anchors(
+        &self,
+        focus: &FocusHandle,
+        scroll: &ScrollHandle,
+        theme: &Theme,
+        anchors: Option<(ScrollAnchor, ScrollAnchor)>,
+    ) -> (AnyElement, AfterMove) {
+        let (mut critical, mut warning) = anchors.unzip();
         let mut reveal = Vec::new();
         let rows: Vec<_> = self
             .shown()
             .iter()
             .map(|row| {
-                let anchor = ScrollAnchor::for_handle(scroll.clone());
+                let anchor = match row.severity {
+                    ProblemSeverity::Critical => critical.take(),
+                    ProblemSeverity::Warning => warning.take(),
+                }
+                .unwrap_or_else(|| ScrollAnchor::for_handle(scroll.clone()));
                 reveal.extend(row.handle.clone().map(|handle| (handle, anchor.clone())));
                 row.render(focus, theme, anchor)
             })
