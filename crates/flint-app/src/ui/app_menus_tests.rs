@@ -312,6 +312,11 @@ async fn the_view_menu_shows_alerts(cx: &mut TestAppContext) {
     assert!(action.as_any().is::<ShowAlerts>());
     cx.update(|cx| cx.dispatch_action(&*action));
     cx.run_until_parked();
+    assert_eq!(t.find(cx, "popup-menu").unwrap().focused(), Some(true));
+    // Choosing Show Alerts again keeps the inbox open.
+    choose_show_alerts(cx);
+    assert_eq!(t.find(cx, "popup-menu").unwrap().focused(), Some(true));
+    t.press(cx, "escape");
     assert_eq!(t.find(cx, "alerts-menu").unwrap().focused(), Some(true));
 }
 
@@ -328,6 +333,7 @@ async fn show_alerts_stays_out_from_behind_a_dialog(cx: &mut TestAppContext) {
     assert_ne!(installed_states(cx), before);
 
     choose_show_alerts(cx);
+    assert!(t.find(cx, "popup-menu").is_none());
     assert_ne!(t.find(cx, "alerts-menu").unwrap().focused(), Some(true));
     // The dialog still has the keys: Escape closes it.
     cx.update_window(t.window, |_, window, cx| {
@@ -355,6 +361,8 @@ async fn show_alerts_is_disabled_without_an_alerts_button(cx: &mut TestAppContex
 
     assert!(!show_alerts_item(cx).1);
     assert_ne!(installed_states(cx), before);
+    choose_show_alerts(cx);
+    assert!(t.find(cx, "popup-menu").is_none());
 
     t.dispatch(cx, "workspace::MaximizeDock", Value::Null)
         .unwrap();

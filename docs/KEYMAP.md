@@ -20,6 +20,11 @@ names, including short names from CRD discovery. For example, `deploy`, `svc`, `
 Services, Pods and Config Maps. Both pickers work with the default keymap. Inside a shell tab on Linux, Ctrl-K and Ctrl-P go to the shell, not to
 the pickers.
 
+## Alerts
+
+Cmd-Shift-A (Ctrl-Shift-A on Linux) opens the Alerts inbox with the first row selected. This is the same as
+View > Show Alerts and works with either keymap. Press Escape to return to the Alerts button.
+
 ## Where the keys work
 
 The letters work in the window, but never in a text field (the list's filter, the log search, a settings field, the

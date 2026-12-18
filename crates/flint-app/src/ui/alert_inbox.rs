@@ -361,6 +361,21 @@ struct InboxMenus(Vec<RegisteredMenu>);
 
 impl Global for InboxMenus {}
 
+/// Reuse an open inbox. Confirm on its trigger would close it.
+pub(super) fn focus_open_inbox(window: &mut Window, cx: &mut App) -> bool {
+    let root = cx.try_global::<InboxMenus>().and_then(|menus| {
+        menus.0.iter().find_map(|menu| {
+            let focus = menu.focus.upgrade()?;
+            (menu.kind == MenuKind::Root && focus.is_rendered(window)).then_some(focus)
+        })
+    });
+    if let Some(root) = root {
+        root.focus(window, cx);
+        return true;
+    }
+    false
+}
+
 /// Registers `menu` so Right Arrow enters and Left Arrow leaves every level of the Alerts menu
 /// whichever side each submenu opens on.
 ///

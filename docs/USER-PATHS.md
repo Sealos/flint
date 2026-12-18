@@ -875,6 +875,8 @@ Deferred until cluster sets are scheduled (#199).
 - **Given** desktop notifications on (they need `Flint.app`): never chosen, they are on as soon as a cluster is kept watching and Settings > Alerts reads "On (because clusters are watched)"; an explicit On reads "On", and an explicit Off is always respected and reads "Off". The first time they turn on this way, Flint asks the system for permission, and if the system refuses, Settings > Alerts says so instead of claiming alerts work. For all clusters or one.
 - **When** a watched cluster, selected or not, gets a new problem.
 - **Then** one notification names the cluster, and opening the alert opens that cluster and no other.
+- **Show Alerts** in View or the command palette, or Cmd-Shift-A (Ctrl-Shift-A on Linux), opens the inbox with
+  the first row selected.
 - The Alerts menu's inbox says how many alerts are new of how many, then lists one entry per cluster, named with
   what is new on it (`prod: 2 critical, 1 warning (7 alerts)`), the clusters with critical alerts first. A summary
   of several clusters is listed under **Several clusters**. Alerts raised before a context changed (another server or

@@ -27,7 +27,7 @@
 
 // module-tests: alert_center_tests.rs
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,6 +45,7 @@ use flint_core::incident_history::{
 use flint_core::keep_watching::{KeepWatchView, KeepWatching};
 use flint_core::problems::ProblemKind;
 use flint_core::telemetry::{ClusterTelemetry, FeedDiscovery, KeptCoverage, TelemetrySnapshot};
+use gpui_kit::base::actions::{Cancel, Confirm, SelectDown};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Sizable as _, WindowExt as _};
@@ -115,7 +116,7 @@ const ALL_KINDS: [ProblemKind; ProblemKind::ALL.len()] = ProblemKind::ALL;
 #[serde(deny_unknown_fields)]
 pub struct ToggleDesktopNotifications;
 
-/// Focus the alerts button. Press Enter to open the inbox.
+/// Open the alerts inbox with the first item selected.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
@@ -1232,6 +1233,7 @@ pub struct AlertRowState {
 pub struct AlertCenter {
     model: Entity<ClustersModel>,
     button_focus: FocusHandle,
+    select_first_on_open: Cell<bool>,
     sender: Arc<dyn NotificationSender>,
     tracker: AlertTracker,
     /// Whether any cluster may alert.
@@ -1482,6 +1484,7 @@ impl AlertCenter {
         let mut this = Self {
             model,
             button_focus: cx.focus_handle(),
+            select_first_on_open: Cell::new(false),
             sender,
             tracker,
             enabled: false,
@@ -2425,8 +2428,17 @@ pub(in crate::ui) fn install_full(
                 Some(window) => window
                     .update(cx, |_, window, cx| {
                         let why = button_blocker(&focus, window, cx);
-                        if why.is_none() {
+                        if why.is_none() && !inbox::focus_open_inbox(window, cx) {
+                            // Like the command palette, dismiss the popup before it loses focus.
+                            if window.context_stack().iter().any(|context| {
+                                context.contains("PopupMenu") || context.contains("PopoverContent")
+                            }) && let Some(previous) = window.focused(cx)
+                            {
+                                previous.dispatch_action(&Cancel, window, cx);
+                            }
                             focus.focus(window, cx);
+                            center.read(cx).select_first_on_open.set(true);
+                            focus.dispatch_action(&Confirm { secondary: false }, window, cx);
                         }
                         why
                     })
@@ -2634,6 +2646,15 @@ pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
             .tooltip("Desktop notifications for problems on watched clusters")
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 menu_fit::dismiss_when_shrunk(window, cx);
+                if center.read(cx).select_first_on_open.take() {
+                    // The popup can receive actions once its first frame has been drawn.
+                    let focus = menu.focus_handle(cx);
+                    window.defer(cx, move |window, cx| {
+                        if focus.is_focused(window) {
+                            focus.dispatch_action(&SelectDown, window, cx);
+                        }
+                    });
+                }
                 let state = center.read(cx);
                 let pending = pending_threshold::PendingChoices::of(state.model.read(cx));
                 let menu = menu_fit::fit_menu(menu, window)

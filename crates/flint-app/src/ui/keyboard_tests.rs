@@ -3,7 +3,7 @@
 //! (Cmd-[).
 
 use flint_core::KindId;
-use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+use gpui_kit::test::{TestAppContextExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::json;
 
@@ -23,6 +23,25 @@ fn state(cx: &mut TestAppContext, t: &TestWorkspace) -> AppState {
 
 fn focus(cx: &mut TestAppContext, t: &TestWorkspace) -> Focus {
     state(cx, t).focus
+}
+
+#[gpui_kit::test]
+async fn show_alerts_shortcut_selects_the_first_inbox_row(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    cx.update(|cx| crate::ui::alert_center::install(&t.model, cx));
+    t.dispatch(cx, "workspace::OpenHome", json!(null)).unwrap();
+
+    t.press(cx, "secondary-shift-a");
+    assert_eq!(t.find(cx, "popup-menu").unwrap().focused(), Some(true));
+    cx.update_window(t.window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find_by_label("Desktop notifications").selected(),
+            Some(true)
+        );
+    })
+    .unwrap();
 }
 
 /// The cluster under the sidebar's cursor.
