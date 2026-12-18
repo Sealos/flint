@@ -1031,7 +1031,7 @@ impl LogView {
     }
 
     /// Where the save dialog opens: Downloads, else the home folder.
-    fn save_dir() -> PathBuf {
+    pub(super) fn save_dir() -> PathBuf {
         match std::env::home_dir() {
             Some(home) if home.join("Downloads").is_dir() => home.join("Downloads"),
             Some(home) => home,
@@ -2669,7 +2669,7 @@ mod filter;
 mod state;
 
 #[path = "log_save.rs"]
-mod save;
+pub(super) mod save;
 
 #[cfg(test)]
 #[path = "log_tests.rs"]

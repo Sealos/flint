@@ -2528,13 +2528,14 @@ impl ClusterManager {
                     WriteRefusal::Unsettled { .. } => WriteError::KubeconfigUnreadable,
                     refusal => refusal.into(),
                 })?;
-        let credential = self
-            .cluster(cluster)
+        let slot = self.cluster(cluster);
+        let credential = slot
             .and_then(|slot| slot.write_credential.clone())
             .ok_or_else(|| WriteRefusal::NotConnected {
                 cluster: cluster.to_owned(),
             })?;
-        Ok((client, pin, credential))
+        let user = slot.and_then(|slot| slot.info.user.clone());
+        Ok((client, pin, credential, user))
     }
 
     /// The slot and definition of `cluster` as a view shows them now

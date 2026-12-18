@@ -725,7 +725,7 @@ impl Access {
         if sent.is_err() {
             return Err(stopped());
         }
-        let (client, pin, credential) = rx
+        let (client, pin, credential, _) = rx
             .await
             .unwrap_or(Err(WriteRefusal::Stopped.into()))
             .map_err(|e| self.refused(gate_failure(&e)))?;

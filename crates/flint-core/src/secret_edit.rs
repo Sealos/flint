@@ -320,6 +320,7 @@ pub(crate) fn write_error(error: kube::Error, patch: &Value) -> WriteError {
                 .to_owned(),
         );
     };
+    crate::action_log::note_answer(status.code);
     match status.code {
         404 => return WriteError::Gone,
         409 => return WriteError::Conflict,

@@ -1766,6 +1766,10 @@ impl Workspace {
                     self.close_list(cx);
                     self.sync(window, cx);
                 }
+                if already_active {
+                    // Nor does anything else close the Action Log over it.
+                    self.leave_action_log(window, cx);
+                }
             }
             Err(e) => tracing::warn!("{e}"),
         }

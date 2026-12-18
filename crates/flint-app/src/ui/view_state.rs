@@ -775,6 +775,13 @@ pub enum Main {
         /// The recording the screen's actions act on.
         selected: Option<i64>,
     },
+    /// The Action Log screen, over everything else in the main area.
+    ActionLog {
+        /// How many entries it lists, once read.
+        entries: Option<usize>,
+        /// The label of the entry its details show.
+        selected: Option<String>,
+    },
 }
 
 /// One recording on the Recordings screen.

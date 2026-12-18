@@ -1460,6 +1460,28 @@ Deferred until cluster sets are scheduled (#199).
   (`crates/flint-app/src/ui/resource_actions.rs`, `crates/flint-app/src/ui/row_actions_tests.rs`), e2e
   (`crates/flint-e2e/tests/rollout_undo.rs`).
 
+### UP-166 See what Flint changed
+- **When** I open Action Log (the sidebar's entry under Recordings, or Show Action Log in the palette) after changing
+  something, alone or on a fleet.
+- **Then** every change Flint sent or refused to send is listed, newest first: when, what was done to which object, on
+  which cluster, and how it ended (done, stored differently, partly done, not sent, failed, unclear), with its
+  rollout's end once that was followed. Selecting one shows its server, kubeconfig user, object UID, dry run, the
+  reason it did not go through and a drain's pod counts. A fleet run has an entry per cluster, the skipped ones too,
+  with its place in the run, and says when some have none, as after Flint quit during it.
+- Quitting does not wait for a change still under way, and does not stop it: it is listed as unclear, since its answer
+  came after Flint was gone.
+- It is local activity on this computer, not a team audit log, and the screen says so: changes made by others or with
+  other tools are not in it. No entry holds a manifest, a Secret's value or a message from a server.
+- It survives restarts, follows changes as they end, and reads no cluster. Opening it closes the list, detail and
+  overview behind it. Up and down move through it and Esc closes it, as does picking the cluster already open.
+- Export… saves the whole log to a file, one JSON entry a line. It refuses the log's own files.
+- Keeping it never gets in a write's way: no write waits for it, fails with it or asks more because of it. A log that
+  cannot be saved is said on the screen, and tried again with the next change.
+- Opening a shell and forwarding a port are not listed.
+- Tests: unit (`crates/flint-core/src/action_log_tests.rs`), ui (`crates/flint-app/src/ui/action_log_tests.rs`), e2e
+  (`crates/flint-e2e/tests/action_log.rs`: an entry for each kind of write and each fleet member), app e2e
+  (`crates/flint-e2e/tests/app/action_log.rs`: a change is listed, and kept when Flint quits right after it).
+
 ### UP-158 Give the list more room
 - **When** I collapse the cluster sidebar (Cmd-B, or View > Hide Cluster Sidebar), the navigation pane (Cmd-Alt-B, or
   View > Hide Navigation Pane), or maximize the dock (Cmd-Alt-J, or View > Maximize Dock; Ctrl instead of Cmd on

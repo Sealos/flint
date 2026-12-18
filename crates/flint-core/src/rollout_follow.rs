@@ -217,13 +217,19 @@ impl RolloutFollow {
             stored: outcome.stored.clone(),
             follow: self,
         };
+        let entry = outcome.entry.clone();
         async move {
             let core = wait.follow.core.clone();
-            core.on_runtime(wait.run(progress))
+            let end = core
+                .on_runtime(wait.run(progress))
                 .await
                 .unwrap_or(RolloutEnd::Failed(RolloutFailure::Unread(
                     crate::WriteRefusal::Stopped.into(),
-                )))
+                )));
+            if let Some(entry) = &entry {
+                core.action_log().rollout_ended(entry, &end);
+            }
+            end
         }
     }
 }

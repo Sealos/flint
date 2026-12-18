@@ -480,7 +480,7 @@ impl Workspace {
     /// Shows every row of the problem list, or only its top ones.
     pub(super) fn toggle_home_problems(&mut self, cx: &mut Context<Self>) {
         if !self.home_shown(cx)
-            && self.recordings.is_none()
+            && !self.local_screen_open()
             && let Some(view) = self.set_dashboard()
         {
             view.update(cx, |view, cx| view.toggle_problems(cx));
@@ -554,7 +554,7 @@ impl Workspace {
             return true;
         }
         // With no context at all, the main area keeps saying where Flint looked.
-        if self.recordings.is_some() || !model.loaded || model.clusters.is_empty() {
+        if self.local_screen_open() || !model.loaded || model.clusters.is_empty() {
             return false;
         }
         self.home.open

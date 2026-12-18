@@ -77,7 +77,7 @@ pub fn state_text(summary: &RecordingSummary) -> Option<&'static str> {
 
 /// What a recording's context is called: its display name while it is in kubeconfig, else the
 /// whole context on one line, as a short form could read as another cluster's.
-fn shown_name(names: &ClusterNames, context: &str) -> String {
+pub fn shown_name(names: &ClusterNames, context: &str) -> String {
     if names.is_known(context) {
         names.of(context)
     } else {

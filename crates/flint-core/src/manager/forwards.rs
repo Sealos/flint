@@ -218,7 +218,7 @@ impl ClusterManager {
     ) -> Result<ForwardGrant, WriteError> {
         // Asked for on a slot the context no longer has (a restart after a move, also one put
         // back, or another user at the same server): refused before any client is built.
-        let (_, pin, credential) = self.bound_write_client(&cluster, server, on)?;
+        let (_, pin, credential, _) = self.bound_write_client(&cluster, server, on)?;
         if admitted.is_some_and(|member| {
             !member.holds(&cluster, &pin) || !self.members.contains_key(&cluster)
         }) {

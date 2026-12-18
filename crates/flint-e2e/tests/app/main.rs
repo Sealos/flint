@@ -12,6 +12,7 @@
 #![cfg(target_os = "macos")]
 
 mod access;
+mod action_log;
 mod activity_feed;
 mod ai_tools;
 mod background;

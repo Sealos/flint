@@ -37,6 +37,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::ClusterId;
+use crate::action_log::FleetMember;
 use crate::api_path::validate_names;
 use crate::blast_radius::BlastRadius;
 use crate::handle::{AdmittedMember, ConnectionIdentity, CoreHandle};
@@ -490,7 +491,7 @@ impl CoreHandle {
         &self,
         preview: FleetPreview,
         cancel: FleetCancel,
-        on_result: impl FnMut(&FleetResult) + Send + 'static,
+        mut on_result: impl FnMut(&FleetResult) + Send + 'static,
     ) -> impl Future<Output = FleetReport> + Send + 'static {
         let core = self.clone();
         let blocked = !preview.unresolved().is_empty();
@@ -504,52 +505,80 @@ impl CoreHandle {
             .filter(|entry| entry.will_run())
             .map(|entry| (entry.cluster().to_owned(), entry.connection.clone()))
             .collect();
+        let members = preview
+            .entries
+            .iter()
+            .map(|entry| FleetMember {
+                cluster: entry.cluster().to_owned(),
+                server: entry.server().to_owned(),
+                refused: entry.review.is_err(),
+            })
+            .collect();
+        let log = self
+            .action_log()
+            .fleet(&preview.action, &preview.object, members);
         let steps = preview
             .entries
             .into_iter()
-            .map(|entry| Step {
+            .enumerate()
+            .map(|(index, entry)| Step {
                 cluster: entry.member.context().to_owned(),
                 dropped: entry.dropped,
                 blocked: blocked && entry.review.is_ok(),
-                work: (entry.member, entry.review),
+                work: (entry.member, entry.review, log.turn(index)),
             })
             .collect();
+        // A member tried logs its own write; the others are logged here as they are heard.
+        let on_result = move |result: &FleetResult| {
+            match &result.status {
+                FleetStatus::Skipped(skip) => log.skipped(&result.cluster, skip),
+                FleetStatus::Failed(error) => log.failed(&result.cluster, error),
+                _ => {}
+            }
+            on_result(result);
+        };
         let waiting = cancel.clone();
         let check = connections_check(self.clone(), held);
-        drive(steps, cancel, check, on_result, move |(member, review)| {
-            let core = core.clone();
-            let cancel = waiting.clone();
-            async move {
-                let reviewed = review?;
-                let bound = core.bound_to(member);
-                let intent = reviewed.intent;
-                // Stamped before the write: a disconnect asked for from here on ends the wait.
-                // The connection is checked before each turn, so the gate's checks suffice here.
-                let follow = RolloutFollow::stamp(bound.clone(), &intent, None, cancel)
-                    .with_timeout(timeout);
-                let outcome = bound.run_write(intent).await?;
-                // Whatever the kind: a change the cluster stored otherwise is not the reviewed one.
-                if let Stored::Altered(why) = &outcome.stored {
-                    return Ok(Turn::Ended(FleetStatus::Altered(why.clone())));
-                }
-                if !waits {
-                    return Ok(Turn::Ended(FleetStatus::Done));
-                }
-                let wait = follow.follow(&outcome, |_| {});
-                Ok(Turn::Waits(async move {
-                    match wait.await {
-                        RolloutEnd::NoRollout => FleetStatus::Done,
-                        RolloutEnd::RolledOut => FleetStatus::RolledOut,
-                        RolloutEnd::Failed(failure) => FleetStatus::RolloutFailed(failure),
-                        // Not rolled out: as before, a failure that stops the run.
-                        RolloutEnd::Held(why) => {
-                            FleetStatus::RolloutFailed(RolloutFailure::Failed(why))
-                        }
-                        RolloutEnd::Stopped => FleetStatus::RolloutNotAwaited,
+        drive(
+            steps,
+            cancel,
+            check,
+            on_result,
+            move |(member, review, turn)| {
+                let core = core.clone();
+                let cancel = waiting.clone();
+                async move {
+                    let reviewed = review?;
+                    let bound = core.bound_to(member);
+                    let intent = reviewed.intent;
+                    // Stamped before the write: a disconnect asked for from here on ends the wait.
+                    // The connection is checked before each turn, so the gate's checks suffice here.
+                    let follow = RolloutFollow::stamp(bound.clone(), &intent, None, cancel)
+                        .with_timeout(timeout);
+                    let outcome = bound.run_write_entry(intent, None, Some(turn)).await?;
+                    // Whatever the kind: a change the cluster stored otherwise is not the reviewed one.
+                    if let Stored::Altered(why) = &outcome.stored {
+                        return Ok(Turn::Ended(FleetStatus::Altered(why.clone())));
                     }
-                }))
-            }
-        })
+                    if !waits {
+                        return Ok(Turn::Ended(FleetStatus::Done));
+                    }
+                    let wait = follow.follow(&outcome, |_| {});
+                    Ok(Turn::Waits(async move {
+                        match wait.await {
+                            RolloutEnd::NoRollout => FleetStatus::Done,
+                            RolloutEnd::RolledOut => FleetStatus::RolledOut,
+                            RolloutEnd::Failed(failure) => FleetStatus::RolloutFailed(failure),
+                            // Not rolled out: as before, a failure that stops the run.
+                            RolloutEnd::Held(why) => {
+                                FleetStatus::RolloutFailed(RolloutFailure::Failed(why))
+                            }
+                            RolloutEnd::Stopped => FleetStatus::RolloutNotAwaited,
+                        }
+                    }))
+                }
+            },
+        )
     }
 }
 
