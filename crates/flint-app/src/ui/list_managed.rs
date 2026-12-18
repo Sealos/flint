@@ -1,4 +1,4 @@
-//! The marker on a list row whose object Argo CD or Flux manages.
+//! The marker on a list row whose object Argo CD, Flux or a plain Helm release manages.
 
 use flint_core::Row;
 use gpui_kit::base::TestSupportExt as _;
@@ -15,6 +15,8 @@ const MARKER_GAP: f32 = 4.;
 fn short_name(manager: &str) -> &'static str {
     if manager.starts_with("Argo CD") {
         "Argo"
+    } else if manager.starts_with("Helm release") {
+        "Helm"
     } else {
         "Flux"
     }
@@ -234,5 +236,6 @@ mod tests {
         assert_eq!(short_name("Argo CD: shop"), "Argo");
         assert_eq!(short_name("Flux: apps"), "Flux");
         assert_eq!(short_name("Flux HelmRelease: flux-system/web"), "Flux");
+        assert_eq!(short_name("Helm release: shop/web"), "Helm");
     }
 }

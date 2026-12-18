@@ -539,13 +539,9 @@ impl Workspace {
             Destination::Object(object) => self.open_object(&object, window, cx),
             Destination::List(list) => self.open_problem_list(list, window, cx),
             Destination::Overview => self.open_dashboard(window, cx),
-            Destination::Helm => self.show_helm_releases(
-                &ShowHelmReleases {
-                    cluster: pending.cluster,
-                },
-                window,
-                cx,
-            ),
+            Destination::Helm => {
+                self.show_helm_releases(&ShowHelmReleases::of(pending.cluster), window, cx)
+            }
         }
         cx.notify();
         true

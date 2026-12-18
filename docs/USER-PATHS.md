@@ -138,6 +138,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Then** I see its metadata, labels, owners, conditions, related events, and read-only YAML with syntax highlighting.
   `managedFields` is hidden. An object Argo CD or Flux manages says so in the header, naming the application or
   Kustomization or HelmRelease, read from its labels and annotations. A Secret tracked by Argo CD shows only the tool.
+  An object a plain Helm release installed names that release (UP-164).
 - Tests: cluster, ui.
 
 ### UP-24 Switch clusters
@@ -682,13 +683,27 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
 - **Then** it shows in the problem feed and the sidebar badges, with a **Helm release problems** count on the
   dashboard, hidden at zero, and it raises an alert like other problems. Only the latest revision counts: a failed
   upgrade fixed by a later one is not a problem, and nor is a release being uninstalled. Clicking its row opens the
-  cluster's Helm releases on the server it was read from, or nothing if the cluster now points elsewhere.
+  cluster's Helm releases on the server it was read from with that release selected, or nothing if the cluster now
+  points elsewhere.
 - Watching reads only the labels and times of Helm's Secrets and ConfigMaps, never a release's contents. A server
   that answers with whole objects is refused, and the count shows as cannot be checked. A cluster where either kind
   cannot be listed shows the count as cannot be checked, never as zero; while only the ConfigMaps cannot be read,
   releases kept in Secrets (Helm's default) still raise their problems. Nothing is written.
 - Tests: unit (problem rules), e2e (fake API server), app (open on its server), app e2e (alert on a kept-watching
   cluster).
+
+### UP-164 Open an object's Helm release
+- **When** I open or list an object that a Helm release installed.
+- **Then** the detail header reads "managed by Helm release: shop/web" and its list row carries a **Helm** marker,
+  read only from the `meta.helm.sh/release-name` and `meta.helm.sh/release-namespace` annotations; the
+  `app.kubernetes.io/managed-by: Helm` label alone names nothing, as charts set it also when Argo CD renders them.
+  An Argo CD or Flux marker wins for the label. Clicking the line, for plain Helm or a Flux HelmRelease, opens the
+  cluster's Helm releases with that release selected once the list is read. Secrets show it too: those annotations
+  are never masked. A name that is not a plain name is ignored.
+- A change to such an object is not warned about as likely reverted: Helm puts no change back, only its next upgrade
+  may overwrite it. Argo CD, Flux and External Secrets warnings are unchanged. Pods and ReplicaSets carry no such
+  annotations, and owner references are not followed.
+- Tests: unit (annotations, precedence, Secrets, no write warning), app (the line opens the release).
 
 ### UP-73 Choose the local port
 - **When** I forward a pod or service port and type a local port, or leave it empty.

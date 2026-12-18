@@ -561,6 +561,18 @@ pub(crate) struct MarkerAnnotations {
         deserialize_with = "text_or_none"
     )]
     karpenter_do_not_disrupt: Option<String>,
+    #[serde(
+        default,
+        rename = "meta.helm.sh/release-name",
+        deserialize_with = "text_or_none"
+    )]
+    helm_release_name: Option<String>,
+    #[serde(
+        default,
+        rename = "meta.helm.sh/release-namespace",
+        deserialize_with = "text_or_none"
+    )]
+    helm_release_namespace: Option<String>,
 }
 
 impl MarkerAnnotations {
@@ -573,6 +585,8 @@ impl MarkerAnnotations {
             "kustomize.toolkit.fluxcd.io/namespace" => &self.flux_kustomize_namespace,
             "helm.toolkit.fluxcd.io/name" => &self.flux_helm_name,
             "helm.toolkit.fluxcd.io/namespace" => &self.flux_helm_namespace,
+            "meta.helm.sh/release-name" => &self.helm_release_name,
+            "meta.helm.sh/release-namespace" => &self.helm_release_namespace,
             _ => return None,
         }
         .as_deref()

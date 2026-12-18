@@ -1218,6 +1218,86 @@ mod tests {
         revision(3, "failed");
         t.click(cx, ("dashboard-problem", problem.unwrap()));
         wait_for_release(cx, "shop in demo, revision 3, failed").await;
+        // The problem's release is selected, not demo/podinfo in the first row.
+        let view = t
+            .workspace
+            .read_with(cx, |ws, cx| ws.dock_view().read(cx).active_helm().cloned())
+            .unwrap();
+        cx.wait_for(t.window, WAIT, |_, cx| {
+            selected_release(&view, cx) == Some(("demo".into(), "shop".into()))
+        })
+        .await;
+    }
+
+    /// The (namespace, name) of the release `view` has selected.
+    fn selected_release(view: &Entity<HelmView>, cx: &gpui_kit::App) -> Option<(String, String)> {
+        let view = view.read(cx);
+        let Load::Ready(releases) = &view.releases else {
+            return None;
+        };
+        let release = releases.get(view.selected?)?;
+        Some((release.namespace.clone(), release.name.clone()))
+    }
+
+    // covers UP-164: clicking an object's "managed by Helm release" line opens the cluster's Helm
+    // releases with that release selected once the list is read.
+    #[gpui_kit::test]
+    async fn the_managed_by_line_opens_its_helm_release(cx: &mut TestAppContext) {
+        use crate::ui::support_tests::WAIT;
+        use gpui_kit::test::TestAppContextExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        t.open_pods(cx, &[("shop", "web-0", 0)]).await;
+        t.dispatch(
+            cx,
+            "resource_list::SelectRow",
+            json!({"namespace": "shop", "name": "web-0"}),
+        )
+        .unwrap();
+        t.wait_for_element(cx, "detail").await;
+        let object = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {
+            "name": "web-0", "namespace": "shop", "uid": "uid-web-0", "resourceVersion": "1",
+            "annotations": {"meta.helm.sh/release-name": "web",
+                            "meta.helm.sh/release-namespace": "shop"},
+        }});
+        let detail = flint_core::ObjectDetail {
+            yaml: String::new(),
+            object,
+            managed_fields: None,
+            events: Vec::new(),
+            events_truncated: false,
+            events_error: None,
+        };
+        let pane = t.detail(cx).unwrap();
+        cx.update_window(t.window, |_, window, cx| {
+            pane.update(cx, |pane, cx| pane.show_fetched(detail, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(t.find(cx, "detail-managed-by").is_some());
+
+        t.click(cx, "detail-managed-by");
+        let view = t
+            .workspace
+            .read_with(cx, |ws, cx| ws.dock_view().read(cx).active_helm().cloned())
+            .expect("the Helm releases tab is open");
+        view.update(cx, |view, cx| {
+            assert_eq!(view.cluster, "kind-alpha");
+            view.list_loaded(
+                Ok(HelmOutput::Releases {
+                    releases: [release("api", "shop"), release("web", "shop")].into(),
+                    truncated: false,
+                    timed_out: false,
+                    limited: Vec::new(),
+                }),
+                cx,
+            );
+        });
+        cx.wait_for(t.window, WAIT, |_, cx| {
+            selected_release(&view, cx) == Some(("shop".into(), "web".into()))
+        })
+        .await;
     }
 
     // A failed read leaves the last list on screen, says when it was read and why the new read
