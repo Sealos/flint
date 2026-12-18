@@ -22,8 +22,8 @@ use super::super::super::dashboard::set::{
 use super::super::super::dashboard::{FeedId, ProblemList, ProblemLists};
 use super::super::super::focus::release_unfocused_input;
 use super::super::super::registry::{
-    Bind, NextSetHelmPage, OpenClusterSetDashboard, PreviousSetHelmPage, RefreshSetHelm,
-    ShowClusterSetList,
+    Bind, CompareSetHelmVersions, NextSetHelmPage, OpenClusterSetDashboard, PreviousSetHelmPage,
+    RefreshSetHelm, ShowClusterSetList,
 };
 use super::Workspace;
 
@@ -79,6 +79,11 @@ impl Workspace {
             .bind::<RefreshSetHelm>(|ws, _, _, cx| {
                 if let Some(view) = ws.set_dashboard() {
                     view.update(cx, SetDashboardView::refresh_helm);
+                }
+            })
+            .bind::<CompareSetHelmVersions>(|ws, _, _, cx| {
+                if let Some(view) = ws.set_dashboard() {
+                    view.update(cx, SetDashboardView::compare_helm_versions);
                 }
             })
             .bind::<PreviousSetHelmPage>(|ws, _, _, cx| {

@@ -496,7 +496,11 @@ impl Workspace {
             .when::<OpenSetProblem>(dashboard_open)
             .when::<registry::RefreshSetHelm>(|ws, cx| {
                 ws.set_dashboard()
-                    .is_some_and(|view| view.read(cx).helm.core.is_some())
+                    .is_some_and(|view| view.read(cx).helm.can_refresh())
+            })
+            .when::<registry::CompareSetHelmVersions>(|ws, cx| {
+                ws.set_dashboard()
+                    .is_some_and(|view| view.read(cx).helm.can_compare())
             })
             .when::<registry::PreviousSetHelmPage>(|ws, cx| {
                 ws.set_dashboard()

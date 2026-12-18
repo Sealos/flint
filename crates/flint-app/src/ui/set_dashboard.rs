@@ -1,7 +1,7 @@
 //! The dashboard of a running cluster set (#103, ADR-0017): under a totals strip, the ranked
 //! problem list, then a card per member, worst first.
 //!
-//! The Helm matrix uses native release lists and reads details for the visible page.
+//! The Helm matrix uses native release lists; Compare versions reads the visible page's records.
 //! Cards use [`flint_core::CoreHandle::member_telemetry`] without adding a watch or feed.
 //! The members' feeds poll Warning events and claims for the counts. A member with
 //! no usable feed shows why, counts as unknown and is never healthy, and a total that lacks a

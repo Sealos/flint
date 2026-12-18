@@ -1014,6 +1014,8 @@ actions!(
         ShowClusterSetList,
         /// Reload Helm releases across the running set.
         RefreshSetHelm,
+        /// Read the Helm records of the set matrix's visible page and compare their versions.
+        CompareSetHelmVersions,
         /// Show the previous page of the set's Helm matrix.
         PreviousSetHelmPage,
         /// Show the next page of the set's Helm matrix.
@@ -4450,6 +4452,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::ClusterSets)
         .hidden(),
+        Spec::unit::<CompareSetHelmVersions>(
+            "Compare Set Helm Versions",
+            "Read the Helm records of the visible page from every member of the running set and \
+             compare chart and app versions. Paging on reads the newly shown page.",
+        )
+        .of(C::Cluster, S::ClusterSets),
         Spec::unit::<PreviousSetHelmPage>(
             "Previous Set Helm Page",
             "Show the previous page of the set's Helm matrix.",

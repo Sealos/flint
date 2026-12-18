@@ -1,24 +1,29 @@
-//! A snapshot per set dashboard. Only the displayed page needs Helm's more expensive
-//! Details reads. Dropping the task cancels outstanding reads on close or feed change.
+//! A snapshot per set dashboard. Opening it reads each member's release list (metadata only).
+//! Helm's Details reads, which fetch records, wait for an explicit Compare versions and then
+//! cover the displayed page only (ADR-0025). That consent lasts until a refresh or a member
+//! change and is never saved. Dropping the task cancels outstanding reads on close or feed change.
 
 use std::collections::BTreeMap;
 
 use flint_core::CoreHandle;
-use flint_core::helm::{HelmOutput, HelmPin, HelmQuery, ReleaseRef};
+use flint_core::helm::{HelmOutput, HelmPin, HelmQuery, MASK, ReleaseRef};
 use futures::{StreamExt as _, stream};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::feed::FeedId;
 use super::{NO_VALUE, SetDashboardView};
-use crate::ui::helm_view::one_line;
-use crate::ui::registry::{self, NextSetHelmPage, PreviousSetHelmPage, RefreshSetHelm};
+use crate::ui::registry::{
+    self, CompareSetHelmVersions, NextSetHelmPage, PreviousSetHelmPage, RefreshSetHelm,
+};
 
 const COLUMN_WIDTH: f32 = 200.;
 const PAGE: usize = 12;
 const PARALLEL: usize = 4;
+/// The most characters kept of a status or version: a record can decode to 32 MiB.
+const CAP: usize = 64;
 type Key = (String, String); // name, namespace
 
 #[derive(Default)]
@@ -29,14 +34,17 @@ pub(in crate::ui) struct Matrix {
     pub(in crate::ui) bound: BTreeMap<String, CoreHandle>,
     members: Vec<(String, Option<FeedId>)>,
     lists: BTreeMap<String, List>,
+    pins: BTreeMap<String, HelmPin>,
     keys: Vec<Key>,
     start: usize,
     loading: bool,
+    /// Set by Compare versions: only then are records read, for the visible page. Kept for
+    /// this matrix only, so a refresh or a member change asks again.
+    compare: bool,
     task: Option<Task<()>>,
 }
 
 struct List {
-    pin: HelmPin,
     partial: bool,
     releases: BTreeMap<Key, Release>,
 }
@@ -56,7 +64,21 @@ fn readable<V>(members: &[(String, Option<FeedId>)], bound: &BTreeMap<String, V>
         .collect()
 }
 
-async fn list(core: CoreHandle, cluster: &str) -> Option<List> {
+/// `text` from a cluster, on one line and at most [`CAP`] characters, with an ellipsis when cut.
+fn short(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars
+        .by_ref()
+        .take(CAP)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+async fn list(core: CoreHandle, cluster: &str) -> Option<(HelmPin, List)> {
     let pin = core.helm_pin(cluster).await.ok()?;
     let HelmOutput::Releases {
         releases,
@@ -67,8 +89,7 @@ async fn list(core: CoreHandle, cluster: &str) -> Option<List> {
     else {
         return None;
     };
-    Some(List {
-        pin,
+    let list = List {
         partial: truncated || timed_out || !limited.is_empty(),
         releases: releases
             .iter()
@@ -76,13 +97,14 @@ async fn list(core: CoreHandle, cluster: &str) -> Option<List> {
                 (
                     (r.name.clone(), r.namespace.clone()),
                     Release {
-                        status: one_line(&r.status),
+                        status: short(&r.status),
                         versions: None,
                     },
                 )
             })
             .collect(),
-    })
+    };
+    Some((pin, list))
 }
 
 impl SetDashboardView {
@@ -126,14 +148,13 @@ impl SetDashboardView {
             let _ = this.update(cx, |view, cx| {
                 let matrix = &mut view.helm;
                 for (cluster, list) in lists {
-                    if let Some(list) = list {
-                        matrix.keys.extend(list.releases.keys().cloned());
-                        matrix.lists.insert(cluster, list);
+                    if let Some((pin, list)) = list {
+                        matrix.pins.insert(cluster.clone(), pin);
+                        matrix.insert(cluster, list);
                     }
                 }
-                matrix.loading = false;
-                matrix.keys.sort();
-                matrix.keys.dedup();
+                matrix.loaded();
+                // Lists only: no record is read until Compare versions.
                 view.helm_page(0, cx);
             });
         }));
@@ -143,6 +164,15 @@ impl SetDashboardView {
     pub(in crate::ui) fn refresh_helm(&mut self, cx: &mut Context<Self>) {
         self.helm.members.clear();
         self.sync_helm(cx);
+    }
+
+    /// Compare versions: read the records of the visible page, and of each page turned to
+    /// after it, until a refresh or a member change.
+    pub(in crate::ui) fn compare_helm_versions(&mut self, cx: &mut Context<Self>) {
+        if self.helm.can_compare() {
+            self.helm.compare = true;
+            self.helm_page(self.helm.start, cx);
+        }
     }
 
     pub(in crate::ui) fn previous_helm_page(&mut self, cx: &mut Context<Self>) {
@@ -162,19 +192,21 @@ impl SetDashboardView {
         if matrix.core.is_none() {
             return;
         }
-        let bound = matrix.bound.clone();
-        if matrix.loading || start > 0 && start >= matrix.keys.len() {
+        let Some(wanted) = matrix.turn_to(start) else {
+            return;
+        };
+        cx.notify();
+        if wanted.is_empty() {
             return;
         }
-        matrix.start = start;
-        let mut reads = Vec::new();
-        for key in matrix.page() {
-            for (cluster, list) in &matrix.lists {
-                if list.releases.get(key).is_some_and(|r| r.versions.is_none()) {
-                    reads.push((cluster.clone(), list.pin.clone(), key.clone()));
-                }
-            }
-        }
+        let bound = matrix.bound.clone();
+        let reads: Vec<_> = wanted
+            .into_iter()
+            .filter_map(|(cluster, key)| {
+                let pin = matrix.pins.get(&cluster)?.clone();
+                Some((cluster, pin, key))
+            })
+            .collect();
         matrix.task = Some(cx.spawn(async move |this, cx| {
             let mut pending = stream::iter(reads.into_iter().filter_map(|(cluster, pin, key)| {
                 let core = bound.get(&cluster)?.clone();
@@ -203,9 +235,9 @@ impl SetDashboardView {
                     release.versions = Some(match result {
                         Ok(HelmOutput::Details(d)) => {
                             if !d.status.is_empty() {
-                                release.status = one_line(&d.status);
+                                release.status = short(&d.status);
                             }
-                            Ok((one_line(&d.chart_version), one_line(&d.app_version)))
+                            Ok((short(&d.chart_version), short(&d.app_version)))
                         }
                         _ => Err(()),
                     });
@@ -213,7 +245,6 @@ impl SetDashboardView {
                 });
             }
         }));
-        cx.notify();
     }
 }
 
@@ -235,7 +266,14 @@ struct Cell {
 }
 
 impl Cell {
-    fn new(cluster: &str, release: Option<&Release>, missing: &'static str) -> Self {
+    /// `compared`: whether Compare versions was chosen, so a release without versions yet is
+    /// being read rather than waiting for it.
+    fn new(
+        cluster: &str,
+        release: Option<&Release>,
+        missing: &'static str,
+        compared: bool,
+    ) -> Self {
         let mut cell = Self {
             cluster: cluster.to_owned(),
             chart: String::new(),
@@ -247,13 +285,20 @@ impl Cell {
         if let Some(r) = release {
             cell.status.clone_from(&r.status);
             cell.note = match &r.versions {
+                // Hidden values were scrubbed out of it: not comparable, so it never votes.
+                Some(Ok((chart, app)))
+                    if [chart, app, &r.status].iter().any(|v| v.contains(MASK)) =>
+                {
+                    Some("Version hidden")
+                }
                 Some(Ok((chart, app))) => {
                     cell.chart.clone_from(chart);
                     cell.app.clone_from(app);
                     None
                 }
                 Some(Err(())) => Some("Versions unavailable"),
-                None => Some("Loading versions…"),
+                None if compared => Some("Loading versions…"),
+                None => Some("Not compared"),
             };
         }
         cell
@@ -293,6 +338,47 @@ impl Row {
 }
 
 impl Matrix {
+    fn insert(&mut self, cluster: String, list: List) {
+        self.keys.extend(list.releases.keys().cloned());
+        self.lists.insert(cluster, list);
+    }
+
+    fn loaded(&mut self) {
+        self.loading = false;
+        self.keys.sort();
+        self.keys.dedup();
+    }
+
+    /// Show the page at `start`. Returns the records to read for it, by member and release:
+    /// none before Compare versions. `None` when that page cannot be shown.
+    fn turn_to(&mut self, start: usize) -> Option<Vec<(String, Key)>> {
+        if self.loading || start > 0 && start >= self.keys.len() {
+            return None;
+        }
+        self.start = start;
+        if !self.compare {
+            return Some(Vec::new());
+        }
+        let mut reads = Vec::new();
+        for key in self.page() {
+            for (cluster, list) in &self.lists {
+                if list.releases.get(key).is_some_and(|r| r.versions.is_none()) {
+                    reads.push((cluster.clone(), key.clone()));
+                }
+            }
+        }
+        Some(reads)
+    }
+
+    /// Refresh needs the bound cores of a validated dashboard read.
+    pub(in crate::ui) fn can_refresh(&self) -> bool {
+        self.core.is_some() && !self.bound.is_empty()
+    }
+
+    pub(in crate::ui) fn can_compare(&self) -> bool {
+        self.can_refresh() && !self.loading && !self.compare && !self.keys.is_empty()
+    }
+
     pub(in crate::ui) fn has_previous(&self) -> bool {
         self.start > 0
     }
@@ -319,7 +405,12 @@ impl Matrix {
                                 Some(list) if list.partial => "Unknown",
                                 Some(_) => "Not installed",
                             };
-                            Cell::new(cluster, list.and_then(|l| l.releases.get(key)), missing)
+                            Cell::new(
+                                cluster,
+                                list.and_then(|l| l.releases.get(key)),
+                                missing,
+                                self.compare,
+                            )
                         })
                         .collect(),
                 )
@@ -350,8 +441,18 @@ impl SetDashboardView {
                     .ghost()
                     .xsmall()
                     .label("Refresh")
+                    .disabled(!matrix.can_refresh())
                     .on_click(registry::on_click(RefreshSetHelm)),
             )
+            .when(matrix.can_compare(), |el| {
+                el.child(
+                    Button::new("set-helm-compare")
+                        .ghost()
+                        .xsmall()
+                        .label("Compare versions")
+                        .on_click(registry::on_click(CompareSetHelmVersions)),
+                )
+            })
             .when(matrix.has_previous(), |el| {
                 el.child(
                     Button::new("set-helm-prev")
@@ -388,7 +489,11 @@ impl SetDashboardView {
         }
         if total > 0 {
             section = section.child(div().text_xs().text_color(theme.muted_foreground)
-                .child("Drift compares chart version, app version and status with the most common combination. Ties use the leftmost tied member."));
+                .child(if matrix.compare {
+                    "Drift compares chart version, app version and status with the most common combination. Ties use the leftmost tied member."
+                } else {
+                    "Compare versions reads each release's record on this page from every member."
+                }));
         }
         let width = px(COLUMN_WIDTH * (matrix.members.len() + 1) as f32);
         let headings = h_flex()
@@ -456,7 +561,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::super::super::feed::FeedId;
-    use super::{Cell, Release, Row, readable};
+    use super::{CAP, Cell, List, MASK, Matrix, PAGE, Release, Row, readable, short};
 
     #[test]
     fn a_member_without_a_bound_core_is_never_read() {
@@ -475,7 +580,7 @@ mod tests {
             status: "deployed".into(),
             versions: Some(Ok((chart.into(), "3.0".into()))),
         };
-        Cell::new(cluster, Some(&release), "Not installed")
+        Cell::new(cluster, Some(&release), "Not installed", true)
     }
 
     fn row(cells: Vec<Cell>) -> Row {
@@ -500,8 +605,8 @@ mod tests {
             deployed("a", "1.0"),
             deployed("b", "1.1"),
             deployed("c", "1.1"),
-            Cell::new("d", None, "Unavailable"),
-            Cell::new("e", None, "Not installed"),
+            Cell::new("d", None, "Unavailable", true),
+            Cell::new("e", None, "Not installed", true),
         ]);
         assert!(web.cells[0].drift);
         assert!(web.cells[1..].iter().all(|cell| !cell.drift));
@@ -515,6 +620,92 @@ mod tests {
         failed.status = "failed".into();
         let web = row(vec![deployed("a", "1.0"), app, failed]);
         assert!(web.cells[1].drift);
+        assert!(web.cells[2].drift);
+    }
+
+    /// A loaded matrix of `members`, each listing releases `r0`, `r1`, … in namespace `apps`.
+    fn loaded(members: &[&str], releases: usize) -> Matrix {
+        let mut matrix = Matrix {
+            members: members.iter().map(|m| ((*m).to_owned(), None)).collect(),
+            loading: true,
+            ..Default::default()
+        };
+        for member in members {
+            let releases = (0..releases)
+                .map(|i| {
+                    let release = Release {
+                        status: "deployed".into(),
+                        versions: None,
+                    };
+                    ((format!("r{i:02}"), "apps".to_owned()), release)
+                })
+                .collect();
+            matrix.insert(
+                (*member).to_owned(),
+                List {
+                    partial: false,
+                    releases,
+                },
+            );
+        }
+        matrix.loaded();
+        matrix
+    }
+
+    #[test]
+    fn opening_the_dashboard_reads_no_record_until_compare_versions() {
+        let mut matrix = loaded(&["a", "b"], PAGE + 2);
+        // What the list task does once the lists are in.
+        assert_eq!(matrix.turn_to(0), Some(Vec::new()));
+        assert_eq!(matrix.turn_to(PAGE), Some(Vec::new()));
+        assert!(
+            matrix.rows()[0]
+                .cells
+                .iter()
+                .all(|c| c.note == Some("Not compared") && !c.drift)
+        );
+
+        matrix.compare = true;
+        let page = matrix.turn_to(PAGE).expect("second page");
+        assert_eq!(page.len(), 2 * 2, "only the visible page, from each member");
+        assert!(page.iter().all(|(_, (name, _))| name.as_str() >= "r12"));
+        let first = matrix.turn_to(0).expect("first page");
+        assert_eq!(first.len(), PAGE * 2);
+        assert_eq!(matrix.rows()[0].cells[0].note, Some("Loading versions…"));
+    }
+
+    #[test]
+    fn statuses_and_versions_are_cut_to_a_cap() {
+        let long = "1".repeat(32 << 20);
+        let cut = short(&long);
+        assert_eq!(cut.chars().count(), CAP + 1);
+        assert!(cut.ends_with('…'));
+        assert_eq!(short("1.0\n"), "1.0 ");
+        let exact = "x".repeat(CAP);
+        assert_eq!(short(&exact), exact);
+    }
+
+    #[test]
+    fn a_masked_version_is_hidden_and_never_votes() {
+        let masked = |cluster: &str| {
+            let release = Release {
+                status: "deployed".into(),
+                versions: Some(Ok((format!("1.0-{MASK}"), "3.0".into()))),
+            };
+            Cell::new(cluster, Some(&release), "Not installed", true)
+        };
+        // Two masked members would outvote the third if they counted.
+        let web = row(vec![masked("a"), masked("b"), deployed("c", "2.0")]);
+        assert!(web.cells.iter().all(|cell| !cell.drift));
+        assert_eq!(web.cells[0].note, Some("Version hidden"));
+        assert!(web.cells[0].chart.is_empty());
+        let web = row(vec![
+            masked("a"),
+            deployed("b", "1.0"),
+            deployed("c", "2.0"),
+        ]);
+        assert!(!web.cells[0].drift);
+        assert!(!web.cells[1].drift);
         assert!(web.cells[2].drift);
     }
 }
