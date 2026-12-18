@@ -89,6 +89,8 @@ pub(in crate::ui) struct HomePage {
     activation: ProblemActivation,
     /// The home screen's scroll, to bring a row the keyboard reaches into view.
     pub(in crate::ui) scroll: ScrollHandle,
+    /// Kept across the frame that expands the problem list to reveal its first warning.
+    warning_anchor: std::cell::OnceCell<ScrollAnchor>,
     /// A row of the list went while the keyboard was in the home screen: focus goes back to it
     /// if the row held it.
     refocus: u8,
@@ -711,6 +713,11 @@ impl Workspace {
             home::HomeScroll {
                 scope: &self.home_focus,
                 scroll: &self.home.scroll,
+                warning_anchor: self
+                    .home
+                    .warning_anchor
+                    .get_or_init(|| ScrollAnchor::for_handle(self.home.scroll.clone()))
+                    .clone(),
                 blocks: &self.home.blocks,
                 focused: self.home.focused,
             },

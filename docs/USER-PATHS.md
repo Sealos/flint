@@ -49,8 +49,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   is listed as not watched, with Open and Keep Watching; Keep Watching asks for background sign-in consent as the row
   menu does. With no cluster kept watching, every context is listed. The home screen connects nothing. Clusters in a
   set are not grouped.
-- A line on top says how the watched clusters stand: "3 watched · 2 fully checked · 1 need sign-in · 0 unavailable"
-  (clusters read in part or still starting get a count of their own). Each card says how old its data is ("updated just now" while its cluster is read, "updated
+- Home leads with critical and warning counts, then shows coverage, for example "3 watched · 2 fully checked · 1 needs sign-in"
+  (clusters read in part or still starting get a count of their own). Click a non-zero count to jump to the first
+  matching problem or card. Each card says how old its data is ("updated just now" while its cluster is read, "updated
   12 min ago" once it can no longer be read), in amber from two minutes on. Cards are ordered worst problem first, then by problem count;
   the Worst first button on the Watched heading switches to the sidebar's order and back.
 - A cluster can have a custom name (right-click it, or Rename Cluster… in the palette), kept in `settings.toml` by context

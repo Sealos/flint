@@ -157,7 +157,7 @@ fn up_123_home_alone_reads_a_kept_plugin_cluster_after_a_restart() -> Result<()>
     assert_eq!(state["main"]["watched"][0]["status"], "watching", "{state}");
     let state = app.wait_for(
         "/main/coverage",
-        Equals("1 watched · 1 fully checked · 0 need sign-in · 0 unavailable".into()),
+        Equals("1 watched · 1 fully checked".into()),
     )?;
     let home = &state["main"];
     assert!(
@@ -218,7 +218,7 @@ fn home_says_why_a_kept_cluster_cannot_be_reached() -> Result<()> {
     assert_eq!(card["card"], Value::Null, "no values to show: {card}");
     app.wait_for(
         "/main/coverage",
-        Equals("1 watched · 0 fully checked · 0 need sign-in · 1 unavailable".into()),
+        Equals("1 watched · 0 fully checked · 1 unavailable".into()),
     )?;
     assert!(fake.writes().is_empty());
     app.quit()?;

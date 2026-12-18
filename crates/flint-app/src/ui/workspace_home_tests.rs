@@ -1168,6 +1168,30 @@ async fn a_helm_release_problem_keeps_its_server_pin(cx: &mut TestAppContext) {
     );
 }
 
+// #1299: the coverage link scrolls to the sign-in card without starting a sign-in.
+#[gpui_kit::test]
+async fn home_sign_in_count_jumps_to_the_first_matching_card(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    keep_watching(cx, &t, &[("kind-alpha", KeepWatching::SignInNeeded)]);
+    dispatch(cx, &t, "workspace::OpenHome", json!(null));
+    VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(900.), px(300.)));
+    assert_eq!(
+        t.label(cx, ("home-coverage", 2usize)).as_deref(),
+        Some("1 needs sign-in")
+    );
+    let before = t.find(cx, "home-card-kind-alpha").unwrap().bounds();
+    t.click(cx, ("home-coverage", 2usize));
+    cx.update_window(t.window, |_, window, cx| {
+        window.simulate_next_frame(cx);
+    })
+    .unwrap();
+    let after = t.find(cx, "home-card-kind-alpha").unwrap().bounds();
+    assert!(after.top() < before.top());
+    assert!(after.top() < t.find(cx, "home").unwrap().bounds().bottom());
+    assert!(matches!(state(cx, &t).main, Main::Home { .. }));
+}
+
 // covers UP-128: Home says how many watched clusters were fully checked, need sign-in or are
 // unavailable, and its order and problem list toggles flip from the registry.
 #[gpui_kit::test]
@@ -1198,7 +1222,7 @@ async fn home_states_its_coverage_and_toggles_its_order_and_list(cx: &mut TestAp
     let (coverage, worst_first, problems) = home(cx);
     assert_eq!(
         coverage,
-        "2 watched · 0 fully checked · 1 starting · 1 need sign-in · 0 unavailable"
+        "2 watched · 0 fully checked · 1 starting · 1 needs sign-in"
     );
     assert!(worst_first);
     assert!(!problems.expanded);

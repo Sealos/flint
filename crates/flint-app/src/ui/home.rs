@@ -9,6 +9,7 @@
 use std::rc::Rc;
 
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+use flint_core::problems::ProblemSeverity;
 use flint_core::settings::ClusterTag;
 use flint_core::telemetry::{Availability, VersionCheck};
 use gpui_kit::base::TestSupportExt as _;
@@ -467,16 +468,7 @@ impl FleetCoverage {
             ..Self::default()
         };
         for watched in watched {
-            match standing(
-                matches!(watched.coverage, Coverage::NeedsSignIn { .. }),
-                matches!(
-                    watched.coverage,
-                    Coverage::Paused { .. } | Coverage::Failed(_)
-                ),
-                watched.unreachable.is_some(),
-                watched.card.is_some_and(|card| card.carried),
-                watched.card.map(|card| &card.card),
-            ) {
+            match watched.standing() {
                 Standing::Checked => coverage.checked += 1,
                 Standing::Partial => coverage.partial += 1,
                 Standing::SignIn => {
@@ -490,21 +482,33 @@ impl FleetCoverage {
         coverage
     }
 
-    /// "3 watched · 2 fully checked · 1 need sign-in · 0 unavailable", with a count of those
-    /// read in part or still starting added when there are any.
+    fn segments(&self) -> Vec<Segment> {
+        use Standing::*;
+        [
+            (self.watched, "watched", None),
+            (self.checked, "fully checked", Some(Checked)),
+            (self.partial, "partly checked", Some(Partial)),
+            (self.starting, "starting", Some(Starting)),
+            (
+                self.sign_in,
+                if self.sign_in == 1 {
+                    "needs sign-in"
+                } else {
+                    "need sign-in"
+                },
+                Some(SignIn),
+            ),
+            (self.unavailable, "unavailable", Some(Unavailable)),
+        ]
+        .into_iter()
+        .filter(|(count, _, standing)| *count > 0 || *standing == Some(Checked))
+        .map(|(count, label, standing)| Segment::new(count, label, Target::Cards(standing)))
+        .collect()
+    }
+
+    #[cfg(any(test, feature = "automation"))]
     pub fn line(&self) -> String {
-        let mut line = format!("{} watched · {} fully checked", self.watched, self.checked);
-        if self.partial > 0 {
-            line.push_str(&format!(" · {} partly checked", self.partial));
-        }
-        if self.starting > 0 {
-            line.push_str(&format!(" · {} starting", self.starting));
-        }
-        line.push_str(&format!(
-            " · {} need sign-in · {} unavailable",
-            self.sign_in, self.unavailable
-        ));
-        line
+        line(&self.segments())
     }
 
     /// Why the problem list has no data from any watched cluster.
@@ -546,11 +550,89 @@ impl FleetCoverage {
         }
         sentences.join(" ")
     }
+}
 
-    /// Starting alone is expected while the first reads arrive.
-    pub fn warns(&self) -> bool {
-        self.partial + self.sign_in + self.unavailable > 0
+impl WatchedCard<'_> {
+    fn standing(&self) -> Standing {
+        standing(
+            matches!(self.coverage, Coverage::NeedsSignIn { .. }),
+            matches!(self.coverage, Coverage::Paused { .. } | Coverage::Failed(_)),
+            self.unreachable.is_some(),
+            self.card.is_some_and(|card| card.carried),
+            self.card.map(|card| &card.card),
+        )
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Problems(ProblemSeverity),
+    Cards(Option<Standing>),
+}
+
+struct Segment {
+    text: String,
+    target: Option<Target>,
+}
+
+impl Segment {
+    fn new(count: usize, label: &str, target: Target) -> Self {
+        Self {
+            text: format!("{count} {label}"),
+            target: (count > 0).then_some(target),
+        }
+    }
+
+    fn severity(&self) -> Option<ProblemSeverity> {
+        match self.target? {
+            Target::Problems(severity) => Some(severity),
+            Target::Cards(Some(Standing::Partial | Standing::SignIn | Standing::Unavailable)) => {
+                Some(ProblemSeverity::Warning)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn health(coverage: &FleetCoverage, problems: &CrossClusterProblems) -> Vec<Segment> {
+    let (critical, warnings) = problems.problem_counts();
+    let mut segments = vec![
+        Segment::new(
+            critical,
+            "critical",
+            Target::Problems(ProblemSeverity::Critical),
+        ),
+        Segment::new(
+            warnings,
+            if warnings == 1 { "warning" } else { "warnings" },
+            Target::Problems(ProblemSeverity::Warning),
+        ),
+    ];
+    let unchecked = coverage.sign_in + coverage.unavailable + coverage.starting;
+    if unchecked > 0 {
+        // Prefer a card where the person can do something about the missing data.
+        let first = if coverage.sign_in > 0 {
+            Standing::SignIn
+        } else if coverage.unavailable > 0 {
+            Standing::Unavailable
+        } else {
+            Standing::Starting
+        };
+        segments.push(Segment::new(
+            unchecked,
+            "not checked",
+            Target::Cards(Some(first)),
+        ));
+    }
+    segments
+}
+
+fn line(segments: &[Segment]) -> String {
+    segments
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Sentence naming the watched clusters waiting for sign-in, capped at three.
@@ -715,7 +797,7 @@ fn render_watched(
     card_handle: &FocusHandle,
     reveals: &mut Reveals<'_>,
     cx: &App,
-) -> impl IntoElement + use<> {
+) -> Stateful<Div> {
     let theme = cx.theme();
     let WatchedCard {
         cluster,
@@ -927,7 +1009,6 @@ fn render_watched(
                 cx,
             ),
         )
-        .test_support()
 }
 
 pub(super) fn row_state(coverage: &Coverage) -> Option<&'static str> {
@@ -1093,10 +1174,81 @@ fn render_fleet(
         .test_support()
 }
 
+/// The first matching row or card in the current display order.
+struct SummaryLinks {
+    critical: ScrollAnchor,
+    warning: ScrollAnchor,
+    expand_warnings: bool,
+    cards: Vec<(Standing, ScrollAnchor)>,
+}
+
+impl SummaryLinks {
+    fn anchor(&self, target: Target) -> Option<ScrollAnchor> {
+        match target {
+            Target::Problems(ProblemSeverity::Critical) => Some(self.critical.clone()),
+            Target::Problems(ProblemSeverity::Warning) => Some(self.warning.clone()),
+            Target::Cards(filter) => self
+                .cards
+                .iter()
+                .find(|(state, _)| filter.is_none_or(|wanted| wanted == *state))
+                .map(|(_, anchor)| anchor.clone()),
+        }
+    }
+
+    fn render_line(
+        &self,
+        id: &'static str,
+        segments: Vec<Segment>,
+        theme: &Theme,
+    ) -> impl IntoElement + use<> {
+        let mut row = h_flex()
+            .id(id)
+            .aria_label(line(&segments))
+            .text_sm()
+            .flex_wrap()
+            .gap_x_1()
+            .text_color(theme.muted_foreground);
+        for (index, segment) in segments.into_iter().enumerate() {
+            if index > 0 {
+                row = row.child("·");
+            }
+            let color = super::theme::severity_color(segment.severity(), theme);
+            let Some(anchor) = segment.target.and_then(|target| self.anchor(target)) else {
+                row = row.child(segment.text);
+                continue;
+            };
+            let expand = self.expand_warnings
+                && segment.target == Some(Target::Problems(ProblemSeverity::Warning));
+            row = row.child(
+                div()
+                    .id((id, index))
+                    .aria_label(segment.text.clone())
+                    .text_color(color)
+                    .cursor_pointer()
+                    .hover(|el| el.underline())
+                    .child(segment.text)
+                    .on_click(move |event, window, cx| {
+                        if expand {
+                            registry::on_click(registry::ToggleHomeProblems)(event, window, cx);
+                            // Let the expanded rows lay out before reading the warning's position.
+                            let anchor = anchor.clone();
+                            window.on_next_frame(move |window, cx| anchor.scroll_to(window, cx));
+                        } else {
+                            anchor.scroll_to(window, cx);
+                        }
+                    })
+                    .test_support(),
+            );
+        }
+        row.test_support()
+    }
+}
+
 /// The focus scope and scroll position of the home screen.
 pub(super) struct HomeScroll<'a> {
     pub scope: &'a FocusHandle,
     pub scroll: &'a ScrollHandle,
+    pub warning_anchor: ScrollAnchor,
     pub blocks: &'a RevealBlocks,
     /// The screen itself has focus, as Tab leaves it: it shows the pane's ring.
     pub focused: bool,
@@ -1157,6 +1309,7 @@ pub(super) fn render(
     HomeScroll {
         scope,
         scroll,
+        warning_anchor,
         blocks,
         focused,
     }: HomeScroll<'_>,
@@ -1165,6 +1318,16 @@ pub(super) fn render(
 ) -> AnyElement {
     let theme = cx.theme();
     let mut reveals = Reveals::new(blocks, scroll);
+    let links = SummaryLinks {
+        critical: ScrollAnchor::for_handle(scroll.clone()),
+        warning: warning_anchor,
+        expand_warnings: view.problems.warnings_hidden(),
+        cards: view
+            .watched
+            .iter()
+            .map(|card| (card.standing(), ScrollAnchor::for_handle(scroll.clone())))
+            .collect(),
+    };
     let mut content = v_flex()
         .gap_4()
         .child(
@@ -1186,20 +1349,15 @@ pub(super) fn render(
             ),
         )
         .when(!view.watched.is_empty(), |el| {
-            let coverage = &view.coverage;
-            let line = coverage.line();
             el.child(
-                div()
-                    .id("home-coverage")
-                    .aria_label(line.clone())
-                    .text_sm()
-                    .text_color(if coverage.warns() {
-                        theme.warning
-                    } else {
-                        theme.muted_foreground
-                    })
-                    .child(line)
-                    .test_support(),
+                v_flex()
+                    .gap_1()
+                    .child(links.render_line(
+                        "home-health",
+                        health(&view.coverage, &view.problems),
+                        theme,
+                    ))
+                    .child(links.render_line("home-coverage", view.coverage.segments(), theme)),
             )
         })
         .when_some(view.error.clone(), |el, error| {
@@ -1215,7 +1373,12 @@ pub(super) fn render(
         });
     let (problems_handle, reveal): (Option<FocusHandle>, AfterMove) = if !view.watched.is_empty() {
         let handle = reveals.handle("problems-section", cx);
-        let (problems, reveal) = view.problems.render_scrolling(scope, scroll, theme);
+        let (problems, reveal) = view.problems.render_with_anchors(
+            scope,
+            scroll,
+            theme,
+            Some((links.critical, links.warning)),
+        );
         content = content.child(div().track_focus(&handle).child(problems));
         (Some(handle), reveal)
     } else {
@@ -1246,7 +1409,8 @@ pub(super) fn render(
         let cards: Vec<_> = view
             .watched
             .iter()
-            .map(|watched| {
+            .zip(links.cards)
+            .map(|(watched, (_, anchor))| {
                 let card_handle = reveals.handle(format!("card-{}", watched.cluster), cx);
                 card_handles.push(card_handle.clone());
                 render_watched(
@@ -1258,6 +1422,8 @@ pub(super) fn render(
                     &mut reveals,
                     cx,
                 )
+                .anchor_scroll(Some(anchor))
+                .test_support()
             })
             .collect();
         content = content.child(
@@ -1968,6 +2134,7 @@ mod tests {
                     HomeScroll {
                         scope: &focus,
                         scroll: &ScrollHandle::new(),
+                        warning_anchor: ScrollAnchor::for_handle(ScrollHandle::new()),
                         blocks: &Default::default(),
                         focused: false,
                     },
@@ -2108,6 +2275,7 @@ mod tests {
                     HomeScroll {
                         scope: &self.focus,
                         scroll: &self.scroll,
+                        warning_anchor: ScrollAnchor::for_handle(self.scroll.clone()),
                         blocks: &self.blocks,
                         focused: false,
                     },
@@ -2156,7 +2324,13 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing {id}"))
                     .bounds()
             };
+            let health = bounds("home-health");
             let coverage = bounds("home-coverage");
+            assert!(health.top() < coverage.top());
+            assert_eq!(
+                window.try_find("home-health").unwrap().label(),
+                Some("1 critical · 0 warnings")
+            );
             let problems = bounds("cross-cluster-problems");
             let set = bounds("home-set-west");
             let card = bounds("home-card-west");
@@ -2404,6 +2578,50 @@ mod tests {
     }
 
     #[test]
+    fn home_counts_problems_beyond_the_visible_rows_and_only_links_nonzero_counts() {
+        use super::{CrossClusterProblems, ProblemSeverity, health, line};
+        let limit = flint_core::problem_list::MAX_PROBLEM_ROWS;
+        let mut problems: Vec<_> = (0..limit)
+            .map(|i| problem(ProblemKind::CrashLoop, &format!("web-{i}")))
+            .collect();
+        problems.push(problem(ProblemKind::OomKilled, "worker"));
+        let cards = cards(&[
+            spec(
+                "west",
+                KeepWatching::Watching,
+                CardState::Live,
+                Some(problems),
+            ),
+            spec(
+                "east",
+                KeepWatching::SignInNeeded,
+                CardState::Blocked("sign in".into()),
+                None,
+            ),
+        ]);
+        let coverage = FleetCoverage::of(&views(&cards));
+        let list = CrossClusterProblems::build([("west", Some(&cards[0].card))], Timestamp::now())
+            .expandable(false);
+        let segments = health(&coverage, &list);
+        assert_eq!(
+            line(&segments),
+            format!("{limit} critical · 1 warning · 1 not checked")
+        );
+        assert_eq!(segments[0].severity(), Some(ProblemSeverity::Critical));
+        assert_eq!(segments[1].severity(), Some(ProblemSeverity::Warning));
+        assert!(list.warnings_hidden());
+        assert!(!list.expandable(true).warnings_hidden());
+        let empty = health(&coverage, &CrossClusterProblems::default());
+        assert_eq!(line(&empty), "0 critical · 0 warnings · 1 not checked");
+        assert!(
+            empty[..2]
+                .iter()
+                .all(|s| s.target.is_none() && s.severity().is_none())
+        );
+        assert_eq!(empty[2].severity(), Some(ProblemSeverity::Warning));
+    }
+
+    #[test]
     fn starting_is_not_a_coverage_warning() {
         let cards = cards(&[
             spec("west", KeepWatching::Watching, CardState::Waiting, None),
@@ -2415,9 +2633,13 @@ mod tests {
                 None,
             ),
         ]);
-        assert!(!FleetCoverage::of(&views(&cards[..1])).warns());
-        assert!(!FleetCoverage::of(&views(&cards[..2])).warns());
-        assert!(FleetCoverage::of(&views(&cards)).warns());
+
+        let segments = FleetCoverage::of(&views(&cards)).segments();
+        assert_eq!(
+            segments[2].severity(),
+            Some(super::ProblemSeverity::Warning)
+        );
+        assert_eq!(segments[3].severity(), None);
     }
 
     #[test]
@@ -2470,7 +2692,7 @@ mod tests {
                 unavailable: 2,
             }
         );
-        assert!(coverage.warns());
+
         assert_eq!(
             coverage.line(),
             "8 watched · 2 fully checked · 1 partly checked · 1 starting · 2 need sign-in · 2 unavailable"
@@ -2580,7 +2802,7 @@ mod tests {
         assert_eq!((coverage.unavailable, coverage.starting), (2, 1));
         assert_eq!(
             coverage.line(),
-            "3 watched · 0 fully checked · 1 starting · 0 need sign-in · 2 unavailable"
+            "3 watched · 0 fully checked · 1 starting · 2 unavailable"
         );
     }
 
@@ -2613,7 +2835,7 @@ mod tests {
     }
 
     #[test]
-    fn the_coverage_line_keeps_its_four_counts_when_nothing_is_partial() {
+    fn the_coverage_line_omits_empty_categories_and_uses_singular_needs() {
         let cards = cards(&[
             spec("a", KeepWatching::Watching, CardState::Live, None),
             spec(
@@ -2626,9 +2848,8 @@ mod tests {
         let coverage = FleetCoverage::of(&views(&cards));
         assert_eq!(
             coverage.line(),
-            "2 watched · 1 fully checked · 1 need sign-in · 0 unavailable"
+            "2 watched · 1 fully checked · 1 needs sign-in"
         );
-        assert!(!FleetCoverage::of(&views(&cards[..1])).warns());
     }
 
     #[test]
