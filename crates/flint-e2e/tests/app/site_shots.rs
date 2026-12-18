@@ -14,6 +14,7 @@ use flint_e2e::fake_api::clock::{self, FIXTURE_NOW_SECONDS};
 use flint_e2e::fake_api::{
     ContainerLog, FakeApiServer, FakePod, Gvr, MetricsTarget, Options, write_kubeconfigs,
 };
+use flint_e2e::record::normalize::stable_uid;
 use flint_e2e::scratch::Scratch;
 use serde_json::{Value, json};
 
@@ -356,17 +357,88 @@ fn stage(fake: &FakeApiServer, cluster: &Cluster) -> Result<()> {
             ),
         );
     }
-    add_deployment(fake, "checkout", "ghcr.io/acme/checkout:2.8.1", 2)?;
+    add_deployment(
+        fake,
+        "checkout",
+        "checkout-5c8d7f9b6",
+        "ghcr.io/acme/checkout:2.8.1",
+        2,
+    )?;
+    // Every ReplicaSet a staged pod names, the alerts' ones included.
+    let mut owners: Vec<&str> = HEALTHY
+        .iter()
+        .filter(|pod| pod.1 == "ReplicaSet")
+        .map(|pod| pod.2)
+        .chain([
+            "payments-6f8b7c9d4",
+            "report-builder-5d6c7b8a9",
+            "notifications-5d9f7c8b6",
+            "inventory-7b8c9d6f5",
+        ])
+        .collect();
+    owners.sort_unstable();
+    owners.dedup();
+    for owner in owners {
+        let replicas = HEALTHY.iter().filter(|pod| pod.2 == owner).count().max(1);
+        add_replicaset(fake, owner, replicas)?;
+    }
     fake.set_metrics(&MetricsTarget::node(NODE), cluster.cpu, cluster.memory);
     Ok(())
 }
 
-/// A Deployment `name` of `image` in the shop with `replicas` ready, made from the fixtures' `web`.
-fn add_deployment(fake: &FakeApiServer, name: &str, image: &str, replicas: u32) -> Result<()> {
-    let deployments = fake.gvr("deployments");
+/// The ReplicaSet `name` of its Deployment, with `replicas` pods, so alerts can tell which
+/// workload a pod belongs to: made from the fixtures' `web` one, with the uid the pods' owner
+/// references carry.
+fn add_replicaset(fake: &FakeApiServer, name: &str, replicas: usize) -> Result<()> {
+    let replicasets = fake.gvr("replicasets");
     let mut object = fake
+        .object(&replicasets, Some("demo"), "web-69c6f74b8b")
+        .context("the fixtures' web ReplicaSet")?;
+    let deployment = name.rsplit_once('-').map_or(name, |(d, _)| d);
+    let uid = |kind: &str, of: &str| stable_uid(&format!("fake-owner/{NS}/{kind}/{of}"));
+    let meta = &mut object["metadata"];
+    meta["name"] = name.into();
+    meta["namespace"] = NS.into();
+    meta["uid"] = uid("ReplicaSet", name).into();
+    meta["labels"] = json!({"app.kubernetes.io/name": deployment});
+    meta["ownerReferences"][0]["name"] = deployment.into();
+    meta["ownerReferences"][0]["uid"] = uid("Deployment", deployment).into();
+    if let Some(meta) = meta.as_object_mut() {
+        meta.remove("resourceVersion");
+        meta.remove("managedFields");
+    }
+    let count = replicas.to_string();
+    let row = fake.new_row(
+        &replicasets,
+        Some(NS),
+        name,
+        &[("Desired", &count), ("Current", &count), ("Ready", &count)],
+    );
+    fake.set_row(&replicasets, row);
+    fake.set_object(&replicasets, object);
+    Ok(())
+}
+
+/// A Deployment `name` of `image`, running as `replicaset`, in the shop with `replicas` ready, made from the fixtures' `web`.
+fn add_deployment(
+    fake: &FakeApiServer,
+    name: &str,
+    replicaset: &str,
+    image: &str,
+    replicas: u32,
+) -> Result<()> {
+    let deployments = fake.gvr("deployments");
+    let web = fake
         .object(&deployments, Some("demo"), "web")
         .context("the fixtures' web Deployment")?;
+    // Its labels, selector and conditions name the new Deployment and its ReplicaSet.
+    let text = serde_json::to_string(&web)?
+        .replace(
+            r#""app":"web""#,
+            &format!(r#""app.kubernetes.io/name":"{name}""#),
+        )
+        .replace("web-69c6f74b8b", replicaset);
+    let mut object: Value = serde_json::from_str(&text)?;
     object["metadata"]["name"] = name.into();
     object["metadata"]["namespace"] = NS.into();
     object["metadata"]["uid"] = format!("uid-deployment-{name}").into();
@@ -613,13 +685,9 @@ fn site_set_dashboard() -> Result<()> {
 fn site_pods() -> Result<()> {
     let fleet = Fleet::start()?;
     let app = fleet.launch()?;
-    for (pane, width) in [("clusters", 180.0), ("navigation", 180.0)] {
-        app.dispatch(
-            "workspace::SetPaneWidth",
-            json!({"pane": pane, "width": width}),
-        )?;
-    }
     open_shop_pods(&app)?;
+    // The navigation's room goes to the usage columns.
+    app.dispatch("workspace::ToggleNavigation", Value::Null)?;
     app.wait_for("/list/columns", Contains(json!("Memory")))?;
     shoot(&app, "pods")?;
     app.quit()?;
