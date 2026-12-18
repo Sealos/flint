@@ -1207,6 +1207,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gitops_is_vouched_for_at_a_version_the_feed_reads() {
+        const ALL: u32 = ARGO_APPLICATIONS | FLUX_KUSTOMIZATIONS | FLUX_HELM_RELEASES;
+        let with = |group: Value| {
+            let mut reported = apis(&["jobs"]);
+            reported["items"].as_array_mut().unwrap().push(group);
+            served_in_apis(&list(reported)) & ALL
+        };
+        let helm = |version| group_at("helm.toolkit.fluxcd.io", version, &["helmreleases"]);
+        for version in ["v2", "v2beta2", "v2beta1"] {
+            assert_eq!(with(helm(version)), ALL, "{version}");
+        }
+        assert_eq!(with(helm("v3")), ALL & !FLUX_HELM_RELEASES);
+        let mut stale = helm("v2beta2");
+        stale["versions"][0]["freshness"] = "Stale".into();
+        assert_eq!(with(stale), ALL & !FLUX_HELM_RELEASES);
+        let kustomize =
+            |version| group_at("kustomize.toolkit.fluxcd.io", version, &["kustomizations"]);
+        for version in ["v1", "v1beta2", "v1beta1"] {
+            assert_eq!(with(kustomize(version)), ALL, "{version}");
+        }
+        assert_eq!(with(kustomize("v2")), ALL & !FLUX_KUSTOMIZATIONS);
+        // Argo Workflows shares the group and says nothing of Applications.
+        assert_eq!(
+            with(group_at("argoproj.io", "v1alpha1", &["workflows"])),
+            ALL
+        );
+        assert_eq!(
+            with(group_at("argoproj.io", "v1", &["applications"])),
+            ALL & !ARGO_APPLICATIONS
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gitops_versions_are_checked_without_aggregated_discovery() {
+        const GROUP: &str = "/apis/helm.toolkit.fluxcd.io";
+        let helm = ProblemKind::GitOps(
+            GitOpsKind::FluxHelmRelease,
+            crate::problems::GitOpsIssue::NotReady,
+        );
+        // Read after Flux's groups, so it shows that the round passed them.
+        let eso =
+            ProblemKind::ExternalSecrets(EsKind::SecretStore, ExternalSecretsIssue::StoreNotReady);
+        for (version, vouched) in [(Some("v2beta2"), true), (Some("v3"), false), (None, true)] {
+            let fake = Fake::default();
+            fake.answer(
+                "/api/v1",
+                200,
+                json!({"groupVersion": "v1", "resources": []}),
+            );
+            if let Some(version) = version {
+                let version = json!({"version": version,
+                                     "groupVersion": format!("helm.toolkit.fluxcd.io/{version}")});
+                fake.answer(
+                    GROUP,
+                    200,
+                    json!({"kind": "APIGroup", "apiVersion": "v1",
+                           "name": "helm.toolkit.fluxcd.io",
+                           "versions": [version], "preferredVersion": version}),
+                );
+            }
+            let running = follow(&fake, &access(), &Arc::default());
+            until(&running.found, |c| c.until.is_some()).await;
+            let found = *running.found.borrow();
+            assert_eq!(found.vouches_for(helm), vouched, "{version:?}");
+            assert!(!found.vouches_for(eso), "the fake lists no groups");
+            let asked = |path: &str| fake.paths().iter().filter(|at| *at == path).count();
+            assert_eq!(asked(GROUP), 1);
+            assert!(fake.paths().len() <= MAX_REQUESTS_PER_ROUND);
+        }
+    }
+
     // covers UP-141
     #[test]
     fn up_141_coverage_is_a_small_fixed_size_value() {

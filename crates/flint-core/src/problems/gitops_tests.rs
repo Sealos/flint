@@ -245,3 +245,147 @@ fn flux_ignores_failures_from_a_previous_generation() {
         assert!(pass(&item, 0).is_empty());
     }
 }
+
+fn argo_at(status: Value) -> Vec<Problem> {
+    pass(&object(GitOpsKind::ArgoApplication, json!({}), status), 0)
+}
+
+#[test]
+fn argo_reports_the_newer_of_a_failed_operation_and_an_active_error() {
+    let failed_at = "2025-12-01T00:00:00Z";
+    let later = "2025-12-31T00:00:00Z";
+    let earlier = "2025-11-01T00:00:00Z";
+    for kind in ["ComparisonError", "SyncError"] {
+        for (finished, condition, shown, since) in [
+            (Some(failed_at), Some(later), "cannot render", Some(later)),
+            (
+                Some(failed_at),
+                Some(earlier),
+                "hook failed",
+                Some(failed_at),
+            ),
+            (
+                Some(failed_at),
+                Some(failed_at),
+                "hook failed",
+                Some(failed_at),
+            ),
+            // An undated condition does not show that it is the newer failure.
+            (Some(failed_at), None, "hook failed", Some(failed_at)),
+            (None, Some(later), "cannot render", Some(later)),
+            (None, None, "hook failed", None),
+        ] {
+            let found = argo_at(json!({
+                "sync": {"status": "Unknown"},
+                "operationState": {"phase": "Failed", "message": "hook failed",
+                                   "finishedAt": finished},
+                "conditions": [{"type": kind, "message": "cannot render",
+                                "lastTransitionTime": condition}]
+            }));
+            let case = format!("{kind} {finished:?} {condition:?}");
+            assert_eq!(found.len(), 1, "{case}");
+            assert!(found[0].description().contains(shown), "{case}");
+            assert_eq!(
+                found[0].since,
+                since.map(|at| at.parse().unwrap()),
+                "{case}"
+            );
+        }
+    }
+}
+
+// Automated sync reports a failed operation again as a later SyncError: still the same failure.
+#[test]
+fn argo_keeps_the_age_of_a_failed_operation_that_a_sync_error_repeats() {
+    let repeated = json!({"type": "SyncError", "lastTransitionTime": "2025-12-02T00:00:00Z",
+                          "message": "Failed last sync attempt to abc: hook failed"});
+    let status = |conditions: Value| {
+        json!({
+            "operationState": {"phase": "Failed", "message": "hook failed",
+                               "finishedAt": "2025-12-01T00:00:00Z"},
+            "conditions": conditions
+        })
+    };
+    let found = argo_at(status(json!([repeated])));
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].since,
+        Some("2025-12-01T00:00:00Z".parse().unwrap())
+    );
+
+    // A comparison that fails after it is a new failure.
+    let found = argo_at(status(json!([
+        {"type": "ComparisonError", "lastTransitionTime": "2025-12-03T00:00:00Z",
+         "message": "cannot render"},
+        repeated
+    ])));
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].since,
+        Some("2025-12-03T00:00:00Z".parse().unwrap())
+    );
+    assert!(found[0].description().contains("cannot render"));
+}
+
+#[test]
+fn argo_drift_shows_an_operation_message_only_when_the_operation_failed() {
+    let drift = |phase: &str, message: &str| {
+        let found = argo_at(json!({
+            "sync": {"status": "OutOfSync", "revision": "target"},
+            "history": [{"revision": "live"}],
+            "operationState": {"phase": phase, "message": message}
+        }));
+        let drift = found
+            .iter()
+            .find(|p| {
+                p.kind() == ProblemKind::GitOps(GitOpsKind::ArgoApplication, GitOpsIssue::OutOfSync)
+            })
+            .unwrap();
+        drift.description()
+    };
+    let synced = drift("Succeeded", "successfully synced (all tasks run)");
+    assert!(synced.contains("desired target · applied live"), "{synced}");
+    assert!(!synced.contains("successfully synced"), "{synced}");
+    assert!(!drift("Running", "waiting for hooks").contains("waiting"));
+    for phase in ["Failed", "Error"] {
+        assert!(drift(phase, "hook failed").contains("hook failed"));
+    }
+}
+
+// v2beta1 and the Kustomization betas have no history: the applied revision is in the status.
+#[test]
+fn flux_reads_the_fields_of_its_older_versions() {
+    for (kind, version) in [
+        (GitOpsKind::FluxHelmRelease, "v2beta1"),
+        (GitOpsKind::FluxHelmRelease, "v2beta2"),
+        (GitOpsKind::FluxKustomization, "v1beta1"),
+        (GitOpsKind::FluxKustomization, "v1beta2"),
+    ] {
+        let input = json!({
+            "apiVersion": format!("{}/{version}", kind.group()), "kind": kind.kind(),
+            "metadata": {"namespace": "ops", "name": "shop"},
+            "spec": {"suspend": false},
+            "status": {"lastAttemptedRevision": "new", "lastAppliedRevision": "old",
+                       "conditions": [{"type": "Ready", "status": "False",
+                                       "reason": "ReconciliationFailed",
+                                       "message": "upgrade failed"}]}
+        });
+        let item = match kind {
+            GitOpsKind::FluxHelmRelease => {
+                serde_json::from_value::<FluxHelmRelease>(input).unwrap().0
+            }
+            _ => {
+                serde_json::from_value::<FluxKustomization>(input)
+                    .unwrap()
+                    .0
+            }
+        };
+        let found = pass(&item, 0);
+        assert_eq!(found.len(), 1);
+        assert!(
+            found[0]
+                .description()
+                .contains("desired new · applied old · upgrade failed")
+        );
+    }
+}
