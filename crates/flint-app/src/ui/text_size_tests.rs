@@ -17,7 +17,7 @@ use gpui_kit::{
 
 use super::clusters::ClustersModel;
 use super::registry::{AppearanceDark, BiggerText, SmallerText};
-use super::text_size::{self, Step, at_base, mono_size, stepped};
+use super::text_size::{self, Step, Steps, at_base, mono_size, stepped};
 use super::theme;
 use super::ui_state::UiState;
 use super::workspace::Workspace;
@@ -35,6 +35,23 @@ fn steps_move_one_pixel_within_the_range() {
     // A size out of range (a hand-edited file) steps from the nearest end.
     assert_eq!(stepped(40, Step::Smaller), 21);
     assert_eq!(stepped(0, Step::Bigger), 12);
+}
+
+// Quick presses add up before their writes come back, and each write that comes back moves the
+// size one way only: no step back to an older size.
+#[test]
+fn quick_steps_add_up_and_their_writes_never_go_back() {
+    let steps = Steps::new(15);
+    assert_eq!(steps.step(Step::Bigger), 16);
+    assert_eq!(steps.step(Step::Bigger), 17);
+    assert_eq!(steps.step(Step::Bigger), 18);
+    assert!(steps.saved(16));
+    assert!(steps.saved(17));
+    assert!(steps.saved(18));
+    assert!(!steps.saved(18), "the same size again changes nothing");
+    // An edit of the file is where the next step starts.
+    assert!(steps.saved(20));
+    assert_eq!(steps.step(Step::Smaller), 19);
 }
 
 #[test]

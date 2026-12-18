@@ -59,11 +59,6 @@ pub fn zoom(window: &Window) -> f32 {
     f32::from(window.rem_size()) / BASE
 }
 
-/// The base size the theme draws at, in pixels.
-pub fn shown(cx: &App) -> u32 {
-    f32::from(Theme::global(cx).font_size).round() as u32
-}
-
 /// Draws every window at `size` (kept within [`TEXT_SIZE_RANGE`]), in both themes, so a later
 /// appearance change keeps it. Does nothing when it already shows, so it is cheap to call on
 /// every settings change.
@@ -89,29 +84,73 @@ pub fn show(size: u32, cx: &mut App) {
     Theme::change(mode, None, cx);
 }
 
-/// Handles Bigger Text, Smaller Text and Actual Size: the step shows at once and is written to
-/// the `text_size` setting. A change of the setting (a step, or an edit of `settings.toml`) is
-/// shown in every window.
+/// Handles Bigger Text, Smaller Text and Actual Size: each step is written to the `text_size`
+/// setting, and a change of the setting (a step, or an edit of `settings.toml`) is shown in every
+/// window. A step shows once it is written, so while `settings.toml` cannot be written nothing
+/// changes on screen that the next start would not keep.
 pub fn install(model: &Entity<ClustersModel>, cx: &mut App) {
-    fn apply(model: &Entity<ClustersModel>, step: Step, cx: &mut App) {
-        // From what is shown, so quick presses add up before the setting comes back.
-        let size = stepped(shown(cx), step);
-        show(size, cx);
-        model.update(cx, |m, _| m.set_text_size(size));
+    let steps = Rc::new(Steps::new(model.read(cx).settings.text_size_px()));
+    for step in [Step::Bigger, Step::Smaller, Step::Actual] {
+        let (model, steps) = (model.clone(), Rc::clone(&steps));
+        let apply = move |cx: &mut App| {
+            let size = steps.step(step);
+            model.update(cx, |m, _| m.set_text_size(size));
+        };
+        match step {
+            Step::Bigger => cx.on_action(move |_: &BiggerText, cx| apply(cx)),
+            Step::Smaller => cx.on_action(move |_: &SmallerText, cx| apply(cx)),
+            Step::Actual => cx.on_action(move |_: &ActualSize, cx| apply(cx)),
+        };
     }
-    let m = model.clone();
-    cx.on_action(move |_: &BiggerText, cx| apply(&m, Step::Bigger, cx));
-    let m = model.clone();
-    cx.on_action(move |_: &SmallerText, cx| apply(&m, Step::Smaller, cx));
-    let m = model.clone();
-    cx.on_action(move |_: &ActualSize, cx| apply(&m, Step::Actual, cx));
-    let saved = Rc::new(Cell::new(model.read(cx).settings.text_size_px()));
-    show(saved.get(), cx);
+    show(steps.saved.get(), cx);
     cx.observe(model, move |model, cx| {
         let size = model.read(cx).settings.text_size_px();
-        if saved.replace(size) != size {
+        if steps.saved(size) {
             show(size, cx);
         }
     })
     .detach();
+}
+
+/// The steps asked for and the size saved, so quick presses add up before their writes come back.
+pub struct Steps {
+    /// The size the last step asked for, or the saved one.
+    target: Cell<u32>,
+    /// Sizes asked for whose writes have not come back yet, oldest first.
+    pending: std::cell::RefCell<std::collections::VecDeque<u32>>,
+    saved: Cell<u32>,
+}
+
+impl Steps {
+    pub fn new(saved: u32) -> Self {
+        Steps {
+            target: Cell::new(saved),
+            pending: Default::default(),
+            saved: Cell::new(saved),
+        }
+    }
+
+    /// The size `step` asks for, from the last one asked for.
+    pub fn step(&self, step: Step) -> u32 {
+        let size = stepped(self.target.get(), step);
+        self.target.set(size);
+        self.pending.borrow_mut().push_back(size);
+        size
+    }
+
+    /// Records the saved size: whether it changed. A size no step asked for (an edit of the
+    /// file) becomes where the next step starts from.
+    pub fn saved(&self, size: u32) -> bool {
+        let mut pending = self.pending.borrow_mut();
+        match pending.iter().position(|&p| p == size) {
+            Some(at) => {
+                pending.drain(..=at);
+            }
+            None => {
+                pending.clear();
+                self.target.set(size);
+            }
+        }
+        self.saved.replace(size) != size
+    }
 }

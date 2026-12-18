@@ -291,6 +291,8 @@ impl Workspace {
         }
         let now = Timestamp::now();
         self.home.since_last_looked = Some(now);
+        // A new strip starts with every cluster folded again.
+        self.home.since_expanded.clear();
         let save = self.ui_state.set_last_looked_at(Some(now));
         self.persist(save, cx);
     }
