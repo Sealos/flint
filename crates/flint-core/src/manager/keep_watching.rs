@@ -673,6 +673,11 @@ impl KeepWatch {
         self.stopped.contains_key(id) || self.feeds.get(id).is_some_and(|kept| kept.feed.is_some())
     }
 
+    /// Whether `id`'s background sign-in failed and waits for the person.
+    pub(super) fn stopped(&self, id: &str) -> bool {
+        self.stopped.contains_key(id)
+    }
+
     /// Whether a kept connection of `id` is up or being made.
     pub(super) fn has_feed(&self, id: &str) -> bool {
         self.feeds.contains_key(id)
@@ -813,8 +818,8 @@ impl ClusterManager {
         self.keep_status(id) == KeepWatching::Watching
     }
 
-    /// Whether `id` needs a feed of its own: its slot has none and can't have one, or it was just
-    /// selected and its warm feed is handed over.
+    /// Whether `id` needs a feed of its own: its slot has none and can't have one, or it was
+    /// selected or opened in a set and its warm feed is handed over.
     fn wants_kept_feed(&self, id: &str) -> bool {
         self.kept_feed_allowed(id)
             && (self.kept_feed_handed_over(id)
@@ -836,18 +841,22 @@ impl ClusterManager {
         self.keep.out_of_time.contains(id)
     }
 
-    /// Whether a kept feed may run for `id` at all, disconnected or not.
+    /// Whether a kept feed may run for `id` at all, disconnected or not. One already up goes on
+    /// when its cluster joins a set; none is started for a member whose slot serves keep watching.
     pub(super) fn kept_feed_allowed(&self, id: &str) -> bool {
-        !self.keep.grants.quitting() && self.keep_watching(id) && !self.member_serves_keep(id)
+        !self.keep.grants.quitting()
+            && self.keep_watching(id)
+            && (self.current_kept_feed(id).is_some() || !self.member_serves_keep(id))
     }
 
-    /// Whether `id` is selected and its kept feed, live on the slot and definition it was started
-    /// for, serves it in place of a feed on the slot. Selecting a watched cluster then lists
-    /// nothing again, and leaving it keeps the same feed running. A connection still being made
+    /// Whether `id` is selected or a member of the open set, and its kept feed, live on the slot
+    /// and definition it was started for, serves it in place of a feed on the slot. Selecting a
+    /// watched cluster or opening a set with it then lists nothing again and never shows it
+    /// connecting, and leaving it keeps the same feed running. A connection still being made
     /// is not handed over, and a changed definition or ended consent drops the feed, so the slot
     /// starts one of its own. The feed has only a read client: writes still go through the slot.
     pub(super) fn kept_feed_handed_over(&self, id: &str) -> bool {
-        self.active.as_deref() == Some(id) && self.live_kept_feed(id).is_some()
+        self.wants_watches(id) && self.live_kept_feed(id).is_some()
     }
 
     /// Whether `id`'s kept feed is up and may run now.
@@ -858,9 +867,13 @@ impl ClusterManager {
     /// `id`'s kept feed, if it is up on the slot and whole definition it was started for and may
     /// run now.
     fn live_kept_feed(&self, id: &str) -> Option<&KeptFeed> {
-        if !self.kept_feed_allowed(id) {
-            return None;
-        }
+        self.current_kept_feed(id)
+            .filter(|_| self.kept_feed_allowed(id))
+    }
+
+    /// `id`'s kept feed, if it is up on the slot and whole definition it was started for, whether
+    /// or not it may still run.
+    fn current_kept_feed(&self, id: &str) -> Option<&KeptFeed> {
         let slot = self.cluster(id);
         let fingerprint = slot.and_then(|slot| slot.fingerprint);
         let generation = slot.map(|slot| slot.generation);
@@ -886,9 +899,10 @@ impl ClusterManager {
     }
 
     /// Whether `id` is a member of the open set with background sign-in consent that is up or
-    /// still connecting. Its slot then connects under that consent and its feed serves keep
-    /// watching, so its plugin runs once. A member waiting for a sign-in makes no connection, and
-    /// leaving the set ends it: the kept feed takes over in both cases.
+    /// still connecting. Its slot then connects under that consent and can serve keep watching, so
+    /// no kept connection is started beside it. A kept feed already up when the set opened goes on
+    /// instead ([`Self::kept_feed_allowed`]). A member waiting for a sign-in makes no connection,
+    /// and leaving the set ends it: the kept feed takes over in both cases.
     fn member_serves_keep(&self, id: &str) -> bool {
         self.member_on_its_server(id)
             && self.member_consent(id).is_some()
@@ -1197,8 +1211,12 @@ impl ClusterManager {
     }
 
     /// `id`'s background sign-in consent, if it holds for the definition shown now. A pause does
-    /// not end it: a paused connection runs nothing anyway.
+    /// not end it: a paused connection runs nothing anyway. Once its background sign-in failed it
+    /// covers nothing until the person acts, so no path to a member's connection runs it again.
     pub(super) fn member_consent(&self, id: &str) -> Option<Arc<PluginConsent>> {
+        if self.keep.stopped.contains_key(id) {
+            return None;
+        }
         let consent = self.keep.consents.get(id).filter(|c| !c.is_void())?;
         // Past the cap nothing runs in the background, a member's connection included.
         if !self.admitted(id) {
@@ -1481,6 +1499,7 @@ impl ClusterManager {
             {
                 let out_of_time = kept.access.ran_out_of_time();
                 self.stop_kept(id, out_of_time);
+                self.hold_pending_member(id);
             }
             // A kubeconfig change ended its plugin, which says nothing of the sign-in. The next
             // sync starts it again once the files are read, only if its consent still holds for
@@ -1562,8 +1581,10 @@ impl ClusterManager {
 
     /// The credential of attempt `attempt` failed or was refused. A feed handed over to the
     /// selected cluster only ends: the slot's foreground connection, which works on its own,
-    /// starts a feed in its place, so alerts go on and keep watching stays on. Leaving the
-    /// cluster starts a kept feed again, and a failure then waits for a sign-in as usual.
+    /// starts a feed in its place, so alerts go on and keep watching stays on. The same for a set
+    /// member whose slot can be read; with no such connection, the member waits for a sign-in too
+    /// ([`Self::hold_pending_member`]). Leaving the cluster starts a kept feed again, and a failure
+    /// then waits for a sign-in as usual.
     pub(super) fn kept_failed(&mut self, id: &str, attempt: u64) {
         if self
             .keep
@@ -1573,7 +1594,8 @@ impl ClusterManager {
         {
             return;
         }
-        if self.kept_feed_handed_over(id) {
+        let slot_takes_over = self.active.as_deref() == Some(id) || self.can_read_slot(id);
+        if slot_takes_over && self.kept_feed_handed_over(id) {
             self.keep.feeds.remove(id);
         } else {
             let out_of_time = self
@@ -1582,6 +1604,7 @@ impl ClusterManager {
                 .get(id)
                 .is_some_and(|kept| kept.access.ran_out_of_time());
             self.stop_kept(id, out_of_time);
+            self.hold_pending_member(id);
         }
     }
 

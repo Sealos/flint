@@ -3,11 +3,14 @@
 //! and clients that contact nothing until used.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::super::ClusterManager;
 use super::KeptConnectError;
-use super::tests::{allow, land, land_kept, select_and_land, set_manager, sync, token_plugin};
+use super::tests::{
+    allow, land, land_dev, land_kept, open_set, select_and_land, set_manager, sync, token_plugin,
+    watched_other,
+};
 use crate::cluster;
 use crate::cluster_status::{FeedSource, Presence};
 use crate::handle::ConnectionState;
@@ -499,4 +502,119 @@ async fn a_connected_cluster_paused_keeps_its_values_stopped() {
     // Still so on the next publish: a pause is no handover that would end.
     presence(&mut manager, "other");
     assert!(manager.telemetry.get("other").is_some_and(|t| t.stopped));
+}
+
+// Opening a set with a watched cluster that signs in with a command, and leaving it, never shows
+// it connecting: its kept feed, already up, goes on reading it, the same one throughout. The
+// member's own slot still connects, under the consent, for what only it may do.
+#[tokio::test]
+async fn a_watched_plugin_cluster_stays_watching_through_a_set() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    allow(&mut manager).await;
+    sync(&mut manager);
+    let kept = land_kept(&mut manager, "dev").await;
+    assert_eq!(presence(&mut manager, "dev"), KEPT);
+
+    for opened in 1..=2 {
+        open_set(&mut manager);
+        // Past the stagger after the attempts before it.
+        manager.pump_members(Instant::now() + Duration::from_secs(60 * opened));
+        assert_eq!(presence(&mut manager, "dev"), KEPT, "the slot connects");
+        let slot = manager.cluster("dev").unwrap();
+        assert!(matches!(slot.state, ConnectionState::Connecting));
+        assert!(slot.access.unattended(), "under the consent");
+
+        land_dev(&mut manager).await;
+        assert_eq!(presence(&mut manager, "dev"), KEPT, "the slot is up");
+        let slot = manager.cluster("dev").unwrap();
+        assert!(slot.telemetry.is_none(), "no second feed");
+        assert!(
+            slot.write_credential.is_some(),
+            "writes go through the slot"
+        );
+        assert_eq!(manager.keep.feeds["dev"].attempt, kept, "the same feed");
+
+        manager.set_running_set(Vec::new());
+        assert_eq!(presence(&mut manager, "dev"), KEPT, "left the set");
+        let slot = manager.cluster("dev").unwrap();
+        assert!(slot.client.is_none(), "the member's connection ended");
+        assert_eq!(manager.keep.feeds["dev"].attempt, kept, "no new connection");
+    }
+}
+
+// The same for a watched cluster whose credential runs nothing: the feed that reads it is not
+// replaced by one that has read nothing yet, so its values are never shown as carried.
+#[tokio::test]
+async fn a_watched_cluster_keeps_its_feed_through_a_set() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    let kept = watched_other(&mut manager).await;
+    manager.telemetry.mark_read_for_tests("other");
+
+    open_set(&mut manager);
+    assert_eq!(presence(&mut manager, "other"), KEPT);
+    manager.pump_members(Instant::now() + Duration::from_secs(60));
+    land(&mut manager, "other").await;
+    assert_eq!(presence(&mut manager, "other"), KEPT);
+    assert!(!manager.telemetry.get("other").unwrap().carried);
+    assert_eq!(manager.keep.feeds["other"].attempt, kept);
+
+    manager.set_running_set(Vec::new());
+    assert_eq!(presence(&mut manager, "other"), KEPT);
+    assert!(!manager.telemetry.get("other").unwrap().carried);
+    assert_eq!(manager.keep.feeds["other"].attempt, kept);
+}
+
+// A member's kept feed that no longer stands for its slot is dropped, and the cluster is not
+// called watching until something reads it again.
+#[tokio::test]
+async fn a_members_replaced_kept_feed_is_not_called_watching() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    allow(&mut manager).await;
+    sync(&mut manager);
+    land_kept(&mut manager, "dev").await;
+    open_set(&mut manager);
+
+    manager.cluster_mut("dev").unwrap().generation += 1;
+
+    let shown = presence(&mut manager, "dev");
+    assert!(matches!(shown, Presence::Connecting { .. }), "{shown:?}");
+    assert!(!manager.keep.has_feed("dev"), "its slot serves it");
+}
+
+// A member's kept feed whose credential fails hands over to the member's slot if that can be
+// read. With no such connection both wait for a sign-in; that the member's pending attempt is
+// cancelled is `a_failed_kept_feed_cancels_its_members_pending_attempt`.
+#[tokio::test]
+async fn a_members_failed_kept_feed_falls_back_to_its_slot_or_waits() {
+    for connected in [true, false] {
+        let plugin = token_plugin();
+        let config = tempfile::tempdir().unwrap();
+        let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+        allow(&mut manager).await;
+        sync(&mut manager);
+        let kept = land_kept(&mut manager, "dev").await;
+        open_set(&mut manager);
+        if connected {
+            land_dev(&mut manager).await;
+        }
+        sync(&mut manager);
+        assert!(manager.keep.has_feed("dev"));
+
+        manager.kept_failed("dev", kept);
+        let shown = presence(&mut manager, "dev");
+
+        assert!(!manager.keep.has_feed("dev"), "no second run");
+        if connected {
+            assert_eq!(shown, SLOT);
+            assert_eq!(manager.keep_status("dev"), KeepWatching::Watching);
+        } else {
+            assert!(matches!(shown, Presence::NeedsSignIn { .. }), "{shown:?}");
+        }
+    }
 }

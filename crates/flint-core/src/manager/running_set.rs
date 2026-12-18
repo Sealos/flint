@@ -717,6 +717,32 @@ impl ClusterManager {
         self.reconcile(id);
     }
 
+    /// `id`'s background sign-in failed outside its member's own connection, and that connection
+    /// is not up to take over: the member waits for a sign-in as well. Its attempt, queued or in
+    /// flight, is cancelled, and a result still on its way is ignored, so nothing runs the
+    /// command again until the person acts. An attempt the person asked for goes on, and so does
+    /// one whose credential runs no command.
+    pub(super) fn hold_pending_member(&mut self, id: &str) {
+        let asked_for = self.active.as_deref() == Some(id)
+            || self.signing_in.contains_key(id)
+            || self.cluster(id).is_some_and(|slot| {
+                slot.access.signed_in_once_access()
+                    && matches!(
+                        slot.state,
+                        ConnectionState::Connecting | ConnectionState::Connected(_)
+                    )
+            });
+        if asked_for || !self.members.contains_key(id) || !self.runs_a_command(id) {
+            return;
+        }
+        self.schedule.dequeue(&id.to_owned());
+        if let Some(slot) = self.cluster(id) {
+            slot.access.revoke();
+        }
+        let reason = consent_ended();
+        self.apply_member(id, MemberEvent::SignInStopped { reason }, Instant::now());
+    }
+
     /// `id` just moved to the background. A credential that runs a program may not go on: a
     /// connection that is up ends as signed out. One still being made, or held by a member not
     /// yet live, is replaced by a queued attempt that the policy refuses. With no connection and

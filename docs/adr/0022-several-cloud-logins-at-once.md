@@ -186,6 +186,11 @@ So Flint never runs a prompting run together with any other run that could open 
 So feed and slot do not run side by side for long: the set replaces the feed with the slot, and the slot signs in
 again although the feed holds a token for the same definition that is still fresh.
 
+**Since then:** a feed already up when the set opens is no longer dropped. It goes on reading the cluster beside the
+member's slot, as it does beside a selected cluster's, so the cluster never shows as connecting again. The slot still
+signs in once when the set opens; closing the set signs nothing in. While the set is open each of the two connections
+refreshes its own token, under the same consent and queue. A feed not up yet is still dropped.
+
 **Design: hand the token over, never the client.**
 
 - **Where it lives.** The manager keeps at most one held token per cluster: the token, its expiry, and a seal of
