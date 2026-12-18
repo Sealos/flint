@@ -45,13 +45,18 @@ writable from the start.
 - **Get alerts.** A new problem on a watched cluster posts a desktop notification that names the cluster; clicking it
   opens that cluster. Notifications are on once a cluster is kept watching, unless you turned them off. On macOS they
   need `Flint.app`; on Linux they go through `notify-send`, and clicking one does not reopen the window. **Set Cluster Alerts…** overrides that for one cluster. The header's Alerts inbox keeps recent
-  incidents, even with notifications off, with one entry per cluster saying what is new on it. Each alert inside
+  incidents across restarts, even with notifications off, with one entry per cluster saying what is new on it. Each alert inside
   has **Open**, **Acknowledge** and **Snooze**, and **Acknowledge all** clears the inbox at once. **Investigate with agent** on an
   alert copies a prompt describing it, for the AI agent of your choice.
 - **Open clusters together.** Choose two to five clusters in the sidebar and **Open Together** for one combined list
   with a Cluster column (or one section per cluster), problems first when you sort by status.
 - **Save a cluster set.** Name the choice, reopen it later, and open its dashboard: a card per cluster with problem
   counts and usage, the unhealthiest first. A member whose context now points at another server is left out.
+- **Compare across clusters.** **Compare Across Clusters** in an object's row menu (or the command palette) opens a
+  dock tab with one column per connected cluster, named exactly, showing the fields that differ. Toggles show matching
+  fields and the fields each cluster assigns for itself, and Refresh reads them again. It is strictly read-only and
+  reads through connections that already exist. A cluster set's dashboard and merged lists also compare members at a
+  glance.
 - **Act across a set.** **Rollout Restart Across Set…**, **Scale Across Set…**, **Apply YAML Across Set…** and
   **Delete Across Set…** dry-run every member, show one confirmation listing each member's change, then write one
   member at a time and stop at the first failure. Restart, scale and Apply YAML wait for each member's rollout before
@@ -73,6 +78,16 @@ and overviews show sparklines over 1 to 24 hours of history kept in memory.
 
 **Logs and shells.** A bottom dock with pod and workload logs (follow, search, regex, timestamps, previous logs, a
 time range, Matching Lines Only and Errors Only filters, save to a file) and interactive shells into containers.
+
+**Recordings.** Choose **Record** on a workload or pod from its row menu, its detail pane or the command palette
+(**Record Selected Object**) to keep every pod's logs, the workload's events and its pods' CPU and memory on this
+computer, read-only. Open **Recordings** (under Home in the sidebar, or **Show Recordings** in the palette) to list
+them and replay one as a timeline of events, CPU and memory tracks and logs: clicking an event such as `OOMKilled`
+jumps the logs to that moment, with **Zoom In**, **Zoom Out**, **Earlier** and **Later** to move through the
+recording. Replay works offline, and you can stop, star or delete recordings. Per-cluster **Record trouble**
+(Settings > Cluster overrides, off by default, only while the cluster is kept watching) starts a recording on its own
+when a workload hits `CrashLoopBackOff`, `OOMKilled` or a failed Job (at most 10 pods, 4 such recordings at once) and
+stops it once it has been healthy for 30 minutes, with one notification when it starts.
 
 **Change things, carefully.** On an unlocked cluster: YAML editing with a server dry-run and diff, Secret editing
 (masked values are never written back), delete, scale, rollout restart, cordon and drain, **Undo Rollout…** on a
@@ -96,7 +111,7 @@ What each release added is in the [changelog](CHANGELOG.md); every user path, wi
 
 **Coming next:**
 
-- **1.0, first public release:** a signed and notarized app with a Homebrew cask, and a check on real cloud clusters.
+- **1.0, first public release:** a signed and notarized app, and a check on real cloud clusters.
 - **Later:** curated views for core kinds.
 
 ## Install from a release
@@ -310,7 +325,7 @@ cluster until you select one.
 Settings live in `~/Library/Application Support/Flint/settings.toml` (or in `$FLINT_CONFIG_DIR` if set). Flint >
 Settings… (Cmd-, on macOS, Ctrl-, on Linux) opens a window over the main one with sections for the appearance, desktop
 notifications, the default watch mode, the warning thresholds and metrics history length, per-cluster overrides of
-thresholds, alerts and watch mode (Cluster overrides), the three log buffer limits, the extra kubeconfig files, the
+thresholds, alerts, watch mode and Record trouble (Cluster overrides), the three log buffer limits, the extra kubeconfig files, the
 `path` override, `protect_local_clusters` and the proxy (Network: the URL and `no_proxy`). Its edits
 wait for Save, which writes only what you changed, all in one save; a value out of range or a path that cannot be used
 blocks Save until it is fixed. Turning `protect_local_clusters` off asks for confirmation at Save; turning it on does

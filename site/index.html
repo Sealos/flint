@@ -201,6 +201,41 @@
       </figure>
     </section>
 
+    <section id="recordings-and-compare" class="wrap section">
+      <h2>Replay and compare</h2>
+      <div class="grid grid-2">
+        <article id="recordings" class="card">
+          <h3>Recordings</h3>
+          <p>Choose <b>Record</b> on a workload or pod from its row menu, its detail pane or the command palette
+            (<b>Record Selected Object</b>) to keep every pod's logs, the workload's events and its pods' CPU and
+            memory on this computer, read-only.</p>
+          <ul class="ticks">
+            <li><b>Timeline replay.</b> Open <b>Recordings</b> under Home (or <b>Show Recordings</b> in the palette)
+              to view events, CPU and memory tracks and logs together. Click an event such as
+              <code>OOMKilled</code> to jump the logs to that moment, and use <b>Zoom In</b>, <b>Zoom Out</b>,
+              <b>Earlier</b> and <b>Later</b> to move through the timeline.</li>
+            <li><b>Record trouble automatically.</b> Per-cluster <b>Record trouble</b> (Settings › Cluster overrides,
+              off by default, only while the cluster is kept watching) records a workload on
+              <code>CrashLoopBackOff</code>, <code>OOMKilled</code> or a failed Job (at most 10 pods, 4 such
+              recordings at once) until it has been healthy for 30 minutes, with one notification when it starts.</li>
+            <li><b>Works offline.</b> Replay reads from your computer, and you can stop, star or delete recordings.</li>
+          </ul>
+        </article>
+        <article id="compare" class="card">
+          <h3>Compare across clusters</h3>
+          <p>Choose <b>Compare Across Clusters</b> in an object's row menu or the command palette to open a dock tab
+            with one column per connected cluster, named exactly, showing the fields that differ.</p>
+          <ul class="ticks">
+            <li><b>Only what matters.</b> Start with the differences, with toggles to show matching fields and the
+              fields each cluster assigns for itself, plus Refresh.</li>
+            <li><b>Strictly read-only.</b> Reads through connections that already exist and never opens a new one.</li>
+            <li><b>At a glance in sets.</b> A cluster set's dashboard and merged lists also compare member clusters
+              side by side.</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
     <section class="wrap section">
       <h2>Also in the box</h2>
       <div class="grid">
@@ -210,9 +245,9 @@
             picker. Tabs keep running while you browse.</p>
         </article>
         <article class="card">
-          <h3>Recordings</h3>
-          <p>Record a workload's events, usage and logs to your disk and replay them as a timeline. A cluster can
-            start one by itself when a workload gets into trouble.</p>
+          <h3>Operators and GitOps</h3>
+          <p>Problem detection for HPA, KEDA, Karpenter and External Secrets, with Argo CD and Flux markers on
+            managed rows.</p>
         </article>
         <article class="card">
           <h3>Careful changes</h3>
