@@ -35,8 +35,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use flint_core::alerts::{
-    AlertConfig, AlertEngine, AlertEvent, AlertSubject, ClusterLimitReached, ClusterSnapshot,
-    CoverageLoss,
+    AlertConfig, AlertEngine, AlertEvent, AlertKey, AlertSubject, ClusterLimitReached,
+    ClusterSnapshot, CoverageLoss,
 };
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ActivationRefused, ClusterSummary, ConnectionState, ReadPin};
@@ -83,7 +83,7 @@ const PASS_EVERY: Duration = Duration::from_secs(15);
 
 /// The snooze lengths the Alerts menu offers, in hours. A request for any other length is
 /// rounded to the nearest one that is not shorter, and one past the longest takes the longest.
-const SNOOZE_HOURS: [u32; 3] = [1, 4, 24];
+pub(in crate::ui) const SNOOZE_HOURS: [u32; 3] = [1, 4, 24];
 
 fn snooze_for(hours: u32) -> SignedDuration {
     let hours = SNOOZE_HOURS
@@ -1322,6 +1322,28 @@ impl AlertTracker {
     pub fn recent(&self) -> impl Iterator<Item = &RecentAlert> {
         self.recent.iter().rev()
     }
+
+    /// The newest unacknowledged inbox entry raised for `key` on `cluster` at `server`: what a
+    /// problem row's Snooze acts on. Its tag, and whether it is snoozed now.
+    pub fn problem_alert(
+        &self,
+        cluster: &str,
+        server: &str,
+        key: &AlertKey,
+    ) -> Option<(String, bool)> {
+        self.recent()
+            .find(|recent| {
+                !recent.acknowledged
+                    && recent.belongs(cluster, Some(server))
+                    && matches!(&recent.event, AlertEvent::Raised(alert) if alert.key == *key)
+            })
+            .map(|recent| {
+                (
+                    recent.notification.tag.clone(),
+                    recent.snoozed_until.is_some(),
+                )
+            })
+    }
 }
 
 /// What the automation channel reports.
@@ -1545,6 +1567,21 @@ enum AfterActivation {
 
 /// The app's [`AlertCenter`].
 pub struct Alerts(pub Entity<AlertCenter>);
+
+/// [`AlertTracker::problem_alert`] in the app's inbox, if alerts are installed.
+pub(in crate::ui) fn problem_alert(
+    cx: &App,
+    cluster: &str,
+    server: &str,
+    key: &AlertKey,
+) -> Option<(String, bool)> {
+    let center = cx.try_global::<Alerts>()?;
+    center
+        .0
+        .read(cx)
+        .tracker
+        .problem_alert(cluster, server, key)
+}
 
 impl Global for Alerts {}
 

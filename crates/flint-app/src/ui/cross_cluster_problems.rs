@@ -4,23 +4,26 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use flint_core::alerts::{Alert, AlertKey};
 use flint_core::display::ClusterNames;
 use flint_core::problem_list::{self, ClusterInput, MAX_PROBLEM_ROWS};
 use flint_core::problems::{
     ProblemKind, ProblemReason, ProblemSeverity, ProblemSubject, WorkloadKind,
 };
+use flint_core::{LogSubject, LogTarget, PodSet, WorkloadTarget};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{IconName, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::{SignedDuration, Timestamp};
 
 use super::super::focus::AfterMove;
 use super::super::registry::{
-    self, OpenCrossClusterProblem, OpenObject, RecordObject, RecordProblemRow, ToggleHomeProblems,
+    self, OpenCrossClusterProblem, OpenObject, RecordObject, RecordProblemRow, ShowProblemRowMenu,
+    ShowRowMenu, ToggleHomeProblems,
 };
 use super::FeedId;
 use super::cleaned;
@@ -184,6 +187,16 @@ struct Row {
     /// The row's focus and where it scrolls to, so the keyboard can bring it into view. Set by
     /// [`CrossClusterProblems::with_focus`].
     handle: Option<FocusHandle>,
+    /// Where the row was last drawn, so its menu opens beside it from the keyboard. Kept with
+    /// `handle`.
+    bounds: RowBounds,
+    /// The connection its card was read on, when that is known in full.
+    read: Option<RowRead>,
+    /// What its Logs open, or why it has none.
+    logs: Result<LogSubject, &'static str>,
+    /// The alert its problem raises: Investigate's prompt is about it, and Snooze finds it in
+    /// the inbox.
+    alert: Alert,
     severity: ProblemSeverity,
     summary: &'static str,
     /// The summary with its limit or condition message, cleaned for display.
@@ -224,9 +237,145 @@ pub(in crate::ui) fn problem_target(
     }
 }
 
+/// The connection a row's card was read on: its server, confirmed definition and whole-definition
+/// fingerprint. What a row's Logs and Investigate are bound to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct RowRead {
+    pub server: String,
+    pub definition: u64,
+    pub fingerprint: u64,
+}
+
+impl RowRead {
+    /// `None` for a card read before its connection was known in full.
+    fn of(card: &ClusterCard) -> Option<Self> {
+        (!card.server.is_empty() && card.definition != 0 && card.fingerprint != 0).then(|| Self {
+            server: card.server.clone(),
+            definition: card.definition,
+            fingerprint: card.fingerprint,
+        })
+    }
+}
+
+/// Where a row was last drawn. Always equal to another, so a list compares by what it shows.
+/// Shared, as a list is built off the main thread.
+#[derive(Clone, Debug, Default)]
+struct RowBounds(Arc<Mutex<Option<Bounds<Pixels>>>>);
+
+impl RowBounds {
+    fn get(&self) -> Option<Bounds<Pixels>> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set(&self, bounds: Bounds<Pixels>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(bounds);
+    }
+}
+
+impl PartialEq for RowBounds {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// What a problem row's menu needs of it, taken when the menu opens.
+#[derive(Clone, Debug)]
+pub(in crate::ui) struct ProblemRowTarget {
+    /// The row's element id, which its menu's actions name it by.
+    pub id: String,
+    /// The kubeconfig context.
+    pub cluster: String,
+    /// The cluster as the row shows it.
+    pub shown: String,
+    /// The object as the row shows it.
+    pub object: String,
+    pub open: OpenCrossClusterProblem,
+    pub record: Option<RecordObject>,
+    pub read: Option<RowRead>,
+    pub logs: Result<LogSubject, &'static str>,
+    pub alert: Alert,
+    /// Where the row was last drawn.
+    pub bounds: Option<Bounds<Pixels>>,
+}
+
+impl ProblemRowTarget {
+    /// Whether its Logs read one pod, which has a previous instance to read.
+    pub fn has_previous(&self) -> bool {
+        matches!(self.logs, Ok(LogSubject::Pod(_)))
+    }
+}
+
+/// The logs kind of the controller a row groups under, when its pods can be read together.
+fn log_owner_kind(group: &str, kind: &str) -> Option<flint_core::WorkloadKind> {
+    use flint_core::WorkloadKind as Logs;
+    Some(match (group, kind) {
+        ("apps", "Deployment") => Logs::Deployment,
+        ("apps", "StatefulSet") => Logs::StatefulSet,
+        ("apps", "DaemonSet") => Logs::DaemonSet,
+        ("apps", "ReplicaSet") => Logs::ReplicaSet,
+        ("batch", "Job") => Logs::Job,
+        _ => return None,
+    })
+}
+
+/// What a row's Logs read: the controller a group of problems is under, else the workload, Job,
+/// pod or container the row is about. By name, as every log tab reads.
+fn logs_of(row: &problem_list::ProblemRow) -> Result<LogSubject, &'static str> {
+    use flint_core::WorkloadKind as Logs;
+    let workload = |namespace: &str, kind, name: &str| {
+        LogSubject::Workload(WorkloadTarget {
+            namespace: namespace.to_owned(),
+            pods: PodSet::Workload {
+                kind,
+                name: name.to_owned(),
+            },
+            container: None,
+        })
+    };
+    let (_, _, namespace, _) = subject_parts(&row.subject);
+    if namespace.is_empty() {
+        return Err("only pods and workloads have logs");
+    }
+    if let Some(owner) = row.owner.as_ref().filter(|_| row.count > 1) {
+        return log_owner_kind(&owner.group, &owner.kind)
+            .map(|kind| workload(namespace, kind, &owner.name))
+            .ok_or("only pods and workloads have logs");
+    }
+    match &row.subject {
+        ProblemSubject::Container { pod, container, .. } => Ok(LogSubject::Pod(LogTarget {
+            namespace: namespace.to_owned(),
+            pod: pod.clone(),
+            container: Some(container.clone()),
+        })),
+        ProblemSubject::Pod { name, .. } => Ok(LogSubject::Pod(LogTarget {
+            namespace: namespace.to_owned(),
+            pod: name.clone(),
+            container: None,
+        })),
+        ProblemSubject::Workload { kind, name, .. } => Ok(workload(
+            namespace,
+            match kind {
+                WorkloadKind::Deployment => Logs::Deployment,
+                WorkloadKind::StatefulSet => Logs::StatefulSet,
+                WorkloadKind::DaemonSet => Logs::DaemonSet,
+            },
+            name,
+        )),
+        ProblemSubject::Job { name, .. } => Ok(workload(namespace, Logs::Job, name)),
+        _ => Err("only pods and workloads have logs"),
+    }
+}
+
 impl Row {
     fn new(row: problem_list::ProblemRow, card: &ClusterCard) -> Self {
         let workload = ProblemWorkload::of(&row);
+        let logs = logs_of(&row);
+        let alert = Alert {
+            cluster: Arc::from(row.cluster.as_str()),
+            key: AlertKey::of(row.kind, &row.subject, row.owner.as_ref()),
+            affected: u32::try_from(row.count).unwrap_or(u32::MAX),
+            summary: row.summary,
+        };
         let record = record_of(
             &row,
             workload.as_ref().map(|(w, uid)| (w, uid.as_deref())),
@@ -248,6 +397,10 @@ impl Row {
                 _ => None,
             },
             handle: None,
+            bounds: RowBounds::default(),
+            read: RowRead::of(card),
+            logs,
+            alert,
             feed: card.feed.clone(),
             severity: row.severity,
             summary: row.summary,
@@ -508,14 +661,15 @@ impl CrossClusterProblems {
         let old: HashMap<_, _> = previous
             .rows
             .iter()
-            .filter_map(|row| Some((row.id(), row.handle.clone()?)))
+            .filter_map(|row| Some((row.id(), (row.handle.clone()?, row.bounds.clone()))))
             .collect();
         for row in &mut self.rows {
-            row.handle = Some(
-                old.get(&row.id())
-                    .cloned()
-                    .unwrap_or_else(|| cx.focus_handle()),
-            );
+            let (handle, bounds) = old
+                .get(&row.id())
+                .cloned()
+                .unwrap_or_else(|| (cx.focus_handle(), RowBounds::default()));
+            row.handle = Some(handle);
+            row.bounds = bounds;
         }
         self
     }
@@ -548,6 +702,28 @@ impl CrossClusterProblems {
     #[cfg(test)]
     fn row_id(&self, index: usize) -> String {
         self.rows[index].id()
+    }
+
+    /// The element ids of the rows drawn.
+    pub fn row_ids(&self) -> Vec<String> {
+        self.shown().iter().map(Row::id).collect()
+    }
+
+    /// What the menu of the row drawn as `id` needs, if it is drawn.
+    pub fn row_target(&self, id: &str) -> Option<ProblemRowTarget> {
+        let row = self.shown().iter().find(|row| row.id() == id)?;
+        Some(ProblemRowTarget {
+            id: id.to_owned(),
+            cluster: row.open.cluster.clone()?,
+            shown: row.cluster.clone(),
+            object: row.object.clone(),
+            open: row.open_action(),
+            record: row.record.clone(),
+            read: row.read.clone(),
+            logs: row.logs.clone(),
+            alert: row.alert.clone(),
+            bounds: row.bounds.get(),
+        })
     }
 
     pub fn contains(&self, action: &OpenCrossClusterProblem) -> bool {
@@ -751,6 +927,14 @@ impl Row {
 }
 
 impl Row {
+    /// What a click on the row opens.
+    fn open_action(&self) -> OpenCrossClusterProblem {
+        OpenCrossClusterProblem {
+            object: self.open.clone(),
+            feed: self.feed.clone(),
+        }
+    }
+
     fn render(&self, focus: &FocusHandle, theme: &Theme, anchor: ScrollAnchor) -> impl IntoElement {
         let details = self.details();
         let color = crate::ui::theme::severity_color(Some(self.severity), theme);
@@ -766,10 +950,9 @@ impl Row {
             ))
             .tooltip(details.clone())
             .ghost()
-            .w_full()
+            .max_w_full()
             .child(
                 v_flex()
-                    .w_full()
                     .min_w_0()
                     .text_xs()
                     .child(
@@ -786,13 +969,18 @@ impl Row {
                     )
                     .child(div().truncate().text_color(color).child(details)),
             )
-            .on_click(registry::on_click_in(
-                focus.clone(),
-                OpenCrossClusterProblem {
-                    object: self.open.clone(),
-                    feed: self.feed.clone(),
-                },
-            ));
+            .on_click(registry::on_click_in(focus.clone(), self.open_action()));
+        let show_menu = ShowProblemRowMenu { row: id.clone() };
+        let menu = Button::new(format!("{id}-menu"))
+            .accessibility_label(format!("Actions for {} on {}", self.object, self.cluster))
+            .xsmall()
+            .ghost()
+            .icon(IconName::Ellipsis)
+            // Down and Up move between the rows, not onto their buttons; the row-menu key
+            // opens this from the row.
+            .tab_stop(false)
+            .tooltip("Logs, Record, Investigate and Snooze (Shift-F10)")
+            .on_click(registry::on_click_in(focus.clone(), show_menu.clone()));
         let record_action = self.record.clone();
         let record = self.record.clone().map(|record| {
             Button::new(format!("{id}-record"))
@@ -805,24 +993,40 @@ impl Row {
                 .tooltip("Keep its logs, events and usage on this computer while Flint runs (R)")
                 .on_click(registry::on_click_in(focus.clone(), record))
         });
+        let target = focus.clone();
+        let bounds = self.bounds.clone();
         h_flex()
             .id(format!("{id}-row"))
+            .key_context(registry::PROBLEM_ROW)
+            .on_action(move |_: &ShowRowMenu, window, cx| {
+                if let Err(e) = registry::dispatch_in(&target, &show_menu, window, cx) {
+                    registry::report_refusal(&e, cx);
+                }
+            })
             .when_some(record_action, |el, record| {
                 let target = focus.clone();
-                el.key_context(registry::PROBLEM_ROW).on_action(
-                    move |_: &RecordProblemRow, window, cx| {
-                        if let Err(e) = registry::dispatch_in(&target, &record, window, cx) {
-                            registry::report_refusal(&e, cx);
-                        }
-                    },
-                )
+                el.on_action(move |_: &RecordProblemRow, window, cx| {
+                    if let Err(e) = registry::dispatch_in(&target, &record, window, cx) {
+                        registry::report_refusal(&e, cx);
+                    }
+                })
             })
+            .relative()
             .w_full()
             .min_w_0()
             .gap_1()
             .anchor_scroll(Some(anchor))
-            .child(div().flex_1().min_w_0().child(button))
+            // Where the row is drawn, for its menu to open beside it from the keyboard.
+            .child(
+                canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            // Its actions sit right after its text, not at the far edge.
+            .child(div().flex_initial().min_w_0().child(button))
+            .child(menu)
             .children(record)
+            .child(div().flex_1())
     }
 }
 

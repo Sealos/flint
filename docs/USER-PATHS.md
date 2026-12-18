@@ -1020,6 +1020,11 @@ Deferred until cluster sets are scheduled (#199).
   that could be checked." and names the clusters without data or read in part.
 - I can press Up and Down to reach problem rows and Enter to open the object in its cluster. A group opens its
   owner. A problem disappears when it clears.
+- Each row has a menu, from its button beside the row's text or Shift-F10 (the Menu key) on the focused row: Open,
+  Logs, Previous Logs (a pod's), Record, Investigate with agent (copies a prompt) and Snooze. Logs open in the dock
+  on the row's cluster without selecting it, through the connection that cluster already has, and only while it is
+  on the definition the row was read on. A cluster with no connection offers Open the cluster instead, and nothing
+  signs in. Snooze acts on the inbox entry the problem raised. Closing the menu gives focus back to the row.
 - Tests: ui and e2e (`app/cluster_sets.rs`).
 
 ### UP-129 See my External Secrets at a glance

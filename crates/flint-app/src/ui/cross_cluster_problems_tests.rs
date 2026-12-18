@@ -78,6 +78,7 @@ struct TestDashboard {
     focus: FocusHandle,
     opened: Vec<OpenObject>,
     recorded: Vec<registry::RecordObject>,
+    menus: Vec<String>,
 }
 
 impl Render for TestDashboard {
@@ -90,6 +91,11 @@ impl Render for TestDashboard {
             .on_action(cx.listener(|this, action: &registry::RecordObject, _, _| {
                 this.recorded.push(action.clone());
             }))
+            .on_action(
+                cx.listener(|this, action: &registry::ShowProblemRowMenu, _, _| {
+                    this.menus.push(action.row.clone());
+                }),
+            )
             .child(self.problems.render(&self.focus, cx.theme()))
     }
 }
@@ -110,6 +116,7 @@ fn open(
                     focus,
                     opened: Vec::new(),
                     recorded: Vec::new(),
+                    menus: Vec::new(),
                 }
             })
         })
@@ -866,5 +873,92 @@ fn a_focused_problem_row_can_be_recorded_from_the_keyboard(cx: &mut TestAppConte
         view.read_with(cx, |v, _| v.recorded.len()),
         1,
         "R on a non-recordable row dispatches nothing"
+    );
+}
+
+// #1332: a row's Logs read the controller a group is under, else the container it is about; only
+// a pod has a previous instance. Its alert is the one its problems raise.
+#[test]
+fn a_rows_logs_and_alert_follow_what_it_is_about() {
+    use flint_core::alerts::{AlertKey, AlertSubject};
+    use flint_core::{LogSubject, LogTarget, PodSet, WorkloadTarget};
+
+    let problems = example();
+    let target = |index: usize| {
+        problems
+            .row_target(&problems.row_id(index))
+            .expect("a drawn row")
+    };
+    let (group, solo) = match target(0).cluster.as_str() {
+        "east" => (target(0), target(1)),
+        _ => (target(1), target(0)),
+    };
+    assert_eq!(
+        group.logs,
+        Ok(LogSubject::Workload(WorkloadTarget {
+            namespace: "demo".into(),
+            pods: PodSet::Workload {
+                kind: flint_core::WorkloadKind::Deployment,
+                name: "web".into(),
+            },
+            container: None,
+        }))
+    );
+    assert!(!group.has_previous());
+    assert_eq!(
+        group.alert.key,
+        AlertKey {
+            kind: ProblemKind::CrashLoop,
+            subject: AlertSubject::Workload {
+                namespace: "demo".into(),
+                owner: ProblemOwner::workload(WorkloadKind::Deployment, "web"),
+            },
+        }
+    );
+    assert_eq!(group.alert.affected, 2);
+    assert_eq!(
+        solo.logs,
+        Ok(LogSubject::Pod(LogTarget {
+            namespace: "demo".into(),
+            pod: "solo".into(),
+            container: Some("app".into()),
+        }))
+    );
+    assert!(solo.has_previous());
+    assert_eq!(
+        solo.alert.key.subject,
+        AlertSubject::Pod {
+            namespace: "demo".into(),
+            name: "solo".into(),
+        }
+    );
+    let read = solo.read.expect("read on a known connection");
+    assert_eq!(
+        (read.server.as_str(), read.definition, read.fingerprint),
+        ("https://west", 7, 7)
+    );
+    assert!(problems.row_target("no-such-row").is_none());
+}
+
+// #1332: the row-menu key on a focused row and its menu button both ask for that row's menu;
+// the button is no tab stop, so Down and Up still move between rows.
+#[gpui_kit::test]
+fn the_row_menu_key_and_button_ask_for_the_rows_menu(cx: &mut TestAppContext) {
+    let problems = example();
+    let (first, second) = (problems.row_id(0), problems.row_id(1));
+    let (window, view) = open(cx, problems);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("down", cx);
+        window.press("shift-f10", cx);
+        window.press("down", cx);
+        window.press("menu", cx);
+        window.render_frame(cx);
+        window.click(gpui_kit::SharedString::from(format!("{first}-menu")), cx);
+    })
+    .unwrap();
+    assert_eq!(
+        view.read_with(cx, |v, _| v.menus.clone()),
+        [first.clone(), second, first]
     );
 }

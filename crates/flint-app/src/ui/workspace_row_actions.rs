@@ -48,7 +48,8 @@ impl Workspace {
     }
 
     pub(super) fn guard_row_actions(guards: Guards<Self>) -> Guards<Self> {
-        guards
+        // A problem row's menu on Home and the set dashboard too.
+        Self::problem_menu_guards(guards)
             .add::<CopyRowName>(
                 |_, _| true,
                 |_, a, _| match a.name.trim().is_empty() {
@@ -98,7 +99,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         cx.write_to_clipboard(ClipboardItem::new_string(a.name.clone()));
-        self.copied_name = Some(a.name.clone());
+        self.show_copied(a.name.clone(), cx);
+    }
+
+    /// Says "Copied `what`" for a moment.
+    pub(super) fn show_copied(&mut self, what: String, cx: &mut Context<Self>) {
+        self.copied_name = Some(what);
         let shown = cx.background_executor().timer(COPIED_NAME_SHOWN);
         self._copied_name = cx.spawn(async move |this, cx| {
             shown.await;

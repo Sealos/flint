@@ -419,6 +419,10 @@ pub struct Workspace {
     /// The name last copied from a row's menu, shown as "Copied" for a moment.
     pub(super) copied_name: Option<String>,
     pub(super) _copied_name: Task<()>,
+    /// The menu of a problem row on Home or the set dashboard, named by the row's element id.
+    pub(super) problem_menus: super::row_menu::RowMenus<String>,
+    /// The problem rows drawn while that menu is open, so it closes once its row is gone.
+    pub(super) problem_rows_drawn: Option<Vec<String>>,
     /// Lists the pods Show Pods opens a list of.
     pub(super) _show_pods: Task<()>,
     /// The review a resource action is waiting for.
@@ -667,6 +671,8 @@ impl Workspace {
             recording_actions: Default::default(),
             copied_name: None,
             _copied_name: Task::ready(()),
+            problem_menus: Default::default(),
+            problem_rows_drawn: None,
             _show_pods: Task::ready(()),
             _write_review: Task::ready(()),
             fleet_run: None,
@@ -4954,6 +4960,9 @@ impl Render for Workspace {
         self.close_finished_held_edit(window, cx);
         self.settings_follow_dialog(window, cx);
         self.home_follow_main(window, cx);
+        // The open menu of a problem row, over everything but the palette.
+        self.follow_problem_rows(cx);
+        let problem_menu = row_menu::drawn_row_menu(&*self, window, cx);
         self.recordings_follow_main(cx);
         self.follow_set_focus(window);
         self.external_secrets_follow_main(cx);
@@ -5132,6 +5141,7 @@ impl Render for Workspace {
                         el.child(self.render_dock(window_height, main_under_traffic_lights, theme))
                     }),
             )
+            .children(problem_menu)
             .when_some(self.palette.as_ref(), |el, (palette, _)| {
                 // Over everything, near the top, as in Zed. The overlay itself takes no clicks.
                 el.child(
@@ -5259,6 +5269,9 @@ mod home_tests;
 
 #[path = "workspace_keys.rs"]
 mod keys;
+
+#[path = "workspace_problem_menu.rs"]
+mod problem_menu;
 
 #[path = "workspace_problems.rs"]
 pub(in crate::ui) mod problems;

@@ -1,0 +1,388 @@
+//! The menu of a problem row on Home and the set dashboard (#1332): Open, Logs, Previous Logs,
+//! Record, Investigate and Snooze, from the row's menu button or the row-menu key
+//! (Shift-F10, the Menu key) while the row has focus. It opens beside the row and gives focus
+//! back to it when it closes.
+//!
+//! Every entry acts on the row's cluster without selecting it:
+//!
+//! - **Logs** read through the connection the cluster already has, the one keeping it watched
+//!   (the core's per-cluster client): the menu starts no sign-in. While the cluster is not
+//!   connected, Logs are disabled saying why, and Open the cluster stands in for them: opening
+//!   it is where a sign-in may run. A log tab is pinned to the server the row was read from, and
+//!   opens only while the cluster is still on the whole definition (user, token, exec plugin,
+//!   TLS) the row was read on.
+//! - **Investigate** copies a read-only prompt about the row's problem, through the same name
+//!   checks as an alert's. It writes nothing and starts no agent.
+//! - **Snooze** acts on the inbox entry the problem raised, if one is unacknowledged: local
+//!   alert state, nothing on the cluster.
+//! - **Record** is the row's Record ([`RecordObject`]), bound as the row is.
+
+// module-tests: workspace_problem_menu_tests.rs
+
+use std::rc::Rc;
+
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::*;
+
+use super::super::alert_center::{self, SNOOZE_HOURS, SnoozeAlert, UnsnoozeAlert};
+use super::super::dashboard::cross_cluster::{CrossClusterProblems, ProblemRowTarget};
+use super::super::detail::{Opening, refused};
+use super::super::log_view::LogRequest;
+use super::super::registry::{
+    self, ActionError, Bind, Guards, InvestigateProblem, OpenProblemLogs, ShowProblemRowMenu,
+};
+use super::super::row_menu::{self, RowMenu, RowMenuHost, RowMenus};
+use super::Workspace;
+use crate::notifications::investigate_prompt::{InvestigatePrompt, investigate_prompt};
+
+#[cfg(test)]
+#[path = "workspace_problem_menu_tests.rs"]
+mod tests;
+
+/// What "Copied …" says after Investigate.
+pub(in crate::ui) const PROMPT_COPIED: &str = "a prompt for an agent";
+
+impl RowMenuHost for Workspace {
+    type Row = String;
+
+    fn row_menus(&self) -> &RowMenus<String> {
+        &self.problem_menus
+    }
+
+    fn row_menus_mut(&mut self) -> &mut RowMenus<String> {
+        &mut self.problem_menus
+    }
+
+    /// A problem row has no selection: any row drawn may have its menu.
+    fn is_selected_row(&self, _: &String) -> bool {
+        true
+    }
+
+    fn is_listed_row(&self, row: &String) -> bool {
+        self.problem_rows_drawn
+            .as_ref()
+            .is_some_and(|rows| rows.contains(row))
+    }
+
+    fn rows_focus(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    fn row_menu_name(row: &String) -> String {
+        format!("row-menu-{row}")
+    }
+}
+
+impl Workspace {
+    pub(super) fn bind_problem_menu_actions<B: Bind<Self>>(bind: B) -> B {
+        bind.bind::<ShowProblemRowMenu>(Self::show_problem_row_menu)
+            .bind::<OpenProblemLogs>(Self::open_problem_logs)
+            .bind::<InvestigateProblem>(|ws, a, _, cx| ws.investigate_problem(a, cx))
+    }
+
+    pub(super) fn problem_menu_guards(guards: Guards<Self>) -> Guards<Self> {
+        guards
+            .add::<ShowProblemRowMenu>(
+                |ws, cx| ws.shown_problems(cx).is_some(),
+                |ws, a, cx| ws.problem_row::<ShowProblemRowMenu>(&a.row, cx).map(drop),
+            )
+            .add::<OpenProblemLogs>(
+                |ws, cx| ws.shown_problems(cx).is_some(),
+                |ws, a, cx| ws.check_problem_logs(a, cx).map(drop),
+            )
+            .add::<InvestigateProblem>(
+                |ws, cx| ws.shown_problems(cx).is_some(),
+                |ws, a, cx| ws.problem_prompt(a, cx).map(drop),
+            )
+    }
+
+    /// Notes the problem rows drawn while a row's menu is open, so the menu closes once its row
+    /// is no longer drawn.
+    pub(super) fn follow_problem_rows(&mut self, cx: &App) {
+        self.problem_rows_drawn = self
+            .problem_menus
+            .is_open()
+            .then(|| self.shown_problems(cx).map(|problems| problems.row_ids()))
+            .flatten();
+    }
+
+    /// The problem list drawn now: Home's, else the open set dashboard's.
+    fn shown_problems(&self, cx: &App) -> Option<CrossClusterProblems> {
+        if self.home_shown(cx) {
+            Some(self.home_problems(cx))
+        } else {
+            self.set_dashboard()
+                .map(|view| view.read(cx).model.problems.clone())
+        }
+    }
+
+    /// The row drawn as `id`, as its menu needs it; refused once it is no longer drawn.
+    fn problem_row<A: Action>(&self, id: &str, cx: &App) -> Result<ProblemRowTarget, ActionError> {
+        self.shown_problems(cx)
+            .and_then(|problems| problems.row_target(id))
+            .ok_or_else(|| ActionError::rejected::<A>("this problem is no longer on the dashboard"))
+    }
+
+    /// Why the row's cluster is not on the connection the row was read on, if it is not: its
+    /// server, confirmed definition and whole-definition fingerprint must all be the same.
+    fn problem_row_moved(&self, row: &ProblemRowTarget, cx: &App) -> Option<String> {
+        let shown = self.cluster_names(cx).exact(&row.cluster);
+        let Some(read) = &row.read else {
+            return Some(format!("{shown} is not on the connection this was read on"));
+        };
+        let summary = self.cluster_summary(&row.cluster, cx)?;
+        let moved = summary.info.server.as_deref() != Some(read.server.as_str())
+            || summary.definition != read.definition
+            || summary.fingerprint != Some(read.fingerprint);
+        moved.then(|| format!("{shown} has changed since this row was read"))
+    }
+
+    /// The log tab `a` opens, the set member it is bound to if its cluster is one, and the
+    /// server it is pinned to; or why it can't open now.
+    fn check_problem_logs(
+        &self,
+        a: &OpenProblemLogs,
+        cx: &App,
+    ) -> Result<
+        (
+            LogRequest,
+            Option<flint_core::handle::AdmittedMember>,
+            String,
+        ),
+        ActionError,
+    > {
+        let row = self.problem_row::<OpenProblemLogs>(&a.row, cx)?;
+        let rejected = |why: &str| ActionError::rejected::<OpenProblemLogs>(why);
+        let subject = row.logs.clone().map_err(rejected)?;
+        if a.previous && !row.has_previous() {
+            return Err(rejected(
+                "a workload's logs merge its pods; open one pod for its previous instance",
+            ));
+        }
+        if let Some(why) = self.problem_row_moved(&row, cx) {
+            return Err(rejected(&why));
+        }
+        // The cluster's own connection, as it is: nothing here signs in.
+        if let Some(why) = self.sessions_blocked(&row.cluster, cx) {
+            return Err(rejected(&format!("{why}. Open the cluster to sign in")));
+        }
+        let member = self
+            .session_member(&row.cluster, cx)
+            .map_err(|why| rejected(&why))?;
+        let server = match &member {
+            Some(member) => member.server().to_owned(),
+            None => row.read.as_ref().expect("checked above").server.clone(),
+        };
+        let request = LogRequest {
+            cluster: row.cluster,
+            subject,
+            previous: a.previous,
+        };
+        Ok((request, member, server))
+    }
+
+    fn open_problem_logs(
+        &mut self,
+        a: &OpenProblemLogs,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.check_problem_logs(a, cx) {
+            Ok((request, member, server)) => {
+                self.open_logs_bound(request, member, Some(server), true, window, cx)
+            }
+            Err(e) => {
+                let opening = match a.previous {
+                    true => Opening::PreviousLogs,
+                    false => Opening::Logs,
+                };
+                self.refuse(refused(opening, &super::super::detail::reason(&e)), cx);
+            }
+        }
+    }
+
+    /// The prompt Investigate copies for `a`'s row, or why there is none.
+    fn problem_prompt(&self, a: &InvestigateProblem, cx: &App) -> Result<String, ActionError> {
+        let row = self.problem_row::<InvestigateProblem>(&a.row, cx)?;
+        if let Some(why) = self.problem_row_moved(&row, cx) {
+            return Err(ActionError::rejected::<InvestigateProblem>(why));
+        }
+        match investigate_prompt(&row.alert) {
+            InvestigatePrompt::Ready(prompt) => Ok(prompt),
+            InvestigatePrompt::Disabled(reason) => Err(
+                ActionError::rejected::<InvestigateProblem>(reason.message()),
+            ),
+        }
+    }
+
+    fn investigate_problem(&mut self, a: &InvestigateProblem, cx: &mut Context<Self>) {
+        match self.problem_prompt(a, cx) {
+            Ok(prompt) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(prompt));
+                self.show_copied(PROMPT_COPIED.to_owned(), cx);
+            }
+            Err(e) => self.refuse(
+                format!("Can't investigate: {}", super::super::detail::reason(&e)),
+                cx,
+            ),
+        }
+    }
+
+    /// Opens the menu of the row `a` names beside it, with what each entry can do now.
+    fn show_problem_row_menu(
+        &mut self,
+        a: &ShowProblemRowMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let row = match self.problem_row::<ShowProblemRowMenu>(&a.row, cx) {
+            Ok(row) => row,
+            Err(e) => {
+                self.refuse(e.for_person(), cx);
+                return;
+            }
+        };
+        let entries = self.problem_menu_entries(&row, cx);
+        // Below the row, a little in from its left; where the pointer is if it was not drawn.
+        let position = row.bounds.map_or_else(
+            || window.mouse_position(),
+            |bounds| point(bounds.left() + px(32.), bounds.bottom()),
+        );
+        self.problem_rows_drawn = self.shown_problems(cx).map(|problems| problems.row_ids());
+        let build = problem_menu(entries);
+        row_menu::show_row_menu_with(self, row.id.clone(), position, build, window, cx);
+    }
+
+    /// What the menu of `row` offers now, each entry with its action or why it can't run.
+    fn problem_menu_entries(&self, row: &ProblemRowTarget, cx: &App) -> MenuEntries {
+        let logs = |previous| {
+            self.check_problem_logs(
+                &OpenProblemLogs {
+                    row: row.id.clone(),
+                    previous,
+                },
+                cx,
+            )
+            .map(drop)
+            .map_err(|e| super::super::detail::reason(&e))
+        };
+        // Logs can't run because the cluster has no connection to run them on: opening it is
+        // the way on, and where a sign-in may run.
+        let needs_open = row.logs.is_ok()
+            && self.problem_row_moved(row, cx).is_none()
+            && self.sessions_blocked(&row.cluster, cx).is_some();
+        let snooze = row.read.as_ref().and_then(|read| {
+            alert_center::problem_alert(cx, &row.cluster, &read.server, &row.alert.key)
+        });
+        MenuEntries {
+            object: format!("{} on {}", row.object, row.shown),
+            open: row.open.clone(),
+            needs_open,
+            logs: row
+                .logs
+                .as_ref()
+                .map(drop)
+                .map_err(|why| (*why).to_owned())
+                .and(logs(false)),
+            previous: row.has_previous().then(|| logs(true)),
+            row: row.id.clone(),
+            record: row.record.clone(),
+            investigate: self
+                .problem_prompt(
+                    &InvestigateProblem {
+                        row: row.id.clone(),
+                    },
+                    cx,
+                )
+                .map(drop)
+                .map_err(|e| super::super::detail::reason(&e)),
+            snooze,
+        }
+    }
+}
+
+/// What a problem row's menu shows, worked out when it opens.
+#[derive(Clone, Debug)]
+struct MenuEntries {
+    /// "Deployment demo/web on west".
+    object: String,
+    row: String,
+    open: registry::OpenCrossClusterProblem,
+    /// The cluster must be opened for its logs: Open says so.
+    needs_open: bool,
+    logs: Result<(), String>,
+    /// `None` for a row with no previous instance to read (a workload's).
+    previous: Option<Result<(), String>>,
+    record: Option<registry::RecordObject>,
+    investigate: Result<(), String>,
+    /// The inbox entry the problem raised, and whether it is snoozed.
+    snooze: Option<(String, bool)>,
+}
+
+/// An entry that runs `action`, or says why it can't.
+fn entry(label: &str, ready: &Result<(), String>, action: impl Action + Clone) -> PopupMenuItem {
+    match ready {
+        Ok(()) => PopupMenuItem::new(label.to_owned()).on_click(registry::on_click(action)),
+        Err(why) => PopupMenuItem::new(format!("{label} unavailable: {why}")).disabled(true),
+    }
+}
+
+/// The builder of a problem row's menu.
+fn problem_menu(entries: MenuEntries) -> RowMenu {
+    Rc::new(move |menu: PopupMenu, _, _| {
+        let e = &entries;
+        let open = if e.needs_open {
+            "Open the cluster"
+        } else {
+            "Open"
+        };
+        let mut menu = menu
+            .label(e.object.clone())
+            .item(PopupMenuItem::new(open).on_click(registry::on_click(e.open.clone())))
+            .item(entry(
+                "Logs",
+                &e.logs,
+                OpenProblemLogs {
+                    row: e.row.clone(),
+                    previous: false,
+                },
+            ));
+        if let Some(previous) = &e.previous {
+            menu = menu.item(entry(
+                "Previous Logs",
+                previous,
+                OpenProblemLogs {
+                    row: e.row.clone(),
+                    previous: true,
+                },
+            ));
+        }
+        if let Some(record) = &e.record {
+            menu = menu
+                .item(PopupMenuItem::new("Record").on_click(registry::on_click(record.clone())));
+        }
+        menu = menu.item(entry(
+            "Investigate with agent (copies a prompt)",
+            &e.investigate,
+            InvestigateProblem { row: e.row.clone() },
+        ));
+        match &e.snooze {
+            None => menu.item(
+                PopupMenuItem::new("Snooze unavailable: no alert is open for this problem")
+                    .disabled(true),
+            ),
+            Some((tag, true)) => menu.item(
+                PopupMenuItem::new("Unsnooze")
+                    .on_click(registry::on_click(UnsnoozeAlert { tag: tag.clone() })),
+            ),
+            Some((tag, false)) => SNOOZE_HOURS.into_iter().fold(menu, |menu, hours| {
+                menu.item(PopupMenuItem::new(format!("Snooze {hours} h")).on_click(
+                    registry::on_click(SnoozeAlert {
+                        tag: tag.clone(),
+                        hours,
+                    }),
+                ))
+            }),
+        }
+    })
+}
