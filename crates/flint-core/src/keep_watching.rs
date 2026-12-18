@@ -855,11 +855,16 @@ fn stable(value: impl Serialize) -> Option<Vec<u8>> {
 }
 
 /// What running `auth`'s plugin for `cluster` is, whichever context asks: every field of the user
-/// entry, the impersonated identity included, and the cluster entry too when the plugin is told of
-/// it. Two contexts give the same bytes only if their runs are the same.
+/// entry, the impersonated identity included, the cluster's `proxy-url`, which a plugin can be
+/// given in its environment ([`crate::connection::proxy::plugin_setting_variables`]), and the
+/// whole cluster entry when the plugin is told of it. Two contexts give the same bytes only if
+/// their runs are the same.
 fn execution_of(auth: &AuthInfo, cluster: Option<&NamedCluster>) -> Option<Vec<u8>> {
     let told = auth.exec.as_ref()?.provide_cluster_info;
-    stable((auth, cluster.filter(|_| told)))
+    let proxy = cluster
+        .and_then(|named| named.cluster.as_ref())
+        .and_then(|cluster| cluster.proxy_url.as_deref());
+    stable((auth, proxy, cluster.filter(|_| told)))
 }
 
 /// Arguments that name the cluster a token is for, not the account it comes from.
@@ -1029,7 +1034,7 @@ pub struct SharedCredential {
     /// clusters needing a sign-in are grouped by. Never what a consent goes by.
     pub source: u64,
     /// The same only for clusters whose plugin runs are the same in every part: command,
-    /// arguments, environment and identity. One click may ask for several clusters' runs only
+    /// arguments, environment (its cluster's proxy included) and identity. One click may ask for several clusters' runs only
     /// where this is the same ([`SignInAsk`]).
     pub execution: u64,
 }

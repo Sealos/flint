@@ -15,6 +15,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::sign_in_queue::QueuedRun;
 use super::{ClusterId, ClusterManager, Internal};
 use crate::cluster::SendCheck;
 use crate::connection::member::{
@@ -156,6 +157,12 @@ impl ClusterManager {
     /// program's start are decided by one compare-exchange ([`CredentialAccess::withdraw`]):
     /// once its program started, the Cancel says so and changes nothing.
     pub(super) fn cancel_sign_in(&mut self, id: &str) {
+        self.withdraw_sign_in(id);
+        // Last: until what it is for is gone, the Cancel itself holds back every start.
+        self.kept_grants().cancel_handled(id);
+    }
+
+    fn withdraw_sign_in(&mut self, id: &str) {
         let started = || Event::Error(format!("\"{id}\"'s sign-in already started."));
         // The selected cluster's own sign-in waiting: its Cancel, as in the main area.
         if self.active.as_deref() == Some(id) {
@@ -183,7 +190,8 @@ impl ClusterManager {
                 self.emit(started());
                 return;
             }
-            None => {}
+            // Withdrawn at the click already, and gone since: no queue runs it either.
+            None => self.queued_sign_in_canceled(id),
         }
         let Some(slot) = self.cluster(id) else {
             return;
@@ -332,7 +340,7 @@ impl ClusterManager {
             }
             SignIn::Unknown => return Err(format!("\"{id}\" has a user Flint can't read.")),
         };
-        if !self.start_kept_once(id, Arc::new(consent), asked, revoked) {
+        if !self.start_kept_once(id, Arc::new(consent), asked, revoked, None) {
             return Err(format!("\"{id}\" can't sign in now."));
         }
         Ok(())
@@ -344,18 +352,21 @@ impl ClusterManager {
     /// they are then must still define what it sealed ([`within_window`]). A second start is
     /// refused and stops the feed as a failure ([`Self::kept_failed`]), so nothing retries it and
     /// the cluster waits for a sign-in again. Returns whether the feed started: nothing starts
-    /// for a cluster whose kept feed may not run now.
+    /// for a cluster whose kept feed may not run now. `queued`: the sign-in queue it runs for.
     pub(super) fn start_kept_once(
         &mut self,
         id: &str,
         consent: Arc<PluginConsent>,
         asked: Instant,
         revoked: u64,
+        queued: Option<QueuedRun>,
     ) -> bool {
         if !self.kept_feed_room(id) {
             return false;
         }
-        let verify = within_window(asked, self.launch_check(id, Arc::clone(&consent)));
+        let (queue, others) = queued.map(|run| (run.queue, run.others)).unzip();
+        let check = self.launch_check_among(id, Arc::clone(&consent), others.unwrap_or_default());
+        let verify = within_window(asked, check);
         let attempt = self.next_kept_attempt();
         let spent = self.internal_tx.clone();
         let cluster = id.to_owned();
@@ -371,6 +382,9 @@ impl ClusterManager {
             id.to_owned(),
             asked + SIGN_IN_WINDOW,
         );
+        if let Some(queue) = queue {
+            self.kept_grants().admit_queue_run(queue, &access);
+        }
         self.launch_kept(id, attempt, access, Some((consent, revoked)));
         self.publish_keep_watching();
         true

@@ -132,6 +132,12 @@ struct LiveGrants {
     feeds: HashMap<ClusterId, (u64, CredentialAccess)>,
     /// The access of each running-set member's latest connection made under consent.
     members: HashMap<ClusterId, CredentialAccess>,
+    /// The sign-in queues stopped whose Stop the manager has not handled yet.
+    stopped_queues: HashSet<u64>,
+    /// The sign-in queue that started a run last, and what that runs under.
+    queue_run: Option<(u64, CredentialAccess)>,
+    /// How many Cancels of each cluster's Sign in click are sent and not handled yet.
+    cancels: HashMap<ClusterId, u32>,
     /// How many times each cluster's grant was ended, so a save under way can't bring it back.
     revocations: HashMap<ClusterId, u64>,
     /// Clusters whose background sign-in ended at its deadline still waiting for its turn, as
@@ -158,6 +164,16 @@ struct LiveGrants {
     forwards_undecided: HashMap<ClusterId, Vec<(u64, HashSet<u64>)>>,
 }
 
+impl LiveGrants {
+    /// Withdraws `access`, about to be held for `id`, if it is a click's and a Cancel was sent
+    /// before it was held.
+    fn withdraw_canceled(&self, id: &str, access: &CredentialAccess) {
+        if access.signed_in_once_access() && self.cancels.contains_key(id) {
+            access.withdraw();
+        }
+    }
+}
+
 impl KeptGrants {
     fn live(&self) -> std::sync::MutexGuard<'_, LiveGrants> {
         self.0.live.lock().unwrap_or_else(|e| e.into_inner())
@@ -178,11 +194,61 @@ impl KeptGrants {
         }
     }
 
-    /// Stops sign-in queue `queue`.
-    pub(crate) fn stop_sign_ins(&self, _queue: u64) {}
+    /// The person's Stop of sign-in queue `queue`, before it is queued: its run still waiting for
+    /// the sign-in slot never starts, and none follows it.
+    pub(crate) fn stop_sign_ins(&self, queue: u64) {
+        let mut live = self.live();
+        live.stopped_queues.insert(queue);
+        if let Some((running, access)) = &live.queue_run
+            && *running == queue
+        {
+            access.withdraw();
+        }
+    }
 
-    /// Withdraws `id`'s Sign in click.
-    pub(crate) fn cancel_sign_in(&self, _id: &str) {}
+    /// Whether sign-in queue `queue` was stopped and the manager has not handled that yet.
+    pub(super) fn sign_ins_stopped(&self, queue: u64) -> bool {
+        self.live().stopped_queues.contains(&queue)
+    }
+
+    /// The Stop of `queue` was handled: nothing is left of that queue.
+    pub(super) fn stop_handled(&self, queue: u64) {
+        self.live().stopped_queues.remove(&queue);
+    }
+
+    /// Holds `access`, which sign-in queue `queue` starts its next run under, for a Stop to find.
+    /// One that came already finds it here.
+    pub(crate) fn admit_queue_run(&self, queue: u64, access: &CredentialAccess) {
+        let mut live = self.live();
+        if live.stopped_queues.contains(&queue) {
+            access.withdraw();
+        }
+        live.queue_run = Some((queue, access.clone()));
+    }
+
+    /// The person's Cancel of `id`'s Sign in click, before it is queued: the click's run never
+    /// starts if it still waits for the sign-in slot. What else runs for `id` goes on.
+    pub(crate) fn cancel_sign_in(&self, id: &str) {
+        let mut live = self.live();
+        *live.cancels.entry(id.to_owned()).or_default() += 1;
+        let feed = live.feeds.get(id).map(|(_, access)| access);
+        for access in feed.into_iter().chain(live.members.get(id)) {
+            if access.signed_in_once_access() {
+                access.withdraw();
+            }
+        }
+    }
+
+    /// The oldest Cancel of `id` still queued was handled.
+    pub(super) fn cancel_handled(&self, id: &str) {
+        let mut live = self.live();
+        if let Some(sent) = live.cancels.get_mut(id) {
+            *sent -= 1;
+            if *sent == 0 {
+                live.cancels.remove(id);
+            }
+        }
+    }
 
     /// The count of running plugins a quit waits for.
     pub(crate) fn runs(&self) -> PluginRuns {
@@ -378,16 +444,18 @@ impl KeptGrants {
         if live.quitting {
             access.revoke();
         }
+        live.withdraw_canceled(id, access);
         live.feeds.insert(id.to_owned(), (attempt, access.clone()));
     }
 
     /// Holds a member connection's `access`, in place of the one before it, so that ending the
     /// consent or quitting ends it too.
-    pub(super) fn admit_member(&self, id: &str, access: &CredentialAccess) {
+    pub(crate) fn admit_member(&self, id: &str, access: &CredentialAccess) {
         let mut live = self.live();
         if live.quitting {
             access.revoke();
         }
+        live.withdraw_canceled(id, access);
         live.members.insert(id.to_owned(), access.clone());
     }
 
@@ -431,12 +499,21 @@ enum LaunchVerdict {
     Same,
     /// The files were read, and do not define what was agreed to.
     Changed,
+    /// They define what was agreed to for this cluster, but no longer for another one of its
+    /// sign-in queue, whose seal is ended.
+    OtherChanged,
     /// Something could not be read, which confirms nothing.
     Unconfirmed,
 }
 
-/// Compares the file list the saved settings name, then the definition those files give.
-fn launch_verdict(config: &LaunchFiles, context: &str, consent: &PluginConsent) -> LaunchVerdict {
+/// Compares the file list the saved settings name, then the definition those files give, also of
+/// the `others` of its sign-in queue.
+fn launch_verdict(
+    config: &LaunchFiles,
+    context: &str,
+    consent: &PluginConsent,
+    others: &Sealed,
+) -> LaunchVerdict {
     let Ok(settings) = crate::settings::load_settings(&config.settings_dir) else {
         return LaunchVerdict::Unconfirmed;
     };
@@ -449,11 +526,26 @@ fn launch_verdict(config: &LaunchFiles, context: &str, consent: &PluginConsent) 
     if !loaded.errors.is_empty() {
         return LaunchVerdict::Unconfirmed;
     }
-    match &sign_in_of(&loaded.merged, context) {
-        SignIn::Plugin(definition) if consent.verify(definition) => LaunchVerdict::Same,
-        _ => LaunchVerdict::Changed,
+    let holds = |context: &str, consent: &PluginConsent| {
+        matches!(
+            &sign_in_of(&loaded.merged, context),
+            SignIn::Plugin(definition) if consent.verify(definition)
+        )
+    };
+    if !holds(context, consent) {
+        return LaunchVerdict::Changed;
+    }
+    match others.iter().find(|(id, seal)| !holds(id, seal)) {
+        Some((_, seal)) => {
+            seal.void();
+            LaunchVerdict::OtherChanged
+        }
+        None => LaunchVerdict::Same,
     }
 }
+
+/// Clusters, each with the seal made over its definition and program.
+pub(super) type Sealed = Vec<(ClusterId, Arc<PluginConsent>)>;
 
 /// What the files the saved settings name give `context` now, for the selected cluster's run:
 /// [`LaunchVerdict::Same`] only for the whole context definition `fingerprint` and the plugin
@@ -1144,23 +1236,41 @@ impl ClusterManager {
     /// are now must still define what was agreed to, whether or not a change has been noticed.
     /// A confirmed difference ends the consent at once, so undoing it later brings nothing back.
     pub(super) fn launch_check(&self, id: &str, consent: Arc<PluginConsent>) -> cluster::SendCheck {
+        self.launch_check_among(id, consent, Vec::new())
+    }
+
+    /// [`Self::launch_check`] for a run of a sign-in queue with `others` in it: the same read of
+    /// the files must still define each of them as sealed too. The seal of one it does not is
+    /// ended, which ends the queue ([`Self::pump_sign_ins`]).
+    pub(super) fn launch_check_among(
+        &self,
+        id: &str,
+        consent: Arc<PluginConsent>,
+        others: Sealed,
+    ) -> cluster::SendCheck {
         let files = self.launch_files();
+        let others = Arc::new(others);
         let context = id.to_owned();
         let wake = self.internal_tx.clone();
         cluster::SendCheck::new(move || {
             let (files, context, consent) = (files.clone(), context.clone(), consent.clone());
-            let wake = wake.clone();
+            let (wake, others) = (wake.clone(), Arc::clone(&others));
             Box::pin(async move {
                 let judged = Arc::clone(&consent);
-                let verdict =
-                    tokio::task::spawn_blocking(move || launch_verdict(&files, &context, &judged))
-                        .await
-                        .unwrap_or(LaunchVerdict::Unconfirmed);
+                let verdict = tokio::task::spawn_blocking(move || {
+                    launch_verdict(&files, &context, &judged, &others)
+                })
+                .await
+                .unwrap_or(LaunchVerdict::Unconfirmed);
                 match verdict {
                     LaunchVerdict::Same => return Ok(()),
                     LaunchVerdict::Changed => {
                         consent.void();
                         let _ = wake.send(Internal::KeepWatchRetry);
+                    }
+                    LaunchVerdict::OtherChanged => {
+                        let _ = wake.send(Internal::KeepWatchRetry);
+                        return Err("another cluster of its sign-ins changed".to_owned());
                     }
                     LaunchVerdict::Unconfirmed => {}
                 }
@@ -1476,7 +1586,8 @@ impl ClusterManager {
         kept.connecting = None;
         if let Err(error) = &result {
             let interrupted = kept.interrupted;
-            let unread = (!error.sign_in && kept.access.launched()).then(|| error.reason.clone());
+            let unread =
+                (!error.sign_in && kept.access.credential_given()).then(|| error.reason.clone());
             self.queued_connect_failed(id, attempt, interrupted, unread);
         }
         let Some(kept) = self.keep.feeds.get_mut(id) else {

@@ -174,12 +174,17 @@ pub(crate) async fn resolve_with_grant(
     if !lease.holds() {
         return Err(not_allowed());
     }
-    if lease.unattended()
-        && let Credential::Token { token, .. } = &credential
-        && let Err(invalid) = bearer_value(token)
-    {
-        lease.note_failed();
-        return Err(AuthError::InvalidBearerToken(invalid));
+    let invalid = match &credential {
+        Credential::Token { token, .. } => bearer_value(token).err(),
+        Credential::Certificate { .. } | Credential::None => None,
+    };
+    match invalid {
+        Some(invalid) if lease.unattended() => {
+            lease.note_failed();
+            return Err(AuthError::InvalidBearerToken(invalid));
+        }
+        Some(_) => {}
+        None => lease.note_credential(),
     }
     Ok(match credential {
         Credential::Certificate { certificate, key } => {

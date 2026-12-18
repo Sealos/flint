@@ -3471,6 +3471,39 @@ mod tests {
         }
     }
 
+    // #1306: a Stop of the sign-in queue and a Cancel hold from the click, with the manager not
+    // there to handle them.
+    #[test]
+    fn a_stop_and_a_cancel_hold_before_they_are_queued() {
+        use crate::connection::policy::CredentialAccess;
+        use crate::credential::CredentialSource;
+        let dir = tempfile::tempdir().unwrap();
+        let (core, _manager) = stalled(dir.path());
+        let starts = |access: &CredentialAccess| {
+            let lease = access.grant(CredentialSource::Plugin).lease();
+            lease.start_if_held(|| ()).is_some()
+        };
+        let run = || {
+            let access = CredentialAccess::always();
+            core.kept.admit_queue_run(1, &access);
+            access
+        };
+
+        let running = run();
+        core.send(Command::StopSignInQueue(2));
+        assert!(starts(&running), "the Stop of another queue");
+        let running = run();
+        core.send(Command::StopSignInQueue(1));
+        assert!(!starts(&running));
+        assert!(!starts(&run()), "nor one started after the Stop");
+
+        let click = CredentialAccess::clicked_for_tests("dev");
+        core.kept.admit_member("dev", &click);
+        core.send(Command::CancelSignIn("other".to_owned()));
+        core.send(Command::CancelSignIn("dev".to_owned()));
+        assert!(!starts(&click));
+    }
+
     // #730: a flood of commands and requests loses nothing behind it. A settings change and a
     // write's gate check sent among them each arrive once, the settings change in the order sent.
     #[tokio::test]

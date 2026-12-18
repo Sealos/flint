@@ -14,7 +14,10 @@
 //!   or its click is noticed. A seal without a click runs nothing.
 //! - A click's window is not stretched: one whose cluster's turn comes too late is asked again.
 //! - A change of the definition, server or program of any cluster in the queue ends all of it,
-//!   also of one that signed in already.
+//!   also of one that signed in already or was passed over. The files are read again for all of
+//!   them right before each start, so a change counts before Flint is told of it.
+//! - Stop holds from the click on ([`KeptGrants::stop_sign_ins`](super::KeptGrants)): whatever
+//!   the manager is busy with, nothing starts after it.
 //!
 //! [`ClusterManager::pump_sign_ins`] compares what the queue holds with what stands after every
 //! message, as `sync_keep_watching` does for the feeds.
@@ -23,6 +26,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::keep_watching::Sealed;
 use super::member_sign_in::{click_in_time, click_too_old};
 use super::{ClusterId, ClusterManager};
 use crate::cluster::SafeErrorText;
@@ -45,7 +49,8 @@ struct SignInQueue {
     id: u64,
     running: Option<Running>,
     waiting: VecDeque<Queued>,
-    /// Those whose turn is over: a change of one still ends the queue.
+    /// Those whose turn is over, the ones passed over included: a change of one still ends the
+    /// queue.
     ran: Vec<Queued>,
     finished: Vec<(ClusterId, SignInResult)>,
     stopped: Option<String>,
@@ -54,6 +59,12 @@ struct SignInQueue {
 impl SignInQueue {
     fn live(&self) -> bool {
         self.running.is_some() || !self.waiting.is_empty()
+    }
+
+    /// `queued`'s turn is over, with `result`.
+    fn finish(&mut self, queued: Queued, result: SignInResult) {
+        self.finished.push((queued.target.cluster.clone(), result));
+        self.ran.push(queued);
     }
 }
 
@@ -93,6 +104,14 @@ struct Queued {
     clicked: Option<Instant>,
 }
 
+/// What the run of one cluster of a queue goes by beyond its own click and seal.
+pub(super) struct QueuedRun {
+    pub queue: u64,
+    /// Every other cluster of the queue, whatever became of it: the run starts only if none of
+    /// them changed.
+    pub others: Sealed,
+}
+
 /// Why a queued cluster does not sign in.
 enum Refusal {
     /// What it was drawn with no longer stands: the whole queue ends.
@@ -125,33 +144,40 @@ impl ClusterManager {
         let agreed = self.queued_definition(first)?.0.execution;
         let asked = click_in_time(clicked).ok_or_else(|| click_too_old(&first.cluster))?;
         let mut waiting: Vec<Queued> = Vec::new();
+        let mut ran: Vec<Queued> = Vec::new();
         let mut finished = Vec::new();
         for (target, revoked) in targets.into_iter().take(MAX_WATCHED_CLUSTERS) {
-            if waiting.iter().any(|q| q.target.cluster == target.cluster) {
+            let listed = |q: &Queued| q.target.cluster == target.cluster;
+            if waiting.iter().any(listed) || ran.iter().any(listed) {
                 continue;
             }
-            let found = self.queued_refusal(&target, revoked).and_then(|found| {
-                let unchecked = || Refusal::Passed("its sign-in command can't be checked".into());
-                let shown = target.shown.ok_or_else(unchecked)?;
-                let seal = self.seal_shown_plugin(&target.cluster, shown);
-                Ok((found, seal.map_err(|_| unchecked())?))
-            });
-            let ((credential, command), seal) = match found {
-                Ok(found) => found,
-                Err(Refusal::Changed(why)) => return Err(why),
-                Err(Refusal::Passed(why)) => {
-                    finished.push((target.cluster, SignInResult::Skipped(why)));
-                    continue;
-                }
-            };
-            waiting.push(Queued {
+            let (credential, command) = self.queued_definition(&target)?;
+            // One passed over is sealed too: a change of it still ends the queue.
+            let seal = target
+                .shown
+                .and_then(|shown| self.seal_shown_plugin(&target.cluster, shown).ok())
+                .ok_or_else(|| {
+                    let id = &target.cluster;
+                    format!("\"{id}\": its sign-in command can't be checked.")
+                })?;
+            let refusal = self.queued_refusal(&target, revoked);
+            let queued = Queued {
                 target,
                 revoked,
                 execution: credential.execution,
                 command,
                 seal: Arc::new(seal),
                 clicked: (credential.execution == agreed).then_some(asked),
-            });
+            };
+            match refusal {
+                Ok(()) => waiting.push(queued),
+                Err(Refusal::Changed(why)) => return Err(why),
+                Err(Refusal::Passed(why)) => {
+                    let cluster = queued.target.cluster.clone();
+                    finished.push((cluster, SignInResult::Skipped(why)));
+                    ran.push(queued);
+                }
+            }
         }
         if waiting.is_empty() {
             return Err("None of these clusters can sign in now.".to_owned());
@@ -166,7 +192,7 @@ impl ClusterManager {
             id: self.sign_in_queue.last_id,
             running: None,
             waiting: waiting.into(),
-            ran: Vec::new(),
+            ran,
             finished,
             stopped: None,
         });
@@ -199,15 +225,11 @@ impl ClusterManager {
         Ok(())
     }
 
-    /// Why `target` can't sign in from the queue now, or else its credential and command.
-    /// `revoked`: the count of its ended grants when asked for.
-    fn queued_refusal(
-        &self,
-        target: &SignInTarget,
-        revoked: u64,
-    ) -> Result<(SharedCredential, String), Refusal> {
+    /// Why `target` can't sign in from the queue now, if so. `revoked`: the count of its ended
+    /// grants when asked for.
+    fn queued_refusal(&self, target: &SignInTarget, revoked: u64) -> Result<(), Refusal> {
         let id = target.cluster.as_str();
-        let found = self.queued_definition(target).map_err(Refusal::Changed)?;
+        self.queued_definition(target).map_err(Refusal::Changed)?;
         let passed = |why: &str| Err(Refusal::Passed(why.to_owned()));
         if self.active.as_deref() == Some(id) {
             return passed("it is selected, and signs in as the selected cluster");
@@ -228,7 +250,7 @@ impl ClusterManager {
         if !waiting || self.keep.has_feed(id) {
             return passed("it is not waiting for a sign-in");
         }
-        Ok(found)
+        Ok(())
     }
 
     /// The credential and command of `target`, if everything it was drawn with still stands: its
@@ -276,8 +298,14 @@ impl ClusterManager {
     }
 
     fn pump_queue(&mut self, queue: &mut SignInQueue) {
+        if !queue.live() {
+            return;
+        }
+        if self.kept_grants().sign_ins_stopped(queue.id) {
+            self.end_queue(queue, String::new());
+        }
         // Files being read may define something else: nothing is judged or started meanwhile.
-        if !queue.live() || !self.definitions_settled() {
+        if !self.definitions_settled() {
             return;
         }
         if let Some(why) = self.queue_changed(queue) {
@@ -287,38 +315,40 @@ impl ClusterManager {
             let Some(result) = self.queued_result(running) else {
                 return;
             };
-            let again = result == SignInResult::Failed
-                && queue.stopped.is_none()
-                && running.ran_out_waiting();
+            let again = queue.stopped.is_none() && running.ran_out_waiting();
             if let Some(Running { queued, .. }) = queue.running.take() {
                 if again {
                     queue.waiting.push_front(queued);
                 } else {
-                    queue.finished.push((queued.target.cluster.clone(), result));
-                    queue.ran.push(queued);
+                    queue.finish(queued, result);
                 }
             }
         }
-        while let Some(next) = queue.waiting.front() {
-            match self.queued_refusal(&next.target, next.revoked) {
+        // All of them, not just the next: what is asked for names only those still to sign in.
+        for queued in std::mem::take(&mut queue.waiting) {
+            match self.queued_refusal(&queued.target, queued.revoked) {
+                Ok(()) => queue.waiting.push_back(queued),
+                Err(Refusal::Passed(why)) => queue.finish(queued, SignInResult::Skipped(why)),
                 Err(Refusal::Changed(why)) => return self.end_queue(queue, why),
-                Err(Refusal::Passed(why)) => {
-                    let cluster = next.target.cluster.clone();
-                    queue.waiting.pop_front();
-                    queue.finished.push((cluster, SignInResult::Skipped(why)));
-                    continue;
-                }
-                Ok(_) => {}
             }
-            let Some(asked) = in_time(next) else {
-                // Waits for a click ([`next_ask`]).
-                return;
-            };
+        }
+        // `None` waits for a click ([`next_ask`]).
+        while let Some(asked) = queue.waiting.front().and_then(in_time) {
             let Some(next) = queue.waiting.pop_front() else {
                 return;
             };
             let cluster = next.target.cluster.clone();
-            if self.start_kept_once(&cluster, Arc::clone(&next.seal), asked, next.revoked)
+            let run = QueuedRun {
+                queue: queue.id,
+                others: queue
+                    .waiting
+                    .iter()
+                    .chain(&queue.ran)
+                    .map(|q| (q.target.cluster.clone(), Arc::clone(&q.seal)))
+                    .collect(),
+            };
+            let seal = Arc::clone(&next.seal);
+            if self.start_kept_once(&cluster, seal, asked, next.revoked, Some(run))
                 && let Some((attempt, access)) = self.kept_access(&cluster)
             {
                 queue.running = Some(Running {
@@ -330,7 +360,7 @@ impl ClusterManager {
                 return;
             }
             let why = "it can't sign in now".to_owned();
-            queue.finished.push((cluster, SignInResult::Skipped(why)));
+            queue.finish(next, SignInResult::Skipped(why));
         }
     }
 
@@ -368,13 +398,20 @@ impl ClusterManager {
             _ if self.kept_route(id).is_none() => {
                 Some(SignInResult::Skipped("it was stopped".to_owned()))
             }
+            _ if !running.access.launched() => Some(SignInResult::Skipped(
+                "its sign-in did not start".to_owned(),
+            )),
+            // Its feed was dropped with its definition.
+            _ if self.queued_definition(&running.queued.target).is_err() => {
+                Some(SignInResult::Skipped("it changed meanwhile".to_owned()))
+            }
             _ => Some(running.ended.clone().unwrap_or(SignInResult::Failed)),
         }
     }
 
     /// The connection `attempt` of `id` failed, which is no failed sign-in if the files being
     /// read again ended it (`interrupted`), or if its program ran and only reading the cluster
-    /// failed (`unread`).
+    /// failed with the credential it gave (`unread`).
     pub(super) fn queued_connect_failed(
         &mut self,
         id: &str,
@@ -385,12 +422,11 @@ impl ClusterManager {
         let queue = self.sign_in_queue.current.as_mut();
         let running = queue.and_then(|queue| queue.running.as_mut());
         if let Some(running) = running.filter(|r| r.cluster() == id && r.attempt == attempt) {
-            running.ended = if interrupted {
-                let why = "the kubeconfig was read again meanwhile";
-                Some(SignInResult::Skipped(why.to_owned()))
-            } else {
-                unread.map(SignInResult::Unread)
-            };
+            if interrupted {
+                running.ended = Some(read_again());
+            } else if let Some(why) = unread {
+                running.ended = Some(SignInResult::Unread(why));
+            }
         }
     }
 
@@ -404,8 +440,9 @@ impl ClusterManager {
             && self.cancel_kept_sign_in(running.cluster()) == Some(true)
         {
             let skipped = SignInResult::Skipped("withdrawn before it started".to_owned());
-            queue.finished.push((running.cluster().clone(), skipped));
-            queue.running = None;
+            if let Some(running) = queue.running.take() {
+                queue.finish(running.queued, skipped);
+            }
         }
     }
 
@@ -413,6 +450,10 @@ impl ClusterManager {
     pub(super) fn end_sign_in_queue(&mut self, why: String) {
         if let Some(mut queue) = self.sign_in_queue.current.take() {
             if queue.live() {
+                // Its plugin may be ended with this.
+                if let Some(running) = &mut queue.running {
+                    running.ended.get_or_insert_with(read_again);
+                }
                 self.end_queue(&mut queue, why);
             }
             self.sign_in_queue.current = Some(queue);
@@ -422,12 +463,10 @@ impl ClusterManager {
 
     /// The person's Stop of queue `id`, or the Dismiss of one that is over.
     pub(super) fn close_sign_in_queue(&mut self, id: u64) {
-        if self.sign_in_queue.current.as_ref().map(|queue| queue.id) != Some(id) {
-            return;
-        }
-        if let Some(mut queue) = self.sign_in_queue.current.take() {
+        if let Some(mut queue) = self.sign_in_queue.current.take_if(|queue| queue.id == id) {
             self.end_queue(&mut queue, String::new());
         }
+        self.kept_grants().stop_handled(id);
         self.publish_sign_in_queue();
         self.publish_keep_watching();
     }
@@ -442,9 +481,7 @@ impl ClusterManager {
         let at = queue.waiting.iter().position(|q| q.target.cluster == id);
         let waiting = at.and_then(|at| queue.waiting.remove(at));
         if let Some(queued) = running.map(|running| running.queued).or(waiting) {
-            let skipped = SignInResult::Skipped("canceled".to_owned());
-            queue.finished.push((id.to_owned(), skipped));
-            queue.ran.push(queued);
+            queue.finish(queued, SignInResult::Skipped("canceled".to_owned()));
         }
     }
 
@@ -472,6 +509,11 @@ impl ClusterManager {
             self.emit(Event::SignInQueueChanged(view));
         }
     }
+}
+
+/// The result of a sign-in whose plugin ended because Flint read the kubeconfig again.
+fn read_again() -> SignInResult {
+    SignInResult::Skipped("the kubeconfig was read again meanwhile".to_owned())
 }
 
 /// When `queued`'s run was asked for, while that click is still in its window.

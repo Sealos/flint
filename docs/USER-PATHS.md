@@ -901,8 +901,9 @@ Deferred until cluster sets are scheduled (#199).
   runs the command once for each of those, one after another, and each is then read again. A cluster of the group whose
   run differs in any part (another argument, environment or identity, as EKS contexts of one profile do) is named as
   asked for later: the queue waits before it for a click of its own. So it does for one whose turn came more than 60 s
-  after its click. A changed definition, server or program of any cluster in the queue stops all of it, and a failed
-  sign-in is that cluster's alone. Stop ends it, and the rows keep each cluster's own Sign in once. Once over, Home says
+  after its click. A changed definition, server or program of any cluster in the queue, one already signed in or passed
+  over included, stops all of it: the files are read again for all of them right before each start. A failed sign-in is
+  that cluster's alone. Nothing starts after a click on Stop, and the rows keep each cluster's own Sign in once. Once over, Home says
   which clusters signed in, which failed, and which are reachable but can't have every kind checked (#1306).
 - Disconnect ends what I opened on the cluster (its views, shells, log follows, port-forwards and edits) and keeps
   its saved Keep Watching and background sign-in: a cluster saved on goes back to being watched in the background,
