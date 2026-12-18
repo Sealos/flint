@@ -345,6 +345,8 @@ pub struct ResourceList {
     /// Rows of the shown snapshot in the selected namespaces (all rows with no filter), which
     /// the count is out of.
     scoped: usize,
+    /// Namespace and text matches before Problems, excluding revisions hidden by default.
+    filter_matches: usize,
     scroll: UniformListScrollHandle,
     /// The sideways scroll of the table, when its columns are wider than the pane.
     hscroll: ScrollHandle,
@@ -537,6 +539,7 @@ impl ResourceList {
             remeasure: false,
             measured: None,
             scoped: 0,
+            filter_matches: 0,
             scroll: UniformListScrollHandle::new(),
             hscroll: ScrollHandle::new(),
             drawn: Vec::new(),
@@ -1015,6 +1018,13 @@ impl ResourceList {
             } else {
                 rows
             };
+            let filter_matches = match revision_columns {
+                Some(columns) if !show_old_revisions => rows
+                    .iter()
+                    .filter(|&&i| !columns.is_old(&job_snapshot.rows[i as usize]))
+                    .count(),
+                _ => rows.len(),
+            };
             let rows: Arc<[u32]> = match &job_only {
                 Some(objects) => rows
                     .iter()
@@ -1094,7 +1104,7 @@ impl ResourceList {
                     .position(|&i| job_snapshot.rows[i as usize].uid == *uid)
             });
             (
-                (rows, old_revisions),
+                (rows, old_revisions, filter_matches),
                 widths,
                 scoped,
                 selected_uid,
@@ -1117,7 +1127,7 @@ impl ResourceList {
                 measured_now,
                 namespace_summary,
             ) = job.await;
-            let (rows, old_revisions) = rows;
+            let (rows, old_revisions, filter_matches) = rows;
             let select_first = this.update(cx, |list, cx| {
                 list.computing = false;
                 #[cfg(test)]
@@ -1158,6 +1168,7 @@ impl ResourceList {
                 list.measured = Some(measured_now);
                 list.widths.update(&columns, &widths, restart);
                 list.scoped = scoped;
+                list.filter_matches = filter_matches;
                 list.old_revisions = old_revisions;
                 list.remember_widths(&columns, &widths, cx);
                 list.rows_in_one_namespace = one_namespace;
@@ -2100,14 +2111,25 @@ impl ResourceList {
                 .justify_center()
                 .gap_1()
                 .p_6()
-                .child(div().text_sm().text_color(color).child(title))
+                .child(
+                    div()
+                        .id("list-placeholder-title")
+                        .text_sm()
+                        .text_color(color)
+                        .aria_label(title.clone())
+                        .child(title)
+                        .test_support(),
+                )
                 .when_some(detail, |el, detail| {
                     el.child(
                         div()
+                            .id("list-placeholder-detail")
                             .max_w(px(560.))
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(detail),
+                            .aria_label(detail.clone())
+                            .child(detail)
+                            .test_support(),
                     )
                 })
                 .test_support()
@@ -2200,19 +2222,9 @@ impl ResourceList {
                     theme.muted_foreground,
                 ))
             }
-            _ if self.rows.is_empty()
-                && !snapshot.rows.is_empty()
-                && self.problems.is_checked(&self.kind, &self.cluster) =>
-            {
-                Some(message(
-                    format!("No problems found in {label}"),
-                    Some("Turn off Problems to see every row.".to_owned()),
-                    theme.muted_foreground,
-                ))
-            }
             _ if self.rows.is_empty() => {
-                let filtered = !self.query.text.trim().is_empty()
-                    || (self.namespaced && !self.query.namespaces.is_empty());
+                let hidden =
+                    snapshot.rows.len() - self.old_revisions.hidden_total - self.filter_matches;
                 Some(if snapshot.rows.is_empty() {
                     message(format!("No {label}"), None, theme.muted_foreground)
                 } else if self.namespaced && !self.query.namespaces.is_empty() && self.scoped == 0 {
@@ -2264,12 +2276,16 @@ impl ResourceList {
                         )
                         .test_support()
                         .into_any_element()
-                } else if filtered {
-                    let hidden = snapshot.rows.len() - self.old_revisions.hidden_total;
+                } else if hidden > 0 {
                     message(
                         format!("No {label} match the filters"),
-                        (hidden > 0)
-                            .then(|| format!("{hidden} hidden by the namespace or text filter.")),
+                        Some(format!("{hidden} hidden by the namespace or text filter.")),
+                        theme.muted_foreground,
+                    )
+                } else if self.problems.is_checked(&self.kind, &self.cluster) {
+                    message(
+                        format!("No problems found in {label}"),
+                        Some("Turn off Problems to see every row.".to_owned()),
                         theme.muted_foreground,
                     )
                 } else {
