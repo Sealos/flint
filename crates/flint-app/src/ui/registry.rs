@@ -136,7 +136,7 @@ actions!(
         CycleHomeCoverageFilter,
         /// Cycle the home screen's cluster set filter.
         CycleHomeSetFilter,
-        /// Clear the home screen's severity, coverage and set filters.
+        /// Clear the home screen's severity, coverage, version and set filters.
         ClearHomeFilters,
         /// Collapse the cluster sidebar to its status markers or expand it.
         ToggleClusterSidebar,
@@ -538,6 +538,43 @@ pub struct SelectCluster {
 pub struct SortHomeTable {
     /// `health`, `name`, `coverage`, `problems`, `cpu`, `memory` or `updated`.
     pub column: String,
+}
+
+/// Show only Home's watched clusters that stand as `coverage`, or every one again when that is
+/// already the filter. Connects nothing and starts no sign-in.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct FilterHomeCoverage {
+    /// `all`, `not-checked`, `checked`, `partial`, `starting`, `sign-in` or `unavailable`.
+    pub coverage: String,
+}
+
+/// Show only Home's watched clusters on a Kubernetes version, or every one again when that is
+/// already the filter.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct FilterHomeVersion {
+    /// Major and minor (`1.37`), `unread` or `all`.
+    pub version: String,
+}
+
+/// Move focus to a watched cluster's card or row on Home, without selecting the cluster.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct FocusHomeCluster {
+    pub cluster: String,
+}
+
+/// Move focus to the first problem of a severity in Home's problem list.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowHomeProblems {
+    /// `critical` or `warning`.
+    pub severity: String,
 }
 
 /// Show or hide one cluster's incident rows in Home's "Since you last looked" strip; folded, the
@@ -2752,6 +2789,25 @@ const HOME_COLUMN: &[Arg] = &[arg(
         "health", "name", "coverage", "problems", "cpu", "memory", "updated",
     ]),
 )];
+const HOME_COVERAGE: &[Arg] = &[arg(
+    "coverage",
+    "all, not-checked, checked, partial, starting, sign-in or unavailable",
+    ArgKind::Choice(&[
+        "all",
+        "not-checked",
+        "checked",
+        "partial",
+        "starting",
+        "sign-in",
+        "unavailable",
+    ]),
+)];
+const HOME_VERSION: &[Arg] = &[arg("version", "major.minor, unread or all", ArgKind::Text)];
+const HOME_SEVERITY: &[Arg] = &[arg(
+    "severity",
+    "critical or warning",
+    ArgKind::Choice(&["critical", "warning"]),
+)];
 const PROBLEM: &[Arg] = &[arg("problem", "go to a problem…", ArgKind::Text)];
 const CLUSTER: &[Arg] = &[arg("cluster", "kubeconfig context name", ArgKind::Cluster)];
 const SIDEBAR_PIN: &[Arg] = &[
@@ -3931,7 +3987,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Cluster, S::Workspace),
         Spec::unit::<ClearHomeFilters>(
             "Clear Home Filters",
-            "Clear the home screen's severity, coverage and set filters.",
+            "Clear the home screen's severity, coverage, version and set filters.",
         )
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<SortHomeTable>(
@@ -3940,6 +3996,35 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             HOME_COLUMN,
         )
         .of(C::Cluster, S::Workspace),
+        // The links in Home's summary lines.
+        Spec::with_args::<FilterHomeCoverage>(
+            "Filter Home by Coverage…",
+            "Show only the home screen's clusters with a coverage, or all again.",
+            HOME_COVERAGE,
+        )
+        .of(C::Cluster, S::Workspace)
+        .hidden(),
+        Spec::with_args::<FilterHomeVersion>(
+            "Filter Home by Kubernetes Version…",
+            "Show only the home screen's clusters on a Kubernetes version, or all again.",
+            HOME_VERSION,
+        )
+        .of(C::Cluster, S::Workspace)
+        .hidden(),
+        Spec::with_args::<FocusHomeCluster>(
+            "Go to Home Cluster…",
+            "Move focus to a watched cluster's card on the home screen.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowHomeProblems>(
+            "Go to Home Problems…",
+            "Move focus to the home screen's first critical problem or warning.",
+            HOME_SEVERITY,
+        )
+        .of(C::Cluster, S::Workspace)
+        .hidden(),
         Spec::with_args::<ToggleSinceLastLookedCluster>(
             "Toggle Since You Last Looked Cluster…",
             "Show or hide one cluster's incidents in the home screen's Since you last looked strip.",
