@@ -29,8 +29,8 @@ use flint_core::incident_history::IncidentStore;
 use super::inbox::Source;
 use super::{
     ALL_KINDS, AlertCenter, AlertOrigin, AlertTracker, Delivery, Discovered, MAX_PER_CLUSTER,
-    MAX_RECENT, MutedClusters, Reading, TrackerInput, check_origin, kept_watching, menu_row,
-    out_of_scope_kinds, reading, send_batch, source_of, verified_discovery,
+    MAX_RECENT, MutedClusters, Reading, TrackerInput, check_origin, kept_reading, kept_watching,
+    menu_row, out_of_scope_kinds, reading, send_batch, source_of, verified_discovery,
 };
 use crate::notifications::{DeliveryError, FreedesktopSender, Notification, NotificationSender};
 
@@ -1238,6 +1238,71 @@ fn a_partial_watch_reports_denied_access_until_the_full_check_returns() {
     let back = tracker.observe(&[kept(&prod, feed_of(&full, &discovery))], at(3));
     assert_eq!(back.len(), 1);
     assert!(back[0].title.starts_with("Cluster available"));
+}
+
+#[test]
+fn turning_off_keep_watching_on_a_partial_cluster_reports_no_recovery_or_outage() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let mut tracker = AlertTracker::with_config("test".into(), short_outage());
+    let mut partial = snapshot(PROD, Vec::new(), at(0));
+    partial.availability = Availability::Partial;
+    partial.kinds[0].1 = KindCheck::Failed(flint_core::telemetry::CheckFailure {
+        cause: flint_core::telemetry::FailureCause::Forbidden,
+        detail: flint_core::SafeErrorText::reduced("denied"),
+    });
+    let reading = feed_of(&partial, &discovery);
+    assert!(tracker.observe(&[kept(&prod, reading)], at(0)).is_empty());
+    assert_eq!(tracker.observe(&[kept(&prod, reading)], at(1)).len(), 1);
+    // Keep Watching off: the same partial pass is no recovery.
+    for second in [2, 3] {
+        let sent = tracker.observe(&[input(&prod, reading)], at(second));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+    // The ordinary outage grace counts from the switch, not from the coverage loss.
+    let mut tracker = AlertTracker::with_config("test".into(), short_outage());
+    assert!(tracker.observe(&[kept(&prod, reading)], at(0)).is_empty());
+    assert!(
+        tracker
+            .observe(&[kept(&prod, Reading::Lost)], at(0))
+            .is_empty()
+    );
+    for second in [100, 200] {
+        let sent = tracker.observe(&[input(&prod, Reading::Lost)], at(second));
+        assert!(sent.is_empty(), "{second}: {sent:?}");
+    }
+}
+
+#[test]
+fn a_paused_status_keeps_a_live_feed_but_drops_a_lost_one() {
+    let discovery = complete();
+    let healthy = snapshot(PROD, Vec::new(), at(0));
+    let live = feed_of(&healthy, &discovery);
+    assert!(matches!(
+        kept_reading(Some(KeepWatching::Paused), false, live),
+        Reading::Feed { .. }
+    ));
+    for lost in [Reading::Lost, Reading::NotWatched] {
+        assert!(matches!(
+            kept_reading(Some(KeepWatching::Paused), false, lost),
+            Reading::NotWatched
+        ));
+    }
+    // A cluster really paused has no feed: `reading` sees `summary.paused` first.
+    let mut paused = connected(PROD);
+    paused.paused = true;
+    assert!(matches!(
+        kept_reading(
+            Some(KeepWatching::Paused),
+            false,
+            reading(&paused, Some(&healthy), Some(&discovery))
+        ),
+        Reading::NotWatched
+    ));
+    assert!(matches!(
+        kept_reading(Some(KeepWatching::SignInNeeded), true, Reading::Lost),
+        Reading::SignIn
+    ));
 }
 
 #[test]

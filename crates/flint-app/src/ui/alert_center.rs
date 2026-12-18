@@ -413,6 +413,22 @@ pub fn kept_watching(kept: Option<&KeepWatchView>) -> bool {
     kept.is_some_and(|view| !view.waiting_turn && super::clusters::watch_enabled(view))
 }
 
+/// `reading` as Keep Watching status `status` qualifies it. A live feed is always read: a
+/// cluster paused only because an unrelated kubeconfig file is unreadable keeps its foreground
+/// or running-set feed, and one really paused has none, since [`reading`] sees `summary.paused`.
+fn kept_reading(status: Option<KeepWatching>, watching: bool, reading: Reading<'_>) -> Reading<'_> {
+    let live = matches!(reading, Reading::Feed { .. } | Reading::Kept { .. });
+    match status {
+        Some(KeepWatching::Paused) if !live => Reading::NotWatched,
+        Some(KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming)
+            if watching && matches!(reading, Reading::Lost | Reading::NotWatched) =>
+        {
+            Reading::SignIn
+        }
+        _ => reading,
+    }
+}
+
 fn coverage_loss(snapshot: &TelemetrySnapshot) -> CoverageLoss {
     // Optional APIs absent from this cluster are checked. Prefer actionable
     // authentication failures to a generic watch error from another kind.
@@ -935,15 +951,17 @@ impl AlertTracker {
                                 partial: &partial,
                             };
                             let engine = self.engine_of(&input.cluster);
-                            if input.watching && !full {
+                            if !input.watching {
+                                engine.observe(&input.cluster, now, pass)
+                            } else if full {
+                                engine.observe_full_check(&input.cluster, now, pass)
+                            } else {
                                 engine.observe_coverage_loss(
                                     &input.cluster,
                                     now,
                                     pass,
                                     coverage_loss(snapshot),
                                 )
-                            } else {
-                                engine.observe(&input.cluster, now, pass)
                             }
                         }
                         ClusterSnapshot::Unavailable => self.unavailable(input, now),
@@ -1671,10 +1689,10 @@ impl AlertCenter {
     fn sync_enabled(&mut self, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
         let readable = model.settings_error.is_none();
-        let delay = model.settings.coverage_loss_after_seconds.map_or_else(
-            || AlertConfig::default().coverage_loss_after,
-            |seconds| SignedDuration::from_secs(i64::from(seconds)),
-        );
+        let delay = model
+            .settings
+            .coverage_loss_after()
+            .unwrap_or_else(|| AlertConfig::default().coverage_loss_after);
         self.tracker.engine.set_coverage_loss_after(delay);
         self.tracker.quiet_engine.set_coverage_loss_after(delay);
         let watching = model.any_kept_watching();
@@ -1807,16 +1825,11 @@ impl AlertCenter {
                 );
                 let view = model.keep_watching(id);
                 let watching = !summary.paused && kept_watching(view);
-                let reading = feed_reading(summary, feed.as_ref(), slot);
-                let reading = match view.map(|view| view.status) {
-                    Some(KeepWatching::Paused) => Reading::NotWatched,
-                    Some(KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming)
-                        if watching && matches!(reading, Reading::Lost | Reading::NotWatched) =>
-                    {
-                        Reading::SignIn
-                    }
-                    _ => reading,
-                };
+                let reading = kept_reading(
+                    view.map(|view| view.status),
+                    watching,
+                    feed_reading(summary, feed.as_ref(), slot),
+                );
                 TrackerInput {
                     cluster: Arc::from(id),
                     origin: AlertOrigin::of(summary),

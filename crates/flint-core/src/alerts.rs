@@ -689,6 +689,20 @@ struct ClusterState {
     /// It has had a pass that could read it. One tracked only because it was expected to be
     /// readable has not, and is dropped once that expectation ends.
     read: bool,
+    /// Its last pass came from a kept feed, judged by the coverage-loss policy.
+    kept: bool,
+    /// Its last pass verified some kind, so the ordinary policy would have read it.
+    verified_any: bool,
+}
+
+/// Which outage policy judges a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Policy {
+    /// Any verified kind ends an outage; one reports after [`AlertConfig::unavailable_after`].
+    Ordinary,
+    /// A kept feed: only a full check (`None`) ends an outage, and a loss reports after
+    /// [`AlertConfig::coverage_loss_after`].
+    Kept(Option<CoverageLoss>),
 }
 
 /// Availability changes sent across all clusters in the current window. A change held back here
@@ -880,7 +894,21 @@ impl ClusterState {
             unavailable_announced: None,
             last_untracked: HashMap::new(),
             read: false,
+            kept: false,
+            verified_any: false,
         }
+    }
+
+    /// Moves to `policy`. A switch restarts any pending outage, so neither policy's grace counts
+    /// time spent under the other. Returns whether the cluster just left Keep Watching.
+    fn enter(&mut self, policy: Policy) -> bool {
+        let kept = matches!(policy, Policy::Kept(_));
+        if self.kept == kept {
+            return false;
+        }
+        self.kept = kept;
+        self.unavailable_since = None;
+        !kept
     }
 
     /// Pulls stored times back to `now`, so a wall clock set back cannot stall a timer.
@@ -963,10 +991,20 @@ impl AlertEngine {
         now: Timestamp,
         snapshot: ClusterSnapshot<'_>,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
-        self.observe_pass(cluster, now, snapshot, None)
+        self.observe_pass(cluster, now, snapshot, Policy::Ordinary)
     }
 
-    /// Report a missing or incomplete check on a kept feed. Use `observe` for
+    /// A full check of a kept feed: it ends a coverage loss, as [`Self::observe`] would.
+    pub fn observe_full_check(
+        &mut self,
+        cluster: &Arc<str>,
+        now: Timestamp,
+        snapshot: ClusterSnapshot<'_>,
+    ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
+        self.observe_pass(cluster, now, snapshot, Policy::Kept(None))
+    }
+
+    /// Report a missing or incomplete check on a kept feed. Use [`Self::observe_full_check`] for
     /// the next full check. A partial pass still judges the kinds it verified.
     pub fn observe_coverage_loss(
         &mut self,
@@ -975,7 +1013,7 @@ impl AlertEngine {
         snapshot: ClusterSnapshot<'_>,
         reason: CoverageLoss,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
-        self.observe_pass(cluster, now, snapshot, Some(reason))
+        self.observe_pass(cluster, now, snapshot, Policy::Kept(Some(reason)))
     }
 
     fn observe_pass(
@@ -983,18 +1021,19 @@ impl AlertEngine {
         cluster: &Arc<str>,
         now: Timestamp,
         snapshot: ClusterSnapshot<'_>,
-        loss: Option<CoverageLoss>,
+        policy: Policy,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
         match snapshot {
             ClusterSnapshot::Unavailable => {
-                if loss.is_some() {
+                if let Policy::Kept(loss) = policy {
                     self.admit(cluster, now)?;
-                    return Ok(self.observe_unavailable(cluster, now, loss));
+                    let loss = loss.unwrap_or(CoverageLoss::Unreachable);
+                    return Ok(self.observe_unavailable(cluster, now, Policy::Kept(Some(loss))));
                 }
                 if self.expected_only(cluster) {
                     self.forget(cluster);
                 }
-                Ok(self.observe_unavailable(cluster, now, None))
+                Ok(self.observe_unavailable(cluster, now, policy))
             }
             ClusterSnapshot::Available {
                 problems,
@@ -1012,7 +1051,7 @@ impl AlertEngine {
                     unverified,
                     partial,
                 };
-                Ok(self.observe_available(cluster, now, &pass, loss))
+                Ok(self.observe_available(cluster, now, &pass, policy))
             }
         }
     }
@@ -1110,10 +1149,16 @@ impl AlertEngine {
         &mut self,
         cluster: &Arc<str>,
         now: Timestamp,
-        reason: Option<CoverageLoss>,
+        policy: Policy,
     ) -> Vec<AlertEvent> {
         let Some(state) = self.clusters.get_mut(cluster) else {
             return Vec::new();
+        };
+        state.enter(policy);
+        state.verified_any = false;
+        let reason = match policy {
+            Policy::Kept(loss) => loss,
+            Policy::Ordinary => None,
         };
         state.clamp_times(now);
         state.window.roll(now, self.config.burst_window);
@@ -1138,11 +1183,16 @@ impl AlertEngine {
         cluster: &Arc<str>,
         now: Timestamp,
         pass: &ReadPass<'_>,
-        loss: Option<CoverageLoss>,
+        policy: Policy,
     ) -> Vec<AlertEvent> {
         let config = self.config;
         let Some(state) = self.clusters.get_mut(cluster) else {
             return Vec::new();
+        };
+        let left_kept = state.enter(policy);
+        let loss = match policy {
+            Policy::Kept(loss) => loss,
+            Policy::Ordinary => None,
         };
         state.clamp_times(now);
         state.window.roll(now, config.burst_window);
@@ -1156,10 +1206,19 @@ impl AlertEngine {
         let coverage = Coverage::of(cluster, pass, &state.baselined);
         let unchecked = coverage.unchecked.as_slice();
         // A kept feed must pass a full check. Other feeds recover on any verified kind.
-        let readable = loss.is_none() && ALL_KINDS.iter().any(|kind| !unchecked.contains(kind));
+        let verified_any = ALL_KINDS.iter().any(|kind| !unchecked.contains(kind));
+        let readable = loss.is_none() && verified_any;
         if readable {
             state.unavailable_since = None;
         }
+        // Turning Keep Watching off on a cluster that was already partly read, and still is,
+        // changes the policy, not the cluster: the coverage loss reported under it closes without
+        // a recovery. A full check is a real recovery.
+        let full = unchecked.is_empty() && pass.unverified.is_empty();
+        if left_kept && readable && state.verified_any && !full {
+            state.unavailable_reported = false;
+        }
+        state.verified_any = verified_any;
         if state.unavailable_reported && readable && self.availability.take(now, &config) {
             state.unavailable_reported = false;
             events.push(AlertEvent::ClusterAvailable {

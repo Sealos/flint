@@ -9,12 +9,31 @@ use jiff::Timestamp;
 use tokio::sync::watch;
 
 use super::{
-    Availability, CheckFailure, FailureCause, KeptCoverage, KeptDiscovery, RequestGate, SideDemand,
-    SideDemands, SideInterest, SideNeed, SideReads, Telemetry, TelemetrySnapshot,
+    Availability, CheckFailure, FailureCause, KeptCoverage, KeptDiscovery, KindCheck, RequestGate,
+    SideDemand, SideDemands, SideInterest, SideNeed, SideReads, Telemetry, TelemetrySnapshot,
 };
 use crate::cluster::{ClusterId, SafeErrorText};
 use crate::metrics_trend::TrendStore;
 use crate::recheck::ContextPin;
+
+/// The most actionable cause among every failure of `failed`: a sign-in, then a denied
+/// permission, then a generic failure. The aged snapshot drops the per-kind failures, so a later
+/// kind's sign-in failure must not be lost behind an earlier kind's timeout.
+fn actionable_cause(failed: &TelemetrySnapshot) -> FailureCause {
+    let first = match &failed.availability {
+        Availability::CannotBeChecked(Some(failure)) => Some(failure.cause),
+        _ => None,
+    };
+    let kinds = failed.kinds.iter().filter_map(|(_, check)| match check {
+        KindCheck::Failed(failure) => Some(failure.cause),
+        _ => None,
+    });
+    let causes: Vec<FailureCause> = first.into_iter().chain(kinds).collect();
+    [FailureCause::LoginFailed, FailureCause::Forbidden]
+        .into_iter()
+        .find(|cause| causes.contains(cause))
+        .unwrap_or(FailureCause::Failed)
+}
 
 /// `good` as last values: readable, its age said in the status, and worth no alert change, since
 /// a pass that could not check the cluster clears nothing and raises nothing.
@@ -252,13 +271,12 @@ impl Entry {
         self.latest.has_changed().ok()?;
         let latest = self.latest.borrow().clone();
         let snapshot = match (&latest.availability, last_good()) {
-            (Availability::CannotBeChecked(failure), Some(good)) => {
-                let cause = match failure.as_ref().map(|failure| failure.cause) {
-                    Some(cause @ (FailureCause::LoginFailed | FailureCause::Forbidden)) => cause,
-                    _ => FailureCause::Failed,
-                };
-                aged(&good, "cluster unreachable", cause, Timestamp::now())
-            }
+            (Availability::CannotBeChecked(_), Some(good)) => aged(
+                &good,
+                "cluster unreachable",
+                actionable_cause(&latest),
+                Timestamp::now(),
+            ),
             _ => latest,
         };
         Some(telemetry(snapshot, self.side.borrow().clone()))
@@ -527,7 +545,7 @@ impl TelemetryBoard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telemetry::{KindCheck, WatchedKind};
+    use crate::telemetry::WatchedKind;
 
     #[test]
     fn last_values_keep_the_cause_of_the_failed_pass() {
@@ -568,5 +586,32 @@ mod tests {
             assert_eq!(snapshot.at, good.at);
             assert_eq!(snapshot.kinds, good.kinds);
         }
+    }
+
+    #[test]
+    fn last_values_take_the_most_actionable_cause_across_kinds() {
+        let failure = |cause| CheckFailure {
+            cause,
+            detail: SafeErrorText::reduced("failed"),
+        };
+        let mixed = |causes: &[FailureCause]| {
+            let mut snapshot = TelemetrySnapshot::starting("prod".into(), Timestamp::now());
+            for (slot, cause) in snapshot.kinds.iter_mut().zip(causes) {
+                slot.1 = KindCheck::Failed(failure(*cause));
+            }
+            snapshot.availability = Availability::CannotBeChecked(Some(failure(causes[0])));
+            snapshot
+        };
+        use FailureCause::{Failed, Forbidden, LoginFailed, NotServed};
+        assert_eq!(actionable_cause(&mixed(&[Failed, Forbidden])), Forbidden);
+        assert_eq!(
+            actionable_cause(&mixed(&[Failed, LoginFailed])),
+            LoginFailed
+        );
+        assert_eq!(
+            actionable_cause(&mixed(&[Forbidden, Failed, LoginFailed])),
+            LoginFailed
+        );
+        assert_eq!(actionable_cause(&mixed(&[Failed, NotServed])), Failed);
     }
 }
