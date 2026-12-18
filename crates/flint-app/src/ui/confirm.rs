@@ -399,7 +399,7 @@ fn open_dialog(
             .when(dialog.cancel.is_empty(), |this| this.show_cancel(false))
             .when_some(default_cancel.as_ref(), |this, focus| {
                 this.keyboard(false)
-                    .footer(default_cancel_footer(&dialog, focus))
+                    .footer(default_cancel_footer(&dialog, focus, cx))
             })
             .when_some(
                 gate_focus.as_ref().zip(gated.as_ref()),
@@ -1043,33 +1043,69 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+/// What the footer of a [`DialogText::default_cancel`] confirmation says beside its buttons.
+const ENTER_CANCELS_HINT: &str = "Enter cancels";
+
+/// The look of a confirmation's OK button. Where Enter cancels, OK ends or removes something and
+/// Enter does not press it, so it is drawn as danger and nothing is highlighted as the default;
+/// where Enter confirms, OK is the default and drawn as primary.
+fn ok_variant(default_cancel: bool) -> gpui_kit::component::button::ButtonVariant {
+    use gpui_kit::component::button::ButtonVariant;
+
+    if default_cancel {
+        ButtonVariant::Danger
+    } else {
+        ButtonVariant::Primary
+    }
+}
+
 /// The buttons of a [`DialogText::default_cancel`] confirmation, as the dialog's own footer draws
-/// them but under [`DEFAULT_CANCEL`], so Enter on a button Tab reached cancels too. They answer
-/// from the description's `focus`, inside the dialog, whatever holds focus.
-fn default_cancel_footer(dialog: &DialogText, focus: &FocusHandle) -> impl IntoElement {
+/// them but under [`DEFAULT_CANCEL`], so Enter on a button Tab reached cancels too, with a hint
+/// that Enter cancels beside them. OK is drawn as danger ([`ok_variant`]). They answer from the
+/// description's `focus`, inside the dialog, whatever holds focus.
+fn default_cancel_footer(dialog: &DialogText, focus: &FocusHandle, cx: &App) -> impl IntoElement {
     use gpui_kit::base::actions::{Cancel, Confirm};
     use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::dialog::DialogFooter;
+    use gpui_kit::component::h_flex;
 
     use super::registry;
 
-    div().w_full().key_context(DEFAULT_CANCEL).child(
-        DialogFooter::new()
-            .child(
-                Button::new("cancel")
-                    .label(dialog.cancel.clone())
-                    .on_click(registry::on_click_in(focus.clone(), Cancel)),
-            )
-            .child(
-                Button::new("ok")
-                    .label(dialog.ok.clone())
-                    .primary()
-                    .on_click(registry::on_click_in(
-                        focus.clone(),
-                        Confirm { secondary: false },
-                    )),
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_3()
+        .key_context(DEFAULT_CANCEL)
+        .child(
+            div()
+                .id("confirm-enter-hint")
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .aria_label(ENTER_CANCELS_HINT)
+                .child(ENTER_CANCELS_HINT)
+                .test_support(),
+        )
+        .child(
+            div().flex_none().child(
+                DialogFooter::new()
+                    .child(
+                        Button::new("cancel")
+                            .label(dialog.cancel.clone())
+                            .on_click(registry::on_click_in(focus.clone(), Cancel)),
+                    )
+                    .child(
+                        Button::new("ok")
+                            .label(dialog.ok.clone())
+                            .with_variant(ok_variant(dialog.default_cancel))
+                            .on_click(registry::on_click_in(
+                                focus.clone(),
+                                Confirm { secondary: false },
+                            )),
+                    ),
             ),
-    )
+        )
 }
 
 /// The buttons of a gated confirmation with its note beside them. They answer from `focus`,
@@ -1118,7 +1154,7 @@ fn gated_footer(
                     .child(
                         Button::new("ok")
                             .label(dialog.ok.clone())
-                            .primary()
+                            .with_variant(ok_variant(dialog.default_cancel))
                             .disabled(state.blocked)
                             .on_click(registry::on_click_in(
                                 focus.clone(),
@@ -1574,6 +1610,51 @@ mod tests {
 
         open_text(cx, window, "Second");
         assert_eq!(shown_title(cx, window).as_deref(), Some("Second"));
+    }
+
+    // Where Enter cancels, OK is drawn as danger and the footer says Enter cancels; where Enter
+    // confirms, OK stays primary and nothing says otherwise. Enter still cancels with the hint.
+    #[gpui_kit::test]
+    async fn a_default_cancel_footer_draws_ok_as_danger_and_says_enter_cancels(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::button::ButtonVariant;
+        use gpui_kit::test::TestWindowExt as _;
+
+        assert_eq!(ok_variant(true), ButtonVariant::Danger);
+        assert_eq!(ok_variant(false), ButtonVariant::Primary);
+
+        let window = window(cx);
+        for default_cancel in [true, false] {
+            let confirmed = Rc::new(Cell::new(false));
+            let set = confirmed.clone();
+            let dialog = DialogText {
+                default_cancel,
+                ..text("Asked")
+            };
+            cx.update_window(window, |_, window, cx| {
+                open(window, cx, dialog, move |_, _| set.set(true))
+            })
+            .unwrap();
+            let hint = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window
+                        .try_find("confirm-enter-hint")
+                        .and_then(|e| e.label().map(str::to_owned))
+                })
+                .unwrap();
+            let expected = default_cancel.then(|| ENTER_CANCELS_HINT.to_owned());
+            assert_eq!(hint, expected, "default_cancel {default_cancel}");
+            cx.update_window(window, |_, window, cx| window.press("enter", cx))
+                .unwrap();
+            assert_eq!(shown_title(cx, window), None, "Enter closes it");
+            assert_eq!(
+                confirmed.get(),
+                !default_cancel,
+                "default_cancel {default_cancel}: Enter"
+            );
+        }
     }
 
     // Enter confirms a confirmation, unless it is a `default_cancel` one: Enter cancels that,
