@@ -296,6 +296,7 @@ async fn expanding_opens_empty_kinds_below_their_row_dimmed(cx: &mut TestAppCont
     );
 
     // Collapsing with a hidden kind open shows it in its discovery place, still dimmed.
+    t.click(cx, "nav-more-Workloads");
     assert_eq!(
         workload_kinds(cx),
         ["pods", "replicationcontrollers", "cronjobs.batch"]
