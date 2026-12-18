@@ -125,7 +125,6 @@ fn apply_accent(colors: &mut ThemeConfigColors, shades: &Shades) {
     colors.button_primary_foreground = c(shades.on_fill);
     colors.sidebar_primary = c(shades.fill);
     colors.sidebar_primary_foreground = c(shades.on_fill);
-    colors.ring = c(shades.fill);
     colors.caret = c(shades.fill);
     colors.drag_border = c(shades.fill);
     colors.drop_target = a(shades.fill, "33");
