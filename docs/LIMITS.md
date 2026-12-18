@@ -19,10 +19,11 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
   per kind: 3 clusters by 9 kinds by 50,000 objects, on top of the keep-watching figure above.
 - **The Linux tray needs a desktop that supports StatusNotifierItem.** While clusters are kept watching,
   closing the last window leaves Flint running (UP-159). The macOS menu bar or Linux tray item shows the worst
-  current problem severity and count across those clusters and lists clusters waiting for sign-in. Choose Open
-  Flint to bring back the window, Alerts to open the inbox, or Quit to stop watching and exit. On Linux without
-  a tray host, launch Flint again to show its window. Clicking a notification on Linux does not bring the window
-  back because `notify-send` reports no click to Flint. A launch that cannot reach the running app's socket
+  current problem severity and count across those clusters and lists clusters waiting for sign-in. A kept
+  cluster that is paused, unreachable or not read yet counts as not checked, so the count is a lower bound.
+  Choose Open Flint to bring back the window, Alerts to open the inbox, or Quit to stop watching and exit. On
+  Linux without a tray host, launch Flint again to show its window. Clicking a notification on Linux does not
+  bring the window back because `notify-send` reports no click to Flint. A launch that cannot reach the running app's socket
   (`instance.sock` in the config directory), uses different kubeconfig files (`KUBECONFIG`), or waits more than a
   few seconds for the running app to show a window starts a second app. On Linux such a second app, having no
   socket of its own, quits when its last window closes, watches or not.

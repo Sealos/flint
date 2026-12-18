@@ -49,6 +49,7 @@ impl Item {
     fn icon_name(&self) -> &str {
         match self.current.lock().unwrap().1.icon {
             Icon::Watching => "network-transmit-receive",
+            Icon::NotChecked => "network-offline",
             Icon::Warning => "dialog-warning",
             Icon::Critical => "dialog-error",
         }

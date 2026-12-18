@@ -96,7 +96,7 @@ pub struct ClustersModel {
 /// A cluster's problem counts with the snapshot they were counted from.
 type CountedProblems = (
     Arc<flint_core::telemetry::TelemetrySnapshot>,
-    Option<ProblemBadge>,
+    Option<flint_core::problem_objects::SeverityCounts>,
 );
 
 /// A cluster the person picked, with the slot and identity they picked.
@@ -603,11 +603,22 @@ impl ClustersModel {
         }
     }
 
-    pub(super) fn sidebar_problems(
+    fn sidebar_problems(
         &self,
         cluster: &ClusterSummary,
         coverage: &Coverage,
     ) -> Option<ProblemBadge> {
+        self.problem_counts(cluster, coverage)
+            .and_then(ProblemBadge::from_counts)
+    }
+
+    /// `cluster`'s problem counts, zero counts and their incomplete flag included. `None`
+    /// while nothing reads it, or its feed has not checked it.
+    pub(super) fn problem_counts(
+        &self,
+        cluster: &ClusterSummary,
+        coverage: &Coverage,
+    ) -> Option<flint_core::problem_objects::SeverityCounts> {
         if !coverage.watching() {
             return None;
         }
@@ -622,7 +633,7 @@ impl ClustersModel {
         {
             return *counts;
         }
-        let counts = sidebar_problem_counts(&feed.snapshot);
+        let counts = feed.snapshot.problem_badge();
         cache.insert(
             cluster.info.name.clone(),
             (Arc::clone(&feed.snapshot), counts),
@@ -980,6 +991,7 @@ impl ProblemBadge {
 /// marked when some checks could not run.
 ///
 /// [`TelemetrySnapshot::problem_badge`]: flint_core::telemetry::TelemetrySnapshot::problem_badge
+#[cfg(test)]
 pub fn sidebar_problem_counts(
     snapshot: &flint_core::telemetry::TelemetrySnapshot,
 ) -> Option<ProblemBadge> {

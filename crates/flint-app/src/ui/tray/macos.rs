@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{NativeIcon, TrayIcon, TrayIconBuilder};
+use tray_icon::{NativeIcon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use super::{ACTIONS, Choice, Icon, State, rebuild_sign_in_rows};
 
@@ -14,6 +14,9 @@ fn command(id: &str) -> Option<Choice> {
 }
 
 pub(super) fn start(send: async_channel::Sender<Choice>) -> impl FnMut(Option<State>) {
+    // With no handler, tray-icon keeps every pointer move over the item in an unbounded channel
+    // that nothing reads. The menu is all the item does.
+    TrayIconEvent::set_event_handler(Some(|_: TrayIconEvent| {}));
     MenuEvent::set_event_handler(Some(Arc::new(move |event| {
         if let Some(choice) = command(&event.id().0) {
             let _ = send.try_send(choice);
@@ -41,6 +44,7 @@ struct Item {
 fn show(item: &mut Option<Item>, state: State) -> gpui_kit::Result<()> {
     let icon = match state.icon {
         Icon::Watching => NativeIcon::StatusAvailable,
+        Icon::NotChecked => NativeIcon::StatusNone,
         Icon::Warning => NativeIcon::StatusPartiallyAvailable,
         Icon::Critical => NativeIcon::StatusUnavailable,
     };
