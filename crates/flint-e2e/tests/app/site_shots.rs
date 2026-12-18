@@ -679,7 +679,36 @@ fn site_set_dashboard() -> Result<()> {
         Equals(json!([])),
     )?;
     app.wait_for("/sets/open/dashboard/problems/rows", Test::at_least(1))?;
-    shoot(&app, "set-dashboard")?;
+    // A card's "Waiting for the first metrics sample" note can come back between polls, so each
+    // theme waits for every card's metrics again right before its shot, and checks after it.
+    let all_measured = |state: &Value| {
+        state["sets"]["open"]["dashboard"]["cards"]
+            .as_array()
+            .is_some_and(|cards| cards.iter().all(|card| card["note"].is_null()))
+    };
+    for (action, theme) in [
+        ("flint::AppearanceLight", "light"),
+        ("flint::AppearanceDark", "dark"),
+    ] {
+        app.dispatch(action, Value::Null)?;
+        app.wait_for("/appearance", Equals(theme.into()))?;
+        until(
+            "metrics on every card",
+            || app.state().unwrap_or(Value::Null),
+            all_measured,
+        )?;
+        app.screenshot(&format!("site-set-dashboard-{theme}"))?;
+        let state = app.state()?;
+        anyhow::ensure!(
+            all_measured(&state),
+            "a card lost its metrics during the {theme} shot"
+        );
+    }
+    let state = app.state()?;
+    std::fs::write(
+        app.screenshots_dir().join("site-set-dashboard-state.json"),
+        serde_json::to_string_pretty(&state)?,
+    )?;
     app.quit()?;
     Ok(())
 }
