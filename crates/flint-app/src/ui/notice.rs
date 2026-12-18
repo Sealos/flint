@@ -148,6 +148,22 @@ pub fn notice(
         .tooltip_show_delay(SHOW_DELAY)
 }
 
+/// Notices stacked under one another within one notice's share of the pane: past it, the stack
+/// scrolls, so many lines never push the content under them out of the window.
+pub(in crate::ui) fn notice_stack(
+    id: impl Into<ElementId>,
+    notices: impl IntoIterator<Item = AnyElement>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .flex_col()
+        .max_h(relative(MAX_PANE_SHARE))
+        .overflow_y_scroll()
+        .children(notices)
+}
+
 /// A [`notice`] with a control at its end (a Reconnect or Restart button).
 pub fn notice_with(
     id: impl Into<ElementId>,

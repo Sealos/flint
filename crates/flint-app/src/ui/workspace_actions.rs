@@ -300,8 +300,8 @@ impl Workspace {
         .bind::<StopFollowingRollouts>(|_, _, window, cx| {
             crate::ui::write_follow::stop_in(window.window_handle().window_id(), cx)
         })
-        .bind::<StopFollowingRollout>(|_, action, _, cx| {
-            crate::ui::write_follow::stop_one(action.id, cx)
+        .bind::<StopFollowingRollout>(|_, action, window, cx| {
+            crate::ui::write_follow::stop_one(action.id, window.window_handle().window_id(), cx)
         })
         .bind::<RetryConnection>(Self::retry_connection)
         .bind::<CancelConnection>(|this, _, _, cx| {
@@ -730,14 +730,10 @@ impl Workspace {
                     crate::ui::write_follow::is_following_in(window.window_handle().window_id(), cx)
                 },
             )
-            .add::<StopFollowingRollout>(
+            .when_in::<StopFollowingRollout>(
                 |_, cx| crate::ui::write_follow::is_following(cx),
-                |_, action, cx| {
-                    if crate::ui::write_follow::is_active(action.id, cx) {
-                        Ok(())
-                    } else {
-                        Err(ActionError::unavailable::<StopFollowingRollout>())
-                    }
+                |_, _, window, cx| {
+                    crate::ui::write_follow::is_following_in(window.window_handle().window_id(), cx)
                 },
             )
             .when::<OpenCompare>(|ws, cx| ws.compare_check(cx).is_ok())

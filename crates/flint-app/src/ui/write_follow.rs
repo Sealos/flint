@@ -24,7 +24,7 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, Theme};
 use gpui_kit::*;
 
-use super::notice::notice_with;
+use super::notice::{notice_stack, notice_with};
 use super::registry::{self, StopFollowingRollout, StopFollowingRollouts};
 use super::resource_actions::WriteKey;
 use super::write_confirm::{DONE_SHOWN, FAILED_SHOWN, Tone, show};
@@ -48,23 +48,32 @@ impl Global for Follows {}
 /// One rollout followed now.
 struct Active {
     key: WriteKey,
+    /// What the write did, which names its object.
+    done: String,
     text: String,
-    /// The window whose strip shows it, and whose Stop all ends it; `None` (no window) shows it
-    /// in every window.
+    /// The window whose strip shows it, and whose Stop all ends it; `None` (a confirmation
+    /// without a window) is shown in none and stopped only as every follow is.
     window: Option<WindowId>,
 }
 
 impl Active {
     fn shown_in(&self, window: WindowId) -> bool {
-        self.window.is_none_or(|own| own == window)
+        self.window == Some(window)
     }
 }
 
 impl Follows {
     /// Adds a line for a write to `key`, shown in `window`, and says which it is.
-    fn add(&mut self, key: WriteKey, text: String, window: Option<WindowId>) -> u64 {
+    fn add(&mut self, key: WriteKey, done: String, window: Option<WindowId>) -> u64 {
         self.next += 1;
-        self.active.insert(self.next, Active { key, text, window });
+        let text = format!("{done} {FOLLOWING}");
+        let active = Active {
+            key,
+            done,
+            text,
+            window,
+        };
+        self.active.insert(self.next, active);
         self.next
     }
 
@@ -98,8 +107,8 @@ pub(in crate::ui) fn start(
     window: Option<WindowId>,
     cx: &mut App,
 ) -> Followed {
-    let text = format!("{done} {FOLLOWING}");
-    let id = cx.update_default_global::<Follows, _>(|follows, _| follows.add(key, text, window));
+    let id =
+        cx.update_default_global::<Follows, _>(|follows, _| follows.add(key, done.clone(), window));
     cx.refresh_windows();
     Followed { id, done }
 }
@@ -109,10 +118,10 @@ pub(in crate::ui) fn stop_object(key: &WriteKey, cx: &mut App) {
     remove_where(|_, active| active.key == *key, cx);
 }
 
-/// Ends the follow on line `id` alone, saying nothing (its row's Stop following). Its reads stop
-/// at their next check; every other follow goes on.
-pub(in crate::ui) fn stop_one(id: u64, cx: &mut App) {
-    remove_where(|line, _| line == id, cx);
+/// Ends the follow on line `id` alone, if `window`'s strip shows it, saying nothing (its row's
+/// Stop following). Its reads stop at their next check; every other follow goes on.
+pub(in crate::ui) fn stop_one(id: u64, window: WindowId, cx: &mut App) {
+    remove_where(|line, active| line == id && active.shown_in(window), cx);
 }
 
 /// Ends every follow `window`'s strip shows, saying nothing (Stop all). Follows shown in other
@@ -140,8 +149,7 @@ fn remove_where(gone: impl Fn(u64, &Active) -> bool, cx: &mut App) {
     }
 }
 
-/// Whether line `id` is still followed.
-pub(in crate::ui) fn is_active(id: u64, cx: &App) -> bool {
+fn is_active(id: u64, cx: &App) -> bool {
     cx.try_global::<Follows>()
         .is_some_and(|follows| follows.active.contains_key(&id))
 }
@@ -252,18 +260,19 @@ fn stop_all_label(count: usize) -> Option<String> {
     (count > 1).then(|| format!("Stop all ({count})"))
 }
 
-/// `window`'s strips of the rollouts followed now: one line each with its own Stop following,
-/// then Stop all once there are several.
+/// `window`'s strips of the rollouts followed now: Stop all once there are several, then one
+/// line each with its own Stop following, in a stack that scrolls past its share of the pane.
 pub(in crate::ui) fn follow_strips(window: WindowId, theme: &Theme, cx: &App) -> Vec<AnyElement> {
     let Some(follows) = cx.try_global::<Follows>() else {
         return Vec::new();
     };
-    let mut strips: Vec<AnyElement> = follows
+    let rows: Vec<AnyElement> = follows
         .shown_in(window)
         .map(|(id, active)| {
             let text = active.text.clone();
             let stop = Button::new(("write-stop-following", id))
                 .label("Stop following")
+                .accessibility_label(format!("Stop following: {}", active.done))
                 .xsmall()
                 .on_click(registry::on_click(StopFollowingRollout { id }));
             notice_with(("write-following", id), text.clone(), theme.info, stop)
@@ -272,8 +281,12 @@ pub(in crate::ui) fn follow_strips(window: WindowId, theme: &Theme, cx: &App) ->
                 .into_any_element()
         })
         .collect();
-    if let Some(label) = stop_all_label(strips.len()) {
-        let text = format!("Following {} rollouts.", strips.len());
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut strips = Vec::new();
+    if let Some(label) = stop_all_label(rows.len()) {
+        let text = format!("Following {} rollouts.", rows.len());
         let stop = Button::new("write-stop-following-all")
             .label(label)
             .xsmall()
@@ -285,6 +298,7 @@ pub(in crate::ui) fn follow_strips(window: WindowId, theme: &Theme, cx: &App) ->
                 .into_any_element(),
         );
     }
+    strips.push(notice_stack("write-following", rows).into_any_element());
     strips
 }
 
@@ -387,7 +401,7 @@ mod tests {
     fn shown(follows: &Follows, window: WindowId) -> Vec<String> {
         follows
             .shown_in(window)
-            .map(|(_, active)| active.text.clone())
+            .map(|(_, active)| active.done.clone())
             .collect()
     }
 
@@ -426,21 +440,30 @@ mod tests {
             let web = start(key("web"), "Scaled web.".to_owned(), Some(here), cx);
             let api = start(key("api"), "Scaled api.".to_owned(), Some(here), cx);
             let db = start(key("db"), "Scaled db.".to_owned(), Some(there), cx);
-            let anywhere = start(key("cache"), "Scaled cache.".to_owned(), None, cx);
+            let windowless = start(key("cache"), "Scaled cache.".to_owned(), None, cx);
             assert!(is_following_in(here, cx) && is_following_in(there, cx));
 
-            stop_one(web.id, cx);
+            stop_one(db.id, here, cx);
+            assert!(
+                is_active(db.id, cx),
+                "another window's line is not stopped from here"
+            );
+            stop_one(web.id, here, cx);
             assert!(!is_active(web.id, cx));
-            assert!(is_active(api.id, cx) && is_active(db.id, cx) && is_active(anywhere.id, cx));
+            assert!(is_active(api.id, cx) && is_active(db.id, cx));
 
             stop_in(here, cx);
             assert!(!is_active(api.id, cx), "this window's follow ends");
-            assert!(!is_active(anywhere.id, cx), "a follow shown here too ends");
             assert!(is_active(db.id, cx), "the other window's follow goes on");
+            assert!(
+                is_active(windowless.id, cx),
+                "a follow of no window is not this one's"
+            );
             assert!(!is_following_in(here, cx));
             assert!(is_following_in(there, cx) && is_following(cx));
 
             stop_object(&key("db"), cx);
+            stop_object(&key("cache"), cx);
             assert!(!is_following(cx));
         });
     }
