@@ -277,6 +277,8 @@ pub struct HelmView {
     selected: Option<usize>,
     /// The selected release's name and namespace, kept across a refresh.
     last_selected: Option<(String, String)>,
+    /// A release (namespace, name) to select once the list holds it, as a problem asks for.
+    wanted: Option<(String, String)>,
     pane: Pane,
     content: Load<Lines>,
     list_scroll: UniformListScrollHandle,
@@ -354,6 +356,7 @@ impl HelmView {
             truncated: false,
             selected: None,
             last_selected: None,
+            wanted: None,
             pane: Pane::Details,
             content: Load::Loading,
             list_scroll: UniformListScrollHandle::new(),
@@ -483,6 +486,7 @@ impl HelmView {
             .selected_or_last()
             .map(|(name, namespace)| (name.to_owned(), namespace.to_owned()));
         self.refreshing = false;
+        let pending = self.wanted.take();
         let kept = matches!(self.releases, Load::Ready(_));
         // A list is not given up for a shorter part of one, whether or not it was part of one
         // itself: that read failed.
@@ -510,10 +514,21 @@ impl HelmView {
                 self.limited = (!notes.is_empty()).then(|| notes.join(" "));
                 self.read_at = Some(jiff::Timestamp::now());
                 self.read_error = None;
-                self.selected = keep_selection(
-                    &releases,
-                    previous.as_ref().map(|(n, s)| (n.as_str(), s.as_str())),
-                );
+                let wanted = pending.and_then(|(namespace, name)| {
+                    releases
+                        .iter()
+                        .position(|r| r.name == name && r.namespace == namespace)
+                });
+                self.selected = wanted.or_else(|| {
+                    keep_selection(
+                        &releases,
+                        previous.as_ref().map(|(n, s)| (n.as_str(), s.as_str())),
+                    )
+                });
+                if wanted.is_some() {
+                    self.list_scroll
+                        .scroll_to_item(self.selected.unwrap_or(0), ScrollStrategy::Nearest);
+                }
                 self.last_selected = self
                     .selected
                     .and_then(|ix| releases.get(ix))
@@ -596,6 +611,21 @@ impl HelmView {
         }
     }
 
+    /// Selects the release named, now if the list holds it, else once the list is read.
+    pub(in crate::ui) fn select_when_ready(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        // The previous list stays ready while a refresh is in flight.
+        if self.try_select_named(namespace, name, cx) {
+            self.wanted = None;
+        } else {
+            self.wanted = Some((namespace.to_owned(), name.to_owned()));
+        }
+    }
+
     /// Selects the release named, if the list holds it.
     pub(in crate::ui) fn select_named(
         &mut self,
@@ -603,15 +633,21 @@ impl HelmView {
         name: &str,
         cx: &mut Context<Self>,
     ) {
+        self.try_select_named(namespace, name, cx);
+    }
+
+    fn try_select_named(&mut self, namespace: &str, name: &str, cx: &mut Context<Self>) -> bool {
         let Load::Ready(releases) = &self.releases else {
-            return;
+            return false;
         };
-        if let Some(ix) = releases
+        let Some(ix) = releases
             .iter()
             .position(|r| r.name == name && r.namespace == namespace)
-        {
-            self.select(ix, cx);
-        }
+        else {
+            return false;
+        };
+        self.select(ix, cx);
+        true
     }
 
     pub(in crate::ui) fn set_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
@@ -1550,6 +1586,91 @@ mod tests {
         view.update(cx, |view, cx| view.list_loaded(Ok(list(Vec::new())), cx));
         let cleared = view.read_with(cx, |view, _| view.limited.is_none());
         assert!(cleared);
+    }
+
+    // covers #1339: opening a failed release from a problem row selects that release, whether
+    // the list is read before or after the request.
+    #[gpui_kit::test]
+    async fn a_requested_release_is_selected_when_the_list_arrives(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = open_helm(cx, &t);
+        t.wait_for_element(cx, "helm-releases-view").await;
+        let list = || HelmOutput::Releases {
+            releases: [
+                release("api", "demo"),
+                release("web", "demo"),
+                release("web", "other"),
+            ]
+            .into(),
+            truncated: false,
+            timed_out: false,
+            limited: Vec::new(),
+        };
+        let selected = |cx: &mut gpui_kit::TestAppContext| {
+            view.read_with(cx, |view, _| {
+                view.selected
+                    .and_then(|ix| match &view.releases {
+                        Load::Ready(releases) => releases.get(ix).cloned(),
+                        _ => None,
+                    })
+                    .map(|r| (r.namespace, r.name))
+            })
+        };
+
+        view.update(cx, |view, cx| {
+            view.releases = Load::Loading;
+            view.select_when_ready("other", "web", cx);
+            view.list_loaded(Ok(list()), cx);
+        });
+        assert_eq!(selected(cx), Some(("other".into(), "web".into())));
+
+        view.update(cx, |view, cx| view.select_when_ready("demo", "web", cx));
+        assert_eq!(selected(cx), Some(("demo".into(), "web".into())));
+
+        // A release the list lacks leaves the selection alone.
+        view.update(cx, |view, cx| {
+            view.select_when_ready("demo", "gone", cx);
+            view.list_loaded(Ok(list()), cx);
+            assert!(view.wanted.is_none());
+        });
+        assert_eq!(selected(cx), Some(("demo".into(), "web".into())));
+    }
+
+    #[gpui_kit::test]
+    async fn a_requested_release_missing_from_the_cached_list_is_selected_on_refresh(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = open_helm(cx, &t);
+        t.wait_for_element(cx, "helm-releases-view").await;
+        let list = |names: &[&str]| HelmOutput::Releases {
+            releases: names.iter().map(|name| release(name, "demo")).collect(),
+            truncated: false,
+            timed_out: false,
+            limited: Vec::new(),
+        };
+
+        view.update(cx, |view, cx| {
+            view.list_loaded(Ok(list(&["api"])), cx);
+            view.refreshing = true;
+            view.select_when_ready("demo", "web", cx);
+            assert_eq!(view.selected, Some(0));
+            view.list_loaded(Ok(list(&["api", "web"])), cx);
+            assert_eq!(view.selected, Some(1));
+            assert!(view.wanted.is_none());
+
+            view.select_when_ready("demo", "api", cx);
+            assert_eq!(view.selected, Some(0));
+            assert!(view.wanted.is_none());
+
+            view.select_when_ready("demo", "missing", cx);
+            view.list_loaded(Err(HelmError::NotRead), cx);
+            assert!(view.wanted.is_none());
+        });
     }
 
     // A read that ran out of time shows its rows and says they are not all; a longer list read

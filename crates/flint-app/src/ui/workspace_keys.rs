@@ -726,6 +726,11 @@ impl Workspace {
             && let Some(cluster) = action.cluster.clone()
         {
             self.show_helm_releases(&ShowHelmReleases { cluster }, window, cx);
+            if let Some(namespace) = action.namespace.as_deref() {
+                self.on_helm(cx, |view, cx| {
+                    view.select_when_ready(namespace, &action.name, cx);
+                });
+            }
             return;
         }
         if self.sets.is_open() && action.cluster.is_some() {
