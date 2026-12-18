@@ -269,8 +269,22 @@ fn handover_keeps_context_identifiers_and_redacts_unsafe_names() {
 }
 
 #[test]
+fn a_gitops_incident_is_found_by_its_namespace() {
+    let rows = [incident("prod", 1, every_event("prod").remove(3))];
+    let found = |namespace| {
+        let filter = IncidentFilter {
+            namespace: Some(namespace),
+            ..Default::default()
+        };
+        filter.query(&rows).len()
+    };
+    assert_eq!((found("ops"), found("demo")), (1, 0));
+    assert!(handover(&rows).contains("ops/web"));
+}
+
+#[test]
 fn query_and_timeline_respect_cluster_pins_and_handover_uses_only_safe_fields() {
-    let mut row = incident("prod", 1, every_event("prod").remove(3));
+    let mut row = incident("prod", 1, every_event("prod").remove(4));
     row.title = "secret title".into();
     row.body = "secret body".into();
     row.server = "https://secret@prod".into();
