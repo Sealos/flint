@@ -128,6 +128,12 @@ pub(super) fn subject_parts(subject: &ProblemSubject) -> (&'static str, &'static
             subject.namespace.as_deref().unwrap_or_default(),
             &subject.name,
         ),
+        ProblemSubject::GitOps {
+            kind,
+            namespace,
+            name,
+            ..
+        } => (kind.qualified_plural(), kind.kind(), namespace, name),
         ProblemSubject::HelmRelease { namespace, name } => {
             (HELM_RELEASES_KIND, "Helm release", namespace, name)
         }

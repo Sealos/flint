@@ -293,6 +293,7 @@ enum ObjectIdentity<'a> {
     Scaler(Scaler, Option<&'a str>),
     ExternalSecrets(crate::external_secrets::EsKind, Option<&'a str>),
     HelmRelease,
+    GitOps(crate::problems::GitOpsKind, Option<&'a str>),
 }
 
 impl<'a> From<&'a ProblemSubject> for ObjectKey<'a> {
@@ -353,6 +354,16 @@ impl<'a> From<&'a ProblemSubject> for ObjectKey<'a> {
                 subject.name.as_str(),
                 subject.namespace.as_deref().unwrap_or_default(),
                 ObjectIdentity::ExternalSecrets(subject.kind, subject.uid.as_deref()),
+            ),
+            ProblemSubject::GitOps {
+                kind,
+                name,
+                namespace,
+                uid,
+            } => (
+                name.as_str(),
+                namespace.as_str(),
+                ObjectIdentity::GitOps(*kind, uid.as_deref()),
             ),
             ProblemSubject::HelmRelease { namespace, name } => (
                 name.as_str(),

@@ -5,7 +5,7 @@
 //! and every kind stays unchecked. Each round asks only whether the resources problems are read
 //! from are served, and what it found is kept as a [`KeptCoverage`] of fixed size.
 //!
-//! A round sends at most ten requests, one at a time, and every feed takes
+//! A round sends at most thirteen requests, one at a time, and every feed takes
 //! its turns from one [`DiscoveryPace`]. Every request and every publication asks the connection's
 //! grant first, so ending the grant stops discovery without waiting for the manager.
 
@@ -25,7 +25,7 @@ use crate::auth_plugin::HeldTokenOnly;
 use crate::cluster;
 use crate::connection::policy::{CredentialGrant, CredentialLease};
 use crate::external_secrets::GROUP as EXTERNAL_SECRETS_GROUP;
-use crate::problems::{ProblemKind, Scaler};
+use crate::problems::{GitOpsKind, ProblemKind, Scaler};
 use crate::read::DISCOVERY_REQUEST_TIMEOUT;
 
 const RETRY_MIN: Duration = Duration::from_secs(1);
@@ -43,21 +43,24 @@ const REQUEST_GAP: Duration = Duration::from_millis(50);
 #[cfg(test)]
 const MAX_REQUESTS_PER_ROUND: usize = 4 + GROUPS.len();
 
-const PODS: u16 = 1 << 0;
-const NODES: u16 = 1 << 1;
-const REPLICA_SETS: u16 = 1 << 2;
-const DEPLOYMENTS: u16 = 1 << 3;
-const STATEFUL_SETS: u16 = 1 << 4;
-const DAEMON_SETS: u16 = 1 << 5;
-const JOBS: u16 = 1 << 6;
-const HPAS: u16 = 1 << 7;
-const SCALED_OBJECTS: u16 = 1 << 8;
-const NODE_POOLS: u16 = 1 << 9;
-const NODE_CLAIMS: u16 = 1 << 10;
+const PODS: u32 = 1 << 0;
+const NODES: u32 = 1 << 1;
+const REPLICA_SETS: u32 = 1 << 2;
+const DEPLOYMENTS: u32 = 1 << 3;
+const STATEFUL_SETS: u32 = 1 << 4;
+const DAEMON_SETS: u32 = 1 << 5;
+const JOBS: u32 = 1 << 6;
+const HPAS: u32 = 1 << 7;
+const SCALED_OBJECTS: u32 = 1 << 8;
+const NODE_POOLS: u32 = 1 << 9;
+const NODE_CLAIMS: u32 = 1 << 10;
 // One complete discovery answer vouches for the entire optional group.
-const EXTERNAL_SECRETS: u16 = 1 << 11;
-const SECRETS: u16 = 1 << 12;
-const CONFIG_MAPS: u16 = 1 << 13;
+const EXTERNAL_SECRETS: u32 = 1 << 11;
+const SECRETS: u32 = 1 << 12;
+const CONFIG_MAPS: u32 = 1 << 13;
+const ARGO_APPLICATIONS: u32 = 1 << 14;
+const FLUX_KUSTOMIZATIONS: u32 = 1 << 15;
+const FLUX_HELM_RELEASES: u32 = 1 << 16;
 
 /// A group the feed reads, at the version it reads, with the resources problems come from.
 ///
@@ -66,18 +69,18 @@ const CONFIG_MAPS: u16 = 1 << 13;
 struct Group {
     name: &'static str,
     version: &'static str,
-    resources: &'static [(&'static str, u16)],
+    resources: &'static [(&'static str, u32)],
     optional: bool,
 }
 
 impl Group {
     /// Every resource's bit.
-    fn all(&self) -> u16 {
+    fn all(&self) -> u32 {
         self.resources.iter().fold(0, |all, (_, bit)| all | bit)
     }
 }
 
-const GROUPS: [Group; 6] = [
+const GROUPS: [Group; 9] = [
     Group {
         name: "",
         version: "v1",
@@ -124,10 +127,31 @@ const GROUPS: [Group; 6] = [
         resources: &[("nodepools", NODE_POOLS), ("nodeclaims", NODE_CLAIMS)],
         optional: true,
     },
+    Group {
+        name: GitOpsKind::ArgoApplication.group(),
+        version: GitOpsKind::ArgoApplication.version(),
+        resources: &[(GitOpsKind::ArgoApplication.resource(), ARGO_APPLICATIONS)],
+        optional: true,
+    },
+    Group {
+        name: GitOpsKind::FluxKustomization.group(),
+        version: GitOpsKind::FluxKustomization.version(),
+        resources: &[(
+            GitOpsKind::FluxKustomization.resource(),
+            FLUX_KUSTOMIZATIONS,
+        )],
+        optional: true,
+    },
+    Group {
+        name: GitOpsKind::FluxHelmRelease.group(),
+        version: GitOpsKind::FluxHelmRelease.version(),
+        resources: &[(GitOpsKind::FluxHelmRelease.resource(), FLUX_HELM_RELEASES)],
+        optional: true,
+    },
 ];
 
 /// The resources `kind` is read from. A pod's owner is read through its ReplicaSet.
-const fn needs(kind: ProblemKind) -> u16 {
+const fn needs(kind: ProblemKind) -> u32 {
     match kind {
         ProblemKind::CrashLoop
         | ProblemKind::OomKilled
@@ -142,6 +166,9 @@ const fn needs(kind: ProblemKind) -> u16 {
         ProblemKind::Scaling(Scaler::NodePool, _) => NODE_POOLS,
         ProblemKind::Scaling(Scaler::NodeClaim, _) => NODE_CLAIMS,
         ProblemKind::ExternalSecrets(..) => EXTERNAL_SECRETS,
+        ProblemKind::GitOps(GitOpsKind::ArgoApplication, _) => ARGO_APPLICATIONS,
+        ProblemKind::GitOps(GitOpsKind::FluxKustomization, _) => FLUX_KUSTOMIZATIONS,
+        ProblemKind::GitOps(GitOpsKind::FluxHelmRelease, _) => FLUX_HELM_RELEASES,
         // Helm keeps a release in Secrets, or in ConfigMaps.
         ProblemKind::HelmRelease(_) => SECRETS | CONFIG_MAPS,
     }
@@ -150,7 +177,7 @@ const fn needs(kind: ProblemKind) -> u16 {
 /// Which resources a kept connection last confirmed, and until when that counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeptCoverage {
-    served: u16,
+    served: u32,
     until: Option<Instant>,
 }
 
@@ -175,7 +202,7 @@ impl KeptCoverage {
             .collect()
     }
 
-    fn complete(served: u16) -> bool {
+    fn complete(served: u32) -> bool {
         ProblemKind::ALL
             .iter()
             .all(|kind| served & needs(*kind) == needs(*kind))
@@ -220,7 +247,7 @@ struct DiscoveryCache {
 }
 
 #[derive(Default)]
-struct CachedDiscovery(Option<(Digest, Option<u16>)>);
+struct CachedDiscovery(Option<(Digest, Option<u32>)>);
 
 enum AggregatedError {
     Unsupported,
@@ -232,8 +259,8 @@ impl CachedDiscovery {
     fn read(
         &mut self,
         body: &str,
-        decode: impl FnOnce(&str) -> Result<Option<u16>, serde_json::Error>,
-    ) -> Result<(Option<u16>, bool), serde_json::Error> {
+        decode: impl FnOnce(&str) -> Result<Option<u32>, serde_json::Error>,
+    ) -> Result<(Option<u32>, bool), serde_json::Error> {
         let fingerprint = digest::digest(&digest::SHA256, body.as_bytes());
         if let Some((last, served)) = &self.0
             && last.as_ref() == fingerprint.as_ref()
@@ -356,8 +383,8 @@ impl KeptDiscovery {
         &self,
         client: &kube::Client,
         cache: &mut DiscoveryCache,
-        so_far: &mut u16,
-    ) -> Option<(u16, bool)> {
+        so_far: &mut u32,
+    ) -> Option<(u32, bool)> {
         match self.served_aggregated(client, cache, so_far).await {
             Ok(coverage) => Some(coverage),
             Err(AggregatedError::Unsupported) => {
@@ -374,8 +401,8 @@ impl KeptDiscovery {
         &self,
         client: &kube::Client,
         cache: &mut DiscoveryCache,
-        so_far: &mut u16,
-    ) -> Result<(u16, bool), AggregatedError> {
+        so_far: &mut u32,
+    ) -> Result<(u32, bool), AggregatedError> {
         let (core, core_unchanged) = self
             .aggregated(client, "/api", &mut cache.core, served_in_core)
             .await?;
@@ -393,8 +420,8 @@ impl KeptDiscovery {
         client: &kube::Client,
         path: &str,
         cache: &mut CachedDiscovery,
-        project: impl FnOnce(&APIGroupDiscoveryList) -> Option<u16>,
-    ) -> Result<(u16, bool), AggregatedError> {
+        project: impl FnOnce(&APIGroupDiscoveryList) -> Option<u32>,
+    ) -> Result<(u32, bool), AggregatedError> {
         let request = http::Request::get(path)
             .header(http::header::ACCEPT, ACCEPT_AGGREGATED_DISCOVERY_V2)
             .body(Vec::new())
@@ -419,7 +446,7 @@ impl KeptDiscovery {
 
     /// For a server without aggregated discovery: one request per group problems are read from,
     /// however many groups it has. A group that cannot be read vouches for none of its resources.
-    async fn served_by_group(&self, client: &kube::Client, served: &mut u16) -> u16 {
+    async fn served_by_group(&self, client: &kube::Client, served: &mut u32) -> u32 {
         for group in &GROUPS {
             let answer = if group.name.is_empty() {
                 self.ask(client.list_core_api_resources(group.version))
@@ -493,13 +520,13 @@ fn not_aggregated(error: &kube::Error) -> bool {
     }
 }
 
-fn served_in_core(core: &APIGroupDiscoveryList) -> Option<u16> {
+fn served_in_core(core: &APIGroupDiscoveryList) -> Option<u32> {
     core.items
         .first()
         .map(|listed| served_of(listed, &GROUPS[0]))
 }
 
-fn served_in_apis(apis: &APIGroupDiscoveryList) -> u16 {
+fn served_in_apis(apis: &APIGroupDiscoveryList) -> u32 {
     let mut served = 0;
     for group in &GROUPS[1..] {
         let listed = apis.items.iter().find(|listed| {
@@ -521,7 +548,7 @@ fn served_in_apis(apis: &APIGroupDiscoveryList) -> u16 {
     served
 }
 
-fn served_of(listed: &APIGroupDiscovery, group: &Group) -> u16 {
+fn served_of(listed: &APIGroupDiscovery, group: &Group) -> u32 {
     let Some(version) = listed
         .versions
         .iter()
@@ -778,6 +805,9 @@ mod tests {
             | SCALED_OBJECTS
             | NODE_POOLS
             | NODE_CLAIMS
+            | ARGO_APPLICATIONS
+            | FLUX_KUSTOMIZATIONS
+            | FLUX_HELM_RELEASES
             | EXTERNAL_SECRETS;
         assert_eq!(
             cache.read(&original, decode).unwrap(),
@@ -1007,7 +1037,14 @@ mod tests {
                     EsKind::ClusterSecretStore,
                     ExternalSecretsIssue::StoreNotReady
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(
+                ProblemKind::ALL
+                    .into_iter()
+                    .filter(|kind| matches!(kind, ProblemKind::GitOps(..)))
+            )
+            .collect::<Vec<_>>(),
             "only the kinds read from the groups the round did not reach are unchecked"
         );
     }
@@ -1074,6 +1111,9 @@ mod tests {
             | SCALED_OBJECTS
             | NODE_POOLS
             | NODE_CLAIMS
+            | ARGO_APPLICATIONS
+            | FLUX_KUSTOMIZATIONS
+            | FLUX_HELM_RELEASES
             | EXTERNAL_SECRETS
             | SECRETS
             | CONFIG_MAPS;
@@ -1171,7 +1211,7 @@ mod tests {
     #[test]
     fn up_141_coverage_is_a_small_fixed_size_value() {
         assert!(size_of::<KeptCoverage>() <= 32);
-        assert_eq!(MAX_REQUESTS_PER_ROUND, 10);
+        assert_eq!(MAX_REQUESTS_PER_ROUND, 13);
     }
 
     // covers UP-141

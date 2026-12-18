@@ -60,10 +60,13 @@ pub enum ProblemListKind {
     ClusterExternalSecrets,
     SecretStores,
     ClusterSecretStores,
+    ArgoApplications,
+    FluxKustomizations,
+    FluxHelmReleases,
 }
 
 impl ProblemListKind {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 17] = [
         Self::Pods,
         Self::Nodes,
         Self::Jobs,
@@ -78,6 +81,9 @@ impl ProblemListKind {
         Self::ClusterExternalSecrets,
         Self::SecretStores,
         Self::ClusterSecretStores,
+        Self::ArgoApplications,
+        Self::FluxKustomizations,
+        Self::FluxHelmReleases,
     ];
 
     const fn of_external_secrets(kind: EsKind) -> Self {
@@ -102,6 +108,9 @@ impl ProblemListKind {
             "scaledobjects.keda.sh" => Some(Self::ScaledObjects),
             "nodepools.karpenter.sh" => Some(Self::NodePools),
             "nodeclaims.karpenter.sh" => Some(Self::NodeClaims),
+            "applications.argoproj.io" => Some(Self::ArgoApplications),
+            "kustomizations.kustomize.toolkit.fluxcd.io" => Some(Self::FluxKustomizations),
+            "helmreleases.helm.toolkit.fluxcd.io" => Some(Self::FluxHelmReleases),
             _ => EsKind::ALL
                 .into_iter()
                 .find(|es| es.qualified_plural() == kind.as_str())
@@ -127,6 +136,11 @@ impl ProblemListKind {
             Self::ClusterExternalSecrets => EsKind::ClusterExternalSecret.id(),
             Self::SecretStores => EsKind::SecretStore.id(),
             Self::ClusterSecretStores => EsKind::ClusterSecretStore.id(),
+            Self::ArgoApplications => KindId::new("argoproj.io", "applications"),
+            Self::FluxKustomizations => {
+                KindId::new("kustomize.toolkit.fluxcd.io", "kustomizations")
+            }
+            Self::FluxHelmReleases => KindId::new("helm.toolkit.fluxcd.io", "helmreleases"),
         }
     }
 
@@ -146,6 +160,9 @@ impl ProblemListKind {
             Self::ClusterExternalSecrets => WatchedKind::ClusterExternalSecrets,
             Self::SecretStores => WatchedKind::SecretStores,
             Self::ClusterSecretStores => WatchedKind::ClusterSecretStores,
+            Self::ArgoApplications => WatchedKind::ArgoApplications,
+            Self::FluxKustomizations => WatchedKind::FluxKustomizations,
+            Self::FluxHelmReleases => WatchedKind::FluxHelmReleases,
         }
     }
 
@@ -190,6 +207,9 @@ impl ProblemListKind {
             Self::ClusterExternalSecrets => ObjectKind::ClusterExternalSecrets,
             Self::SecretStores => ObjectKind::SecretStores,
             Self::ClusterSecretStores => ObjectKind::ClusterSecretStores,
+            Self::ArgoApplications => ObjectKind::ArgoApplications,
+            Self::FluxKustomizations => ObjectKind::FluxKustomizations,
+            Self::FluxHelmReleases => ObjectKind::FluxHelmReleases,
         }
     }
 }

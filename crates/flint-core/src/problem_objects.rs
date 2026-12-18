@@ -56,11 +56,14 @@ pub enum ObjectKind {
     ClusterSecretStores,
     /// Helm releases are no resource: their rows open the cluster's Helm releases.
     HelmReleases,
+    ArgoApplications,
+    FluxKustomizations,
+    FluxHelmReleases,
 }
 
 impl ObjectKind {
     /// Every kind, in display order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 18] = [
         Self::Pods,
         Self::Nodes,
         Self::Jobs,
@@ -76,6 +79,9 @@ impl ObjectKind {
         Self::SecretStores,
         Self::ClusterSecretStores,
         Self::HelmReleases,
+        Self::ArgoApplications,
+        Self::FluxKustomizations,
+        Self::FluxHelmReleases,
     ];
 
     /// The kind of an autoscaler's objects.
@@ -115,6 +121,9 @@ impl ObjectKind {
             | Self::SecretStores
             | Self::ClusterSecretStores => ProblemCategory::ExternalSecrets,
             Self::HelmReleases => ProblemCategory::HelmReleases,
+            Self::ArgoApplications => ProblemCategory::ArgoApplications,
+            Self::FluxKustomizations => ProblemCategory::FluxKustomizations,
+            Self::FluxHelmReleases => ProblemCategory::FluxHelmReleases,
         }
     }
 
@@ -188,6 +197,23 @@ impl ProblemObject {
             ProblemSubject::ExternalSecrets(subject) => {
                 return Self::of_external_secrets(subject, severity, false);
             }
+            ProblemSubject::GitOps {
+                kind,
+                namespace,
+                name,
+                uid,
+            } => (
+                match kind {
+                    crate::problems::GitOpsKind::ArgoApplication => ObjectKind::ArgoApplications,
+                    crate::problems::GitOpsKind::FluxKustomization => {
+                        ObjectKind::FluxKustomizations
+                    }
+                    crate::problems::GitOpsKind::FluxHelmRelease => ObjectKind::FluxHelmReleases,
+                },
+                owned(namespace),
+                name,
+                uid,
+            ),
             ProblemSubject::HelmRelease { namespace, name } => {
                 (ObjectKind::HelmReleases, owned(namespace), name, &None)
             }

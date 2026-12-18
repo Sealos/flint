@@ -83,6 +83,18 @@ fn every_event(cluster: &str) -> Vec<AlertEvent> {
             ),
             secrets,
         )),
+        AlertEvent::Raised(alert(
+            cluster,
+            ProblemKind::GitOps(
+                crate::problems::GitOpsKind::ArgoApplication,
+                crate::problems::GitOpsIssue::Degraded,
+            ),
+            AlertSubject::GitOps {
+                kind: crate::problems::GitOpsKind::ArgoApplication,
+                namespace: "ops".into(),
+                name: "web".into(),
+            },
+        )),
         AlertEvent::Resolved(alert(cluster, ProblemKind::CrashLoop, workload)),
         AlertEvent::Summary(AlertSummary {
             cluster: name.clone(),

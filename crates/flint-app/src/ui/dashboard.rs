@@ -308,6 +308,9 @@ pub const CATEGORY_NAMES: [&str; ProblemCategory::ALL.len()] = [
     category_name(ProblemCategory::ALL[8]),
     category_name(ProblemCategory::ALL[9]),
     category_name(ProblemCategory::ALL[10]),
+    category_name(ProblemCategory::ALL[11]),
+    category_name(ProblemCategory::ALL[12]),
+    category_name(ProblemCategory::ALL[13]),
 ];
 
 const fn category_name(category: ProblemCategory) -> &'static str {
@@ -322,6 +325,9 @@ const fn category_name(category: ProblemCategory) -> &'static str {
         ProblemCategory::Keda => "keda",
         ProblemCategory::Karpenter => "karpenter",
         ProblemCategory::ExternalSecrets => "external-secrets",
+        ProblemCategory::ArgoApplications => "argo-applications",
+        ProblemCategory::FluxKustomizations => "flux-kustomizations",
+        ProblemCategory::FluxHelmReleases => "flux-helm-releases",
         ProblemCategory::HelmReleases => "helm-releases",
     }
 }
@@ -747,6 +753,9 @@ const fn kind_label(kind: WatchedKind) -> &'static str {
         WatchedKind::SecretStores => "SecretStores",
         WatchedKind::ClusterSecretStores => "ClusterSecretStores",
         WatchedKind::HelmSecrets => "Helm release Secrets",
+        WatchedKind::ArgoApplications => "Argo CD Applications",
+        WatchedKind::FluxKustomizations => "Flux Kustomizations",
+        WatchedKind::FluxHelmReleases => "Flux HelmReleases",
         WatchedKind::HelmConfigMaps => "Helm release ConfigMaps",
     }
 }
@@ -789,6 +798,9 @@ const fn category_label(category: ProblemCategory) -> &'static str {
         ProblemCategory::Keda => "KEDA problems",
         ProblemCategory::Karpenter => "Karpenter problems",
         ProblemCategory::ExternalSecrets => "External Secrets problems",
+        ProblemCategory::ArgoApplications => "Argo CD Applications",
+        ProblemCategory::FluxKustomizations => "Flux Kustomizations",
+        ProblemCategory::FluxHelmReleases => "Flux HelmReleases",
         ProblemCategory::HelmReleases => "Helm release problems",
     }
 }
@@ -885,6 +897,9 @@ fn category_kinds(category: ProblemCategory) -> &'static [WatchedKind] {
             SecretStores,
             ClusterSecretStores,
         ],
+        ProblemCategory::ArgoApplications => &[ArgoApplications],
+        ProblemCategory::FluxKustomizations => &[FluxKustomizations],
+        ProblemCategory::FluxHelmReleases => &[FluxHelmReleases],
         ProblemCategory::HelmReleases => &[HelmSecrets, HelmConfigMaps],
         ProblemCategory::WarningEvents | ProblemCategory::PendingClaims => &[],
     }

@@ -145,6 +145,17 @@ pub(in crate::ui) fn kind_entry(plural: &str) -> Option<(KindId, &'static str)> 
         "scaledobjects" => ("keda.sh", "scaledobjects", "ScaledObjects"),
         "nodepools.karpenter.sh" => ("karpenter.sh", "nodepools", "NodePools"),
         "nodeclaims.karpenter.sh" => ("karpenter.sh", "nodeclaims", "NodeClaims"),
+        "applications.argoproj.io" => ("argoproj.io", "applications", "Argo CD Applications"),
+        "kustomizations.kustomize.toolkit.fluxcd.io" => (
+            "kustomize.toolkit.fluxcd.io",
+            "kustomizations",
+            "Flux Kustomizations",
+        ),
+        "helmreleases.helm.toolkit.fluxcd.io" => (
+            "helm.toolkit.fluxcd.io",
+            "helmreleases",
+            "Flux HelmReleases",
+        ),
         _ => {
             use flint_core::external_secrets::EsKind;
             let kind = EsKind::ALL

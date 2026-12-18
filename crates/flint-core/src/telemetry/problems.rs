@@ -78,6 +78,7 @@ pub(super) async fn run(
 pub(super) struct PassMemory {
     suppressions: crate::suppressions::Feed,
     summariser: ProblemSummariser,
+    gitops: crate::problems::gitops::History,
     /// One per autoscaler, by [`Scaler::index`].
     scalers: [ScalerHistory; Scaler::ALL.len()],
 }
@@ -140,6 +141,16 @@ fn evaluate(
         problems.extend(classifier.node_claims(claims, claim_history));
     }
 
+    let previous = std::mem::take(&mut memory.gitops);
+    for item in stores.argo_applications.current().into_iter().flatten() {
+        classifier.gitops(&item.0, &previous, &mut memory.gitops, &mut problems);
+    }
+    for item in stores.flux_kustomizations.current().into_iter().flatten() {
+        classifier.gitops(&item.0, &previous, &mut memory.gitops, &mut problems);
+    }
+    for item in stores.flux_helm_releases.current().into_iter().flatten() {
+        classifier.gitops(&item.0, &previous, &mut memory.gitops, &mut problems);
+    }
     let (external_secrets, unverified_targets) = stores.external_secrets_inventory(now);
     let targets_unchecked = !unverified_targets.is_empty();
     let (found, grouped_external_secrets) = classifier.external_secrets(&external_secrets);
@@ -212,6 +223,18 @@ fn evaluate(
     checked.record(WatchedKind::StatefulSets, stores.stateful_sets.current());
     checked.record(WatchedKind::DaemonSets, stores.daemon_sets.current());
     checked.record(WatchedKind::HorizontalPodAutoscalers, stores.hpas.current());
+    checked.record(
+        WatchedKind::ArgoApplications,
+        stores.argo_applications.current(),
+    );
+    checked.record(
+        WatchedKind::FluxKustomizations,
+        stores.flux_kustomizations.current(),
+    );
+    checked.record(
+        WatchedKind::FluxHelmReleases,
+        stores.flux_helm_releases.current(),
+    );
     checked.record(WatchedKind::ScaledObjects, stores.scaled_objects.current());
     checked.record(WatchedKind::NodePools, stores.node_pools.current());
     checked.record(WatchedKind::NodeClaims, stores.node_claims.current());
@@ -302,6 +325,18 @@ fn unchecked_categories(
         (ProblemCategory::FailingPods, current(WatchedKind::Pods)),
         (ProblemCategory::NotReadyNodes, current(WatchedKind::Nodes)),
         (ProblemCategory::FailedJobs, current(WatchedKind::Jobs)),
+        (
+            ProblemCategory::ArgoApplications,
+            current(WatchedKind::ArgoApplications) || absent(WatchedKind::ArgoApplications),
+        ),
+        (
+            ProblemCategory::FluxKustomizations,
+            current(WatchedKind::FluxKustomizations) || absent(WatchedKind::FluxKustomizations),
+        ),
+        (
+            ProblemCategory::FluxHelmReleases,
+            current(WatchedKind::FluxHelmReleases) || absent(WatchedKind::FluxHelmReleases),
+        ),
         (
             ProblemCategory::ShortWorkloads,
             current(WatchedKind::Deployments)
@@ -432,6 +467,9 @@ mod tests {
         stores.replica_sets.check = KindCheck::Current;
         stores.hpas.check = KindCheck::Current;
         stores.scaled_objects.check = KindCheck::Current;
+        stores.argo_applications.check = KindCheck::Current;
+        stores.flux_kustomizations.check = KindCheck::Current;
+        stores.flux_helm_releases.check = KindCheck::Current;
         stores.node_pools.check = KindCheck::Current;
         stores.node_claims.check = KindCheck::Current;
         stores.external_secrets.check = KindCheck::Current;
@@ -1263,6 +1301,9 @@ mod tests {
         stores.replica_sets.invalidate(login.clone());
         stores.hpas.invalidate(login.clone());
         stores.scaled_objects.invalidate(login.clone());
+        stores.argo_applications.invalidate(login.clone());
+        stores.flux_kustomizations.invalidate(login.clone());
+        stores.flux_helm_releases.invalidate(login.clone());
         stores.node_pools.invalidate(login.clone());
         stores.node_claims.invalidate(login.clone());
         stores.external_secrets.invalidate(login.clone());
@@ -1301,6 +1342,46 @@ mod tests {
         let mut stores = Stores::default();
         stores.nodes.invalidate(failure(FailureCause::Forbidden));
         assert_eq!(pass(&stores).availability, Availability::Starting);
+    }
+
+    #[test]
+    fn gitops_counts_each_object_once_and_checks_each_api_independently() {
+        let mut stores = all_current();
+        let app = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": "ops", "name": "web", "uid": "web-uid"},
+            "status": {"health": {"status": "Degraded"}, "operationState": {"phase": "Error"}}
+        }))
+        .unwrap();
+        stores.argo_applications.replace(vec![(app, ())]);
+        stores
+            .flux_kustomizations
+            .invalidate(failure(FailureCause::NotServed));
+        stores
+            .flux_helm_releases
+            .invalidate(failure(FailureCause::Forbidden));
+        let snapshot = pass(&stores);
+        assert_eq!(snapshot.problems.len(), 2);
+        assert!(
+            snapshot
+                .checked
+                .contains(WatchedKind::ArgoApplications, "web-uid")
+        );
+        assert_eq!(
+            snapshot.counts.get(ProblemCategory::ArgoApplications),
+            Some(1)
+        );
+        assert_eq!(
+            snapshot.counts.get(ProblemCategory::FluxKustomizations),
+            Some(0)
+        );
+        assert_eq!(snapshot.counts.get(ProblemCategory::FluxHelmReleases), None);
+        assert_eq!(snapshot.unchecked.len(), 3);
+        assert!(
+            snapshot
+                .unchecked
+                .iter()
+                .all(|kind| ProblemCategory::of_kind(*kind) == ProblemCategory::FluxHelmReleases)
+        );
     }
 
     #[test]

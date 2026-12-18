@@ -325,6 +325,7 @@ fn alert_target(event: &AlertEvent) -> Option<(&str, RecordingTarget)> {
         AlertSubject::Node { .. }
         | AlertSubject::Scaler { .. }
         | AlertSubject::ExternalSecrets { .. }
+        | AlertSubject::GitOps { .. }
         | AlertSubject::HelmRelease { .. } => None,
     }
 }

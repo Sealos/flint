@@ -115,6 +115,14 @@ impl KindFeed {
                 let served = add_on
                     .served(&self.client, &self.requests, self.timing.list_timeout)
                     .await;
+                if served == Served::Unknown && K::REQUIRE_DISCOVERY {
+                    self.invalidate::<K>(KindCheck::Failed(CheckFailure {
+                        cause: FailureCause::Failed,
+                        detail: SafeErrorText::reduced("GitOps discovery could not be checked"),
+                    }));
+                    tokio::time::sleep(backoff.next()).await;
+                    continue;
+                }
                 if served == Served::No {
                     self.invalidate::<K>(KindCheck::Failed(not_served()));
                     tokio::time::sleep(NOT_SERVED_RECHECK).await;
@@ -546,6 +554,54 @@ mod namespace_problem_lane_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    #[expect(clippy::disallowed_methods, reason = "in-process transport")]
+    async fn absent_gitops_crds_only_request_discovery() {
+        use crate::problems::gitops::{ArgoApplication, FluxHelmRelease, FluxKustomization};
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&paths);
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            seen.lock().unwrap().push(request.uri().path().to_owned());
+            async {
+                // The Argo group exists but only serves Workflows. Both Flux groups are absent.
+                let body = serde_json::json!({"items": [{
+                    "metadata": {"name": "argoproj.io"},
+                    "versions": [{"version": "v1alpha1", "resources": [{"resource": "workflows"}]}]
+                }]});
+                Ok::<_, std::convert::Infallible>(http::Response::new(kube::client::Body::from(
+                    body.to_string().into_bytes(),
+                )))
+            }
+        });
+        let shared = Arc::new(Shared::new(Default::default()));
+        let feed = KindFeed {
+            client: Client::new(service, "demo"),
+            shared: Arc::clone(&shared),
+            limiter: Arc::new(Semaphore::new(1)),
+            requests: RequestGate::default(),
+            target: Target::default(),
+            timing: TelemetryTiming::default(),
+        };
+        let tasks = [
+            tokio::spawn(feed.clone().run::<ArgoApplication>()),
+            tokio::spawn(feed.clone().run::<FluxKustomization>()),
+            tokio::spawn(feed.run::<FluxHelmRelease>()),
+        ];
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for task in tasks {
+            task.abort();
+        }
+        assert_eq!(*paths.lock().unwrap(), ["/apis"; 3]);
+        let stores = shared.stores();
+        for check in [
+            &stores.argo_applications.check,
+            &stores.flux_kustomizations.check,
+            &stores.flux_helm_releases.check,
+        ] {
+            assert_eq!(check, &KindCheck::Failed(not_served()));
+        }
+    }
 
     fn api_error(code: u16) -> kube::Error {
         kube::Error::Api(Box::new(kube::core::Status {

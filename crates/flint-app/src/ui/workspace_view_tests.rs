@@ -100,7 +100,7 @@ async fn the_active_cluster_shows_reconnecting_until_a_watch_recovers(cx: &mut T
 
     // The three listed kinds, and the telemetry feed's own typed watch of each kind it follows.
     const VIEW_WATCHES: usize = 3;
-    // This server serves no External Secrets types, so the feed never watches those four.
+    // This server serves no External Secrets or GitOps types.
     let expected_watches = VIEW_WATCHES
         + flint_core::telemetry::WatchedKind::ALL
             .into_iter()
@@ -111,6 +111,9 @@ async fn the_active_cluster_shows_reconnecting_until_a_watch_recovers(cx: &mut T
                         | flint_core::telemetry::WatchedKind::ClusterExternalSecrets
                         | flint_core::telemetry::WatchedKind::SecretStores
                         | flint_core::telemetry::WatchedKind::ClusterSecretStores
+                        | flint_core::telemetry::WatchedKind::ArgoApplications
+                        | flint_core::telemetry::WatchedKind::FluxKustomizations
+                        | flint_core::telemetry::WatchedKind::FluxHelmReleases
                 )
             })
             .count();

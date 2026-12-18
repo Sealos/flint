@@ -82,8 +82,9 @@ fn counts(problems: &[Problem]) -> ProblemCounts {
     ProblemSummariser::default().summarise(&snapshot(problems), now())
 }
 
-fn counts_of(values: [Option<u32>; ProblemCategory::ALL.len()]) -> ProblemCounts {
-    ProblemCounts { counts: values }
+/// Remaining categories have a known count of zero.
+fn counts_of(values: &[Option<u32>]) -> ProblemCounts {
+    ProblemCounts::from_fn(|category| values.get(category.index()).copied().unwrap_or(Some(0)))
 }
 
 fn event(value: serde_json::Value) -> Event {
@@ -308,20 +309,7 @@ fn levels_use_the_warning_event_threshold() {
         .unwrap();
     let thresholds = Thresholds::default().merged(&overrides);
     let level = |events| {
-        counts_of([
-            Some(0),
-            Some(0),
-            events,
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-        ])
-        .level(ProblemCategory::WarningEvents, &thresholds)
+        counts_of(&[Some(0), Some(0), events]).level(ProblemCategory::WarningEvents, &thresholds)
     };
     assert_eq!(level(Some(2)), ThresholdLevel::Healthy);
     assert_eq!(level(Some(3)), ThresholdLevel::Warning);
@@ -331,19 +319,7 @@ fn levels_use_the_warning_event_threshold() {
 #[test]
 fn any_count_without_a_threshold_is_a_warning() {
     let thresholds = Thresholds::default();
-    let result = counts_of([
-        Some(1),
-        Some(0),
-        Some(0),
-        None,
-        Some(0),
-        Some(0),
-        Some(0),
-        Some(0),
-        Some(0),
-        Some(0),
-        Some(0),
-    ]);
+    let result = counts_of(&[Some(1), Some(0), Some(0), None]);
     let level = |category| result.level(category, &thresholds);
     assert_eq!(level(ProblemCategory::FailingPods), ThresholdLevel::Warning);
     assert_eq!(
@@ -359,74 +335,20 @@ fn any_count_without_a_threshold_is_a_warning() {
 #[test]
 fn overall_level_never_reports_missing_data_as_healthy() {
     let thresholds = Thresholds::default();
-    let level = |values| counts_of(values).overall_level(&thresholds);
+    let level = |values: &[Option<u32>]| counts_of(values).overall_level(&thresholds);
     assert_eq!(
-        level([Some(0); ProblemCategory::ALL.len()]),
+        level(&[Some(0); ProblemCategory::ALL.len()]),
         ThresholdLevel::Healthy
     );
-    assert_eq!(
-        level([
-            Some(0),
-            None,
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-        ]),
-        ThresholdLevel::Unknown
-    );
-    assert_eq!(
-        level([
-            Some(1),
-            None,
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-        ]),
-        ThresholdLevel::Warning
-    );
+    assert_eq!(level(&[Some(0), None]), ThresholdLevel::Unknown);
+    assert_eq!(level(&[Some(1), None]), ThresholdLevel::Warning);
 }
 
 #[test]
 fn totals_add_known_counts_and_name_the_gaps() {
     let clusters = [
-        counts_of([
-            Some(2),
-            Some(1),
-            None,
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-        ]),
-        counts_of([
-            Some(3),
-            None,
-            None,
-            Some(1),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-            Some(0),
-        ]),
+        counts_of(&[Some(2), Some(1), None]),
+        counts_of(&[Some(3), None, None, Some(1)]),
     ];
     let totals: ProblemTotals = clusters.iter().collect();
     assert_eq!(totals.known(ProblemCategory::FailingPods), 5);
@@ -439,7 +361,7 @@ fn totals_add_known_counts_and_name_the_gaps() {
 
 #[test]
 fn totals_saturate() {
-    let cluster = counts_of([Some(u32::MAX); ProblemCategory::ALL.len()]);
+    let cluster = counts_of(&[Some(u32::MAX); ProblemCategory::ALL.len()]);
     let totals: ProblemTotals = [&cluster, &cluster].into_iter().collect();
     assert_eq!(totals.known(ProblemCategory::FailingPods), u32::MAX);
     assert_eq!(cluster.known_total(), u32::MAX);

@@ -31,6 +31,7 @@ pub fn namespace(subject: &ProblemSubject) -> Option<&str> {
         | ProblemSubject::Job { namespace, .. }
         | ProblemSubject::Workload { namespace, .. }
         | ProblemSubject::Scaler { namespace, .. }
+        | ProblemSubject::GitOps { namespace, .. }
         | ProblemSubject::HelmRelease { namespace, .. } => Some(namespace.as_str()),
     }
     .filter(|ns| !ns.is_empty())

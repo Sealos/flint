@@ -2792,6 +2792,7 @@ const THRESHOLD_METRICS: &[&str] = &[
     "warning_events_last_hour",
     "pending_pod_seconds",
     "pending_helm_seconds",
+    "gitops_seconds",
 ];
 const EDIT_THRESHOLD: &[Arg] = &[
     Arg {
@@ -2803,7 +2804,7 @@ const EDIT_THRESHOLD: &[Arg] = &[
     arg(
         "metric",
         "cpu_percent, memory_percent, warning_events_last_hour, \
-         pending_pod_seconds or pending_helm_seconds",
+         pending_pod_seconds, pending_helm_seconds or gitops_seconds",
         ArgKind::Choice(THRESHOLD_METRICS),
     ),
     Arg {
@@ -2823,7 +2824,7 @@ const TYPE_THRESHOLD: &[Arg] = &[
     arg(
         "metric",
         "cpu_percent, memory_percent, warning_events_last_hour, \
-         pending_pod_seconds or pending_helm_seconds",
+         pending_pod_seconds, pending_helm_seconds or gitops_seconds",
         ArgKind::Choice(THRESHOLD_METRICS),
     ),
 ];
