@@ -458,11 +458,12 @@ jobs:
         shell: bash
         # The kind tests return early without FLINT_TEST_KUBECONFIG; skip them so they never show as passed.
         # The UP-26 load test and the memory soak run nightly (`macos-load`, `macos-soak` in memory.yml).
+        # The website screenshots (site_shots.rs) run only when the site's images are refreshed.
         run: >
           cargo test -p flint-e2e --test app --locked -- --ignored
           --skip up_41_shell_on_kind --skip up_70_74_port_forward_panel_on_kind
           --skip up_71_72_helm_tab_on_kind --skip up_26_large_list_stays_responsive
-          --skip memory_stays_flat_under_churn_logs_and_a_shell
+          --skip memory_stays_flat_under_churn_logs_and_a_shell --skip site_shots::
           2>&1 | tee "$RUNNER_TEMP/e2e.log"
       # For the pull request's Artifacts tab; the test-failures job publishes it. Every PR run
       # uploads one, empty when the job passed, and replaces the one before: so a passing rerun of

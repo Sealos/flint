@@ -44,6 +44,7 @@ mod quit;
 mod recordings;
 mod settings;
 mod sidebar;
+mod site_shots;
 mod soak;
 mod support;
 mod window_close;

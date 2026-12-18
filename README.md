@@ -67,7 +67,7 @@ columns, a namespace and text filter, and a detail view with metadata, condition
 
 **Problems and usage.** **Toggle Problems Only** in pod, workload, node, HPA, KEDA, Karpenter and External Secrets
 lists shows the rows with problems. A pod Pending past the threshold (5 minutes by default), a stalled rollout or a
-broken secret store counts as a problem, and on `master` (next release) so does a failed or stuck Helm release. With
+broken secret store counts as a problem, and so does a failed or stuck Helm release. With
 metrics-server, lists show CPU and memory as bars against the row's request and limit, the detail pane shows rings,
 and overviews show sparklines over 1 to 24 hours of history kept in memory.
 
@@ -77,12 +77,12 @@ time range, Matching Lines Only and Errors Only filters, save to a file) and int
 **Change things, carefully.** On an unlocked cluster: YAML editing with a server dry-run and diff, Secret editing
 (masked values are never written back), delete, scale, rollout restart, cordon and drain, **Undo Rollout…** on a
 Deployment (back to the previous revision, with a diff), and for a CronJob **Suspend…**, **Resume Schedule…** and
-**Trigger Now…**. Undo Rollout and Trigger Now are on `master` and come in the next release. Every write asks first. Actions your RBAC clearly
+**Trigger Now…**. Every write asks first. Actions your RBAC clearly
 forbids are disabled and name the missing permission; the API server still decides every request.
 
 **Connect.** **Forward Port** on a pod or service, listening on `127.0.0.1` only, and **Show Port Forwards** to
-manage them. **Show Helm Releases…** reads releases, with history, masked values and manifest, read-only (on
-`master`, straight from Helm's records in the cluster with no `helm` needed). Clusters behind an HTTP CONNECT or SOCKS5
+manage them. **Show Helm Releases…** reads releases, with history, masked values and manifest, read-only, straight
+from Helm's records in the cluster with no `helm` needed. Clusters behind an HTTP CONNECT or SOCKS5
 proxy connect through it (a kubeconfig `proxy-url`, the
 `[proxy]` setting or `HTTPS_PROXY`). **Disconnect Cluster…** ends what you opened on a cluster (views, shells, log
 follows, port forwards, edits). A cluster saved as kept watching stays watched in the background after a disconnect;

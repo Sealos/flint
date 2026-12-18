@@ -343,6 +343,12 @@ FLINT_E2E_APP_BIN="$PWD/target/debug/flint" cargo test -p flint-e2e --test app -
 Screenshots are named `upXX-<view>-light.png` and `upXX-<view>-dark.png`; a rerun replaces the previous run's
 files. Without `FLINT_AUTOMATION_SCREENSHOTS` they go to the scratch config directory and are deleted with it.
 
+**Website screenshots.** `tests/app/site_shots.rs` stages five named fake clusters and writes
+`site-<scene>-light.png` and `site-<scene>-dark.png` (plus a `site-<scene>-state.json` for debugging) for the images in
+`site/img/`. CI skips them (`--skip site_shots::`). To refresh the site's images, run them with
+`FLINT_AUTOMATION_SCREENSHOTS` set and then `scripts/site-screenshots.sh <that directory>`, which writes the PNG (and
+WebP, when `cwebp` is installed) files and `og.png`.
+
 **In CI.** macOS runners are costly, so app e2e has no job of its own: it is a step of `macos tests (flint-app)`,
 after that job's tests. The macOS jobs run on every push to `master`, on PRs labelled `run-macos`, and on PRs that get
 the full suite (see "Which tests a pull request runs") when they change something the macOS jobs build. A PR without any of
