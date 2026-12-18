@@ -476,11 +476,12 @@ pub fn timeline<'a>(incidents: &'a [Incident], cluster: &ClusterPin) -> Vec<&'a 
 /// Plain text only. Never copy notification text, URLs, ids or recording contents.
 pub fn handover<'a>(incidents: impl IntoIterator<Item = &'a Incident>) -> String {
     use std::fmt::Write as _;
-    fn name(value: &str) -> &str {
+    fn name<'n>(value: &'n str, punctuation: &[u8]) -> &'n str {
         if !value.is_empty()
+            && !value.contains("://")
             && value
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+                .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
         {
             value
         } else {
@@ -492,19 +493,19 @@ pub fn handover<'a>(incidents: impl IntoIterator<Item = &'a Incident>) -> String
         let cluster = if matches!(i.event, AlertEvent::FleetSummary(_)) {
             "Fleet"
         } else {
-            name(&i.cluster)
+            name(&i.cluster, b"-_.:/@")
         };
         let _ = write!(text, "{} {cluster} ", i.at);
         if let (Some(alert), Some((ns, object))) = (alert_of(&i.event), i.subject()) {
             if let Some(ns) = ns {
-                let _ = write!(text, "{}/", name(ns));
+                let _ = write!(text, "{}/", name(ns, b"-_.:"));
             }
             let h = i.history;
             let summary = known_summary(alert.summary).unwrap_or_else(|| alert.key.kind.summary());
             let _ = write!(
                 text,
                 "{} {:?} - {summary} ({} affected, first {}, last {}, recurrences {})",
-                name(object),
+                name(object, b"-_.:"),
                 alert.key.kind,
                 alert.affected,
                 h.first_seen,

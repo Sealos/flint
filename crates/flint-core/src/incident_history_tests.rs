@@ -241,6 +241,22 @@ fn old_records_default_to_the_event_time() {
 }
 
 #[test]
+fn handover_keeps_context_identifiers_and_redacts_unsafe_names() {
+    for cluster in [
+        "cluster/prod",
+        "user@cluster",
+        "demo/api-example:6443/alice",
+    ] {
+        assert!(handover([&plain(cluster, 0)]).contains(&format!(" {cluster} ")));
+    }
+    for cluster in ["prod west", "prod\nwest", "prod;west", "https://prod"] {
+        let text = handover([&plain(cluster, 0)]);
+        assert!(text.contains(" [redacted] "));
+        assert!(!text.contains(cluster));
+    }
+}
+
+#[test]
 fn query_and_timeline_respect_cluster_pins_and_handover_uses_only_safe_fields() {
     let mut row = incident("prod", 1, every_event("prod").remove(3));
     row.title = "secret title".into();

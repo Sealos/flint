@@ -1736,6 +1736,51 @@ fn eviction_prefers_the_oldest_acknowledged_then_non_raised_then_raised_alert() 
     }
 }
 
+#[test]
+fn trimming_preserves_the_resolution_between_raises() {
+    use flint_core::alerts::AlertSubject;
+
+    let prod = connected(PROD);
+    let input = quiet(&prod, Reading::Lost);
+    let mut tracker = tracker();
+    let node = |name: &str| {
+        alert_for(
+            AlertSubject::Node { name: name.into() },
+            ProblemKind::NodeNotReady,
+        )
+    };
+    let filler = node("other");
+    tracker.record(filler.clone(), &input, at(0));
+    tracker.record(filler.clone(), &input, at(0));
+    let event = node("n1");
+    let AlertEvent::Raised(alert) = event.clone() else {
+        unreachable!()
+    };
+    tracker.record(event.clone(), &input, at(1));
+    let resolved = tracker.record(AlertEvent::Resolved(alert), &input, at(2));
+    tracker.record(event, &input, at(3));
+    while tracker.recent.len() < MAX_INCIDENTS {
+        tracker.record(filler.clone(), &input, at(4));
+    }
+    for acknowledged in [false, true] {
+        if acknowledged {
+            assert!(tracker.acknowledge(&resolved.tag));
+        }
+        tracker.record(filler.clone(), &input, at(4));
+        let incidents = tracker.incidents();
+        assert_eq!(incidents.len(), MAX_INCIDENTS);
+        let history_at = |second| {
+            incidents
+                .iter()
+                .find(|i| i.at == at(second))
+                .unwrap()
+                .history
+        };
+        assert_eq!(history_at(1).resolved_at, Some(at(2)));
+        assert_eq!(history_at(3).recurrence_count, 1);
+    }
+}
+
 fn feed_of<'a>(snapshot: &'a TelemetrySnapshot, discovery: &'a ClusterDiscovery) -> Reading<'a> {
     Reading::Feed {
         snapshot,
@@ -2590,6 +2635,44 @@ fn restarted(tracker: &AlertTracker) -> AlertTracker {
     let mut next = AlertTracker::new("next".to_owned());
     next.restore(store.load());
     next
+}
+
+#[test]
+fn a_restored_alert_links_a_recording_when_its_context_arrives_late() {
+    use flint_core::alerts::AlertSubject;
+    use flint_core::recordings::{RecordingId, RecordingSummary, RecordingTarget};
+
+    let prod = connected(PROD);
+    let mut before = tracker();
+    let event = alert_for(
+        AlertSubject::Pod {
+            namespace: "demo".into(),
+            name: "web".into(),
+        },
+        ProblemKind::CrashLoop,
+    );
+    before.record(event, &quiet(&prod, Reading::Lost), at(600));
+    let mut tracker = AlertTracker::new("next".into());
+    tracker.restore(before.incidents());
+    assert!(!tracker.resume(at(700), |_| None));
+    assert!(tracker.resume(at(701), |_| Some(AlertOrigin::of(&prod))));
+    let id = RecordingId(42);
+    assert!(tracker.link_recordings(&[RecordingSummary {
+        id,
+        cluster: 1,
+        context: PROD.into(),
+        server: Some(SERVER.into()),
+        namespace: "demo".into(),
+        target: RecordingTarget::Pod { name: "web".into() },
+        started_ms: at(599).as_millisecond(),
+        ended_ms: Some(at(601).as_millisecond()),
+        starred: false,
+        paused: false,
+        bytes: 2048,
+        object: None,
+        abandoned: false,
+    }]));
+    assert_eq!(tracker.incidents()[0].recording, Some(id));
 }
 
 #[test]

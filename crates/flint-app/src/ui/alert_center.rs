@@ -1140,14 +1140,16 @@ impl AlertTracker {
     /// Keep actionable entries longest when the inbox hits its safety ceiling.
     fn trim(&mut self) {
         while self.recent.len() > MAX_INCIDENTS {
+            // Replay needs each resolution until the raises it closes have aged out,
+            // even when the resolution itself was acknowledged.
             let oldest = self
                 .recent
                 .iter()
-                .position(|r| r.acknowledged)
+                .position(|r| r.acknowledged && !matches!(r.event, AlertEvent::Resolved(_)))
                 .or_else(|| {
-                    self.recent
-                        .iter()
-                        .position(|r| !matches!(r.event, AlertEvent::Raised(_)))
+                    self.recent.iter().position(|r| {
+                        !matches!(r.event, AlertEvent::Raised(_) | AlertEvent::Resolved(_))
+                    })
                 })
                 .unwrap_or(0);
             self.recent.remove(oldest);
@@ -1218,6 +1220,20 @@ impl AlertTracker {
             self.trim();
         }
         resumed
+    }
+
+    fn link_recordings(&mut self, recordings: &[flint_core::recordings::RecordingSummary]) -> bool {
+        let mut changed = false;
+        for alert in &mut self.recent {
+            if alert.recording.is_none()
+                && let Some(id) = super::since_last_looked::matching_recording(alert, recordings)
+            {
+                alert.recording = Some(id);
+                alert.changed();
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// The history as it should be saved: the inbox and what still waits to be listed.
@@ -1624,6 +1640,9 @@ impl AlertCenter {
             this.held
                 .retain(|n| clusters.iter().any(|c| *c.info.name == *n.cluster));
             let listed = this.resume(cx);
+            if listed {
+                this.link_recordings(cx);
+            }
             if purged || listed {
                 cx.notify();
             }
@@ -1958,18 +1977,7 @@ impl AlertCenter {
         cx.spawn(async move |this, cx| {
             let Ok(recordings) = read.await else { return };
             let _ = this.update(cx, |center, cx| {
-                let mut changed = false;
-                for alert in &mut center.tracker.recent {
-                    if alert.recording.is_none()
-                        && let Some(id) =
-                            super::since_last_looked::matching_recording(alert, &recordings)
-                    {
-                        alert.recording = Some(id);
-                        alert.changed();
-                        changed = true;
-                    }
-                }
-                if changed {
+                if center.tracker.link_recordings(&recordings) {
                     cx.notify();
                 }
             });
