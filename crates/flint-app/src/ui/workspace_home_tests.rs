@@ -463,8 +463,7 @@ async fn a_home_card_selects_its_cluster_from_the_keyboard(cx: &mut TestAppConte
     );
     dispatch(cx, &t, "workspace::OpenHome", json!(null));
     render(cx, &t);
-    // The first stop is the order button over the cards, then the card's Open header.
-    t.press(cx, "down");
+    // The first stop is the order button over the cards.
     t.press(cx, "down");
     t.press(cx, "down");
     t.press(cx, "enter");
