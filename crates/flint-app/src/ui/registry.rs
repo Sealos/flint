@@ -4259,7 +4259,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Open the menu of a problem row on Home or the set dashboard.",
             PROBLEM_ROW_ARG,
         )
-        .of(C::View, S::Home)
+        .of(C::View, S::Workspace)
         .hidden(),
         Spec::with_args::<OpenProblemLogs>(
             "Open Problem Logs…",
@@ -4267,14 +4267,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
              connection, without selecting the cluster.",
             PROBLEM_LOGS,
         )
-        .of(C::Detail, S::Home)
+        .of(C::Detail, S::Workspace)
         .hidden(),
         Spec::with_args::<InvestigateProblem>(
             "Investigate Problem…",
             "Copy a read-only prompt for an agent about a problem row. Writes nothing.",
             PROBLEM_ROW_ARG,
         )
-        .of(C::Detail, S::Home)
+        .of(C::Detail, S::Workspace)
         .hidden(),
         Spec::with_args::<FleetFromHomeProblem>(
             "Start Fleet Action From Home Problem…",
