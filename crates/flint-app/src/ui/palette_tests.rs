@@ -1850,3 +1850,16 @@ async fn palette_and_switcher_keys_and_menu_items_leave_a_dialog_alone(cx: &mut 
     t.press_key_of(cx, "palette::ToggleResourceSwitcher");
     assert!(palette(cx, &t).is_some());
 }
+
+// At the largest text size in the smallest window the palette shows fewer rows, so the last one
+// shown, which the keyboard can select, is never below the window.
+#[test]
+fn the_palette_shows_only_rows_that_fit_the_window() {
+    let row = super::ROW_HEIGHT;
+    assert!(super::rows_that_fit(900.) >= super::ROWS_SHOWN);
+    // 480 px at 22 px text is about 327 px at the default size.
+    let fit = super::rows_that_fit(480. / (22. / 15.));
+    assert!(fit < super::ROWS_SHOWN);
+    assert!(super::PALETTE_CHROME + fit as f32 * row <= 480. / (22. / 15.));
+    assert_eq!(super::rows_that_fit(50.), 3, "a few rows at the least");
+}

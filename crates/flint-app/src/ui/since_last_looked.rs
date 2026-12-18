@@ -472,19 +472,23 @@ fn render_cluster(
                 .w_full()
                 .items_center()
                 .gap_2()
-                .rounded(theme.radius)
-                .cursor_pointer()
-                .hover(|el| el.bg(theme.secondary_hover))
-                .on_click(registry::on_click(ToggleSinceLastLookedCluster {
-                    cluster: key.clone(),
-                }))
-                .child(Icon::new(icon).xsmall().text_color(theme.muted_foreground))
+                // A button, so the keyboard reaches it: Tab stops on it and Enter or Space
+                // shows or hides the cluster's incidents.
                 .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(cluster.cluster.clone()),
+                    Button::new(SharedString::from(format!("home-since-toggle-{key}")))
+                        .xsmall()
+                        .ghost()
+                        .icon(Icon::new(icon))
+                        .label(cluster.cluster.clone())
+                        .tab_stop(true)
+                        .accessibility_label(format!(
+                            "{verb} incidents of {}: {counts}",
+                            cluster.cluster
+                        ))
+                        .tooltip(format!("{verb} this cluster's incidents."))
+                        .on_click(registry::on_click(ToggleSinceLastLookedCluster {
+                            cluster: key.clone(),
+                        })),
                 )
                 .child(
                     div()
@@ -493,12 +497,8 @@ fn render_cluster(
                         .truncate()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(counts),
+                        .child(counts.clone()),
                 )
-                .tooltip({
-                    let tip = format!("{verb} this cluster's incidents.");
-                    move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
-                })
                 .test_support(),
         )
         .when(cluster.expanded, |el| {

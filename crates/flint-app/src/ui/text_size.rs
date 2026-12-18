@@ -26,8 +26,9 @@ use super::registry::{ActualSize, BiggerText, SmallerText};
 pub const BASE: f32 = DEFAULT_TEXT_SIZE as f32;
 
 /// The monospace size for a base size: 12 px at the default 15 px, as the theme files set it.
+/// Not rounded, so every step changes the shell and log text too.
 pub fn mono_size(size: u32) -> f32 {
-    (size as f32 * 0.8).round()
+    size as f32 * 0.8
 }
 
 /// One step of the View menu's text size items.
@@ -141,6 +142,10 @@ impl Steps {
     /// Records the saved size: whether it changed. A size no step asked for (an edit of the
     /// file) becomes where the next step starts from.
     pub fn saved(&self, size: u32) -> bool {
+        // The model also changes for other reasons: an unchanged size says nothing of the steps.
+        if size == self.saved.get() {
+            return false;
+        }
         let mut pending = self.pending.borrow_mut();
         match pending.iter().position(|&p| p == size) {
             Some(at) => {

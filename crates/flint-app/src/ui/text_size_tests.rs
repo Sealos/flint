@@ -49,16 +49,23 @@ fn quick_steps_add_up_and_their_writes_never_go_back() {
     assert!(steps.saved(17));
     assert!(steps.saved(18));
     assert!(!steps.saved(18), "the same size again changes nothing");
-    // An edit of the file is where the next step starts.
+    // Another change of the model, mid-steps, reports the saved size again: the steps hold.
+    assert_eq!(steps.step(Step::Bigger), 19);
+    assert!(!steps.saved(18));
+    assert_eq!(steps.step(Step::Bigger), 20);
+    assert!(steps.saved(19));
     assert!(steps.saved(20));
-    assert_eq!(steps.step(Step::Smaller), 19);
+    // An edit of the file is where the next step starts.
+    assert!(steps.saved(13));
+    assert_eq!(steps.step(Step::Smaller), 12);
 }
 
 #[test]
 fn the_monospace_size_follows_the_base_size() {
     assert_eq!(mono_size(15), 12.);
-    assert_eq!(mono_size(11), 9.);
-    assert_eq!(mono_size(22), 18.);
+    // Every step changes it.
+    let sizes: Vec<f32> = (11..=22).map(mono_size).collect();
+    assert!(sizes.windows(2).all(|w| w[0] < w[1]), "{sizes:?}");
     assert_eq!(text_size::BASE, 15.);
     assert_eq!(at_base(30.), gpui_kit::rems(2.));
 }
@@ -130,7 +137,7 @@ fn the_base_size_reaches_small_text_and_row_heights(cx: &mut TestAppContext) {
     assert_eq!(xs.get(), 18. * 0.75);
     assert_eq!(sm.get(), 18. * 0.875);
     assert_eq!(row.get(), 36.);
-    assert_eq!(cx.update(|cx| cx.theme().mono_font_size), px(14.));
+    assert_eq!(cx.update(|cx| cx.theme().mono_font_size), px(18. * 0.8));
 
     // Out of range, it is kept within it.
     cx.update(|cx| text_size::show(90, cx));
@@ -212,7 +219,7 @@ async fn text_size_steps_apply_live_and_are_remembered(cx: &mut TestAppContext) 
     cx.update(|cx| cx.dispatch_action(&BiggerText));
     cx.wait_for(window, WAIT, at(&model, 17)).await;
     assert_eq!(saved(&dir), 17);
-    assert_eq!(cx.update(|cx| cx.theme().mono_font_size), px(14.));
+    assert_eq!(cx.update(|cx| cx.theme().mono_font_size), px(17. * 0.8));
 
     cx.update(|cx| cx.dispatch_action(&AppearanceDark));
     cx.wait_for(window, WAIT, |_, cx| cx.theme().mode.is_dark())
