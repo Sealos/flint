@@ -1635,3 +1635,409 @@ async fn next_problem_moves_through_problems_on_two_watched_clusters_in_severity
     )
     .await;
 }
+
+// covers #1343: multiple failing containers in one standalone Pod produce separate rows for the
+// same object; Next Problem and Previous Problem skip rows targeting the currently open object
+// instead of getting stuck reopening it.
+#[gpui_kit::test]
+async fn next_problem_skips_duplicate_rows_for_the_same_pod(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+
+    use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+    use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject, WorkloadKind};
+    use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
+    use flint_core::{ConnectionState, Event, ServerVersion};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let watch_view = KeepWatchView {
+        status: KeepWatching::Watching,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: Some(1),
+        refusal: None,
+        may_need_browser: false,
+        waiting_turn: false,
+        feed_up: true,
+        connect_failure: None,
+        retry_at: None,
+        session: None,
+        saved: true,
+        route: None,
+        grant_route: None,
+    };
+    t.model.update(cx, |model, cx| {
+        model.set_keep_watching_for_test([("kind-alpha".to_owned(), watch_view)].into());
+        cx.notify();
+    });
+
+    let server = t.workspace.read_with(cx, |ws, cx| {
+        ws.cluster_summary("kind-alpha", cx)
+            .and_then(|s| s.info.server.clone())
+            .unwrap()
+    });
+    let container_problem = |container: &str| Problem {
+        id: ProblemId {
+            cluster: "kind-alpha".into(),
+            kind: ProblemKind::CrashLoop,
+            subject: ProblemSubject::Container {
+                namespace: "demo".into(),
+                pod: "crasher".into(),
+                pod_uid: None,
+                container: container.into(),
+            },
+        },
+        owner: None,
+        owner_known: true,
+        affected: 0,
+        reason: None,
+        since: None,
+    };
+    let deployment_problem = Problem {
+        id: ProblemId {
+            cluster: "kind-alpha".into(),
+            kind: ProblemKind::WorkloadShort,
+            subject: ProblemSubject::Workload {
+                kind: WorkloadKind::Deployment,
+                namespace: "demo".into(),
+                name: "web".into(),
+                uid: None,
+            },
+        },
+        owner: None,
+        owner_known: true,
+        affected: 0,
+        reason: None,
+        since: None,
+    };
+    let mut telemetry =
+        ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    snapshot.cluster = "kind-alpha".into();
+    snapshot.problems = vec![
+        container_problem("app"),
+        container_problem("sidecar"),
+        deployment_problem,
+    ]
+    .into();
+    snapshot.unchecked.clear();
+    for (_, check) in &mut snapshot.kinds {
+        *check = KindCheck::Current;
+    }
+    snapshot.recount_problems();
+    snapshot.counts = *snapshot.objects.counts();
+    let mut card = crate::ui::home::build(
+        vec![crate::ui::home::HomeRead {
+            last_read: None,
+            read: crate::ui::dashboard::cluster_card::ClusterRead {
+                definition: 0,
+                fingerprint: 0,
+                cluster: "kind-alpha".into(),
+                shown: "kind-alpha".into(),
+                tag: None,
+                blocked: None,
+                telemetry: Some(telemetry),
+                server,
+                thresholds: Default::default(),
+            },
+            status: KeepWatching::Watching,
+            latest_alert: None,
+        }],
+        jiff::Timestamp::now(),
+    )
+    .remove(0);
+    card.card.feed = None;
+    t.workspace
+        .update(cx, |ws, cx| ws.show_home_cards_for_test(vec![card], cx));
+    cx.run_until_parked();
+
+    let step_and_expect = async |cx: &mut TestAppContext,
+                                 action: &str,
+                                 expected_kind: KindId,
+                                 expected_name: &'static str| {
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        t.press_key_of(cx, action);
+        let workspace = t.workspace.clone();
+        cx.wait_for(t.window, WAIT, move |_, cx| {
+            workspace.read(cx).home.activations_out == 0
+        })
+        .await;
+        if t.workspace
+            .read_with(cx, |ws, _| ws.problem_waiting_for_test())
+        {
+            t.feed(
+                cx,
+                Event::ConnectionChanged {
+                    cluster: "kind-alpha".into(),
+                    state: ConnectionState::Connected(ServerVersion {
+                        git_version: "v1.33.1".into(),
+                        platform: "linux/arm64".into(),
+                    }),
+                },
+            );
+            t.feed(
+                cx,
+                Event::DiscoveryChanged {
+                    cluster: "kind-alpha".into(),
+                    generation: crate::ui::support_tests::CURRENT_GENERATION,
+                    discovery: Some(Arc::new(crate::ui::support_tests::discovery(
+                        standard_sections(),
+                    ))),
+                    error: None,
+                },
+            );
+            cx.run_until_parked();
+        }
+        t.workspace.read_with(cx, |ws, cx| {
+            let list = ws
+                .list
+                .as_ref()
+                .expect("opened problem's resource list")
+                .read(cx);
+            assert_eq!(list.kind(), &expected_kind);
+            assert_eq!(
+                list.pending_object(),
+                Some(&(Some("demo".to_owned()), expected_name.to_owned()))
+            );
+        });
+    };
+
+    step_and_expect(cx, "workspace::NextProblem", KindId::pods(), "crasher").await;
+    step_and_expect(
+        cx,
+        "workspace::NextProblem",
+        KindId::new("apps", "deployments"),
+        "web",
+    )
+    .await;
+    step_and_expect(cx, "workspace::NextProblem", KindId::pods(), "crasher").await;
+    step_and_expect(
+        cx,
+        "workspace::PreviousProblem",
+        KindId::new("apps", "deployments"),
+        "web",
+    )
+    .await;
+}
+
+// covers #1343: stepping from a failing Pod to a failed Helm release on the same cluster leaves
+// the Pod selected, yet the next step recognises the Helm release as current and advances.
+#[gpui_kit::test]
+async fn next_problem_advances_past_helm_release_when_pod_remains_selected(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::Arc;
+
+    use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+    use flint_core::problems::{
+        HelmIssue, Problem, ProblemId, ProblemKind, ProblemSubject, WorkloadKind,
+    };
+    use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
+    use flint_core::{ConnectionState, Event, ServerVersion};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let watch_view = || KeepWatchView {
+        status: KeepWatching::Watching,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: Some(1),
+        refusal: None,
+        may_need_browser: false,
+        waiting_turn: false,
+        feed_up: true,
+        connect_failure: None,
+        retry_at: None,
+        session: None,
+        saved: true,
+        route: None,
+        grant_route: None,
+    };
+    t.model.update(cx, |model, cx| {
+        model.set_keep_watching_for_test(
+            [
+                ("kind-alpha".to_owned(), watch_view()),
+                ("kind-beta".to_owned(), watch_view()),
+            ]
+            .into(),
+        );
+        cx.notify();
+    });
+
+    let make_card = |cluster: &str, problems: Vec<Problem>| {
+        let server = t.workspace.read_with(cx, |ws, cx| {
+            ws.cluster_summary(cluster, cx)
+                .and_then(|s| s.info.server.clone())
+                .unwrap()
+        });
+        let mut telemetry =
+            ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+        let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+        snapshot.cluster = cluster.into();
+        snapshot.problems = problems.into();
+        snapshot.unchecked.clear();
+        for (_, check) in &mut snapshot.kinds {
+            *check = KindCheck::Current;
+        }
+        snapshot.recount_problems();
+        snapshot.counts = *snapshot.objects.counts();
+        let mut card = crate::ui::home::build(
+            vec![crate::ui::home::HomeRead {
+                last_read: None,
+                read: crate::ui::dashboard::cluster_card::ClusterRead {
+                    definition: 0,
+                    fingerprint: 0,
+                    cluster: cluster.into(),
+                    shown: cluster.into(),
+                    tag: None,
+                    blocked: None,
+                    telemetry: Some(telemetry),
+                    server,
+                    thresholds: Default::default(),
+                },
+                status: KeepWatching::Watching,
+                latest_alert: None,
+            }],
+            jiff::Timestamp::now(),
+        )
+        .remove(0);
+        card.card.feed = None;
+        card
+    };
+
+    let alpha_card = make_card(
+        "kind-alpha",
+        vec![
+            Problem {
+                id: ProblemId {
+                    cluster: "kind-alpha".into(),
+                    kind: ProblemKind::CrashLoop,
+                    subject: ProblemSubject::Container {
+                        namespace: "demo".into(),
+                        pod: "crasher".into(),
+                        pod_uid: None,
+                        container: "app".into(),
+                    },
+                },
+                owner: None,
+                owner_known: true,
+                affected: 0,
+                reason: None,
+                since: None,
+            },
+            Problem {
+                id: ProblemId {
+                    cluster: "kind-alpha".into(),
+                    kind: ProblemKind::HelmRelease(HelmIssue::Failed),
+                    subject: ProblemSubject::HelmRelease {
+                        namespace: "demo".into(),
+                        name: "shop".into(),
+                    },
+                },
+                owner: None,
+                owner_known: true,
+                affected: 0,
+                reason: None,
+                since: None,
+            },
+        ],
+    );
+    let beta_card = make_card(
+        "kind-beta",
+        vec![Problem {
+            id: ProblemId {
+                cluster: "kind-beta".into(),
+                kind: ProblemKind::WorkloadShort,
+                subject: ProblemSubject::Workload {
+                    kind: WorkloadKind::Deployment,
+                    namespace: "demo".into(),
+                    name: "web".into(),
+                    uid: None,
+                },
+            },
+            owner: None,
+            owner_known: true,
+            affected: 0,
+            reason: None,
+            since: None,
+        }],
+    );
+    t.workspace.update(cx, |ws, cx| {
+        ws.show_home_cards_for_test(vec![alpha_card, beta_card], cx)
+    });
+    cx.run_until_parked();
+
+    let show_connected = |cx: &mut TestAppContext, cluster: &str| {
+        t.feed(
+            cx,
+            Event::ConnectionChanged {
+                cluster: cluster.into(),
+                state: ConnectionState::Connected(ServerVersion {
+                    git_version: "v1.33.1".into(),
+                    platform: "linux/arm64".into(),
+                }),
+            },
+        );
+        t.feed(
+            cx,
+            Event::DiscoveryChanged {
+                cluster: cluster.into(),
+                generation: crate::ui::support_tests::CURRENT_GENERATION,
+                discovery: Some(Arc::new(crate::ui::support_tests::discovery(
+                    standard_sections(),
+                ))),
+                error: None,
+            },
+        );
+    };
+
+    let step = async |cx: &mut TestAppContext, cluster: &str| {
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        t.press_key_of(cx, "workspace::NextProblem");
+        let workspace = t.workspace.clone();
+        cx.wait_for(t.window, WAIT, move |_, cx| {
+            workspace.read(cx).home.activations_out == 0
+        })
+        .await;
+        if t.workspace
+            .read_with(cx, |ws, _| ws.problem_waiting_for_test())
+        {
+            show_connected(cx, cluster);
+            cx.run_until_parked();
+        }
+    };
+
+    // 1. Opens the Critical Pod on kind-alpha.
+    step(cx, "kind-alpha").await;
+    t.workspace.read_with(cx, |ws, cx| {
+        let list = ws.list.as_ref().expect("pod list").read(cx);
+        assert_eq!(list.kind(), &KindId::pods());
+        assert_eq!(
+            list.pending_object(),
+            Some(&(Some("demo".to_owned()), "crasher".to_owned()))
+        );
+    });
+
+    // 2. Opens the failed Helm release on kind-alpha while the Pod remains selected.
+    step(cx, "kind-alpha").await;
+    t.workspace.read_with(cx, |ws, cx| {
+        assert_eq!(ws.shown_cluster(), Some("kind-alpha"));
+        assert!(ws.dock_view().read(cx).active_helm().is_some());
+    });
+
+    // 3. Advances to the next problem on kind-beta instead of reopening the Helm release.
+    step(cx, "kind-beta").await;
+    t.workspace.read_with(cx, |ws, cx| {
+        assert_eq!(ws.shown_cluster(), Some("kind-beta"));
+        let list = ws.list.as_ref().expect("deployment list").read(cx);
+        assert_eq!(list.kind(), &KindId::new("apps", "deployments"));
+        assert_eq!(
+            list.pending_object(),
+            Some(&(Some("demo".to_owned()), "web".to_owned()))
+        );
+    });
+}

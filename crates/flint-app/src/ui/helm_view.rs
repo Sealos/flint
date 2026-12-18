@@ -48,6 +48,15 @@ pub const HISTORY_INCOMPLETE: &str =
 pub const MASK_NOTE: &str = "Secrets are masked by pattern, so one in an unusual format can get \
                              through. Chart notes are not shown.";
 
+/// Shown when a specifically requested Helm release is not present in the loaded list.
+pub fn missing_release_note(namespace: &str, name: &str) -> String {
+    format!(
+        "Helm release {}/{} was not found on this cluster.",
+        one_line(namespace),
+        one_line(name)
+    )
+}
+
 /// The panes of a selected release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pane {
@@ -279,6 +288,8 @@ pub struct HelmView {
     last_selected: Option<(String, String)>,
     /// A release (namespace, name) to select once the list holds it, as a problem asks for.
     wanted: Option<(String, String)>,
+    /// A requested release (namespace, name) that was not found when the list loaded.
+    missing_release: Option<(String, String)>,
     pane: Pane,
     content: Load<Lines>,
     list_scroll: UniformListScrollHandle,
@@ -357,6 +368,7 @@ impl HelmView {
             selected: None,
             last_selected: None,
             wanted: None,
+            missing_release: None,
             pane: Pane::Details,
             content: Load::Loading,
             list_scroll: UniformListScrollHandle::new(),
@@ -427,7 +439,11 @@ impl HelmView {
             .selected_release()
             .map(|r| format!("{}/{}", r.namespace, r.name));
         let lines = match &self.content {
-            _ if release.is_none() => Vec::new(),
+            _ if release.is_none() => self
+                .missing_release
+                .as_ref()
+                .map(|(ns, name)| vec![missing_release_note(ns, name)])
+                .unwrap_or_default(),
             Load::Loading => vec![PANE_LOADING.to_owned()],
             Load::Failed(error) => vec![error.to_string()],
             Load::Ready(lines) => (0..lines.len().min(STATE_MAX_LINES))
@@ -486,7 +502,6 @@ impl HelmView {
             .selected_or_last()
             .map(|(name, namespace)| (name.to_owned(), namespace.to_owned()));
         self.refreshing = false;
-        let pending = self.wanted.take();
         let kept = matches!(self.releases, Load::Ready(_));
         // A list is not given up for a shorter part of one, whether or not it was part of one
         // itself: that read failed.
@@ -506,6 +521,7 @@ impl HelmView {
                 timed_out,
                 limited,
             }) => {
+                let pending = self.wanted.take();
                 let notes: Vec<String> = timed_out
                     .then(|| TIMED_OUT_NOTE.to_owned())
                     .into_iter()
@@ -514,20 +530,24 @@ impl HelmView {
                 self.limited = (!notes.is_empty()).then(|| notes.join(" "));
                 self.read_at = Some(jiff::Timestamp::now());
                 self.read_error = None;
-                let wanted = pending.and_then(|(namespace, name)| {
-                    releases
+                if let Some((namespace, name)) = pending {
+                    if let Some(ix) = releases
                         .iter()
                         .position(|r| r.name == name && r.namespace == namespace)
-                });
-                self.selected = wanted.or_else(|| {
-                    keep_selection(
+                    {
+                        self.missing_release = None;
+                        self.selected = Some(ix);
+                        self.list_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+                    } else {
+                        self.missing_release = Some((namespace, name));
+                        self.selected = None;
+                    }
+                } else {
+                    self.missing_release = None;
+                    self.selected = keep_selection(
                         &releases,
                         previous.as_ref().map(|(n, s)| (n.as_str(), s.as_str())),
-                    )
-                });
-                if wanted.is_some() {
-                    self.list_scroll
-                        .scroll_to_item(self.selected.unwrap_or(0), ScrollStrategy::Nearest);
+                    );
                 }
                 self.last_selected = self
                     .selected
@@ -603,6 +623,7 @@ impl HelmView {
         let Some(release) = releases.get(ix) else {
             return;
         };
+        self.missing_release = None;
         self.last_selected = Some((release.name.clone(), release.namespace.clone()));
         if self.selected != Some(ix) {
             self.selected = Some(ix);
@@ -618,8 +639,9 @@ impl HelmView {
         name: &str,
         cx: &mut Context<Self>,
     ) {
+        self.missing_release = None;
         // The previous list stays ready while a refresh is in flight.
-        if self.try_select_named(namespace, name, cx) {
+        if !self.refreshing && self.try_select_named(namespace, name, cx) {
             self.wanted = None;
         } else {
             self.wanted = Some((namespace.to_owned(), name.to_owned()));
@@ -806,7 +828,17 @@ impl HelmView {
 
     fn render_pane(&self, cx: &mut Context<Self>) -> AnyElement {
         match &self.content {
-            _ if self.selected.is_none() => div().into_any_element(),
+            _ if self.selected.is_none() => {
+                if let Some((namespace, name)) = &self.missing_release {
+                    self.message(
+                        "helm-release-missing",
+                        missing_release_note(namespace, name),
+                        cx,
+                    )
+                } else {
+                    div().into_any_element()
+                }
+            }
             Load::Loading => self
                 .message("helm-pane-loading", PANE_LOADING.to_owned(), cx)
                 .into_any_element(),
@@ -889,7 +921,18 @@ impl Render for HelmView {
                 .message("helm-error", error.to_string(), cx)
                 .into_any_element(),
             Load::Ready(_) if count == 0 => self
-                .message("helm-empty", EMPTY.to_owned(), cx)
+                .message(
+                    if self.missing_release.is_some() {
+                        "helm-release-missing"
+                    } else {
+                        "helm-empty"
+                    },
+                    self.missing_release.as_ref().map_or_else(
+                        || EMPTY.to_owned(),
+                        |(namespace, name)| missing_release_note(namespace, name),
+                    ),
+                    cx,
+                )
                 .into_any_element(),
             Load::Ready(_) => h_flex()
                 .flex_1()
@@ -1630,13 +1673,103 @@ mod tests {
         view.update(cx, |view, cx| view.select_when_ready("demo", "web", cx));
         assert_eq!(selected(cx), Some(("demo".into(), "web".into())));
 
-        // A release the list lacks leaves the selection alone.
+        // A release the list lacks selects nothing and shows a missing-release notice.
         view.update(cx, |view, cx| {
             view.select_when_ready("demo", "gone", cx);
             view.list_loaded(Ok(list()), cx);
             assert!(view.wanted.is_none());
         });
-        assert_eq!(selected(cx), Some(("demo".into(), "web".into())));
+        assert_eq!(selected(cx), None);
+        t.wait_for_element(cx, "helm-release-missing").await;
+        assert_eq!(
+            t.label(cx, "helm-release-missing").as_deref(),
+            Some(super::missing_release_note("demo", "gone").as_str())
+        );
+        // Asking for one it holds, or reading again, clears the notice.
+        view.update(cx, |view, cx| view.select_when_ready("demo", "api", cx));
+        assert!(view.read_with(cx, |view, _| view.missing_release.is_none()));
+        view.update(cx, |view, cx| {
+            view.select_when_ready("demo", "gone", cx);
+            view.list_loaded(Ok(list()), cx);
+            assert!(view.missing_release.is_some());
+            view.list_loaded(Ok(list()), cx);
+            assert!(view.missing_release.is_none());
+        });
+    }
+
+    // covers UP-164: clicking an object's "managed by Helm release" line opens the cluster's Helm
+    // releases with that release selected once the list is read.
+    #[gpui_kit::test]
+    async fn the_managed_by_line_opens_its_helm_release(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        t.open_pods(cx, &[("shop", "web-0", 0)]).await;
+        t.dispatch(
+            cx,
+            "resource_list::SelectRow",
+            json!({"namespace": "shop", "name": "web-0"}),
+        )
+        .unwrap();
+        t.wait_for_element(cx, "detail").await;
+        let object = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {
+            "name": "web-0", "namespace": "shop", "uid": "uid-web-0", "resourceVersion": "1",
+            "annotations": {"meta.helm.sh/release-name": "web",
+                            "meta.helm.sh/release-namespace": "shop"},
+        }});
+        let detail = flint_core::ObjectDetail {
+            yaml: String::new(),
+            object,
+            managed_fields: None,
+            events: Vec::new(),
+            events_truncated: false,
+            events_error: None,
+        };
+        let pane = t.detail(cx).unwrap();
+        cx.update_window(t.window, |_, window, cx| {
+            pane.update(cx, |pane, cx| pane.show_fetched(detail, window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(t.find(cx, "detail-managed-by").is_some());
+
+        // Clicked, and the list fed, before the test parks: the new tab's pin, which this
+        // cluster's core cannot give, may come back then, and its failed read use up the request.
+        cx.update_window(t.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("detail-managed-by", cx);
+        })
+        .unwrap();
+        cx.update_window(t.window, |_, _, cx| {
+            let view = t
+                .workspace
+                .read(cx)
+                .dock_view()
+                .read(cx)
+                .active_helm()
+                .cloned()
+                .expect("the Helm releases tab is open");
+            view.update(cx, |view, cx| {
+                assert_eq!(view.cluster, "kind-alpha");
+                assert_eq!(view.wanted, Some(("shop".into(), "web".into())));
+                view.list_loaded(
+                    Ok(HelmOutput::Releases {
+                        releases: [release("api", "shop"), release("web", "shop")].into(),
+                        truncated: false,
+                        timed_out: false,
+                        limited: Vec::new(),
+                    }),
+                    cx,
+                );
+            });
+            let selected = view
+                .read(cx)
+                .selected_release()
+                .map(|r| (r.namespace.clone(), r.name.clone()));
+            assert_eq!(selected, Some(("shop".into(), "web".into())));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -1835,5 +1968,49 @@ mod tests {
         });
         assert!(text.contains("Revision: 4\n"), "{text}");
         assert!(text.contains("Chart: web-1.2.3\n"), "{text}");
+    }
+
+    #[gpui_kit::test]
+    async fn missing_requested_release_shows_notice_and_selects_nothing(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = open_helm(cx, &t);
+
+        view.update(cx, |view, cx| {
+            view.select_when_ready("demo", "gone", cx);
+            view.list_loaded(
+                Ok(HelmOutput::Releases {
+                    releases: Arc::from([release("other", "demo")]),
+                    truncated: false,
+                    timed_out: false,
+                    limited: Vec::new(),
+                }),
+                cx,
+            );
+        });
+
+        let expected = super::missing_release_note("demo", "gone");
+        let state = view.read_with(cx, |view, _| view.view_state());
+        assert_eq!(state.release, None, "must not select another release");
+        assert_eq!(state.lines, vec![expected.clone()]);
+
+        cx.update_window(t.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .try_find("helm-release-missing")
+                    .expect("missing release notice is rendered")
+                    .label(),
+                Some(expected.as_str())
+            );
+        })
+        .unwrap();
+
+        // Picking an existing release clears the missing notice.
+        view.update(cx, |view, cx| view.select(0, cx));
+        let selected = view.read_with(cx, |view, _| view.view_state());
+        assert_eq!(selected.release.as_deref(), Some("demo/other"));
     }
 }

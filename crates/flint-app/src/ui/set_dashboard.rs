@@ -177,7 +177,8 @@ pub(in crate::ui) fn assemble(mut cards: Vec<SetCard>) -> SetDashboardModel {
         problems: super::cross_cluster::CrossClusterProblems::build(
             cards.iter().map(|card| (card.cluster.as_str(), Some(card))),
             Timestamp::now(),
-        ),
+        )
+        .expandable(false),
         cards,
         totals,
         partial,
@@ -311,6 +312,8 @@ pub struct SetDashboardView {
     focus_inside: bool,
     /// The problem row that held focus when it was last drawn.
     held_row: Option<FocusHandle>,
+    /// The problem list shows every row, and not only its top ones.
+    problems_expanded: bool,
     #[cfg(test)]
     pub(in crate::ui) test_feeds: Option<TestFeeds>,
     /// Keeps the members' Warning events and claims polled while the dashboard shows.
@@ -341,6 +344,7 @@ impl SetDashboardView {
             refocus: 0,
             focus_inside: false,
             held_row: None,
+            problems_expanded: false,
             #[cfg(test)]
             test_feeds: None,
             counts: Default::default(),
@@ -354,8 +358,11 @@ impl SetDashboardView {
 
     /// Shows `model`, redrawing only if it differs.
     pub fn set_model(&mut self, mut model: SetDashboardModel, cx: &mut Context<Self>) {
-        // A row keeps its focus across rebuilds.
-        model.problems = model.problems.with_focus(&self.model.problems, cx);
+        // A row keeps its focus across rebuilds, and the expanded flag survives them.
+        model.problems = model
+            .problems
+            .expandable(self.problems_expanded)
+            .with_focus(&self.model.problems, cx);
         if self.model != model {
             // Only a row that held focus gives it back: focus the person put elsewhere stays.
             if self
@@ -377,6 +384,14 @@ impl SetDashboardView {
             self.model = model;
             cx.notify();
         }
+    }
+
+    /// Shows every row of the problem list, or only its top ones.
+    pub(in crate::ui) fn toggle_problems(&mut self, cx: &mut Context<Self>) {
+        self.problems_expanded = !self.problems_expanded;
+        self.model.problems =
+            std::mem::take(&mut self.model.problems).expandable(self.problems_expanded);
+        cx.notify();
     }
 
     /// Takes down the named cards now, and the totals they counted towards.

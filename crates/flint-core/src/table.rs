@@ -251,8 +251,9 @@ impl Row {
             .map(|(_, v)| &**v)
     }
 
-    /// The Argo CD or Flux object managing this one, as [`gitops::ManagedBy`] prints it. Read from
-    /// the list's own metadata. A Secret list must not show or match it: its annotations are
+    /// The Argo CD or Flux object managing this one, else the plain Helm release that installed
+    /// it, as [`gitops::ManagedBy`] prints it. Read from the list's own metadata. A Secret list
+    /// must not show or match it: its annotations are
     /// masked.
     pub fn managed_by(&self) -> Option<&str> {
         self.label(gitops::ROW_MANAGER_KEY)
@@ -543,6 +544,18 @@ pub(crate) struct MarkerAnnotations {
         deserialize_with = "text_or_none"
     )]
     flux_helm_namespace: Option<String>,
+    #[serde(
+        default,
+        rename = "meta.helm.sh/release-name",
+        deserialize_with = "text_or_none"
+    )]
+    helm_release_name: Option<String>,
+    #[serde(
+        default,
+        rename = "meta.helm.sh/release-namespace",
+        deserialize_with = "text_or_none"
+    )]
+    helm_release_namespace: Option<String>,
 }
 
 impl MarkerAnnotations {
@@ -555,6 +568,8 @@ impl MarkerAnnotations {
             "kustomize.toolkit.fluxcd.io/namespace" => &self.flux_kustomize_namespace,
             "helm.toolkit.fluxcd.io/name" => &self.flux_helm_name,
             "helm.toolkit.fluxcd.io/namespace" => &self.flux_helm_namespace,
+            "meta.helm.sh/release-name" => &self.helm_release_name,
+            "meta.helm.sh/release-namespace" => &self.helm_release_namespace,
             _ => return None,
         }
         .as_deref()
@@ -1218,12 +1233,15 @@ fn row_manager(kind: RowKind<'_>, meta: &WireMeta) -> Option<String> {
         namespace: meta.namespace.as_deref().filter(|n| !n.is_empty()),
         name,
     };
-    let manager = gitops::managed_by(&identity, |key: &str| {
-        let label = meta.labels.as_ref().and_then(|l| l.get(key));
-        label
-            .map(String::as_str)
-            .or_else(|| meta.annotations.as_ref().and_then(|a| a.gitops_marker(key)))
-    })?;
+    let annotation = |key: &str| meta.annotations.as_ref()?.gitops_marker(key);
+    let manager = gitops::managed_by(
+        &identity,
+        |key: &str| {
+            let label = meta.labels.as_ref().and_then(|l| l.get(key));
+            label.map(String::as_str).or_else(|| annotation(key))
+        },
+        annotation,
+    )?;
     Some(manager.to_string())
 }
 

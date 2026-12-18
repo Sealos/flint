@@ -226,6 +226,13 @@ impl Workspace {
 
     /// Shows every row of the problem list, or only its top ones.
     pub(super) fn toggle_home_problems(&mut self, cx: &mut Context<Self>) {
+        if !self.home_shown(cx)
+            && self.recordings.is_none()
+            && let Some(view) = self.set_dashboard()
+        {
+            view.update(cx, |view, cx| view.toggle_problems(cx));
+            return;
+        }
         self.home.problems_expanded = !self.home.problems_expanded;
         self.home.problems =
             std::mem::take(&mut self.home.problems).expandable(self.home.problems_expanded);

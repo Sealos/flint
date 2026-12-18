@@ -1,6 +1,7 @@
 //! Which GitOps controller manages an object, read from the labels and annotations Argo CD and
-//! Flux set on what they apply (#211). Metadata only: no API calls, and sync state, paused syncs
-//! and Argo CD's `ignoreDifferences` are not evaluated.
+//! Flux set on what they apply (#211), and, for showing only, the plain Helm release that
+//! installed it. Metadata only: no API calls, and sync state, paused syncs and Argo CD's
+//! `ignoreDifferences` are not evaluated.
 
 use serde_json::Value;
 
@@ -21,6 +22,13 @@ const FLUX_HELM: (&str, &str) = (
     "helm.toolkit.fluxcd.io/name",
     "helm.toolkit.fluxcd.io/namespace",
 );
+/// The annotations Helm 3 sets on everything a release installs. The
+/// `app.kubernetes.io/managed-by: Helm` label is not read: charts set it themselves, also when
+/// Argo CD renders them with `helm template`, which sets no annotation.
+pub const HELM_RELEASE_ANNOTATIONS: (&str, &str) = (
+    "meta.helm.sh/release-name",
+    "meta.helm.sh/release-namespace",
+);
 
 /// The kind of thing that manages an object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +39,10 @@ pub enum Manager {
     /// The External Secrets Operator, which syncs a Secret from an `ExternalSecret`. It may
     /// overwrite or recreate the Secret, so a change is warned about as it is for GitOps.
     ExternalSecrets,
+    /// A plain Helm release. Helm does not put back a change made by hand (only the release's
+    /// next upgrade may overwrite it), so it is shown but never warned about: the live readers
+    /// that feed write warnings do not return it.
+    Helm,
 }
 
 /// The controller's object that manages this one.
@@ -43,14 +55,15 @@ pub struct ManagedBy {
 }
 
 impl std::fmt::Display for ManagedBy {
-    /// `Argo CD: web`, `Flux: flux-system/apps` or `Flux HelmRelease: flux-system/web`; just the
-    /// tool, such as `Argo CD`, without a name.
+    /// `Argo CD: web`, `Flux: flux-system/apps`, `Flux HelmRelease: flux-system/web` or
+    /// `Helm release: shop/web`; just the tool, such as `Argo CD`, without a name.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self.manager {
             Manager::ArgoCd => "Argo CD",
             Manager::FluxKustomization => "Flux",
             Manager::FluxHelmRelease => "Flux HelmRelease",
             Manager::ExternalSecrets => "External Secrets",
+            Manager::Helm => "Helm release",
         })?;
         if self.name.is_empty() {
             return Ok(());
@@ -70,6 +83,44 @@ fn is_plain_name(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The Helm release that installed an object, as its annotations name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelmRelease {
+    pub namespace: String,
+    pub name: String,
+}
+
+impl From<HelmRelease> for ManagedBy {
+    fn from(release: HelmRelease) -> Self {
+        ManagedBy {
+            manager: Manager::Helm,
+            name: release.name,
+            namespace: Some(release.namespace),
+        }
+    }
+}
+
+/// The Helm release named by an object's `meta.helm.sh` annotations, given a lookup in its
+/// annotations. Both must be plain names. Objects a Flux HelmRelease installs carry them too.
+pub fn helm_release<'a>(read: impl Fn(&str) -> Option<&'a str>) -> Option<HelmRelease> {
+    let (name_key, namespace_key) = HELM_RELEASE_ANNOTATIONS;
+    let plain = |key: &str| {
+        read(key)
+            .filter(|value| is_plain_name(value))
+            .map(str::to_owned)
+    };
+    Some(HelmRelease {
+        name: plain(name_key)?,
+        namespace: plain(namespace_key)?,
+    })
+}
+
+/// [`helm_release`] for an object as JSON, from its annotations only.
+pub fn helm_release_of(object: &Value) -> Option<HelmRelease> {
+    let annotations = object.get("metadata")?.get("annotations")?;
+    helm_release(|key| annotations.get(key)?.as_str())
 }
 
 /// Which object is being asked about, to compare with what a tracking id names.
@@ -147,21 +198,24 @@ fn tracking<'a>(id: &'a str, object: &Identity<'_>) -> Tracking<'a> {
     }
 }
 
-/// Who manages `object`, given a lookup in its labels and annotations: Argo CD by a tracking id
-/// naming this object or its instance label, then Flux's Kustomization, then its HelmRelease.
-/// Any other readable or unreadable tracking id still counts as Argo CD, so a change is warned
-/// about when in doubt; a masked one says nothing.
-pub fn managed_by<'a>(
+/// Who manages `object`, for showing, given a lookup in its labels and annotations: Argo CD by a
+/// tracking id naming this object or its instance label, then Flux's Kustomization, then its
+/// HelmRelease. Any other readable or unreadable tracking id still counts as Argo CD, so a change
+/// is warned about when in doubt; a masked one says nothing. Without any of those, the plain Helm
+/// release named by its annotations, looked up in those alone with `annotation`.
+pub fn managed_by<'a, 'b>(
     object: &Identity<'_>,
     read: impl Fn(&str) -> Option<&'a str>,
+    annotation: impl Fn(&str) -> Option<&'b str>,
 ) -> Option<ManagedBy> {
     let tracked = read(ARGO_TRACKING_ID).map(|id| tracking(id, object));
-    manager_from(tracked, read)
+    manager_from(tracked, &read).or_else(|| helm_release(annotation).map(ManagedBy::from))
 }
 
 /// [`managed_by`] for an object as the API server returned it. Nothing has masked such an object,
 /// so an id that looks masked is an unreadable one, and any other marker that is present but
-/// cannot be read still counts, as an unknown manager.
+/// cannot be read still counts, as an unknown manager. Plain Helm is never returned: it puts no
+/// change back, so a write is not warned about for it.
 pub(crate) fn managed_by_live<'a>(
     object: &Identity<'_>,
     read: impl Fn(&str) -> Option<&'a str>,
@@ -244,9 +298,11 @@ fn manager_from<'a>(
 /// masked annotation counts as absent.
 pub fn managed_by_object(object: &Value) -> Option<ManagedBy> {
     let metadata = object.get("metadata")?;
-    managed_by(&Identity::of(object), |key| {
-        label_or_annotation(metadata, key)
-    })
+    managed_by(
+        &Identity::of(object),
+        |key| label_or_annotation(metadata, key),
+        |key| metadata.get("annotations")?.get(key)?.as_str(),
+    )
 }
 
 /// Where a list row keeps its manager's text, among its labels. A colon is not valid in a label
@@ -254,8 +310,9 @@ pub fn managed_by_object(object: &Value) -> Option<ManagedBy> {
 pub const ROW_MANAGER_KEY: &str = "flint:managed-by";
 
 /// [`managed_by`] for a Secret as the API server returned it, for showing. A tracking id naming
-/// this exact Secret shows the tool only; no text from an annotation is output. Other markers
-/// count from its labels, and a name the credential redactor would touch is left out.
+/// this exact Secret shows the tool only; no text from that annotation is output. Other markers
+/// count from its labels. The only annotation text shown is a Helm release's plain names, from
+/// annotations a Secret keeps visible. A name the credential redactor would touch is left out.
 pub fn managed_by_secret(object: &Value) -> Option<ManagedBy> {
     let metadata = object.get("metadata")?;
     // The operator copies its ExternalSecret's labels, Flux's among them, onto the Secret, so
@@ -275,7 +332,9 @@ pub fn managed_by_secret(object: &Value) -> Option<ManagedBy> {
             namespace: None,
         });
     }
-    let manager = manager_from(None, |key: &str| metadata.get("labels")?.get(key)?.as_str())?;
+    let manager = manager_from(None, |key: &str| metadata.get("labels")?.get(key)?.as_str())
+        // Shown on Secrets too ([`crate::redact::is_safe_secret_annotation`]).
+        .or_else(|| helm_release_of(object).map(ManagedBy::from))?;
     (crate::redact::redact_credentials(&manager.to_string()).count == 0).then_some(manager)
 }
 
@@ -765,5 +824,122 @@ mod tests {
             managed_by_live_object(&flux_only).unwrap().to_string(),
             "Flux: apps"
         );
+    }
+
+    const HELM_NAME: &str = HELM_RELEASE_ANNOTATIONS.0;
+    const HELM_NAMESPACE: &str = HELM_RELEASE_ANNOTATIONS.1;
+
+    // covers UP-164: Helm's annotations name the release; the managed-by label alone says nothing,
+    // as charts set it also when Argo CD renders them with `helm template`.
+    #[test]
+    fn a_plain_helm_release_is_read_from_its_annotations_only() {
+        let installed = object(json!({}), json!({HELM_NAME: "web", HELM_NAMESPACE: "shop"}));
+        assert_eq!(shown(&installed).as_deref(), Some("Helm release: shop/web"));
+        assert_eq!(
+            helm_release_of(&installed),
+            Some(HelmRelease {
+                namespace: "shop".into(),
+                name: "web".into()
+            })
+        );
+        let labelled = object(json!({"app.kubernetes.io/managed-by": "Helm"}), json!({}));
+        assert_eq!(shown(&labelled), None);
+        // As labels, they are not Helm's, so the line and its link never disagree.
+        let as_labels = object(json!({HELM_NAME: "web", HELM_NAMESPACE: "shop"}), json!({}));
+        assert_eq!(shown(&as_labels), None);
+        assert_eq!(helm_release_of(&as_labels), None);
+        let mixed = object(
+            json!({HELM_NAME: "other"}),
+            json!({HELM_NAME: "web", HELM_NAMESPACE: "shop"}),
+        );
+        assert_eq!(shown(&mixed).as_deref(), Some("Helm release: shop/web"));
+    }
+
+    // covers UP-164: both annotations must be plain names, so nothing odd is shown or linked.
+    #[test]
+    fn a_helm_release_with_a_bad_or_missing_name_is_not_read() {
+        for (name, namespace) in [
+            ("web", ""),
+            ("", "shop"),
+            ("a\n# injected", "shop"),
+            ("web", "team/shop"),
+            ("<redacted>", "shop"),
+            ("web", "\u{2022}\u{2022}"),
+        ] {
+            let odd = object(
+                json!({}),
+                json!({HELM_NAME: name, HELM_NAMESPACE: namespace}),
+            );
+            assert_eq!(shown(&odd), None, "{name:?} {namespace:?}");
+            assert_eq!(helm_release_of(&odd), None, "{name:?} {namespace:?}");
+        }
+        let no_namespace = object(json!({}), json!({HELM_NAME: "web"}));
+        assert_eq!(shown(&no_namespace), None);
+        let not_text = object(json!({}), json!({HELM_NAME: 3, HELM_NAMESPACE: "shop"}));
+        assert_eq!(helm_release_of(&not_text), None);
+    }
+
+    // covers UP-164: an Argo CD or Flux marker wins over Helm's annotations for the label; a Flux
+    // HelmRelease's objects still name their Helm release.
+    #[test]
+    fn a_gitops_manager_wins_over_a_helm_release() {
+        let helm = json!({HELM_NAME: "web", HELM_NAMESPACE: "shop"});
+        let mut argo = helm.clone();
+        argo[ARGO_TRACKING_ID] = json!("shop:apps/Deployment:demo/web");
+        assert_eq!(
+            shown(&object(json!({}), argo)).as_deref(),
+            Some("Argo CD: shop")
+        );
+        let flux = object(
+            json!({FLUX_HELM.0: "web", FLUX_HELM.1: "flux-system"}),
+            helm.clone(),
+        );
+        assert_eq!(
+            shown(&flux).as_deref(),
+            Some("Flux HelmRelease: flux-system/web")
+        );
+        assert_eq!(
+            helm_release_of(&flux).map(|r| format!("{}/{}", r.namespace, r.name)),
+            Some("shop/web".into())
+        );
+        let kustomized = object(json!({FLUX_KUSTOMIZE.0: "apps"}), helm);
+        assert_eq!(shown(&kustomized).as_deref(), Some("Flux: apps"));
+    }
+
+    // covers UP-164: a write is never warned about for plain Helm, which puts no change back;
+    // GitOps markers beside it still are.
+    #[test]
+    fn a_plain_helm_release_gives_no_live_manager() {
+        let helm = json!({HELM_NAME: "web", HELM_NAMESPACE: "shop"});
+        assert_eq!(live(&object(json!({}), helm.clone())), None);
+        assert_eq!(
+            managed_by_live_object(&secret(json!({}), helm.clone())),
+            None
+        );
+        let flux = object(json!({FLUX_HELM.0: "web"}), helm);
+        assert_eq!(live(&flux).as_deref(), Some("Flux HelmRelease: web"));
+    }
+
+    // covers UP-164: a Secret names its Helm release from the annotations it keeps visible; its
+    // GitOps labels and an ExternalSecret owner still win.
+    #[test]
+    fn a_secret_names_its_helm_release() {
+        let helm = json!({HELM_NAME: "web", HELM_NAMESPACE: "shop"});
+        assert_eq!(
+            shown_secret(&secret(json!({}), helm.clone())).as_deref(),
+            Some("Helm release: shop/web")
+        );
+        assert_eq!(
+            shown_secret(&secret(json!({FLUX_KUSTOMIZE.0: "apps"}), helm.clone())).as_deref(),
+            Some("Flux: apps")
+        );
+        let mut synced_secret = synced(json!([es_owner("db-creds", true)]), json!({}));
+        synced_secret["metadata"]["annotations"] = helm;
+        assert_eq!(
+            shown_secret(&synced_secret).as_deref(),
+            Some("External Secrets: demo/db-creds")
+        );
+        let odd = secret(json!({}), json!({HELM_NAME: "a b", HELM_NAMESPACE: "shop"}));
+        assert_eq!(shown_secret(&odd), None);
     }
 }

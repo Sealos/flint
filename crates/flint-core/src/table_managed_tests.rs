@@ -110,6 +110,42 @@ fn a_list_filters_to_managed_objects() {
     assert_eq!(filtered("pods", mixed(), "flux"), ["flux", "helm"]);
 }
 
+// covers UP-164: a row names the plain Helm release its annotations name, a GitOps marker wins
+// over them, and the managed-by label alone names nothing.
+#[test]
+fn a_row_names_its_helm_release() {
+    let helm = json!({"meta.helm.sh/release-name": "web",
+                      "meta.helm.sh/release-namespace": "shop"});
+    let mut argo = helm.clone();
+    argo[TRACKING] = json!("shop:apps/Deployment:demo/argo");
+    let rows = rows(vec![
+        wire_row("web", json!({}), helm),
+        wire_row("argo", json!({}), argo),
+        wire_row(
+            "label",
+            json!({"app.kubernetes.io/managed-by": "Helm"}),
+            json!({}),
+        ),
+        wire_row(
+            "as-labels",
+            json!({"meta.helm.sh/release-name": "web",
+                   "meta.helm.sh/release-namespace": "shop"}),
+            json!({}),
+        ),
+    ]);
+    let managers: Vec<_> = rows.iter().map(|r| r.managed_by()).collect();
+    assert_eq!(
+        managers,
+        [
+            Some("Helm release: shop/web"),
+            Some("Argo CD: shop"),
+            None,
+            None
+        ]
+    );
+    assert_eq!(filtered("pods", rows, "helm release"), ["web"]);
+}
+
 // covers UP-23: the row's reserved entry is not a label to search, and a label cannot forge it.
 #[test]
 fn the_manager_entry_is_not_a_searchable_label() {

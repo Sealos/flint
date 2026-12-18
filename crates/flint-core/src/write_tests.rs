@@ -347,6 +347,38 @@ fn the_external_secret_warning_comes_from_the_live_object() {
     assert!(warnings_for(&plain).is_empty());
 }
 
+// covers UP-164: plain Helm does not put a change back, so its annotations give no warning, on
+// an object or a Secret; a Flux HelmRelease's objects, which carry them too, still warn.
+#[test]
+fn a_plain_helm_release_gives_no_likely_reverted_warning() {
+    let helm = json!({"meta.helm.sh/release-name": "web",
+                      "meta.helm.sh/release-namespace": "shop"});
+    let installed = json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {
+        "name": "web", "namespace": "shop", "annotations": helm,
+        "labels": {"app.kubernetes.io/managed-by": "Helm"},
+    }});
+    assert!(
+        warnings_for(&installed).is_empty(),
+        "{:?}",
+        warnings_for(&installed)
+    );
+    let secret = json!({"apiVersion": "v1", "kind": "Secret", "metadata": {
+        "name": "web", "namespace": "shop", "annotations": helm,
+    }});
+    assert!(warnings_for(&secret).is_empty());
+    let flux = json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {
+        "name": "web", "namespace": "shop", "annotations": helm,
+        "labels": {"helm.toolkit.fluxcd.io/name": "web",
+                   "helm.toolkit.fluxcd.io/namespace": "flux-system"},
+    }});
+    assert!(
+        matches!(&warnings_for(&flux)[..], [WriteWarning::LikelyReverted(m)]
+            if m.to_string() == "Flux HelmRelease: flux-system/web"),
+        "{:?}",
+        warnings_for(&flux)
+    );
+}
+
 #[path = "write_timeout_tests.rs"]
 mod timeout;
 

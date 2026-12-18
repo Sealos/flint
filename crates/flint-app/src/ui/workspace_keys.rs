@@ -725,12 +725,12 @@ impl Workspace {
         if action.kind == HELM_RELEASES_KIND
             && let Some(cluster) = action.cluster.clone()
         {
-            self.show_helm_releases(&ShowHelmReleases { cluster }, window, cx);
-            if let Some(namespace) = action.namespace.as_deref() {
-                self.on_helm(cx, |view, cx| {
-                    view.select_when_ready(namespace, &action.name, cx);
-                });
-            }
+            let show = ShowHelmReleases {
+                cluster,
+                namespace: action.namespace.clone(),
+                name: Some(action.name.clone()),
+            };
+            self.show_helm_releases(&show, window, cx);
             return;
         }
         if self.sets.is_open() && action.cluster.is_some() {

@@ -39,8 +39,9 @@ use super::object::{
 use super::registry::{
     self, ApplyYamlEdit, BackToYamlEdit, CancelYamlEdit, Close, EditYaml, OpenContainerLogs,
     OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, RecordSelected, Refresh,
-    ReloadYamlEdit, ReviewYamlEdit, ShowOverview, ShowYaml, StopSelectedRecording,
-    ToggleAnnotations, ToggleLabels, ToggleManagedFields, ToggleSecretValue, UnlockCluster,
+    ReloadYamlEdit, ReviewYamlEdit, ShowHelmReleases, ShowOverview, ShowYaml,
+    StopSelectedRecording, ToggleAnnotations, ToggleLabels, ToggleManagedFields, ToggleSecretValue,
+    UnlockCluster,
 };
 use super::terminal_model::ShellRequest;
 use super::workspace::recording::RecordButton;
@@ -1021,7 +1022,9 @@ impl DetailView {
 
     /// "managed by Argo CD: shop" or "managed by Flux: flux-system/apps", for a loaded object a
     /// GitOps controller manages, on its own line so it never crowds the header's buttons. Long
-    /// names are cut; the tooltip has the whole text.
+    /// names are cut; the tooltip has the whole text. Plain Helm reads "managed by Helm release:
+    /// shop/web"; when a Helm release is known, clicking the line opens it in the Helm releases
+    /// tab.
     fn render_managed_by(&self, theme: &Theme) -> Option<AnyElement> {
         let Fetch::Loaded { overview, .. } = &self.fetch else {
             return None;
@@ -1033,25 +1036,34 @@ impl DetailView {
             if synced { "Synced by" } else { "managed by" }
         );
         let full: SharedString = text.clone().into();
-        Some(
-            div()
-                .id(if synced {
-                    "detail-synced-by"
-                } else {
-                    "detail-managed-by"
-                })
-                .px_3()
-                .pb_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .truncate()
-                .child(text.clone())
-                .test_text(text)
-                .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-                .test_support()
-                .into_any_element(),
-        )
+        let line = div()
+            .id(if synced {
+                "detail-synced-by"
+            } else {
+                "detail-managed-by"
+            })
+            .px_3()
+            .pb_1()
+            .min_w_0()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .truncate()
+            .child(text.clone())
+            .test_text(text)
+            .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx));
+        let line = match &overview.helm_release {
+            Some(release) => {
+                line.cursor_pointer()
+                    .hover(|el| el.underline())
+                    .on_click(registry::on_click(ShowHelmReleases {
+                        cluster: self.object.cluster.clone(),
+                        namespace: Some(release.namespace.clone()),
+                        name: Some(release.name.clone()),
+                    }))
+            }
+            None => line,
+        };
+        Some(line.test_support().into_any_element())
     }
 
     /// For pods: Logs, with a container picker when the pod has several containers or a

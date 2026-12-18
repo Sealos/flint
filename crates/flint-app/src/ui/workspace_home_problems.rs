@@ -210,7 +210,16 @@ impl Workspace {
             return;
         }
         let next = match self.current_problem_index(&items, cx) {
-            Some(at) => (at as isize + step).rem_euclid(items.len() as isize) as usize,
+            Some(at) => {
+                let current = &items[at].action.object;
+                (1..=items.len())
+                    .map(|offset| {
+                        (at as isize + step * offset as isize).rem_euclid(items.len() as isize)
+                            as usize
+                    })
+                    .find(|&ix| items[ix].action.object != *current)
+                    .unwrap_or(at)
+            }
             None if step >= 0 => 0,
             None => items.len() - 1,
         };
@@ -229,6 +238,14 @@ impl Workspace {
             return None;
         }
         let cluster = self.cluster.as_deref()?;
+        if let Some(last) = &self.home.last_problem
+            && last.kind == HELM_RELEASES_KIND
+            && last.cluster.as_deref() == Some(cluster)
+            && self.dock.read(cx).active_helm().is_some()
+            && let Some(at) = items.iter().position(|item| item.action.object == *last)
+        {
+            return Some(at);
+        }
         let shown = self
             .detail
             .as_ref()
@@ -261,13 +278,6 @@ impl Workspace {
             }) {
                 return Some(at);
             }
-        }
-        if let Some(last) = &self.home.last_problem
-            && last.kind == HELM_RELEASES_KIND
-            && last.cluster.as_deref() == Some(cluster)
-            && let Some(at) = items.iter().position(|item| item.action.object == *last)
-        {
-            return Some(at);
         }
         None
     }
@@ -680,13 +690,9 @@ impl Workspace {
             Destination::Object(object) => self.open_object(&object, window, cx),
             Destination::List(list) => self.open_problem_list(list, window, cx),
             Destination::Overview => self.open_dashboard(window, cx),
-            Destination::Helm => self.show_helm_releases(
-                &ShowHelmReleases {
-                    cluster: pending.cluster,
-                },
-                window,
-                cx,
-            ),
+            Destination::Helm => {
+                self.show_helm_releases(&ShowHelmReleases::of(pending.cluster), window, cx)
+            }
         }
         if std::mem::take(&mut self.home.refocus_workspace) {
             window.focus(&self.focus, cx);

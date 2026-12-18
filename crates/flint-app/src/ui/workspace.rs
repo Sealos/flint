@@ -2105,6 +2105,14 @@ impl Workspace {
                             }
                         }),
                     ];
+                if self
+                    .home
+                    .last_problem
+                    .as_ref()
+                    .is_some_and(|last| last.kind == super::dashboard::HELM_RELEASES_KIND)
+                {
+                    self.home.last_problem = None;
+                }
                 self.detail = Some(detail);
                 // The replaced pane's YAML, if it had focus and focus has moved on.
                 release_unfocused_input(window, cx);
@@ -2780,11 +2788,10 @@ impl Workspace {
             if !has_server {
                 return menu;
             }
-            let menu = menu.item(PopupMenuItem::new("Helm Releases…").on_click(
-                registry::on_click(ShowHelmReleases {
-                    cluster: rename.clone(),
-                }),
-            ));
+            let menu = menu.item(
+                PopupMenuItem::new("Helm Releases…")
+                    .on_click(registry::on_click(ShowHelmReleases::of(rename.clone()))),
+            );
             let menu = menu.item(
                 PopupMenuItem::new(keep_watching::button_label(keep_view.as_ref())).on_click(
                     registry::on_click(ToggleKeepWatching {

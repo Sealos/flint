@@ -96,7 +96,7 @@ pub struct ClustersModel {
 /// A cluster's problem counts with the snapshot they were counted from.
 type CountedProblems = (
     Arc<flint_core::telemetry::TelemetrySnapshot>,
-    Option<ProblemBadge>,
+    Option<flint_core::problem_objects::SeverityCounts>,
 );
 
 /// A cluster the person picked, with the slot and identity they picked.
@@ -608,6 +608,19 @@ impl ClustersModel {
         cluster: &ClusterSummary,
         coverage: &Coverage,
     ) -> Option<ProblemBadge> {
+        self.problem_counts(cluster, coverage, false)
+            .and_then(ProblemBadge::from_counts)
+    }
+
+    /// `cluster`'s problem counts, zero counts and their incomplete flag included. `None`
+    /// while nothing reads it, or its feed has not checked it. `current_only`: also `None` for
+    /// values an earlier feed read, carried over until the feed serving it now reads it.
+    pub(super) fn problem_counts(
+        &self,
+        cluster: &ClusterSummary,
+        coverage: &Coverage,
+        current_only: bool,
+    ) -> Option<flint_core::problem_objects::SeverityCounts> {
         if !coverage.watching() {
             return None;
         }
@@ -615,14 +628,16 @@ impl ClustersModel {
             .core
             .cluster_status(&cluster.info.name)
             .filter(|status| status.generation == cluster.generation)?;
-        let feed = status.telemetry?;
+        let feed = status
+            .telemetry
+            .filter(|feed| !(current_only && feed.carried))?;
         let mut cache = self.problem_counts.borrow_mut();
         if let Some((seen, counts)) = cache.get(&cluster.info.name)
             && Arc::ptr_eq(seen, &feed.snapshot)
         {
             return *counts;
         }
-        let counts = sidebar_problem_counts(&feed.snapshot);
+        let counts = feed.snapshot.problem_badge();
         cache.insert(
             cluster.info.name.clone(),
             (Arc::clone(&feed.snapshot), counts),
@@ -980,6 +995,7 @@ impl ProblemBadge {
 /// marked when some checks could not run.
 ///
 /// [`TelemetrySnapshot::problem_badge`]: flint_core::telemetry::TelemetrySnapshot::problem_badge
+#[cfg(test)]
 pub fn sidebar_problem_counts(
     snapshot: &flint_core::telemetry::TelemetrySnapshot,
 ) -> Option<ProblemBadge> {

@@ -558,12 +558,27 @@ pub struct DisconnectCluster {
 }
 
 /// Show a cluster's Helm releases, read-only, in a dock tab: details, history, values with
-/// secrets masked, and the manifest.
+/// secrets masked, and the manifest. With a release's namespace and name, that release is
+/// selected once the list holds it.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct ShowHelmReleases {
     pub cluster: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl ShowHelmReleases {
+    /// The cluster's Helm releases, selecting nothing new.
+    pub fn of(cluster: impl Into<String>) -> Self {
+        ShowHelmReleases {
+            cluster: cluster.into(),
+            ..Default::default()
+        }
+    }
 }
 
 /// Select a release in the Helm releases tab shown, as clicking it does.
@@ -2958,6 +2973,21 @@ const RECORDING_EVENT: &[Arg] = &[arg(
     "the event's place on the timeline, from 0",
     ArgKind::Number,
 )];
+const HELM_RELEASES: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    Arg {
+        name: "namespace",
+        description: "a release's namespace, to select it with name",
+        required: false,
+        kind: ArgKind::Namespace,
+    },
+    Arg {
+        name: "name",
+        description: "a release's name, to select it with namespace",
+        required: false,
+        kind: ArgKind::Text,
+    },
+];
 const HELM_RELEASE: &[Arg] = &[
     arg("namespace", "the release's namespace", ArgKind::Namespace),
     arg("name", "release name", ArgKind::Text),
@@ -3644,7 +3674,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::with_args::<ShowHelmReleases>(
             "Show Helm Releases…",
             "See a cluster's Helm releases: details, history, masked values and manifest.",
-            CLUSTER,
+            HELM_RELEASES,
         )
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<SelectHelmRelease>(
