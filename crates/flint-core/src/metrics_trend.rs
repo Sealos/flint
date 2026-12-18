@@ -389,6 +389,14 @@ impl TrendStore {
         }
     }
 
+    /// Whether `cluster`'s newest poll recorded a sample: `false` with no history, or once a
+    /// poll failed or returned no nodes after the last sample.
+    pub fn newest_poll_sampled(&self, cluster: &str) -> bool {
+        self.clusters
+            .get(cluster)
+            .is_some_and(|trend| !trend.gap_pending)
+    }
+
     /// Forgets a cluster, for when it goes cold.
     pub fn drop_cluster(&mut self, cluster: &str) {
         self.clusters.remove(cluster);
@@ -504,6 +512,20 @@ mod tests {
         let all = read(store, scope, now);
         assert_eq!(all.len(), TREND_SAMPLES);
         all[TREND_SAMPLES - n..].to_vec()
+    }
+
+    #[test]
+    fn the_newest_poll_is_sampled_until_one_fails_or_returns_nothing() {
+        let mut store = TrendStore::new();
+        assert!(!store.newest_poll_sampled(CLUSTER));
+        store.record(CLUSTER, at(0), &one(1));
+        assert!(store.newest_poll_sampled(CLUSTER));
+        store.record(CLUSTER, at(15), &failed());
+        assert!(!store.newest_poll_sampled(CLUSTER));
+        store.record(CLUSTER, at(30), &one(2));
+        assert!(store.newest_poll_sampled(CLUSTER));
+        store.record(CLUSTER, at(45), &list(Vec::new()));
+        assert!(!store.newest_poll_sampled(CLUSTER));
     }
 
     #[test]

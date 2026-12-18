@@ -939,9 +939,11 @@ fn metrics(input: &DashboardInput<'_>) -> MetricsPanel {
         // A feed that has not polled yet, such as one taking over from an earlier feed of the
         // cluster, still has that feed's recent samples in the cluster's history: those show
         // until its own poll ends, so a card that had a sample never goes back to waiting.
+        // A poll that failed or returned no nodes since that sample leaves nothing to show.
         MetricsCheck::Waiting
-            if !recent_sample(&total_samples(input, TrendResource::Cpu))
-                && !recent_sample(&total_samples(input, TrendResource::Memory)) =>
+            if !input.trends.newest_poll_sampled(&input.snapshot.cluster)
+                || (!recent_sample(&total_samples(input, TrendResource::Cpu))
+                    && !recent_sample(&total_samples(input, TrendResource::Memory))) =>
         {
             return MetricsPanel::Waiting;
         }
@@ -1043,7 +1045,8 @@ fn usage_notice(
     nodes_changed: bool,
 ) -> Option<String> {
     // Without the node list there is no allocatable amount, whatever the metrics say.
-    let nodes = match kind_missing(snapshot.kind(WatchedKind::Nodes)) {
+    let nodes_missing = kind_missing(snapshot.kind(WatchedKind::Nodes));
+    let nodes = match &nodes_missing {
         Some(Missing::Because(why)) => Some(format!("Cannot list nodes: {why}.")),
         _ => None,
     };
@@ -1066,6 +1069,9 @@ fn usage_notice(
         return Some(format!(
             "Thresholds for {missing} need the node list. {nodes}"
         ));
+    }
+    if nodes_missing == Some(Missing::Loading) {
+        return Some(format!("Thresholds for {missing} wait for the node list."));
     }
     if nodes_changed {
         return Some(format!(

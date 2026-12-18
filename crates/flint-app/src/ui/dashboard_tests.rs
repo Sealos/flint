@@ -986,6 +986,18 @@ fn a_feed_taking_over_shows_the_clusters_recent_sample_until_its_first_poll() {
 }
 
 #[test]
+fn a_feed_taking_over_after_a_failed_poll_waits_for_its_own() {
+    let mut store = trends(&[(500_000_000, 1 << 30), (1_500_000_000, 2 << 30)]);
+    store.record(CLUSTER, now(), &Err(MetricsError::NotInstalled));
+    let snapshot = TelemetrySnapshot {
+        capacity: Some(one_node_capacity(2_000_000_000, 4 << 30)),
+        ..snapshot(Availability::Checked, MetricsCheck::Waiting)
+    };
+    let model = build(&snapshot, &store, Some(&[]), Some(&[]));
+    assert_eq!(model.metrics, MetricsPanel::Waiting);
+}
+
+#[test]
 fn a_feed_with_only_an_old_sample_waits_for_its_first_poll() {
     let store = trends(&[(500_000_000, 1 << 30)]);
     let later = now()
