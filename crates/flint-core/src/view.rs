@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 
 use crate::gitops::ROW_MANAGER_KEY;
+use crate::karpenter_protect::ROW_PROTECTED_KEY;
 use crate::problems::{StatusHealth, status_health};
 use crate::redact::{is_masked_column, is_secret_list};
 use crate::replicas::ReplicaFacts;
@@ -112,7 +113,7 @@ fn matches_text(row: &Row, needle: &str, now: i64, masked: impl Fn(usize) -> boo
     }
     row.labels
         .iter()
-        .filter(|(k, _)| &**k != ROW_MANAGER_KEY)
+        .filter(|(k, _)| &**k != ROW_MANAGER_KEY && &**k != ROW_PROTECTED_KEY)
         .any(|(k, v)| contains_ignore_case(&format!("{k}={v}"), needle))
 }
 
@@ -331,6 +332,20 @@ mod tests {
         idx.iter()
             .map(|&i| s.rows[i as usize].name.to_string())
             .collect()
+    }
+
+    #[test]
+    fn a_row_s_protection_marker_is_not_matched_as_a_label() {
+        let mut protected = (*row("a", "node-1", "Ready", 0, 100)).clone();
+        protected.labels = vec![
+            (Arc::from("app"), Arc::from("web")),
+            (Arc::from(ROW_PROTECTED_KEY), Arc::from("true")),
+        ]
+        .into();
+        assert!(matches_text(&protected, "app=web", 0, |_| false));
+        assert!(!matches_text(&protected, "karpenter-protected", 0, |_| {
+            false
+        }));
     }
 
     #[test]

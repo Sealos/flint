@@ -1163,7 +1163,11 @@ Deferred until cluster sets are scheduled (#199).
   together, apart from the HPA and KEDA counts, hidden while it is zero; clicking it opens NodePools filtered to those
   with a problem when there are any, as the likely cause, and otherwise NodeClaims filtered to those with one. The
   NodePools and NodeClaims navigation entries each show their own count, the Problems toggle keeps only those rows,
-  and the problem lists name them (a NodeClaim grouped under its NodePool). A desktop alert follows the usual rules:
+  and the problem lists name them (a NodeClaim grouped under its NodePool). A NodePool at a limit says which one and
+  how much is used, in Karpenter's own quantities ("now at its cpu limit (96 of 96)"; the wait is the NodePool's, over all its limits), and one that cannot launch nodes,
+  a stuck NodeClaim and a ScaledObject that cannot scale add the failing condition's message, with credentials and
+  quoted values hidden and cut to one short line, in place of "see its conditions". Desktop alerts and incidents keep
+  Flint's own wording without it. A desktop alert follows the usual rules:
   one per NodePool, which stays one alert while it switches between unable to launch and at its limit, and one per
   NodePool for all of its stuck NodeClaims, however many there are.
 - Left out on purpose, so that a NodeClaim being replaced as designed is never a problem: one not yet launched or
@@ -1288,6 +1292,10 @@ Deferred until cluster sets are scheduled (#199).
 - **Offered.** Only where discovery lists Karpenter v1's `nodeclaims.karpenter.sh`, and only once the node has loaded
   and carries Karpenter's `karpenter.sh/nodepool` label or is owned by a Karpenter NodeClaim. Karpenter protects a node
   only for the value `"true"`: a node with another value offers Protect, which replaces it.
+- **Shown.** A protected node's detail header says "Protected from Karpenter disruption" without opening the menu,
+  and its row in the Nodes list carries a **Hold** marker, read from the list's own metadata. A paused or held
+  ScaledObject or HPA says so in its header the same way. The Nodes list has a **NodePool** column, from Karpenter's
+  `karpenter.sh/nodepool` label, drawn only while some node has one; it is text and does not open the NodePool.
 - The actions are for one node on one cluster: none runs across a cluster set.
 - Tests: unit (`crates/flint-core/src/karpenter_protect.rs`, `crates/flint-core/src/write_actions.rs`,
   `crates/flint-app/src/ui/write_confirm.rs`), ui (`crates/flint-app/src/ui/resource_actions.rs`,

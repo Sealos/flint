@@ -101,6 +101,7 @@ fn summary(metrics: UsageRead<PodKey, flint_core::metrics::PodSample>) -> Namesp
         affected: 0,
         reason: None,
         since: None,
+        detail: None,
     };
     NamespaceSummary::of(
         &pods,

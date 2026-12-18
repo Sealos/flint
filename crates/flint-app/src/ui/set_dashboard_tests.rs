@@ -116,6 +116,7 @@ fn cards_rank_by_worst_severity_before_the_count() {
                 affected: 0,
                 reason: None,
                 since: None,
+                detail: None,
             })
             .collect();
         card.problems = Some(Arc::from(problems));
@@ -143,6 +144,7 @@ fn card_problem(kind: ProblemKind, subject: ProblemSubject) -> Problem {
         affected: 0,
         reason: None,
         since: None,
+        detail: None,
     }
 }
 
@@ -1345,6 +1347,7 @@ fn crashing_card(pods: &[&str]) -> SetCard {
                 affected: 0,
                 reason: Some(ProblemReason::CrashLoopBackOff),
                 since: Some(Timestamp::from_second(1_000).unwrap()),
+                detail: None,
             })
             .collect(),
     );
@@ -1481,6 +1484,7 @@ fn up_141_set_totals_keep_unknown_members_and_prefer_a_store_link() {
             reason: None,
             since: None,
             affected: if kind == EsKind::ExternalSecret { 0 } else { 2 },
+            detail: None,
         });
         let mut card = SetCard {
             definition: 0,

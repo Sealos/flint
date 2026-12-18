@@ -997,6 +997,7 @@ impl DetailView {
                 )
             })
             .children(self.render_managed_by(theme))
+            .children(self.render_held(theme))
             .children(self.render_captions(theme))
             .child(
                 TabBar::new("detail-tabs")
@@ -1049,6 +1050,30 @@ impl DetailView {
                 .child(text.clone())
                 .test_text(text)
                 .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                .test_support()
+                .into_any_element(),
+        )
+    }
+
+    /// "Protected from Karpenter disruption" on a node, or "Held at 3 replicas" on an
+    /// autoscaler, for a loaded object something holds in place ([`super::held::note`]): on its
+    /// own line under the manager, so the state shows without opening the actions menu.
+    fn render_held(&self, theme: &Theme) -> Option<AnyElement> {
+        let Fetch::Loaded { detail, .. } = &self.fetch else {
+            return None;
+        };
+        let text = super::held::note(&self.object.kind, &detail.object)?;
+        Some(
+            div()
+                .id("detail-held")
+                .px_3()
+                .pb_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .aria_label(text.clone())
+                .child(text.clone())
+                .test_text(text)
                 .test_support()
                 .into_any_element(),
         )

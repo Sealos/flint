@@ -1088,6 +1088,7 @@ mod tests {
             affected: 0,
             reason: None,
             since: None,
+            detail: None,
         }
     }
 

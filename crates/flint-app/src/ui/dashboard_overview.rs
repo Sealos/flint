@@ -8,7 +8,9 @@ use std::cmp::Reverse;
 
 use flint_core::metrics::{Share, Usage, share};
 pub use flint_core::problem_list::MAX_PROBLEM_ROWS;
-use flint_core::problems::{Problem, ProblemSeverity, ProblemSubject, WorkloadKind};
+use flint_core::problems::{
+    Problem, ProblemDetail, ProblemSeverity, ProblemSubject, WorkloadKind, describe,
+};
 use flint_core::telemetry::{ClusterCapacity, Inventory, NodeCapacity, UsageRead, VersionCheck};
 
 use super::super::registry::{OpenObject, OpenView};
@@ -58,6 +60,8 @@ pub enum ProblemsPanel {
 pub struct ProblemRow {
     pub severity: ProblemSeverity,
     pub summary: &'static str,
+    /// The limit or condition message the summary is shown with.
+    pub detail: Option<ProblemDetail>,
     /// `Pod shop/web-0 (app)`.
     pub object: String,
     pub open: OpenObject,
@@ -74,11 +78,16 @@ impl ProblemRow {
         format!("{severity}: {} on {}", self.description(), self.object)
     }
 
+    /// The summary with its detail, cleaned for display, and the count of affected objects.
     pub fn description(&self) -> std::borrow::Cow<'static, str> {
+        let described = match describe(self.summary, self.detail.as_ref()) {
+            std::borrow::Cow::Owned(text) => cleaned(&text).into(),
+            summary => summary,
+        };
         if self.affected > 0 {
-            format!("{} ({} affected)", self.summary, self.affected).into()
+            format!("{described} ({} affected)", self.affected).into()
         } else {
-            self.summary.into()
+            described
         }
     }
 }
@@ -164,6 +173,7 @@ fn problem_row(problem: &Problem, scope: &OpenScope) -> ProblemRow {
     ProblemRow {
         severity: problem.severity(),
         summary: problem.summary(),
+        detail: problem.detail.clone(),
         object: subject_label(&problem.id.subject),
         open: scope.object(kind.to_owned(), namespace, name),
         affected: problem.affected,
@@ -543,6 +553,7 @@ mod tests {
             affected: 0,
             reason: None,
             since: since.map(|s| Timestamp::from_second(s).unwrap()),
+            detail: None,
         }
     }
 
@@ -574,6 +585,52 @@ mod tests {
             ProblemsPanel::Rows { rows, .. } => rows,
             ProblemsPanel::Unknown => panic!("unknown"),
         }
+    }
+
+    #[test]
+    fn a_problem_row_says_its_limit_or_condition_message() {
+        use flint_core::SafeErrorText;
+        use flint_core::problems::{ResourceLimit, Scaler, ScalingIssue};
+
+        let pool = |issue| {
+            problem(
+                ProblemKind::Scaling(Scaler::NodePool, issue),
+                ProblemSubject::Scaler {
+                    scaler: Scaler::NodePool,
+                    namespace: String::new(),
+                    name: "general".into(),
+                    uid: None,
+                },
+                Some(1),
+            )
+        };
+        let mut limited = pool(ScalingIssue::AtMaximum);
+        limited.detail = Some(ProblemDetail::Limit(ResourceLimit {
+            resource: "cpu".into(),
+            used: "96".into(),
+            limit: "96".into(),
+        }));
+        let mut broken = pool(ScalingIssue::CannotScale);
+        broken.detail = Some(ProblemDetail::Message(SafeErrorText::server(
+            "quota\u{202e} exceeded",
+        )));
+        let panel = problems_panel(&[limited, broken], 0, true, false, &scope());
+        let descriptions: Vec<String> = rows(&panel)
+            .iter()
+            .map(|row| row.description().into_owned())
+            .collect();
+        assert!(
+            descriptions.contains(
+                &"NodePool has been at one of its resource limits for longer than its threshold \u{2014} now at its cpu limit (96 of 96)"
+                    .to_owned()
+            ),
+            "{descriptions:?}"
+        );
+        // Text from the server is cleaned of invisible characters before it is drawn.
+        assert!(
+            descriptions.contains(&"NodePool is not ready: quota  exceeded".to_owned()),
+            "{descriptions:?}"
+        );
     }
 
     #[test]

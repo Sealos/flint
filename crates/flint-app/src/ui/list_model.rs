@@ -128,6 +128,29 @@ pub fn visible_columns(columns: &[Column], show_wide: bool) -> Vec<usize> {
         .collect()
 }
 
+/// [`visible_columns`] less a NodePool column when no row has a NodePool (`node_pools`): on a
+/// cluster without Karpenter it would be empty on every row.
+pub fn drawn_columns(columns: &[Column], show_wide: bool, node_pools: bool) -> Vec<usize> {
+    let mut drawn = visible_columns(columns, show_wide);
+    if !node_pools {
+        drawn.retain(|&i| columns[i].role != ColumnRole::NodePool);
+    }
+    drawn
+}
+
+/// Whether some row of `columns` fills its NodePool column, so [`drawn_columns`] draws it.
+/// Only node lists have one, so other lists read no row.
+pub fn fills_node_pools<'a>(
+    columns: &[Column],
+    rows: impl IntoIterator<Item = &'a flint_core::Row>,
+) -> bool {
+    let Some(at) = columns.iter().position(|c| c.role == ColumnRole::NodePool) else {
+        return false;
+    };
+    rows.into_iter()
+        .any(|row| !matches!(row.cells.get(at), None | Some(Cell::Null)))
+}
+
 /// Whether the kind has any `-o wide` columns, so the toggle is worth showing.
 pub fn has_wide_columns(columns: &[Column]) -> bool {
     columns.iter().any(|c| c.priority > 0)
@@ -347,9 +370,10 @@ pub fn measured_widths(
     (widths, kept)
 }
 
-/// Whether `row` draws a GitOps marker. A Secret list draws none.
+/// Whether `row` draws a marker in its name cell: a GitOps manager's, or else a hold's
+/// ([`super::held::marker`]). A Secret list draws none.
 pub fn shows_marker(row: &flint_core::Row, secret_list: bool) -> bool {
-    !secret_list && row.managed_by().is_some()
+    !secret_list && (row.managed_by().is_some() || row.protected_from_disruption())
 }
 
 /// The width left for the text of `row`'s cell in `column`, `width` wide, beside any marker.
@@ -951,7 +975,7 @@ pub mod combined {
     use crate::ui::list_combined_usage::{CombinedUsage, MemberSources};
     use crate::ui::list_usage;
 
-    use super::{listing_proves_gone, next_sort_direction, visible_columns};
+    use super::{listing_proves_gone, next_sort_direction};
 
     /// What one member's rows cover, which the core keeps private to it.
     #[derive(Debug, Clone, Default)]
@@ -1006,6 +1030,15 @@ pub mod combined {
     }
 
     impl CombinedSource {
+        /// Whether some member's rows fill their NodePool column
+        /// ([`super::fills_node_pools`]), so it is drawn.
+        pub fn fills_node_pools(&self) -> bool {
+            self.list.members().iter().any(|member| {
+                let snapshot = member.snapshot();
+                super::fills_node_pools(&snapshot.columns, snapshot.rows.iter().map(|row| &**row))
+            })
+        }
+
         /// Merges `members`. What a later caller hands the list to open or update it.
         pub fn new(members: Vec<CombinedMember>) -> Result<Self, CombineError> {
             Self::with_usage(members, &MemberSources::default())
@@ -1127,7 +1160,8 @@ pub mod combined {
     ) -> Option<CombinedSort> {
         let sort = sort?;
         let column = source.list.column_index(&sort.column)?;
-        let drawn = visible_columns(&source.columns, show_wide).contains(&column);
+        let drawn = super::drawn_columns(&source.columns, show_wide, source.fills_node_pools())
+            .contains(&column);
         (drawn && !source.masked[column]).then(|| sort.clone())
     }
 
@@ -1427,6 +1461,46 @@ mod tests {
         assert_eq!(visible_columns(&columns, true), vec![0, 1, 2, 3, 4, 5, 6]);
         assert!(has_wide_columns(&columns));
         assert!(!has_wide_columns(&columns[..5]));
+    }
+
+    fn node_row(pool: Option<&str>) -> Row {
+        Row {
+            uid: "u".into(),
+            name: "n".into(),
+            namespace: None,
+            resource_version: "1".into(),
+            generation: None,
+            created: None,
+            labels: Box::new([]),
+            controller_owner: None,
+            cells: Box::new([
+                Cell::Name,
+                pool.map_or(Cell::Null, |pool| Cell::Text(pool.into())),
+                Cell::Age,
+            ]),
+        }
+    }
+
+    #[test]
+    fn the_node_pool_column_is_drawn_only_when_a_node_has_one() {
+        let columns = vec![
+            col("Name", 0, ColumnRole::Name, ColumnType::String),
+            col("NodePool", 0, ColumnRole::NodePool, ColumnType::String),
+            col("Age", 0, ColumnRole::Age, ColumnType::Date),
+        ];
+        let karpenter = [node_row(None), node_row(Some("general"))];
+        let plain = [node_row(None), node_row(None)];
+        assert!(fills_node_pools(&columns, &karpenter));
+        assert!(!fills_node_pools(&columns, &plain));
+        assert!(!fills_node_pools(&columns, &[]));
+        assert_eq!(drawn_columns(&columns, false, true), vec![0, 1, 2]);
+        assert_eq!(drawn_columns(&columns, false, false), vec![0, 2]);
+        // A list with no NodePool column reads no row.
+        assert!(!fills_node_pools(&pod_columns(), &karpenter));
+        assert_eq!(
+            drawn_columns(&pod_columns(), true, false),
+            visible_columns(&pod_columns(), true)
+        );
     }
 
     // covers UP-21

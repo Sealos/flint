@@ -279,6 +279,8 @@ pub struct ResourceList {
     shown: Arc<KindSnapshot>,
     /// The columns drawn: `shown`'s, then the usage columns while they show.
     shown_columns: Arc<[flint_core::Column]>,
+    /// Some row of `shown` has a NodePool, so its column is drawn.
+    node_pools: bool,
     rows: Arc<[u32]>,
     query: Query,
     problems: problems::ProblemFilter,
@@ -502,6 +504,10 @@ impl ResourceList {
             namespaced: entry.namespaced,
             widths: ColumnWidths::seeded(widths.clone(), &shown_columns),
             shown_columns,
+            node_pools: list_model::fills_node_pools(
+                &latest.columns,
+                latest.rows.iter().map(|row| &**row),
+            ),
             shown: latest.clone(),
             latest,
             rows: Arc::from(Vec::new()),
@@ -1241,6 +1247,8 @@ impl ResourceList {
         }
         self.shown_columns = self.usage.columns_for(&snapshot.columns);
         self.reconcile_problem_selection(cx);
+        self.node_pools =
+            list_model::fills_node_pools(&snapshot.columns, snapshot.rows.iter().map(|row| &**row));
         self.shown = snapshot;
         self.rows = rows;
         // `drawn` indexes into the snapshot's columns, and the automation state and `SortBy` read
@@ -1568,7 +1576,7 @@ impl ResourceList {
     /// ones a sort may apply to. Before the first layout, the columns the Wide setting shows.
     fn drawn_in(&self, columns: &[flint_core::Column]) -> Vec<usize> {
         if self.drawn.is_empty() {
-            return list_model::visible_columns(columns, self.show_wide);
+            return list_model::drawn_columns(columns, self.show_wide, self.node_pools);
         }
         let drawn: Vec<usize> = self.drawn.iter().map(|&(col, _)| col).collect();
         list_model::map_drawn(&self.shown_columns, &drawn, columns)
@@ -1617,7 +1625,7 @@ impl ResourceList {
     fn layout(&self, available: Option<f32>) -> Vec<(usize, f32)> {
         let columns = &self.shown_columns;
         let width = |chars: usize| chars as f32 * CHAR_WIDTH + CELL_PADDING;
-        let mut drawn: Vec<_> = list_model::visible_columns(columns, self.show_wide)
+        let mut drawn: Vec<_> = list_model::drawn_columns(columns, self.show_wide, self.node_pools)
             .into_iter()
             .map(|i| {
                 let column = &columns[i];
@@ -1843,7 +1851,10 @@ impl ResourceList {
                         theme,
                     ))
                     .when(column.role == ColumnRole::Name, |el| {
-                        el.children(managed::marker(row, secrets, theme))
+                        el.children(
+                            managed::marker(row, secrets, theme)
+                                .or_else(|| super::held::marker(row, theme)),
+                        )
                     })
                     .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text)));
                 el = el.child(cell);

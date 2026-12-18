@@ -40,6 +40,7 @@ fn crash(cluster: &str, pod: &str, since: i64, owner: Option<&str>) -> Problem {
         affected: 0,
         reason: Some(ProblemReason::CrashLoopBackOff),
         since: Some(at(since)),
+        detail: None,
     }
 }
 
@@ -641,6 +642,7 @@ fn short(cluster: &str, name: &str, uid: Option<&str>, since: i64) -> Problem {
         affected: 0,
         reason: None,
         since: Some(at(since)),
+        detail: None,
     }
 }
 

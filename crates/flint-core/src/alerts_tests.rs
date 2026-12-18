@@ -37,6 +37,7 @@ fn observation(kind: ProblemKind, subject: ProblemSubject, owner: Option<&str>) 
         affected: 0,
         reason: None,
         since: None,
+        detail: None,
     }
 }
 
