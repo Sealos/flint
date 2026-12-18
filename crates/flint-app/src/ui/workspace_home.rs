@@ -803,6 +803,7 @@ impl Workspace {
                         .as_ref()
                         .filter(|_| watched.waiting_for.is_none())
                         .and_then(|s| s.as_ref().err().copied()),
+                    attention: watched.needs_attention().is_some(),
                 })
                 .collect(),
             unwatched: view

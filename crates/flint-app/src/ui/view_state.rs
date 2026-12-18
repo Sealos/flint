@@ -791,6 +791,9 @@ pub struct HomeCardState {
     pub note: Option<String>,
     /// Its status dot: `watching`, or `warning` for any other state or no feed it can read.
     pub dot: &'static str,
+    /// Shown as a compact row under "Needs attention" in place of a card: it needs a sign-in,
+    /// or shows no values while it can't be read.
+    pub attention: bool,
 }
 
 /// A cluster not kept watching, in the home screen's list.
