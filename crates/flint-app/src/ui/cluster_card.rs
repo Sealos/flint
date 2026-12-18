@@ -622,17 +622,30 @@ pub(in crate::ui) fn count_link(
     theme: &Theme,
 ) -> impl IntoElement {
     let accessible_name = count_link_label(&label, &value, action.is_some());
+    let value_id = SharedString::from(format!("{id}-value"));
     let content = h_flex()
         .w_full()
+        .min_w_0()
         .justify_between()
         .gap_2()
         .text_xs()
-        .child(div().text_color(theme.muted_foreground).child(label))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .whitespace_normal()
+                .text_color(theme.muted_foreground)
+                .child(label),
+        )
+        .child(
+            div()
+                .id(value_id)
+                .flex_none()
+                .whitespace_nowrap()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color)
-                .child(value),
+                .child(value)
+                .test_support(),
         );
     match action {
         // A button, so Tab reaches it and Enter or Space opens it.
@@ -641,6 +654,9 @@ pub(in crate::ui) fn count_link(
             .ghost()
             .compact()
             .w_full()
+            .h_auto()
+            .min_h_8()
+            .py_1()
             .child(content)
             .on_click(registry::on_click_dyn_in(focus.clone(), action))
             .into_any_element(),
@@ -651,6 +667,8 @@ pub(in crate::ui) fn count_link(
                 let text = tile.description();
                 el.tooltip(move |window, cx| Tooltip::new(text.clone()).build(window, cx))
             })
+            .w_full()
+            .min_w_0()
             .px_1()
             .rounded_sm()
             .child(content)
