@@ -1018,8 +1018,8 @@ impl Problem {
         summary_of(self.id.kind, self.reason)
     }
 
-    /// [`Problem::summary`] with its [`ProblemDetail`]: "NodePool has been at its cpu limit (96
-    /// of 96) …", or the condition's message after the summary. For the window only: the detail
+    /// [`Problem::summary`] with its [`ProblemDetail`]: "… — now at its cpu limit (96 of 96)",
+    /// or the condition's message after the summary. For the window only: the detail
     /// is server text, reduced, so notifications and incidents keep the summary.
     pub fn description(&self) -> Cow<'static, str> {
         describe(self.summary(), self.detail.as_ref())
@@ -1033,8 +1033,9 @@ const SEE_CONDITIONS: &str = ": see its conditions";
 pub fn describe(summary: &'static str, detail: Option<&ProblemDetail>) -> Cow<'static, str> {
     match detail {
         None => summary.into(),
+        // The wait is the pool's, over all of its limits: the one named is where it is now.
         Some(ProblemDetail::Limit(limit)) => format!(
-            "NodePool has been at its {} limit ({} of {}) for longer than its threshold",
+            "{summary} \u{2014} now at its {} limit ({} of {})",
             limit.resource, limit.used, limit.limit
         )
         .into(),

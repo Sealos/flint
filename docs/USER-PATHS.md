@@ -1159,7 +1159,7 @@ Deferred until cluster sets are scheduled (#199).
   with a problem when there are any, as the likely cause, and otherwise NodeClaims filtered to those with one. The
   NodePools and NodeClaims navigation entries each show their own count, the Problems toggle keeps only those rows,
   and the problem lists name them (a NodeClaim grouped under its NodePool). A NodePool at a limit says which one and
-  how much is used, in Karpenter's own quantities ("at its cpu limit (96 of 96)"), and one that cannot launch nodes,
+  how much is used, in Karpenter's own quantities ("now at its cpu limit (96 of 96)"; the wait is the NodePool's, over all its limits), and one that cannot launch nodes,
   a stuck NodeClaim and a ScaledObject that cannot scale add the failing condition's message, with credentials and
   quoted values hidden and cut to one short line, in place of "see its conditions". Desktop alerts and incidents keep
   Flint's own wording without it. A desktop alert follows the usual rules:

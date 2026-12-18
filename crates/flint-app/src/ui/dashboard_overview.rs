@@ -621,7 +621,7 @@ mod tests {
             .collect();
         assert!(
             descriptions.contains(
-                &"NodePool has been at its cpu limit (96 of 96) for longer than its threshold"
+                &"NodePool has been at one of its resource limits for longer than its threshold \u{2014} now at its cpu limit (96 of 96)"
                     .to_owned()
             ),
             "{descriptions:?}"

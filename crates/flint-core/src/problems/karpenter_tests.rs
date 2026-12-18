@@ -605,7 +605,7 @@ fn a_node_pool_at_a_limit_says_which_limit() {
     );
     assert_eq!(
         problem.description(),
-        "NodePool has been at its cpu limit (96 of 96) for longer than its threshold"
+        "NodePool has been at one of its resource limits for longer than its threshold \u{2014} now at its cpu limit (96 of 96)"
     );
     // The summary stays Flint's own, for notifications.
     assert_eq!(
@@ -619,7 +619,7 @@ fn a_node_pool_at_a_limit_says_which_limit() {
     );
     assert_eq!(
         at_limit_problem(&memory).description(),
-        "NodePool has been at its memory limit (1073741824 of 1Gi) for longer than its threshold"
+        "NodePool has been at one of its resource limits for longer than its threshold \u{2014} now at its memory limit (1073741824 of 1Gi)"
     );
 }
 
