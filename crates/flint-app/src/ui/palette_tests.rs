@@ -1469,15 +1469,15 @@ async fn the_panel_takes_its_own_clicks_only(cx: &mut TestAppContext) {
     t.type_text(cx, "select cluster");
     t.press(cx, "enter");
     assert!(shown(cx, &t).argument.is_some());
-    // The last row drawn, whatever the row height.
-    let last = (0..30)
+    // The row before the last one drawn (which the window may clip), whatever the row height.
+    let row = |i: usize| gpui_kit::SharedString::from(format!("row-uid-pod-{i:02}"));
+    let last = (1..30)
         .rev()
-        .map(|i| gpui_kit::SharedString::from(format!("row-uid-pod-{i:02}")))
-        .find(|id| t.find(cx, id.clone()).is_some())
+        .find(|&i| t.find(cx, row(i)).is_some())
         .expect("a row is drawn");
-    let below = t.find(cx, last.clone()).expect("drawn").bounds();
+    let below = t.find(cx, row(last - 1)).expect("drawn").bounds();
     assert!(below.top() > panel.bottom(), "{below:?} under {panel:?}");
-    t.click(cx, last);
+    t.click(cx, row(last - 1));
     assert!(palette_closed(cx, &t));
 }
 
