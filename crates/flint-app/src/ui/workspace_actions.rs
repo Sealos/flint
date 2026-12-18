@@ -52,17 +52,18 @@ use super::super::registry::{
     PrevMatch, PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret,
     RefreshExternalSecretsBehindStore, ReloadYamlEdit, RestartShell, RetryConnection,
     RetryPodStream, ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
-    SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAllLines,
-    SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
-    SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince,
-    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml,
-    SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleClusterSidebar,
-    ToggleClusterSwitcher, ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleHomeOrder,
-    ToggleHomeProblems, ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly,
-    ToggleNamespace, ToggleNavSection, ToggleNavigation, ToggleOldRevisions, TogglePause,
-    ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSources,
-    ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
-    WatchAllKinds, WatchOpenViewsOnly,
+    SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollTabsLeft, ScrollTabsRight,
+    ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst, SelectLast,
+    SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow, SelectText,
+    SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
+    ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy, SortByAscending,
+    SortByDescending, ToggleAnnotations, ToggleClusterSidebar, ToggleClusterSwitcher,
+    ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleHomeOrder, ToggleHomeProblems,
+    ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace,
+    ToggleNavSection, ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemsOnly,
+    ToggleResourceSwitcher, ToggleSecretValue, ToggleSources, ToggleTabErrorDetails,
+    ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds,
+    WatchOpenViewsOnly,
 };
 use super::super::registry::{
     ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, FleetFromHomeProblem,
@@ -768,6 +769,14 @@ impl Workspace {
             .when::<PrevTab>(|ws, cx| {
                 let dock = ws.dock.read(cx);
                 dock.is_visible() && dock.tab_count() > 1
+            })
+            .when::<ScrollTabsLeft>(|ws, cx| {
+                let dock = ws.dock.read(cx);
+                dock.is_visible() && dock.strip_fit().hidden_before() > 0
+            })
+            .when::<ScrollTabsRight>(|ws, cx| {
+                let dock = ws.dock.read(cx);
+                dock.is_visible() && dock.strip_fit().hidden_after() > 0
             })
             .when::<ShowTabList>(|ws, cx| ws.dock.read(cx).tab_count() > 0)
             .when::<CopyTabError>(|ws, cx| ws.dock.read(cx).shown_error(cx).is_some())

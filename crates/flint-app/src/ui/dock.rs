@@ -33,7 +33,9 @@ use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Theme, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Theme, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -49,7 +51,8 @@ use super::menu_record;
 use super::port_forward_view::{self, PortForwardsView};
 use super::registry::{
     self, ActionError, ActivateTab, Bind, CloseActiveTab, CloseTab, CopyTabError, NextTab, OnView,
-    PrevTab, ReconnectLogs, RestartShell, ShowTabList, ToggleDock, ToggleTabErrorDetails,
+    PrevTab, ReconnectLogs, RestartShell, ScrollTabsLeft, ScrollTabsRight, ShowTabList, ToggleDock,
+    ToggleTabErrorDetails,
 };
 use super::terminal_model::{self, ShellRequest};
 use super::terminal_view::TerminalView;
@@ -261,6 +264,21 @@ struct Strip {
     fit: StripFit,
 }
 
+#[derive(Clone, Copy)]
+enum StripEdge {
+    Left,
+    Right,
+}
+
+impl Strip {
+    fn step(&mut self, edge: StripEdge) {
+        self.first = match edge {
+            StripEdge::Left => self.first.saturating_sub(1),
+            StripEdge::Right => (self.first + 1).min(self.tabs.saturating_sub(1)),
+        };
+    }
+}
+
 impl Dock {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Dock {
@@ -322,9 +340,15 @@ impl Dock {
     }
 
     /// The tabs the strip shows, and how many are scrolled out of it.
-    #[cfg(test)]
     pub(in crate::ui) fn strip_fit(&self) -> StripFit {
         self.strip_state.get().fit
+    }
+
+    fn step_strip(&self, edge: StripEdge, cx: &mut Context<Self>) {
+        let mut strip = self.strip_state.get();
+        strip.step(edge);
+        self.strip_state.set(strip);
+        cx.notify();
     }
 
     /// Moves the strip by a tab for each [`dock_model::STRIP_STEP`] the wheel or trackpad travels.
@@ -336,11 +360,11 @@ impl Dock {
         let before = strip.first;
         // Travelling left (negative) shows the tabs further right, as scrolling does.
         while wheel <= -dock_model::STRIP_STEP {
-            strip.first = (strip.first + 1).min(strip.tabs.saturating_sub(1));
+            strip.step(StripEdge::Right);
             wheel += dock_model::STRIP_STEP;
         }
         while wheel >= dock_model::STRIP_STEP {
-            strip.first = strip.first.saturating_sub(1);
+            strip.step(StripEdge::Left);
             wheel -= dock_model::STRIP_STEP;
         }
         self.strip_wheel.set(wheel);
@@ -1120,6 +1144,8 @@ impl Dock {
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
         bind.bind::<ToggleDock>(|dock, _, window, cx| dock.toggle(window, cx))
             .bind::<ShowTabList>(|dock, _, window, cx| dock.show_tab_list(window, cx))
+            .bind::<ScrollTabsLeft>(|dock, _, _, cx| dock.step_strip(StripEdge::Left, cx))
+            .bind::<ScrollTabsRight>(|dock, _, _, cx| dock.step_strip(StripEdge::Right, cx))
             .bind::<NextTab>(|dock, _, window, cx| dock.cycle(1, window, cx))
             .bind::<PrevTab>(|dock, _, window, cx| dock.cycle(-1, window, cx))
             .bind::<ActivateTab>(|dock, action, window, cx| {
@@ -1300,21 +1326,41 @@ impl Dock {
             .on_click(registry::on_click(ShowTabList))
     }
 
-    /// A chevron at one end of the strip, shown while tabs are out of view: bright when some are
-    /// on that side.
-    fn render_hidden_edge(&self, icon: IconName, hidden: usize, theme: &Theme) -> impl IntoElement {
-        div()
+    /// Scrolls one tab toward the hidden tabs on this side of the strip.
+    fn render_hidden_edge(
+        &self,
+        edge: StripEdge,
+        fit: StripFit,
+        theme: &Theme,
+    ) -> impl IntoElement {
+        let (button, hidden) = match edge {
+            StripEdge::Left => (
+                Button::new("dock-tabs-left")
+                    .accessibility_label("Scroll tabs left")
+                    .icon(IconName::ChevronLeft)
+                    .on_click(registry::on_click(ScrollTabsLeft)),
+                fit.hidden_before(),
+            ),
+            StripEdge::Right => (
+                Button::new("dock-tabs-right")
+                    .accessibility_label("Scroll tabs right")
+                    .icon(IconName::ChevronRight)
+                    .on_click(registry::on_click(ScrollTabsRight)),
+                fit.hidden_after(),
+            ),
+        };
+        button
+            .xsmall()
+            .ghost()
+            .tab_stop(false)
+            .disabled(hidden == 0)
             .flex_none()
             .w(px(dock_model::STRIP_EDGE))
-            .flex()
-            .items_center()
-            .justify_center()
             .text_color(if hidden > 0 {
                 theme.foreground
             } else {
                 theme.muted_foreground.opacity(0.4)
             })
-            .child(Icon::new(icon).size_3())
     }
 
     /// How many tabs are out of the strip, as a button that lists every tab: how to reach them.
@@ -1519,21 +1565,13 @@ impl Render for Dock {
                 .border_color(theme.border)
                 .child(watch_width)
                 .when(hidden > 0, |bar| {
-                    bar.child(self.render_hidden_edge(
-                        IconName::ChevronLeft,
-                        fit.hidden_before(),
-                        &theme,
-                    ))
+                    bar.child(self.render_hidden_edge(StripEdge::Left, fit, &theme))
                 })
                 .child(strip)
                 .when(hidden > 0, |bar| {
-                    bar.child(self.render_hidden_edge(
-                        IconName::ChevronRight,
-                        fit.hidden_after(),
-                        &theme,
-                    ))
-                    .child(self.render_hidden_count(fit))
-                    .child(div().flex_1())
+                    bar.child(self.render_hidden_edge(StripEdge::Right, fit, &theme))
+                        .child(self.render_hidden_count(fit))
+                        .child(div().flex_1())
                 })
                 .child(
                     h_flex()
