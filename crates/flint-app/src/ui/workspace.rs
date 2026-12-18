@@ -1014,7 +1014,7 @@ impl Workspace {
         let opening = match &key {
             TabKey::Logs(_) => Opening::ReconnectLogs,
             TabKey::Shell(_) => Opening::RestartShell,
-            TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) => {
+            TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) | TabKey::SetLogs(_) => {
                 return;
             }
         };
@@ -1044,8 +1044,8 @@ impl Workspace {
         let opening = match &key {
             TabKey::Logs(_) => Opening::ReconnectLogs,
             TabKey::Shell(_) => Opening::RestartShell,
-            // Runs no session to start again.
-            TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) => {
+            // Runs no session to start again, or (merged logs) one per cluster, each retrying.
+            TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) | TabKey::SetLogs(_) => {
                 return;
             }
         };
@@ -1093,7 +1093,10 @@ impl Workspace {
                         DockTab::Shell(cx.new(|cx| TerminalView::new(session, request, window, cx)))
                     }
                     // It returned above: these tabs have no session to start again.
-                    TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) => {
+                    TabKey::Compare(..)
+                    | TabKey::Forwards(_)
+                    | TabKey::Helm(_)
+                    | TabKey::SetLogs(_) => {
                         unreachable!("these tabs do not restart")
                     }
                 },
@@ -1209,7 +1212,8 @@ impl Workspace {
             // the endpoint changes. A comparison depends on neither.
             TabKey::Shell(_) | TabKey::Helm(_) => summary.map_or(0, |c| c.definition),
             TabKey::Logs(_) => summary.map_or(0, |c| c.endpoint),
-            TabKey::Compare(..) => 0,
+            // Each member's session is bound on its own, to what that member was read on.
+            TabKey::Compare(..) | TabKey::SetLogs(_) => 0,
             // Pinned like a shell: the core ends a forward on the same changes.
             TabKey::Forwards(_) => summary.map_or(0, |c| c.definition),
         };
@@ -5379,6 +5383,9 @@ pub(in crate::ui) mod recording;
 
 #[path = "workspace_sets.rs"]
 mod sets;
+
+#[path = "workspace_set_logs.rs"]
+mod set_logs;
 pub(in crate::ui) use sets::OpenSet;
 
 #[path = "workspace_thresholds.rs"]

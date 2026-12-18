@@ -1,0 +1,586 @@
+//! One workload's logs across clusters (#1345), in one dock tab: the same workload read on each
+//! member of a cluster set, or on each cluster a grouped problem row shows it on, its lines merged
+//! by time, each one labelled with its cluster.
+//!
+//! Each member is its own core log session, so it keeps that session's per-stream retry, and
+//! each is bound the way a problem row's Logs are (#1332): opened through
+//! [`flint_core::CoreHandle::open_logs_read`] on what the member was read on, and, for a set,
+//! through the core bound to the admitted member. The core gives the session only a client the
+//! cluster already has (its own, or its kept read client while it is kept watching), so nothing
+//! here signs in or runs an exec plugin, and a change of the cluster's definition ends that
+//! member's stream as a cluster error while the others go on.
+//!
+//! The fan-out is bounded: at most [`MAX_MEMBERS`] member sessions, each asking for at most
+//! [`TAIL_LINES`] lines per container to start with, and the tab keeps at most [`MEMBER_LINES`]
+//! of each member's newest lines.
+
+// module-tests: set_log_view_tests.rs
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use flint_core::logs::{LineSource, LogLines, LogSnapshot, LogState};
+use flint_core::{ClusterId, LogSession, LogSubject};
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::*;
+use jiff::Timestamp;
+
+use super::dock::{DockItem, TabKey, TabStatus};
+use super::registry::{self, RetrySetLogStreams};
+
+#[cfg(test)]
+#[path = "set_log_view_tests.rs"]
+mod tests;
+
+/// Most clusters one tab reads: a cluster set's own cap.
+pub const MAX_MEMBERS: usize = 5;
+/// The newest lines each container starts with on each member.
+pub const TAIL_LINES: i64 = 500;
+/// The newest lines of each member the tab keeps.
+pub const MEMBER_LINES: usize = 2_000;
+/// Lines the automation state carries: every state read copies them.
+#[cfg(any(test, feature = "automation"))]
+const STATE_MAX_LINES: usize = 200;
+const LINE_HEIGHT: f32 = 18.;
+
+/// The workload kinds Open Set Workload Logs takes, as list kinds name them.
+pub const KIND_NAMES: [&str; 5] = [
+    "deployments",
+    "statefulsets",
+    "daemonsets",
+    "replicasets",
+    "jobs",
+];
+
+/// The logs kind [`KIND_NAMES`] names.
+pub fn kind_of(name: &str) -> Option<flint_core::WorkloadKind> {
+    use flint_core::WorkloadKind as K;
+    Some(match name {
+        "deployments" => K::Deployment,
+        "statefulsets" => K::StatefulSet,
+        "daemonsets" => K::DaemonSet,
+        "replicasets" => K::ReplicaSet,
+        "jobs" => K::Job,
+        _ => return None,
+    })
+}
+
+/// What a merged log tab reads: one workload, on these clusters, opened from `origin`. Opening
+/// the same request again shows the open tab.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SetLogRequest {
+    /// The cluster it was opened from, whose tab chip it carries: the first member.
+    pub origin: ClusterId,
+    pub subject: LogSubject,
+    /// Every cluster read, in the order they were asked for.
+    pub clusters: Vec<ClusterId>,
+}
+
+impl SetLogRequest {
+    /// The workload as its title names it: `kind namespace/name`, or the selector.
+    pub fn workload(&self) -> String {
+        use flint_core::PodSet;
+        match &self.subject {
+            LogSubject::Workload(target) => match &target.pods {
+                PodSet::Workload { kind, name } => {
+                    format!("{} {}/{name}", kind.name(), target.namespace)
+                }
+                PodSet::Selector(selector) => format!("{}: {selector}", target.namespace),
+            },
+            LogSubject::Pod(target) => format!("Pod {}/{}", target.namespace, target.pod),
+        }
+    }
+
+    /// Follow from the newest [`TAIL_LINES`] lines of each container.
+    pub fn options() -> flint_core::LogOptions {
+        flint_core::LogOptions {
+            tail_lines: Some(TAIL_LINES),
+            ..Default::default()
+        }
+    }
+}
+
+/// One cluster the tab reads, or was refused for.
+pub struct MemberLogs {
+    pub cluster: ClusterId,
+    /// The cluster as the tab labels its lines.
+    pub shown: String,
+    /// Its session, or why it was not opened.
+    pub source: Result<LogSession, String>,
+}
+
+struct Member {
+    cluster: ClusterId,
+    shown: SharedString,
+    session: Option<LogSession>,
+    refused: Option<String>,
+    /// Its latest snapshot; `None` for a member not read.
+    snapshot: Option<Arc<LogSnapshot>>,
+}
+
+/// One line of the merged view.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetLine {
+    /// Index of its member.
+    pub member: usize,
+    pub timestamp: Option<Timestamp>,
+    pub source: Option<Arc<LineSource>>,
+    pub text: Arc<str>,
+}
+
+/// Each member's newest `keep` lines, merged by time. A line without a timestamp keeps its
+/// place after the line before it in its own stream; lines of the same time keep their members'
+/// order, and each member's own order.
+pub fn merge(members: &[(usize, &LogLines, u64)], keep: usize) -> Vec<SetLine> {
+    let mut merged = Vec::new();
+    for &(member, lines, cutoff) in members {
+        let mut kept: Vec<_> = lines.iter().filter(|(id, _)| *id >= cutoff).collect();
+        let skip = kept.len().saturating_sub(keep);
+        kept.drain(..skip);
+        let mut last = None;
+        for (_, line) in kept {
+            last = line.timestamp.or(last);
+            merged.push(SetLine {
+                member,
+                timestamp: last,
+                source: line.source.clone(),
+                text: line.text.clone(),
+            });
+        }
+    }
+    // Stable: equal times keep the order they were pushed in, member by member.
+    merged.sort_by_key(|line| line.timestamp);
+    merged
+}
+
+/// What a member's session says of itself, in a few words.
+pub fn member_status(snapshot: &LogSnapshot) -> String {
+    let failed = snapshot.pods.as_ref().map_or(0, |pods| {
+        pods.streams
+            .iter()
+            .filter(|s| matches!(&s.state, LogState::Ended { error: Some(_), .. }) && !s.queued)
+            .count()
+    });
+    let base = match &snapshot.state {
+        LogState::Connecting => "connecting".to_owned(),
+        LogState::Streaming => match snapshot.pods.as_ref() {
+            Some(pods) if pods.pods == 0 => "no pods".to_owned(),
+            Some(pods) => format!("{} of {} streams live", pods.live(), pods.streams.len()),
+            None => "streaming".to_owned(),
+        },
+        LogState::Reconnecting { error, .. } => match error {
+            Some(error) => format!("reconnecting: {error}"),
+            None => "reconnecting".to_owned(),
+        },
+        LogState::Waiting { .. } => "waiting for its container to start".to_owned(),
+        LogState::PodReplaced { pod } => format!("ended: {pod} was replaced"),
+        LogState::Ended { error: Some(e), .. } => format!("ended: {e}"),
+        LogState::Ended { .. } => "ended".to_owned(),
+    };
+    match failed {
+        0 => base,
+        1 => format!("{base}, 1 stream failed"),
+        n => format!("{base}, {n} streams failed"),
+    }
+}
+
+/// The tab's status from its members': live while any reads, failed once none can.
+fn combined_status(members: &[Member]) -> TabStatus {
+    let mut any = (false, false, false, false);
+    for member in members {
+        let Some(snapshot) = &member.snapshot else {
+            continue;
+        };
+        match &snapshot.state {
+            LogState::Connecting | LogState::Waiting { .. } => any.0 = true,
+            LogState::Streaming => any.1 = true,
+            LogState::Reconnecting { .. } => any.2 = true,
+            LogState::Ended { error: None, .. } => any.3 = true,
+            LogState::Ended { .. } | LogState::PodReplaced { .. } => {}
+        }
+    }
+    match any {
+        (_, true, _, _) => TabStatus::Live,
+        (_, _, true, _) => TabStatus::Retrying,
+        (true, _, _, _) => TabStatus::Starting,
+        (_, _, _, true) => TabStatus::Ended,
+        _ => TabStatus::Failed,
+    }
+}
+
+pub struct SetLogView {
+    focus: FocusHandle,
+    request: SetLogRequest,
+    members: Vec<Member>,
+    lines: Vec<SetLine>,
+    scroll: UniformListScrollHandle,
+    _pumps: Vec<Task<()>>,
+}
+
+impl SetLogView {
+    pub fn new(request: SetLogRequest, members: Vec<MemberLogs>, cx: &mut Context<Self>) -> Self {
+        let mut pumps = Vec::new();
+        let members = members
+            .into_iter()
+            .take(MAX_MEMBERS)
+            .enumerate()
+            .map(|(ix, member)| {
+                let (session, refused) = match member.source {
+                    Ok(session) => (Some(session), None),
+                    Err(why) => (None, Some(why)),
+                };
+                let snapshot = session.as_ref().map(LogSession::peek);
+                if let Some(session) = &session {
+                    pumps.push(Self::pump(ix, session, cx));
+                }
+                Member {
+                    cluster: member.cluster,
+                    shown: member.shown.into(),
+                    session,
+                    refused,
+                    snapshot,
+                }
+            })
+            .collect();
+        let mut view = Self {
+            focus: cx.focus_handle(),
+            request,
+            members,
+            lines: Vec::new(),
+            scroll: UniformListScrollHandle::new(),
+            _pumps: pumps,
+        };
+        view.remerge();
+        view
+    }
+
+    fn pump(ix: usize, session: &LogSession, cx: &mut Context<Self>) -> Task<()> {
+        let mut updates = session.updates();
+        cx.spawn(async move |this, cx| {
+            while updates.changed().await {
+                let snapshot = updates.latest();
+                if this
+                    .update(cx, |view, cx| view.set_snapshot(ix, snapshot, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn set_snapshot(&mut self, ix: usize, snapshot: Arc<LogSnapshot>, cx: &mut Context<Self>) {
+        let Some(member) = self.members.get_mut(ix) else {
+            return;
+        };
+        member.snapshot = Some(snapshot);
+        let follow = self.at_end();
+        self.remerge();
+        if follow && !self.lines.is_empty() {
+            self.scroll
+                .scroll_to_item(self.lines.len() - 1, ScrollStrategy::Bottom);
+        }
+        cx.notify();
+    }
+
+    /// Whether the newest line is in view, so new lines keep it there.
+    fn at_end(&self) -> bool {
+        let state = self.scroll.0.borrow();
+        let offset = state.base_handle.offset();
+        let max = state.base_handle.max_offset();
+        -offset.y >= max.y - px(LINE_HEIGHT)
+    }
+
+    fn remerge(&mut self) {
+        let views: Vec<_> = self
+            .members
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, m)| {
+                let (session, snapshot) = (m.session.as_ref()?, m.snapshot.as_ref()?);
+                Some((ix, &snapshot.lines, session.trim_cutoff()))
+            })
+            .collect();
+        self.lines = merge(&views, MEMBER_LINES);
+    }
+
+    #[cfg(test)]
+    pub fn request(&self) -> &SetLogRequest {
+        &self.request
+    }
+
+    /// Tells every member's session whether this tab is the one shown: the shared log budget
+    /// trims the sessions of tabs not shown first.
+    pub fn set_shown(&self, shown: bool) {
+        for session in self.members.iter().filter_map(|m| m.session.as_ref()) {
+            session.set_shown(shown);
+        }
+    }
+
+    /// Asks each member's failed pod streams to start again: each session's own retry.
+    pub fn retry_failed(&mut self, cx: &mut Context<Self>) {
+        for member in &self.members {
+            let (Some(session), Some(pods)) = (
+                &member.session,
+                member.snapshot.as_ref().and_then(|s| s.pods.as_ref()),
+            ) else {
+                continue;
+            };
+            for stream in &pods.streams {
+                if matches!(&stream.state, LogState::Ended { error: Some(_), .. }) {
+                    session.retry_stream(
+                        stream.source.pod(),
+                        &stream.uid,
+                        stream.source.container(),
+                    );
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn has_failed_streams(&self) -> bool {
+        self.members.iter().any(|m| {
+            m.snapshot
+                .as_ref()
+                .and_then(|s| s.pods.as_ref())
+                .is_some_and(|pods| {
+                    pods.streams
+                        .iter()
+                        .any(|s| matches!(&s.state, LogState::Ended { error: Some(_), .. }))
+                })
+        })
+    }
+
+    /// Each member as the header says it: its name and what it is doing, or why it is not read.
+    pub fn member_lines(&self) -> Vec<(String, String)> {
+        self.members
+            .iter()
+            .map(|m| {
+                let status = match (&m.refused, &m.snapshot) {
+                    (Some(why), _) => format!("not read: {why}"),
+                    (None, Some(snapshot)) => member_status(snapshot),
+                    (None, None) => "not read".to_owned(),
+                };
+                (m.shown.to_string(), status)
+            })
+            .collect()
+    }
+
+    /// The tab's status as the window's state reports it.
+    pub fn status_state(&self) -> (super::view_state::TabStatusState, String) {
+        use super::view_state::TabStatusState as S;
+        let text = self.status_text();
+        let state = match combined_status(&self.members) {
+            TabStatus::Starting => S::Connecting,
+            TabStatus::Live => S::Streaming,
+            TabStatus::Retrying => S::Reconnecting {
+                attempt: 0,
+                back_off: false,
+                reason: Some(text.clone()),
+            },
+            TabStatus::Ended => S::Ended {
+                reason: None,
+                pod_deleted: false,
+            },
+            TabStatus::Failed => S::Failed {
+                reason: text.clone(),
+            },
+        };
+        (state, text)
+    }
+
+    fn status_text(&self) -> String {
+        let reading = self.members.iter().filter(|m| m.session.is_some()).count();
+        format!(
+            "{} lines from {reading} of {} clusters",
+            self.lines.len(),
+            self.members.len()
+        )
+    }
+
+    /// The tab as the window's state reports it.
+    #[cfg(any(test, feature = "automation"))]
+    pub fn view_state(&self) -> super::view_state::SetLogsTabState {
+        use super::view_state::{SetLogLineState, SetLogMemberState, SetLogsTabState};
+        let skip = self.lines.len().saturating_sub(STATE_MAX_LINES);
+        SetLogsTabState {
+            workload: self.request.workload(),
+            members: self
+                .members
+                .iter()
+                .zip(self.member_lines())
+                .map(|(m, (shown, status))| SetLogMemberState {
+                    cluster: m.cluster.to_string(),
+                    shown,
+                    status,
+                    reading: m.session.is_some(),
+                })
+                .collect(),
+            total: self.lines.len(),
+            last_lines: self.lines[skip..]
+                .iter()
+                .map(|line| SetLogLineState {
+                    cluster: self.members[line.member].cluster.to_string(),
+                    source: line.source.as_ref().map(|s| s.label().to_owned()),
+                    text: line.text.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    fn render_lines(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        range
+            .filter_map(|ix| {
+                let line = self.lines.get(ix)?;
+                let member = &self.members[line.member];
+                let prefix = match &line.source {
+                    Some(source) => format!("[{}] {} ", member.shown, source.label()),
+                    None => format!("[{}] ", member.shown),
+                };
+                Some(
+                    h_flex()
+                        .id(("set-log-line", ix))
+                        .h(px(LINE_HEIGHT))
+                        .px_2()
+                        .gap_2()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(theme.muted_foreground)
+                                .child(prefix),
+                        )
+                        .child(div().child(SharedString::from(line.text.to_string())))
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    }
+}
+
+impl Focusable for SetLogView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl DockItem for SetLogView {
+    fn tab_key(&self) -> TabKey {
+        TabKey::SetLogs(self.request.clone())
+    }
+
+    fn tab_title(&self) -> SharedString {
+        let name = match &self.request.subject {
+            LogSubject::Workload(target) => match &target.pods {
+                flint_core::PodSet::Workload { name, .. } => name.clone(),
+                flint_core::PodSet::Selector(selector) => selector.clone(),
+            },
+            LogSubject::Pod(target) => target.pod.clone(),
+        };
+        format!(
+            "{} on {} clusters",
+            flint_core::display::single_line(&name),
+            self.members.len()
+        )
+        .into()
+    }
+
+    fn tab_tooltip(&self) -> SharedString {
+        let names: Vec<_> = self.members.iter().map(|m| m.shown.to_string()).collect();
+        format!(
+            "Logs of {} on {}, merged by time. Read-only.",
+            flint_core::display::single_line(&self.request.workload()),
+            names.join(", ")
+        )
+        .into()
+    }
+
+    fn tab_status(&self) -> TabStatus {
+        combined_status(&self.members)
+    }
+
+    fn tab_status_text(&self) -> String {
+        self.status_text()
+    }
+
+    fn tab_focus(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    /// Each member retries on its own; the tab is opened again from its row or set.
+    fn can_restart(&self) -> bool {
+        false
+    }
+}
+
+impl Render for SetLogView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let members = self
+            .member_lines()
+            .into_iter()
+            .enumerate()
+            .map(|(ix, (shown, status))| {
+                let label = format!("{shown}: {status}");
+                div()
+                    .id(("set-log-member", ix))
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .aria_label(label.clone())
+                    .child(label)
+                    .test_support()
+            });
+        let retry = self.has_failed_streams().then(|| {
+            Button::new("set-log-retry")
+                .label("Retry failed streams")
+                .xsmall()
+                .ghost()
+                .on_click(registry::on_click(RetrySetLogStreams))
+        });
+        let count = self.lines.len();
+        v_flex()
+            .id("set-logs")
+            .track_focus(&self.focus)
+            .size_full()
+            .min_w_0()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(
+                v_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_0p5()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().text_sm().child(format!(
+                                "{} · {}",
+                                self.request.workload(),
+                                self.status_text()
+                            )))
+                            .children(retry),
+                    )
+                    .children(members),
+            )
+            .child(
+                uniform_list("set-log-lines", count, cx.processor(Self::render_lines))
+                    .track_scroll(&self.scroll)
+                    .flex_1()
+                    .min_h_0(),
+            )
+    }
+}

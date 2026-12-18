@@ -35,11 +35,12 @@ use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
 use super::super::alert_center::{self, SNOOZE_HOURS, SnoozeAlert, UnsnoozeAlert};
-use super::super::dashboard::cross_cluster::{CrossClusterProblems, ProblemRowTarget};
+use super::super::dashboard::cross_cluster::{CrossClusterProblems, ProblemRowTarget, RowRead};
 use super::super::detail::{Opening, refused};
 use super::super::log_view::LogRequest;
 use super::super::registry::{
-    self, ActionError, Bind, Guards, InvestigateProblem, OpenProblemLogs, ShowProblemRowMenu,
+    self, ActionError, Bind, Guards, InvestigateProblem, OpenProblemLogs, OpenProblemLogsAcross,
+    ShowProblemRowMenu,
 };
 use super::super::row_menu::{self, RowMenu, RowMenuHost, RowMenus};
 use super::Workspace;
@@ -131,7 +132,7 @@ impl Workspace {
     }
 
     /// The problem list drawn now: Home's, else the open set dashboard's.
-    fn shown_problems(&self, cx: &App) -> Option<CrossClusterProblems> {
+    pub(super) fn shown_problems(&self, cx: &App) -> Option<CrossClusterProblems> {
         if self.home_shown(cx) {
             Some(self.home_problems(cx))
         } else {
@@ -141,7 +142,11 @@ impl Workspace {
     }
 
     /// The row drawn as `id`, as its menu needs it; refused once it is no longer drawn.
-    fn problem_row<A: Action>(&self, id: &str, cx: &App) -> Result<ProblemRowTarget, ActionError> {
+    pub(super) fn problem_row<A: Action>(
+        &self,
+        id: &str,
+        cx: &App,
+    ) -> Result<ProblemRowTarget, ActionError> {
         self.shown_problems(cx)
             .and_then(|problems| problems.row_target(id))
             .ok_or_else(|| ActionError::rejected::<A>("this problem is no longer on the dashboard"))
@@ -150,11 +155,17 @@ impl Workspace {
     /// Why the row's cluster is not on the connection the row was read on, if it is not: its
     /// server, confirmed definition and whole-definition fingerprint must all be the same.
     fn problem_row_moved(&self, row: &ProblemRowTarget, cx: &App) -> Option<String> {
-        let shown = self.cluster_names(cx).exact(&row.cluster);
-        let Some(read) = &row.read else {
+        self.read_moved(&row.cluster, row.read.as_ref(), cx)
+    }
+
+    /// Why `cluster` is not on `read` now, if it is not: its server, confirmed definition and
+    /// whole-definition fingerprint must all be the same.
+    fn read_moved(&self, cluster: &str, read: Option<&RowRead>, cx: &App) -> Option<String> {
+        let shown = self.cluster_names(cx).exact(cluster);
+        let Some(read) = read else {
             return Some(format!("{shown} is not on the connection this was read on"));
         };
-        let Some(summary) = self.cluster_summary(&row.cluster, cx) else {
+        let Some(summary) = self.cluster_summary(cluster, cx) else {
             return Some(format!("no kubeconfig context named {shown}"));
         };
         let moved = summary.info.server.as_deref() != Some(read.server.as_str())
@@ -226,35 +237,51 @@ impl Workspace {
                 "a workload's logs merge its pods; open one pod for its previous instance",
             ));
         }
-        if let Some(why) = self.problem_row_moved(&row, cx) {
-            return Err(rejected(&why));
-        }
-        // The cluster's own connection, as it is: nothing here signs in.
-        if let Some(why) = self.problem_logs_blocked(&row.cluster, cx) {
-            return Err(rejected(&format!("{why}. Open the cluster to sign in")));
-        }
-        let member = self
-            .problem_member(&row.cluster, cx)
+        let (member, read_on) = self
+            .bound_log_read(&row.cluster, row.read.as_ref(), cx)
             .map_err(|why| rejected(&why))?;
-        let read = row.read.expect("checked above");
-        if member
-            .as_ref()
-            .is_some_and(|member| member.server() != read.server)
-        {
-            return Err(rejected("the set was admitted on another server"));
-        }
-        // The core checks this again in the step that pins the session.
-        let read_on = ReadOn {
-            server: read.server,
-            definition: read.definition,
-            fingerprint: read.fingerprint,
-        };
         let request = LogRequest {
             cluster: row.cluster,
             subject,
             previous: a.previous,
         };
         Ok((request, member, read_on))
+    }
+
+    /// The set member and read a log session on `cluster` is bound to, when it may read there
+    /// now: the cluster is still on `read` (what its row or card was read on), it has a
+    /// connection to read on that needs no sign-in, and, on the set dashboard, the open set's
+    /// member is admitted on that server. The core checks the read again in the step that pins
+    /// the session, and at every client lookup after.
+    pub(super) fn bound_log_read(
+        &self,
+        cluster: &str,
+        read: Option<&RowRead>,
+        cx: &App,
+    ) -> Result<(Option<flint_core::handle::AdmittedMember>, ReadOn), String> {
+        if let Some(why) = self.read_moved(cluster, read, cx) {
+            return Err(why);
+        }
+        let read = read.expect("checked above");
+        // The cluster's own connection, as it is: nothing here signs in.
+        if let Some(why) = self.problem_logs_blocked(cluster, cx) {
+            return Err(format!("{why}. Open the cluster to sign in"));
+        }
+        let member = self.problem_member(cluster, cx)?;
+        if member
+            .as_ref()
+            .is_some_and(|member| member.server() != read.server)
+        {
+            return Err("the set was admitted on another server".to_owned());
+        }
+        Ok((
+            member,
+            ReadOn {
+                server: read.server.clone(),
+                definition: read.definition,
+                fingerprint: read.fingerprint,
+            },
+        ))
     }
 
     fn open_problem_logs(
@@ -394,6 +421,7 @@ impl Workspace {
                 .map_err(|why| (*why).to_owned())
                 .and(logs(false)),
             previous: row.has_previous().then(|| logs(true)),
+            across: self.across_entry(&row.id, cx),
             row: row.id.clone(),
             record: row.record.clone(),
             investigate: self
@@ -422,6 +450,9 @@ struct MenuEntries {
     logs: Result<(), String>,
     /// `None` for a row with no previous instance to read (a workload's).
     previous: Option<Result<(), String>>,
+    /// Its workload's logs merged across clusters (#1345): the label and whether it can run.
+    /// `None` for a row with no other cluster to merge.
+    across: Option<(String, Result<(), String>)>,
     record: Option<registry::RecordObject>,
     investigate: Result<(), String>,
     /// The inbox entry the problem raised, and whether it is snoozed.
@@ -454,6 +485,13 @@ fn live_actions(menu: PopupMenu, e: &MenuEntries) -> PopupMenu {
                 row: e.row.clone(),
                 previous: true,
             },
+        ));
+    }
+    if let Some((label, ready)) = &e.across {
+        menu = menu.item(entry(
+            label,
+            ready,
+            OpenProblemLogsAcross { row: e.row.clone() },
         ));
     }
     if let Some(record) = &e.record {

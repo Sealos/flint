@@ -1902,3 +1902,55 @@ fn up_85_one_critical_member_ranks_over_one_with_more_warnings() -> Result<()> {
     assert_no_writes(&[&two.a, &two.b])?;
     Ok(())
 }
+
+// covers UP-128 (#1345): from the set dashboard, one workload's logs on both members open in one
+// tab, each line labelled with its cluster, each member read on its own connection.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_128_one_workloads_logs_across_a_set() -> Result<()> {
+    // Deployment demo/web's pods in the fake API's fixtures.
+    const POD: &str = "web-69c6f74b8b-qv4xv";
+    let two = TwoClusters::start()?;
+    two.a.set_log("demo", POD, "hello from a");
+    two.b.set_log("demo", POD, "hello from b");
+    let app = App::launch(AppOptions::new(two.kubeconfig()))?;
+    connect(&app, A)?;
+    open_together(&app, &[A, B])?;
+    app.dispatch("cluster_sets::OpenClusterSetDashboard", Value::Null)?;
+    until(
+        "both members' cards live",
+        || app.state().unwrap_or(Value::Null),
+        |state| {
+            let cards = cards(state);
+            cards.len() == 2 && cards.iter().all(|(_, state, _)| state == "live")
+        },
+    )?;
+
+    app.dispatch(
+        "cluster_sets::OpenSetWorkloadLogs",
+        json!({"kind": "deployments", "namespace": "demo", "name": "web"}),
+    )?;
+    let lines = "/dock/tabs/0/set_logs/last_lines";
+    app.wait_for(lines, Any(json!({"cluster": A, "text": "hello from a"})))?;
+    let state = app.wait_for(lines, Any(json!({"cluster": B, "text": "hello from b"})))?;
+    let tab = &state["dock"]["tabs"][0];
+    assert_eq!(tab["kind"], "set_logs", "{tab}");
+    assert_eq!(tab["set_logs"]["workload"], "Deployment demo/web", "{tab}");
+    let members = tab["set_logs"]["members"].as_array().context("members")?;
+    assert_eq!(members.len(), 2, "{tab}");
+    assert!(members.iter().all(|m| m["reading"] == true), "{tab}");
+    app.screenshot("up128-set-workload-logs")?;
+
+    // Each member's lines came from its own server.
+    for fake in [&two.a, &two.b] {
+        ensure!(
+            fake.log_requests()
+                .iter()
+                .any(|r| r.path == format!("/api/v1/namespaces/demo/pods/{POD}/log")),
+            "a log request on each member"
+        );
+    }
+    app.quit()?;
+    drain_after_quit();
+    assert_no_writes(&[&two.a, &two.b])
+}

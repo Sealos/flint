@@ -54,6 +54,7 @@ use super::registry::{
     PrevTab, ReconnectLogs, RestartShell, ScrollTabsLeft, ScrollTabsRight, ShowTabList, ToggleDock,
     ToggleTabErrorDetails,
 };
+use super::set_log_view::{SetLogRequest, SetLogView};
 use super::terminal_model::{self, ShellRequest};
 use super::terminal_view::TerminalView;
 use super::tooltip_text::{SHOW_DELAY, cap_width};
@@ -103,6 +104,8 @@ pub enum TabKey {
     Forwards(ClusterId),
     /// A cluster's Helm releases: one tab per cluster and definition.
     Helm(ClusterId),
+    /// One workload's logs on several clusters, merged (#1345): one session per cluster.
+    SetLogs(SetLogRequest),
 }
 
 impl TabKey {
@@ -114,6 +117,7 @@ impl TabKey {
             TabKey::Compare(cluster, _) | TabKey::Forwards(cluster) | TabKey::Helm(cluster) => {
                 cluster
             }
+            TabKey::SetLogs(request) => &request.origin,
         }
     }
 }
@@ -149,6 +153,7 @@ pub enum DockTab {
     Compare(Entity<CompareView>),
     Forwards(Entity<PortForwardsView>),
     Helm(Entity<HelmView>),
+    SetLogs(Entity<SetLogView>),
 }
 
 impl DockTab {
@@ -159,6 +164,7 @@ impl DockTab {
             DockTab::Compare(view) => view.read(cx),
             DockTab::Forwards(view) => view.read(cx),
             DockTab::Helm(view) => view.read(cx),
+            DockTab::SetLogs(view) => view.read(cx),
         }
     }
 
@@ -169,6 +175,7 @@ impl DockTab {
             DockTab::Compare(view) => view.clone().into(),
             DockTab::Forwards(view) => view.clone().into(),
             DockTab::Helm(view) => view.clone().into(),
+            DockTab::SetLogs(view) => view.clone().into(),
         }
     }
 }
@@ -197,6 +204,7 @@ fn observe(tab: &DockTab, id: u64, cx: &mut Context<Dock>) -> Subscription {
         DockTab::Compare(view) => cx.observe(view, move |dock, _, cx| dock.tab_changed(id, cx)),
         DockTab::Forwards(view) => cx.observe(view, move |dock, _, cx| dock.tab_changed(id, cx)),
         DockTab::Helm(view) => cx.observe(view, move |dock, _, cx| dock.tab_changed(id, cx)),
+        DockTab::SetLogs(view) => cx.observe(view, move |dock, _, cx| dock.tab_changed(id, cx)),
     }
 }
 
@@ -429,6 +437,14 @@ impl Dock {
         }
     }
 
+    /// The merged log tab shown, if the dock is visible and showing one: where its actions go.
+    pub fn active_set_logs(&self) -> Option<&Entity<SetLogView>> {
+        match self.active_tab().filter(|_| self.visible)? {
+            DockTab::SetLogs(view) => Some(view),
+            _ => None,
+        }
+    }
+
     /// The compare tab shown, if the dock is visible and showing one: where its actions go.
     pub fn active_compare(&self) -> Option<&Entity<CompareView>> {
         match self.active_tab().filter(|_| self.visible)? {
@@ -507,6 +523,7 @@ impl Dock {
             let (reads_to_end, count) = match item.tab_key() {
                 TabKey::Shell(_) => (false, &mut live.shells),
                 TabKey::Logs(request) => (request.previous, &mut live.logs),
+                TabKey::SetLogs(_) => (false, &mut live.logs),
                 // Runs no session: closing it ends nothing. Forwards say so in their tooltip.
                 TabKey::Compare(..) | TabKey::Forwards(_) | TabKey::Helm(_) => continue,
             };
@@ -874,13 +891,15 @@ impl Dock {
         let now = self
             .active
             .filter(|_| self.visible)
-            .filter(|id| matches!(self.tab(*id), Some(DockTab::Logs(_))));
+            .filter(|id| matches!(self.tab(*id), Some(DockTab::Logs(_) | DockTab::SetLogs(_))));
         if now == self.shown_log {
             return;
         }
         for (id, shown) in [(self.shown_log, false), (now, true)] {
-            if let Some(DockTab::Logs(view)) = id.and_then(|id| self.tab(id)) {
-                view.read(cx).set_shown(shown);
+            match id.and_then(|id| self.tab(id)) {
+                Some(DockTab::Logs(view)) => view.read(cx).set_shown(shown),
+                Some(DockTab::SetLogs(view)) => view.read(cx).set_shown(shown),
+                _ => {}
             }
         }
         self.shown_log = now;

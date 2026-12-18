@@ -640,6 +640,8 @@ actions!(
     [
         /// Read the releases in the Helm releases tab again.
         RefreshHelmReleases,
+        /// Start each failed pod stream of the merged log tab shown again.
+        RetrySetLogStreams,
         /// Show the selected Helm release's details.
         ShowHelmDetails,
         /// Show the selected Helm release's history.
@@ -987,6 +989,31 @@ pub struct OpenProblemLogs {
     pub row: String,
     #[serde(default)]
     pub previous: bool,
+}
+
+/// Open one tab of the logs of the workload a problem row names, merged across clusters, each
+/// line labelled with its cluster (#1345): on Home, every cluster whose problem rows show the
+/// same workload; on the set dashboard, every member of the set. Each cluster is read through
+/// the connection it already has, bound to what it was read on, without selecting it or signing
+/// in; one that can't be read is listed with why. Refused once the row is gone.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = home, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenProblemLogsAcross {
+    pub row: String,
+}
+
+/// Open one tab of a workload's logs on every member of the open set, merged and labelled with
+/// each line's cluster (#1345), from the set dashboard. Each member is read through the
+/// connection it already has, bound to what its dashboard card was read on.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = cluster_sets, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenSetWorkloadLogs {
+    /// `deployments`, `statefulsets`, `daemonsets`, `replicasets` or `jobs`.
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
 }
 
 /// Copy a read-only prompt for an agent about a problem row on Home or the set dashboard. It
@@ -2969,6 +2996,15 @@ const PROBLEM_LOGS: &[Arg] = &[
         kind: ArgKind::Bool,
     },
 ];
+const SET_WORKLOAD_LOGS: &[Arg] = &[
+    arg(
+        "kind",
+        "the workload's kind",
+        ArgKind::Choice(&super::set_log_view::KIND_NAMES),
+    ),
+    arg("namespace", "the workload's namespace", ArgKind::Text),
+    arg("name", "the workload's name", ArgKind::Text),
+];
 const HOME_PROBLEM: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
     arg(
@@ -3996,6 +4032,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::Workspace)
         .hidden(),
+        Spec::unit::<RetrySetLogStreams>(
+            "Retry Failed Streams Across Clusters",
+            "Start each failed pod stream of the merged log tab shown again.",
+        )
+        .of(C::Detail, S::Workspace),
         Spec::unit::<RefreshHelmReleases>(
             "Refresh Helm Releases",
             "Read the releases in the Helm releases tab again.",
@@ -4391,6 +4432,21 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Detail, S::Workspace)
         .hidden(),
+        Spec::with_args::<OpenProblemLogsAcross>(
+            "Open Problem Logs Across Clusters…",
+            "Open one tab of the logs of a problem row's workload on every cluster it shows on, \
+             or every set member, each line labelled with its cluster.",
+            PROBLEM_ROW_ARG,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<OpenSetWorkloadLogs>(
+            "Open Set Workload Logs…",
+            "Open one tab of a workload's logs on every member of the open set, each line \
+             labelled with its cluster.",
+            SET_WORKLOAD_LOGS,
+        )
+        .of(C::Cluster, S::ClusterSets),
         Spec::with_args::<InvestigateProblem>(
             "Investigate Problem…",
             "Copy a read-only prompt for an agent about a problem row. Writes nothing.",
