@@ -2258,11 +2258,15 @@ async fn a_text_filter_with_no_matches_explains_the_empty_list_with_problems_on(
     })
     .unwrap();
     cx.wait_for(window, WAIT, |window, _| {
-        gpui_kit::base::test_support::texts(window)
-            .iter()
-            .any(|text| text.text() == "No Pods match the filters")
+        window.try_find("list-placeholder").is_some()
     })
     .await;
+    cx.run_until_parked();
+    let texts = painted_texts(cx, window);
+    assert!(
+        texts.iter().any(|text| text == "No Pods match the filters"),
+        "{texts:?}"
+    );
 }
 
 #[gpui_kit::test]
@@ -2291,15 +2295,21 @@ async fn problems_reports_no_problems_for_a_healthy_pod_in_the_selected_namespac
     });
     show_pod_with_problems_on(cx, &list, "healthy");
     cx.wait_for(window, WAIT, |window, _| {
-        let texts = gpui_kit::base::test_support::texts(window);
-        texts
-            .iter()
-            .any(|text| text.text() == "No problems found in Pods")
-            && texts
-                .iter()
-                .any(|text| text.text() == "Turn off Problems to see every row.")
+        window.try_find("list-placeholder").is_some()
     })
     .await;
+    cx.run_until_parked();
+    let texts = painted_texts(cx, window);
+    assert!(
+        texts.iter().any(|text| text == "No problems found in Pods"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Turn off Problems to see every row."),
+        "{texts:?}"
+    );
 }
 
 #[gpui_kit::test]
@@ -2308,12 +2318,15 @@ async fn problems_alone_reports_no_problems_for_a_healthy_pod(cx: &mut TestAppCo
     let (window, list) = open(cx, core);
     show_pod_with_problems_on(cx, &list, "healthy");
     cx.wait_for(window, WAIT, |window, _| {
-        eprintln!("DBG {:?}", gpui_kit::base::test_support::texts(window).iter().map(|t| t.text().to_string()).collect::<Vec<_>>());
-        gpui_kit::base::test_support::texts(window)
-            .iter()
-            .any(|text| text.text() == "No problems found in Pods")
+        window.try_find("list-placeholder").is_some()
     })
     .await;
+    cx.run_until_parked();
+    let texts = painted_texts(cx, window);
+    assert!(
+        texts.iter().any(|text| text == "No problems found in Pods"),
+        "{texts:?}"
+    );
 }
 
 // covers #251: the keyboard menu anchors to the shown table, not to the rows inside it, which
