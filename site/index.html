@@ -3,230 +3,271 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Flint — watch every Kubernetes cluster from one native app</title>
-  <meta name="description" content="Flint is a native Kubernetes app for people running several clusters: keep them watched in the background, see the unhealthiest first, and get a desktop alert on a new problem.">
+  <title>Flint – native Kubernetes app to watch many clusters</title>
+  <meta name="description" content="Flint keeps your Kubernetes clusters watched in the background, ranks them by health and posts a desktop alert on a new problem. Native for macOS, open source.">
+  <link rel="canonical" href="https://sealos.github.io/flint/">
   <meta name="color-scheme" content="light dark">
-  <meta property="og:title" content="Flint — watch every Kubernetes cluster from one native app">
-  <meta property="og:description" content="Keep many Kubernetes clusters watched in the background, see the unhealthiest first and get desktop alerts. Native, written in Rust with GPUI, open source under Apache-2.0.">
+  <meta name="theme-color" content="#fbfbfa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#161617" media="(prefers-color-scheme: dark)">
   <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Flint">
+  <meta property="og:url" content="https://sealos.github.io/flint/">
+  <meta property="og:title" content="Flint – every Kubernetes cluster watched, the worst one first">
+  <meta property="og:description" content="A native Kubernetes app that keeps many clusters watched in the background, ranks them by health and alerts on new problems. Open source, Apache-2.0.">
+  <meta property="og:image" content="https://sealos.github.io/flint/img/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="The Flint home screen ranking watched Kubernetes clusters by health">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <link rel="stylesheet" href="style.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Flint",
+    "description": "A native Kubernetes desktop app that keeps many clusters watched in the background, ranks them by health and posts desktop alerts on new problems.",
+    "url": "https://sealos.github.io/flint/",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "macOS 13 or later, Linux",
+    "downloadUrl": "https://github.com/Sealos/flint/releases/latest",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "screenshot": "https://sealos.github.io/flint/img/home-light-1280.png",
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+  }
+  </script>
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
   <header class="topbar">
     <div class="wrap topbar-inner">
       <a class="brand" href="./" aria-label="Flint home">
-        <img src="favicon.svg" alt="" width="22" height="22">
+        <img src="favicon.svg" alt="" width="24" height="24">
         <span>Flint</span>
       </a>
       <nav class="topnav" aria-label="Sections">
-        <a href="#who">Who it is for</a>
-        <a href="#features">Features</a>
-        <a href="#roadmap">Roadmap</a>
+        <a href="#watch">Watch</a>
+        <a href="#fleet">Fleet</a>
+        <a href="#safety">Safety</a>
+        <a href="#install">Install</a>
         <a href="https://github.com/Sealos/flint">GitHub</a>
       </nav>
     </div>
   </header>
 
-  <main>
+  <main id="main">
     <section class="hero wrap">
-      <p class="eyebrow"><span class="dot" aria-hidden="true"></span> Early development · open source</p>
-      <h1>Every cluster watched. Trouble, wherever it starts.</h1>
+      <p class="eyebrow"><span class="dot" aria-hidden="true"></span> Open source · early development</p>
+      <h1>Every cluster watched. The worst one first.</h1>
       <p class="lede">
-        Flint is a native Kubernetes app for people who run several clusters. Keep them watched in the background,
-        see the unhealthiest first, and get a desktop alert when one gets a new problem. When something needs a
-        closer look, the same window has live lists, logs, shells and careful edits.
+        Flint is a native Kubernetes app for people who run several clusters. It keeps the clusters you choose
+        watched in the background, ranks them by health and posts a desktop alert when one gets a new problem.
+        When something needs a closer look, the same window has live lists, logs and shells.
       </p>
       <div class="cta">
-        <a class="btn btn-primary" href="https://github.com/Sealos/flint/releases/latest">Latest release</a>
+        <a class="btn btn-primary" href="https://github.com/Sealos/flint/releases/latest">Download Flint</a>
         <a class="btn" href="https://github.com/Sealos/flint">View on GitHub</a>
       </div>
-      <p class="fineprint">The latest release includes Flint.app in a universal macOS DMG for Apple Silicon and Intel
-        and best-effort Linux AppImages (x86_64 and arm64). The Mac app is not notarized yet (it carries an ad-hoc
-        signature), so macOS asks you to allow it on first launch after a browser download
-        (<a href="https://github.com/Sealos/flint#install-from-a-release">install steps</a>).</p>
+      <p class="fineprint">A universal DMG for Apple Silicon and Intel Macs (macOS 13 or later), plus best-effort Linux
+        AppImages. Free, Apache-2.0, written in Rust. <a href="#install">Install notes</a></p>
     </section>
 
     <div class="wrap">
-      <figure class="window" role="img" aria-label="Illustration of the Flint window: a cluster sidebar and a list of pods with status and age">
-        <div class="win-titlebar" aria-hidden="true">
-          <span class="lights"><i></i><i></i><i></i></span>
-          <span class="win-title">kind-flint-dev · demo · Pods</span>
-        </div>
-        <div class="win-body" aria-hidden="true" inert>
-          <aside class="win-sidebar">
-            <p class="win-label">Clusters</p>
-            <p class="win-item active">kind-flint-dev</p>
-            <p class="win-item">staging-eu</p>
-            <p class="win-item">lab</p>
-            <p class="win-label">Workloads</p>
-            <p class="win-item sel">Pods</p>
-            <p class="win-item">Deployments</p>
-            <p class="win-item">StatefulSets</p>
-            <p class="win-item">Jobs</p>
-            <p class="win-label">Custom resources</p>
-            <p class="win-item">widgets.example.com</p>
-          </aside>
-          <div class="win-main">
-            <div class="win-filter"><span>⌕</span> Filter pods…</div>
-            <table class="win-table">
-              <thead><tr><th>Name</th><th>Ready</th><th>Status</th><th>Restarts</th><th>Age</th></tr></thead>
-              <tbody>
-                <tr class="sel"><td>web-7c9d8f6b5-2xkqp</td><td>1/1</td><td><span class="ok">Running</span></td><td>0</td><td>3h</td></tr>
-                <tr><td>web-7c9d8f6b5-h8r4m</td><td>1/1</td><td><span class="ok">Running</span></td><td>0</td><td>3h</td></tr>
-                <tr><td>api-5f6c7d8b9-qq2lz</td><td>1/1</td><td><span class="ok">Running</span></td><td>1</td><td>2d</td></tr>
-                <tr><td>worker-68b7d-9tdx4</td><td>0/1</td><td><span class="warn">Pending</span></td><td>0</td><td>12s</td></tr>
-                <tr><td>migrate-28851200-jv7nc</td><td>0/1</td><td><span class="err">CrashLoopBackOff</span></td><td>7</td><td>14m</td></tr>
-                <tr><td>redis-0</td><td>1/1</td><td><span class="ok">Running</span></td><td>0</td><td>9d</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
+      <figure class="shot shot-hero">
+        <a href="img/home-light-1280.png">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" type="image/webp" srcset="img/home-dark-1280.webp 1280w, img/home-dark-2560.webp 2560w" sizes="(max-width: 1112px) calc(100vw - 32px), 1080px">
+            <source type="image/webp" srcset="img/home-light-1280.webp 1280w, img/home-light-2560.webp 2560w" sizes="(max-width: 1112px) calc(100vw - 32px), 1080px">
+            <img src="img/home-light-1280.png" width="1280" height="800" fetchpriority="high" decoding="async"
+              alt="The Flint home screen: a card per watched cluster with its health, problem counts, CPU and memory, the unhealthiest cluster first">
+          </picture>
+        </a>
+        <figcaption>Home: a card per watched cluster, worst first. A live render of the app, like every image on this page.</figcaption>
       </figure>
-      <p class="caption">An illustration of the window, not a screenshot.</p>
     </div>
 
-    <section id="who" class="wrap section">
-      <div class="split">
-        <div>
-          <h2>Who it is for</h2>
-          <p>Platform and on-call engineers who look after several Kubernetes clusters and want to see trouble
-            across all of them, without switching contexts one at a time. Where single-cluster browsers show the
-            cluster in front of you, Flint keeps the clusters you choose watched (up to 32), ranks them by health and alerts on
-            new problems.</p>
-        </div>
+    <section id="watch" class="wrap section pillar">
+      <div class="pillar-text">
+        <p class="kicker">Watch</p>
+        <h2>Watch many Kubernetes clusters in the background</h2>
+        <p>Choose <b>Keep Watching Cluster…</b> on a cluster and Flint keeps it watched while you work elsewhere, up
+          to 32 at once. A new problem posts a desktop notification that names the cluster; click it to open that
+          cluster.</p>
         <ul class="ticks">
-          <li><b>Keep Watching</b> a cluster from its row menu: it gets a card on the home screen and alerts while you work elsewhere.</li>
-          <li><b>Closing the last window</b> while a cluster is kept watching leaves Flint running in the background, still watching. Quit stops it.</li>
-          <li><b>Your kubeconfig, untouched.</b> Flint reads it the way <code>kubectl</code> does, never writes to it, and connects to nothing until you pick a cluster, except clusters kept watching, which reconnect at launch.</li>
+          <li><b>Problems, not noise.</b> Crash loops, pods Pending past five minutes, stalled rollouts, autoscalers at
+            their limits, failed Helm releases and broken secret stores.</li>
+          <li><b>An Alerts inbox</b> grouped by cluster, with Open, Acknowledge and Snooze, kept across restarts.</li>
+          <li><b>Keeps watching</b> after you close the last window. Quit stops it.</li>
         </ul>
       </div>
+      <figure class="shot">
+        <a href="img/alerts-light-1280.png">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" type="image/webp" srcset="img/alerts-dark-1280.webp 1280w, img/alerts-dark-2560.webp 2560w" sizes="(max-width: 900px) calc(100vw - 32px), 640px">
+            <source type="image/webp" srcset="img/alerts-light-1280.webp 1280w, img/alerts-light-2560.webp 2560w" sizes="(max-width: 900px) calc(100vw - 32px), 640px">
+            <img src="img/alerts-light-1280.png" width="1280" height="800" loading="lazy" decoding="async"
+              alt="The Alerts inbox open in Flint, listing new incidents grouped by cluster with Open, Acknowledge and Snooze">
+          </picture>
+        </a>
+        <figcaption>The Alerts inbox, one entry per cluster.</figcaption>
+      </figure>
     </section>
 
-    <section id="features" class="wrap section">
-      <h2>What it does today</h2>
+    <section id="fleet" class="wrap section pillar pillar-flip">
+      <div class="pillar-text">
+        <p class="kicker">Fleet</p>
+        <h2>Work across clusters as one</h2>
+        <p>Choose two to five clusters and <b>Open Together</b> for one combined list with a Cluster column, problems
+          first. Save the choice as a cluster set: its dashboard ranks the members by health.</p>
+        <ul class="ticks">
+          <li><b>Fleet actions.</b> Rollout restart, scale, apply YAML or delete across a set.</li>
+          <li><b>Reviewed first.</b> A dry run per cluster and one confirmation that lists each member's change.</li>
+          <li><b>One cluster at a time.</b> Each waits for its rollout; the run stops at the first failure.</li>
+        </ul>
+      </div>
+      <figure class="shot">
+        <a href="img/set-dashboard-light-1280.png">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" type="image/webp" srcset="img/set-dashboard-dark-1280.webp 1280w, img/set-dashboard-dark-2560.webp 2560w" sizes="(max-width: 900px) calc(100vw - 32px), 640px">
+            <source type="image/webp" srcset="img/set-dashboard-light-1280.webp 1280w, img/set-dashboard-light-2560.webp 2560w" sizes="(max-width: 900px) calc(100vw - 32px), 640px">
+            <img src="img/set-dashboard-light-1280.png" width="1280" height="800" loading="lazy" decoding="async"
+              alt="A cluster set dashboard in Flint: a card per member cluster with problem counts and usage, the unhealthiest first">
+          </picture>
+        </a>
+        <figcaption>A cluster set's dashboard.</figcaption>
+      </figure>
+    </section>
+
+    <section id="safety" class="wrap section pillar">
+      <div class="pillar-text">
+        <p class="kicker">Safety</p>
+        <h2>Read-only until you say so</h2>
+        <p>Every cluster that is not on your machine opens read-only: lists, details and logs work, but edits,
+          deletes, actions and shells are off until you unlock it for the session or trust it. Both ask first and
+          name the server.</p>
+        <ul class="ticks">
+          <li><b>Every write asks first</b>, with a server dry run and a diff, and shows the blast radius before a
+            destructive change.</li>
+          <li><b>Your kubeconfig, untouched.</b> Flint reads it the way <code>kubectl</code> does and never writes to
+            it.</li>
+          <li><b>RBAC named.</b> An action your permissions forbid says which permission is missing.</li>
+        </ul>
+      </div>
+      <figure class="shot">
+        <a href="img/fleet-confirm-light-1280.png">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" type="image/webp" srcset="img/fleet-confirm-dark-1280.webp 1280w, img/fleet-confirm-dark-2560.webp 2560w" sizes="(max-width: 900px) calc(100vw - 32px), 640px">
+            <source type="image/webp" srcset="img/fleet-confirm-light-1280.webp 1280w, img/fleet-confirm-light-2560.webp 2560w" sizes="(max-width: 900px) calc(100vw - 32px), 640px">
+            <img src="img/fleet-confirm-light-1280.png" width="1280" height="800" loading="lazy" decoding="async"
+              alt="A rollout restart across a cluster set waiting for confirmation, listing each member cluster's change">
+          </picture>
+        </a>
+        <figcaption>One confirmation for a restart across a set, member by member.</figcaption>
+      </figure>
+    </section>
+
+    <section id="inspect" class="wrap section pillar pillar-flip">
+      <div class="pillar-text">
+        <p class="kicker">Inspect</p>
+        <h2>Everything for the close look</h2>
+        <p>Lists update live for every kind, custom resources included, with the columns <code>kubectl get</code>
+          prints and CPU and memory drawn against each row's requests and limits. Logs and shells open in a dock at
+          the bottom of the window.</p>
+        <ul class="ticks">
+          <li><b>Logs</b> that follow, search with regex, filter to errors, pick a time range and follow a workload's
+            pods as they come and go.</li>
+          <li><b>Keyboard first.</b> A command palette (⇧⌘P), Go to Resource (⌘P) and Go to Cluster (⌘K).</li>
+        </ul>
+      </div>
+      <figure class="shot">
+        <a href="img/logs-light-1280.png">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" type="image/webp" srcset="img/logs-dark-1280.webp 1280w, img/logs-dark-2560.webp 2560w" sizes="(max-width: 900px) calc(100vw - 32px), 640px">
+            <source type="image/webp" srcset="img/logs-light-1280.webp 1280w, img/logs-light-2560.webp 2560w" sizes="(max-width: 900px) calc(100vw - 32px), 640px">
+            <img src="img/logs-light-1280.png" width="1280" height="800" loading="lazy" decoding="async"
+              alt="A pod's logs streaming in Flint's bottom dock, with warning and error lines marked">
+          </picture>
+        </a>
+        <figcaption>A pod's logs in the dock, errors marked.</figcaption>
+      </figure>
+    </section>
+
+    <section class="wrap section">
+      <h2>Also in the box</h2>
       <div class="grid">
         <article class="card">
-          <h3>A home screen for your fleet</h3>
-          <p>On launch, a card for each cluster kept watching: health, problem counts, CPU and memory, and its
-            latest alert, worst first. Every other cluster has Open and Keep Watching. The home screen connects
-            nothing.</p>
+          <h3>Shells</h3>
+          <p>An interactive terminal in any container with <code>bash</code> or <code>sh</code>, with a container
+            picker. Tabs keep running while you browse.</p>
         </article>
         <article class="card">
-          <h3>Alerts you can work through</h3>
-          <p>A new problem on a watched cluster posts a desktop notification naming the cluster; on macOS, click it to
-            open that cluster. Alerts are on once a cluster is kept watching (on macOS they need Flint.app). The
-            Alerts inbox keeps recent incidents, to acknowledge or snooze, and <b>Investigate with agent</b> copies a prompt about an
-            alert for the AI agent of your choice.</p>
-        </article>
-        <article class="card">
-          <h3>Cluster sets</h3>
-          <p>Choose two to five clusters and Open Together for one combined list, or save them as a cluster set with
-            a dashboard that shows the unhealthiest cluster first.</p>
-        </article>
-        <article class="card">
-          <h3>Fleet actions</h3>
-          <p>Restart, scale, apply YAML or delete across a set: a dry run per cluster, one confirmation, then one
-            cluster at a time, stopping at the first failure. Restart, scale and apply wait for each rollout; delete
-            does not wait. Protected clusters are left
-            out.</p>
-        </article>
-        <article class="card">
-          <h3>Problems, not noise</h3>
-          <p>Crash loops, pods Pending past a threshold (five minutes by default), stalled rollouts,
-            autoscalers at their limits and broken External Secrets stores count as problems. Toggle
-            Problems Only shows just those rows.</p>
-        </article>
-        <article class="card">
-          <h3>Usage against requests and limits</h3>
-          <p>With metrics-server, lists draw CPU and memory as bars against the row's request and limit, the detail
-            pane shows rings, and overviews show 1 to 24 hours of history kept in memory.</p>
-        </article>
-      </div>
-
-      <div class="grid grid-2 shots">
-        <article class="card">
-          <h3>Pod and workload logs</h3>
-          <p>Logs open in a bottom dock from a row, the detail pane or the keyboard. Follow, search (regex too),
-            filter to matching lines or errors, pick a time range, and save to a file. A workload's tab follows its
-            pods as they come and go.</p>
-          <picture>
-            <source srcset="img/logs-dark.png" media="(prefers-color-scheme: dark)">
-            <img src="img/logs-light.png" width="1200" height="738" loading="lazy"
-              alt="Flint with a web pod selected and its nginx log tab open in the dock, showing streamed log lines">
-          </picture>
-        </article>
-        <article class="card">
-          <h3>A shell in a container</h3>
-          <p>An interactive terminal tab in the same dock, for any container that ships <code>bash</code> or
-            <code>/bin/sh</code> (distroless images have neither). A container picker handles multi-container pods,
-            and tabs keep running while you browse other views.</p>
-          <picture>
-            <source srcset="img/shell-dark.png" media="(prefers-color-scheme: dark)">
-            <img src="img/shell-light.png" width="1200" height="738" loading="lazy"
-              alt="Flint with a shell tab open in the dock, running commands inside a web pod">
-          </picture>
-        </article>
-      </div>
-
-      <div class="grid">
-        <article class="card">
-          <h3>Read-only until you say so</h3>
-          <p>Every cluster not on your machine opens read-only: edits, deletes, actions and shells are off. Click the
-            lock button by the cluster and choose Unlock for This Session or Trust This Cluster, or run Unlock
-            Cluster from the command palette. Each asks first and names the server; Lock Again and Stop Trusting
-            undo them.</p>
+          <h3>Recordings</h3>
+          <p>Record a workload's events, usage and logs to your disk and replay them as a timeline. A cluster can
+            start one by itself when a workload gets into trouble.</p>
         </article>
         <article class="card">
           <h3>Careful changes</h3>
-          <p>On an unlocked cluster: YAML and Secret editing with a server dry-run and diff, delete, scale, rollout
-            restart, cordon and drain, and CronJob Suspend and Resume. Undo Rollout and CronJob Trigger Now come in
-            the next release. Every write asks first, and actions your RBAC forbids say which permission is
-            missing.</p>
+          <p>YAML and Secret editing, scale, rollout restart, Undo Rollout, cordon and drain, and CronJob Suspend,
+            Resume and Trigger Now.</p>
         </article>
         <article class="card">
-          <h3>Every kind, CRDs included</h3>
-          <p>Navigation comes from the cluster's own discovery, so custom resources show up next to Pods and
-            Deployments with the same columns <code>kubectl get</code> prints. Lists update live, with a namespace
-            and text filter.</p>
+          <h3>Helm, read-only</h3>
+          <p>Releases with history, masked values and manifest, read straight from the cluster with no
+            <code>helm</code> binary needed.</p>
         </article>
         <article class="card">
-          <h3>Port-forward, Helm and proxies</h3>
-          <p>Forward Port opens a local port to a pod or service. Show Helm Releases reads releases, read-only (v0.10 needs <code>helm</code> installed, and background
-            sign-in on an exec-plugin cluster; the next release reads Helm's records directly). Clusters behind an HTTP or SOCKS5 proxy connect through it.</p>
+          <h3>Port-forward and proxies</h3>
+          <p>Forward a local port to a pod or service. Clusters behind an HTTP CONNECT or SOCKS5 proxy connect
+            through it.</p>
         </article>
         <article class="card">
-          <h3>Keyboard first</h3>
-          <p>A command palette (⇧⌘P) runs any action by name, a switcher (⌘P) jumps to a kind or object, and
-            Go Back and Go Forward retrace your steps.</p>
-        </article>
-        <article class="card">
-          <h3>Native on macOS, best effort on Linux</h3>
-          <p>Written in Rust with GPUI. Flint Light and Flint Dark follow the system appearance, with menus in the
-            macOS menu bar. Linux gets AppImages for x86_64 and arm64.</p>
+          <h3>Native</h3>
+          <p>Written in Rust with GPUI. Light and dark themes follow the system, with menus in the macOS menu bar.</p>
         </article>
       </div>
     </section>
 
-    <section id="roadmap" class="wrap section">
-      <h2>Roadmap</h2>
-      <ol class="roadmap">
-        <li class="done"><b>v0.2</b><span>Cluster sidebar, every kind with live lists, detail and YAML; streaming logs and shells in a dock</span></li>
-        <li class="done"><b>v0.3–v0.4</b><span>Resource switcher and log filters; YAML editing with dry-run and diff; delete, scale, restart, cordon, drain</span></li>
-        <li class="done"><b>v0.6</b><span>Cluster sets with a dashboard, Keep Watching and desktop alerts, problems-only lists, CPU and memory columns, port forwards, Helm releases</span></li>
-        <li class="done"><b>v0.7–v0.8</b><span>Home screen, fleet actions across a set, usage history, Settings window and menus, Secret editing, External Secrets, autoscaler problems, log time ranges</span></li>
-        <li class="done"><b>v0.9–v0.10</b><span>Watching after the last window closes, alerts on by default, an alert inbox with acknowledge and snooze, blast radius before destructive writes, CronJob Suspend and Resume</span></li>
-        <li class="next"><b>Next</b><span>Undo Rollout, CronJob Trigger Now, Helm failures as problems, alert history across restarts</span></li>
-        <li><b>1.0</b><span>Signed and notarized app with a Homebrew cask, checked on real cloud clusters</span></li>
-      </ol>
-      <p class="fineprint">Every release's changes are in the <a href="https://github.com/Sealos/flint/blob/master/CHANGELOG.md">changelog</a>.</p>
+    <section id="install" class="wrap section">
+      <h2>Install</h2>
+      <div class="grid grid-2">
+        <article class="card">
+          <h3>macOS</h3>
+          <p>Download <code>flint-*-macos-universal.dmg</code> from the
+            <a href="https://github.com/Sealos/flint/releases/latest">latest release</a>, open it and drag Flint onto
+            Applications. Or with <code>gh</code>:</p>
+          <pre><code>gh release download -R Sealos/flint --pattern 'flint-*-macos-universal.dmg*'
+shasum -a 256 -c flint-*-macos-universal.dmg.sha256</code></pre>
+          <p class="note">The app is not notarized yet, so macOS asks you to allow a browser download on first launch
+            (<a href="https://github.com/Sealos/flint#install-from-a-release">how</a>). A signed and notarized app
+            comes with 1.0.</p>
+        </article>
+        <article class="card">
+          <h3>Linux (best effort)</h3>
+          <p>AppImages for x86_64 and arm64, for glibc 2.39 or newer (Ubuntu 24.04, Fedora 40, Debian 13).</p>
+          <pre><code>gh release download -R Sealos/flint --pattern 'flint-*-linux-x86_64.AppImage*'
+sha256sum -c flint-*-linux-x86_64.AppImage.sha256
+install -D -m 755 flint-*-linux-x86_64.AppImage ~/.local/bin/flint</code></pre>
+        </article>
+      </div>
+      <p class="fineprint"><b>First steps.</b> Flint reads your kubeconfig and connects to nothing until you pick a
+        cluster. Open a cluster's row menu and choose <b>Keep Watching Cluster…</b> to give it a card on Home. Every release's changes are in the
+        <a href="https://github.com/Sealos/flint/blob/master/CHANGELOG.md">changelog</a>, and what Flint does not do yet
+        is in <a href="https://github.com/Sealos/flint/blob/master/docs/LIMITS.md">known limits</a>.</p>
     </section>
   </main>
 
   <footer class="footer">
     <div class="wrap footer-inner">
       <span>Flint is open source under the Apache-2.0 license.</span>
-      <span><a href="https://github.com/Sealos/flint">Source</a> · <a href="https://github.com/Sealos/flint/issues">Issues</a></span>
+      <nav aria-label="Project links">
+        <a href="https://github.com/Sealos/flint">Source</a>
+        <a href="https://github.com/Sealos/flint/releases">Releases</a>
+        <a href="https://github.com/Sealos/flint/blob/master/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/Sealos/flint/blob/master/SECURITY.md">Security</a>
+        <a href="https://github.com/Sealos/flint/issues">Issues</a>
+      </nav>
     </div>
   </footer>
 </body>
