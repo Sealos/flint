@@ -130,6 +130,14 @@ pub struct AcknowledgeAlert {
     pub tag: String,
 }
 
+/// Acknowledge specific alerts in the inbox by tag.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct AcknowledgeAlerts {
+    pub tags: Vec<String>,
+}
+
 /// Snooze one alert in the inbox for 1, 4 or 24 hours (1 when `hours` is left out).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
@@ -608,6 +616,31 @@ impl RecentAlert {
             snoozed_until: self.snoozed_until,
             event: self.event.clone(),
         })
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn for_test(
+        notification: Notification,
+        event: AlertEvent,
+        origin: AlertOrigin,
+        delivery: Delivery,
+        at: Timestamp,
+        earlier_run: bool,
+        acknowledged: bool,
+    ) -> Self {
+        let id = format!("id-{}", notification.tag);
+        Self {
+            notification,
+            event,
+            origin,
+            delivery,
+            acknowledged,
+            snoozed_until: None,
+            at,
+            id,
+            revision: 0,
+            earlier_run,
+        }
     }
 }
 
@@ -2269,6 +2302,11 @@ impl AlertCenter {
             .map(|r| r.notification.body.clone())
     }
 
+    /// Every incident currently in the inbox, newest first (current run and earlier runs).
+    pub(in crate::ui) fn recent_alerts(&self) -> impl Iterator<Item = &RecentAlert> {
+        self.tracker.recent()
+    }
+
     #[cfg(any(test, feature = "automation"))]
     pub fn view_state(&self) -> AlertsState {
         AlertsState {
@@ -2462,6 +2500,20 @@ pub(in crate::ui) fn install_full(
     cx.on_action(move |action: &AcknowledgeAlert, cx| {
         c.update(cx, |center, cx| {
             if center.tracker.acknowledge(&action.tag) {
+                cx.notify();
+            }
+        });
+    });
+    let c = center.clone();
+    cx.on_action(move |action: &AcknowledgeAlerts, cx| {
+        c.update(cx, |center, cx| {
+            let mut changed = false;
+            for tag in &action.tags {
+                if center.tracker.acknowledge(tag) {
+                    changed = true;
+                }
+            }
+            if changed {
                 cx.notify();
             }
         });

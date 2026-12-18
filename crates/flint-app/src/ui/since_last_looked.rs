@@ -1,0 +1,953 @@
+//! Home's "Since you last looked" strip (#1307): new and resolved incidents per cluster since
+//! the window was last focused (or the app last ran), read from the alert inbox's incident
+//! history.
+//!
+//! Read-only display: each entry links to its alert ([`OpenAlert`]), to its recording when one
+//! exists ([`OpenRecording`]), and acknowledges through the existing inbox acknowledge
+//! ([`AcknowledgeAlert`] / [`AcknowledgeAlerts`]). Hidden when there is nothing new.
+
+use flint_core::alerts::{AlertEvent, AlertSubject};
+use flint_core::problems::ProblemSeverity;
+use flint_core::recordings::{RecordingId, RecordingSummary, RecordingTarget};
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use jiff::Timestamp;
+
+use super::alert_center::{AcknowledgeAlert, AcknowledgeAlerts, OpenAlert, RecentAlert};
+use super::registry::{self, OpenRecording};
+use crate::notifications::clean;
+
+/// Label for fleet-wide summaries, matching the alert inbox.
+const FLEET_LABEL: &str = "Several clusters";
+
+/// Most incident rows drawn per cluster before "+ N more in Alerts".
+const MAX_PER_CLUSTER_SHOWN: usize = 5;
+
+/// How long after an incident a matching recording may have started (an automatic recording can
+/// begin on the next telemetry pass).
+const RECORDING_START_GRACE_MS: i64 = 5 * 60 * 1000;
+
+/// How long before an incident a matching recording may have ended (a resolved alert fires after
+/// the engine's cooldown).
+const RECORDING_END_GRACE_MS: i64 = 15 * 60 * 1000;
+
+/// Urgency of an incident in the strip, most urgent first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum IncidentKind {
+    Critical,
+    Warning,
+    Resolved,
+}
+
+impl IncidentKind {
+    fn of(event: &AlertEvent) -> Self {
+        let severity = |s| match s {
+            ProblemSeverity::Critical => Self::Critical,
+            ProblemSeverity::Warning => Self::Warning,
+        };
+        match event {
+            AlertEvent::Raised(alert) => severity(alert.severity()),
+            AlertEvent::ClusterUnavailable { .. } => Self::Warning,
+            AlertEvent::Summary(s) if s.new > 0 || s.untracked > 0 => {
+                s.highest.map_or(Self::Warning, severity)
+            }
+            AlertEvent::FleetSummary(s) if s.new > 0 || s.untracked > 0 => {
+                s.highest.map_or(Self::Warning, severity)
+            }
+            AlertEvent::Summary(_)
+            | AlertEvent::FleetSummary(_)
+            | AlertEvent::Resolved(_)
+            | AlertEvent::ClusterAvailable { .. } => Self::Resolved,
+        }
+    }
+}
+
+/// Returns `(new, resolved)` incident counts represented by `event`.
+fn event_counts(event: &AlertEvent) -> (usize, usize) {
+    match event {
+        AlertEvent::Raised(_) | AlertEvent::ClusterUnavailable { .. } => (1, 0),
+        AlertEvent::Resolved(_) | AlertEvent::ClusterAvailable { .. } => (0, 1),
+        AlertEvent::Summary(s) => (
+            s.new.saturating_add(s.untracked) as usize,
+            s.resolved as usize,
+        ),
+        AlertEvent::FleetSummary(s) => (
+            s.new.saturating_add(s.untracked) as usize,
+            s.resolved as usize,
+        ),
+    }
+}
+
+/// One incident shown in the "Since you last looked" strip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StripIncident {
+    /// The inbox tag, for [`OpenAlert`] and [`AcknowledgeAlert`].
+    pub tag: String,
+    /// Short summary text of the incident.
+    pub text: String,
+    pub kind: IncidentKind,
+    /// Formatted timestamp (marked when loaded from an earlier run).
+    pub when: String,
+    pub earlier_run: bool,
+    /// Matching recording in the local store, when one exists.
+    pub recording: Option<RecordingId>,
+}
+
+/// One cluster's incidents since last looked, newest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ClusterIncidents {
+    /// Display name of the cluster (or `"Several clusters"` for fleet summaries).
+    pub cluster: String,
+    pub new_count: usize,
+    pub resolved_count: usize,
+    pub incidents: Vec<StripIncident>,
+}
+
+impl ClusterIncidents {
+    fn urgency(&self) -> IncidentKind {
+        self.incidents
+            .iter()
+            .map(|i| i.kind)
+            .min()
+            .unwrap_or(IncidentKind::Resolved)
+    }
+}
+
+/// What happened since the user last looked. `None` hides the strip.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct SinceLastLooked {
+    pub since: Option<Timestamp>,
+    pub since_label: Option<String>,
+    pub clusters: Vec<ClusterIncidents>,
+    pub total_new: usize,
+    pub total_resolved: usize,
+}
+
+impl SinceLastLooked {
+    pub(super) fn heading(&self) -> String {
+        let counts = format_counts(self.total_new, self.total_resolved);
+        match &self.since_label {
+            Some(since) => format!("Since you last looked ({since}): {counts}"),
+            None => format!("Since you last looked: {counts}"),
+        }
+    }
+
+    /// Tags of every incident covered by this strip (across all clusters, including entries past
+    /// [`MAX_PER_CLUSTER_SHOWN`]).
+    pub(super) fn tags(&self) -> Vec<String> {
+        self.clusters
+            .iter()
+            .flat_map(|cluster| cluster.incidents.iter().map(|i| i.tag.clone()))
+            .collect()
+    }
+}
+
+/// Builds the strip summary from `recent` (newest first). Returns `None` when there are no
+/// unacknowledged, unsnoozed incidents since `since`.
+pub(super) fn build<'a>(
+    recent: impl IntoIterator<Item = &'a RecentAlert>,
+    since: Option<Timestamp>,
+    recordings: &[RecordingSummary],
+    cluster_label: impl Fn(&str) -> String,
+    now: Timestamp,
+    zone: &jiff::tz::TimeZone,
+) -> Option<SinceLastLooked> {
+    let mut groups: Vec<(Option<String>, ClusterIncidents)> = Vec::new();
+    let mut total_new = 0usize;
+    let mut total_resolved = 0usize;
+
+    for alert in recent {
+        if alert.acknowledged || alert.snoozed_until.is_some() {
+            continue;
+        }
+        if let Some(cutoff) = since
+            && alert.at < cutoff
+        {
+            continue;
+        }
+
+        let kind = IncidentKind::of(&alert.event);
+        let (new_count, resolved_count) = event_counts(&alert.event);
+        total_new += new_count;
+        total_resolved += resolved_count;
+
+        let key = if matches!(alert.event, AlertEvent::FleetSummary(_)) {
+            None
+        } else {
+            Some(alert.notification.cluster.to_string())
+        };
+        let incident = StripIncident {
+            tag: alert.notification.tag.clone(),
+            text: incident_text(alert),
+            kind,
+            when: format_when(alert.at, alert.earlier_run, now, zone),
+            earlier_run: alert.earlier_run,
+            recording: matching_recording(alert, recordings),
+        };
+
+        if let Some((_, group)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            group.new_count += new_count;
+            group.resolved_count += resolved_count;
+            group.incidents.push(incident);
+        } else {
+            let cluster = match &key {
+                Some(context) => cluster_label(context),
+                None => FLEET_LABEL.to_owned(),
+            };
+            groups.push((
+                key,
+                ClusterIncidents {
+                    cluster,
+                    new_count,
+                    resolved_count,
+                    incidents: vec![incident],
+                },
+            ));
+        }
+    }
+
+    if groups.is_empty() {
+        return None;
+    }
+
+    let mut clusters: Vec<ClusterIncidents> = groups.into_iter().map(|(_, g)| g).collect();
+    // Stable: clusters of the same urgency keep the order of their newest incident.
+    clusters.sort_by_key(ClusterIncidents::urgency);
+
+    Some(SinceLastLooked {
+        since,
+        since_label: since.map(|at| format_time(at, now, zone)),
+        clusters,
+        total_new,
+        total_resolved,
+    })
+}
+
+/// Finds the newest recording in `recordings` (newest first) that matches `alert`'s cluster,
+/// namespace, target, and time window.
+pub(super) fn matching_recording(
+    alert: &RecentAlert,
+    recordings: &[RecordingSummary],
+) -> Option<RecordingId> {
+    let (namespace, target) = alert_target(&alert.event)?;
+    let cluster = alert.notification.cluster.as_ref();
+    let at_ms = alert.at.as_millisecond();
+    recordings
+        .iter()
+        .find(|rec| {
+            rec.context == cluster
+                && rec.namespace == namespace
+                && rec.target == target
+                && rec.started_ms <= at_ms.saturating_add(RECORDING_START_GRACE_MS)
+                && match rec.ended_ms {
+                    Some(end) => end >= at_ms.saturating_sub(RECORDING_END_GRACE_MS),
+                    None => !rec.abandoned,
+                }
+        })
+        .map(|rec| rec.id)
+}
+
+fn alert_target(event: &AlertEvent) -> Option<(&str, RecordingTarget)> {
+    let alert = match event {
+        AlertEvent::Raised(alert) | AlertEvent::Resolved(alert) => alert,
+        AlertEvent::Summary(_)
+        | AlertEvent::FleetSummary(_)
+        | AlertEvent::ClusterUnavailable { .. }
+        | AlertEvent::ClusterAvailable { .. } => return None,
+    };
+    match &alert.key.subject {
+        AlertSubject::Workload { namespace, owner } => Some((
+            namespace.as_str(),
+            RecordingTarget::Workload {
+                kind: owner.kind.clone(),
+                name: owner.name.clone(),
+            },
+        )),
+        AlertSubject::Pod { namespace, name } => Some((
+            namespace.as_str(),
+            RecordingTarget::Pod { name: name.clone() },
+        )),
+        AlertSubject::Job { namespace, name } => Some((
+            namespace.as_str(),
+            RecordingTarget::Workload {
+                kind: "Job".to_owned(),
+                name: name.clone(),
+            },
+        )),
+        AlertSubject::Node { .. }
+        | AlertSubject::Scaler { .. }
+        | AlertSubject::ExternalSecrets { .. }
+        | AlertSubject::HelmRelease { .. } => None,
+    }
+}
+
+fn incident_text(alert: &RecentAlert) -> String {
+    let body = clean(&alert.notification.body);
+    if body.is_empty() {
+        clean(&alert.notification.title)
+    } else {
+        body
+    }
+}
+
+fn format_counts(new: usize, resolved: usize) -> String {
+    match (new, resolved) {
+        (n, 0) => format!("{n} new"),
+        (0, r) => format!("{r} resolved"),
+        (n, r) => format!("{n} new, {r} resolved"),
+    }
+}
+
+fn format_time(at: Timestamp, now: Timestamp, zone: &jiff::tz::TimeZone) -> String {
+    let (at, now) = (at.to_zoned(zone.clone()), now.to_zoned(zone.clone()));
+    let format = if at.date() == now.date() {
+        "%H:%M"
+    } else if at.year() == now.year() {
+        "%b %-d, %H:%M"
+    } else {
+        "%b %-d %Y, %H:%M"
+    };
+    at.strftime(format).to_string()
+}
+
+fn format_when(
+    at: Timestamp,
+    earlier_run: bool,
+    now: Timestamp,
+    zone: &jiff::tz::TimeZone,
+) -> String {
+    let time = format_time(at, now, zone);
+    if earlier_run {
+        format!("Earlier run · {time}")
+    } else {
+        time
+    }
+}
+
+/// Draws the "Since you last looked" strip. Fits above both Cards and Compact table layouts.
+pub(super) fn render(summary: &SinceLastLooked, theme: &Theme) -> impl IntoElement {
+    let heading = summary.heading();
+    let counts = format_counts(summary.total_new, summary.total_resolved);
+    let header_title = match &summary.since_label {
+        Some(since) => format!("SINCE YOU LAST LOOKED · since {since}"),
+        None => "SINCE YOU LAST LOOKED".to_owned(),
+    };
+
+    v_flex()
+        .id("home-since-last-looked")
+        .aria_label(heading)
+        .w_full()
+        .p_3()
+        .gap_2()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .child(
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.muted_foreground)
+                                .child(header_title),
+                        )
+                        .child(
+                            div()
+                                .id("home-since-counts")
+                                .aria_label(counts.clone())
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(counts)
+                                .test_support(),
+                        ),
+                )
+                .child(
+                    Button::new("home-since-acknowledge-all")
+                        .xsmall()
+                        .ghost()
+                        .label("Acknowledge all")
+                        .accessibility_label("Acknowledge all incidents since you last looked")
+                        .tooltip("Acknowledge every incident since you last looked.")
+                        .on_click(registry::on_click(AcknowledgeAlerts {
+                            tags: summary.tags(),
+                        })),
+                ),
+        )
+        .children(
+            summary
+                .clusters
+                .iter()
+                .map(|cluster| render_cluster(cluster, theme)),
+        )
+        .test_support()
+}
+
+fn render_cluster(cluster: &ClusterIncidents, theme: &Theme) -> impl IntoElement {
+    let counts = format_counts(cluster.new_count, cluster.resolved_count);
+    let extra = cluster
+        .incidents
+        .len()
+        .saturating_sub(MAX_PER_CLUSTER_SHOWN);
+    v_flex()
+        .gap_1()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(cluster.cluster.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(counts),
+                ),
+        )
+        .children(
+            cluster
+                .incidents
+                .iter()
+                .take(MAX_PER_CLUSTER_SHOWN)
+                .map(|incident| render_incident(incident, theme)),
+        )
+        .when(extra > 0, |el| {
+            el.child(
+                div()
+                    .pl_3()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("+{extra} more in Alerts")),
+            )
+        })
+}
+
+fn render_incident(incident: &StripIncident, theme: &Theme) -> impl IntoElement {
+    let dot_color = match incident.kind {
+        IncidentKind::Critical => theme.danger,
+        IncidentKind::Warning => theme.warning,
+        IncidentKind::Resolved => theme.success,
+    };
+    let tag = &incident.tag;
+    let tip = incident.text.clone();
+    let label = format!("{} ({})", incident.text, incident.when);
+
+    h_flex()
+        .id(SharedString::from(format!("home-since-row-{tag}")))
+        .aria_label(label)
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .pl_2()
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w(px(180.))
+                .items_center()
+                .gap_2()
+                .child(super::theme::status_dot(dot_color, true))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("home-since-text-{tag}")))
+                        .aria_label(incident.text.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(incident.text.clone())
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .test_support(),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(incident.when.clone()),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .child(
+                    Button::new(SharedString::from(format!("home-since-open-{tag}")))
+                        .xsmall()
+                        .outline()
+                        .label("Open")
+                        .accessibility_label(format!("Open alert: {}", incident.text))
+                        .tooltip("Open the cluster and object for this incident.")
+                        .on_click(registry::on_click(OpenAlert { tag: tag.clone() })),
+                )
+                .when_some(incident.recording, |el, rec_id| {
+                    el.child(
+                        Button::new(SharedString::from(format!("home-since-recording-{tag}")))
+                            .xsmall()
+                            .outline()
+                            .label("Recording")
+                            .accessibility_label(format!("Open recording for: {}", incident.text))
+                            .tooltip("Open the recording captured for this incident.")
+                            .on_click(registry::on_click(OpenRecording { id: rec_id.0 })),
+                    )
+                })
+                .child(
+                    Button::new(SharedString::from(format!("home-since-ack-{tag}")))
+                        .xsmall()
+                        .ghost()
+                        .label("Acknowledge")
+                        .accessibility_label(format!("Acknowledge alert: {}", incident.text))
+                        .tooltip("Acknowledge this incident in the alert inbox.")
+                        .on_click(registry::on_click(AcknowledgeAlert { tag: tag.clone() })),
+                ),
+        )
+        .test_support()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use flint_core::alerts::{
+        Alert, AlertEvent, AlertKey, AlertSubject, AlertSummary, FleetSummary,
+    };
+    use flint_core::handle::{ClusterSummary, ConnectionState};
+    use flint_core::kubeconfig::ContextInfo;
+    use flint_core::problems::{ProblemKind, ProblemOwner, ProblemSeverity};
+    use flint_core::recordings::{RecordingId, RecordingSummary, RecordingTarget};
+    use jiff::Timestamp;
+
+    use super::{IncidentKind, build, matching_recording};
+    use crate::notifications::Notification;
+    use crate::ui::alert_center::{AlertOrigin, Delivery, RecentAlert};
+
+    fn origin(cluster: &str) -> AlertOrigin {
+        AlertOrigin::of(&ClusterSummary {
+            info: ContextInfo {
+                name: cluster.into(),
+                cluster: Some(cluster.into()),
+                user: None,
+                namespace: None,
+                server: Some(format!("https://{cluster}.example")),
+                proxy_url: None,
+                source: PathBuf::from("kubeconfig"),
+            },
+            state: ConnectionState::Disconnected,
+            generation: 1,
+            definition: 1,
+            endpoint: 1,
+            fingerprint: Some(1),
+            write_epoch: 0,
+            confirmed: true,
+            provisional: false,
+            paused: false,
+        })
+    }
+
+    fn recent(
+        tag: &str,
+        cluster: &str,
+        event: AlertEvent,
+        at: &str,
+        earlier_run: bool,
+        acknowledged: bool,
+    ) -> RecentAlert {
+        RecentAlert::for_test(
+            Notification {
+                title: format!("{cluster}: alert"),
+                body: format!("body-{tag}"),
+                cluster: Arc::from(cluster),
+                tag: tag.to_owned(),
+            },
+            event,
+            origin(cluster),
+            Delivery::Off,
+            at.parse().unwrap(),
+            earlier_run,
+            acknowledged,
+        )
+    }
+
+    fn workload_alert(
+        cluster: &str,
+        ns: &str,
+        kind: &str,
+        name: &str,
+        resolved: bool,
+    ) -> AlertEvent {
+        let alert = Alert {
+            cluster: Arc::from(cluster),
+            affected: 1,
+            summary: "Container keeps crashing and restarting",
+            key: AlertKey {
+                kind: ProblemKind::CrashLoop,
+                subject: AlertSubject::Workload {
+                    namespace: ns.to_owned(),
+                    owner: ProblemOwner {
+                        group: "apps".to_owned(),
+                        kind: kind.to_owned(),
+                        name: name.to_owned(),
+                    },
+                },
+            },
+        };
+        if resolved {
+            AlertEvent::Resolved(alert)
+        } else {
+            AlertEvent::Raised(alert)
+        }
+    }
+
+    fn recording(
+        id: i64,
+        context: &str,
+        namespace: &str,
+        target: RecordingTarget,
+        started: &str,
+        ended: Option<&str>,
+    ) -> RecordingSummary {
+        RecordingSummary {
+            id: RecordingId(id),
+            cluster: 1,
+            context: context.to_owned(),
+            namespace: namespace.to_owned(),
+            target,
+            started_ms: started.parse::<Timestamp>().unwrap().as_millisecond(),
+            ended_ms: ended.map(|s| s.parse::<Timestamp>().unwrap().as_millisecond()),
+            starred: false,
+            paused: false,
+            bytes: 1024,
+            server: None,
+            object: None,
+            abandoned: false,
+        }
+    }
+
+    #[test]
+    fn hidden_when_empty_or_all_acknowledged_or_before_since() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let since: Timestamp = "2026-12-18T15:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+
+        assert!(build([], Some(since), &[], str::to_owned, now, &zone).is_none());
+
+        let old = recent(
+            "t1",
+            "prod",
+            workload_alert("prod", "app", "Deployment", "api", false),
+            "2026-12-18T14:00:00Z",
+            true,
+            false,
+        );
+        let acked = recent(
+            "t2",
+            "prod",
+            workload_alert("prod", "app", "Deployment", "api", false),
+            "2026-12-18T15:30:00Z",
+            false,
+            true,
+        );
+        let mut snoozed = recent(
+            "t3",
+            "prod",
+            workload_alert("prod", "app", "Deployment", "api", false),
+            "2026-12-18T15:40:00Z",
+            false,
+            false,
+        );
+        snoozed.snoozed_until = Some("2026-12-18T17:00:00Z".parse().unwrap());
+
+        assert!(
+            build(
+                [&old, &acked, &snoozed],
+                Some(since),
+                &[],
+                str::to_owned,
+                now,
+                &zone
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn groups_new_and_resolved_including_earlier_run_and_links_recordings() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let since: Timestamp = "2026-12-18T14:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+
+        let resolved_staging = recent(
+            "t-res",
+            "staging",
+            workload_alert("staging", "web", "Deployment", "frontend", true),
+            "2026-12-18T15:10:00Z",
+            false,
+            false,
+        );
+        let earlier_prod = recent(
+            "t-old-run",
+            "prod",
+            workload_alert("prod", "payments", "Deployment", "checkout", false),
+            "2026-12-18T14:30:00Z",
+            true,
+            false,
+        );
+        let fleet = recent(
+            "t-fleet",
+            "prod",
+            AlertEvent::FleetSummary(FleetSummary {
+                first: Arc::from("prod"),
+                clusters: 2,
+                new: 3,
+                resolved: 0,
+                untracked: 0,
+                highest: Some(ProblemSeverity::Warning),
+            }),
+            "2026-12-18T15:20:00Z",
+            false,
+            false,
+        );
+
+        let rec = recording(
+            42,
+            "prod",
+            "payments",
+            RecordingTarget::Workload {
+                kind: "Deployment".into(),
+                name: "checkout".into(),
+            },
+            "2026-12-18T14:30:10Z",
+            Some("2026-12-18T15:00:00Z"),
+        );
+        let unrelated_rec = recording(
+            99,
+            "prod",
+            "payments",
+            RecordingTarget::Workload {
+                kind: "Deployment".into(),
+                name: "checkout".into(),
+            },
+            "2026-12-17T10:00:00Z",
+            Some("2026-12-17T10:30:00Z"),
+        );
+
+        assert_eq!(
+            matching_recording(&earlier_prod, &[rec.clone(), unrelated_rec.clone()]),
+            Some(RecordingId(42))
+        );
+        assert_eq!(matching_recording(&earlier_prod, &[unrelated_rec]), None);
+
+        let summary = build(
+            [&fleet, &resolved_staging, &earlier_prod],
+            Some(since),
+            &[rec],
+            str::to_owned,
+            now,
+            &zone,
+        )
+        .expect("summary shown");
+
+        assert_eq!(summary.total_new, 4);
+        assert_eq!(summary.total_resolved, 1);
+        assert_eq!(summary.clusters.len(), 3);
+        // Critical ("prod") first, then Warning ("Several clusters"), then Resolved ("staging").
+        assert_eq!(summary.clusters[0].cluster, "prod");
+        assert_eq!(summary.clusters[0].new_count, 1);
+        assert_eq!(summary.clusters[0].resolved_count, 0);
+        assert!(summary.clusters[0].incidents[0].earlier_run);
+        assert_eq!(
+            summary.clusters[0].incidents[0].kind,
+            IncidentKind::Critical
+        );
+        assert_eq!(
+            summary.clusters[0].incidents[0].recording,
+            Some(RecordingId(42))
+        );
+
+        assert_eq!(summary.clusters[1].cluster, "Several clusters");
+        assert_eq!(summary.clusters[1].new_count, 3);
+        assert_eq!(summary.clusters[1].resolved_count, 0);
+        assert_eq!(summary.clusters[1].incidents[0].kind, IncidentKind::Warning);
+
+        assert_eq!(summary.clusters[2].cluster, "staging");
+        assert_eq!(summary.clusters[2].new_count, 0);
+        assert_eq!(summary.clusters[2].resolved_count, 1);
+        assert_eq!(
+            summary.clusters[2].incidents[0].kind,
+            IncidentKind::Resolved
+        );
+        assert_eq!(summary.clusters[2].incidents[0].recording, None);
+    }
+
+    #[test]
+    fn tags_cover_all_strip_incidents_and_exclude_older_and_snoozed() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let since: Timestamp = "2026-12-18T15:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+
+        // Six in-window alerts on one cluster (> MAX_PER_CLUSTER_SHOWN) so we also verify
+        // tags() includes incidents beyond the per-cluster display cap.
+        let in_window: Vec<RecentAlert> = (0..=super::MAX_PER_CLUSTER_SHOWN)
+            .map(|i| {
+                recent(
+                    &format!("in-{i}"),
+                    "prod",
+                    workload_alert("prod", "app", "Deployment", &format!("svc-{i}"), false),
+                    "2026-12-18T15:30:00Z",
+                    false,
+                    false,
+                )
+            })
+            .collect();
+        let older = recent(
+            "older",
+            "prod",
+            workload_alert("prod", "app", "Deployment", "legacy", false),
+            "2026-12-18T14:00:00Z",
+            true,
+            false,
+        );
+        let mut snoozed = recent(
+            "snoozed",
+            "prod",
+            workload_alert("prod", "app", "Deployment", "muted", false),
+            "2026-12-18T15:40:00Z",
+            false,
+            false,
+        );
+        snoozed.snoozed_until = Some("2026-12-18T17:00:00Z".parse().unwrap());
+
+        let all: Vec<&RecentAlert> = in_window.iter().chain([&older, &snoozed]).collect();
+        let summary =
+            build(all, Some(since), &[], str::to_owned, now, &zone).expect("summary shown");
+        let tags = summary.tags();
+
+        assert_eq!(tags.len(), super::MAX_PER_CLUSTER_SHOWN + 1);
+        for i in 0..=super::MAX_PER_CLUSTER_SHOWN {
+            assert!(tags.contains(&format!("in-{i}")));
+        }
+        assert!(!tags.contains(&"older".to_owned()));
+        assert!(!tags.contains(&"snoozed".to_owned()));
+    }
+
+    #[test]
+    fn aggregated_summary_counts_new_untracked_and_resolved() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+
+        let summary_alert = recent(
+            "t-sum",
+            "prod",
+            AlertEvent::Summary(AlertSummary {
+                cluster: Arc::from("prod"),
+                new: 12,
+                resolved: 5,
+                untracked: 0,
+                highest: Some(ProblemSeverity::Critical),
+            }),
+            "2026-12-18T15:30:00Z",
+            false,
+            false,
+        );
+
+        let summary =
+            build([&summary_alert], None, &[], str::to_owned, now, &zone).expect("summary shown");
+        assert_eq!(summary.total_new, 12);
+        assert_eq!(summary.total_resolved, 5);
+        assert_eq!(
+            summary.heading(),
+            "Since you last looked: 12 new, 5 resolved"
+        );
+        assert_eq!(summary.clusters.len(), 1);
+        assert_eq!(summary.clusters[0].new_count, 12);
+        assert_eq!(summary.clusters[0].resolved_count, 5);
+        assert_eq!(
+            summary.clusters[0].incidents[0].kind,
+            IncidentKind::Critical
+        );
+
+        // Untracked problems in a FleetSummary also count toward new.
+        let fleet_alert = recent(
+            "t-fleet",
+            "prod",
+            AlertEvent::FleetSummary(FleetSummary {
+                first: Arc::from("prod"),
+                clusters: 2,
+                new: 2,
+                resolved: 3,
+                untracked: 4,
+                highest: Some(ProblemSeverity::Warning),
+            }),
+            "2026-12-18T15:35:00Z",
+            false,
+            false,
+        );
+        let fleet_summary = build([&fleet_alert], None, &[], str::to_owned, now, &zone)
+            .expect("fleet summary shown");
+        assert_eq!(fleet_summary.total_new, 6);
+        assert_eq!(fleet_summary.total_resolved, 3);
+        assert_eq!(fleet_summary.clusters[0].new_count, 6);
+        assert_eq!(fleet_summary.clusters[0].resolved_count, 3);
+        assert_eq!(
+            fleet_summary.clusters[0].incidents[0].kind,
+            IncidentKind::Warning
+        );
+    }
+
+    #[test]
+    fn abandoned_open_recording_does_not_match_but_live_open_recording_does() {
+        let alert = recent(
+            "t-now",
+            "prod",
+            workload_alert("prod", "payments", "Deployment", "checkout", false),
+            "2026-12-18T15:00:00Z",
+            false,
+            false,
+        );
+        let target = RecordingTarget::Workload {
+            kind: "Deployment".into(),
+            name: "checkout".into(),
+        };
+
+        let mut abandoned_open = recording(
+            10,
+            "prod",
+            "payments",
+            target.clone(),
+            "2026-12-10T10:00:00Z",
+            None,
+        );
+        abandoned_open.abandoned = true;
+
+        let live_open = recording(20, "prod", "payments", target, "2026-12-18T14:55:00Z", None);
+
+        assert_eq!(matching_recording(&alert, &[abandoned_open.clone()]), None);
+        assert_eq!(
+            matching_recording(&alert, &[abandoned_open, live_open]),
+            Some(RecordingId(20))
+        );
+    }
+}

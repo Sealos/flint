@@ -39,8 +39,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 pub use super::alert_center::{
-    AcknowledgeAlert, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert, SendTestNotification,
-    SetClusterAlerts, ShowAlerts, SnoozeAlert, ToggleDesktopNotifications, UnsnoozeAlert,
+    AcknowledgeAlert, AcknowledgeAlerts, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert,
+    SendTestNotification, SetClusterAlerts, ShowAlerts, SnoozeAlert, ToggleDesktopNotifications,
+    UnsnoozeAlert,
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
@@ -2631,6 +2632,7 @@ const SIDEBAR_PIN: &[Arg] = &[
 ];
 const FOLLOW_ID: &[Arg] = &[arg("id", "the followed rollout's line", ArgKind::Number)];
 const ALERT: &[Arg] = &[arg("tag", "the alert's tag", ArgKind::Text)];
+const ALERTS: &[Arg] = &[arg("tags", "the alerts' tags", ArgKind::List)];
 const SNOOZE_ALERT: &[Arg] = &[
     arg("tag", "the alert's tag", ArgKind::Text),
     Arg {
@@ -3242,6 +3244,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Acknowledge Alert…",
             "Mark one alert as acknowledged.",
             ALERT,
+        )
+        .of(C::Flint, S::App)
+        .hidden(),
+        Spec::with_args::<AcknowledgeAlerts>(
+            "Acknowledge Alerts…",
+            "Mark specific alerts as acknowledged.",
+            ALERTS,
         )
         .of(C::Flint, S::App)
         .hidden(),

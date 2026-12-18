@@ -459,6 +459,9 @@ impl Workspace {
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.show_appearance(window, cx);
         });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.on_window_activation(window, cx);
+        });
         let observe = cx.observe_in(&model, window, |this, _, window, cx| {
             this.show_appearance(window, cx);
             this.sync(window, cx);
@@ -484,7 +487,9 @@ impl Workspace {
         });
         // Quitting right after a pane change still saves state.toml.
         let on_quit = cx.on_app_quit(|this: &mut Self, cx| {
-            let save = this.ui_state.set_panes(this.panes);
+            let panes_save = this.ui_state.set_panes(this.panes);
+            let looked_save = this.finish_last_looked_for_save(cx);
+            let save = looked_save.or(panes_save);
             let pending = this.saving.take();
             let flush = super::quit_flush::QuitFlush::join(cx);
             async move {
@@ -500,8 +505,10 @@ impl Workspace {
         });
         // Closing the last window drops the workspace (and with it the 400 ms pane save and the
         // quit hook above) before the app quits, so the window's release saves what is pending.
-        let on_release = cx.on_release(|this: &mut Self, _| {
-            let changed = this.ui_state.set_panes(this.panes);
+        let on_release = cx.on_release(|this: &mut Self, cx| {
+            let panes_save = this.ui_state.set_panes(this.panes);
+            let looked_save = this.finish_last_looked_for_save(cx);
+            let changed = looked_save.or(panes_save);
             let pending = this.saving.take().is_some();
             if let Some(save) = changed.or_else(|| pending.then(|| this.ui_state.snapshot())) {
                 ui_state::save(save);
@@ -675,6 +682,7 @@ impl Workspace {
                 cx.observe_global::<resource_actions::RunningWrites>(|_, cx| cx.notify()),
                 observe,
                 appearance,
+                activation,
                 on_namespace_input,
                 on_cluster_filter,
                 on_quit,
@@ -685,6 +693,7 @@ impl Workspace {
             ],
         };
         this.show_appearance(window, cx);
+        this.init_home_last_looked(window);
         this.load_saved_sets(cx);
         this.watch_home_feeds(cx);
         this.follow_running_recordings(cx);
@@ -692,7 +701,9 @@ impl Workspace {
             let center = alerts.0.clone();
             this._subscriptions
                 .push(cx.observe_in(&center, window, |this, _, window, cx| {
+                    this.home.recordings_dirty = true;
                     this.show_alert_overview(false, window, cx);
+                    cx.notify();
                 }));
         }
         this

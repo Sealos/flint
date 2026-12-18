@@ -1683,3 +1683,185 @@ async fn home_keeps_filter_controls_visible_when_last_watch_removed_with_active_
     assert!(!shown(cx, &t, "home-filter-clear"));
     assert!(shown(cx, &t, "home-unwatched"));
 }
+
+// #1307: Home hides "Since you last looked" when there are no unacknowledged incidents since last
+// looked.
+#[gpui_kit::test]
+async fn home_since_last_looked_is_hidden_when_nothing_new(cx: &mut TestAppContext) {
+    use crate::notifications::FreedesktopSender;
+    use crate::ui::alert_center::install_full;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let model = t.model.clone();
+    cx.update(|cx| install_full(&model, Arc::new(FreedesktopSender), None, cx));
+    render(cx, &t);
+
+    assert!(!shown(cx, &t, "home-since-last-looked"));
+}
+
+// #1307: Incidents from an earlier run appear in Home's "Since you last looked" strip after a
+// restart (in both Cards and Compact layouts), link to their alert and recording, and clear via
+// the existing inbox acknowledge.
+#[gpui_kit::test]
+async fn home_since_last_looked_shows_earlier_run_incidents_and_clears_on_acknowledge(
+    cx: &mut TestAppContext,
+) {
+    use flint_core::alerts::{Alert, AlertEvent, AlertKey, AlertSubject};
+    use flint_core::incident_history::{Incident, IncidentDelivery, IncidentStore};
+    use flint_core::problems::{ProblemKind, ProblemOwner};
+    use flint_core::recordings::{RecordingId, RecordingSummary, RecordingTarget};
+    use jiff::Timestamp;
+
+    use crate::notifications::FreedesktopSender;
+    use crate::ui::alert_center::{Alerts, install_full};
+
+    let dir = tempfile::tempdir().unwrap();
+    let last_looked: Timestamp = "2026-12-18T14:00:00Z".parse().unwrap();
+    let before_looked: Timestamp = "2026-12-18T13:00:00Z".parse().unwrap();
+    let after_looked: Timestamp = "2026-12-18T14:30:00Z".parse().unwrap();
+
+    // Persist typed `last_looked_at` before opening the workspace, as an earlier run would.
+    let mut ui_state = crate::ui::ui_state::UiState::load(dir.path().to_owned());
+    let save = ui_state.set_last_looked_at(Some(last_looked)).unwrap();
+    crate::ui::ui_state::save(save);
+
+    let t = open_workspace(cx, dir.path()).await;
+    let server = t.workspace.read_with(cx, |ws, cx| {
+        ws.cluster_summary("kind-alpha", cx)
+            .unwrap()
+            .info
+            .server
+            .clone()
+            .unwrap()
+    });
+
+    // Save two earlier-run incidents: one before `last_looked_at` (filtered out) and one after
+    // (shown in the strip, even with notifications muted).
+    let make_incident = |id: &str, name: &str, at: Timestamp| Incident {
+        id: id.to_owned(),
+        revision: 1,
+        cluster: Arc::from("kind-alpha"),
+        server: server.clone(),
+        at,
+        title: "kind-alpha: Failing pods".to_owned(),
+        body: format!("Deployment default/{name}: CrashLoopBackOff"),
+        delivery: IncidentDelivery::Off,
+        acknowledged: false,
+        snoozed_until: None,
+        event: AlertEvent::Raised(Alert {
+            cluster: Arc::from("kind-alpha"),
+            affected: 1,
+            summary: "Container keeps crashing and restarting",
+            key: AlertKey {
+                kind: ProblemKind::CrashLoop,
+                subject: AlertSubject::Workload {
+                    namespace: "default".to_owned(),
+                    owner: ProblemOwner {
+                        group: "apps".to_owned(),
+                        kind: "Deployment".to_owned(),
+                        name: name.to_owned(),
+                    },
+                },
+            },
+        }),
+    };
+    let store = IncidentStore::new(dir.path());
+    store
+        .save(
+            1,
+            vec![
+                make_incident("old-inc", "legacy", before_looked),
+                make_incident("new-inc", "checkout", after_looked),
+            ],
+        )
+        .unwrap();
+
+    let model = t.model.clone();
+    let history = IncidentStore::new(dir.path());
+    cx.update(|cx| install_full(&model, Arc::new(FreedesktopSender), Some(history), cx));
+    cx.run_until_parked();
+
+    // Find the tag assigned to the resumed earlier-run incident after `last_looked_at`.
+    let (old_tag, new_tag) = cx.read_global::<Alerts, _>(|alerts, cx| {
+        let recent = alerts.0.read(cx).view_state().recent;
+        assert_eq!(recent.len(), 2);
+        assert!(recent.iter().all(|r| r.earlier_run));
+        let old = recent
+            .iter()
+            .find(|r| r.body.contains("legacy"))
+            .unwrap()
+            .tag
+            .clone();
+        let new = recent
+            .iter()
+            .find(|r| r.body.contains("checkout"))
+            .unwrap()
+            .tag
+            .clone();
+        (old, new)
+    });
+
+    // Attach a matching recording for `checkout` around `after_looked`.
+    t.workspace.update(cx, |ws, cx| {
+        ws.set_home_recordings_for_test(
+            vec![RecordingSummary {
+                id: RecordingId(42),
+                cluster: 1,
+                context: "kind-alpha".to_owned(),
+                namespace: "default".to_owned(),
+                target: RecordingTarget::Workload {
+                    kind: "Deployment".to_owned(),
+                    name: "checkout".to_owned(),
+                },
+                started_ms: after_looked.as_millisecond() + 5_000,
+                ended_ms: None,
+                starred: false,
+                paused: false,
+                bytes: 2048,
+                server: None,
+                object: None,
+                abandoned: false,
+            }],
+            cx,
+        );
+    });
+
+    // Verify the strip renders in both Cards and Compact layouts.
+    let find_dyn = |cx: &mut TestAppContext, id: String| -> bool {
+        cx.update_window(t.window, |_, window, _| {
+            window.try_find(gpui_kit::SharedString::from(id)).is_some()
+        })
+        .unwrap()
+    };
+
+    for toggle in [false, true] {
+        if toggle {
+            dispatch(cx, &t, "workspace::ToggleHomeLayout", json!(null));
+        }
+        render(cx, &t);
+        assert!(shown(cx, &t, "home-since-last-looked"));
+        assert!(find_dyn(cx, format!("home-since-row-{new_tag}")));
+        assert!(find_dyn(cx, format!("home-since-open-{new_tag}")));
+        assert!(find_dyn(cx, format!("home-since-recording-{new_tag}")));
+        assert!(find_dyn(cx, format!("home-since-ack-{new_tag}")));
+        assert!(!find_dyn(cx, format!("home-since-row-{old_tag}")));
+    }
+
+    // Acknowledging via the existing inbox acknowledge clears the strip.
+    dispatch(
+        cx,
+        &t,
+        "workspace::AcknowledgeAlert",
+        json!({ "tag": new_tag }),
+    );
+    t.workspace.update(cx, |_, cx| cx.notify());
+    render(cx, &t);
+
+    assert!(!shown(cx, &t, "home-since-last-looked"));
+    cx.read_global::<Alerts, _>(|alerts, cx| {
+        let recent = alerts.0.read(cx).view_state().recent;
+        let acked = recent.iter().find(|r| r.tag == new_tag).unwrap();
+        assert!(acked.acknowledged);
+    });
+}

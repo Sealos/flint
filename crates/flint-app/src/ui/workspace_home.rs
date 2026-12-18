@@ -34,6 +34,7 @@ use super::super::home_sets;
 use super::super::home_table::{self, HomeFilter, SortColumn, TableSort};
 use super::super::keep_watching;
 use super::super::registry::{self, OpenHome, SelectCluster};
+use super::super::since_last_looked::{self, SinceLastLooked};
 use super::Workspace;
 
 /// How often Home redraws while a card counts down to its connection's next try.
@@ -110,6 +111,16 @@ pub(in crate::ui) struct HomePage {
     blocks: RevealBlocks,
     /// The problem row that held focus when the home screen was last drawn.
     held_row: Option<FocusHandle>,
+    /// Cutoff for Home's "Since you last looked" strip (#1307), initialized from `state.toml`.
+    pub(in crate::ui) since_last_looked: Option<Timestamp>,
+    /// Whether this window was active on the last activation check.
+    pub(in crate::ui) window_active: bool,
+    /// Recordings cached for linking incidents in the strip to their recordings.
+    recordings: Vec<flint_core::recordings::RecordingSummary>,
+    /// Reload recordings from the local store on the next Home draw.
+    pub(in crate::ui) recordings_dirty: bool,
+    loading_recordings: bool,
+    _recordings: Option<Task<()>>,
     /// The cards were given by a test, and are not read again.
     #[cfg(test)]
     frozen: bool,
@@ -222,8 +233,99 @@ impl Workspace {
         // Out of a list or detail now hidden, onto the home screen, so keys reach the workspace
         // and Up and Down move between the cards' links.
         window.focus(&self.home_focus, cx);
+        self.home.recordings_dirty = true;
         self.refresh_home(cx);
         cx.notify();
+    }
+
+    /// Initializes the "Since you last looked" cutoff from `state.toml` and current window focus.
+    pub(super) fn init_home_last_looked(&mut self, window: &Window) {
+        self.home.since_last_looked = self.ui_state.last_looked_at();
+        self.home.window_active = window.is_window_active();
+        self.home.recordings_dirty = true;
+    }
+
+    /// Tracks window focus/blur: when the window loses focus and nothing new is waiting in the
+    /// strip, advances and persists `last_looked_at`.
+    pub(super) fn on_window_activation(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let active = window.is_window_active();
+        let was_active = std::mem::replace(&mut self.home.window_active, active);
+        if was_active && !active {
+            self.record_last_looked(cx);
+        }
+    }
+
+    fn record_last_looked(&mut self, cx: &mut Context<Self>) {
+        if self.has_unacknowledged_since(cx) {
+            return;
+        }
+        let now = Timestamp::now();
+        self.home.since_last_looked = Some(now);
+        let save = self.ui_state.set_last_looked_at(Some(now));
+        self.persist(save, cx);
+    }
+
+    /// Updates `last_looked_at` in `ui_state` on quit/close when the window was active and no
+    /// unacknowledged incidents are waiting in the strip.
+    pub(super) fn finish_last_looked_for_save(
+        &mut self,
+        cx: &App,
+    ) -> Option<(std::path::PathBuf, flint_core::settings::State)> {
+        if !self.home.window_active || self.has_unacknowledged_since(cx) {
+            return None;
+        }
+        let now = Timestamp::now();
+        self.home.since_last_looked = Some(now);
+        self.ui_state.set_last_looked_at(Some(now))
+    }
+
+    fn has_unacknowledged_since(&self, cx: &App) -> bool {
+        let Some(alerts) = cx.try_global::<super::super::alert_center::Alerts>() else {
+            return false;
+        };
+        let cutoff = self.home.since_last_looked;
+        alerts.0.read(cx).recent_alerts().any(|alert| {
+            !alert.acknowledged
+                && alert.snoozed_until.is_none()
+                && cutoff.is_none_or(|since| alert.at >= since)
+        })
+    }
+
+    fn since_last_looked(&self, cx: &App) -> Option<SinceLastLooked> {
+        let alerts = cx.try_global::<super::super::alert_center::Alerts>()?;
+        let center = alerts.0.read(cx);
+        let names = self.model.read(cx).names();
+        since_last_looked::build(
+            center.recent_alerts(),
+            self.home.since_last_looked,
+            &self.home.recordings,
+            |context| names.exact(context),
+            Timestamp::now(),
+            &jiff::tz::TimeZone::system(),
+        )
+    }
+
+    fn refresh_home_recordings(&mut self, cx: &mut Context<Self>) {
+        if self.home.loading_recordings || !self.home.recordings_dirty {
+            return;
+        }
+        self.home.recordings_dirty = false;
+        if !self.has_unacknowledged_since(cx) {
+            return;
+        }
+        self.home.loading_recordings = true;
+        let core = self.model.read(cx).core().clone();
+        let read = cx.background_spawn(async move { core.list_recordings().await });
+        self.home._recordings = Some(cx.spawn(async move |this, cx| {
+            let listed = read.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.home.loading_recordings = false;
+                if let Ok(recordings) = listed {
+                    ws.home.recordings = recordings;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Puts the cards worst first, or back in the sidebar's order.
@@ -346,6 +448,9 @@ impl Workspace {
             && (!self.home.current || self.home.built_for != self.home_plan(cx).watched)
         {
             self.refresh_home(cx);
+        }
+        if self.home_shown(cx) && self.home.recordings_dirty && !self.home.loading_recordings {
+            self.refresh_home_recordings(cx);
         }
     }
 
@@ -724,6 +829,7 @@ impl Workspace {
                 })
             })
             .collect();
+        let since_last_looked = self.since_last_looked(cx);
         HomeView {
             worst_first: !self.home.sidebar_order,
             layout,
@@ -738,6 +844,7 @@ impl Workspace {
             set_names,
             fleet,
             problems,
+            since_last_looked,
             error: self.home.sign_in_error.clone(),
             unwatched,
         }
@@ -765,6 +872,17 @@ impl Workspace {
         .expandable(self.home.problems_expanded)
         .with_focus(&self.home.problems, cx);
         self.home.cards = cards;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn set_home_recordings_for_test(
+        &mut self,
+        recordings: Vec<flint_core::recordings::RecordingSummary>,
+        cx: &mut Context<Self>,
+    ) {
+        self.home.recordings = recordings;
+        self.home.recordings_dirty = false;
         cx.notify();
     }
 
