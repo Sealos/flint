@@ -122,7 +122,8 @@ pub(in crate::ui) enum CardTarget {
 /// The action a click on the card of the named cluster performs, if the caller offers one. A link
 /// is drawn only where the card may open something and an action is named; the click goes
 /// through the action registry from the card's focus.
-pub(in crate::ui) type CardActions = Rc<dyn Fn(&str, CardTarget) -> Option<Box<dyn Action>>>;
+pub(in crate::ui) type CardActions =
+    Rc<dyn Fn(&ClusterCard, CardTarget) -> Option<Box<dyn Action>>>;
 
 /// The kind and label a problem list opens, as the navigation names them.
 pub(in crate::ui) fn kind_entry(plural: &str) -> Option<(KindId, &'static str)> {
@@ -433,6 +434,13 @@ fn short_kinds(lists: &ProblemLists) -> Vec<&'static str> {
 
 /// One cluster's card and its current problems.
 pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
+    card_with_lists(member, now).0
+}
+
+pub(in crate::ui) fn card_with_lists(
+    member: ClusterRead,
+    now: Timestamp,
+) -> (ClusterCard, ProblemLists) {
     let telemetry = member
         .telemetry
         .as_ref()
@@ -489,7 +497,7 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
     // complete, and its problems cover nothing across clusters until its own feed reads (#1261).
     let current = usable.filter(|telemetry| !telemetry.carried);
     let badge = current.and_then(|telemetry| telemetry.snapshot.problem_badge());
-    ClusterCard {
+    let card = ClusterCard {
         complete: current.is_some_and(|telemetry| {
             telemetry.snapshot.unchecked.is_empty() && telemetry.snapshot.unverified.is_empty()
         }),
@@ -518,7 +526,8 @@ pub(in crate::ui) fn card(member: ClusterRead, now: Timestamp) -> ClusterCard {
         cpu,
         memory,
         metrics_notice,
-    }
+    };
+    (card, lists)
 }
 
 pub(in crate::ui) fn level_color(level: ThresholdLevel, theme: &Theme) -> Hsla {
@@ -670,6 +679,31 @@ pub(super) fn home_note_tooltip(note: String) -> Tooltip {
     cap_width(Tooltip::new(note))
 }
 
+/// The whole header opens the cluster, including while its counts are unavailable.
+pub(in crate::ui) fn home_header(
+    cluster: &str,
+    shown: &str,
+    title: impl IntoElement,
+    focus: &FocusHandle,
+    action: Box<dyn Action>,
+) -> AnyElement {
+    Button::new(SharedString::from(format!("home-open-{cluster}")))
+        .accessibility_label(format!("Open {shown}"))
+        .link()
+        .w_full()
+        .h_8()
+        .child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .gap_2()
+                .child(title)
+                .child(div().flex_none().text_xs().child("Open")),
+        )
+        .on_click(registry::on_click_dyn_in(focus.clone(), action))
+        .into_any_element()
+}
+
 /// Draws `card`. A click on its name or a count performs what `actions` names, from `focus`.
 pub(in crate::ui) fn render_card(
     card: &ClusterCard,
@@ -681,6 +715,7 @@ pub(in crate::ui) fn render_card(
 ) -> Stateful<Div> {
     let cluster = &card.cluster;
     let opens = card.state.counts();
+    let home = matches!(layout, CardLayout::Home);
     let title = h_flex()
         .gap_1()
         .min_w_0()
@@ -688,11 +723,12 @@ pub(in crate::ui) fn render_card(
         .text_sm()
         .child(div().min_w_0().truncate().child(card.shown.clone()))
         .when_some(card.tag, |el, tag| el.child(tag_dot(cluster, tag, theme)));
-    let open_member = opens
-        .then(|| actions(cluster, CardTarget::Cluster))
+    let open_member = (home || opens)
+        .then(|| actions(card, CardTarget::Cluster))
         .flatten();
     let header = match open_member {
         // A button, so Tab reaches it and Enter or Space opens the member.
+        Some(action) if home => home_header(cluster, &card.shown, title, focus, action),
         Some(action) => Button::new(SharedString::from(format!("set-card-open-{cluster}")))
             .accessibility_label(card.shown.clone())
             .ghost()
@@ -716,13 +752,18 @@ pub(in crate::ui) fn render_card(
             let name = category_name(tile.category);
             let links_kinds =
                 tile.category == ProblemCategory::ShortWorkloads && card.short_kinds.len() > 1;
-            let target = (tile.opens_list()
-                && !links_kinds
+            let opens_count = if home {
+                tile.count.is_some_and(|count| count > 0)
+            } else {
+                tile.opens_list()
+            };
+            let target = (opens_count
+                && (home || !links_kinds)
                 && (tile.category != ProblemCategory::ShortWorkloads
                     || !card.short_kinds.is_empty()))
             .then(|| CardTarget::Problem {
                 category: name,
-                kind: (tile.category == ProblemCategory::ShortWorkloads)
+                kind: (!links_kinds && tile.category == ProblemCategory::ShortWorkloads)
                     .then(|| card.short_kinds.first().map(|kind| (*kind).to_owned()))
                     .flatten(),
             });
@@ -732,17 +773,17 @@ pub(in crate::ui) fn render_card(
                     tile.label.to_owned(),
                     (tile.value(), card.problem_color(tile, theme)),
                     Some(tile),
-                    target.and_then(|target| actions(cluster, target)),
+                    target.and_then(|target| actions(card, target)),
                     focus,
                     theme,
                 )
                 .into_any_element(),
             ];
-            if links_kinds {
+            if links_kinds && opens_count {
                 rows.extend(card.short_kinds.iter().filter_map(|kind| {
                     let label = kind_entry(kind).map_or(*kind, |(_, label)| label);
                     let action = actions(
-                        cluster,
+                        card,
                         CardTarget::Problem {
                             category: name,
                             kind: Some((*kind).to_owned()),
@@ -770,17 +811,6 @@ pub(in crate::ui) fn render_card(
         .enumerate()
         .map(|(at, row)| part(format!("set-card-row-{cluster}-{at}"), row))
         .collect();
-    let home = matches!(layout, CardLayout::Home);
-    // On Home a plain name occupies the same space as the compact button on live cards.
-    let header = if home {
-        v_flex()
-            .h_8()
-            .justify_center()
-            .child(header)
-            .into_any_element()
-    } else {
-        header
-    };
     let note = card.note().map(|note| {
         div()
             .id(SharedString::from(format!("set-card-note-{cluster}")))

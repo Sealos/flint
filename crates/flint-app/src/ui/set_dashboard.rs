@@ -415,7 +415,8 @@ impl Render for SetDashboardView {
         let members = self.model.cards.len();
         let drawn = self.drawn_feeds;
         let focus = &self.focus;
-        let open: CardActions = Rc::new(move |cluster, target| {
+        let open: CardActions = Rc::new(move |card, target| {
+            let cluster = &card.cluster;
             Some(match target {
                 CardTarget::Cluster => Box::new(OpenSetMember {
                     cluster: cluster.to_owned(),

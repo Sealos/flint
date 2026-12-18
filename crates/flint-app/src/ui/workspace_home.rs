@@ -685,13 +685,19 @@ impl Workspace {
         if !self.home_shown(cx) {
             return None;
         }
-        // A card's name selects its cluster, as a click on it in the sidebar does. Its counts
-        // open nothing: their lists belong to the cluster's own overview.
-        let actions: CardActions = Rc::new(|cluster, target| match target {
+        let actions: CardActions = Rc::new(|card, target| match target {
             CardTarget::Cluster => Some(Box::new(SelectCluster {
-                cluster: cluster.to_owned(),
+                cluster: card.cluster.clone(),
             })),
-            CardTarget::Problem { .. } => None,
+            CardTarget::Problem { category, kind } => {
+                Some(Box::new(registry::OpenHomeProblemList {
+                    cluster: card.cluster.clone(),
+                    category: category.to_owned(),
+                    kind,
+                    feed: card.feed.clone(),
+                    server: Some(card.server.clone()),
+                }))
+            }
         });
         let workspace = cx.entity().downgrade();
         let on_sign_in: OnSignIn = Rc::new(move |target, cx| {
