@@ -1477,7 +1477,11 @@ fn crashing_card(pods: &[&str]) -> SetCard {
 
 fn show_pods(cx: &mut TestAppContext, view: &Entity<SetDashboardView>, pods: &[&str]) {
     view.update(cx, |view, cx| {
-        view.set_model(assemble(vec![crashing_card(pods)]), cx)
+        let mut card = crashing_card(pods);
+        // The feed running now: a card of any other is taken down at the next refresh.
+        let feeds = view.test_feeds.as_ref().expect("fed by `open_set`");
+        card.feed = feeds.feeds.get("kind-beta").cloned();
+        view.set_model(assemble(vec![card]), cx)
     });
     cx.run_until_parked();
 }

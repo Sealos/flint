@@ -544,7 +544,7 @@ async fn quitting_with_no_forward_running_asks_nothing(cx: &mut TestAppContext) 
         .unwrap();
     cx.run_until_parked();
     assert!(fake.is_stopped());
-    t.press_key_of(cx, "flint::Quit");
+    t.quit_by_key(cx);
     assert_eq!(quits(cx), 1);
     assert!(!t.has_dialog(cx));
 }

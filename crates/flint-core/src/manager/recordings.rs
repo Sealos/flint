@@ -1274,6 +1274,7 @@ pub(super) fn feed_plans(
         tail_lines: None,
         since: Some(LogSince::Time(reading.since)),
         previous: false,
+        buffer_share: 1,
     };
     // The instance that crashed or was killed has usually restarted by now: what led up to it
     // is only on the previous instance's log. Read once, never followed.

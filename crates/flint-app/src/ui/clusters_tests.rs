@@ -41,6 +41,13 @@ impl ClustersModel {
         self.apply(event, cx);
     }
 
+    /// Applies no more of the core's own events: from here on the test alone says what state
+    /// each cluster is in. The core runs on its own threads, so an attempt it started could
+    /// otherwise replace a fed state at a time that depends on the machine's speed.
+    pub(in crate::ui) fn stop_core_events(&mut self) {
+        self._events = gpui_kit::Task::ready(());
+    }
+
     /// A stand-in for the core's store (`manager/presence.rs`) for tests that feed the model
     /// states the core never had: what the core would say of `cluster` from them. The core's
     /// own tests cover the core's rules; this only lets the views be tested from fed states.

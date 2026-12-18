@@ -718,6 +718,34 @@ fn expanding_a_problem_keeps_actions_on_each_member(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+// A workload's logs across clusters cover every cluster with a row for it (#1345), drawn or not:
+// in a collapsed group, or under another kind of problem.
+#[test]
+fn the_reads_of_a_workload_include_rows_not_drawn() {
+    let a = card("a", vec![short("a", "web", None, 120)], vec![]);
+    let b = card("b", vec![short("b", "web", None, 100)], vec![]);
+    let c = card(
+        "c",
+        vec![
+            crash("c", "web-1", 100, Some("web")),
+            crash("c", "web-2", 100, Some("web")),
+        ],
+        vec![],
+    );
+    let problems =
+        CrossClusterProblems::build([("a", Some(&a)), ("b", Some(&b)), ("c", Some(&c))], at(180));
+    let drawn = problems.row_ids();
+    assert_eq!(drawn.len(), 1, "a and b are in a collapsed group");
+    let subject = problems.row_target(&drawn[0]).unwrap().logs.unwrap();
+    let mut reads: Vec<_> = problems
+        .reads_of(&subject)
+        .map(|(cluster, read)| (cluster, read.expect("what it was read on").server))
+        .collect();
+    reads.sort();
+    let read = |cluster: &str| (cluster.to_owned(), format!("https://{cluster}"));
+    assert_eq!(reads, [read("a"), read("b"), read("c")]);
+}
+
 #[gpui_kit::test]
 fn clicking_to_collapse_a_group_returns_member_focus_to_its_header(cx: &mut TestAppContext) {
     let a = card("a", vec![short("a", "web", None, 120)], vec![]);
