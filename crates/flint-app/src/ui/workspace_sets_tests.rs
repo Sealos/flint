@@ -2078,7 +2078,7 @@ async fn in_the_sidebar_a_refused_space_shows_a_notice(cx: &mut TestAppContext) 
     t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
         .unwrap();
     t.workspace.update(cx, |ws, cx| {
-        ws.sets.picked = (0..5)
+        ws.sets.picked = (0..32)
             .map(|n| ClusterPin::new(format!("other-{n}"), format!("https://other-{n}.example")))
             .collect();
         cx.notify();
@@ -2097,11 +2097,11 @@ async fn in_the_sidebar_a_refused_space_shows_a_notice(cx: &mut TestAppContext) 
         )
     });
     assert!(
-        notice.is_some_and(|n| n.contains("at most 5")),
+        notice.is_some_and(|n| n.contains("at most 32")),
         "the refusal is a notice"
     );
     assert_eq!(error, None);
-    assert_eq!(picked, 5);
+    assert_eq!(picked, 32);
 }
 
 #[gpui_kit::test]

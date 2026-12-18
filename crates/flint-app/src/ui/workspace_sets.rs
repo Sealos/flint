@@ -550,7 +550,11 @@ impl Workspace {
             .when::<ActivateSelectedCluster>(|ws, _| !ws.sets.picking())
             .when::<ToggleSelectedClusterInChoice>(|ws, _| ws.sets.picking())
             .add::<OpenPickedClusters>(
-                |ws, _| ws.sets.picking && ws.sets.can_save(),
+                |ws, _| {
+                    ws.sets.editing.is_none()
+                        && (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS)
+                            .contains(&ws.sets.picked.len())
+                },
                 |ws, _, _| {
                     if ws.sets.picked.len() > MAX_OPEN_TOGETHER_MEMBERS {
                         return Err(ActionError::rejected::<OpenPickedClusters>(format!(
