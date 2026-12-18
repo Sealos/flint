@@ -460,8 +460,6 @@ async fn a_problem_rows_logs_never_reuse_an_unbound_tab(cx: &mut TestAppContext)
     let dir = tempfile::tempdir().unwrap();
     let (t, row) = home_with_beta_crash(cx, dir.path(), ReadOn::Now).await;
     connect_beta(cx, &t);
-    // Home as it is read with kind-beta connected, so drawing it reads nothing again.
-    show_home(cx, &t, ReadOn::Now);
     let workspace = t.workspace.clone();
     cx.update_window(t.window, |_, window, cx| {
         workspace.update(cx, |ws, cx| {
@@ -479,7 +477,9 @@ async fn a_problem_rows_logs_never_reuse_an_unbound_tab(cx: &mut TestAppContext)
     .unwrap();
     cx.run_until_parked();
     assert_eq!(log_tabs(cx, &t).len(), 1, "the cluster's own tab");
-    // That tab connects kind-beta, which reads Home again: as it is read then.
+    // That tab's own lookup connects kind-beta (which fails here): connected again, Home is
+    // read as it is then.
+    connect_beta(cx, &t);
     show_home(cx, &t, ReadOn::Now);
 
     for _ in 0..2 {
