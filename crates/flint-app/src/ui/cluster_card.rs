@@ -235,6 +235,23 @@ pub struct ClusterRead {
     pub thresholds: Thresholds,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum MetricsNotice {
+    Waiting,
+    NotInstalled,
+    Warning(String),
+}
+
+impl MetricsNotice {
+    fn text(&self) -> &str {
+        match self {
+            Self::Waiting => METRICS_WAITING,
+            Self::NotInstalled => "No metrics-server installed.",
+            Self::Warning(text) => text,
+        }
+    }
+}
+
 /// One cluster's card.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClusterCard {
@@ -249,7 +266,7 @@ pub struct ClusterCard {
     pub level: ThresholdLevel,
     pub cpu: Option<MetricTile>,
     pub memory: Option<MetricTile>,
-    pub(super) metrics_notice: Option<String>,
+    pub(super) metrics_notice: Option<MetricsNotice>,
     /// The kinds its short-workloads count opens. Empty while they cannot be told apart.
     pub short_kinds: Vec<&'static str>,
     /// The feed these values came from: a click is refused once another is running.
@@ -269,17 +286,31 @@ pub struct ClusterCard {
 }
 
 impl ClusterCard {
-    pub(super) fn note(&self) -> Option<String> {
-        let note = match (self.state.note(), &self.metrics_notice) {
-            (Some(state), Some(metrics)) => Some(format!("{state} {metrics}")),
-            (None, Some(metrics)) => Some(metrics.clone()),
-            (state, None) => state,
-        };
-        if self
-            .counts
+    fn high_warning_rate(&self) -> bool {
+        self.counts
             .level(ProblemCategory::WarningEvents, &self.thresholds)
             == ThresholdLevel::Warning
+    }
+
+    pub(super) fn note_color(&self, theme: &Theme) -> Hsla {
+        if matches!(self.state, CardState::Live | CardState::Waiting)
+            && !matches!(self.metrics_notice, Some(MetricsNotice::Warning(_)))
+            && !self.high_warning_rate()
         {
+            theme.muted_foreground
+        } else {
+            theme.warning
+        }
+    }
+
+    pub(super) fn note(&self) -> Option<String> {
+        let metrics = self.metrics_notice.as_ref().map(MetricsNotice::text);
+        let note = match (self.state.note(), metrics) {
+            (Some(state), Some(metrics)) => Some(format!("{state} {metrics}")),
+            (None, Some(metrics)) => Some(metrics.to_owned()),
+            (state, None) => state,
+        };
+        if self.high_warning_rate() {
             let reason = "High warning-event rate.";
             Some(match note {
                 Some(note) => format!("{reason} {note}"),
@@ -475,9 +506,9 @@ pub(in crate::ui) fn card_with_lists(
     });
     let (cpu, memory, metrics_notice) = match (usable, model.metrics) {
         (None, _) => (None, None, None),
-        (Some(_), MetricsPanel::Waiting) => (None, None, Some(METRICS_WAITING.to_owned())),
+        (Some(_), MetricsPanel::Waiting) => (None, None, Some(MetricsNotice::Waiting)),
         (Some(_), MetricsPanel::NotInstalled { .. }) => {
-            (None, None, Some("No metrics-server installed.".to_owned()))
+            (None, None, Some(MetricsNotice::NotInstalled))
         }
         (
             Some(_),
@@ -486,7 +517,7 @@ pub(in crate::ui) fn card_with_lists(
                 memory,
                 notice,
             },
-        ) => (Some(cpu), Some(memory), notice),
+        ) => (Some(cpu), Some(memory), notice.map(MetricsNotice::Warning)),
     };
     let level = [cpu.as_ref(), memory.as_ref()]
         .into_iter()
@@ -820,11 +851,7 @@ pub(in crate::ui) fn render_card(
             .id(SharedString::from(format!("set-card-note-{cluster}")))
             .aria_label(note.clone())
             .text_xs()
-            .text_color(if card.state == CardState::Waiting {
-                theme.muted_foreground
-            } else {
-                theme.warning
-            })
+            .text_color(card.note_color(theme))
             .when(home, |el| {
                 let full = note.clone();
                 el.line_height(rems(1.))
