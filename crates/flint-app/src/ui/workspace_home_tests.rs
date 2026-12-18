@@ -143,8 +143,8 @@ async fn before_the_first_card_read_home_is_checking_the_cluster(cx: &mut TestAp
     .unwrap();
 }
 
-// Clusters kept watching get a card, in sidebar order, saying whether they watch or need a
-// sign-in; the rest stay in the list.
+// Clusters kept watching get a card, in sidebar order, or a row under Needs attention when they
+// need a sign-in; the rest stay in the list.
 #[gpui_kit::test]
 async fn watched_clusters_get_cards(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -177,10 +177,16 @@ async fn watched_clusters_get_cards(cx: &mut TestAppContext) {
     assert!(!shown(cx, &t, "set-card-kind-beta-failing_pods"));
     assert_eq!(watched.len(), 1);
     let HomeCardState {
-        cluster, status, ..
+        cluster,
+        status,
+        attention,
+        ..
     } = &watched[0];
     assert_eq!((cluster.as_str(), *status), ("kind-beta", "sign-in needed"));
-    assert!(shown(cx, &t, "home-card-kind-beta"));
+    // #1296: a compact row under Needs attention, not a card.
+    assert!(*attention);
+    assert!(shown(cx, &t, "home-attention-kind-beta"));
+    assert!(!shown(cx, &t, "home-card-kind-beta"));
     assert!(shown(cx, &t, "home-open-kind-beta"));
     assert!(!shown(cx, &t, "home-no-watched"));
 }
