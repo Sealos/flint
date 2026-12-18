@@ -721,6 +721,8 @@ async fn the_quit_key_goes_straight_to_the_question(cx: &mut TestAppContext) {
     t.press_key_of(cx, "flint::Quit");
     assert!(quit_message(cx, &t).is_some());
     let (_, _web) = open_fake_shell_in(cx, &t, "web");
+    // On Linux a focused shell keeps Ctrl-Q.
+    focus_list(cx, &t);
     cx.executor().advance_clock(SHOWN_FOR / 10);
     t.press_key_of(cx, "flint::Quit");
     assert_eq!(shown_dialog(cx, &t).await.title, "Quit Flint?");
