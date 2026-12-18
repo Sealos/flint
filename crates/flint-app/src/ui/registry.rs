@@ -1012,6 +1012,12 @@ actions!(
         OpenClusterSetDashboard,
         /// Go back from the set's dashboard to its combined list.
         ShowClusterSetList,
+        /// Reload Helm releases across the running set.
+        RefreshSetHelm,
+        /// Show the previous page of the set's Helm matrix.
+        PreviousSetHelmPage,
+        /// Show the next page of the set's Helm matrix.
+        NextSetHelmPage,
         /// Turn Keep Watching on for every member of the running set that can be, each with its
         /// own sign-in consent.
         WatchClusterSet
@@ -4435,6 +4441,24 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Open Set Problem…",
             "Open the combined list filtered to what a dashboard count counted.",
             SET_PROBLEM,
+        )
+        .of(C::Cluster, S::ClusterSets)
+        .hidden(),
+        Spec::unit::<RefreshSetHelm>(
+            "Refresh Set Helm Matrix",
+            "Reload Helm releases across the running set.",
+        )
+        .of(C::Cluster, S::ClusterSets)
+        .hidden(),
+        Spec::unit::<PreviousSetHelmPage>(
+            "Previous Set Helm Page",
+            "Show the previous page of the set's Helm matrix.",
+        )
+        .of(C::Cluster, S::ClusterSets)
+        .hidden(),
+        Spec::unit::<NextSetHelmPage>(
+            "Next Set Helm Page",
+            "Show the next page of the set's Helm matrix.",
         )
         .of(C::Cluster, S::ClusterSets)
         .hidden(),

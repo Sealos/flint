@@ -494,6 +494,18 @@ impl Workspace {
             .when::<ShowClusterSetList>(list_covered)
             .when::<OpenSetMember>(dashboard_open)
             .when::<OpenSetProblem>(dashboard_open)
+            .when::<registry::RefreshSetHelm>(|ws, cx| {
+                ws.set_dashboard()
+                    .is_some_and(|view| view.read(cx).helm.core.is_some())
+            })
+            .when::<registry::PreviousSetHelmPage>(|ws, cx| {
+                ws.set_dashboard()
+                    .is_some_and(|view| view.read(cx).helm.has_previous())
+            })
+            .when::<registry::NextSetHelmPage>(|ws, cx| {
+                ws.set_dashboard()
+                    .is_some_and(|view| view.read(cx).helm.has_next())
+            })
             .when::<FocusFilter>(list_open)
             .when_in::<SelectPrev>(rows_open, rows_open_in)
             .when_in::<SelectNext>(rows_open, rows_open_in)
@@ -2480,9 +2492,7 @@ impl Workspace {
                     .then(|| super::namespace_summary(list.namespaces())),
                 watch_note: run.watch_note.as_ref().map(|note| note.text.clone()),
                 list: list.view_state(),
-                dashboard: self
-                    .set_dashboard()
-                    .map(|view| view.read(cx).model.view_state()),
+                dashboard: self.set_dashboard().map(|view| view.read(cx).view_state()),
                 external_secrets: self
                     .set_external_secrets()
                     .map(|view| view.read(cx).view_state(cx)),

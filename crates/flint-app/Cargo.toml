@@ -14,6 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 flint-core.workspace = true
+# Bound concurrent Helm reads across set members.
+futures.workspace = true
 gpui-kit.workspace = true
 tracing.workspace = true
 # Detail view: the object as JSON, its events, and a redacted YAML rendering for Secrets.
@@ -40,7 +42,6 @@ image = { workspace = true, optional = true }
 # GPUI has no status item API. Use the existing session-bus stack on Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }
-futures.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The menu bar item.

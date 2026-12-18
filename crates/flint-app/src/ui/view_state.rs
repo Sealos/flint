@@ -412,6 +412,7 @@ pub struct ExternalSecretsSetStoreState {
 /// The open dashboard of a cluster set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SetDashboardState {
+    pub helm: Vec<super::dashboard::set::helm::Row>,
     /// A card per member, worst first.
     pub cards: Vec<SetCardState>,
     /// One count per problem category across the set.

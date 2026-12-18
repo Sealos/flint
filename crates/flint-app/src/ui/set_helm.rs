@@ -1,0 +1,495 @@
+//! A snapshot per set dashboard. Only the displayed page needs Helm's more expensive
+//! Details reads. Dropping the task cancels outstanding reads on close or feed change.
+
+use std::collections::BTreeMap;
+
+use flint_core::CoreHandle;
+use flint_core::helm::{HelmOutput, HelmPin, HelmQuery, ReleaseRef};
+use futures::{StreamExt as _, stream};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::super::feed::FeedId;
+use super::{NO_VALUE, SetDashboardView};
+use crate::ui::helm_view::one_line;
+use crate::ui::registry::{self, NextSetHelmPage, PreviousSetHelmPage, RefreshSetHelm};
+
+const COLUMN_WIDTH: f32 = 200.;
+const PAGE: usize = 12;
+const PARALLEL: usize = 4;
+type Key = (String, String); // name, namespace
+
+#[derive(Default)]
+pub(in crate::ui) struct Matrix {
+    pub(in crate::ui) core: Option<CoreHandle>,
+    members: Vec<(String, Option<FeedId>)>,
+    lists: BTreeMap<String, List>,
+    keys: Vec<Key>,
+    start: usize,
+    loading: bool,
+    task: Option<Task<()>>,
+}
+
+struct List {
+    pin: HelmPin,
+    partial: bool,
+    releases: BTreeMap<Key, Release>,
+}
+
+struct Release {
+    status: String,
+    versions: Option<Result<(String, String), ()>>,
+}
+
+async fn list(core: CoreHandle, cluster: &str) -> Option<List> {
+    let pin = core.helm_pin(cluster).await.ok()?;
+    let HelmOutput::Releases {
+        releases,
+        truncated,
+        timed_out,
+        limited,
+    } = core.helm_read(cluster, &pin, HelmQuery::List).await.ok()?
+    else {
+        return None;
+    };
+    Some(List {
+        pin,
+        partial: truncated || timed_out || !limited.is_empty(),
+        releases: releases
+            .iter()
+            .map(|r| {
+                (
+                    (r.name.clone(), r.namespace.clone()),
+                    Release {
+                        status: one_line(&r.status),
+                        versions: None,
+                    },
+                )
+            })
+            .collect(),
+    })
+}
+
+impl SetDashboardView {
+    pub(in crate::ui) fn sync_helm(&mut self, cx: &mut Context<Self>) {
+        let Some(core) = self.helm.core.clone() else {
+            return;
+        };
+        // Card severity can change the order on every update. Keep columns stable.
+        let mut members: Vec<_> = self
+            .model
+            .cards
+            .iter()
+            .map(|c| {
+                (
+                    c.cluster.clone(),
+                    c.feed.clone().filter(|_| c.state.counts()),
+                )
+            })
+            .collect();
+        members.sort_by(|a, b| a.0.cmp(&b.0));
+        if members == self.helm.members {
+            return;
+        }
+        let clusters: Vec<_> = members
+            .iter()
+            .filter(|(_, feed)| feed.is_some())
+            .map(|(cluster, _)| cluster.clone())
+            .collect();
+        self.helm = Matrix {
+            core: Some(core.clone()),
+            loading: true,
+            members,
+            ..Default::default()
+        };
+        self.helm.task = Some(cx.spawn(async move |this, cx| {
+            let lists = stream::iter(clusters)
+                .map(|cluster| {
+                    let core = core.clone();
+                    async move { (cluster.clone(), list(core, &cluster).await) }
+                })
+                .buffer_unordered(PARALLEL)
+                .collect::<Vec<_>>()
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let matrix = &mut view.helm;
+                for (cluster, list) in lists {
+                    if let Some(list) = list {
+                        matrix.keys.extend(list.releases.keys().cloned());
+                        matrix.lists.insert(cluster, list);
+                    }
+                }
+                matrix.loading = false;
+                matrix.keys.sort();
+                matrix.keys.dedup();
+                view.helm_page(0, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn refresh_helm(&mut self, cx: &mut Context<Self>) {
+        self.helm.members.clear();
+        self.sync_helm(cx);
+    }
+
+    pub(in crate::ui) fn previous_helm_page(&mut self, cx: &mut Context<Self>) {
+        if self.helm.has_previous() {
+            self.helm_page(self.helm.start.saturating_sub(PAGE), cx);
+        }
+    }
+
+    pub(in crate::ui) fn next_helm_page(&mut self, cx: &mut Context<Self>) {
+        if self.helm.has_next() {
+            self.helm_page(self.helm.start + PAGE, cx);
+        }
+    }
+
+    fn helm_page(&mut self, start: usize, cx: &mut Context<Self>) {
+        let matrix = &mut self.helm;
+        let Some(core) = matrix.core.clone() else {
+            return;
+        };
+        if matrix.loading || start > 0 && start >= matrix.keys.len() {
+            return;
+        }
+        matrix.start = start;
+        let mut reads = Vec::new();
+        for key in matrix.page() {
+            for (cluster, list) in &matrix.lists {
+                if list.releases.get(key).is_some_and(|r| r.versions.is_none()) {
+                    reads.push((cluster.clone(), list.pin.clone(), key.clone()));
+                }
+            }
+        }
+        matrix.task = Some(cx.spawn(async move |this, cx| {
+            let mut pending = stream::iter(reads)
+                .map(|(cluster, pin, key)| {
+                    let core = core.clone();
+                    async move {
+                        let result = match ReleaseRef::new(&key.0, &key.1) {
+                            Ok(release) => {
+                                core.helm_read(&cluster, &pin, HelmQuery::Details(release))
+                                    .await
+                            }
+                            Err(err) => Err(err),
+                        };
+                        (cluster, key, result)
+                    }
+                })
+                .buffer_unordered(PARALLEL);
+            while let Some((cluster, key, result)) = pending.next().await {
+                let _ = this.update(cx, |view, cx| {
+                    let Some(release) = view
+                        .helm
+                        .lists
+                        .get_mut(&cluster)
+                        .and_then(|list| list.releases.get_mut(&key))
+                    else {
+                        return;
+                    };
+                    release.versions = Some(match result {
+                        Ok(HelmOutput::Details(d)) => {
+                            if !d.status.is_empty() {
+                                release.status = one_line(&d.status);
+                            }
+                            Ok((one_line(&d.chart_version), one_line(&d.app_version)))
+                        }
+                        _ => Err(()),
+                    });
+                    cx.notify();
+                });
+            }
+        }));
+        cx.notify();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(in crate::ui) struct Row {
+    name: String,
+    namespace: String,
+    cells: Vec<Cell>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct Cell {
+    cluster: String,
+    chart: String,
+    app: String,
+    status: String,
+    note: Option<&'static str>,
+    drift: bool,
+}
+
+impl Cell {
+    fn new(cluster: &str, release: Option<&Release>, missing: &'static str) -> Self {
+        let mut cell = Self {
+            cluster: cluster.to_owned(),
+            chart: String::new(),
+            app: String::new(),
+            status: String::new(),
+            note: Some(missing),
+            drift: false,
+        };
+        if let Some(r) = release {
+            cell.status.clone_from(&r.status);
+            cell.note = match &r.versions {
+                Some(Ok((chart, app))) => {
+                    cell.chart.clone_from(chart);
+                    cell.app.clone_from(app);
+                    None
+                }
+                Some(Err(())) => Some("Versions unavailable"),
+                None => Some("Loading versions…"),
+            };
+        }
+        cell
+    }
+
+    fn values(&self) -> (&str, &str, &str) {
+        (&self.chart, &self.app, &self.status)
+    }
+}
+
+impl Row {
+    fn new((name, namespace): &Key, mut cells: Vec<Cell>) -> Self {
+        // Compare known releases only. In a tie the first cluster in name order wins.
+        let mut counts = BTreeMap::new();
+        for cell in &cells {
+            if cell.note.is_none() {
+                *counts.entry(cell.values()).or_insert(0usize) += 1;
+            }
+        }
+        let reference = cells
+            .iter()
+            .rev()
+            .filter(|c| c.note.is_none())
+            .max_by_key(|c| counts[&c.values()])
+            .cloned();
+        if let Some(reference) = reference {
+            for cell in &mut cells {
+                cell.drift = cell.note.is_none() && cell.values() != reference.values();
+            }
+        }
+        Self {
+            name: name.clone(),
+            namespace: namespace.clone(),
+            cells,
+        }
+    }
+}
+
+impl Matrix {
+    pub(in crate::ui) fn has_previous(&self) -> bool {
+        self.start > 0
+    }
+
+    pub(in crate::ui) fn has_next(&self) -> bool {
+        self.start + PAGE < self.keys.len()
+    }
+
+    fn page(&self) -> impl Iterator<Item = &Key> {
+        self.keys.iter().skip(self.start).take(PAGE)
+    }
+
+    pub(in crate::ui) fn rows(&self) -> Vec<Row> {
+        self.page()
+            .map(|key| {
+                Row::new(
+                    key,
+                    self.members
+                        .iter()
+                        .map(|(cluster, _)| {
+                            let list = self.lists.get(cluster);
+                            let missing = match list {
+                                None => "Unavailable",
+                                Some(list) if list.partial => "Unknown",
+                                Some(_) => "Not installed",
+                            };
+                            Cell::new(cluster, list.and_then(|l| l.releases.get(key)), missing)
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn column() -> Div {
+    v_flex().flex_none().w(px(COLUMN_WIDTH)).p_2()
+}
+
+fn value(text: &str) -> &str {
+    if text.is_empty() { NO_VALUE } else { text }
+}
+
+impl SetDashboardView {
+    pub(super) fn render_helm(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let matrix = &self.helm;
+        let start = matrix.start;
+        let total = matrix.keys.len();
+        let header = h_flex()
+            .gap_2()
+            .child("Helm releases")
+            .child(
+                Button::new("set-helm-refresh")
+                    .ghost()
+                    .xsmall()
+                    .label("Refresh")
+                    .on_click(registry::on_click(RefreshSetHelm)),
+            )
+            .when(matrix.has_previous(), |el| {
+                el.child(
+                    Button::new("set-helm-prev")
+                        .ghost()
+                        .xsmall()
+                        .label("Previous")
+                        .on_click(registry::on_click(PreviousSetHelmPage)),
+                )
+            })
+            .when(total > PAGE, |el| {
+                el.child(format!(
+                    "{}–{} of {total}",
+                    start + 1,
+                    (start + PAGE).min(total)
+                ))
+            })
+            .when(matrix.has_next(), |el| {
+                el.child(
+                    Button::new("set-helm-next")
+                        .ghost()
+                        .xsmall()
+                        .label("Next")
+                        .on_click(registry::on_click(NextSetHelmPage)),
+                )
+            });
+        let mut section = v_flex()
+            .id("set-helm")
+            .flex_none()
+            .w_full()
+            .gap_1()
+            .child(header);
+        if matrix.loading || matrix.core.is_none() {
+            return section.child("Loading Helm releases…");
+        }
+        if total > 0 {
+            section = section.child(div().text_xs().text_color(theme.muted_foreground)
+                .child("Drift compares chart version, app version and status with the most common combination. Ties use the leftmost tied member."));
+        }
+        let width = px(COLUMN_WIDTH * (matrix.members.len() + 1) as f32);
+        let headings = h_flex()
+            .min_w(width)
+            .items_start()
+            .child(column().child("Release / namespace"))
+            .children(matrix.members.iter().map(|(cluster, _)| {
+                let shown = self.model.card(cluster).map_or(cluster, |c| &c.shown);
+                let note = match matrix.lists.get(cluster) {
+                    None => Some("Unavailable"),
+                    Some(list) if list.partial => Some("Partial list"),
+                    _ => None,
+                };
+                column().child(shown.clone()).when_some(note, |el, note| {
+                    el.child(div().text_color(theme.warning).child(note))
+                })
+            }));
+        let table = v_flex()
+            .id("set-helm-table")
+            .w_full()
+            .overflow_x_scroll()
+            .text_xs()
+            .child(headings)
+            .children(matrix.rows().into_iter().map(|row| {
+                h_flex()
+                    .min_w(width)
+                    .items_start()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        column().child(row.name).child(
+                            div()
+                                .text_color(theme.muted_foreground)
+                                .child(row.namespace),
+                        ),
+                    )
+                    .children(row.cells.into_iter().map(|cell| {
+                        column()
+                            .when(cell.drift, |el| {
+                                el.bg(theme.warning.opacity(0.12))
+                                    .child(div().text_color(theme.warning).child("Drift"))
+                            })
+                            .when_some(cell.note, |el, note| el.child(note))
+                            .when(cell.note.is_none(), |el| {
+                                el.child(format!("Chart {}", value(&cell.chart)))
+                                    .child(format!("App {}", value(&cell.app)))
+                            })
+                            .when(!cell.status.is_empty(), |el| el.child(cell.status))
+                    }))
+            }));
+        section = section.child(table);
+        if total == 0 {
+            section = section.child(if matrix.lists.is_empty() {
+                "Helm releases unavailable"
+            } else {
+                "No releases found in readable lists"
+            });
+        }
+        section
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cell, Release, Row};
+
+    fn deployed(cluster: &str, chart: &str) -> Cell {
+        let release = Release {
+            status: "deployed".into(),
+            versions: Some(Ok((chart.into(), "3.0".into()))),
+        };
+        Cell::new(cluster, Some(&release), "Not installed")
+    }
+
+    fn row(cells: Vec<Cell>) -> Row {
+        Row::new(&("web".into(), "apps".into()), cells)
+    }
+
+    #[test]
+    fn the_second_members_different_chart_version_is_highlighted() {
+        let web = row(vec![deployed("prod", "1.0"), deployed("stage", "1.1")]);
+        assert!(!web.cells[0].drift);
+        let stage = &web.cells[1];
+        assert_eq!(stage.cluster, "stage");
+        assert_eq!(stage.chart, "1.1");
+        assert_eq!(stage.app, "3.0");
+        assert_eq!(stage.status, "deployed");
+        assert!(stage.drift);
+    }
+
+    #[test]
+    fn a_majority_outweighs_the_first_column_and_unknowns_do_not_vote() {
+        let web = row(vec![
+            deployed("a", "1.0"),
+            deployed("b", "1.1"),
+            deployed("c", "1.1"),
+            Cell::new("d", None, "Unavailable"),
+            Cell::new("e", None, "Not installed"),
+        ]);
+        assert!(web.cells[0].drift);
+        assert!(web.cells[1..].iter().all(|cell| !cell.drift));
+    }
+
+    #[test]
+    fn app_or_status_alone_can_drift() {
+        let mut app = deployed("b", "1.0");
+        app.app = "3.1".into();
+        let mut failed = deployed("c", "1.0");
+        failed.status = "failed".into();
+        let web = row(vec![deployed("a", "1.0"), app, failed]);
+        assert!(web.cells[1].drift);
+        assert!(web.cells[2].drift);
+    }
+}

@@ -172,7 +172,7 @@ pub fn history_text(revisions: &[HelmRevision]) -> String {
 }
 
 /// `text` from a cluster, on one line: its control characters can't break a row.
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()

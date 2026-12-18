@@ -21,7 +21,10 @@ use super::super::super::dashboard::set::{
 };
 use super::super::super::dashboard::{FeedId, ProblemList, ProblemLists};
 use super::super::super::focus::release_unfocused_input;
-use super::super::super::registry::{Bind, OpenClusterSetDashboard, ShowClusterSetList};
+use super::super::super::registry::{
+    Bind, NextSetHelmPage, OpenClusterSetDashboard, PreviousSetHelmPage, RefreshSetHelm,
+    ShowClusterSetList,
+};
 use super::Workspace;
 
 /// The list of `category` to open: the one of `kind`, or the only one.
@@ -73,6 +76,21 @@ impl Workspace {
             .bind::<ShowClusterSetList>(Self::show_set_list)
             .bind::<OpenSetMember>(Self::open_set_member)
             .bind::<OpenSetProblem>(Self::open_set_problem)
+            .bind::<RefreshSetHelm>(|ws, _, _, cx| {
+                if let Some(view) = ws.set_dashboard() {
+                    view.update(cx, SetDashboardView::refresh_helm);
+                }
+            })
+            .bind::<PreviousSetHelmPage>(|ws, _, _, cx| {
+                if let Some(view) = ws.set_dashboard() {
+                    view.update(cx, SetDashboardView::previous_helm_page);
+                }
+            })
+            .bind::<NextSetHelmPage>(|ws, _, _, cx| {
+                if let Some(view) = ws.set_dashboard() {
+                    view.update(cx, SetDashboardView::next_helm_page);
+                }
+            })
     }
 
     /// The navigation's Overview: of the set while one is open, else of the active cluster.
@@ -388,7 +406,15 @@ impl Workspace {
             if let Some(run) = &mut self.sets.running {
                 run.last_dashboard = Some(built.clone());
             }
-            view.update(cx, |view, cx| view.set_model(built, cx));
+            let core = self.core(cx).clone();
+            view.update(cx, |view, cx| {
+                // Start only after validating the feeds, never from last_dashboard.
+                view.set_model(built, cx);
+                if view.helm.core.is_none() {
+                    view.helm.core = Some(core);
+                    view.sync_helm(cx);
+                }
+            });
         }
         if stale || again {
             self.rebuild_set_dashboard(cx);
