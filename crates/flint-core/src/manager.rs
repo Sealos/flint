@@ -2074,6 +2074,16 @@ impl ClusterManager {
                 if unattended && !connected && !waited_out && self.definitions_settled() {
                     self.member_signed_out(&cluster);
                 }
+                // One the person asked for, or that runs no command, came up: the sign-in works
+                // again, so keep watching no longer waits for one.
+                if connected
+                    && self.keep.stopped(&cluster)
+                    && self
+                        .cluster(&cluster)
+                        .is_some_and(|slot| !slot.access.unattended())
+                {
+                    self.keep_watching_acted_on(&cluster);
+                }
                 if connected {
                     // Discovery runs at every connect; until it is back, a cached result (from an
                     // earlier connection) keeps the navigation and watches going.

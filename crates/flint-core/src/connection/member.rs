@@ -92,6 +92,11 @@ pub(crate) enum MemberEvent {
     CredentialLost {
         reason: SafeErrorText,
     },
+    /// The cluster's background sign-in failed elsewhere: whatever the member is doing, it waits
+    /// for the user, and an attempt in flight no longer counts.
+    SignInStopped {
+        reason: SafeErrorText,
+    },
     /// The user made this member the active cluster.
     Activated,
     /// The user made another cluster active, so an activation waiting on a pause no longer holds.
@@ -231,6 +236,7 @@ impl Member {
             }
             MemberEvent::Watches { any_synced, error } => self.watches(any_synced, error, now),
             MemberEvent::CredentialLost { reason } => self.credential_lost(reason),
+            MemberEvent::SignInStopped { reason } => self.sign_in_stopped(reason),
             MemberEvent::Activated => self.activated(),
             MemberEvent::Deactivated => {
                 self.activation_pending = false;
@@ -333,6 +339,16 @@ impl Member {
             }
             _ => MemberAction::None,
         }
+    }
+
+    fn sign_in_stopped(&mut self, reason: SafeErrorText) -> MemberAction {
+        if matches!(self.state, MemberState::SignInNeeded { .. }) {
+            return MemberAction::None;
+        }
+        self.attempt = None;
+        self.failures = 0;
+        self.state = MemberState::SignInNeeded { reason };
+        MemberAction::StopWatches
     }
 
     fn activated(&mut self) -> MemberAction {

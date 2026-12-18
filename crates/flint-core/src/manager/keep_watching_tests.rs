@@ -281,6 +281,11 @@ pub(in crate::manager) async fn land(manager: &mut ClusterManager, id: &str) {
         task.abort();
     }
     let attempt = slot.attempt;
+    land_attempt(manager, id, attempt).await;
+}
+
+/// Delivers a connected result for `id`'s attempt `attempt`, current or not.
+async fn land_attempt(manager: &mut ClusterManager, id: &str, attempt: u64) {
     let access = CredentialAccess::always();
     let connection = cluster::connect_gated_with_policy(&manager.kubeconfig.merged, id, &access)
         .await
@@ -2138,4 +2143,125 @@ async fn bound_logs_end_as_a_cluster_error_once_the_definition_moves() {
         .err()
         .expect("the read moved");
     assert!(ended.is_cluster(), "{}", ended.message);
+}
+
+/// Where a member's own attempt is when its kept feed's credential fails.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PendingMember {
+    Queued,
+    Connecting,
+}
+
+// A set member whose kept feed's sign-in fails while its own attempt is queued or in flight waits
+// for a sign-in too: the attempt is cancelled, a late result of it connects nothing, and nothing
+// runs the command again, however long the set stays open or if it is opened again. The set
+// view's Sign in then works, ends the stop, and closing the set goes on watching.
+#[tokio::test]
+async fn a_failed_kept_feed_cancels_its_members_pending_attempt() {
+    for pending in [PendingMember::Queued, PendingMember::Connecting] {
+        let plugin = token_plugin();
+        let config = tempfile::tempdir().unwrap();
+        let more = "- name: other\n  context:\n    cluster: c\n    user: s\n\
+                    - name: third\n  context:\n    cluster: c\n    user: s\n";
+        let (mut manager, _) = manager_on(&plugin, config.path().to_owned(), more);
+        manager.active = Some("third".to_owned());
+        manager.sync_roles();
+        allow(&mut manager).await;
+        sync(&mut manager);
+        let kept = land_kept(&mut manager, "dev").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let runs = plugin.starts().len();
+        // Keeps the member's unattended run in the queue.
+        let ahead = hold_the_slot(&manager, "third").await;
+
+        // The first one joining starts at once, the next waits for the stagger.
+        let order = match pending {
+            PendingMember::Queued => ["other", "dev"],
+            PendingMember::Connecting => ["dev", "other"],
+        };
+        manager.set_running_set(order.map(str::to_owned).to_vec());
+        sync(&mut manager);
+        assert_eq!(dev_state(&manager), MemberState::Connecting);
+        let attempt = manager.cluster("dev").unwrap().attempt;
+        let in_flight = pending == PendingMember::Connecting;
+        assert_eq!(attempt != 0, in_flight, "{pending:?}");
+
+        manager.kept_failed("dev", kept);
+        sync(&mut manager);
+        drop(ahead);
+        if in_flight {
+            land_attempt(&mut manager, "dev", attempt).await;
+        }
+        for later in 1..=3 {
+            let now = Instant::now() + Duration::from_secs(60 * later);
+            manager.tick_members(now);
+            sync(&mut manager);
+        }
+        // Opened again with the cluster still stopped, it runs nothing either.
+        manager.set_running_set(Vec::new());
+        manager.set_running_set(order.map(str::to_owned).to_vec());
+        manager.tick_members(Instant::now() + Duration::from_secs(600));
+        sync(&mut manager);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert_eq!(plugin.starts().len(), runs, "{pending:?}: no other run");
+        assert!(matches!(
+            dev_state(&manager),
+            MemberState::SignInNeeded { .. }
+        ));
+        assert_eq!(manager.keep_status("dev"), KeepWatching::SignInNeeded);
+        assert!(matches!(
+            manager.cluster_presence("dev"),
+            crate::cluster_status::Presence::NeedsSignIn { .. }
+        ));
+        let slot = manager.cluster("dev").unwrap();
+        assert!(slot.client.is_none() && slot.connect_task.is_none());
+
+        click_sign_in(&mut manager).expect("the set view signs it in");
+        sync(&mut manager);
+        for _ in 0..250 {
+            if plugin.starts().len() > runs {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(plugin.starts().len(), runs + 1, "the click's own run");
+        assert_eq!(manager.keep_status("dev"), KeepWatching::SignInNeeded);
+        land_dev(&mut manager).await;
+        sync(&mut manager);
+        assert_eq!(dev_state(&manager), MemberState::Live);
+        assert_eq!(manager.keep_status("dev"), KeepWatching::Watching);
+        assert!(!manager.keep.has_feed("dev"), "its slot serves it");
+
+        manager.set_running_set(Vec::new());
+        sync(&mut manager);
+        land_kept(&mut manager, "dev").await;
+        sync(&mut manager);
+        assert!(manager.cluster_presence("dev").watching());
+    }
+}
+
+// A sign-in the person asked for goes on when a kept feed started before it fails.
+#[tokio::test]
+async fn a_failed_kept_feed_leaves_an_asked_for_sign_in_alone() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _) = signed_out_set(&plugin, config.path().to_owned());
+    allow(&mut manager).await;
+    sync(&mut manager);
+    let kept = land_kept(&mut manager, "dev").await;
+    let _ahead = hold_the_slot(&manager, "third").await;
+    click_sign_in(&mut manager).unwrap();
+    let attempt = manager.cluster("dev").unwrap().attempt;
+
+    manager.kept_failed("dev", kept);
+    sync(&mut manager);
+
+    assert_eq!(dev_state(&manager), MemberState::Connecting);
+    let slot = manager.cluster("dev").unwrap();
+    assert_eq!(slot.attempt, attempt);
+    assert!(slot.access.signed_in_once_access() && slot.connect_task.is_some());
+    land_dev(&mut manager).await;
+    sync(&mut manager);
+    assert_eq!(manager.keep_status("dev"), KeepWatching::Watching);
 }

@@ -64,8 +64,10 @@ launch**.
   lists again on the slot's own connection, and a background one stops its watches.
 - **A handed-over feed that fails.** If the feed's credential fails while its cluster is selected, the feed ends
   without stopping keep watching: the slot's working connection starts a feed in its place, so alerts go on, and
-  leaving the cluster starts a background feed again. The same holds for a set member whose own connection is up. A
-  failure in the background still waits for a sign-in.
+  leaving the cluster starts a background feed again. The same holds for a set member whose own connection is up. If
+  it is still queued or connecting, its attempt is cancelled and the member waits for a sign-in too. A failure in the
+  background still waits for a sign-in: until then no member connection runs the command either, also when a set is
+  opened. A sign-in from the set view that succeeds ends the wait.
 - **Members of a cluster set** ([ADR-0014](./0014-cluster-sets-and-combined-views.md)). The consent below also lets a
   set member that is not selected connect its own slot under the same rules: no prompt, a null stdin, bound to the
   whole definition, and no auth providers. That connection stays when the member is selected and when

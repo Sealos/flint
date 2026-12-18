@@ -588,7 +588,8 @@ async fn a_members_replaced_kept_feed_is_not_called_watching() {
 }
 
 // A member's kept feed whose credential fails hands over to the member's slot if that can be
-// read. With no such connection it waits for a sign-in, and nothing runs the plugin again.
+// read. With no such connection both wait for a sign-in; that the member's pending attempt is
+// cancelled is `a_failed_kept_feed_cancels_its_members_pending_attempt`.
 #[tokio::test]
 async fn a_members_failed_kept_feed_falls_back_to_its_slot_or_waits() {
     for connected in [true, false] {

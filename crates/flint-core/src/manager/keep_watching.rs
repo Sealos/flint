@@ -673,6 +673,11 @@ impl KeepWatch {
         self.stopped.contains_key(id) || self.feeds.get(id).is_some_and(|kept| kept.feed.is_some())
     }
 
+    /// Whether `id`'s background sign-in failed and waits for the person.
+    pub(super) fn stopped(&self, id: &str) -> bool {
+        self.stopped.contains_key(id)
+    }
+
     /// Whether a kept connection of `id` is up or being made.
     pub(super) fn has_feed(&self, id: &str) -> bool {
         self.feeds.contains_key(id)
@@ -1206,8 +1211,12 @@ impl ClusterManager {
     }
 
     /// `id`'s background sign-in consent, if it holds for the definition shown now. A pause does
-    /// not end it: a paused connection runs nothing anyway.
+    /// not end it: a paused connection runs nothing anyway. Once its background sign-in failed it
+    /// covers nothing until the person acts, so no path to a member's connection runs it again.
     pub(super) fn member_consent(&self, id: &str) -> Option<Arc<PluginConsent>> {
+        if self.keep.stopped.contains_key(id) {
+            return None;
+        }
         let consent = self.keep.consents.get(id).filter(|c| !c.is_void())?;
         // Past the cap nothing runs in the background, a member's connection included.
         if !self.admitted(id) {
@@ -1490,6 +1499,7 @@ impl ClusterManager {
             {
                 let out_of_time = kept.access.ran_out_of_time();
                 self.stop_kept(id, out_of_time);
+                self.hold_pending_member(id);
             }
             // A kubeconfig change ended its plugin, which says nothing of the sign-in. The next
             // sync starts it again once the files are read, only if its consent still holds for
@@ -1572,8 +1582,9 @@ impl ClusterManager {
     /// The credential of attempt `attempt` failed or was refused. A feed handed over to the
     /// selected cluster only ends: the slot's foreground connection, which works on its own,
     /// starts a feed in its place, so alerts go on and keep watching stays on. The same for a set
-    /// member whose slot can be read; with no such connection, it waits for a sign-in. Leaving the
-    /// cluster starts a kept feed again, and a failure then waits for a sign-in as usual.
+    /// member whose slot can be read; with no such connection, the member waits for a sign-in too
+    /// ([`Self::hold_pending_member`]). Leaving the cluster starts a kept feed again, and a failure
+    /// then waits for a sign-in as usual.
     pub(super) fn kept_failed(&mut self, id: &str, attempt: u64) {
         if self
             .keep
@@ -1593,6 +1604,7 @@ impl ClusterManager {
                 .get(id)
                 .is_some_and(|kept| kept.access.ran_out_of_time());
             self.stop_kept(id, out_of_time);
+            self.hold_pending_member(id);
         }
     }
 
