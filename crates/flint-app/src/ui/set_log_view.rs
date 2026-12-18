@@ -400,6 +400,7 @@ impl SetLogView {
     }
 
     /// The tab's status as the window's state reports it.
+    #[cfg(any(test, feature = "automation"))]
     pub fn status_state(&self) -> (super::view_state::TabStatusState, String) {
         use super::view_state::TabStatusState as S;
         let text = self.status_text();
