@@ -435,6 +435,11 @@ impl TestWorkspace {
         cx.run_until_parked();
     }
 
+    /// Keeps the core's own events from replacing the states this test feeds from here on.
+    pub fn stop_core_events(&self, cx: &mut TestAppContext) {
+        self.model.update(cx, |model, _| model.stop_core_events());
+    }
+
     /// Waits until `cluster`'s connection state satisfies `wanted`.
     pub async fn wait_for_state(
         &self,

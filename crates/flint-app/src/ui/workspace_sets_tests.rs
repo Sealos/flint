@@ -4631,6 +4631,7 @@ async fn compare_in_a_set_offers_only_its_current_members(cx: &mut TestAppContex
     );
     open_both(cx, &t).await;
     // Opening the set starts a real attempt on a member, which the silent server never answers.
+    t.stop_core_events(cx);
     connect(cx, &t, "kind-alpha");
     connect(cx, &t, "kind-beta");
     select_row(cx, &t, "kind-beta");
