@@ -2309,3 +2309,35 @@ fn a_pass_over_ten_thousand_unverified_external_secrets_and_problems_is_linear()
             .any(|alert| alert.key.kind == ProblemKind::CrashLoop)
     );
 }
+
+// A problem list row names its problem by kind, subject and known owner: the key built from
+// those is the alert the engine raised for the row's problems, so a row finds its inbox entry.
+#[test]
+fn a_problem_list_row_names_the_alert_its_problems_raised() {
+    let problems = [
+        crash("web", "web-1"),
+        crash("web", "web-2"),
+        node("n1"),
+        job("migrate"),
+        node_claim("claim-1", "pool-a"),
+    ];
+    let mut engine = AlertEngine::new(AlertConfig {
+        alert_on_existing: true,
+        ..config()
+    });
+    observe_unverified(&mut engine, 0, &problems, &[]);
+    let open: Vec<AlertKey> = engine.open(CLUSTER).into_iter().map(|a| a.key).collect();
+    let list = crate::problem_list::build_capped(
+        [crate::problem_list::ClusterInput::Covered {
+            cluster: CLUSTER,
+            problems: &problems,
+        }],
+        at(0),
+        usize::MAX,
+    );
+    assert_eq!(list.rows.len(), 4, "the two crashes are one row");
+    for row in &list.rows {
+        let key = AlertKey::of(row.kind, &row.subject, row.owner.as_ref());
+        assert!(open.contains(&key), "{key:?} not in {open:?}");
+    }
+}

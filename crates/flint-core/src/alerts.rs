@@ -215,7 +215,12 @@ pub struct AlertKey {
 
 /// The alert group of a problem. A workload's own problem is keyed by the workload itself.
 fn key_of(problem: &Problem) -> AlertKey {
-    let subject = match (&problem.id.subject, &problem.owner) {
+    AlertKey::of(problem.kind(), &problem.id.subject, problem.owner.as_ref())
+}
+
+/// [`AlertKey::of`], once the problem's parts are known.
+fn subject_of(subject: &ProblemSubject, owner: Option<&ProblemOwner>) -> AlertSubject {
+    match (subject, owner) {
         (ProblemSubject::Node { name, .. }, _) => AlertSubject::Node { name: name.clone() },
         (ProblemSubject::ExternalSecrets(subject), _) => AlertSubject::ExternalSecrets {
             kind: subject.kind,
@@ -293,10 +298,6 @@ fn key_of(problem: &Problem) -> AlertKey {
             namespace: namespace.clone(),
             name: name.clone(),
         },
-    };
-    AlertKey {
-        kind: alert_kind(problem.kind()),
-        subject,
     }
 }
 
@@ -322,6 +323,15 @@ fn alert_kind(kind: ProblemKind) -> ProblemKind {
 }
 
 impl AlertKey {
+    /// The alert a problem of `kind` about `subject`, under `owner` when its owner is known,
+    /// raises: what a problem list row names, so its row can find its alert.
+    pub fn of(kind: ProblemKind, subject: &ProblemSubject, owner: Option<&ProblemOwner>) -> Self {
+        Self {
+            kind: alert_kind(kind),
+            subject: subject_of(subject, owner),
+        }
+    }
+
     /// The alert of an ExternalSecret's missing target Secret.
     pub fn external_secret_target(subject: &crate::external_secrets::Subject) -> Self {
         Self {

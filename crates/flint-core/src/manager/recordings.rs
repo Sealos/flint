@@ -426,13 +426,25 @@ impl ClusterManager {
     /// definition, so a start on a context that moved, or that another user, token, exec plugin
     /// or TLS setting changed, records nothing.
     fn recording_read_changed(&self, cluster: &str, read: &RecordingRead) -> Option<String> {
+        self.read_changed(cluster, &read.server, read.definition, read.fingerprint)
+    }
+
+    /// Why `cluster` is no longer on `server`, the confirmed `definition` and the whole
+    /// definition `fingerprint` something was read on, if it is not ([`Self::recording_read_changed`]).
+    pub(super) fn read_changed(
+        &self,
+        cluster: &str,
+        server: &str,
+        definition: u64,
+        fingerprint: u64,
+    ) -> Option<String> {
         let Some(slot) = self.cluster(cluster) else {
             return Some(format!("cluster \"{cluster}\" no longer exists"));
         };
         let now = slot.info.server.as_deref();
-        let same = now == Some(read.server.as_str())
-            && self.contexts.shown(cluster, now).definition == read.definition
-            && slot.fingerprint == Some(read.fingerprint);
+        let same = now == Some(server)
+            && self.contexts.shown(cluster, now).definition == definition
+            && slot.fingerprint == Some(fingerprint);
         (!same).then(|| format!("\"{cluster}\" changed since this was read. Try again."))
     }
 

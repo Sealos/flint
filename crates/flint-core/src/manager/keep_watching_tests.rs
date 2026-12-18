@@ -2074,3 +2074,68 @@ async fn a_failure_goes_once_the_cluster_is_served_elsewhere() {
     assert!(!manager.keep.retry_at.contains_key("other"));
     assert_eq!(manager.keep_watching_views()["other"].connect_failure, None);
 }
+
+/// What `id`'s card would have been read on now: its server, confirmed definition and whole
+/// definition.
+fn read_on_now(manager: &ClusterManager, id: &str) -> crate::handle::ReadOn {
+    let slot = manager.cluster(id).unwrap();
+    let server = slot.info.server.clone().expect("a server");
+    crate::handle::ReadOn {
+        definition: manager.contexts.shown(id, Some(&server)).definition,
+        fingerprint: slot.fingerprint.expect("a fingerprint"),
+        server,
+    }
+}
+
+// #1332: a problem row's logs on a cluster kept watching in the background read through its
+// kept feed's read client. Its slot stays disconnected: nothing connects for them.
+#[tokio::test]
+async fn bound_logs_of_a_watched_cluster_read_through_its_kept_feed() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    watched_other(&mut manager).await;
+    let slot = manager.cluster("other").unwrap();
+    assert!(slot.client.is_none());
+    assert!(matches!(slot.state, ConnectionState::Disconnected));
+    let on = read_on_now(&manager, "other");
+    let pin = manager.session_pin("other");
+
+    assert!(manager.read_log_client("other", &pin, &on).is_ok());
+    let slot = manager.cluster("other").unwrap();
+    assert!(slot.connect_task.is_none(), "no connection was started");
+    assert!(matches!(slot.state, ConnectionState::Disconnected));
+}
+
+// #1332: once the context's definition moves, a bound session's lookup fails as a cluster
+// error, which an open stream's recheck ends on (`PodFeed`, `WorkloadFeed` keep only those).
+#[tokio::test]
+async fn bound_logs_end_as_a_cluster_error_once_the_definition_moves() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "dev");
+    watched_other(&mut manager).await;
+    let on = read_on_now(&manager, "other");
+    let pin = manager.session_pin("other");
+    assert!(
+        manager.read_log_client("other", &pin, &on).is_ok(),
+        "streaming"
+    );
+
+    // `other` now signs in as another user on the same server.
+    let path = plugin.dir.path().join("kubeconfig");
+    let yaml = std::fs::read_to_string(&path).unwrap().replace(
+        "- name: s\n  user: {}\n",
+        "- name: s\n  user:\n    token: another\n",
+    );
+    std::fs::write(&path, yaml).unwrap();
+    manager.reload_kubeconfig().await;
+    sync(&mut manager);
+    assert_ne!(read_on_now(&manager, "other"), on, "another definition");
+
+    let ended = manager
+        .read_log_client("other", &pin, &on)
+        .err()
+        .expect("the read moved");
+    assert!(ended.is_cluster(), "{}", ended.message);
+}

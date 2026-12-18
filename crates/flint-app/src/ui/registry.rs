@@ -939,6 +939,39 @@ pub struct OpenCrossClusterProblem {
     pub(in crate::ui) feed: Option<super::dashboard::FeedId>,
 }
 
+/// Open the menu of a problem row drawn on Home or the set dashboard, named by its element id,
+/// beside the row: its Logs, Previous Logs, Record, Investigate and Snooze. Refused once the
+/// row is no longer drawn.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = home, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowProblemRowMenu {
+    pub row: String,
+}
+
+/// Open the logs of the pod or workload a problem row on Home or the set dashboard names, its
+/// previous instance with `previous`, without selecting its cluster: through the connection
+/// the cluster already has, and only while that is the definition the row was read on. Refused
+/// while the cluster is not connected (open the cluster to sign in) and once the row is gone.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = home, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenProblemLogs {
+    pub row: String,
+    #[serde(default)]
+    pub previous: bool,
+}
+
+/// Copy a read-only prompt for an agent about a problem row on Home or the set dashboard. It
+/// writes nothing, starts no agent and selects no cluster. Refused once the row is gone, when
+/// its cluster changed since it was read, or when a name in it can't be passed on safely.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = home, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct InvestigateProblem {
+    pub row: String,
+}
+
 /// Restart or scale a workload on the clusters Home's problem list shows it on (UP-103), through
 /// the same review, plan, confirmation and run as a fleet action from a cluster set. Refused
 /// unless Home shows the workload's problem on exactly these clusters, each still on the
@@ -2489,7 +2522,7 @@ const DASHBOARD_PLAIN: &str = "Dashboard && !Input";
 pub const HOME: &str = "Home";
 /// Plain keys on the home screen, outside a text field.
 const HOME_PLAIN: &str = "Home && !Input";
-/// A focused cross-cluster problem row that can be recorded.
+/// A focused cross-cluster problem row: its menu key, and R where it can be recorded.
 pub const PROBLEM_ROW: &str = "ProblemRow";
 /// Plain keys on a recordable problem row, outside a text field.
 const PROBLEM_ROW_PLAIN: &str = "ProblemRow && !Input";
@@ -2498,7 +2531,7 @@ const LIST_ALONE: &str = "ResourceList && !Input";
 /// The port-forward panel's key context.
 pub const PORT_FORWARDS: &str = "PortForwards";
 /// Show Row Menu applies to both the resource list and the forwards panel.
-const ROW_MENU: &str = "(ResourceList || PortForwards) && !Input";
+const ROW_MENU: &str = "(ResourceList || PortForwards || ProblemRow) && !Input";
 /// The list's text filter.
 const LIST_FILTER: &str = "ResourceList > Input";
 /// The bottom dock's key context.
@@ -2864,6 +2897,16 @@ const HOME_FLEET: &[Arg] = &[
         "the clusters Home shows its problem on",
         ArgKind::List,
     ),
+];
+const PROBLEM_ROW_ARG: &[Arg] = &[arg("row", "the problem row's element id", ArgKind::Text)];
+const PROBLEM_LOGS: &[Arg] = &[
+    arg("row", "the problem row's element id", ArgKind::Text),
+    Arg {
+        name: "previous",
+        description: "true for the previous instance of the row's pod",
+        required: false,
+        kind: ArgKind::Bool,
+    },
 ];
 const HOME_PROBLEM: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
@@ -4210,6 +4253,28 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             OBJECT,
         )
         .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowProblemRowMenu>(
+            "Show Problem Row Menu…",
+            "Open the menu of a problem row on Home or the set dashboard.",
+            PROBLEM_ROW_ARG,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<OpenProblemLogs>(
+            "Open Problem Logs…",
+            "Open the logs of the pod or workload a problem row names, on its cluster's own \
+             connection, without selecting the cluster.",
+            PROBLEM_LOGS,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<InvestigateProblem>(
+            "Investigate Problem…",
+            "Copy a read-only prompt for an agent about a problem row. Writes nothing.",
+            PROBLEM_ROW_ARG,
+        )
+        .of(C::Detail, S::Workspace)
         .hidden(),
         Spec::with_args::<FleetFromHomeProblem>(
             "Start Fleet Action From Home Problem…",

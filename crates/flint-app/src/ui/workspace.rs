@@ -265,6 +265,15 @@ enum MainPanes {
 const PANE_SAVE_DELAY: Duration = Duration::from_millis(400);
 
 /// How long pane changes pause before they are saved: [`PANE_SAVE_DELAY`], or the test harness's.
+/// The tab binding ([`TabCluster::bound_to`]) of a session bound to `read_on`: never `0`, which
+/// is an unbound tab's.
+fn read_binding(read_on: &flint_core::handle::ReadOn) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (&read_on.server, read_on.definition, read_on.fingerprint).hash(&mut hasher);
+    hasher.finish().max(1)
+}
+
 fn pane_save_delay() -> Duration {
     #[cfg(feature = "automation")]
     if let Some(ms) = std::env::var(super::automation::PANE_SAVE_DELAY_ENV)
@@ -419,6 +428,12 @@ pub struct Workspace {
     /// The name last copied from a row's menu, shown as "Copied" for a moment.
     pub(super) copied_name: Option<String>,
     pub(super) _copied_name: Task<()>,
+    /// The menu of a problem row on Home or the set dashboard, named by the row's element id.
+    pub(super) problem_menus: super::row_menu::RowMenus<String>,
+    /// The problem rows drawn while that menu is open, so it closes once its row is gone.
+    pub(super) problem_rows_drawn: Option<Vec<String>>,
+    /// What the open problem row menu's row was read on when it opened.
+    pub(super) problem_menu_read: Option<super::dashboard::cross_cluster::RowRead>,
     /// Lists the pods Show Pods opens a list of.
     pub(super) _show_pods: Task<()>,
     /// The review a resource action is waiting for.
@@ -667,6 +682,9 @@ impl Workspace {
             recording_actions: Default::default(),
             copied_name: None,
             _copied_name: Task::ready(()),
+            problem_menus: Default::default(),
+            problem_rows_drawn: None,
+            problem_menu_read: None,
             _show_pods: Task::ready(()),
             _write_review: Task::ready(()),
             fleet_run: None,
@@ -893,12 +911,59 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let core = self.session_core(member.as_ref(), cx);
+        self.open_log_tab(
+            request,
+            member,
+            0,
+            |request, window, cx| LogView::at(core, request, server, window, cx),
+            focus,
+            window,
+            cx,
+        );
+    }
+
+    /// As [`Self::open_logs_bound`], the session bound to what its object was read on too
+    /// ([`flint_core::handle::ReadOn`]).
+    pub(in crate::ui) fn open_logs_read(
+        &mut self,
+        request: LogRequest,
+        member: Option<flint_core::handle::AdmittedMember>,
+        read_on: flint_core::handle::ReadOn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.session_core(member.as_ref(), cx);
+        let binding = read_binding(&read_on);
+        self.open_log_tab(
+            request,
+            member,
+            binding,
+            |request, window, cx| LogView::read_on(core, request, read_on, window, cx),
+            true,
+            window,
+            cx,
+        );
+    }
+
+    /// Opens a log tab, or shows the one reading the same on the same cluster with the same
+    /// `binding` ([`TabCluster::bound_to`], `0` for none).
+    #[allow(clippy::too_many_arguments)]
+    fn open_log_tab(
+        &mut self,
+        request: LogRequest,
+        member: Option<flint_core::handle::AdmittedMember>,
+        binding: u64,
+        view: impl FnOnce(LogRequest, &mut Window, &mut Context<LogView>) -> LogView,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = TabKey::Logs(request.clone());
-        let cluster = self.tab_cluster(&key, cx);
+        let cluster = self.tab_cluster(&key, cx).bound_to(binding);
         let id = self.open_tab(
             key,
             cluster,
-            |window, cx| DockTab::Logs(cx.new(|cx| LogView::at(core, request, server, window, cx))),
+            |window, cx| DockTab::Logs(cx.new(|cx| view(request, window, cx))),
             focus,
             window,
             cx,
@@ -4954,6 +5019,9 @@ impl Render for Workspace {
         self.close_finished_held_edit(window, cx);
         self.settings_follow_dialog(window, cx);
         self.home_follow_main(window, cx);
+        // The open menu of a problem row, over everything but the palette.
+        self.follow_problem_rows(cx);
+        let problem_menu = row_menu::drawn_row_menu(&*self, window, cx);
         self.recordings_follow_main(cx);
         self.follow_set_focus(window);
         self.external_secrets_follow_main(cx);
@@ -5132,6 +5200,7 @@ impl Render for Workspace {
                         el.child(self.render_dock(window_height, main_under_traffic_lights, theme))
                     }),
             )
+            .children(problem_menu)
             .when_some(self.palette.as_ref(), |el, (palette, _)| {
                 // Over everything, near the top, as in Zed. The overlay itself takes no clicks.
                 el.child(
@@ -5259,6 +5328,9 @@ mod home_tests;
 
 #[path = "workspace_keys.rs"]
 mod keys;
+
+#[path = "workspace_problem_menu.rs"]
+mod problem_menu;
 
 #[path = "workspace_problems.rs"]
 pub(in crate::ui) mod problems;

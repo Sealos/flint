@@ -143,6 +143,7 @@ impl Workspace {
     /// Every workspace action and its handler, for [`Bind`].
     pub fn bind_actions<B: Bind<Self>>(bind: B) -> B {
         let bind = Self::bind_recording_actions(Self::bind_row_actions(bind));
+        let bind = Self::bind_problem_menu_actions(bind);
         bind.bind::<ToggleCommandPalette>(|this, _, window, cx| {
             this.toggle_palette_in(Mode::Actions, window, cx)
         })

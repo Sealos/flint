@@ -291,7 +291,8 @@ impl LogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_session(core, request, None, window, cx)
+        let session = core.open_logs(&request.cluster, request.subject.clone(), request.options());
+        Self::with_session(core, session, request, window, cx)
     }
 
     /// The tab for `request` on its context at `server`, as the cluster list shows it now: the
@@ -303,25 +304,40 @@ impl LogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_session(core, request, Some(server), window, cx)
+        let session = core.open_logs_at(
+            &request.cluster,
+            server.as_deref(),
+            request.subject.clone(),
+            request.options(),
+        );
+        Self::with_session(core, session, request, window, cx)
+    }
+
+    /// The tab for `request` on what its object was read on: the session reads nothing unless
+    /// the context is still on that server and whole definition when the core takes it.
+    pub fn read_on(
+        core: CoreHandle,
+        request: LogRequest,
+        read_on: flint_core::handle::ReadOn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let session = core.open_logs_read(
+            &request.cluster,
+            read_on,
+            request.subject.clone(),
+            request.options(),
+        );
+        Self::with_session(core, session, request, window, cx)
     }
 
     fn with_session(
         core: CoreHandle,
+        session: LogSession,
         request: LogRequest,
-        server: Option<Option<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let session = match server {
-            Some(server) => core.open_logs_at(
-                &request.cluster,
-                server.as_deref(),
-                request.subject.clone(),
-                request.options(),
-            ),
-            None => core.open_logs(&request.cluster, request.subject.clone(), request.options()),
-        };
         let pump = Self::pump(&session, cx);
         let list = ListState::new(0, ListAlignment::Top, px(LINE_HEIGHT * 20.));
         list.set_follow_mode(FollowMode::Tail);

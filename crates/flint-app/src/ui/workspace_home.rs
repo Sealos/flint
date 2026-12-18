@@ -746,6 +746,7 @@ impl Workspace {
                 &names,
             )
             .expandable(self.home.problems_expanded)
+            .keep_focus_of(&self.home.problems)
         };
         let versions = home::versions(&watched);
         let coverage = home::FleetCoverage::of(&watched);
