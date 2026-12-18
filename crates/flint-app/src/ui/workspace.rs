@@ -5279,7 +5279,7 @@ mod narrow_layout_tests;
 mod state;
 
 #[path = "workspace_unapplied.rs"]
-mod unapplied;
+pub(in crate::ui) mod unapplied;
 
 /// A sidebar row's keep-watching toggle, once the core has reported it.
 type KeepRowState = Option<KeepWatchView>;

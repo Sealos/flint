@@ -20,6 +20,8 @@ use serde_json::Value;
 
 use super::access::Gated;
 use super::{DetailEvent, DetailTab, DetailView, Fetch, protected_reason};
+use crate::ui::confirm;
+use crate::ui::workspace::unapplied;
 use crate::ui::write_binding::ConnectionGuard;
 use crate::ui::write_confirm;
 use crate::ui::yaml_diff::patch;
@@ -924,11 +926,37 @@ impl DetailView {
         }
     }
 
-    pub(super) fn cancel_edit(&mut self, cx: &mut Context<Self>) {
-        if self.can_cancel_edit() {
+    /// Cancel: a clean draft closes at once, a changed one asks first (#1328), as leaving the
+    /// pane does. Discard drops the edit only if it is still the one asked about; Keep editing
+    /// changes nothing.
+    pub(super) fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_cancel_edit() {
+            return;
+        }
+        if !self.has_unapplied_edit(cx) {
             self.edit = None;
             cx.notify();
+            return;
         }
+        if confirm::any_open(window, cx) {
+            return;
+        }
+        let Some(editor) = self.edit.as_ref().map(|edit| edit.editor.clone()) else {
+            return;
+        };
+        let view = cx.weak_entity();
+        confirm::open(
+            window,
+            cx,
+            unapplied::dialog(self.object()),
+            move |window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    if view.edit.as_ref().is_some_and(|edit| edit.editor == editor) {
+                        view.discard_edit(window, cx);
+                    }
+                });
+            },
+        );
     }
 
     /// Whether leaving this pane would lose typed text. Also while a confirmed write runs: the
