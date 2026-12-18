@@ -1041,6 +1041,13 @@ Deferred until cluster sets are scheduled (#199).
   on the row's cluster without selecting it, through the connection that cluster already has, and only while it is
   on the definition the row was read on. A cluster with no connection offers Open the cluster instead, and nothing
   signs in. Snooze acts on the alert entry the problem raised. Closing the menu gives focus back to the row.
+- A row about a workload also offers its logs merged across clusters (#1345): on Home, "Logs on all N clusters" when
+  the same workload has a problem row on several clusters; on the set dashboard, "Logs on every member" (also Open
+  Set Workload Logs from the palette). One dock tab reads the workload on each cluster, up to 5, each line labelled
+  with its cluster and merged by time. Each cluster is read as its own Logs are: through the connection it already
+  has, only while it is on what it was read on, and never with a sign-in. A cluster that can't be read is listed in
+  the tab with why, and one that changes while reading ends with a cluster error while the others go on. Retry
+  failed streams starts each failed pod stream again.
 - Tests: ui and e2e (`app/cluster_sets.rs`).
 
 ### UP-129 See my External Secrets at a glance

@@ -920,6 +920,18 @@ impl CrossClusterProblems {
         })
     }
 
+    /// Each cluster with a row whose logs are `subject`, and what that row was read on: every
+    /// row in the list, also those in a collapsed group or past the rows drawn.
+    pub fn reads_of<'a>(
+        &'a self,
+        subject: &'a LogSubject,
+    ) -> impl Iterator<Item = (flint_core::ClusterId, Option<RowRead>)> + 'a {
+        self.rows
+            .iter()
+            .filter(move |row| row.logs.as_ref().ok() == Some(subject))
+            .filter_map(|row| Some((row.open.cluster.clone()?, row.read.clone())))
+    }
+
     pub fn contains(&self, action: &OpenCrossClusterProblem) -> bool {
         self.members().any(|row| {
             row.open == action.object

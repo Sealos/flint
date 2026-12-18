@@ -49,7 +49,7 @@ impl Workspace {
 
     pub(super) fn guard_row_actions(guards: Guards<Self>) -> Guards<Self> {
         // A problem row's menu on Home and the set dashboard too.
-        Self::problem_menu_guards(guards)
+        Self::set_log_guards(Self::problem_menu_guards(guards))
             .add::<CopyRowName>(
                 |_, _| true,
                 |_, a, _| match a.name.trim().is_empty() {

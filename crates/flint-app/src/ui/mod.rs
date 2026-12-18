@@ -87,6 +87,7 @@ mod resource_actions;
 mod row_menu;
 mod row_menu_cursor;
 mod set_kinds;
+mod set_log_view;
 mod set_members;
 mod set_watch;
 mod settings_auto_record;

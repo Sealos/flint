@@ -1060,8 +1060,8 @@ pub struct DockState {
 pub struct TabState {
     /// What `dock::ActivateTab` and `dock::CloseTab` take.
     pub id: u64,
-    /// `pod_logs`, `workload_logs`, `previous_logs`, `shell`, `compare`, `port_forwards` or
-    /// `helm_releases`.
+    /// `pod_logs`, `workload_logs`, `previous_logs`, `set_logs`, `shell`, `compare`,
+    /// `port_forwards` or `helm_releases`.
     pub kind: &'static str,
     /// The title in full (the tab cuts it in the middle).
     pub title: String,
@@ -1082,6 +1082,41 @@ pub struct TabState {
     pub compare: Option<CompareTabState>,
     /// For Helm release tabs.
     pub helm: Option<HelmTabState>,
+    /// For a workload's logs merged across clusters.
+    pub set_logs: Option<SetLogsTabState>,
+}
+
+/// One workload's logs across clusters (#1345).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SetLogsTabState {
+    /// `Deployment demo/web`.
+    pub workload: String,
+    /// Each cluster asked for, in order.
+    pub members: Vec<SetLogMemberState>,
+    /// Lines the tab holds now.
+    pub total: usize,
+    /// The newest of them, oldest first.
+    pub last_lines: Vec<SetLogLineState>,
+}
+
+/// One cluster of a merged log tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SetLogMemberState {
+    pub cluster: String,
+    /// The name its lines are labelled with.
+    pub shown: String,
+    /// What its session is doing, or why it is not read.
+    pub status: String,
+    /// It has a session.
+    pub reading: bool,
+}
+
+/// One merged line: its cluster, its `pod/container` and its text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SetLogLineState {
+    pub cluster: String,
+    pub source: Option<String>,
+    pub text: String,
 }
 
 /// The selected pane of a Helm release tab.
