@@ -460,6 +460,7 @@ pub(crate) struct Pending {
     /// `None` once appended.
     entry: Option<Box<Entry>>,
     noted: Arc<Mutex<Noted>>,
+    _under_way: UnderWay,
 }
 
 impl Pending {
@@ -634,6 +635,7 @@ struct Shared {
     dir: PathBuf,
     jobs: OnceLock<Option<mpsc::Sender<Job>>>,
     status: Arc<Status>,
+    under_way: watch::Sender<usize>,
 }
 
 struct Status {
@@ -641,6 +643,16 @@ struct Status {
     changed: watch::Sender<u64>,
     unsaved: AtomicUsize,
     lost: AtomicUsize,
+}
+
+/// Something that adds its entries when it ends, for [`ActionLog::flush`] to wait for. A field,
+/// so it is dropped after its owner's `Drop` added them.
+struct UnderWay(watch::Sender<usize>);
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
 }
 
 enum Job {
@@ -659,7 +671,13 @@ impl ActionLog {
                 unsaved: AtomicUsize::new(0),
                 lost: AtomicUsize::new(0),
             }),
+            under_way: watch::channel(0).0,
         }))
+    }
+
+    fn under_way(&self) -> UnderWay {
+        self.0.under_way.send_modify(|count| *count += 1);
+        UnderWay(self.0.under_way.clone())
     }
 
     /// The entry of `intent`, about to run.
@@ -705,6 +723,7 @@ impl ActionLog {
                 fleet,
             })),
             noted: Arc::default(),
+            _under_way: self.under_way(),
         }
     }
 
@@ -778,16 +797,19 @@ impl ActionLog {
         }
     }
 
-    /// Waits until everything appended before this call was tried, for a quit: the process ends
-    /// without waiting for the log's thread.
+    /// Waits until the writes under way have ended and every entry was tried, for a quit: the
+    /// process ends without waiting for the log's thread. Bound it, since a write may wait long
+    /// for its cluster.
     pub(crate) fn flush(&self) -> impl Future<Output = ()> + Send + use<> {
-        let (done, flushed) = oneshot::channel();
-        // Nothing to wait for if nothing was ever logged or read.
-        if self.0.jobs.get().is_some() {
-            let _ = self.send(Job::Flush(done));
-        }
+        let log = self.clone();
         async move {
-            let _ = flushed.await;
+            let _ = log.0.under_way.subscribe().wait_for(|n| *n == 0).await;
+            // Nothing to wait for if nothing was ever logged or read.
+            if log.0.jobs.get().is_some() {
+                let (done, flushed) = oneshot::channel();
+                let _ = log.send(Job::Flush(done));
+                let _ = flushed.await;
+            }
         }
     }
 

@@ -49,6 +49,7 @@ fn pending(log: &ActionLog, name: &str) -> Pending {
         log: log.clone(),
         entry: Some(Box::new(entry(name))),
         noted: Arc::default(),
+        _under_way: log.under_way(),
     }
 }
 
@@ -333,6 +334,36 @@ async fn a_flush_waits_for_what_was_logged_before_it() {
     log.flush().await;
     let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
     assert_eq!(text.lines().count(), 20);
+}
+
+// covers UP-166: quitting while a write waits for its answer stops it; its entry is still kept.
+#[tokio::test]
+async fn a_flush_waits_for_a_write_under_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = ActionLog::new(dir.path());
+    let write = tokio::spawn(pending(&log, "web").run(async {
+        note_sending();
+        std::future::pending().await
+    }));
+    tokio::task::yield_now().await;
+    let flush = log.flush();
+    tokio::pin!(flush);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut flush)
+            .await
+            .is_err(),
+        "the write has not ended"
+    );
+    write.abort();
+    flush.await;
+    let read = log.read().await.unwrap();
+    assert!(
+        matches!(read.entries[0].outcome, Outcome::Unclear { .. }),
+        "{:?}",
+        read.entries
+    );
+    let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+    assert_eq!(text.lines().count(), 1);
 }
 
 #[test]

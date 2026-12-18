@@ -1477,7 +1477,8 @@ Deferred until cluster sets are scheduled (#199).
   cannot be saved is said on the screen, and tried again with the next change.
 - Opening a shell and forwarding a port are not listed.
 - Tests: unit (`crates/flint-core/src/action_log_tests.rs`), ui (`crates/flint-app/src/ui/action_log_tests.rs`), e2e
-  (`crates/flint-e2e/tests/action_log.rs`: an entry for each kind of write and each fleet member).
+  (`crates/flint-e2e/tests/action_log.rs`: an entry for each kind of write and each fleet member), app e2e
+  (`crates/flint-e2e/tests/app/action_log.rs`: a change is listed, and kept when Flint quits right after it).
 
 ### UP-158 Give the list more room
 - **When** I collapse the cluster sidebar (Cmd-B, or View > Hide Cluster Sidebar), the navigation pane (Cmd-Alt-B, or

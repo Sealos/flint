@@ -267,11 +267,12 @@ pub fn run(boot: Bootstrap) {
             if let Some(file) = &instance_file {
                 file.remove();
             }
-            // Asked for now, so it is written while the plugins end.
+            // GPUI closes the windows after this, before it waits for the futures: that stops
+            // their writes, which then add their entries. The plugins end meanwhile.
             let logged = quitting.flush_action_log();
             async move {
-                plugins.await;
                 logged.await;
+                plugins.await;
                 flush.finish().await;
             }
         })

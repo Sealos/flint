@@ -1163,8 +1163,9 @@ impl CoreHandle {
         self.action_log.read()
     }
 
-    /// Waits until the action log has written everything logged before this call. Call it on the
-    /// way out, which does not wait for the log's thread.
+    /// Waits until the writes under way have ended and the action log has written their entries.
+    /// For the way out, which does not wait for the log's thread, and within a bound: a write may
+    /// wait long for its cluster.
     pub fn flush_action_log(&self) -> impl Future<Output = ()> + Send + use<> {
         self.action_log.flush()
     }
