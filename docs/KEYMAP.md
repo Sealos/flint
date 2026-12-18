@@ -33,6 +33,13 @@ Cmd-Shift-A (Ctrl-Shift-A on Linux) opens the sidebar Alerts view, as do View > 
 the command palette and the tray. Both keymaps support it. Tab and Shift-Tab move between filters and row
 actions. Open Actions to acknowledge or snooze an alert. Escape dismisses the menu.
 
+## Text size
+
+View > Bigger Text (Cmd-= or Cmd-+), Smaller Text (Cmd--) and Actual Size (Cmd-0) change the size of the text in
+every window, one pixel at a time from 11 to 22 px; Actual Size returns to the default 15 px. On Linux the keys use
+Ctrl. They work with either keymap and everywhere in the window, text fields, shell tabs and log tabs included: a
+shell tab's shell never gets these keys. The size is remembered across restarts as `text_size` in `settings.toml`.
+
 ## Where the keys work
 
 The letters work in the window, but never in a text field (the list's filter, the log search, a settings field, the

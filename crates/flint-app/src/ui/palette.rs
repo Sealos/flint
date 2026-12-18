@@ -1132,7 +1132,7 @@ impl CommandPalette {
                     h_flex()
                         .id(("palette-row", ix))
                         .aria_label(texts.label.clone())
-                        .h(px(ROW_HEIGHT))
+                        .h(crate::ui::text_size::at_base(ROW_HEIGHT))
                         .w_full()
                         .px_3()
                         .gap_2()
@@ -1603,7 +1603,7 @@ impl Render for CommandPalette {
                     div().border_t_1().border_color(theme.border).py_1().child(
                         uniform_list("palette-rows", rows, cx.processor(Self::render_rows))
                             .track_scroll(&self.scroll)
-                            .h(px(list_height)),
+                            .h(crate::ui::text_size::at_base(list_height)),
                     ),
                 )
             })

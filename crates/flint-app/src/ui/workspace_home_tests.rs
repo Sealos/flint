@@ -1841,11 +1841,30 @@ async fn home_since_last_looked_shows_earlier_run_incidents_and_clears_on_acknow
         }
         render(cx, &t);
         assert!(shown(cx, &t, "home-since-last-looked"));
+        // Folded, the cluster is one line of counts.
+        assert!(find_dyn(cx, "home-since-cluster-kind-alpha".to_owned()));
+        assert!(!find_dyn(cx, format!("home-since-row-{new_tag}")));
+        dispatch(
+            cx,
+            &t,
+            "workspace::ToggleSinceLastLookedCluster",
+            json!({ "cluster": "kind-alpha" }),
+        );
+        render(cx, &t);
         assert!(find_dyn(cx, format!("home-since-row-{new_tag}")));
         assert!(find_dyn(cx, format!("home-since-open-{new_tag}")));
         assert!(find_dyn(cx, format!("home-since-recording-{new_tag}")));
         assert!(find_dyn(cx, format!("home-since-ack-{new_tag}")));
         assert!(!find_dyn(cx, format!("home-since-row-{old_tag}")));
+        // Folded again for the other layout.
+        dispatch(
+            cx,
+            &t,
+            "workspace::ToggleSinceLastLookedCluster",
+            json!({ "cluster": "kind-alpha" }),
+        );
+        render(cx, &t);
+        assert!(!find_dyn(cx, format!("home-since-row-{new_tag}")));
     }
 
     // Acknowledging via the existing inbox acknowledge clears the strip.

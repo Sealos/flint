@@ -48,6 +48,7 @@ use super::super::registry::{
 };
 use super::super::row_menu::{self, RowMenu, RowMenuHost, RowMenus};
 use super::super::set_members;
+use super::super::text_size::{self, at_base};
 use super::super::ui_state::set_key;
 use super::problems::{self, ClusterProblems, MemberFilter, ProblemFilter, ProblemListKind};
 use super::{
@@ -223,6 +224,8 @@ pub struct CombinedResourceList {
     remeasure: bool,
     pub(in super::super) drawn: Vec<(usize, f32)>,
     laid_out_width: Option<f32>,
+    /// How much bigger than the default the text was last drawn ([`text_size::zoom`]).
+    zoom: f32,
     scroll: UniformListScrollHandle,
     hscroll: ScrollHandle,
     focus: FocusHandle,
@@ -309,6 +312,7 @@ impl CombinedResourceList {
             remeasure: false,
             drawn: Vec::new(),
             laid_out_width: None,
+            zoom: 1.,
             scroll: UniformListScrollHandle::new(),
             hscroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -401,7 +405,13 @@ impl CombinedResourceList {
             return;
         };
         let rows = self.scroll.0.borrow().base_handle.clone();
-        let position = row_menu_anchor(self.hscroll.bounds(), rows.bounds(), rows.offset().y, line);
+        let position = row_menu_anchor(
+            self.hscroll.bounds(),
+            rows.bounds(),
+            rows.offset().y,
+            line,
+            px(ROW_HEIGHT * self.zoom),
+        );
         row_menu::show_row_menu(self, id, position, window, cx);
     }
 
@@ -1301,7 +1311,7 @@ impl CombinedResourceList {
         h_flex()
             .id(SharedString::from(format!("group-{cluster}")))
             .aria_label(format!("{} ({})", member.display_name(), group.count))
-            .h(px(ROW_HEIGHT))
+            .h(at_base(ROW_HEIGHT))
             .w_full()
             .px_2()
             .gap_2()
@@ -1355,7 +1365,7 @@ impl CombinedResourceList {
         let columns = &self.shown.columns;
         let member = &list.members()[at.member()];
         let Some(info) = list.row_info(at) else {
-            return div().h(px(ROW_HEIGHT)).into_any_element();
+            return div().h(at_base(ROW_HEIGHT)).into_any_element();
         };
         let ready = ready_col.and_then(|col| list.ready_facts(at, col));
         let ready_health = ready.map(ReplicaFacts::health);
@@ -1377,7 +1387,7 @@ impl CombinedResourceList {
         let ncols = columns.len().max(1);
         let mut el = h_flex()
             .id(SharedString::from(row_id(member.cluster(), info.uid)))
-            .h(px(ROW_HEIGHT))
+            .h(at_base(ROW_HEIGHT))
             .w_full()
             .relative()
             .when(is_selected, |el| {
@@ -1491,7 +1501,7 @@ impl CombinedResourceList {
                     .gap_1()
                     .px_2()
                     .min_w_0()
-                    .w(px(width))
+                    .w(at_base(width))
                     .flex_none()
                     .when(mono, |el| el.font_family(theme.mono_font_family.clone()))
                     .map(|el| match tone {
@@ -1541,7 +1551,7 @@ impl CombinedResourceList {
 
     fn render_header(&self, theme: &Theme) -> impl IntoElement {
         let mut header = h_flex()
-            .h(px(super::COLUMN_HEADER_HEIGHT))
+            .h(at_base(super::COLUMN_HEADER_HEIGHT))
             .w_full()
             .flex_none()
             .bg(theme.table_head)
@@ -1581,7 +1591,7 @@ impl CombinedResourceList {
                             .hover(|el| el.bg(theme.table_hover))
                             .on_click(registry::on_click_in(focus, click))
                     })
-                    .w(px(width))
+                    .w(at_base(width))
                     .flex_none()
                     .when(numeric, |el| el.justify_end())
                     .child(div().truncate().child(name))
@@ -2154,8 +2164,10 @@ impl RowMenuHost for CombinedResourceList {
 
 impl Render for CombinedResourceList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Column widths are laid out at the default text size and drawn scaled with the text.
+        self.zoom = text_size::zoom(window);
         let width = self.hscroll.bounds().size.width;
-        let available = (width > px(0.)).then(|| f32::from(width));
+        let available = (width > px(0.)).then(|| f32::from(width) / self.zoom);
         if available != self.laid_out_width {
             self.laid_out_width = available;
             let this = cx.weak_entity();
@@ -2187,7 +2199,7 @@ impl Render for CombinedResourceList {
                             v_flex()
                                 .h_full()
                                 .w_full()
-                                .min_w(px(total_width))
+                                .min_w(at_base(total_width))
                                 .child(self.render_header(theme))
                                 .child(
                                     uniform_list("rows", lines, processor)

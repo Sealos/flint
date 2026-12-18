@@ -138,6 +138,9 @@ pub enum Command {
     /// Set the appearance (light, dark, or following macOS) and write it to `settings.toml`. The
     /// change arrives back as `Event::SettingsChanged`.
     SetAppearance(Appearance),
+    /// Set the base text size in pixels (kept within `settings::TEXT_SIZE_RANGE`) and write it to
+    /// `settings.toml`. The change arrives back as `Event::SettingsChanged`.
+    SetTextSize(u32),
     /// Turn desktop notifications on or off and write it to `settings.toml`. The change arrives
     /// back as `Event::SettingsChanged`.
     SetDesktopNotifications(bool),

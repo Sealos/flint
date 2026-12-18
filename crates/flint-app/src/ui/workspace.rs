@@ -2761,7 +2761,7 @@ impl Workspace {
                                 div()
                                     .min_w_0()
                                     .text_sm()
-                                    .line_height(px(18.))
+                                    .line_height(crate::ui::text_size::at_base(18.))
                                     .truncate()
                                     .when(is_active, |el| {
                                         el.text_color(theme.list_highlight_foreground)
@@ -2777,7 +2777,7 @@ impl Workspace {
                             .id(SharedString::from(format!("cluster-server-{name}")))
                             .aria_label(subtitle)
                             .text_xs()
-                            .line_height(px(14.))
+                            .line_height(crate::ui::text_size::at_base(14.))
                             .truncate()
                             .text_color(theme.muted_foreground)
                             // Fitted by part priority (keeping ARN cluster names and host ports
@@ -4257,19 +4257,21 @@ fn render_lock_button(
         (button, tip)
     };
     let cluster = name.to_owned();
-    let menu =
-        button
-            .tooltip(tip)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                entries.iter().fold(menu, |menu, entry| {
-                    menu.item(
-                        PopupMenuItem::new(entry.label()).on_click(registry::on_click_or(
-                            entry.action(cluster.clone()),
-                            |_, _, _| {},
-                        )),
-                    )
-                })
-            });
+    // To the right of the lock, beside the sidebar: above or below it, the tooltip would cover
+    // the cluster names of this row and its neighbours that it describes.
+    let menu = button
+        .tooltip(tip)
+        .tooltip_placement(gpui_kit::component::Placement::Right)
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            entries.iter().fold(menu, |menu, entry| {
+                menu.item(
+                    PopupMenuItem::new(entry.label()).on_click(registry::on_click_or(
+                        entry.action(cluster.clone()),
+                        |_, _, _| {},
+                    )),
+                )
+            })
+        });
     Some(
         div()
             .flex_none()

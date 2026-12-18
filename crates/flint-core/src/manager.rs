@@ -874,6 +874,12 @@ impl ClusterManager {
                 })
                 .await
             }
+            Command::SetTextSize(size) => {
+                self.write_settings("the text size", move |dir| {
+                    settings::set_text_size(dir, size)
+                })
+                .await
+            }
             Command::SetDesktopNotifications(enabled) => {
                 self.write_settings("desktop notifications", move |dir| {
                     settings::set_desktop_notifications(dir, enabled)

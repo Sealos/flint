@@ -20,9 +20,9 @@ const MAX_NOTICE_LINES: usize = 6;
 /// however short the pane gets. A taller message scrolls inside the strip.
 const MAX_PANE_SHARE: f32 = 0.25;
 /// A strip with one line of text or an extra-small control: the least a notice shrinks to.
-const ONE_LINE_HEIGHT: Pixels = px(29.);
+const ONE_LINE_HEIGHT: Rems = Rems(29. / crate::ui::text_size::BASE);
 /// A [`notice_detail`] with its headline and one line of detail.
-const TWO_LINE_HEIGHT: Pixels = px(50.);
+const TWO_LINE_HEIGHT: Rems = Rems(50. / crate::ui::text_size::BASE);
 
 /// `text` wrapped to at most [`MAX_NOTICE_LINES`] lines, with an ellipsis if that cuts it.
 pub(in crate::ui) fn clamped(text: Div) -> Div {
@@ -31,7 +31,7 @@ pub(in crate::ui) fn clamped(text: Div) -> Div {
 
 /// The tinted strip every notice is drawn in, at least `least` tall and within its share of
 /// the pane.
-fn strip(id: impl Into<ElementId>, color: Hsla, least: Pixels) -> Stateful<Div> {
+fn strip(id: impl Into<ElementId>, color: Hsla, least: Rems) -> Stateful<Div> {
     tinted(id, color, least)
         .max_h(relative(MAX_PANE_SHARE))
         .overflow_y_scroll()
@@ -39,7 +39,7 @@ fn strip(id: impl Into<ElementId>, color: Hsla, least: Pixels) -> Stateful<Div> 
 
 /// [`strip`] without its height cap and scroll: a line of a [`notice_stack`], which caps and
 /// scrolls them all, so a line that wraps is never cut inside it.
-fn tinted(id: impl Into<ElementId>, color: Hsla, least: Pixels) -> Stateful<Div> {
+fn tinted(id: impl Into<ElementId>, color: Hsla, least: Rems) -> Stateful<Div> {
     div()
         .id(id)
         .px_3()

@@ -689,7 +689,7 @@ impl CompareView {
                     h_flex()
                         .id(("compare-row", ix))
                         .aria_label(label)
-                        .h(px(ROW_HEIGHT))
+                        .h(crate::ui::text_size::at_base(ROW_HEIGHT))
                         .w_full()
                         .px_3()
                         .gap_3()

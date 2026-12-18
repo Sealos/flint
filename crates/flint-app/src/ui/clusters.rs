@@ -702,6 +702,13 @@ impl ClustersModel {
         self.core.send(Command::SetAppearance(appearance));
     }
 
+    /// Sets the base text size in pixels. Written to `settings.toml`; the change comes back as a
+    /// settings event.
+    pub fn set_text_size(&mut self, size: u32) {
+        // Not `send`, as for the appearance: a text size is no answer to the last error.
+        self.core.send(Command::SetTextSize(size));
+    }
+
     /// Turns desktop notifications on or off. Written to `settings.toml`; the change comes back
     /// as a settings event.
     pub fn set_desktop_notifications(&mut self, enabled: bool) {
