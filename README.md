@@ -105,6 +105,21 @@ Download from the [latest release](https://github.com/Sealos/flint/releases/late
 which takes the latest release when given no tag. Run the commands below in an empty directory, so each pattern
 matches only the files you just downloaded.
 
+### macOS with Homebrew (builds from source)
+
+The [Sealos/homebrew-tap](https://github.com/Sealos/homebrew-tap) formula builds Flint on your Mac from the source of
+the latest release. A local build is not quarantined, so macOS opens it without the first-launch prompt below, and no
+Xcode is needed: the Command Line Tools are enough. The first build takes several minutes.
+
+```sh
+brew install sealos/tap/flint
+ln -sf "$(brew --prefix)/opt/flint/Flint.app" ~/Applications/Flint.app
+```
+
+This puts `flint` on your `PATH` and `Flint.app` in `~/Applications`. `brew upgrade flint` builds the new version
+once the formula moves to it, which happens by hand after each release. To build `master` instead, run
+`brew install --HEAD sealos/tap/flint`, and `brew upgrade --fetch-HEAD flint` to update it.
+
 ### macOS app (DMG)
 
 Releases after v0.2.0 have `Flint.app` in a disk image, `flint-vX.Y.Z-macos-universal.dmg`, for Apple Silicon and
@@ -148,8 +163,8 @@ Dock. Use **Go > Go to Folder** in Finder to open `~/Library/Logs/Flint/`. Befor
 remove cluster names, server URLs and other private details. See [Build and run](#build-and-run) for log levels and rotation.
 
 **The command-line binary.** The app's executable is also the `flint` command, for `flint --version`.
-`flint --help` lists its commands, options and the environment variables it reads. Until the Homebrew cask puts it on
-your `PATH`, link it to `/usr/local/bin/flint`, one stable path for your shell. `-f` replaces a
+`flint --help` lists its commands, options and the environment variables it reads. If you installed the DMG rather than
+the [Homebrew formula](#macos-with-homebrew-builds-from-source), link it to `/usr/local/bin/flint`, one stable path for your shell. `-f` replaces a
 `flint` installed earlier from the command-line archive below:
 
 ```sh
