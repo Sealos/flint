@@ -8,6 +8,8 @@ use serde_json::Value;
 
 use super::closing::{Ending, Losses, Quits, dialog};
 use super::dock_model::LiveSessions;
+use super::quit_prompt::SHOWN_FOR;
+use super::registry::{self, key_hint};
 use super::support_tests::{TestWorkspace, WAIT, open_fake_shell_in, open_workspace};
 use super::view_state::DialogState;
 
@@ -107,7 +109,7 @@ async fn cmd_w_with_no_dock_tabs_closes_the_window(cx: &mut TestAppContext) {
 }
 
 // covers UP-42 (#177): Cmd-Q with a live shell asks first, naming the session. Cancel keeps the
-// window, the tab and its shell; confirming quits. With nothing running it quits at once.
+// window, the tab and its shell; confirming quits. With nothing running no question is asked.
 #[gpui_kit::test]
 async fn cmd_q_with_a_live_shell_asks_first(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -138,7 +140,7 @@ async fn cmd_q_with_a_live_shell_asks_first(cx: &mut TestAppContext) {
     web.set_state(flint_core::ExecState::Exited { code: Some(0) });
     web.pump();
     cx.run_until_parked();
-    t.press_key_of(cx, "flint::Quit");
+    t.quit_by_key(cx);
     assert_eq!(quits(cx), 2);
     assert!(!t.has_dialog(cx));
 }
@@ -606,4 +608,162 @@ async fn the_window_and_help_menus_hold_the_standard_items(cx: &mut TestAppConte
         cx.opened_url().as_deref(),
         Some(env!("CARGO_PKG_REPOSITORY"))
     );
+}
+
+/// The quit shortcut's message over the window, if it shows.
+fn quit_message(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<String> {
+    t.find(cx, "quit-again")
+        .map(|message| message.label().expect("the message has a name").to_owned())
+}
+
+fn press_again_to_quit(keys: &str) -> Option<String> {
+    Some(format!("Press {} again to quit", key_hint(keys)))
+}
+
+/// The quit shortcut pressed, or repeating while `held`, with no release after it.
+fn quit_key_down(cx: &mut TestAppContext, t: &TestWorkspace, held: bool) {
+    use gpui_kit::{InputEvent as _, KeyDownEvent, Keystroke};
+
+    cx.update_window(t.window, |_, window, cx| {
+        window.dispatch_event(
+            KeyDownEvent {
+                keystroke: Keystroke::parse_with_os("secondary-q", cx.platform_info().os).unwrap(),
+                is_held: held,
+                prefer_character_input: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+// covers UP-42: the first Cmd-Q says to press it again and does not quit; the second quits.
+#[gpui_kit::test]
+async fn the_quit_key_quits_on_the_second_press(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open(cx, dir.path()).await;
+    focus_list(cx, &t);
+    assert_eq!(quit_message(cx, &t), None);
+
+    t.press_key_of(cx, "flint::Quit");
+    assert_eq!(quit_message(cx, &t), press_again_to_quit("secondary-q"));
+    assert_eq!(quits(cx), 0);
+    assert!(!t.has_dialog(cx));
+
+    cx.executor().advance_clock(SHOWN_FOR / 2);
+    t.press_key_of(cx, "flint::Quit");
+    assert_eq!(quits(cx), 1);
+    assert_eq!(quit_message(cx, &t), None);
+}
+
+// covers UP-42: the message goes away by itself, and the next press starts over.
+#[gpui_kit::test]
+async fn the_quit_message_times_out(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open(cx, dir.path()).await;
+    for _ in 0..2 {
+        t.press_key_of(cx, "flint::Quit");
+        assert_eq!(quit_message(cx, &t), press_again_to_quit("secondary-q"));
+        cx.executor().advance_clock(SHOWN_FOR);
+        cx.run_until_parked();
+        assert_eq!(quit_message(cx, &t), None);
+        assert_eq!(quits(cx), 0);
+    }
+}
+
+// covers UP-42: holding Cmd-Q down never quits, whether the platform marks the repeats as held
+// or sends a release and a press for each (X11). Pressing it again does.
+#[gpui_kit::test]
+async fn holding_the_quit_key_does_not_quit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open(cx, dir.path()).await;
+    let step = SHOWN_FOR / 10;
+    quit_key_down(cx, &t, false);
+    for _ in 0..5 {
+        cx.executor().advance_clock(step);
+        quit_key_down(cx, &t, true);
+        assert_eq!(quit_message(cx, &t), press_again_to_quit("secondary-q"));
+    }
+    cx.executor().advance_clock(SHOWN_FOR);
+    quit_key_down(cx, &t, true);
+    assert_eq!(quit_message(cx, &t), None, "a repeat starts nothing");
+    assert_eq!(quits(cx), 0);
+
+    // Each of these is a press and a release, the next press right after it.
+    for _ in 0..5 {
+        t.press_key_of(cx, "flint::Quit");
+    }
+    assert_eq!(quits(cx), 0);
+    cx.executor().advance_clock(step);
+    t.press_key_of(cx, "flint::Quit");
+    assert_eq!(quits(cx), 1);
+}
+
+// covers UP-42: with a shell running the first Cmd-Q opens the question, with no message; one
+// that starts while the message shows is asked about on the second press.
+#[gpui_kit::test]
+async fn the_quit_key_goes_straight_to_the_question(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open(cx, dir.path()).await;
+    t.press_key_of(cx, "flint::Quit");
+    assert!(quit_message(cx, &t).is_some());
+    let (_, _web) = open_fake_shell_in(cx, &t, "web");
+    cx.executor().advance_clock(SHOWN_FOR / 10);
+    t.press_key_of(cx, "flint::Quit");
+    assert_eq!(shown_dialog(cx, &t).await.title, "Quit Flint?");
+    assert_eq!(quit_message(cx, &t), None);
+    cancel(cx, &t).await;
+
+    t.press_key_of(cx, "flint::Quit");
+    assert_eq!(shown_dialog(cx, &t).await.title, "Quit Flint?");
+    assert_eq!(quit_message(cx, &t), None);
+    assert_eq!(quits(cx), 0);
+}
+
+// covers UP-42: an explicit Quit, dispatched as the menus and the tray do, quits at once. The
+// command palette's is in palette_tests.rs.
+#[gpui_kit::test]
+async fn an_explicit_quit_needs_no_second_press(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open(cx, dir.path()).await;
+    cx.update(|cx| cx.dispatch_action(&registry::Quit));
+    cx.run_until_parked();
+    assert_eq!(quits(cx), 1);
+    assert_eq!(quit_message(cx, &t), None);
+
+    // Also right after the key, whose message does not change what an explicit Quit does.
+    t.press_key_of(cx, "flint::Quit");
+    assert_eq!(quits(cx), 1);
+    cx.update(|cx| cx.dispatch_action(&registry::Quit));
+    cx.run_until_parked();
+    assert_eq!(quits(cx), 2);
+}
+
+// covers UP-42: the shortcut asks for a second press also with nothing focused, and the message
+// names the key that was pressed, not the default one.
+#[gpui_kit::test]
+async fn the_quit_message_names_the_bound_key(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open(cx, dir.path()).await;
+    cx.update(|cx| {
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "secondary-shift-u",
+            registry::Quit,
+            None,
+        )]);
+    });
+    cx.update_window(t.window, |_, window, cx| window.blur(cx))
+        .unwrap();
+    cx.run_until_parked();
+    t.press(cx, "secondary-shift-u");
+    assert_eq!(
+        quit_message(cx, &t),
+        press_again_to_quit("secondary-shift-u")
+    );
+    assert_eq!(quits(cx), 0);
+    cx.executor().advance_clock(SHOWN_FOR / 2);
+    t.press(cx, "secondary-shift-u");
+    assert_eq!(quits(cx), 1);
 }

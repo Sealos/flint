@@ -656,7 +656,7 @@ async fn quit_after_the_apply_answered_asks_nothing(cx: &mut TestAppContext) {
     });
     assert!(state(cx, &t).settings.network.typed);
 
-    t.press_key_of(cx, "flint::Quit");
+    t.quit_by_key(cx);
     cx.wait_for(t.window, WAIT, |_, cx| {
         cx.try_global::<Quits>().is_some_and(|q| q.0 == 1)
     })

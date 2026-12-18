@@ -13,6 +13,9 @@
 //! Closing the last window does not stop them: Flint runs on with no window
 //! ([`super::background`]).
 //!
+//! The quit shortcut, with none of the above to ask about, says to press it again
+//! ([`super::quit_prompt`]). An explicit Quit (the app menu, the palette, the tray) does not.
+//!
 //! Quitting from outside the app (the Dock icon's Quit, logging out) is not asked about, and
 //! loses an unapplied YAML edit: GPUI offers no hook that can cancel it.
 
@@ -23,6 +26,7 @@ use gpui_kit::*;
 
 use super::confirm::{self, DialogText};
 use super::dock_model::LiveSessions;
+use super::quit_prompt;
 use super::registry::{CloseWindow, Quit};
 use super::workspace::Workspace;
 
@@ -39,7 +43,12 @@ pub enum Ending {
 pub fn install(cx: &mut App) {
     // Both are dispatched through the front window, which cannot be updated until that
     // dispatch ends: act right after.
-    cx.on_action(|_: &Quit, cx| cx.defer(quit));
+    quit_prompt::install(cx);
+    cx.on_action(|_: &Quit, cx| {
+        if !quit_prompt::takes_key(cx) {
+            cx.defer(quit);
+        }
+    });
     cx.on_action(|_: &CloseWindow, cx| {
         // The front window, or the first one while the app is not in front (macOS may refuse to
         // bring it forward, and a menu item or key reaches the app only once it is).
@@ -85,6 +94,24 @@ fn closes_now(window: &mut Window, cx: &mut App) -> bool {
 
 /// Quits, asking first (over the front window) while a session in any window would end.
 fn quit(cx: &mut App) {
+    if !asks_before_quitting(cx) {
+        quit_now(cx);
+    }
+}
+
+/// The quit shortcut, pressed in `window` as `keys`: the first press says to press it again, the
+/// second quits. What quitting asks about comes first, so nobody is asked twice.
+pub(super) fn quit_key_pressed(window: AnyWindowHandle, keys: SharedString, cx: &mut App) {
+    if quit_prompt::take_shown(window, cx) {
+        quit(cx);
+    } else if !asks_before_quitting(cx) {
+        quit_prompt::show(window, keys, cx);
+    }
+}
+
+/// Opens the first question quitting has to ask, if any; its answer goes on to [`quit`]. Whether
+/// the caller must stop.
+fn asks_before_quitting(cx: &mut App) -> bool {
     // Unsaved settings first, over the window that holds them: Save or Discard come back here.
     for handle in cx.windows() {
         let asked = handle.update(cx, |_, window, cx| {
@@ -95,7 +122,7 @@ fn quit(cx: &mut App) {
             held && asks_about_settings(window, cx, Ending::App, |_, cx| cx.defer(quit))
         });
         if matches!(asked, Ok(true)) {
-            return;
+            return true;
         }
     }
     let mut losses = Losses::default();
@@ -116,7 +143,7 @@ fn quit(cx: &mut App) {
             window.activate_window();
             ask(window, cx, Ending::App, losses);
         });
-        return;
+        return true;
     }
     // Each window's edit in turn, over that window: Discard comes back here for the next.
     for handle in cx.windows() {
@@ -129,17 +156,14 @@ fn quit(cx: &mut App) {
             held && asks_about_edit(window, cx, |_, cx| cx.defer(quit))
         });
         if matches!(asked, Ok(true)) {
-            return;
+            return true;
         }
     }
-    let asked = match front {
+    match front {
         Some(front) if losses.ends_more() => front
             .update(cx, |_, window, cx| ask(window, cx, Ending::App, losses))
             .is_ok(),
         _ => false,
-    };
-    if !asked {
-        quit_now(cx);
     }
 }
 

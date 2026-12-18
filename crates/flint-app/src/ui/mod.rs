@@ -77,6 +77,7 @@ mod palette_model;
 mod pending_threshold;
 mod port_forward_view;
 mod quit_flush;
+mod quit_prompt;
 mod recordings;
 mod recordings_model;
 #[cfg(test)]
@@ -397,17 +398,25 @@ fn install_menus(appearance: Appearance, cx: &mut App) {
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &OpenHelp, cx| cx.open_url(env!("CARGO_PKG_REPOSITORY")));
-    base::Root::register_plugin(cx, |_, _| WindowActions);
+    base::Root::register_plugin(cx, WindowActions::new);
     set_menus(appearance, cx);
 }
 
 /// The actions that need a window. They are handled around each window's whole content, dialogs
 /// included, and not globally, so the native menu disables them while no window is active.
+/// The quit shortcut's message ([`quit_prompt`]) is drawn here too, over dialogs as well.
 struct WindowActions;
 
+impl WindowActions {
+    fn new(_: &mut Window, cx: &mut Context<Self>) -> Self {
+        quit_prompt::observe(cx);
+        Self
+    }
+}
+
 impl Render for WindowActions {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Empty
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().children(quit_prompt::message(window, cx))
     }
 }
 
@@ -419,7 +428,7 @@ impl base::RootPlugin for WindowActions {
         _: &mut Window,
         _: &mut App,
     ) -> impl IntoElement {
-        div()
+        quit_prompt::listen(div())
             .size_full()
             .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())
             .on_action(|_: &ZoomWindow, window, _| window.zoom_window())

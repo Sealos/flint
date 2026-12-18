@@ -188,7 +188,8 @@ fn up_33_keyboard_only() -> Result<()> {
     app.wait_for("/detail/name", Equals(first.as_str().into()))?;
     assert!(two.b.writes().is_empty(), "Enter wrote to the cluster");
 
-    // Cmd-Q itself ends the app (it may go before it answers); `quit` then checks exit code 0.
+    // The second Cmd-Q ends the app (it may go before it answers); `quit` then checks exit code 0.
+    app.press_key("secondary-q")?;
     let _ = app.press_key("secondary-q");
     wait_for_socket_removed(&app)?;
     app.quit()?;

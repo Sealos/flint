@@ -241,7 +241,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   menu actions applied live and written to `settings.toml`, kept across an appearance change).
 
 ### UP-33 Use the app from the keyboard
-- **Then** I can move through clusters and lists with the arrow keys, open with Enter, and quit with Cmd-Q. Tab and
+- **Then** I can move through clusters and lists with the arrow keys, open with Enter, and quit with Cmd-Q pressed twice
+  (UP-42). Tab and
   Shift-Tab move focus between the panes: the cluster sidebar, its cluster filter, the navigation, the list, the detail pane and the
   dock's tab (a text field and a shell keep Tab for themselves). The home screen, a cluster set's list, dashboard,
   External Secrets screen or signed-out members, and the overview with its background sign-in switch (a stop of its own,
@@ -318,7 +319,11 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   button, or Cmd-W with no tab shown) or quitting (Cmd-Q) while a shell runs, a log tab follows or a port forward
   runs asks first, naming how many sessions end and how many forwards stop. An unapplied YAML edit joins the same
   question, so it is one prompt, never two. Enter and Escape cancel, and Cancel keeps everything running; confirming
-  needs the Quit or Close Window button (a click, or Space when it has focus). With none running, nothing is asked.
+  needs the Quit or Close Window button (a click, or Space when it has focus). With none running, nothing is asked:
+  closing is immediate, and the first Cmd-Q (Ctrl-Q on Linux) shows "Press ⌘Q again to quit" in the middle of the
+  window, naming the key as bound. A second press within 2 seconds quits; after that the message is gone and the next
+  press starts over. Holding the keys down never quits. Choosing Quit in the app menu, the command palette or the tray
+  quits at once.
   Quitting from outside Flint (the Dock icon's Quit, or logging out of macOS) is not asked about, stops the forwards
   and loses any unapplied YAML edit. While a cluster is kept watching, Cmd-Q asks too, saying watching stops, and
   closing the last window leaves Flint running with no window (UP-159). Cmd-J shows and hides the

@@ -846,6 +846,22 @@ fn preselected(state: &PaletteState) -> Option<&str> {
     state.selected.map(|at| state.rows[at].label.as_str())
 }
 
+// covers UP-42: Quit chosen in the palette quits at once; only the shortcut asks for a second press.
+#[gpui_kit::test]
+async fn quit_from_the_palette_needs_no_second_press(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_palette(cx, &t).await;
+    t.type_text(cx, "quit flint");
+    t.press(cx, "enter");
+    let quits = cx.update(|cx| {
+        cx.try_global::<crate::ui::closing::Quits>()
+            .map_or(0, |q| q.0)
+    });
+    assert_eq!(quits, 1);
+    assert!(t.find(cx, "quit-again").is_none());
+}
+
 // covers UP-30 (#407): opening the palette and pressing Enter never quits or closes the window.
 // They rank last until the query clearly names them; a short or scattered match that lists only
 // them selects nothing until an arrow key picks one.
