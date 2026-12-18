@@ -1581,6 +1581,10 @@ impl LogView {
             parts.join("\n")
         };
         let facts = self.menu_facts();
+        let filter_chip = (!fit.toggles)
+            .then(|| log_model::active_filter_chip(&facts))
+            .flatten();
+        let show_match_count = log_model::match_count_fits(fit, filter_chip.is_some());
         let has_lines = !lines.is_empty();
         // Save writes the rows shown: none when a filter hides every line.
         let can_save = facts.can_save;
@@ -1704,7 +1708,7 @@ impl LogView {
                             ),
                     )
                     .when(has_query, |el| {
-                        el.when(fit.match_count, |el| {
+                        el.when(show_match_count, |el| {
                             el.child(
                                 div()
                                     .id("log-matches")
@@ -1728,7 +1732,7 @@ impl LogView {
                         })
                         // Beside the count while it shows; else among the controls, which
                         // are never cut.
-                        .when(fit.match_count, |el| {
+                        .when(show_match_count, |el| {
                             el.children(Self::match_buttons(has_matches))
                         })
                     })
@@ -1740,6 +1744,30 @@ impl LogView {
                     .id("log-controls")
                     .flex_none()
                     .gap_x_1()
+                    .when_some(filter_chip, |el, chip| {
+                        let tooltip = format!("Active filter: {chip}");
+                        el.child(
+                            div()
+                                .id("log-filter-chip")
+                                .aria_label(chip.clone())
+                                .flex_none()
+                                .max_w(px(96.))
+                                .px_1p5()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(theme.primary.opacity(0.4))
+                                .bg(theme.primary.opacity(0.1))
+                                .text_color(theme.foreground)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .truncate()
+                                .child(chip)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tooltip.clone()).build(window, cx)
+                                })
+                                .test_support(),
+                        )
+                    })
                     // How the search reads, and whether it filters: never cut, and in the "⋯"
                     // menu when the tab is too narrow.
                     .when(fit.toggles, |el| {
@@ -1793,7 +1821,7 @@ impl LogView {
                             )
                         })
                     })
-                    .when(has_query && !fit.match_count, |el| {
+                    .when(has_query && !show_match_count, |el| {
                         el.children(Self::match_buttons(has_matches))
                     })
                     .when(fit.toggles, |el| el.child(self.range_button()))
@@ -1832,7 +1860,9 @@ impl LogView {
                                     .on_click(registry::on_click(ToggleGrouped)),
                             )
                         })
-                        .child(
+                    })
+                    .when(fit.pinned, |el| {
+                        el.child(
                             Button::new("log-wrap")
                                 .xsmall()
                                 .ghost()
@@ -1895,58 +1925,58 @@ impl LogView {
                                 .on_click(registry::on_click(JumpToEnd)),
                         )
                     })
-                    .map(|el| {
-                        if fit.toggles {
-                            el.child(
-                                Button::new("log-save")
-                                    .accessibility_label("Save to a file")
-                                    .icon(IconName::FileText)
-                                    .xsmall()
-                                    .ghost()
-                                    .tooltip("Save to a file")
-                                    .disabled(!can_save)
-                                    .dropdown_menu_with_anchor(
-                                        Anchor::TopRight,
-                                        move |menu, _, cx| {
-                                            fill_menu(
-                                                menu,
-                                                log_model::save_menu(&facts),
-                                                facts.timestamps,
-                                                "log-save",
-                                                cx,
-                                            )
-                                        },
-                                    ),
-                            )
-                        } else {
-                            el.child(
-                                Button::new("log-more")
-                                    .icon(IconName::Ellipsis)
-                                    .xsmall()
-                                    .ghost()
-                                    .accessibility_label("More log options")
-                                    .tooltip("View options and Save")
-                                    .dropdown_menu_with_anchor(
-                                        Anchor::TopRight,
-                                        move |menu, window, cx| {
-                                            fill_menu(
-                                                menu,
-                                                log_model::more_menu(&facts),
-                                                facts.timestamps,
-                                                "log-more",
-                                                cx,
-                                            )
-                                            // Every entry stays reachable in a short window.
-                                            .scrollable(true)
-                                            .max_h(
-                                                log_model::menu_max_height(
-                                                    window.viewport_size().height,
-                                                ),
-                                            )
-                                        },
-                                    ),
-                            )
-                        }
+                    .when(fit.pinned, |el| {
+                        el.child(
+                            Button::new("log-save")
+                                .accessibility_label("Save to a file")
+                                .icon(IconName::FileText)
+                                .xsmall()
+                                .ghost()
+                                .tooltip("Save to a file")
+                                .disabled(!can_save)
+                                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                                    fill_menu(
+                                        menu,
+                                        log_model::save_menu(&facts),
+                                        facts.timestamps,
+                                        "log-save",
+                                        cx,
+                                    )
+                                }),
+                        )
+                    })
+                    .when(!fit.toggles, |el| {
+                        el.child(
+                            Button::new("log-more")
+                                .icon(IconName::Ellipsis)
+                                .xsmall()
+                                .ghost()
+                                .accessibility_label("More log options")
+                                .tooltip(if fit.pinned {
+                                    "More view and filter options"
+                                } else {
+                                    "View options and Save"
+                                })
+                                .dropdown_menu_with_anchor(
+                                    Anchor::TopRight,
+                                    move |menu, window, cx| {
+                                        fill_menu(
+                                            menu,
+                                            log_model::more_menu(&facts, fit),
+                                            facts.timestamps,
+                                            "log-more",
+                                            cx,
+                                        )
+                                        // Every entry stays reachable in a short window.
+                                        .scrollable(true)
+                                        .max_h(
+                                            log_model::menu_max_height(
+                                                window.viewport_size().height,
+                                            ),
+                                        )
+                                    },
+                                ),
+                        )
                     })
                     .test_support(),
             )

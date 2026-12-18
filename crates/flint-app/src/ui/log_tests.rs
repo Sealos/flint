@@ -1192,11 +1192,8 @@ async fn the_toolbar_is_one_row_and_notices_replace_each_other(cx: &mut TestAppC
         cx.run_until_parked();
         press(cx, window, "home");
         press(cx, window, "secondary-c");
-        let controls = if width >= crate::ui::log_model::FIT_FULL {
-            "log-save"
-        } else {
-            "log-more"
-        };
+        let fit = crate::ui::log_model::toolbar_fit(Some(width));
+        let controls = if fit.toggles { "log-save" } else { "log-more" };
         cx.wait_for(window, WAIT, |window, _| {
             window.try_find("log-not-following").is_some()
                 && window.try_find("log-paused").is_some()
@@ -1220,6 +1217,26 @@ async fn the_toolbar_is_one_row_and_notices_replace_each_other(cx: &mut TestAppC
             assert!(
                 f32::from(control.origin.y) < f32::from(toolbar.origin.y + toolbar.size.height)
             );
+            for id in ["log-wrap", "log-errors-only", "log-save"] {
+                assert_eq!(window.try_find(id).is_some(), fit.pinned, "{id} at {width}");
+            }
+            for id in [
+                "log-timestamps",
+                "log-regex",
+                "log-matching-only",
+                "log-range",
+            ] {
+                assert_eq!(
+                    window.try_find(id).is_some(),
+                    fit.toggles,
+                    "{id} at {width}"
+                );
+            }
+            assert_eq!(
+                window.try_find("log-more").is_some(),
+                !fit.toggles,
+                "log-more at {width}"
+            );
             let state = window.find("log-state").bounds();
             assert!(
                 f32::from(state.size.width) >= 40.,
@@ -1240,6 +1257,122 @@ async fn the_toolbar_is_one_row_and_notices_replace_each_other(cx: &mut TestAppC
             .unwrap();
         cx.run_until_parked();
     }
+}
+
+// #1340: at a common dock width of 860 px, Wrap, Errors and Save stay pinned on the toolbar,
+// the overflow menu lists only the collapsed controls, and an active filter shows a chip.
+#[gpui_kit::test]
+async fn narrow_toolbar_at_860_keeps_pinned_toggles_and_shows_filter_chip(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_sized(cx, core, request(), 860.);
+    let mut buffer = LogBuffer::new(100);
+    buffer.push(LogLine::parse("2024-05-01T12:00:00Z INFO ready", false));
+    buffer.push(LogLine::parse("2024-05-01T12:00:01Z ERROR boom", false));
+    feed(
+        cx,
+        &view,
+        Arc::new(LogSnapshot {
+            lines: buffer.view(),
+            state: LogState::Streaming,
+            paused: false,
+            held_back: 0,
+            version: 1,
+            pods: None,
+            follow_notice: None,
+            trimmed: false,
+        }),
+    );
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("log-wrap").is_some()
+            && window.try_find("log-errors-only").is_some()
+            && window.try_find("log-save").is_some()
+            && window.try_find("log-more").is_some()
+    })
+    .await;
+    cx.update_window(window, |_, window, _| {
+        let toolbar = window.find("log-toolbar").bounds();
+        assert_eq!(
+            f32::from(toolbar.size.height),
+            crate::ui::workspace::HEADER_HEIGHT
+        );
+        for id in ["log-wrap", "log-errors-only", "log-save", "log-more"] {
+            let b = window.find(id).bounds();
+            assert!(
+                f32::from(b.origin.x + b.size.width) <= 860. && f32::from(b.size.width) > 0.,
+                "{id} fits at 860 px: {b:?}"
+            );
+        }
+        for id in [
+            "log-timestamps",
+            "log-regex",
+            "log-matching-only",
+            "log-range",
+            "log-filter-chip",
+        ] {
+            assert!(window.try_find(id).is_none(), "{id} should not be shown");
+        }
+    })
+    .unwrap();
+
+    // The "⋯" menu holds the collapsed toggles without duplicating Wrap, Errors or Save.
+    cx.update_window(window, |_, window, cx| window.click("log-more", cx))
+        .unwrap();
+    let entries = menu_entries(cx, window);
+    assert!(entries.iter().any(|e| e == "Timestamps"), "{entries:?}");
+    assert!(entries.iter().any(|e| e == "Regex Search"), "{entries:?}");
+    assert!(
+        entries.iter().any(|e| e == "Matching Lines Only"),
+        "{entries:?}"
+    );
+    assert!(!entries.iter().any(|e| e == "Wrap Lines"), "{entries:?}");
+    assert!(
+        !entries.iter().any(|e| e == "Errors and Warnings Only"),
+        "{entries:?}"
+    );
+    assert!(
+        !entries.iter().any(|e| e.starts_with("Save ")),
+        "{entries:?}"
+    );
+    press(cx, window, "escape");
+
+    // Activating filters surfaces a chip naming them while keeping the toolbar one row.
+    view.update(cx, |v, cx| v.set_query("boom".into(), cx));
+    run(cx, window, "logs::ToggleLogRegex", serde_json::Value::Null);
+    run(
+        cx,
+        window,
+        "logs::ToggleMatchingOnly",
+        serde_json::Value::Null,
+    );
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("log-filter-chip").is_some()
+    })
+    .await;
+    cx.update_window(window, |_, window, _| {
+        let chip = window.find("log-filter-chip");
+        assert_eq!(chip.label(), Some("Regex · Matching"));
+        let b = chip.bounds();
+        assert!(f32::from(b.origin.x + b.size.width) <= 860. && f32::from(b.size.width) > 0.);
+        let toolbar = window.find("log-toolbar").bounds();
+        assert_eq!(
+            f32::from(toolbar.size.height),
+            crate::ui::workspace::HEADER_HEIGHT
+        );
+    })
+    .unwrap();
+
+    // Clearing the filters hides the chip again.
+    run(cx, window, "logs::ToggleLogRegex", serde_json::Value::Null);
+    run(
+        cx,
+        window,
+        "logs::ToggleMatchingOnly",
+        serde_json::Value::Null,
+    );
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("log-filter-chip").is_none()
+    })
+    .await;
 }
 
 // covers UP-40: once the stream has ended, Pause and "Paused" go and every line held back

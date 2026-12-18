@@ -987,8 +987,12 @@ pub const PREVIOUS_NOT_AVAILABLE: &str =
 /// toolbar is one row at any width: controls give way rather than wrap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolbarFit {
-    /// The view toggles and Save are drawn as buttons; else they are in the "⋯" menu.
+    /// All view and search toggles (Regex, Matching, context, Range, Timestamps, Pods, Grouped)
+    /// are drawn as buttons; else they fold into the "⋯" menu.
     pub toggles: bool,
+    /// The pinned controls (Wrap, Errors, Save) are drawn as buttons; else they fold into the
+    /// "⋯" menu too.
+    pub pinned: bool,
     /// The Jump button says "Jump to newest" beside its arrow.
     pub jump_label: bool,
     /// The line count and a workload's stream counts are shown.
@@ -1003,17 +1007,26 @@ pub const FIT_FULL: f32 = 980.;
 pub const FIT_COUNTS: f32 = 640.;
 pub const FIT_MATCH_COUNT: f32 = 480.;
 
-/// What of the toolbar fits `width`: everything from [`FIT_FULL`]; below, the toggles and Save
-/// go into the "⋯" menu and Jump loses its words; below [`FIT_COUNTS`], the counts go (they stay
-/// in the status's tooltip); below [`FIT_MATCH_COUNT`], the match count goes too.
+/// What of the toolbar fits `width`: everything from [`FIT_FULL`]; below, the non-pinned toggles
+/// go into the "⋯" menu and Jump loses its words while Wrap, Errors and Save stay pinned; below
+/// [`FIT_COUNTS`], the pinned controls fold into "⋯" and the counts go (they stay in the status's
+/// tooltip); below [`FIT_MATCH_COUNT`], the match count goes too.
 pub fn toolbar_fit(width: Option<f32>) -> ToolbarFit {
     let width = width.unwrap_or(f32::INFINITY);
     ToolbarFit {
         toggles: width >= FIT_FULL,
+        pinned: width >= FIT_COUNTS,
         jump_label: width >= FIT_FULL,
         counts: width >= FIT_COUNTS,
         match_count: width >= FIT_MATCH_COUNT,
     }
+}
+
+/// Whether the search's "3 of 17" count fits beside the search input: hidden below
+/// [`FIT_MATCH_COUNT`] or while the active-filter chip is shown so the search and match buttons
+/// keep their room.
+pub fn match_count_fits(fit: ToolbarFit, chip_active: bool) -> bool {
+    fit.match_count && !chip_active
 }
 
 /// The history that a save or the displayed buffer can still cover.
@@ -1265,21 +1278,24 @@ pub fn menu_entries(rows: &[MenuRow]) -> Vec<super::menu_record::Entry> {
         .collect()
 }
 
-/// The "⋯" menu of a narrow tab: the view toggles, the range (which a narrow toolbar leaves
-/// out), then Save's entries once there are lines.
-pub fn more_menu(f: &MenuFacts) -> Vec<MenuRow> {
+/// The "⋯" menu of a narrow tab: only the controls that are no longer drawn as buttons on the
+/// toolbar. When `fit.pinned` is true, Wrap, Errors and Save stay on the toolbar and are omitted
+/// here.
+pub fn more_menu(f: &MenuFacts, fit: ToolbarFit) -> Vec<MenuRow> {
     let toggle = |label, on, toggle| MenuRow::Toggle { label, on, toggle };
     let mut rows = vec![toggle("Timestamps", f.timestamps, Toggle::Timestamps)];
     if f.workload {
         rows.push(toggle("Pod Prefix", f.sources, Toggle::Sources));
         rows.push(toggle("Group by Pod", f.grouped, Toggle::Grouped));
     }
-    rows.push(toggle("Wrap Lines", f.wrap, Toggle::Wrap));
-    rows.push(toggle(
-        "Errors and Warnings Only",
-        f.errors_only,
-        Toggle::ErrorsOnly,
-    ));
+    if !fit.pinned {
+        rows.push(toggle("Wrap Lines", f.wrap, Toggle::Wrap));
+        rows.push(toggle(
+            "Errors and Warnings Only",
+            f.errors_only,
+            Toggle::ErrorsOnly,
+        ));
+    }
     // The search's toggles, which a narrow toolbar leaves out.
     rows.push(MenuRow::Separator);
     rows.push(toggle("Regex Search", f.regex, Toggle::Regex));
@@ -1297,11 +1313,39 @@ pub fn more_menu(f: &MenuFacts) -> Vec<MenuRow> {
     rows.push(MenuRow::Separator);
     rows.push(MenuRow::Label("Read:"));
     rows.extend(range_menu(f.range, f.workload));
-    rows.push(MenuRow::Separator);
-    if f.can_save {
+    if !fit.pinned && f.can_save {
+        rows.push(MenuRow::Separator);
         rows.extend(save_menu(f));
     }
     rows
+}
+
+/// Short summary of active filters for the narrow-toolbar chip when the filter toggles are folded
+/// into "⋯". `None` when no filter is active.
+pub fn active_filter_chip(f: &MenuFacts) -> Option<String> {
+    let mut parts = Vec::new();
+    if f.regex {
+        parts.push("Regex".to_owned());
+    }
+    if f.matching_only {
+        parts.push("Matching".to_owned());
+    }
+    if f.errors_only {
+        parts.push("Errors".to_owned());
+    }
+    if let Some(lines) = f.context
+        && lines > 0
+    {
+        parts.push(format!("±{lines}"));
+    }
+    if f.range != LogRange::default() {
+        parts.push(range_text(f.range, f.workload));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
 }
 
 /// How tall the "⋯" menu may be in a window `viewport` tall: it scrolls past that.
@@ -2638,13 +2682,110 @@ mod tests {
     #[test]
     fn the_toolbar_gives_way_by_width() {
         let full = toolbar_fit(None);
-        assert!(full.toggles && full.jump_label && full.counts && full.match_count);
+        assert!(full.toggles && full.pinned && full.jump_label && full.counts && full.match_count);
         assert_eq!(toolbar_fit(Some(1280.)), full);
         let compact = toolbar_fit(Some(860.));
-        assert!(!compact.toggles && !compact.jump_label && compact.counts);
+        assert!(!compact.toggles && compact.pinned && !compact.jump_label && compact.counts);
+        let mid = toolbar_fit(Some(560.));
+        assert!(!mid.toggles && !mid.pinned && !mid.counts && mid.match_count);
         let narrow = toolbar_fit(Some(470.));
-        assert!(!narrow.counts && !narrow.match_count);
-        assert!(toolbar_fit(Some(560.)).match_count);
+        assert!(!narrow.toggles && !narrow.pinned && !narrow.counts && !narrow.match_count);
+    }
+
+    #[test]
+    fn match_count_fits_yields_to_active_filter_chip() {
+        let at_640 = toolbar_fit(Some(FIT_COUNTS));
+        assert!(!match_count_fits(at_640, true));
+        assert!(match_count_fits(at_640, false));
+
+        let below_match_count = toolbar_fit(Some(FIT_MATCH_COUNT - 1.));
+        assert!(!match_count_fits(below_match_count, false));
+        assert!(!match_count_fits(below_match_count, true));
+    }
+
+    #[test]
+    fn more_menu_omits_pinned_controls_when_shown() {
+        let facts = MenuFacts {
+            timestamps: false,
+            workload: true,
+            sources: true,
+            grouped: false,
+            wrap: true,
+            can_save: true,
+            has_matches: false,
+            has_selection: false,
+            errors_only: true,
+            regex: false,
+            matching_only: false,
+            context: None,
+            range: LogRange::Buffer,
+        };
+        let pinned_labels: Vec<String> = menu_entries(&more_menu(&facts, toolbar_fit(Some(860.))))
+            .into_iter()
+            .map(|e| e.label)
+            .collect();
+        assert!(pinned_labels.iter().any(|l| l == "Timestamps"));
+        assert!(pinned_labels.iter().any(|l| l == "Pod Prefix"));
+        assert!(pinned_labels.iter().any(|l| l == "Group by Pod"));
+        assert!(pinned_labels.iter().any(|l| l == "Regex Search"));
+        assert!(pinned_labels.iter().any(|l| l == "Matching Lines Only"));
+        assert!(!pinned_labels.iter().any(|l| l == "Wrap Lines"));
+        assert!(
+            !pinned_labels
+                .iter()
+                .any(|l| l == "Errors and Warnings Only")
+        );
+        assert!(!pinned_labels.iter().any(|l| l.starts_with("Save ")));
+
+        let narrow_labels: Vec<String> = menu_entries(&more_menu(&facts, toolbar_fit(Some(470.))))
+            .into_iter()
+            .map(|e| e.label)
+            .collect();
+        assert!(narrow_labels.iter().any(|l| l == "Wrap Lines"));
+        assert!(
+            narrow_labels
+                .iter()
+                .any(|l| l == "Errors and Warnings Only")
+        );
+        assert!(narrow_labels.iter().any(|l| l == "Save All Lines…"));
+    }
+
+    #[test]
+    fn active_filter_chip_names_active_filters() {
+        let base = MenuFacts {
+            timestamps: false,
+            workload: false,
+            sources: false,
+            grouped: false,
+            wrap: false,
+            can_save: true,
+            has_matches: false,
+            has_selection: false,
+            errors_only: false,
+            regex: false,
+            matching_only: false,
+            context: None,
+            range: LogRange::Buffer,
+        };
+        assert_eq!(active_filter_chip(&base), None);
+        assert_eq!(
+            active_filter_chip(&MenuFacts {
+                regex: true,
+                matching_only: true,
+                context: Some(3),
+                ..base
+            }),
+            Some("Regex · Matching · ±3".to_owned())
+        );
+        assert_eq!(
+            active_filter_chip(&MenuFacts {
+                errors_only: true,
+                context: Some(0),
+                range: LogRange::Last(300),
+                ..base
+            }),
+            Some("Errors · Last 5 min".to_owned())
+        );
     }
 
     #[test]

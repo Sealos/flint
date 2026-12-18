@@ -244,18 +244,15 @@ async fn the_state_reports_the_dock_its_tabs_and_focus(cx: &mut TestAppContext) 
     );
     assert_eq!(log["shell"], Value::Null);
 
-    // The toolbar's "⋯" menu (the tab is narrow) is drawn inside the tab, yet focus is in the
-    // menu. It says what it was built with: no lines yet, so no Save entries, and toggles say
-    // whether they are on.
+    // The toolbar's "⋯" menu (the tab is narrow enough to fold secondary toggles, while Wrap,
+    // Errors and Save stay pinned) is drawn inside the tab, yet focus is in the menu. It lists
+    // only the folded toggles and whether they are on.
     assert!(t.find(cx, "log-more").is_some(), "a narrow toolbar");
+    assert!(t.find(cx, "log-save").is_some(), "Save stays pinned");
     t.click(cx, "log-more");
     draw(cx, &t);
     let toggles = [
         json!({"label": "Timestamps", "enabled": true, "reason": null,
-               "checked": false, "submenu": []}),
-        json!({"label": "Wrap Lines", "enabled": true, "reason": null,
-               "checked": false, "submenu": []}),
-        json!({"label": "Errors and Warnings Only", "enabled": true, "reason": null,
                "checked": false, "submenu": []}),
         json!({"label": "Regex Search", "enabled": true, "reason": null,
                "checked": false, "submenu": []}),
@@ -318,20 +315,23 @@ async fn the_state_reports_the_dock_its_tabs_and_focus(cx: &mut TestAppContext) 
     assert_eq!(s["menu"], Value::Null);
     assert_eq!(s["focus"], "log");
 
-    // Opened again, it offers Save; its note is not an entry.
-    t.click(cx, "log-more");
+    // Now that lines arrived, the pinned Save button opens the Save menu; its note is not an
+    // entry.
+    t.click(cx, "log-save");
     draw(cx, &t);
-    let entries = state(cx, &t)["menu"]["entries"].clone();
-    let mut expected = toggles.to_vec();
-    expected.extend([
-        json!({"label": "Save All Lines…", "enabled": true, "reason": null, "checked": null,
-               "submenu": []}),
-        json!({"label": "Save Matching Lines…", "enabled": false, "reason": null,
-               "checked": null, "submenu": []}),
-        json!({"label": "Save Selected Lines…", "enabled": false, "reason": null,
-               "checked": null, "submenu": []}),
-    ]);
-    assert_eq!(entries, Value::from(expected));
+    let s = state(cx, &t);
+    assert_eq!(s["menu"]["owner"], "log-save");
+    assert_eq!(
+        s["menu"]["entries"],
+        Value::from(vec![
+            json!({"label": "Save All Lines…", "enabled": true, "reason": null, "checked": null,
+                   "submenu": []}),
+            json!({"label": "Save Matching Lines…", "enabled": false, "reason": null,
+                   "checked": null, "submenu": []}),
+            json!({"label": "Save Selected Lines…", "enabled": false, "reason": null,
+                   "checked": null, "submenu": []}),
+        ])
+    );
     press(cx, &t, "escape");
     draw(cx, &t);
     assert_eq!(state(cx, &t)["focus"], "log");
