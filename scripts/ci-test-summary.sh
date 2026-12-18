@@ -18,8 +18,9 @@ if [ ! -s "$log" ]; then
   exit 0
 fi
 
-# Without colour codes, and with any line that could close the fence below indented.
-clean=$(sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g; s/^~~~/ ~~~/' "$log")
+# Without colour codes, and with any line that could close the fence below indented past the
+# three spaces a closing fence may have.
+clean=$(sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g; s/^ {0,3}~~~/    ~~~/' "$log")
 
 failed=$(awk '/^test .* \.\.\. FAILED$/ { print $2 }' <<<"$clean" | sort -u)
 fence() {
