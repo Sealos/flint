@@ -686,8 +686,8 @@ pub(in crate::ui) fn render_card(
         .min_w_0()
         .font_weight(FontWeight::SEMIBOLD)
         .text_sm()
-        .when_some(card.tag, |el, tag| el.child(tag_dot(cluster, tag, theme)))
-        .child(div().truncate().child(card.shown.clone()));
+        .child(div().min_w_0().truncate().child(card.shown.clone()))
+        .when_some(card.tag, |el, tag| el.child(tag_dot(cluster, tag, theme)));
     let open_member = opens
         .then(|| actions(cluster, CardTarget::Cluster))
         .flatten();
