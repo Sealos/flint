@@ -728,19 +728,35 @@ impl NavPanel {
     /// Folds sections by kind usage. Kinds whose watch state is no-access are reported as
     /// [`KindUse::Unknown`] rather than [`KindUse::NotInUse`], so an inaccessible kind stays
     /// visible (with its no-access tooltip) instead of being folded into the "N empty" row.
+    ///
+    /// The open kind is kept out of its section's "N empty" row, except while that row is
+    /// expanded: then it stays under the row, so opening an empty kind does not move it.
     fn folded<'a>(&self, sections: &'a [NavSection]) -> Folded<'a> {
-        fold::fold(
-            sections,
-            &|kind| {
-                if self.state_of(kind).is_some_and(SyncState::is_no_access) {
-                    KindUse::Unknown
-                } else {
-                    self.use_of(kind)
-                }
-            },
-            self.selected.as_ref(),
-            self.folding,
-        )
+        let cluster = self.tree().map(|(cluster, _)| cluster);
+        let open = self.selected.as_ref().filter(|kind| {
+            !cluster.is_some_and(|cluster| {
+                sections
+                    .iter()
+                    .find(|section| section.entries.iter().any(|entry| &entry.id == *kind))
+                    .is_some_and(|section| self.more_expanded(cluster, &section.title))
+            })
+        });
+        fold::fold(sections, &|kind| self.fold_use(kind), open, self.folding)
+    }
+
+    /// How folding sees `kind`: as [`Self::use_of`], except that a no-access kind is unknown.
+    fn fold_use(&self, kind: &KindId) -> KindUse {
+        if self.state_of(kind).is_some_and(SyncState::is_no_access) {
+            KindUse::Unknown
+        } else {
+            self.use_of(kind)
+        }
+    }
+
+    /// Whether `kind` is known to have no objects while folding: such rows are drawn dimmed,
+    /// wherever they show.
+    fn is_empty_kind(&self, kind: &KindId) -> bool {
+        self.folding && self.fold_use(kind) == KindUse::NotInUse
     }
 
     fn more_expanded(&self, cluster: &str, key: &str) -> bool {
@@ -893,22 +909,21 @@ impl NavPanel {
         if collapsed {
             return;
         }
-        let expanded = !folded.hidden.is_empty() && self.more_expanded(cluster, &section.title);
-        rows.extend(
-            folded
-                .visible_entries(expanded)
-                .into_iter()
-                .map(TreeRow::Kind),
-        );
+        rows.extend(folded.shown.iter().copied().map(TreeRow::Kind));
         if section.title == CONFIG_AND_STORAGE && self.has_external_secrets() {
             rows.push(TreeRow::ExternalSecrets);
         }
+        // The empty kinds open below their row, so the row stays where it was clicked.
         if !folded.hidden.is_empty() {
+            let expanded = self.more_expanded(cluster, &section.title);
             rows.push(TreeRow::More {
                 key: &section.title,
                 count: folded.hidden.len(),
                 expanded,
             });
+            if expanded {
+                rows.extend(folded.hidden.iter().copied().map(TreeRow::Kind));
+            }
         }
     }
 
@@ -1119,6 +1134,7 @@ impl NavPanel {
         let state_text = state_text(state);
         let listable = entry.listable;
         let denied = self.folding && state.is_some_and(SyncState::is_no_access);
+        let empty = self.is_empty_kind(&entry.id);
         let coverage = self.set.as_ref().and_then(|s| s.coverage(&entry.id));
         let badge = coverage.and_then(|c| c.badge().map(|text| (text, c.detail())));
         let tip = format!(
@@ -1163,6 +1179,9 @@ impl NavPanel {
             .text_sm()
             .when(!listable || denied, |el| {
                 el.text_color(theme.muted_foreground.opacity(0.6))
+            })
+            .when(empty && listable && !denied, |el| {
+                el.text_color(theme.muted_foreground)
             })
             .when(listable, |el| {
                 el.cursor_pointer().on_click(registry::on_click(OpenView {
