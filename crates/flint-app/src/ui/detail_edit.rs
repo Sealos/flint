@@ -934,7 +934,15 @@ impl DetailView {
             return;
         }
         if !self.has_unapplied_edit(cx) {
+            // Focus that was in the editor stays in this pane rather than going with it.
+            let had_focus = self
+                .edit
+                .as_ref()
+                .is_some_and(|edit| edit.editor.read(cx).focus_handle(cx).is_focused(window));
             self.edit = None;
+            if had_focus {
+                self.focus.focus(window, cx);
+            }
             cx.notify();
             return;
         }
