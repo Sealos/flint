@@ -139,7 +139,6 @@ h1 {
 
 /* Screenshots: live renders of the app, so no fake window chrome around them. */
 .shot { margin: 0; }
-.shot a { display: block; }
 .shot img {
   display: block;
   width: 100%;

@@ -3,9 +3,12 @@
 //! `site-<scene>-light.png` and `site-<scene>-dark.png`; `scripts/site-screenshots.sh` turns them
 //! into the site's images.
 //!
+//! CI's app e2e step skips them (`--skip site_shots::`); run them on purpose:
+//!
 //! ```sh
-//! FLINT_AUTOMATION_SCREENSHOTS="$PWD/target/e2e-screenshots" \
+//! FLINT_AUTOMATION_SCREENSHOTS="$PWD/target/site-shots" \
 //!   cargo test -p flint-e2e --test app site_shots -- --ignored
+//! scripts/site-screenshots.sh target/site-shots
 //! ```
 
 use anyhow::{Context as _, Result};
@@ -675,21 +678,6 @@ fn site_set_dashboard() -> Result<()> {
     )?;
     app.wait_for("/sets/open/dashboard/problems/rows", Test::at_least(1))?;
     shoot(&app, "set-dashboard")?;
-    app.quit()?;
-    Ok(())
-}
-
-// The pod list with its CPU and memory bars.
-#[test]
-#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
-fn site_pods() -> Result<()> {
-    let fleet = Fleet::start()?;
-    let app = fleet.launch()?;
-    open_shop_pods(&app)?;
-    // The navigation's room goes to the usage columns.
-    app.dispatch("workspace::ToggleNavigation", Value::Null)?;
-    app.wait_for("/list/columns", Contains(json!("Memory")))?;
-    shoot(&app, "pods")?;
     app.quit()?;
     Ok(())
 }
