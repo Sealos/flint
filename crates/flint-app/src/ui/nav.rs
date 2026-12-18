@@ -1038,7 +1038,6 @@ impl NavPanel {
             .rounded(theme.radius)
             .cursor_pointer()
             .text_xs()
-            .font_semibold()
             .text_color(theme.muted_foreground)
             .hover(|el| el.bg(theme.list_hover))
             .border_1()

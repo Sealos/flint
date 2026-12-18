@@ -1374,9 +1374,6 @@ impl CombinedResourceList {
             .id(SharedString::from(row_id(member.cluster(), info.uid)))
             .h(px(ROW_HEIGHT))
             .w_full()
-            .border_b_1()
-            .border_color(theme.table_row_border)
-            .when(ix % 2 == 1, |el| el.bg(theme.table_even))
             .relative()
             .when(is_selected, |el| {
                 let style = super::super::theme::selected_row_style(theme, focused);
@@ -1493,6 +1490,15 @@ impl CombinedResourceList {
                     .flex_none()
                     .when(mono, |el| el.font_family(theme.mono_font_family.clone()))
                     .map(|el| match tone {
+                        // As in the single-cluster list: a healthy status reads green.
+                        list_model::Tone::Normal
+                            if health
+                                && col != CLUSTER_COLUMN
+                                && !muted
+                                && list_model::healthy_status(&columns[col].name, &shown) =>
+                        {
+                            el.text_color(theme.success)
+                        }
                         list_model::Tone::Normal => el,
                         list_model::Tone::Danger => el.text_color(theme.danger),
                         list_model::Tone::Warning => el.text_color(theme.warning),
@@ -1535,10 +1541,7 @@ impl CombinedResourceList {
             .flex_none()
             .bg(theme.table_head)
             .text_color(theme.table_head_foreground)
-            .border_b_1()
-            .border_color(theme.border)
-            .text_xs()
-            .font_semibold();
+            .text_xs();
         let combined = self.shown.list.columns();
         for &(col, width) in &self.drawn {
             let column = &combined[col];
@@ -1576,7 +1579,7 @@ impl CombinedResourceList {
                     .w(px(width))
                     .flex_none()
                     .when(numeric, |el| el.justify_end())
-                    .child(div().truncate().child(name.to_uppercase()))
+                    .child(div().truncate().child(name))
                     .when_some(sorted, |el, descending| {
                         el.child(
                             Icon::new(if descending {

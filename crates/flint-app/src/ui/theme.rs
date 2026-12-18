@@ -125,7 +125,6 @@ fn apply_accent(colors: &mut ThemeConfigColors, shades: &Shades) {
     colors.button_primary_foreground = c(shades.on_fill);
     colors.sidebar_primary = c(shades.fill);
     colors.sidebar_primary_foreground = c(shades.on_fill);
-    colors.ring = c(shades.fill);
     colors.caret = c(shades.fill);
     colors.drag_border = c(shades.fill);
     colors.drop_target = a(shades.fill, "33");
@@ -344,6 +343,13 @@ pub fn init(mode: ThemeMode, cx: &mut App) {
     theme.light_theme = Rc::new(light);
     theme.dark_theme = Rc::new(dark);
     Theme::change(mode, None, cx);
+    // The whole interface is set in the monospace family. It is taken from the installed
+    // monospace font gpui-component resolved above, never named here, so a machine without a
+    // given font cannot fail on it; the theme files name no UI family, so a later mode change
+    // keeps this one.
+    Theme::update(cx, |theme| {
+        theme.font_family = theme.mono_font_family.clone()
+    });
 }
 
 /// The appearance to force on the native window chrome (titlebar, border), so it matches the
@@ -1384,7 +1390,15 @@ pub(super) mod tests {
                             ));
                         }
                     }
-                    for (name, fg) in [("text", t.foreground), ("muted text", t.muted_foreground)] {
+                    // Status cells are colored text, so they must stay readable under the pointer too.
+                    for (name, fg) in [
+                        ("text", t.foreground),
+                        ("muted text", t.muted_foreground),
+                        ("success", t.success),
+                        ("warning", t.warning),
+                        ("danger", t.danger),
+                        ("info", t.info),
+                    ] {
                         let ratio = contrast(fg, style.hover_fill, base);
                         if ratio < BODY {
                             failures.push(format!(

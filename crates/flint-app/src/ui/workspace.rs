@@ -2616,14 +2616,9 @@ impl Workspace {
             .py_1()
             .rounded(theme.radius)
             .cursor_pointer()
-            // The active cluster is marked with the accent, as selections are.
+            // The active cluster's name is drawn in the accent; the row itself stays plain, so
+            // the sidebar keeps one filled selection (the open kind).
             .relative()
-            .when(is_active, |el| {
-                el.bg(theme.list_active).child(super::theme::selection_edge(
-                    theme.list_active_border,
-                    px(4.),
-                ))
-            })
             .when(!is_active, |el| el.hover(|el| el.bg(theme.list_hover)))
             // The keyboard cursor, while the sidebar has focus.
             // Every row has the border, so the ring moving shifts nothing.
@@ -2689,6 +2684,9 @@ impl Workspace {
                                     .text_sm()
                                     .line_height(px(18.))
                                     .truncate()
+                                    .when(is_active, |el| {
+                                        el.text_color(theme.list_highlight_foreground)
+                                    })
                                     .child(title),
                             )
                             .when_some(tag, |line, tag| {
@@ -3927,7 +3925,6 @@ fn pane_title(title: &'static str, traffic_lights: Pixels, theme: &Theme) -> Div
     let row = div()
         .px_3()
         .text_xs()
-        .font_semibold()
         .text_color(theme.muted_foreground)
         .when(traffic_lights == px(0.), |el| el.child(title));
     if cfg!(target_os = "macos") {
@@ -4624,8 +4621,9 @@ fn no_contexts_text(kubeconfig_env: Option<&std::ffi::OsStr>, unreadable: bool) 
     }
 }
 
-/// The header's breadcrumb: `crumbs` as text and tooltip, the last one in bold. A detail's object
-/// name is a resource name, so monospace like the list's names.
+/// The header's breadcrumb: `crumbs` as text and tooltip, separated by dots, the last one in the
+/// foreground colour. A detail's object name is a resource name, so monospace like the list's
+/// names.
 fn header_breadcrumb(crumbs: Vec<(SharedString, String)>, mono_last: bool, theme: &Theme) -> Div {
     let crumb_count = crumbs.len();
     // Clipped: a cluster filling the row leaves no room for the chevrons after it.
@@ -4638,9 +4636,10 @@ fn header_breadcrumb(crumbs: Vec<(SharedString, String)>, mono_last: bool, theme
     for (i, (text, tip)) in crumbs.into_iter().enumerate() {
         if i > 0 {
             breadcrumb = breadcrumb.child(
-                Icon::new(IconName::ChevronRight)
-                    .xsmall()
-                    .text_color(theme.muted_foreground),
+                div()
+                    .flex_none()
+                    .text_color(theme.muted_foreground)
+                    .child("·"),
             );
         }
         let last = i + 1 == crumb_count;
@@ -4655,7 +4654,6 @@ fn header_breadcrumb(crumbs: Vec<(SharedString, String)>, mono_last: bool, theme
                 // than the breadcrumb.
                 .when(i == 0, |el| el.flex_none().max_w_full())
                 .when(!last, |el| el.text_color(theme.muted_foreground))
-                .when(last, |el| el.font_semibold())
                 .when(last && mono_last, |el| {
                     el.font_family(theme.mono_font_family.clone())
                 })
