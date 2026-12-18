@@ -900,7 +900,8 @@ async fn a_cluster_name_too_long_to_fit_truncates_inside_the_header(cx: &mut Tes
     assert!(cluster.size.width < whole, "the name is cut");
     let header = bounds(cx, &t, "main-header");
     assert!(
-        cluster.right() <= header.right() - px(12.),
+        // The header's right padding: `pr_3`, 0.75 of the 15 px base.
+        cluster.right() <= header.right() - px(0.75 * crate::ui::text_size::BASE),
         "{cluster:?} stays inside the row of {header:?}"
     );
     let back = bounds(cx, &t, "detail-back");

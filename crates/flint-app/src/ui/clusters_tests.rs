@@ -756,7 +756,8 @@ async fn a_sidebar_row_keeps_its_height_as_its_cluster_connects(cx: &mut TestApp
     let t = open_workspace(cx, dir.path()).await;
     let set = |cx: &mut TestAppContext, state: ConnectionState, kept: bool| {
         t.model.update(cx, |m, cx| {
-            m.active = Some("kind-alpha".into());
+            // The selected cluster, so its own connection is what the row shows.
+            m.active = Some("kind-beta".into());
             let beta = m
                 .clusters
                 .iter_mut()
