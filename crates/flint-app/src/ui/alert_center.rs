@@ -41,7 +41,7 @@ use flint_core::alerts::{
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ActivationRefused, ClusterSummary, ConnectionState, ReadPin};
 use flint_core::incident_history::{
-    self, Incident, IncidentDelivery, IncidentStore, MAX_PER_CLUSTER,
+    self, Incident, IncidentDelivery, IncidentHistory, IncidentStore, MAX_INCIDENTS,
 };
 use flint_core::keep_watching::{KeepWatchView, KeepWatching};
 use flint_core::problems::ProblemKind;
@@ -70,10 +70,6 @@ use crate::notifications::{
     ACCEPTED_TEXT, DeliveryError, Notification, NotificationSender, RECORDING_TAG_PREFIX, clean,
     distinct_labels, platform_sender,
 };
-
-/// How many past alerts the app keeps to open from, at most [`MAX_PER_CLUSTER`] of one cluster.
-/// The menu lists them all.
-const MAX_RECENT: usize = 100;
 
 /// The most notifications held until the OS answers the permission prompt.
 const MAX_HELD: usize = 20;
@@ -627,6 +623,8 @@ pub struct RecentAlert {
     pub snoozed_until: Option<Timestamp>,
     /// When it was raised.
     pub at: Timestamp,
+    history: IncidentHistory,
+    recording: Option<flint_core::recordings::RecordingId>,
     /// Names the incident in every run, and in the history other processes share.
     id: String,
     /// How many times its saved state changed.
@@ -637,6 +635,10 @@ pub struct RecentAlert {
 }
 
 impl RecentAlert {
+    pub(super) fn server(&self) -> Option<&str> {
+        self.origin.pin.server.as_deref()
+    }
+
     /// The identity to act on it with now. Slots and definitions are numbered per run, so an
     /// alert of an earlier run follows its context for as long as that has the same server,
     /// compared exactly.
@@ -655,7 +657,7 @@ impl RecentAlert {
         self.revision = self.revision.saturating_add(1);
     }
 
-    /// Whether it counts against the bound of `cluster` on `server`.
+    /// Whether it belongs to `cluster` on `server`.
     fn belongs(&self, cluster: &str, server: Option<&str>) -> bool {
         &*self.notification.cluster == cluster && self.origin.pin.server.as_deref() == server
     }
@@ -668,6 +670,8 @@ impl RecentAlert {
             cluster: Arc::clone(&self.notification.cluster),
             server: self.origin.pin.server.clone()?,
             at: self.at,
+            history: self.history,
+            recording: self.recording,
             title: self.notification.title.clone(),
             body: self.notification.body.clone(),
             delivery: self.delivery.stored(),
@@ -696,6 +700,8 @@ impl RecentAlert {
             acknowledged,
             snoozed_until: None,
             at,
+            history: IncidentHistory::new(at),
+            recording: None,
             id,
             revision: 0,
             earlier_run,
@@ -1103,7 +1109,7 @@ impl AlertTracker {
         if input.deliver {
             self.outbox.push(event.clone());
         }
-        self.make_room(&notification.cluster, input.origin.pin.server.as_deref());
+
         self.recent.push_back(RecentAlert {
             id: format!("{}-{}", self.run, self.next),
             revision: 0,
@@ -1118,8 +1124,11 @@ impl AlertTracker {
             acknowledged: false,
             snoozed_until: None,
             at: now,
+            history: IncidentHistory::new(now),
+            recording: None,
             earlier_run: false,
         });
+        self.trim();
         notification
     }
 
@@ -1128,49 +1137,22 @@ impl AlertTracker {
         format!("flint-alert-{}-{}", self.run, self.next)
     }
 
-    /// Makes room for one more entry of `cluster` on `server`, within their bound and the
-    /// inbox's.
-    fn make_room(&mut self, cluster: &str, server: Option<&str>) {
-        while self.count(cluster, server) >= MAX_PER_CLUSTER {
-            self.evict(|r| r.belongs(cluster, server));
-        }
-        while self.recent.len() >= MAX_RECENT {
-            self.evict(|_| true);
-        }
-    }
-
-    /// Brings entries added together within the bounds, weighing them all alike.
+    /// Keep actionable entries longest when the inbox hits its safety ceiling.
     fn trim(&mut self) {
-        while let Some((cluster, server)) = self.recent.iter().find_map(|r| {
-            let (cluster, server) = (&r.notification.cluster, r.origin.pin.server.as_deref());
-            (self.count(cluster, server) > MAX_PER_CLUSTER)
-                .then(|| (Arc::clone(cluster), server.map(str::to_owned)))
-        }) {
-            self.evict(|r| r.belongs(&cluster, server.as_deref()));
-        }
-        while self.recent.len() > MAX_RECENT {
-            self.evict(|_| true);
-        }
-    }
-
-    fn count(&self, cluster: &str, server: Option<&str>) -> usize {
-        self.recent
-            .iter()
-            .filter(|r| r.belongs(cluster, server))
-            .count()
-    }
-
-    /// Drops one entry `among` the matching ones. Unacknowledged raised alerts, which can be
-    /// investigated, are kept the longest.
-    fn evict(&mut self, among: impl Fn(&RecentAlert) -> bool) {
-        let first = |wanted: &dyn Fn(&RecentAlert) -> bool| {
-            self.recent.iter().position(|r| among(r) && wanted(r))
-        };
-        let oldest = first(&|r| r.acknowledged)
-            .or_else(|| first(&|r| !matches!(r.event, AlertEvent::Raised(_))))
-            .or_else(|| first(&|_| true));
-        if let Some(at) = oldest {
-            self.recent.remove(at);
+        while self.recent.len() > MAX_INCIDENTS {
+            // Replay needs each resolution until the raises it closes have aged out,
+            // even when the resolution itself was acknowledged.
+            let oldest = self
+                .recent
+                .iter()
+                .position(|r| r.acknowledged && !matches!(r.event, AlertEvent::Resolved(_)))
+                .or_else(|| {
+                    self.recent.iter().position(|r| {
+                        !matches!(r.event, AlertEvent::Raised(_) | AlertEvent::Resolved(_))
+                    })
+                })
+                .unwrap_or(0);
+            self.recent.remove(oldest);
         }
     }
 
@@ -1188,7 +1170,11 @@ impl AlertTracker {
         now: Timestamp,
         present: impl Fn(&str) -> Option<AlertOrigin>,
     ) -> bool {
-        let mut resumed = false;
+        let keep = |at| now.duration_since(at) <= incident_history::DEFAULT_MAX_AGE;
+        let before = (self.recent.len(), self.waiting.len());
+        self.recent.retain(|r| keep(r.at));
+        self.waiting.retain(|i| keep(i.at));
+        let mut resumed = before != (self.recent.len(), self.waiting.len());
         for incident in std::mem::take(&mut self.waiting) {
             let context = present(&incident.cluster);
             if let Some(context) = &context {
@@ -1216,6 +1202,8 @@ impl AlertTracker {
                 acknowledged: incident.acknowledged,
                 snoozed_until: incident.snoozed_until,
                 at: incident.at,
+                history: incident.history,
+                recording: incident.recording,
                 id: incident.id,
                 revision: incident.revision,
                 earlier_run: true,
@@ -1232,6 +1220,20 @@ impl AlertTracker {
             self.trim();
         }
         resumed
+    }
+
+    fn link_recordings(&mut self, recordings: &[flint_core::recordings::RecordingSummary]) -> bool {
+        let mut changed = false;
+        for alert in &mut self.recent {
+            if alert.recording.is_none()
+                && let Some(id) = super::since_last_looked::matching_recording(alert, recordings)
+            {
+                alert.recording = Some(id);
+                alert.changed();
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// The history as it should be saved: the inbox and what still waits to be listed.
@@ -1647,6 +1649,9 @@ impl AlertCenter {
             this.held
                 .retain(|n| clusters.iter().any(|c| *c.info.name == *n.cluster));
             let listed = this.resume(cx);
+            if listed {
+                this.link_recordings(cx);
+            }
             if purged || listed {
                 cx.notify();
             }
@@ -1704,7 +1709,9 @@ impl AlertCenter {
             _tasks: vec![on_change, on_timer],
             _observe: [observe, save],
         };
-        this.resume(cx);
+        if this.resume(cx) {
+            this.link_recordings(cx);
+        }
         this.sync_enabled(cx);
         this
     }
@@ -1722,6 +1729,16 @@ impl AlertCenter {
     fn persist(&mut self, cx: &mut Context<Self>) {
         let incidents = self.tracker.incidents();
         if incidents != self.saved {
+            // Carry the lifecycle forward when the earliest event later ages out.
+            let histories: HashMap<_, _> = incidents
+                .iter()
+                .map(|i| (i.id.as_str(), i.history))
+                .collect();
+            for alert in &mut self.tracker.recent {
+                if let Some(history) = histories.get(alert.id.as_str()) {
+                    alert.history = *history;
+                }
+            }
             self.save(incidents, cx).detach();
         }
     }
@@ -1923,6 +1940,9 @@ impl AlertCenter {
         let expired = self.tracker.expire_snoozes(now);
         let notifications = self.tracker.observe(&inputs, now);
         drop(inputs);
+        if self.tracker.next != before.0 {
+            self.link_recordings(cx);
+        }
         self.held.retain(|n| {
             !self
                 .tracker
@@ -1949,6 +1969,29 @@ impl AlertCenter {
             return;
         }
         self.submit(notifications, cx);
+    }
+
+    /// Use the same local recording window and target checks as Home. Either
+    /// the alert or the recording may arrive first.
+    fn link_recordings(&self, cx: &mut Context<Self>) {
+        if !self
+            .tracker
+            .recent
+            .iter()
+            .any(|r| r.recording.is_none() && incident_history::workload(&r.event).is_some())
+        {
+            return;
+        }
+        let read = self.model.read(cx).core().list_recordings();
+        cx.spawn(async move |this, cx| {
+            let Ok(recordings) = read.await else { return };
+            let _ = this.update(cx, |center, cx| {
+                if center.tracker.link_recordings(&recordings) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Announces each recording started by itself on trouble since the last call, once, as an
@@ -1979,6 +2022,7 @@ impl AlertCenter {
                 })
             })
             .collect();
+        self.link_recordings(cx);
         if notifications.is_empty() {
             return;
         }

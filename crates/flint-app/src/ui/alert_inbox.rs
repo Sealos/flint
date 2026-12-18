@@ -11,9 +11,11 @@ use std::sync::Arc;
 use flint_core::alerts::AlertEvent;
 use flint_core::display::middle_truncate;
 use flint_core::handle::ClusterSummary;
+use flint_core::incident_history;
 use flint_core::problems::ProblemSeverity;
 use gpui_kit::base::actions::{SelectLeft, SelectRight};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -78,6 +80,10 @@ pub(super) struct Row {
     pub tag: String,
     pub sets: Vec<String>,
     namespace: Option<String>,
+    workload: Option<String>,
+    recording: Option<flint_core::recordings::RecordingId>,
+    problem: Option<&'static str>,
+    age_seconds: i64,
     age: String,
     /// Its title and shortened body.
     pub text: String,
@@ -146,8 +152,23 @@ impl Row {
                 super::AlertGoal::Object(object) => object.namespace,
                 _ => None,
             },
+            recording: alert.recording,
+            workload: incident_history::workload(&alert.event).map(str::to_owned),
+            problem: match &alert.event {
+                AlertEvent::Raised(a) | AlertEvent::Resolved(a) => Some(a.key.kind.summary()),
+                _ => None,
+            },
+            age_seconds: now.duration_since(alert.at).as_secs(),
             age: age(now.duration_since(alert.at).as_secs()),
-            text: menu_row(&alert.notification),
+            text: if alert.history.recurrence_count > 0 {
+                format!(
+                    "{} · Recurrences: {}",
+                    menu_row(&alert.notification),
+                    alert.history.recurrence_count
+                )
+            } else {
+                menu_row(&alert.notification)
+            },
             level: Level::of(&alert.event),
             acknowledged: alert.acknowledged,
             snoozed: alert.snoozed_until.is_some(),
@@ -505,6 +526,9 @@ enum FilterField {
     Cluster,
     Set,
     Namespace,
+    Workload,
+    Problem,
+    Time,
     Severity,
 }
 
@@ -514,6 +538,9 @@ impl FilterField {
             Self::Cluster => "Cluster",
             Self::Set => "Set",
             Self::Namespace => "Namespace",
+            Self::Workload => "Workload",
+            Self::Problem => "Problem",
+            Self::Time => "Time",
             Self::Severity => "Severity",
         }
     }
@@ -577,12 +604,23 @@ pub(in crate::ui) struct Filters {
     history_tag: Option<String>,
 }
 
+const WINDOWS: [(&str, i64); 3] = [
+    ("Last hour", 3600),
+    ("Last 24 hours", 86400),
+    ("Last 7 days", 7 * 86400),
+];
+
 impl Filters {
     fn matches(&self, cluster: &str, row: &Row) -> bool {
         self.choices.iter().all(|(&field, value)| match field {
             FilterField::Cluster => cluster == value,
             FilterField::Set => row.sets.contains(value),
             FilterField::Namespace => row.namespace.as_ref() == Some(value),
+            FilterField::Workload => row.workload.as_ref() == Some(value),
+            FilterField::Problem => row.problem == Some(value.as_str()),
+            FilterField::Time => WINDOWS
+                .iter()
+                .any(|&(label, seconds)| label == value && row.age_seconds <= seconds),
             FilterField::Severity => row.level.heading() == value,
         })
     }
@@ -658,6 +696,27 @@ pub(in crate::ui) fn render(
                 rows().filter_map(|r| r.namespace.clone()).collect(),
             ))
             .child(filters.picker(
+                FilterField::Workload,
+                rows().filter_map(|r| r.workload.clone()).collect(),
+            ))
+            .child(
+                filters.picker(
+                    FilterField::Problem,
+                    rows()
+                        .filter_map(|r| r.problem.map(str::to_owned))
+                        .collect(),
+                ),
+            )
+            .child(
+                filters.picker(
+                    FilterField::Time,
+                    WINDOWS
+                        .iter()
+                        .map(|(label, _)| (*label).to_owned())
+                        .collect(),
+                ),
+            )
+            .child(filters.picker(
                 FilterField::Severity,
                 rows().map(|r| r.level.heading().to_owned()).collect(),
             ))
@@ -723,7 +782,7 @@ pub(in crate::ui) fn render(
             );
         }
     }
-    let mut empty = true;
+    let mut visible = BTreeSet::new();
     for (index, mut group) in groups.into_iter().enumerate() {
         if let Some(chosen) = history {
             if chosen != index {
@@ -735,7 +794,7 @@ pub(in crate::ui) fn render(
         if group.rows.is_empty() {
             continue;
         }
-        empty = false;
+        visible.extend(group.rows.iter().map(|r| r.tag.clone()));
         list = list.child(div().flex_none().pt_2().child(group.title(80)));
         if history.is_none() {
             group.rows.sort_by_key(|row| (!row.is_new(), row.level));
@@ -747,8 +806,17 @@ pub(in crate::ui) fn render(
                 .text_xs()
                 .child(row.level.heading())
                 .child(format!("{} ago · {}", row.age, row.when))
-                .children(row.unsent.clone());
-            if row.level == Level::Other && history.is_none() {
+                .children(row.unsent.clone())
+                .when_some(row.recording, |controls, id| {
+                    controls.child(
+                        Button::new(SharedString::from(format!("alert-recording-{}", row.tag)))
+                            .xsmall()
+                            .tab_stop(true)
+                            .label("Recording")
+                            .on_click(registry::on_click(registry::OpenRecording { id: id.0 })),
+                    )
+                });
+            if history.is_none() {
                 let tag = row.tag.clone();
                 controls = controls.child(
                     Button::new(SharedString::from(format!("alert-history-{}", row.tag)))
@@ -775,12 +843,36 @@ pub(in crate::ui) fn render(
             );
         }
     }
-    if empty {
+    if visible.is_empty() {
         list = list.child(if center.recent_alerts().next().is_none() {
             "No alerts recorded yet."
         } else {
             "No alerts match these filters."
         });
+    } else {
+        let alerts = cx.global::<super::Alerts>().0.clone();
+        bar = bar.child(
+            Button::new("alerts-copy-handover")
+                .xsmall()
+                .tab_stop(true)
+                .label("Copy handover")
+                .tooltip("Copy a sanitized summary of the visible incidents")
+                // not-an-action: only an explicit click copies this selection.
+                .on_click(move |_, _, cx| {
+                    alerts.update(cx, |center, cx| {
+                        let rows = center
+                            .tracker
+                            .recent()
+                            .filter(|r| visible.contains(&r.notification.tag))
+                            .filter_map(RecentAlert::incident);
+                        let text = incident_history::handover(rows.collect::<Vec<_>>().iter());
+                        if !text.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            center.show_note("Handover copied", cx);
+                        }
+                    });
+                }),
+        );
     }
     v_flex()
         .id("alerts-view")

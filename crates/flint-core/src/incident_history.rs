@@ -5,8 +5,7 @@
 //!
 //! - **Shared.** Flint processes on different kubeconfigs use one config directory, so a save
 //!   merges with the file under a cross-process lock, incident by incident ([`Incident::id`]).
-//! - **Bounded.** At most [`MAX_PER_CLUSTER`] per context and server, so a noisy cluster cannot
-//!   push out another's history, and [`MAX_INCIDENTS`] in all. The oldest go first.
+//! - **Bounded.** Keep the last 30 days, dropping oldest events first under size pressure.
 //! - **Typed and versioned.** Every field is a named TOML value, under [`FORMAT_VERSION`].
 //! - **Never in the way.** A file that is missing, too large, not TOML or of another version
 //!   reads as no history, and one bad incident is skipped alone. Nothing here fails a start.
@@ -18,19 +17,21 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use k8s_openapi::jiff::Timestamp;
+use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::alerts::{Alert, AlertEvent, AlertKey, AlertSummary, FleetSummary};
-use crate::problems::{ProblemSeverity, known_summary};
+use crate::alerts::{Alert, AlertEvent, AlertKey, AlertSubject, AlertSummary, FleetSummary};
+use crate::cluster_sets::ClusterSet;
+use crate::problems::{ProblemKind, ProblemSeverity, known_summary};
+use crate::recordings::RecordingId;
+use crate::settings::ClusterPin;
 use crate::settings::{SettingsError, lock_file, write_private_atomic};
 
 pub const INCIDENTS_FILE: &str = "incidents.toml";
 pub const FORMAT_VERSION: u32 = 1;
-/// The most incidents kept for one context on one server.
-pub const MAX_PER_CLUSTER: usize = 20;
-/// The most incidents kept in all.
-pub const MAX_INCIDENTS: usize = 200;
+pub const DEFAULT_MAX_AGE: SignedDuration = SignedDuration::from_secs(30 * 86400);
+/// Safety ceiling for the in-memory inbox, independent of the serialized file limit.
+pub const MAX_INCIDENTS: usize = 4096;
 
 /// A larger file is not one Flint wrote.
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -57,6 +58,27 @@ pub enum IncidentDelivery {
     Dropped,
 }
 
+/// Snapshot for an object and problem on one pinned cluster. A recurrence is a
+/// new raise after resolution. Repeated raises while open only advance last_seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IncidentHistory {
+    pub first_seen: Timestamp,
+    pub last_seen: Timestamp,
+    pub resolved_at: Option<Timestamp>,
+    pub recurrence_count: u32,
+}
+
+impl IncidentHistory {
+    pub fn new(at: Timestamp) -> Self {
+        Self {
+            first_seen: at,
+            last_seen: at,
+            resolved_at: None,
+            recurrence_count: 0,
+        }
+    }
+}
+
 /// One incident of the inbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Incident {
@@ -70,6 +92,8 @@ pub struct Incident {
     pub server: String,
     /// When it was raised.
     pub at: Timestamp,
+    pub history: IncidentHistory,
+    pub recording: Option<RecordingId>,
     /// The notification's text, as shown.
     pub title: String,
     pub body: String,
@@ -93,6 +117,16 @@ struct Record {
     cluster: String,
     server: String,
     raised_at: String,
+    #[serde(default)]
+    first_seen: Option<String>,
+    #[serde(default)]
+    last_seen: Option<String>,
+    #[serde(default)]
+    resolved_at: Option<String>,
+    #[serde(default)]
+    recurrence_count: u32,
+    #[serde(default)]
+    recording: Option<i64>,
     title: String,
     body: String,
     delivery: IncidentDelivery,
@@ -172,6 +206,11 @@ impl Record {
             cluster: incident.cluster.to_string(),
             server: incident.server.clone(),
             raised_at: incident.at.to_string(),
+            first_seen: Some(incident.history.first_seen.to_string()),
+            last_seen: Some(incident.history.last_seen.to_string()),
+            resolved_at: incident.history.resolved_at.map(|at| at.to_string()),
+            recurrence_count: incident.history.recurrence_count,
+            recording: incident.recording.map(|id| id.0),
             title: incident.title.clone(),
             body: incident.body.clone(),
             delivery: incident.delivery,
@@ -249,12 +288,38 @@ impl Record {
             Some(text) => Some(text.parse().ok()?),
             None => None,
         };
+        let at = self.raised_at.parse().ok()?;
+        let history = IncidentHistory {
+            first_seen: self
+                .first_seen
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .ok()?
+                .unwrap_or(at),
+            last_seen: self
+                .last_seen
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .ok()?
+                .unwrap_or(at),
+            resolved_at: self
+                .resolved_at
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .ok()?,
+            recurrence_count: self.recurrence_count,
+        };
         Some(Incident {
             id: self.id,
             revision: self.revision,
             cluster,
             server: self.server,
-            at: self.raised_at.parse().ok()?,
+            at,
+            history,
+            recording: self.recording.map(RecordingId),
             title: self.title,
             body: self.body,
             delivery: self.delivery,
@@ -265,25 +330,197 @@ impl Record {
     }
 }
 
-/// `incidents`, oldest first and within [`MAX_PER_CLUSTER`] and [`MAX_INCIDENTS`].
-pub fn bounded(mut incidents: Vec<Incident>) -> Vec<Incident> {
-    // Stable, so incidents of one instant keep their order.
-    incidents.sort_by_key(|incident| incident.at);
-    let mut per_cluster: HashMap<(Arc<str>, String), usize> = HashMap::new();
-    let mut kept: Vec<Incident> = incidents
-        .into_iter()
-        .rev()
-        .filter(|incident| {
-            let count = per_cluster
-                .entry((Arc::clone(&incident.cluster), incident.server.clone()))
-                .or_default();
-            *count += 1;
-            *count <= MAX_PER_CLUSTER
+/// Keep the newest events in the inclusive age window. Stable ordering preserves
+/// the order of simultaneous alerts. Replay after merging so saves are idempotent.
+pub fn bounded_at(
+    mut incidents: Vec<Incident>,
+    now: Timestamp,
+    max_age: SignedDuration,
+) -> Vec<Incident> {
+    incidents.retain(|i| now.duration_since(i.at) <= max_age);
+    incidents.sort_by_key(|i| i.at);
+    incidents.drain(..incidents.len().saturating_sub(MAX_INCIDENTS));
+    track(&mut incidents);
+    incidents
+}
+
+pub fn bounded(incidents: Vec<Incident>) -> Vec<Incident> {
+    bounded_at(incidents, Timestamp::now(), DEFAULT_MAX_AGE)
+}
+
+fn alert_of(event: &AlertEvent) -> Option<&Alert> {
+    match event {
+        AlertEvent::Raised(alert) | AlertEvent::Resolved(alert) => Some(alert),
+        _ => None,
+    }
+}
+
+/// Keep notification ids and acknowledgement state separate. Each raise in an
+/// episode gets its resolution, even when it came from another process.
+fn track(incidents: &mut [Incident]) {
+    let mut groups = HashMap::new();
+    for (index, incident) in incidents.iter().enumerate() {
+        if let Some(alert) = alert_of(&incident.event) {
+            groups
+                .entry((&incident.cluster, &incident.server, &alert.key))
+                .or_insert_with(Vec::new)
+                .push(index);
+        }
+    }
+    let groups: Vec<_> = groups.into_values().collect();
+    for indices in groups {
+        // The first retained record can carry information from before the cutoff.
+        let first = &incidents[indices[0]];
+        let mut history = first.history;
+        history.resolved_at = None;
+        let mut start = 0;
+        for (pos, &index) in indices.iter().enumerate() {
+            let item = &incidents[index];
+            if matches!(item.event, AlertEvent::Raised(_)) {
+                if history.resolved_at.take().is_some() {
+                    history.recurrence_count = history.recurrence_count.saturating_add(1);
+                }
+                history.last_seen = item.at;
+            } else {
+                history.resolved_at = Some(item.at);
+                for &raised in &indices[start..=pos] {
+                    incidents[raised].history = history;
+                }
+                start = pos + 1;
+            }
+        }
+        for &raised in &indices[start..] {
+            incidents[raised].history = history;
+        }
+    }
+}
+
+/// Exact, intersecting filters. Time bounds are inclusive and apply to the event.
+#[derive(Default)]
+pub struct IncidentFilter<'a> {
+    pub cluster: Option<&'a str>,
+    pub set: Option<&'a ClusterSet>,
+    pub namespace: Option<&'a str>,
+    pub workload: Option<&'a str>,
+    pub kind: Option<ProblemKind>,
+    pub from: Option<Timestamp>,
+    pub until: Option<Timestamp>,
+}
+
+impl Incident {
+    fn subject(&self) -> Option<(Option<&str>, &str)> {
+        Some(match &alert_of(&self.event)?.key.subject {
+            AlertSubject::Workload { namespace, owner } => {
+                (Some(namespace.as_str()), owner.name.as_str())
+            }
+            AlertSubject::Node { name } => (None, name),
+            AlertSubject::ExternalSecrets {
+                namespace, name, ..
+            } => (namespace.as_deref(), name),
+            AlertSubject::Pod { namespace, name }
+            | AlertSubject::Job { namespace, name }
+            | AlertSubject::HelmRelease { namespace, name }
+            | AlertSubject::Scaler {
+                namespace, name, ..
+            } => ((!namespace.is_empty()).then_some(namespace.as_str()), name),
         })
-        .take(MAX_INCIDENTS)
-        .collect();
-    kept.reverse();
-    kept
+    }
+}
+
+/// Name of the controller or standalone pod or job, when applicable.
+pub fn workload(event: &AlertEvent) -> Option<&str> {
+    match &alert_of(event)?.key.subject {
+        AlertSubject::Workload { owner, .. } => Some(&owner.name),
+        AlertSubject::Pod { name, .. } | AlertSubject::Job { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+impl IncidentFilter<'_> {
+    pub fn matches(&self, i: &Incident) -> bool {
+        let fleet = matches!(i.event, AlertEvent::FleetSummary(_));
+        self.cluster.is_none_or(|c| !fleet && c == &*i.cluster)
+            && self.set.is_none_or(|s| {
+                !fleet && s.members.iter().any(|p| p.matches(&i.cluster, &i.server))
+            })
+            && self.from.is_none_or(|at| i.at >= at)
+            && self.until.is_none_or(|at| i.at <= at)
+            && self
+                .kind
+                .is_none_or(|kind| alert_of(&i.event).is_some_and(|a| a.key.kind == kind))
+            && self
+                .namespace
+                .is_none_or(|ns| i.subject().and_then(|s| s.0) == Some(ns))
+            && self
+                .workload
+                .is_none_or(|name| workload(&i.event) == Some(name))
+    }
+
+    pub fn query<'a>(&self, incidents: &'a [Incident]) -> Vec<&'a Incident> {
+        incidents.iter().filter(|i| self.matches(i)).collect()
+    }
+}
+
+/// Oldest first, excluding fleet-wide summaries and repointed contexts.
+pub fn timeline<'a>(incidents: &'a [Incident], cluster: &ClusterPin) -> Vec<&'a Incident> {
+    let mut rows = IncidentFilter {
+        cluster: Some(&cluster.context),
+        ..Default::default()
+    }
+    .query(incidents);
+    rows.retain(|i| cluster.matches(&i.cluster, &i.server));
+    rows.sort_by_key(|i| i.at);
+    rows
+}
+
+/// Plain text only. Never copy notification text, URLs, ids or recording contents.
+pub fn handover<'a>(incidents: impl IntoIterator<Item = &'a Incident>) -> String {
+    use std::fmt::Write as _;
+    fn name<'n>(value: &'n str, punctuation: &[u8]) -> &'n str {
+        if !value.is_empty()
+            && !value.contains("://")
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
+        {
+            value
+        } else {
+            "[redacted]"
+        }
+    }
+    let mut text = String::new();
+    for i in incidents {
+        let cluster = if matches!(i.event, AlertEvent::FleetSummary(_)) {
+            "Fleet"
+        } else {
+            name(&i.cluster, b"-_.:/@")
+        };
+        let _ = write!(text, "{} {cluster} ", i.at);
+        if let (Some(alert), Some((ns, object))) = (alert_of(&i.event), i.subject()) {
+            if let Some(ns) = ns {
+                let _ = write!(text, "{}/", name(ns, b"-_.:"));
+            }
+            let h = i.history;
+            let summary = known_summary(alert.summary).unwrap_or_else(|| alert.key.kind.summary());
+            let _ = write!(
+                text,
+                "{} {:?} - {summary} ({} affected, first {}, last {}, recurrences {})",
+                name(object, b"-_.:"),
+                alert.key.kind,
+                alert.affected,
+                h.first_seen,
+                h.last_seen,
+                h.recurrence_count
+            );
+            if let Some(at) = h.resolved_at {
+                let _ = write!(text, " resolved {at}");
+            }
+        } else {
+            text.push_str(&i.event.text());
+        }
+        text.push('\n');
+    }
+    text
 }
 
 /// The incidents kept in `dir`, oldest first. What cannot be read is logged, without its
@@ -387,12 +624,14 @@ fn merged(held: &HashSet<String>, ours: Vec<Incident>, theirs: Vec<Incident>) ->
 /// taken back, so either copy's counts.
 fn newer(ours: Incident, theirs: Incident) -> Incident {
     let acknowledged = ours.acknowledged || theirs.acknowledged;
+    let recording = ours.recording.or(theirs.recording);
     let mut newer = if theirs.revision > ours.revision {
         theirs
     } else {
         ours
     };
     newer.acknowledged = acknowledged;
+    newer.recording = newer.recording.or(recording);
     if acknowledged {
         newer.snoozed_until = None;
     }
