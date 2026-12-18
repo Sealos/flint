@@ -738,9 +738,9 @@ fn the_fleet_card_and_overview_use_the_same_current_sample_and_cluster_threshold
                 .plot(1)
                 .threshold
                 .is_some(),
-            known_capacity
+            known_capacity && sample.is_some()
         );
-        assert_eq!(cpu.shape.plot(1).threshold, None, "card sparkline");
+        assert_eq!(cpu.shape.plot(1).threshold, None);
         assert_eq!((cpu.level, memory.level), expected);
         assert_eq!(card.cpu.unwrap().level, cpu.level);
         assert_eq!(card.memory.unwrap().level, memory.level);
