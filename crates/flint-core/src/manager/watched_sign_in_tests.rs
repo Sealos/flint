@@ -449,6 +449,28 @@ async fn a_card_click_needs_no_connection_permit() {
     wait_for_a_start(&plugin).await;
 }
 
+// The Cancel holds from the click, before the manager gets to it.
+#[tokio::test]
+async fn a_cancel_holds_before_the_manager_handles_it() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = waiting_dev(&plugin, config.path().to_owned()).await;
+    let queue = manager.kept_grants().runs().queue().clone();
+    let ahead = queue.sign_in("other".to_owned()).await;
+    click(&mut manager).unwrap();
+    dev_waits_for_the_slot(&manager).await;
+
+    manager.kept_grants().cancel_sign_in("dev");
+    drop(ahead);
+    nothing_starts(&plugin).await;
+    manager.cancel_sign_in("dev");
+    sync(&mut manager);
+
+    assert!(!manager.keep.has_feed("dev"));
+    click(&mut manager).expect("the card asks for a sign-in again");
+    wait_for_a_start(&plugin).await;
+}
+
 // ADR-0022 follow-up 2: Cancel withdraws a card's click while it waits for the sign-in slot.
 // Nothing starts, nothing is spent, and the card can be clicked again.
 #[tokio::test]

@@ -1189,10 +1189,20 @@ mod tests {
     }
 
     fn shared(user: &str, cluster: &str) -> SharedCredential {
+        shared_through(user, cluster, "")
+    }
+
+    /// [`shared`] for a cluster with `proxy` as its `proxy-url`, if not empty.
+    fn shared_through(user: &str, cluster: &str, proxy: &str) -> SharedCredential {
+        let proxy = if proxy.is_empty() {
+            String::new()
+        } else {
+            format!("    proxy-url: {proxy}\n")
+        };
         let key = ViewKey(hmac::Key::new(hmac::HMAC_SHA256, b"one key"));
         let yaml = format!(
             "apiVersion: v1\nkind: Config\nclusters:\n- name: {cluster}\n  cluster:\n    \
-             server: https://{cluster}.example\nusers:\n- name: {cluster}-user\n  user:\n{user}\
+             server: https://{cluster}.example\n{proxy}users:\n- name: {cluster}-user\n  user:\n{user}\
              contexts:\n- name: dev\n  context:\n    cluster: {cluster}\n    user: {cluster}-user\n"
         );
         key.credential(&definition(&Kubeconfig::from_yaml(&yaml).unwrap()))
@@ -1209,6 +1219,14 @@ mod tests {
             shared(&aws, "b"),
             "the same run for another cluster, under another user name"
         );
+        // With no proxy setting in use, the program can be given its cluster's own proxy.
+        let through = |cluster, proxy| shared_through(&aws, cluster, proxy);
+        let proxied = through("a", "http://one.example");
+        assert_eq!(proxied, through("b", "http://one.example"));
+        for other in [base, through("b", "http://two.example")] {
+            assert_ne!(proxied.execution, other.execution, "its cluster's proxy");
+            assert_eq!(proxied.source, other.source);
+        }
         let told = format!("{aws}      provideClusterInfo: true\n");
         for (what, user, cluster) in [
             ("command", aws.replace("bin/aws", "bin/aws2"), "b"),

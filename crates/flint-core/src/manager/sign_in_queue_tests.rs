@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use super::super::ClusterManager;
 use super::super::keep_watching::KeptConnectError;
-use super::super::keep_watching::tests::{land_kept_through, manager_on_users, sync};
+use super::super::keep_watching::tests::{land_kept_through, manager_on_users, sync, token_plugin};
 use crate::auth_plugin::tests::FakePlugin;
 use crate::cluster::SafeErrorText;
 use crate::handle::Command;
@@ -82,6 +82,21 @@ fn fail(manager: &mut ClusterManager, id: &str) {
     let (attempt, _) = manager.kept_attempt(id).expect("a connection");
     manager.kept_failed(id, attempt);
     sync(manager);
+}
+
+/// Handles what the connections report until the queue is as `done` wants it.
+async fn settle(manager: &mut ClusterManager, done: impl Fn(&SignInQueueView) -> bool) {
+    for _ in 0..250 {
+        while let Ok(message) = manager.internal_rx.as_mut().unwrap().try_recv() {
+            manager.handle_internal(message).await;
+        }
+        sync(manager);
+        if done(&view(manager)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the queue did not get there: {:?}", view(manager));
 }
 
 fn runs(manager: &ClusterManager, id: &str) -> bool {
@@ -209,6 +224,7 @@ async fn a_changed_definition_stops_the_queue() {
             land(&mut manager, "dev").await;
         }
         assert!(!view(&manager).live());
+        assert_ne!(view(&manager).finished[0].1, SignInResult::Failed);
         assert!(!runs(&manager, "two") && !runs(&manager, "three"));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(plugin.starts().len(), 1);
@@ -368,6 +384,7 @@ async fn the_queue_goes_on_past_a_cluster_that_does_not_sign_in() {
     let config = tempfile::tempdir().unwrap();
     let mut manager = waiting_three(&plugin, config.path().to_owned()).await;
     start(&mut manager, &["dev", "two"]).unwrap();
+    wait_for_starts(&plugin, 1).await;
     fail(&mut manager, "dev");
     assert_eq!(
         view(&manager).finished,
@@ -436,12 +453,33 @@ async fn a_cancel_on_a_waiting_clusters_card_takes_it_out_of_the_queue() {
     assert_eq!(plugin.starts().len(), 1, "two ran nothing");
 }
 
-// A cluster that can't be read after its program ran, one whose plugin a kubeconfig read ended,
-// and one no longer kept watching did not fail to sign in.
+// What the program did and what came after it are told apart: one that failed is a failed sign-in,
+// also when it ran; a cluster that can't be read with the credential it gave is not.
 #[tokio::test]
-async fn a_connection_that_fails_otherwise_is_no_failed_sign_in() {
-    let refused = || SafeErrorText::fixed("forbidden");
-    for (interrupted, sign_in) in [(false, false), (false, true), (true, false)] {
+async fn a_program_that_fails_is_a_failed_sign_in_and_an_unread_cluster_is_not() {
+    let failing = FakePlugin::new("echo $$ >> \"$PLUGIN_DIR/starts\"\nexit 1\n");
+    for (plugin, unread) in [(failing, false), (token_plugin(), true)] {
+        let config = tempfile::tempdir().unwrap();
+        let mut manager = waiting_three(&plugin, config.path().to_owned()).await;
+        start(&mut manager, &["dev"]).unwrap();
+
+        settle(&mut manager, |queue| !queue.live()).await;
+
+        let result = view(&manager).finished.remove(0).1;
+        assert_eq!(plugin.starts().len(), 1);
+        if unread {
+            assert!(matches!(result, SignInResult::Unread(_)), "{result:?}");
+        } else {
+            assert_eq!(result, SignInResult::Failed);
+        }
+    }
+}
+
+// A refused credential is a failed sign-in. One whose plugin a kubeconfig read ended, and one no
+// longer kept watching, are not.
+#[tokio::test]
+async fn a_connection_ended_by_flint_is_no_failed_sign_in() {
+    for interrupted in [false, true] {
         let plugin = FakePlugin::hanging();
         let config = tempfile::tempdir().unwrap();
         let mut manager = waiting_three(&plugin, config.path().to_owned()).await;
@@ -451,16 +489,15 @@ async fn a_connection_that_fails_otherwise_is_no_failed_sign_in() {
             manager.suspend_kept_plugins();
         }
         let (attempt, _) = manager.kept_attempt("dev").unwrap();
-        let reason = refused();
+        let (sign_in, reason) = (!interrupted, SafeErrorText::fixed("unauthorized"));
         manager.kept_connected("dev", attempt, Err(KeptConnectError { sign_in, reason }));
         sync(&mut manager);
 
-        let finished = view(&manager).finished;
-        let result = &finished[0].1;
-        match (interrupted, sign_in) {
-            (true, _) => assert!(matches!(result, SignInResult::Skipped(_)), "{result:?}"),
-            (_, true) => assert_eq!(*result, SignInResult::Failed),
-            _ => assert_eq!(*result, SignInResult::Unread(refused())),
+        let result = view(&manager).finished.remove(0).1;
+        if interrupted {
+            assert!(matches!(result, SignInResult::Skipped(_)), "{result:?}");
+        } else {
+            assert_eq!(result, SignInResult::Failed);
         }
     }
 
@@ -474,6 +511,135 @@ async fn a_connection_that_fails_otherwise_is_no_failed_sign_in() {
         &view(&manager).finished[0].1,
         SignInResult::Skipped(_)
     ));
+}
+
+/// Gives `id`'s context another namespace in the kubeconfig file, which nothing is told of.
+fn change_on_disk(plugin: &FakePlugin, id: &str) {
+    let path = plugin.path().with_file_name("kubeconfig");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    let entry = format!("- name: {id}\n  context:\n");
+    let moved = yaml.replace(&entry, &format!("{entry}    namespace: moved\n"));
+    assert_ne!(moved, yaml);
+    std::fs::write(&path, moved).unwrap();
+}
+
+// The files are read again right before each start, for every cluster of the queue: a change of
+// one waiting, finished or passed over stops it before Flint is told of the change (#1306).
+#[tokio::test]
+async fn a_change_on_disk_stops_the_queue_before_the_next_start() {
+    // The cluster changed, the one selected, and how many programs ran before: `three` waits,
+    // `dev` is finished, and `three` is passed over, being selected.
+    for (moved, selected, ran) in [
+        ("three", "other", 0),
+        ("dev", "other", 1),
+        ("three", "three", 0),
+    ] {
+        let plugin = FakePlugin::hanging();
+        let config = tempfile::tempdir().unwrap();
+        let mut manager = waiting_three(&plugin, config.path().to_owned()).await;
+        manager.active = Some(selected.to_owned());
+        let ids = ["dev", if ran == 0 { "three" } else { "two" }];
+        let slot = manager.kept_grants().runs().queue().clone();
+        // Held until the file changed, so the next run waits right before its start.
+        let held = if ran == 0 {
+            let held = slot.sign_in("elsewhere".to_owned()).await;
+            start(&mut manager, &ids).unwrap();
+            held
+        } else {
+            start(&mut manager, &ids).unwrap();
+            wait_for_starts(&plugin, 1).await;
+            let next = slot.reserve("elsewhere".to_owned());
+            land(&mut manager, "dev").await;
+            next.hold().await
+        };
+        assert!(view(&manager).running.is_some());
+
+        change_on_disk(&plugin, moved);
+        drop(held);
+        settle(&mut manager, |queue| !queue.live()).await;
+
+        let queue = view(&manager);
+        assert!(queue.stopped.unwrap().contains(moved));
+        assert_eq!(plugin.starts().len(), ran, "{moved} changed");
+        assert!(
+            !queue
+                .finished
+                .iter()
+                .any(|(_, r)| *r == SignInResult::Failed)
+        );
+    }
+}
+
+// Stop holds from the click, before the manager gets to it: the run waiting for the sign-in slot
+// starts nothing, and no other cluster's follows.
+#[tokio::test]
+async fn stop_holds_before_the_manager_handles_it() {
+    let plugin = FakePlugin::hanging();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = waiting_three(&plugin, config.path().to_owned()).await;
+    let slot = manager.kept_grants().runs().queue().clone();
+    let held = slot.sign_in("elsewhere".to_owned()).await;
+    start(&mut manager, &["dev", "two"]).unwrap();
+    let queue = view(&manager).id;
+
+    manager.kept_grants().stop_sign_ins(queue);
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(plugin.starts().is_empty());
+    settle(&mut manager, |queue| !queue.live()).await;
+    assert!(!runs(&manager, "two"));
+    manager
+        .handle_command(Command::StopSignInQueue(queue))
+        .await;
+    assert_eq!(manager.sign_in_queue_view(), None);
+
+    // One whose program runs goes on; the next cluster's does not start. The Stop is for that
+    // queue alone.
+    start(&mut manager, &["dev", "two"]).unwrap();
+    wait_for_starts(&plugin, 1).await;
+    manager.kept_grants().stop_sign_ins(queue);
+    assert!(view(&manager).live());
+    manager.kept_grants().stop_sign_ins(view(&manager).id);
+    land(&mut manager, "dev").await;
+    assert!(!runs(&manager, "two"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(plugin.starts().len(), 1);
+}
+
+// What is asked next names only clusters the click would still run for.
+#[tokio::test]
+async fn an_ask_names_no_cluster_that_needs_no_sign_in() {
+    let plugin = FakePlugin::hanging();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = waiting_three(&plugin, config.path().to_owned()).await;
+    start(&mut manager, &["three", "dev", "two"]).unwrap();
+    land(&mut manager, "three").await;
+    assert_eq!(asked(&manager), ["dev", "two"]);
+
+    manager.active = Some("two".to_owned());
+    sync(&mut manager);
+
+    assert_eq!(asked(&manager), ["dev"]);
+    assert_eq!(view(&manager).waiting, ["dev"]);
+}
+
+// One passed over still counts as part of the queue: a change of it stops the rest.
+#[tokio::test]
+async fn a_changed_definition_of_a_skipped_cluster_stops_the_queue() {
+    let plugin = FakePlugin::hanging();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = waiting_three(&plugin, config.path().to_owned()).await;
+    start(&mut manager, &["dev", "two", "three"]).unwrap();
+    manager.active = Some("two".to_owned());
+    land(&mut manager, "dev").await;
+    assert_eq!(asked(&manager), ["three"]);
+
+    let slot = manager.cluster_mut("two").unwrap();
+    slot.fingerprint = slot.fingerprint.map(|print| print ^ 1);
+    sync(&mut manager);
+
+    assert!(view(&manager).stopped.unwrap().contains("two"));
+    assert_eq!(asked(&manager), [""; 0]);
 }
 
 // Stop starts nothing more and forgets the queue; one meant for another queue does nothing.
@@ -519,6 +685,7 @@ async fn retired_grants_end_the_queue() {
 
     assert!(!view(&manager).live());
     assert!(view(&manager).stopped.is_some());
+    assert_ne!(view(&manager).finished[0].1, SignInResult::Failed);
     assert!(!runs(&manager, "two"));
 }
 

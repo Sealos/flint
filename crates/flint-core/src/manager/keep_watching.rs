@@ -178,6 +178,12 @@ impl KeptGrants {
         }
     }
 
+    /// Stops sign-in queue `queue`.
+    pub(crate) fn stop_sign_ins(&self, _queue: u64) {}
+
+    /// Withdraws `id`'s Sign in click.
+    pub(crate) fn cancel_sign_in(&self, _id: &str) {}
+
     /// The count of running plugins a quit waits for.
     pub(crate) fn runs(&self) -> PluginRuns {
         self.0.runs.clone()

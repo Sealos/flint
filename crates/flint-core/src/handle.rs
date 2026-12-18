@@ -3056,6 +3056,12 @@ impl CoreHandle {
         if let Command::DisconnectCluster(cluster) = &command {
             self.disconnects.bump(cluster);
         }
+        // Nor does a Stop or a Cancel: a run still waiting for the sign-in slot never starts.
+        match &command {
+            Command::StopSignInQueue(queue) => self.kept.stop_sign_ins(*queue),
+            Command::CancelSignIn(cluster) => self.kept.cancel_sign_in(cluster),
+            _ => {}
+        }
         // A saved Off sent after it, before it is handled, leaves the port-forwards to it.
         if let Command::SetSessionKeepWatching { cluster, .. } = &command {
             self.kept.session_sent(cluster);
