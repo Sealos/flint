@@ -48,6 +48,11 @@ mod problem_open;
 pub(super) use problem_open::PARTIAL_DISCOVERY_WAIT;
 use problem_open::ProblemActivation;
 
+#[path = "workspace_home_summary.rs"]
+mod summary;
+
+use summary::HomeTarget;
+
 /// What the main area shows, as far as the home screen gives way to a change of it: another
 /// cluster or a set.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +106,9 @@ pub(in crate::ui) struct HomePage {
     /// The home screen's scroll, to bring a row the keyboard reaches into view.
     pub(in crate::ui) scroll: ScrollHandle,
     /// Kept across the frame that expands the problem list to reveal its first warning.
-    warning_anchor: std::cell::OnceCell<ScrollAnchor>,
+    problem_anchors: std::cell::OnceCell<home::ProblemAnchors>,
+    /// What a summary link asked for, until the next frame is drawn.
+    show_next: Option<HomeTarget>,
     /// A row of the list went while the keyboard was in the home screen: focus goes back to it
     /// if the row held it.
     refocus: u8,
@@ -141,6 +148,14 @@ impl std::ops::Deref for HomePage {
 impl std::ops::DerefMut for HomePage {
     fn deref_mut(&mut self) -> &mut ProblemActivation {
         &mut self.activation
+    }
+}
+
+impl HomePage {
+    fn problem_anchors(&self) -> home::ProblemAnchors {
+        self.problem_anchors
+            .get_or_init(|| home::ProblemAnchors::new(&self.scroll))
+            .clone()
     }
 }
 
@@ -471,10 +486,13 @@ impl Workspace {
             view.update(cx, |view, cx| view.toggle_problems(cx));
             return;
         }
-        self.home.problems_expanded = !self.home.problems_expanded;
-        self.home.problems =
-            std::mem::take(&mut self.home.problems).expandable(self.home.problems_expanded);
+        self.expand_home_problems(!self.home.problems_expanded);
         cx.notify();
+    }
+
+    fn expand_home_problems(&mut self, expanded: bool) {
+        self.home.problems_expanded = expanded;
+        self.home.problems = std::mem::take(&mut self.home.problems).expandable(expanded);
     }
 
     /// Leaves the home screen for the view under it.
@@ -525,6 +543,7 @@ impl Workspace {
         {
             self.refresh_home_recordings(cx);
         }
+        self.show_home_target(window, cx);
     }
 
     /// Whether the main area shows the home screen: opened from the Home entry, or in place of
@@ -841,24 +860,7 @@ impl Workspace {
         let set_names: Vec<String> = saved_sets.iter().map(|set| set.name.clone()).collect();
         let total_watched = watched.len();
         let layout = home_table::resolve_layout(self.ui_state.home_layout(), total_watched);
-        let sidebar_query = if self.panes.clusters_collapsed {
-            String::new()
-        } else {
-            self.cluster_filter.read(cx).value().to_string()
-        };
-        let active_set = self
-            .home
-            .filter
-            .set
-            .as_ref()
-            .filter(|name| set_names.iter().any(|saved| saved == *name))
-            .cloned();
-        let filter = HomeFilter {
-            query: sidebar_query,
-            set: active_set,
-            severity: self.home.filter.severity,
-            coverage: self.home.filter.coverage,
-        };
+        let filter = self.home_filter(cx);
         let set_members: Option<&[flint_core::settings::ClusterPin]> =
             filter.set.as_deref().and_then(|name| {
                 saved_sets
@@ -1053,11 +1055,7 @@ impl Workspace {
             home::HomeScroll {
                 scope: &self.home_focus,
                 scroll: &self.home.scroll,
-                warning_anchor: self
-                    .home
-                    .warning_anchor
-                    .get_or_init(|| ScrollAnchor::for_handle(self.home.scroll.clone()))
-                    .clone(),
+                problem_anchors: self.home.problem_anchors(),
                 blocks: &self.home.blocks,
                 focused: self.home.focused,
             },

@@ -50,8 +50,14 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   menu does. With no cluster kept watching, every context is listed. The home screen connects nothing. Clusters in a
   set are not grouped.
 - Home leads with critical and warning counts, then shows coverage, for example "3 watched · 2 fully checked · 1 needs sign-in"
-  (clusters read in part or still starting get a count of their own). Click a non-zero count to jump to the first
-  matching problem or card. Each card says how old its data is ("updated just now" while its cluster is read, "updated
+  (clusters read in part or still starting get a count of their own), then the Kubernetes versions read, for example
+  "Kubernetes 1.37 (2), 1.35 (1) · Behind 1.37: homelab · 2 not read yet". Each count is a link, and one of 0 is plain
+  text. Critical and warnings go to the first such problem in the list. Not checked, fully checked, partly checked,
+  starting, need sign-in, unavailable, not read yet and each version show only the clusters they count, as cards or in
+  the table, with healthy ones unfolded; this replaces any other filter, the sidebar's included. The link is then
+  underlined and the Watched heading names the filter with Clear filters; clicking the link again also clears it.
+  Watched shows every watched cluster again and goes to the first. Each name after Behind goes to that cluster's card.
+  None of them connects a cluster or starts a sign-in. Each card says how old its data is ("updated just now" while its cluster is read, "updated
   12 min ago" once it can no longer be read), in amber from two minutes on. Cards are ordered worst problem first, then by problem count;
   the Worst first button on the Watched heading switches to the sidebar's order and back.
 - A cluster can have a custom name (right-click it, or Rename Cluster… in the palette), kept in `settings.toml` by context
@@ -246,7 +252,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   dock's tab (a text field and a shell keep Tab for themselves). The home screen, a cluster set's list, dashboard,
   External Secrets screen or signed-out members, and the overview with its background sign-in switch (a stop of its own,
   where Space and Enter work it) take their turn there too. On the home screen, the dashboards and a set's External
-  Secrets screen Up and Down move between their controls, scrolling each into view, and Enter opens it. The header's namespace and watch-mode buttons are not
+  Secrets screen Up and Down move between their controls, scrolling each into view, and Enter opens it. Home's first
+  controls are the links in its summary, worked by Enter or Space. The header's namespace and watch-mode buttons are not
   Tab stops; they work by mouse and from the command palette. The namespace picker takes focus as it opens, Tab,
   Shift-Tab and the arrows go round its controls, and Esc closes it and returns focus to its button; a dialog closes
   it. The pane with focus shows its cursor with the focus ring. In the sidebar the arrows move between clusters and Enter connects to the one under the cursor (while I am choosing several clusters, Space adds or removes the cluster under the cursor and Enter does nothing); Cmd-Shift-F (or `/`
