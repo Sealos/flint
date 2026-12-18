@@ -479,6 +479,8 @@ async fn a_problem_rows_logs_never_reuse_an_unbound_tab(cx: &mut TestAppContext)
     .unwrap();
     cx.run_until_parked();
     assert_eq!(log_tabs(cx, &t).len(), 1, "the cluster's own tab");
+    // That tab connects kind-beta, which reads Home again: as it is read then.
+    show_home(cx, &t, ReadOn::Now);
 
     for _ in 0..2 {
         t.dispatch(cx, "home::OpenProblemLogs", json!({ "row": row }))
