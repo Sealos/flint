@@ -248,6 +248,29 @@ pub fn load(dir: &Path) -> Result<Vec<Destination>, String> {
 /// Saves `destinations` in `dir`, owner-only, through a temporary file and a rename.
 pub fn save(dir: &Path, destinations: &[Destination]) -> Result<(), String> {
     let path = dir.join(STORE_FILE);
+    let _lock = crate::settings::lock_file(&path)
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    write(&path, destinations)
+}
+
+/// Reads the destinations saved in `dir`, applies `change` and saves the result, all under the
+/// save lock, so a change another Flint saved meanwhile is kept, and a webhook it removed is
+/// never written back. Returns what was saved. Nothing is written if the file can't be read or
+/// `change` refuses.
+pub fn update(
+    dir: &Path,
+    change: impl FnOnce(&mut Vec<Destination>) -> Result<(), String>,
+) -> Result<Vec<Destination>, String> {
+    let path = dir.join(STORE_FILE);
+    let _lock = crate::settings::lock_file(&path)
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    let mut destinations = load(dir)?;
+    change(&mut destinations)?;
+    write(&path, &destinations)?;
+    Ok(destinations)
+}
+
+fn write(path: &Path, destinations: &[Destination]) -> Result<(), String> {
     let file = StoreFile {
         destination: destinations
             .iter()
@@ -256,9 +279,7 @@ pub fn save(dir: &Path, destinations: &[Destination]) -> Result<(), String> {
             .collect(),
     };
     let text = toml::to_string(&file).map_err(|_| "could not write the webhooks".to_owned())?;
-    let _lock = crate::settings::lock_file(&path)
-        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
-    crate::settings::write_private_atomic(&path, &text).map_err(|e| e.to_string())
+    crate::settings::write_private_atomic(path, &text).map_err(|e| e.to_string())
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -313,11 +334,11 @@ impl Payload {
             AlertEvent::Resolved(alert) => (alert.cluster.to_string(), Level::Resolved),
             AlertEvent::Summary(summary) => (
                 summary.cluster.to_string(),
-                summary.highest.map_or(Level::Warning, severity),
+                summary_level(summary.new + summary.untracked, summary.highest),
             ),
             AlertEvent::FleetSummary(summary) => (
                 format!("{} clusters", summary.clusters),
-                summary.highest.map_or(Level::Warning, severity),
+                summary_level(summary.new + summary.untracked, summary.highest),
             ),
             AlertEvent::ClusterUnavailable { cluster, .. } => (cluster.to_string(), Level::Warning),
             AlertEvent::ClusterAvailable { cluster } => (cluster.to_string(), Level::Resolved),
@@ -343,6 +364,16 @@ impl Payload {
     /// One line for a chat message: `[Critical] prod: Crash loop`.
     fn line(&self) -> String {
         format!("[{}] {}: {}", self.level.label(), self.cluster, self.title)
+    }
+}
+
+/// The level of a summary with `problems` new or untracked groups, the most urgent `highest`:
+/// one of only recoveries is resolved.
+fn summary_level(problems: u32, highest: Option<ProblemSeverity>) -> Level {
+    match highest {
+        Some(ProblemSeverity::Critical) => Level::Critical,
+        _ if problems == 0 => Level::Resolved,
+        _ => Level::Warning,
     }
 }
 
@@ -461,6 +492,16 @@ impl Default for DeliveryConfig {
 struct Job {
     destination: Destination,
     payload: Payload,
+    /// The URL's revocation count when queued: a job revoked since is never sent.
+    generation: u64,
+}
+
+/// How many times each URL's consent was withdrawn this run ([`WebhookSender::revoke`]).
+type Revocations = Arc<Mutex<HashMap<String, u64>>>;
+
+fn generation(revocations: &Revocations, url: &str) -> u64 {
+    let revocations = revocations.lock().unwrap_or_else(PoisonError::into_inner);
+    revocations.get(url).copied().unwrap_or(0)
 }
 
 type Statuses = Arc<Mutex<HashMap<String, DeliveryStatus>>>;
@@ -471,6 +512,7 @@ type OnChange = Arc<dyn Fn() + Send + Sync>;
 pub struct WebhookSender {
     jobs: async_channel::Sender<Job>,
     statuses: Statuses,
+    revocations: Revocations,
     on_change: OnChange,
 }
 
@@ -488,20 +530,29 @@ impl WebhookSender {
     ) -> std::io::Result<Self> {
         let (jobs, queue) = async_channel::bounded(QUEUE_LIMIT);
         let statuses = Statuses::default();
+        let revocations = Revocations::default();
         let on_change: OnChange = Arc::new(on_change);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let thread_statuses = Arc::clone(&statuses);
         let thread_change = Arc::clone(&on_change);
+        let thread_revocations = Arc::clone(&revocations);
         std::thread::Builder::new()
             .name("flint-webhook".into())
             .spawn(move || {
-                runtime.block_on(run(queue, config, thread_statuses, thread_change));
+                runtime.block_on(run(
+                    queue,
+                    config,
+                    thread_statuses,
+                    thread_revocations,
+                    thread_change,
+                ));
             })?;
         Ok(WebhookSender {
             jobs,
             statuses,
+            revocations,
             on_change,
         })
     }
@@ -514,6 +565,7 @@ impl WebhookSender {
             let job = Job {
                 destination: destination.clone(),
                 payload: payload.clone(),
+                generation: generation(&self.revocations, &destination.url),
             };
             let status = match self.jobs.try_send(job) {
                 Ok(()) => {
@@ -541,9 +593,18 @@ impl WebhookSender {
         lock(&self.statuses).get(url).cloned()
     }
 
-    /// Forgets what is known of `url`, once its destination is removed.
-    pub fn forget(&self, url: &str) {
+    /// Withdraws consent for `url` in this sender: what is queued or waiting to retry for it is
+    /// never sent, and what is known of its deliveries is forgotten.
+    pub fn revoke(&self, url: &str) {
+        {
+            let mut revocations = self
+                .revocations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *revocations.entry(url.to_owned()).or_default() += 1;
+        }
         lock(&self.statuses).remove(url);
+        (self.on_change)();
     }
 }
 
@@ -593,6 +654,7 @@ async fn run(
     queue: async_channel::Receiver<Job>,
     config: DeliveryConfig,
     statuses: Statuses,
+    revocations: Revocations,
     on_change: OnChange,
 ) {
     let client = match client() {
@@ -615,17 +677,24 @@ async fn run(
         let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
             return;
         };
-        let (client, statuses, on_change) = (
+        let (client, statuses, revocations, on_change) = (
             client.clone(),
             Arc::clone(&statuses),
+            Arc::clone(&revocations),
             Arc::clone(&on_change),
         );
         tokio::spawn(async move {
-            let result = deliver(&client, &job, config).await;
+            let live = || generation(&revocations, &job.destination.url) == job.generation;
+            let result = deliver(&client, &job, config, live).await;
             let at = now_text();
             let status = match result {
-                Ok(()) => DeliveryStatus::Delivered { at },
-                Err(why) => {
+                // Its consent was withdrawn: nothing to say, and no status to bring back.
+                None => {
+                    drop(slot);
+                    return;
+                }
+                Some(Ok(())) => DeliveryStatus::Delivered { at },
+                Some(Err(why)) => {
                     tracing::warn!(
                         destination = %job.destination.shown(),
                         %why,
@@ -670,17 +739,30 @@ impl Failure {
     }
 }
 
-async fn deliver(client: &Client, job: &Job, config: DeliveryConfig) -> Result<(), String> {
-    match attempt(client, job, config).await {
+/// Sends `job`, with one retry if allowed. `None` if `live` says its consent was withdrawn
+/// before an attempt, which is then never made.
+async fn deliver(
+    client: &Client,
+    job: &Job,
+    config: DeliveryConfig,
+    live: impl Fn() -> bool,
+) -> Option<Result<(), String>> {
+    if !live() {
+        return None;
+    }
+    Some(match attempt(client, job, config).await {
         Ok(()) => Ok(()),
         Err(first) if first.retryable() => {
             tokio::time::sleep(config.retry_after).await;
+            if !live() {
+                return None;
+            }
             attempt(client, job, config)
                 .await
                 .map_err(|again| format!("{} (tried twice)", again.text()))
         }
         Err(first) => Err(first.text()),
-    }
+    })
 }
 
 async fn attempt(client: &Client, job: &Job, config: DeliveryConfig) -> Result<(), Failure> {

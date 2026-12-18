@@ -287,6 +287,7 @@ impl Workspace {
         self.finish_threshold_entry(false, window, cx);
         self.revert_settings(cx);
         self.discard_network_fields();
+        self.discard_webhook_field();
         self.settings_page.open = false;
         self.settings_page.cursor = None;
         cx.notify();

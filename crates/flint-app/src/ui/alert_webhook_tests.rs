@@ -204,7 +204,7 @@ async fn nothing_is_sent_without_consent_for_that_url(cx: &mut TestAppContext) {
     store::save(dir.path(), &unconsented).unwrap();
     cx.update(|cx| {
         alert_webhook::install_in(Some(dir.path().to_owned()), cx);
-        alert_webhook::forward([&event()], Timestamp::now(), cx);
+        alert_webhook::forward(&[event()], Timestamp::now(), cx);
         assert!(!alert_webhook::send_test(0, cx));
         assert!(!alert_webhook::send_test(1, cx));
     });
@@ -219,7 +219,7 @@ async fn adding_needs_consent_and_removing_withdraws_it(cx: &mut TestAppContext)
         alert_webhook::install_in(Some(dir.path().to_owned()), cx);
         // Off by default: nothing saved, nothing sent.
         assert!(alert_webhook::destinations(cx).is_empty());
-        alert_webhook::forward([&event()], Timestamp::now(), cx);
+        alert_webhook::forward(&[event()], Timestamp::now(), cx);
         let without = Destination {
             preset: Preset::Ntfy,
             url: url.clone(),
@@ -236,14 +236,14 @@ async fn adding_needs_consent_and_removing_withdraws_it(cx: &mut TestAppContext)
         store::load(dir.path()).unwrap(),
         vec![consented_like(&url, dir.path())]
     );
-    cx.update(|cx| alert_webhook::forward([&event()], Timestamp::now(), cx));
+    cx.update(|cx| alert_webhook::forward(&[event()], Timestamp::now(), cx));
     let body = received.recv_timeout(Duration::from_secs(5)).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["level"], "resolved");
     cx.update(|cx| {
         assert!(alert_webhook::remove(0, "http://other", cx).is_err());
         alert_webhook::remove(0, &url, cx).unwrap();
-        alert_webhook::forward([&event()], Timestamp::now(), cx);
+        alert_webhook::forward(&[event()], Timestamp::now(), cx);
     });
     assert!(store::load(dir.path()).unwrap().is_empty());
     assert!(received.recv_timeout(Duration::from_millis(500)).is_err());
@@ -274,4 +274,29 @@ async fn an_unreadable_file_is_never_overwritten(cx: &mut TestAppContext) {
         assert!(alert_webhook::add(consented("https://ntfy.sh/t"), cx).is_err());
     });
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "not = [toml");
+}
+
+#[gpui_kit::test]
+async fn a_webhook_removed_by_another_flint_is_not_sent_to(cx: &mut TestAppContext) {
+    let (url, received) = receiver();
+    let dir = tempfile::tempdir().unwrap();
+    store::save(dir.path(), &[consented(&url)]).unwrap();
+    cx.update(|cx| alert_webhook::install_in(Some(dir.path().to_owned()), cx));
+    // Another Flint removes it.
+    store::save(dir.path(), &[]).unwrap();
+    cx.update(|cx| {
+        alert_webhook::forward(&[event()], Timestamp::now(), cx);
+        assert!(alert_webhook::destinations(cx).is_empty());
+    });
+    assert!(received.recv_timeout(Duration::from_millis(500)).is_err());
+    // One added by another Flint is not lost by a later add here.
+    let other = consented("https://ntfy.sh/other");
+    store::save(dir.path(), std::slice::from_ref(&other)).unwrap();
+    cx.update(|cx| alert_webhook::add(consented("https://ntfy.sh/mine"), cx).unwrap());
+    let saved: Vec<_> = store::load(dir.path())
+        .unwrap()
+        .into_iter()
+        .map(|d| d.url)
+        .collect();
+    assert_eq!(saved, ["https://ntfy.sh/other", "https://ntfy.sh/mine"]);
 }

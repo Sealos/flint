@@ -74,6 +74,20 @@ impl Workspace {
         self.settings_page.webhook.input = Some((input, subscription));
     }
 
+    /// Drops the URL field and the last note as Settings closes: a secret URL typed and not
+    /// added, or unmasked, is gone, and the field starts empty and masked when Settings opens.
+    pub(super) fn discard_webhook_field(&mut self) {
+        let webhook = &mut self.settings_page.webhook;
+        webhook.input = None;
+        webhook.note = None;
+    }
+
+    /// The text in the URL field, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn webhook_field_text(&self, cx: &App) -> String {
+        self.webhook_url(cx)
+    }
+
     /// The text in the URL field, trimmed.
     fn webhook_url(&self, cx: &App) -> String {
         self.settings_page

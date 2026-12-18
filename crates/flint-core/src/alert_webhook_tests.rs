@@ -479,3 +479,110 @@ fn a_closed_port_fails_as_could_not_connect() {
     };
     assert_eq!(why, "could not connect (tried twice)");
 }
+
+#[test]
+fn a_summary_of_only_recoveries_is_resolved() {
+    let summary = |new, resolved, highest| {
+        AlertEvent::Summary(crate::alerts::AlertSummary {
+            cluster: Arc::from("prod"),
+            new,
+            resolved,
+            untracked: 0,
+            highest,
+        })
+    };
+    let level = |event: &AlertEvent| Payload::of(event, at()).level;
+    assert_eq!(level(&summary(0, 6, None)), Level::Resolved);
+    assert_eq!(
+        level(&summary(2, 6, Some(ProblemSeverity::Warning))),
+        Level::Warning
+    );
+    assert_eq!(
+        level(&summary(1, 0, Some(ProblemSeverity::Critical))),
+        Level::Critical
+    );
+}
+
+#[test]
+fn a_revoked_destination_is_not_retried() {
+    let receiver = receiver(vec![Some(503), Some(200)]);
+    let (tx, changes) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let sender = WebhookSender::start_with(
+        DeliveryConfig {
+            attempt_timeout: Duration::from_millis(300),
+            retry_after: Duration::from_millis(500),
+        },
+        move || {
+            let _ = tx.lock().unwrap().send(());
+        },
+    )
+    .unwrap();
+    sender.send(
+        &[consented(Preset::Generic, &receiver.url)],
+        &Payload::test(at()),
+    );
+    receiver
+        .requests
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    // Removed while the retry waits.
+    sender.revoke(&receiver.url);
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(receiver.requests.try_recv().is_err(), "never retried");
+    assert_eq!(sender.status(&receiver.url), None);
+    drop(changes);
+}
+
+#[test]
+fn a_revoked_destination_gets_nothing_queued_before() {
+    let receiver = receiver(vec![Some(200)]);
+    let (sender, _changes) = sender();
+    let destination = consented(Preset::Generic, &receiver.url);
+    sender.revoke(&receiver.url);
+    // Queued after the revocation: sent, since consent is given again by adding it again.
+    sender.send(std::slice::from_ref(&destination), &Payload::test(at()));
+    receiver
+        .requests
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+}
+
+#[test]
+fn update_keeps_what_another_process_saved_and_never_restores_a_removed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = consented(Preset::Slack, "https://hooks.slack.com/a");
+    let b = consented(Preset::Ntfy, "https://ntfy.sh/b");
+    let c = consented(Preset::Generic, "https://example.com/c");
+    save(dir.path(), std::slice::from_ref(&a)).unwrap();
+    let saved = update(dir.path(), |list| {
+        list.push(b.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(saved, vec![a.clone(), b.clone()]);
+    // Another process removed both.
+    save(dir.path(), &[]).unwrap();
+    let saved = update(dir.path(), |list| {
+        list.push(c.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(saved, vec![c.clone()]);
+    // A refused change writes nothing.
+    assert!(update(dir.path(), |_| Err("no".into())).is_err());
+    assert_eq!(load(dir.path()).unwrap(), vec![c]);
+    // An unreadable file is never overwritten.
+    std::fs::write(dir.path().join(STORE_FILE), "not = [toml").unwrap();
+    assert!(
+        update(dir.path(), |list| {
+            list.clear();
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(STORE_FILE)).unwrap(),
+        "not = [toml"
+    );
+}

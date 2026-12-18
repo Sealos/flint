@@ -3460,7 +3460,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         // The URL is a secret, which the palette's argument field would show.
         .hidden(),
         Spec::unit::<AddWebhook>(
-            "Add Webhook…",
+            "Add Webhook",
             "Send alerts to the webhook typed in Settings, after asking for consent.",
         )
         .of(C::Flint, S::Settings),

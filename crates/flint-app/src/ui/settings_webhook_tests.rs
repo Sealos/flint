@@ -164,6 +164,29 @@ async fn off_by_default_and_add_asks_for_consent_first(cx: &mut TestAppContext) 
             .is_some_and(|note| note.starts_with("Added https://hooks.slack.com/…"))
     );
 
+    // A URL typed and not added is gone once Settings closes.
+    t.dispatch(
+        cx,
+        "settings::EditWebhookUrl",
+        json!({ "url": "https://ntfy.sh/typed-secret" }),
+    )
+    .unwrap();
+    t.click(cx, "settings-close");
+    cx.run_until_parked();
+    assert!(!state(cx, &t).settings.open);
+    t.focus_workspace(cx);
+    t.press_key_of(cx, "flint::OpenSettings");
+    t.dispatch(
+        cx,
+        "settings::ShowSettingsSection",
+        json!({ "section": "webhook" }),
+    )
+    .unwrap();
+    let text = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.webhook_field_text(cx));
+    assert_eq!(text, "");
+
     // Remove withdraws the consent and forgets the URL.
     t.click(cx, "settings-webhook-remove-0");
     cx.run_until_parked();
