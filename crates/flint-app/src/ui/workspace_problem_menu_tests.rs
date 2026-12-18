@@ -71,6 +71,18 @@ async fn home_with_beta_crash(
     });
     t.dispatch(cx, "workspace::OpenHome", json!(null)).unwrap();
 
+    show_home(cx, &t, read);
+    let id = t.workspace.read_with(cx, |ws, cx| {
+        let ids = ws.home_problems(cx).row_ids();
+        assert_eq!(ids.len(), 1, "one problem row");
+        ids[0].clone()
+    });
+    (t, id)
+}
+
+/// Home showing kind-alpha's quiet card and kind-beta's, read on `read`, with container `app`
+/// of pod `demo/web-1` crash looping.
+fn show_home(cx: &mut TestAppContext, t: &TestWorkspace, read: ReadOn) {
     let mut telemetry =
         ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
     let snapshot = Arc::make_mut(&mut telemetry.snapshot);
@@ -99,8 +111,29 @@ async fn home_with_beta_crash(
     }
     snapshot.recount_problems();
     snapshot.counts = *snapshot.objects.counts();
+    let beta = home_card(cx, t, "kind-beta", telemetry, KeepWatching::Watching, read);
+    // Home draws its cached rows only while every cluster it shows has a card: the open one too.
+    let mut quiet = ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+    Arc::make_mut(&mut quiet.snapshot).cluster = "kind-alpha".into();
+    let alpha = home_card(cx, t, "kind-alpha", quiet, KeepWatching::Off, ReadOn::Now);
+    let cards = vec![alpha, beta];
+    t.workspace
+        .update(cx, |ws, cx| ws.show_home_cards_for_test(cards, cx));
+    cx.run_until_parked();
+}
+
+/// `cluster`'s Home card showing `telemetry`, read on its connection as `read` says, from no
+/// feed the core runs, so Home keeps it.
+fn home_card(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    cluster: &str,
+    telemetry: ClusterTelemetry,
+    status: KeepWatching,
+    read: ReadOn,
+) -> crate::ui::home::HomeCard {
     let (server, definition, fingerprint) = t.workspace.read_with(cx, |ws, cx| {
-        let summary = ws.cluster_summary("kind-beta", cx).expect("kind-beta");
+        let summary = ws.cluster_summary(cluster, cx).expect("a cluster");
         (
             summary.info.server.clone().expect("a server"),
             summary.definition,
@@ -118,31 +151,22 @@ async fn home_with_beta_crash(
             read: crate::ui::dashboard::cluster_card::ClusterRead {
                 definition,
                 fingerprint,
-                cluster: "kind-beta".into(),
-                shown: "kind-beta".into(),
+                cluster: cluster.into(),
+                shown: cluster.into(),
                 tag: None,
                 blocked: None,
                 telemetry: Some(telemetry),
                 server,
                 thresholds: Default::default(),
             },
-            status: KeepWatching::Watching,
+            status,
             latest_alert: None,
         }],
         jiff::Timestamp::now(),
     )
     .remove(0);
-    // Read from no feed the core runs, so Home keeps it.
     card.card.feed = None;
-    t.workspace
-        .update(cx, |ws, cx| ws.show_home_cards_for_test(vec![card], cx));
-    cx.run_until_parked();
-    let id = t.workspace.read_with(cx, |ws, cx| {
-        let ids = ws.home_problems(cx).row_ids();
-        assert_eq!(ids.len(), 1, "one problem row");
-        ids[0].clone()
-    });
-    (t, id)
+    card
 }
 
 /// The log tabs open, by cluster and what they read.
@@ -293,8 +317,8 @@ async fn a_cluster_without_a_connection_offers_open_the_cluster(cx: &mut TestApp
     assert!(entries.logs.is_err());
     t.dispatch(cx, "home::ShowProblemRowMenu", json!({ "row": row }))
         .unwrap();
-    assert!(menu_open(cx, &t, &row), "the menu opens all the same");
     cx.run_until_parked();
+    assert!(menu_open(cx, &t, &row), "the menu opens all the same");
     assert!(
         matches!(state(cx), Some(ConnectionState::Disconnected)),
         "nothing connected"
@@ -365,4 +389,20 @@ async fn snooze_needs_an_alert_for_the_problem(cx: &mut TestAppContext) {
     });
     assert_eq!(entries.snooze, None);
     assert!(entries.record.is_some(), "a pod read with its uid records");
+}
+
+// #1332: a menu open on a row closes once its row is read again on another connection, so
+// what it offers is never run on a definition it was not built for.
+#[gpui_kit::test]
+async fn a_row_read_again_on_another_connection_closes_its_menu(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, row) = home_with_beta_crash(cx, dir.path(), ReadOn::Now).await;
+    t.dispatch(cx, "home::ShowProblemRowMenu", json!({ "row": row }))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(menu_open(cx, &t, &row), "the menu opens");
+    show_home(cx, &t, ReadOn::Earlier);
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert!(!menu_open(cx, &t, &row), "the menu closed with its read");
 }

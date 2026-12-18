@@ -962,3 +962,24 @@ fn the_row_menu_key_and_button_ask_for_the_rows_menu(cx: &mut TestAppContext) {
         [first.clone(), second, first]
     );
 }
+
+// #1332: a pod's row does not say which container to read, so its Logs ask for the pod's
+// detail rather than read one the row never named.
+#[test]
+fn a_pod_rows_logs_wait_for_a_container() {
+    let mut pending = crash("west", "stuck", 60, None);
+    pending.id.kind = ProblemKind::PodPending;
+    pending.id.subject = ProblemSubject::Pod {
+        namespace: "demo".into(),
+        name: "stuck".into(),
+        uid: None,
+    };
+    pending.reason = None;
+    let west = card("west", vec![pending], vec![]);
+    let problems = CrossClusterProblems::build([("west", Some(&west))], at(180));
+    let row = problems
+        .row_target(&problems.row_id(0))
+        .expect("a drawn row");
+    assert!(row.logs.is_err(), "{:?}", row.logs);
+    assert!(!row.has_previous());
+}
