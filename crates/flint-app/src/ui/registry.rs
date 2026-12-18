@@ -355,7 +355,7 @@ actions!(
         DrainNode,
         /// Open the report of the latest drain that ended.
         ShowDrainReport,
-        /// Stop following the rollouts of recent changes. Nothing is sent to the cluster.
+        /// Stop following every rollout this window follows. Nothing is sent to the cluster.
         StopFollowingRollouts,
         /// Stop the selected autoscaler scaling, after a review and a confirmation.
         PauseAutoscaler,
@@ -477,6 +477,15 @@ actions!(
         LeaveSearch
     ]
 );
+
+/// Stop following one rollout, by its line on the following strip. Nothing is sent to the
+/// cluster; the other rollouts are still followed.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct StopFollowingRollout {
+    pub id: u64,
+}
 
 /// Make a cluster (kubeconfig context) the active one.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -2572,6 +2581,7 @@ const SIDEBAR_PIN: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
     arg("pinned", "true or false", ArgKind::Bool),
 ];
+const FOLLOW_ID: &[Arg] = &[arg("id", "the followed rollout's line", ArgKind::Number)];
 const ALERT: &[Arg] = &[arg("tag", "the alert's tag", ArgKind::Text)];
 const SNOOZE_ALERT: &[Arg] = &[
     arg("tag", "the alert's tag", ArgKind::Text),
@@ -4541,9 +4551,16 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Detail, S::Workspace),
         Spec::unit::<StopFollowingRollouts>(
             "Stop Following Rollouts",
-            "Stop following the rollouts of recent changes. Nothing is sent to the cluster.",
+            "Stop following every rollout this window follows. Nothing is sent to the cluster.",
         )
         .of(C::Detail, S::Workspace),
+        Spec::with_args::<StopFollowingRollout>(
+            "Stop Following Rollout…",
+            "Stop following one rollout, by its line. Nothing is sent to the cluster.",
+            FOLLOW_ID,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
         Spec::unit::<PauseAutoscaler>(
             "Pause Selected Autoscaler",
             "Stop the selected KEDA ScaledObject scaling, at its current replicas, after a \

@@ -1150,12 +1150,14 @@ fn finished_text(finished: &FinishedDrain, names: &ClusterNames) -> String {
 }
 
 /// The workspace's strips for drains: those running, and the latest result with its button.
+/// First come the rollouts `window` follows.
 pub(in crate::ui) fn drain_strips(
     names: impl FnOnce() -> ClusterNames,
+    window: WindowId,
     theme: &Theme,
     cx: &App,
 ) -> Vec<AnyElement> {
-    let mut strips: Vec<AnyElement> = super::write_follow::follow_strip(theme, cx)
+    let mut strips: Vec<AnyElement> = super::write_follow::follow_strips(window, theme, cx)
         .into_iter()
         .chain(write_confirm::done_strip(theme, cx))
         .collect();

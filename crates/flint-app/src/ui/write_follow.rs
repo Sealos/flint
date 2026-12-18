@@ -2,9 +2,12 @@
 //!
 //! After a scale, a restart or an applied edit of a workload, the confirmation
 //! ([`super::write_confirm`]) hands its write here: while the rollout is followed it is a line of
-//! the following strip, which says where it stands and offers Stop; once it ends, the write's done
-//! notice says how. Following only reads ([`flint_core::rollout_follow`]): stopping it, closing
-//! its window or writing the same object again sends nothing to the cluster.
+//! the following strip of the window it was confirmed in, which says where it stands and offers
+//! Stop following for that line alone, and Stop all for that window's lines once there are
+//! several; once it ends, the write's done notice says how. Following only reads
+//! ([`flint_core::rollout_follow`]): stopping it, closing its window or writing the same object
+//! again sends nothing to the cluster. A fleet action's wait for each cluster's rollout is its
+//! own ([`super::fleet_view`]) and is not stopped from here.
 //!
 //! Active follows are kept apart from the done notice, so a newer write's progress is never
 //! hidden by an older one's end. A newer write of the same object ends the older follow, which
@@ -22,7 +25,7 @@ use gpui_kit::component::{Sizable as _, Theme};
 use gpui_kit::*;
 
 use super::notice::notice_with;
-use super::registry::{self, StopFollowingRollouts};
+use super::registry::{self, StopFollowingRollout, StopFollowingRollouts};
 use super::resource_actions::WriteKey;
 use super::write_confirm::{DONE_SHOWN, FAILED_SHOWN, Tone, show};
 
@@ -46,6 +49,39 @@ impl Global for Follows {}
 struct Active {
     key: WriteKey,
     text: String,
+    /// The window whose strip shows it, and whose Stop all ends it; `None` (no window) shows it
+    /// in every window.
+    window: Option<WindowId>,
+}
+
+impl Active {
+    fn shown_in(&self, window: WindowId) -> bool {
+        self.window.is_none_or(|own| own == window)
+    }
+}
+
+impl Follows {
+    /// Adds a line for a write to `key`, shown in `window`, and says which it is.
+    fn add(&mut self, key: WriteKey, text: String, window: Option<WindowId>) -> u64 {
+        self.next += 1;
+        self.active.insert(self.next, Active { key, text, window });
+        self.next
+    }
+
+    /// The lines `window`'s strip shows, oldest first.
+    fn shown_in(&self, window: WindowId) -> impl Iterator<Item = (u64, &Active)> {
+        self.active
+            .iter()
+            .filter(move |(_, active)| active.shown_in(window))
+            .map(|(id, active)| (*id, active))
+    }
+
+    /// Ends the follows `gone` picks, saying whether any was there.
+    fn remove_where(&mut self, gone: impl Fn(u64, &Active) -> bool) -> bool {
+        let before = self.active.len();
+        self.active.retain(|id, active| !gone(*id, active));
+        self.active.len() != before
+    }
 }
 
 /// A follow started for a write: which line is its, and what the write did.
@@ -54,46 +90,58 @@ pub(in crate::ui) struct Followed {
     done: String,
 }
 
-/// Starts the line of a write to `key` that did `done`, whose rollout is followed from now on.
-pub(in crate::ui) fn start(key: WriteKey, done: String, cx: &mut App) -> Followed {
+/// Starts the line of a write to `key` that did `done`, whose rollout is followed from now on,
+/// on the strip of `window` (the one the write was confirmed in).
+pub(in crate::ui) fn start(
+    key: WriteKey,
+    done: String,
+    window: Option<WindowId>,
+    cx: &mut App,
+) -> Followed {
     let text = format!("{done} {FOLLOWING}");
-    let id = cx.update_default_global::<Follows, _>(|follows, _| {
-        follows.next += 1;
-        follows.active.insert(follows.next, Active { key, text });
-        follows.next
-    });
+    let id = cx.update_default_global::<Follows, _>(|follows, _| follows.add(key, text, window));
     cx.refresh_windows();
     Followed { id, done }
 }
 
 /// Ends every follow of `key`, saying nothing: a newer write of it is about to run.
 pub(in crate::ui) fn stop_object(key: &WriteKey, cx: &mut App) {
-    remove_where(|active| active.key == *key, cx);
+    remove_where(|_, active| active.key == *key, cx);
 }
 
-/// Ends every follow, saying nothing (the Stop control). Their reads stop at their next check.
-pub(in crate::ui) fn stop_all(cx: &mut App) {
-    remove_where(|_| true, cx);
+/// Ends the follow on line `id` alone, saying nothing (its row's Stop following). Its reads stop
+/// at their next check; every other follow goes on.
+pub(in crate::ui) fn stop_one(id: u64, cx: &mut App) {
+    remove_where(|line, _| line == id, cx);
 }
 
-/// Whether any rollout is followed now.
+/// Ends every follow `window`'s strip shows, saying nothing (Stop all). Follows shown in other
+/// windows go on.
+pub(in crate::ui) fn stop_in(window: WindowId, cx: &mut App) {
+    remove_where(|_, active| active.shown_in(window), cx);
+}
+
+/// Whether any rollout is followed now, in any window.
 pub(in crate::ui) fn is_following(cx: &App) -> bool {
     cx.try_global::<Follows>()
         .is_some_and(|follows| !follows.active.is_empty())
 }
 
-fn remove_where(gone: impl Fn(&Active) -> bool, cx: &mut App) {
-    let removed = cx.update_default_global::<Follows, _>(|follows, _| {
-        let before = follows.active.len();
-        follows.active.retain(|_, active| !gone(active));
-        follows.active.len() != before
-    });
+/// Whether `window`'s strip shows a followed rollout.
+pub(in crate::ui) fn is_following_in(window: WindowId, cx: &App) -> bool {
+    cx.try_global::<Follows>()
+        .is_some_and(|follows| follows.shown_in(window).next().is_some())
+}
+
+fn remove_where(gone: impl Fn(u64, &Active) -> bool, cx: &mut App) {
+    let removed = cx.update_default_global::<Follows, _>(|follows, _| follows.remove_where(gone));
     if removed {
         cx.refresh_windows();
     }
 }
 
-fn is_active(id: u64, cx: &App) -> bool {
+/// Whether line `id` is still followed.
+pub(in crate::ui) fn is_active(id: u64, cx: &App) -> bool {
     cx.try_global::<Follows>()
         .is_some_and(|follows| follows.active.contains_key(&id))
 }
@@ -198,28 +246,46 @@ pub(in crate::ui) async fn follow_rollout(
     }
 }
 
-/// The strip of the rollouts followed now, one line each, with Stop.
-pub(in crate::ui) fn follow_strip(theme: &Theme, cx: &App) -> Option<AnyElement> {
-    let follows = cx.try_global::<Follows>()?;
-    if follows.active.is_empty() {
-        return None;
+/// What the Stop all control of a strip with `count` lines says; `None` with one line, whose own
+/// Stop following is enough.
+fn stop_all_label(count: usize) -> Option<String> {
+    (count > 1).then(|| format!("Stop all ({count})"))
+}
+
+/// `window`'s strips of the rollouts followed now: one line each with its own Stop following,
+/// then Stop all once there are several.
+pub(in crate::ui) fn follow_strips(window: WindowId, theme: &Theme, cx: &App) -> Vec<AnyElement> {
+    let Some(follows) = cx.try_global::<Follows>() else {
+        return Vec::new();
+    };
+    let mut strips: Vec<AnyElement> = follows
+        .shown_in(window)
+        .map(|(id, active)| {
+            let text = active.text.clone();
+            let stop = Button::new(("write-stop-following", id))
+                .label("Stop following")
+                .xsmall()
+                .on_click(registry::on_click(StopFollowingRollout { id }));
+            notice_with(("write-following", id), text.clone(), theme.info, stop)
+                .aria_label(text)
+                .test_support()
+                .into_any_element()
+        })
+        .collect();
+    if let Some(label) = stop_all_label(strips.len()) {
+        let text = format!("Following {} rollouts.", strips.len());
+        let stop = Button::new("write-stop-following-all")
+            .label(label)
+            .xsmall()
+            .on_click(registry::on_click(StopFollowingRollouts));
+        strips.push(
+            notice_with("write-following-all", text.clone(), theme.info, stop)
+                .aria_label(text)
+                .test_support()
+                .into_any_element(),
+        );
     }
-    let text = follows
-        .active
-        .values()
-        .map(|active| active.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let stop = Button::new("write-stop-following")
-        .label("Stop")
-        .xsmall()
-        .on_click(registry::on_click(StopFollowingRollouts));
-    Some(
-        notice_with("write-following", text.clone(), theme.info, stop)
-            .aria_label(text)
-            .test_support()
-            .into_any_element(),
-    )
+    strips
 }
 
 /// What a followed write's line says while its rollout is on its way. The words are the
@@ -298,11 +364,86 @@ fn unread_reason(error: &WriteError) -> (String, Tone) {
 
 #[cfg(test)]
 mod tests {
+    use flint_core::KindId;
     use flint_core::WriteRefusal;
     use flint_core::rollout_follow::{RolloutEnd, RolloutFailure};
     use flint_core::write::WriteError;
+    use gpui_kit::{TestAppContext, WindowId};
 
-    use super::{Tone, followed_text, rolling_text};
+    use super::{
+        Follows, Tone, WriteKey, followed_text, is_active, is_following, is_following_in,
+        rolling_text, start, stop_all_label, stop_in, stop_object, stop_one,
+    };
+
+    fn key(name: &str) -> WriteKey {
+        WriteKey::new(
+            "prod",
+            &KindId::new("apps", "deployments"),
+            Some("demo"),
+            name,
+        )
+    }
+
+    fn shown(follows: &Follows, window: WindowId) -> Vec<String> {
+        follows
+            .shown_in(window)
+            .map(|(_, active)| active.text.clone())
+            .collect()
+    }
+
+    // covers #1330: stopping one followed rollout keeps every other one followed, and a window's
+    // strip shows only the rollouts confirmed in it.
+    #[test]
+    fn dismissing_one_follow_keeps_the_others() {
+        let (here, there) = (WindowId::from(1), WindowId::from(2));
+        let mut follows = Follows::default();
+        let web = follows.add(key("web"), "web".to_owned(), Some(here));
+        follows.add(key("api"), "api".to_owned(), Some(here));
+        follows.add(key("db"), "db".to_owned(), Some(there));
+        assert_eq!(shown(&follows, here), ["web", "api"]);
+        assert_eq!(shown(&follows, there), ["db"]);
+
+        assert!(follows.remove_where(|id, _| id == web));
+        assert_eq!(shown(&follows, here), ["api"]);
+        assert_eq!(shown(&follows, there), ["db"]);
+        assert!(!follows.remove_where(|id, _| id == web), "already gone");
+    }
+
+    // covers #1330: Stop all appears only with more than one rollout, and counts them.
+    #[test]
+    fn stop_all_is_offered_only_for_several_follows() {
+        assert_eq!(stop_all_label(0), None);
+        assert_eq!(stop_all_label(1), None);
+        assert_eq!(stop_all_label(3).as_deref(), Some("Stop all (3)"));
+    }
+
+    // covers #1330: a row's Stop following ends that follow alone, Stop all ends this window's
+    // follows only, and a newer write of an object still ends that object's follow.
+    #[gpui_kit::test]
+    fn stop_ends_only_its_own_follows(cx: &mut TestAppContext) {
+        let (here, there) = (WindowId::from(1), WindowId::from(2));
+        cx.update(|cx| {
+            let web = start(key("web"), "Scaled web.".to_owned(), Some(here), cx);
+            let api = start(key("api"), "Scaled api.".to_owned(), Some(here), cx);
+            let db = start(key("db"), "Scaled db.".to_owned(), Some(there), cx);
+            let anywhere = start(key("cache"), "Scaled cache.".to_owned(), None, cx);
+            assert!(is_following_in(here, cx) && is_following_in(there, cx));
+
+            stop_one(web.id, cx);
+            assert!(!is_active(web.id, cx));
+            assert!(is_active(api.id, cx) && is_active(db.id, cx) && is_active(anywhere.id, cx));
+
+            stop_in(here, cx);
+            assert!(!is_active(api.id, cx), "this window's follow ends");
+            assert!(!is_active(anywhere.id, cx), "a follow shown here too ends");
+            assert!(is_active(db.id, cx), "the other window's follow goes on");
+            assert!(!is_following_in(here, cx));
+            assert!(is_following_in(there, cx) && is_following(cx));
+
+            stop_object(&key("db"), cx);
+            assert!(!is_following(cx));
+        });
+    }
 
     const DONE: &str = "Scaled demo/web on prod from 1 to 3.";
 
