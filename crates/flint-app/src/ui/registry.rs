@@ -122,6 +122,19 @@ actions!(
     ]
 );
 actions!(
+    home,
+    [
+        /// Move focus to the next cluster card on Home.
+        FocusNextHomeCard,
+        /// Move focus to the previous cluster card on Home.
+        FocusPreviousHomeCard,
+        /// Move focus to the problem list on Home.
+        FocusHomeProblems,
+        /// Start recording the workload or pod the focused problem row names.
+        RecordProblemRow
+    ]
+);
+actions!(
     palette,
     [
         /// Open the command palette, or close it when it is open.
@@ -1343,6 +1356,8 @@ pub enum Scope {
     Detail,
     /// The open cluster overview.
     Dashboard,
+    /// The fleet home screen and cross-cluster problem rows.
+    Home,
     /// The Settings view and its draft (opening it, too).
     Settings,
     /// An open dialog (a confirmation).
@@ -2394,6 +2409,14 @@ pub const WORKSPACE: &str = "Workspace";
 const PLAIN: &str = "Workspace && !Input";
 /// On the cluster overview, outside a text field.
 const DASHBOARD_PLAIN: &str = "Dashboard && !Input";
+/// The home screen's key context.
+pub const HOME: &str = "Home";
+/// Plain keys on the home screen, outside a text field.
+const HOME_PLAIN: &str = "Home && !Input";
+/// A focused cross-cluster problem row that can be recorded.
+pub const PROBLEM_ROW: &str = "ProblemRow";
+/// Plain keys on a recordable problem row, outside a text field.
+const PROBLEM_ROW_PLAIN: &str = "ProblemRow && !Input";
 /// The same, for the list: deeper than the workspace, so it wins there.
 const LIST_ALONE: &str = "ResourceList && !Input";
 /// The port-forward panel's key context.
@@ -3890,6 +3913,33 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::View, S::Dashboard)
         .keys(&["up"], Some(DASHBOARD_PLAIN))
         .hidden(),
+        Spec::unit::<FocusNextHomeCard>(
+            "Focus Next Home Card",
+            "Move focus to the next cluster card on Home.",
+        )
+        .of(C::View, S::Home)
+        .keys(&["right"], Some(HOME_PLAIN))
+        .hidden(),
+        Spec::unit::<FocusPreviousHomeCard>(
+            "Focus Previous Home Card",
+            "Move focus to the previous cluster card on Home.",
+        )
+        .of(C::View, S::Home)
+        .keys(&["left"], Some(HOME_PLAIN))
+        .hidden(),
+        Spec::unit::<FocusHomeProblems>(
+            "Jump to Problems",
+            "Move focus to the problem list on Home.",
+        )
+        .of(C::View, S::Home)
+        .keys(&["p"], Some(HOME_PLAIN)),
+        Spec::unit::<RecordProblemRow>(
+            "Record Focused Problem",
+            "Start recording the workload or pod the focused problem row names: its logs, events \
+             and usage, kept on this computer while Flint runs. Reads only.",
+        )
+        .of(C::Detail, S::Home)
+        .keys(&["r"], Some(PROBLEM_ROW_PLAIN)),
         Spec::with_args::<ToggleNavSection>(
             "Toggle Navigation Section…",
             "Open or close a section of the resource navigation or toggle its more row.",

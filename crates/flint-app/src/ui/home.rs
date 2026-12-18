@@ -28,10 +28,13 @@ use super::dashboard::cluster_card::{
 };
 use super::dashboard::cross_cluster::CrossClusterProblems;
 use super::fleet_view::home::HomeFleet;
-use super::focus::{RevealBlocks, Reveals, link_focus_then};
+use super::focus::{AfterMove, RevealBlocks, Reveals, cycle_focus_within, link_focus_then};
 use super::home_sets::{self, HomeSet};
 use super::keep_watching;
-use super::registry::{self, CancelSignIn, SelectCluster, ToggleHomeOrder, ToggleKeepWatching};
+use super::registry::{
+    self, CancelSignIn, FocusHomeProblems, FocusNextHomeCard, FocusPreviousHomeCard, SelectCluster,
+    ToggleHomeOrder, ToggleKeepWatching,
+};
 
 /// Which clusters get a card and which a row, each in sidebar order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -709,6 +712,7 @@ fn render_watched(
     actions: &CardActions,
     on_sign_in: &OnSignIn,
     focus: &FocusHandle,
+    card_handle: &FocusHandle,
     reveals: &mut Reveals<'_>,
     cx: &App,
 ) -> impl IntoElement + use<> {
@@ -861,6 +865,7 @@ fn render_watched(
     };
     card_column()
         .id(SharedString::from(format!("home-card-{cluster}")))
+        .track_focus(card_handle)
         .aria_label(match card {
             Some(card) => format!("{} ({status_text})", card.card.description()),
             None => match unreachable {
@@ -1097,6 +1102,52 @@ pub(super) struct HomeScroll<'a> {
     pub focused: bool,
 }
 
+/// Moves focus across Home's watched cluster cards by `step` (+1 right, -1 left), landing on the
+/// target card's Open header and revealing it.
+fn move_card(
+    cards: &[FocusHandle],
+    step: isize,
+    after: &AfterMove,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if cards.is_empty() {
+        return;
+    }
+    let at = cards
+        .iter()
+        .position(|card| card.contains_focused(window, cx));
+    let next = match at {
+        Some(at) => (at as isize + step).rem_euclid(cards.len() as isize) as usize,
+        None if step > 0 => 0,
+        None => cards.len() - 1,
+    };
+    window.focus(&cards[next], cx);
+    cycle_focus_within(&cards[next], true, window, cx);
+    after(window, cx);
+}
+
+/// Jumps focus to the first row of Home's problem list, or scrolls the section into view when it
+/// has no focusable rows.
+fn focus_problems(
+    problems: &FocusHandle,
+    scope: &FocusHandle,
+    scroll: &ScrollHandle,
+    after: &AfterMove,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.focus(problems, cx);
+    cycle_focus_within(problems, true, window, cx);
+    if problems.is_focused(window) {
+        window.focus(scope, cx);
+        scroll.set_offset(point(px(0.), px(0.)));
+        window.refresh();
+    } else {
+        after(window, cx);
+    }
+}
+
 /// Draws the home screen. A click on a card performs what `actions` names, from `focus`.
 pub(super) fn render(
     view: &HomeView<'_>,
@@ -1162,12 +1213,13 @@ pub(super) fn render(
                     .test_support(),
             )
         });
-    let reveal: super::focus::AfterMove = if !view.watched.is_empty() {
+    let (problems_handle, reveal): (Option<FocusHandle>, AfterMove) = if !view.watched.is_empty() {
+        let handle = reveals.handle("problems-section", cx);
         let (problems, reveal) = view.problems.render_scrolling(scope, scroll, theme);
-        content = content.child(problems);
-        reveal
+        content = content.child(div().track_focus(&handle).child(problems));
+        (Some(handle), reveal)
     } else {
-        Rc::new(|_, _| {})
+        (None, Rc::new(|_, _| {}))
     };
     if !view.sets.is_empty() {
         content = content.child(
@@ -1177,6 +1229,7 @@ pub(super) fn render(
                 .child(reveals.block("home-sets", home_sets::render(&view.sets, theme), cx)),
         );
     }
+    let mut card_handles = Vec::with_capacity(view.watched.len());
     if view.watched.is_empty() {
         content = content.child(
             div()
@@ -1190,6 +1243,23 @@ pub(super) fn render(
                 .test_support(),
         );
     } else {
+        let cards: Vec<_> = view
+            .watched
+            .iter()
+            .map(|watched| {
+                let card_handle = reveals.handle(format!("card-{}", watched.cluster), cx);
+                card_handles.push(card_handle.clone());
+                render_watched(
+                    watched,
+                    actions,
+                    on_sign_in,
+                    focus,
+                    &card_handle,
+                    &mut reveals,
+                    cx,
+                )
+            })
+            .collect();
         content = content.child(
             v_flex()
                 .gap_2()
@@ -1221,14 +1291,7 @@ pub(super) fn render(
                         cx,
                     ),
                 )
-                .child(
-                    card_grid()
-                        .id("home-cards")
-                        .children(view.watched.iter().map(|watched| {
-                            render_watched(watched, actions, on_sign_in, focus, &mut reveals, cx)
-                        }))
-                        .test_support(),
-                ),
+                .child(card_grid().id("home-cards").children(cards).test_support()),
         );
     }
     if !view.fleet.is_empty() {
@@ -1252,7 +1315,8 @@ pub(super) fn render(
                 ),
         );
     }
-    let screen = link_focus_then(v_flex().id("home"), scope, reveals.after_move(reveal))
+    let after_move = reveals.after_move(reveal);
+    let screen = link_focus_then(v_flex().id("home"), scope, after_move.clone())
         .track_focus(scope)
         .flex_1()
         .min_h_0()
@@ -1274,6 +1338,12 @@ pub(super) fn render(
     } else {
         0.
     };
+    let next_cards = card_handles.clone();
+    let next_after = after_move.clone();
+    let prev_cards = card_handles;
+    let prev_after = after_move.clone();
+    let jump_scope = scope.clone();
+    let jump_scroll = scroll.clone();
     v_flex()
         .flex_1()
         .min_w_0()
@@ -1281,6 +1351,25 @@ pub(super) fn render(
         .child(div().flex_none().w_full().h(px(band)))
         .child(
             v_flex()
+                .key_context(registry::HOME)
+                .on_action(move |_: &FocusNextHomeCard, window, cx| {
+                    move_card(&next_cards, 1, &next_after, window, cx);
+                })
+                .on_action(move |_: &FocusPreviousHomeCard, window, cx| {
+                    move_card(&prev_cards, -1, &prev_after, window, cx);
+                })
+                .when_some(problems_handle, |el, problems_handle| {
+                    el.on_action(move |_: &FocusHomeProblems, window, cx| {
+                        focus_problems(
+                            &problems_handle,
+                            &jump_scope,
+                            &jump_scroll,
+                            &after_move,
+                            window,
+                            cx,
+                        );
+                    })
+                })
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -1995,9 +2084,9 @@ mod tests {
                     tone: self.cards[0].card.tone(),
                     problems: 1,
                 }];
-                let actions: CardActions = Rc::new(|cluster, target| match target {
+                let actions: CardActions = Rc::new(|card, target| match target {
                     cluster_card::CardTarget::Cluster => Some(Box::new(registry::SelectCluster {
-                        cluster: cluster.into(),
+                        cluster: card.cluster.clone(),
                     })),
                     _ => None,
                 });
@@ -2104,6 +2193,159 @@ mod tests {
                 window.render_frame(cx);
                 expect_focused(window, expected);
             }
+        })
+        .unwrap();
+    }
+
+    // #1302: Left and Right move across Home's watched cluster cards (one stop per card, even
+    // when a card has sub-controls), and P jumps directly to the problem list.
+    #[gpui_kit::test]
+    fn left_and_right_move_between_cards_and_p_jumps_to_problems(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::{
+            CardActions, CrossClusterProblems, HomeScroll, HomeView, OnSignIn, RevealBlocks,
+            cluster_card, registry,
+        };
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::*;
+        use std::rc::Rc;
+
+        struct TestHome {
+            cards: Vec<HomeCard>,
+            problems: CrossClusterProblems,
+            focus: FocusHandle,
+            scroll: ScrollHandle,
+            blocks: RevealBlocks,
+        }
+
+        impl Render for TestHome {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let watched = views(&self.cards);
+                let actions: CardActions = Rc::new(|card, target| match target {
+                    cluster_card::CardTarget::Cluster => Some(Box::new(registry::SelectCluster {
+                        cluster: card.cluster.clone(),
+                    })),
+                    cluster_card::CardTarget::Problem { category, kind } => {
+                        Some(Box::new(registry::OpenHomeProblemList {
+                            cluster: card.cluster.clone(),
+                            category: category.to_owned(),
+                            kind,
+                            feed: card.feed.clone(),
+                            server: Some(card.server.clone()),
+                        }))
+                    }
+                });
+                let sign_in: OnSignIn = Rc::new(|_, _| {});
+                super::render(
+                    &HomeView {
+                        coverage: FleetCoverage::of(&watched),
+                        watched,
+                        sets: vec![],
+                        unwatched: vec![],
+                        problems: self.problems.clone(),
+                        fleet: vec![],
+                        worst_first: false,
+                        error: None,
+                    },
+                    &actions,
+                    &sign_in,
+                    &self.focus,
+                    HomeScroll {
+                        scope: &self.focus,
+                        scroll: &self.scroll,
+                        blocks: &self.blocks,
+                        focused: false,
+                    },
+                    None,
+                    cx,
+                )
+            }
+        }
+
+        let cards = cards(&[
+            spec(
+                "west",
+                KeepWatching::Watching,
+                CardState::Live,
+                Some(vec![problem(ProblemKind::CrashLoop, "web-0")]),
+            ),
+            spec("east", KeepWatching::Watching, CardState::Live, None),
+            spec("north", KeepWatching::Watching, CardState::Live, None),
+        ]);
+        let (window, home) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            registry::init(cx);
+            let problems = CrossClusterProblems::build(
+                cards.iter().map(|card| (card.cluster(), Some(&card.card))),
+                Timestamp::now(),
+            )
+            .expandable(false)
+            .with_focus(&CrossClusterProblems::default(), cx);
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| {
+                    let focus = cx.focus_handle();
+                    window.focus(&focus, cx);
+                    TestHome {
+                        cards,
+                        problems,
+                        focus,
+                        scroll: ScrollHandle::new(),
+                        blocks: RevealBlocks::default(),
+                    }
+                })
+            })
+            .unwrap()
+        });
+        let problem_id =
+            home.read_with(cx, |home, _| home.problems.view_state().rows[0].id.clone());
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let expect_focused = |window: &Window, id: &str| {
+                assert_eq!(
+                    window
+                        .try_find(SharedString::from(id.to_owned()))
+                        .unwrap_or_else(|| panic!("missing {id}"))
+                        .focused(),
+                    Some(true),
+                    "expected {id} to be focused"
+                );
+            };
+            assert!(
+                registry::available(window, cx).any(|spec| spec.name == "home::FocusHomeProblems"),
+                "Jump to Problems is available from Home"
+            );
+
+            // Right moves across cards one stop per card, skipping sub-controls inside west.
+            for expected in [
+                "home-open-west",
+                "home-open-east",
+                "home-open-north",
+                "home-open-west",
+            ] {
+                window.press("right", cx);
+                window.render_frame(cx);
+                expect_focused(window, expected);
+            }
+            // Left moves backwards across cards and wraps.
+            for expected in ["home-open-north", "home-open-east", "home-open-west"] {
+                window.press("left", cx);
+                window.render_frame(cx);
+                expect_focused(window, expected);
+            }
+            // From a sub-control inside west, Right still jumps to the next card.
+            window.press("down", cx);
+            window.render_frame(cx);
+            expect_focused(window, "set-card-west-failing_pods");
+            window.press("right", cx);
+            window.render_frame(cx);
+            expect_focused(window, "home-open-east");
+
+            // P jumps straight from the card grid to the first problem row.
+            window.press("p", cx);
+            window.render_frame(cx);
+            expect_focused(window, problem_id.as_str());
         })
         .unwrap();
     }

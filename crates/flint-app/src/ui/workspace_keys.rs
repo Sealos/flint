@@ -452,8 +452,9 @@ impl Workspace {
             window.focus(&recordings, cx);
             return;
         }
-        if self.home.open {
-            window.focus(&self.focus, cx);
+        if self.home_shown(cx) {
+            window.focus(&self.home_focus, cx);
+            release_unfocused_input(window, cx);
             return;
         }
         if self.list.is_none()

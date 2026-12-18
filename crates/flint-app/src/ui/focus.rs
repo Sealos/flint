@@ -85,6 +85,18 @@ impl<'a> Reveals<'a> {
         }
     }
 
+    /// A focus handle kept from one frame to the next while `key` is drawn, without wrapping a
+    /// block for scrolling: for grouping controls (a card in a grid, a section to jump to).
+    pub fn handle(&mut self, key: impl Into<SharedString>, cx: &App) -> FocusHandle {
+        let key: SharedString = key.into();
+        let handle = self
+            .previous
+            .remove(&key)
+            .unwrap_or_else(|| cx.focus_handle());
+        self.blocks.handles.borrow_mut().insert(key, handle.clone());
+        handle
+    }
+
     /// `child` as the block `key`, which names it among the screen's blocks. A block holds one
     /// control or one line of them: what is revealed is the whole block, so a block taller than
     /// its control could leave the control out of view.
@@ -95,14 +107,7 @@ impl<'a> Reveals<'a> {
         cx: &App,
     ) -> Stateful<Div> {
         let key: SharedString = key.into();
-        let handle = self
-            .previous
-            .remove(&key)
-            .unwrap_or_else(|| cx.focus_handle());
-        self.blocks
-            .handles
-            .borrow_mut()
-            .insert(key.clone(), handle.clone());
+        let handle = self.handle(key.clone(), cx);
         let drawn = DrawnAt::default();
         self.blocks
             .drawn

@@ -76,6 +76,7 @@ struct TestDashboard {
     problems: CrossClusterProblems,
     focus: FocusHandle,
     opened: Vec<OpenObject>,
+    recorded: Vec<registry::RecordObject>,
 }
 
 impl Render for TestDashboard {
@@ -84,6 +85,9 @@ impl Render for TestDashboard {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, action: &OpenCrossClusterProblem, _, _| {
                 this.opened.push(action.object.clone());
+            }))
+            .on_action(cx.listener(|this, action: &registry::RecordObject, _, _| {
+                this.recorded.push(action.clone());
             }))
             .child(self.problems.render(&self.focus, cx.theme()))
     }
@@ -104,6 +108,7 @@ fn open(
                     problems,
                     focus,
                     opened: Vec::new(),
+                    recorded: Vec::new(),
                 }
             })
         })
@@ -788,4 +793,76 @@ fn a_card_of_an_unknown_definition_records_nothing() {
         let list = CrossClusterProblems::build([("west", Some(&west))], at(180));
         assert!(list.rows.iter().all(|row| row.record.is_none()));
     }
+}
+
+// #1302: a focused problem row that can be recorded offers Record Focused Problem and starts
+// recording on R; a row without Record offers neither.
+#[gpui_kit::test]
+fn a_focused_problem_row_can_be_recorded_from_the_keyboard(cx: &mut TestAppContext) {
+    let pod = |name: &str, age: i64, uid: Option<&str>| {
+        let mut problem = crash("west", name, age, None);
+        problem.id.subject = ProblemSubject::Container {
+            namespace: "demo".into(),
+            pod: name.into(),
+            pod_uid: uid.map(Into::into),
+            container: "app".into(),
+        };
+        problem
+    };
+    let west = card(
+        "west",
+        vec![
+            pod("recordable", 120, Some("uid-rec")),
+            pod("no-uid", 60, None),
+        ],
+        vec![],
+    );
+    let list = CrossClusterProblems::build([("west", Some(&west))], at(180));
+    let (window, view) = open(cx, list);
+    let can_record = |window: &Window, cx: &gpui_kit::App| {
+        registry::available(window, cx).any(|spec| spec.name == "home::RecordProblemRow")
+    };
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !can_record(window, cx),
+            "unavailable before a row has focus"
+        );
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert!(
+            can_record(window, cx),
+            "command palette offers Record Focused Problem on a recordable row"
+        );
+        window.press("r", cx);
+    })
+    .unwrap();
+    assert_eq!(
+        view.read_with(cx, |v, _| v.recorded.clone()),
+        [registry::RecordObject {
+            cluster: "west".into(),
+            server: "https://west".into(),
+            definition: 7,
+            fingerprint: 7,
+            kind: "Pod".into(),
+            namespace: "demo".into(),
+            name: "recordable".into(),
+            uid: "uid-rec".into(),
+        }]
+    );
+    cx.update_window(window, |_, window, cx| {
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert!(
+            !can_record(window, cx),
+            "non-recordable row does not offer Record Focused Problem"
+        );
+        window.press("r", cx);
+    })
+    .unwrap();
+    assert_eq!(
+        view.read_with(cx, |v, _| v.recorded.len()),
+        1,
+        "R on a non-recordable row dispatches nothing"
+    );
 }
