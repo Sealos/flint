@@ -669,42 +669,46 @@ impl Workspace {
             severity: self.home.filter.severity,
             coverage: self.home.filter.coverage,
         };
-        let set_members: Option<Vec<String>> = filter.set.as_deref().and_then(|name| {
-            saved_sets
-                .iter()
-                .find(|set| set.name == name)
-                .map(|set| set.members.iter().map(|pin| pin.context.clone()).collect())
-        });
+        let set_members: Option<&[flint_core::settings::ClusterPin]> =
+            filter.set.as_deref().and_then(|name| {
+                saved_sets
+                    .iter()
+                    .find(|set| set.name == name)
+                    .map(|set| set.members.as_slice())
+            });
         if filter.is_active() {
-            watched
-                .retain(|item| home_table::matches_filter(item, &filter, set_members.as_deref()));
+            watched.retain(|item| {
+                let server = self
+                    .cluster_summary(&item.cluster, cx)
+                    .and_then(|summary| summary.info.server.as_deref());
+                home_table::matches_filter(item, server, &filter, set_members)
+            });
         }
         let unwatched = plan
             .unwatched
             .into_iter()
             .filter_map(|cluster| {
                 let label = names.of(&cluster);
+                let summary = self.cluster_summary(&cluster, cx);
                 if filter.is_active()
                     && !home_table::matches_unwatched(
                         &cluster,
                         &label,
+                        summary.and_then(|summary| summary.info.server.as_deref()),
                         &filter,
-                        set_members.as_deref(),
+                        set_members,
                     )
                 {
                     return None;
                 }
                 let view = model.keep_watching(&cluster);
-                let coverage = self
-                    .cluster_summary(&cluster, cx)
-                    .map_or(Coverage::NotWatched, |summary| model.coverage(summary));
+                let coverage =
+                    summary.map_or(Coverage::NotWatched, |summary| model.coverage(summary));
                 let state = home::row_state(&coverage);
                 let state_tip = view.and_then(keep_watching::session_tip);
                 Some(HomeRow {
                     label,
-                    tag: self
-                        .cluster_summary(&cluster, cx)
-                        .and_then(|c| model.cluster_tag(c)),
+                    tag: summary.and_then(|c| model.cluster_tag(c)),
                     keep: home::keep_button(view, settings_ok),
                     state,
                     state_tip,

@@ -90,6 +90,9 @@ const HEADER_ONE_ROW_MIN_WIDTH: f32 = 640.;
 /// Width of the cluster sidebar when it shows only status markers.
 const COLLAPSED_SIDEBAR_WIDTH: f32 = 36.;
 
+/// Default width of the cluster sidebar.
+pub(in crate::ui) const DEFAULT_SIDEBAR_WIDTH: f32 = 200.;
+
 /// The panes the user can resize by dragging their edge, with default and limit widths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pane {
@@ -120,7 +123,7 @@ impl Pane {
 
     fn default_width(self) -> f32 {
         match self {
-            Pane::Clusters => 200.,
+            Pane::Clusters => DEFAULT_SIDEBAR_WIDTH,
             Pane::Navigation => 220.,
             Pane::Detail => 460.,
         }

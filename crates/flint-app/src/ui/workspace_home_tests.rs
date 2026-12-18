@@ -1650,3 +1650,33 @@ async fn home_follows_sidebar_filter(cx: &mut TestAppContext) {
     assert!(shown(cx, &t, "home-filter-query"));
     assert!(shown(cx, &t, "home-filter-count"));
 }
+
+// #1300: disabling the last watch while a Home filter is active keeps Clear filters reachable.
+#[gpui_kit::test]
+async fn home_keeps_filter_controls_visible_when_last_watch_removed_with_active_filter(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    keep_watching(cx, &t, &[("kind-alpha", KeepWatching::Watching)]);
+    render(cx, &t);
+
+    dispatch(cx, &t, "workspace::CycleHomeSeverityFilter", json!(null));
+    render(cx, &t);
+    assert!(shown(cx, &t, "home-filter-clear"));
+
+    // Disabling the last background watch leaves zero watched clusters while the severity filter
+    // still hides every unwatched row; the toolbar and Clear filters must stay visible.
+    keep_watching(cx, &t, &[]);
+    render(cx, &t);
+    assert!(shown(cx, &t, "home-no-watched"));
+    assert!(shown(cx, &t, "home-filter-clear"));
+    assert!(!shown(cx, &t, "home-unwatched"));
+
+    // Clearing filters from Home restores the unwatched list and hides the toolbar again.
+    dispatch(cx, &t, "workspace::ClearHomeFilters", json!(null));
+    render(cx, &t);
+    assert!(shown(cx, &t, "home-no-watched"));
+    assert!(!shown(cx, &t, "home-filter-clear"));
+    assert!(shown(cx, &t, "home-unwatched"));
+}

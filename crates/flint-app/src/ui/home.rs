@@ -39,6 +39,9 @@ use super::registry::{
     SelectCluster, ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder, ToggleKeepWatching,
 };
 
+/// Horizontal padding on each side of the Home scroll area (`px_6` = 24 px).
+pub(super) const HOME_PAD_X: f32 = 24.;
+
 /// Which clusters get a card and which a row, each in sidebar order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct HomePlan {
@@ -598,6 +601,7 @@ impl DrawnOrder {
         compact: bool,
         sort: home_table::TableSort,
         may_fold: bool,
+        healthy_expanded: bool,
     ) -> Self {
         let reasons: Vec<Option<String>> =
             watched.iter().map(WatchedCard::needs_attention).collect();
@@ -619,16 +623,18 @@ impl DrawnOrder {
         } else {
             Vec::new()
         };
-        // The table sorts each group on its own; the cards keep `watched`'s order.
-        let sorted = |indices: &[usize]| -> Vec<usize> {
-            let group: Vec<TableRow> = indices.iter().map(|&i| table_rows[i].clone()).collect();
-            home_table::sorted_indices(&group, sort)
-                .into_iter()
-                .map(|pos| indices[pos])
-                .collect()
-        };
+        // The table sorts its rows (see [`home_table::table_row_groups`]); the cards keep
+        // `watched`'s order.
         let (grid, table_attention, table_healthy) = if compact {
-            (Vec::new(), sorted(&attention), sorted(&healthy))
+            let (attention, healthy) = home_table::table_row_groups(
+                &table_rows,
+                &attention,
+                &healthy,
+                fold,
+                healthy_expanded,
+                sort,
+            );
+            (Vec::new(), attention, healthy)
         } else {
             let grid = (0..watched.len())
                 .filter(|&i| reasons[i].is_none())
@@ -1602,6 +1608,7 @@ pub(super) fn render(
         compact,
         view.sort,
         home_table::should_fold_healthy(&view.filter, view.healthy_expanded),
+        view.healthy_expanded,
     );
     let fold_healthy = order.fold;
     let fold_anchor = (!order.healthy.is_empty()).then(|| ScrollAnchor::for_handle(scroll.clone()));
@@ -1687,7 +1694,7 @@ pub(super) fn render(
         );
     }
     let mut card_handles = Vec::with_capacity(view.watched.len());
-    if view.total_watched == 0 {
+    if view.total_watched == 0 && !view.filter.is_active() {
         content = content.child(
             div()
                 .id("home-no-watched")
@@ -1790,7 +1797,7 @@ pub(super) fn render(
                         .on_click(registry::on_click(ClearHomeFilters)),
                 )
             })
-            .when(view.filter.is_active(), |el| {
+            .when(view.total_watched > 0 && view.filter.is_active(), |el| {
                 el.child(
                     div()
                         .id("home-filter-count")
@@ -1807,7 +1814,19 @@ pub(super) fn render(
 
         let mut watched_section = v_flex().gap_2().child(reveals.block("order", toolbar, cx));
 
-        if view.watched.is_empty() {
+        if view.total_watched == 0 {
+            watched_section = watched_section.child(
+                div()
+                    .id("home-no-watched")
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        "No cluster is kept watching. Keep one watching to see its health here \
+                         without selecting it.",
+                    )
+                    .test_support(),
+            );
+        } else if view.watched.is_empty() {
             watched_section = watched_section.child(
                 div()
                     .id("home-filter-empty")
@@ -1952,7 +1971,7 @@ pub(super) fn render(
         .w_full()
         .overflow_y_scroll()
         .track_scroll(scroll)
-        .px_6()
+        .px(px(HOME_PAD_X))
         .pb_6()
         // Under the blank band on macOS, which replaces the top padding.
         .pt(px(if cfg!(target_os = "macos") { 16. } else { 24. }))
@@ -3466,7 +3485,7 @@ mod tests {
     fn summary_links_follow_the_drawn_order() {
         use super::{DrawnOrder, Standing, first_drawn};
         let jump = |watched: &[WatchedCard<'_>], filter| {
-            let drawn: Vec<_> = DrawnOrder::new(watched, false, Default::default(), false)
+            let drawn: Vec<_> = DrawnOrder::new(watched, false, Default::default(), false, false)
                 .drawn()
                 .map(|i| (watched[i].standing(), watched[i].cluster.clone()))
                 .collect();

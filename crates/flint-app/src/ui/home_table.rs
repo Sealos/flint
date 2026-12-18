@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 
 use flint_core::problems::ProblemSeverity;
-use flint_core::settings::{ClusterTag, HomeLayout};
+use flint_core::settings::{ClusterPin, ClusterTag, HomeLayout};
 use flint_core::thresholds::ThresholdLevel;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -234,29 +234,56 @@ pub(super) fn healthy_fold_label(count: usize) -> String {
     }
 }
 
-/// Whether `cluster` / `shown` matches `query` (case-insensitive substring).
+/// Whether `cluster` / `shown` matches `query` using the sidebar's fuzzy matcher.
 pub(super) fn matches_name(cluster: &str, shown: &str, query: &str) -> bool {
-    let needle = query.trim();
-    if needle.is_empty() {
+    let mut matcher = super::palette_model::Matcher::new(query);
+    if matcher.is_empty() {
         return true;
     }
-    let needle = needle.to_lowercase();
-    cluster.to_lowercase().contains(&needle) || shown.to_lowercase().contains(&needle)
+    matcher.points(cluster).is_some() || matcher.points(shown).is_some()
 }
 
-/// Whether a watched cluster matches `filter`. `set_members` is the list of context names in
-/// `filter.set`, when a set filter is active.
+/// Whether `cluster` (on `card_server` and/or `summary_server`) is a member of `set_members`,
+/// using the same rule as `home_sets`: both context name and API server must match a pin.
+fn matches_set(
+    cluster: &str,
+    card_server: Option<&str>,
+    summary_server: Option<&str>,
+    set_members: Option<&[ClusterPin]>,
+) -> bool {
+    let Some(members) = set_members else {
+        return true;
+    };
+    members
+        .iter()
+        .any(|pin| match (card_server, summary_server) {
+            (Some(card), Some(summary)) => {
+                pin.matches(cluster, card) && pin.matches(cluster, summary)
+            }
+            (Some(card), None) => pin.matches(cluster, card),
+            (None, Some(summary)) => pin.matches(cluster, summary),
+            (None, None) => false,
+        })
+}
+
+/// Whether a watched cluster matches `filter`. `server` is the context's current API server from
+/// kubeconfig, and `set_members` are the pinned members of `filter.set` when a set filter is
+/// active.
 pub(super) fn matches_filter(
     watched: &WatchedCard<'_>,
+    server: Option<&str>,
     filter: &HomeFilter,
-    set_members: Option<&[String]>,
+    set_members: Option<&[ClusterPin]>,
 ) -> bool {
     if !matches_name(&watched.cluster, &watched.shown, &filter.query) {
         return false;
     }
-    if let Some(members) = set_members
-        && !members.iter().any(|m| m == &watched.cluster)
-    {
+    if !matches_set(
+        &watched.cluster,
+        watched.card.map(|home| home.card.server.as_str()),
+        server,
+        set_members,
+    ) {
         return false;
     }
     let health = row_health(watched);
@@ -287,8 +314,9 @@ pub(super) fn matches_filter(
 pub(super) fn matches_unwatched(
     cluster: &str,
     shown: &str,
+    server: Option<&str>,
     filter: &HomeFilter,
-    set_members: Option<&[String]>,
+    set_members: Option<&[ClusterPin]>,
 ) -> bool {
     if filter.severity != SeverityFilter::All || filter.coverage != CoverageFilter::All {
         return false;
@@ -296,12 +324,7 @@ pub(super) fn matches_unwatched(
     if !matches_name(cluster, shown, &filter.query) {
         return false;
     }
-    if let Some(members) = set_members
-        && !members.iter().any(|m| m == cluster)
-    {
-        return false;
-    }
-    true
+    matches_set(cluster, None, server, set_members)
 }
 
 /// Sortable columns of the Home compact table.
@@ -587,6 +610,67 @@ pub(super) fn sorted_indices(rows: &[TableRow], sort: TableSort) -> Vec<usize> {
     indices
 }
 
+/// Orders `rows` for the compact table into `(attention, healthy)` index lists.
+///
+/// When the healthy fold separator is shown (`!healthy_idx.is_empty() && (fold_healthy ||
+/// healthy_expanded)`), attention and healthy rows are sorted within their own groups around the
+/// fold line. When no fold separator is shown (e.g., while searching by name or filtering to
+/// healthy clusters), all rows are sorted together as one list in the first group.
+pub(super) fn table_row_groups(
+    rows: &[TableRow],
+    attention_idx: &[usize],
+    healthy_idx: &[usize],
+    fold_healthy: bool,
+    healthy_expanded: bool,
+    sort: TableSort,
+) -> (Vec<usize>, Vec<usize>) {
+    let sort_group = |indices: &[usize]| -> Vec<usize> {
+        let group_rows: Vec<TableRow> = indices.iter().map(|&i| rows[i].clone()).collect();
+        sorted_indices(&group_rows, sort)
+            .into_iter()
+            .map(|pos| indices[pos])
+            .collect()
+    };
+    let show_fold = !healthy_idx.is_empty() && (fold_healthy || healthy_expanded);
+    if show_fold {
+        (sort_group(attention_idx), sort_group(healthy_idx))
+    } else {
+        let all: Vec<usize> = attention_idx.iter().chain(healthy_idx).copied().collect();
+        (sort_group(&all), Vec::new())
+    }
+}
+
+/// Fixed column widths and horizontal chrome of the compact table, sized so all columns (including
+/// `Updated`) fit within the minimum supported window width (760 px) while leaving room for the
+/// flexible Cluster name column.
+const COL_HEALTH_WIDTH: f32 = 62.;
+const COL_COVERAGE_WIDTH: f32 = 84.;
+const COL_PROBLEMS_WIDTH: f32 = 70.;
+const COL_CPU_WIDTH: f32 = 50.;
+const COL_MEMORY_WIDTH: f32 = 60.;
+const COL_UPDATED_WIDTH: f32 = 72.;
+const TABLE_COL_GAP: f32 = 4.;
+#[cfg(test)]
+const TABLE_COL_COUNT: usize = 7;
+const TABLE_ROW_PAD_X: f32 = 8.;
+#[cfg(test)]
+const TABLE_BORDER_X: f32 = 2.;
+
+/// Total horizontal space taken by the compact table's fixed columns, inter-column gaps, row
+/// padding, and outer border (everything except the flexible Cluster name column).
+#[cfg(test)]
+fn compact_table_fixed_width() -> f32 {
+    COL_HEALTH_WIDTH
+        + COL_COVERAGE_WIDTH
+        + COL_PROBLEMS_WIDTH
+        + COL_CPU_WIDTH
+        + COL_MEMORY_WIDTH
+        + COL_UPDATED_WIDTH
+        + TABLE_COL_GAP * (TABLE_COL_COUNT - 1) as f32
+        + TABLE_ROW_PAD_X * 2.
+        + TABLE_BORDER_X
+}
+
 fn health_color(health: RowHealth, theme: &Theme) -> Hsla {
     match health {
         RowHealth::Critical => severity_color(Some(ProblemSeverity::Critical), theme),
@@ -744,9 +828,10 @@ fn render_table_row(
             row.updated_text,
         ))
         .w_full()
+        .min_w_0()
         .items_center()
-        .gap_2()
-        .px_2()
+        .gap(px(TABLE_COL_GAP))
+        .px(px(TABLE_ROW_PAD_X))
         .py_1()
         .border_b_1()
         .border_color(theme.border)
@@ -754,20 +839,21 @@ fn render_table_row(
         // Health
         .child(
             h_flex()
-                .w(px(72.))
+                .w(px(COL_HEALTH_WIDTH))
                 .flex_none()
                 .gap_1()
                 .items_center()
+                .overflow_hidden()
                 .text_xs()
                 .text_color(health_color(row.health, theme))
                 .child(health_dot)
-                .child(row.health.label()),
+                .child(div().min_w_0().truncate().child(row.health.label())),
         )
         // Name (+ inline sign-in/cancel/keep action when needed)
         .child(
             h_flex()
                 .flex_1()
-                .min_w(px(140.))
+                .min_w_0()
                 .gap_1()
                 .items_center()
                 .overflow_hidden()
@@ -793,7 +879,7 @@ fn render_table_row(
         .child(
             div()
                 .id(SharedString::from(format!("home-table-coverage-{cluster}")))
-                .w(px(120.))
+                .w(px(COL_COVERAGE_WIDTH))
                 .flex_none()
                 .text_xs()
                 .text_color(
@@ -813,7 +899,7 @@ fn render_table_row(
         // Problems
         .child(
             div()
-                .w(px(96.))
+                .w(px(COL_PROBLEMS_WIDTH))
                 .flex_none()
                 .text_xs()
                 .text_right()
@@ -829,7 +915,7 @@ fn render_table_row(
         // CPU
         .child(
             div()
-                .w(px(80.))
+                .w(px(COL_CPU_WIDTH))
                 .flex_none()
                 .text_xs()
                 .text_right()
@@ -840,7 +926,7 @@ fn render_table_row(
         // Memory
         .child(
             div()
-                .w(px(84.))
+                .w(px(COL_MEMORY_WIDTH))
                 .flex_none()
                 .text_xs()
                 .text_right()
@@ -851,7 +937,7 @@ fn render_table_row(
         // Last update
         .child(
             div()
-                .w(px(108.))
+                .w(px(COL_UPDATED_WIDTH))
                 .flex_none()
                 .text_xs()
                 .text_right()
@@ -885,59 +971,68 @@ pub(super) fn render_table(
     let header = h_flex()
         .id("home-table-header")
         .w_full()
+        .min_w_0()
         .items_center()
-        .gap_2()
-        .px_2()
+        .gap(px(TABLE_COL_GAP))
+        .px(px(TABLE_ROW_PAD_X))
         .py_1()
         .border_b_1()
         .border_color(theme.border)
-        .child(div().w(px(72.)).flex_none().child(header_cell(
-            SortColumn::Health,
-            sort,
-            false,
-            theme,
-        )))
-        .child(div().flex_1().min_w(px(140.)).child(header_cell(
-            SortColumn::Name,
-            sort,
-            false,
-            theme,
-        )))
-        .child(div().w(px(120.)).flex_none().child(header_cell(
-            SortColumn::Coverage,
-            sort,
-            false,
-            theme,
-        )))
-        .child(div().w(px(96.)).flex_none().child(header_cell(
-            SortColumn::Problems,
-            sort,
-            true,
-            theme,
-        )))
         .child(
             div()
-                .w(px(80.))
+                .w(px(COL_HEALTH_WIDTH))
                 .flex_none()
+                .overflow_hidden()
+                .child(header_cell(SortColumn::Health, sort, false, theme)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(header_cell(SortColumn::Name, sort, false, theme)),
+        )
+        .child(
+            div()
+                .w(px(COL_COVERAGE_WIDTH))
+                .flex_none()
+                .overflow_hidden()
+                .child(header_cell(SortColumn::Coverage, sort, false, theme)),
+        )
+        .child(
+            div()
+                .w(px(COL_PROBLEMS_WIDTH))
+                .flex_none()
+                .overflow_hidden()
+                .child(header_cell(SortColumn::Problems, sort, true, theme)),
+        )
+        .child(
+            div()
+                .w(px(COL_CPU_WIDTH))
+                .flex_none()
+                .overflow_hidden()
                 .child(header_cell(SortColumn::Cpu, sort, true, theme)),
         )
-        .child(div().w(px(84.)).flex_none().child(header_cell(
-            SortColumn::Memory,
-            sort,
-            true,
-            theme,
-        )))
-        .child(div().w(px(108.)).flex_none().child(header_cell(
-            SortColumn::Updated,
-            sort,
-            true,
-            theme,
-        )))
+        .child(
+            div()
+                .w(px(COL_MEMORY_WIDTH))
+                .flex_none()
+                .overflow_hidden()
+                .child(header_cell(SortColumn::Memory, sort, true, theme)),
+        )
+        .child(
+            div()
+                .w(px(COL_UPDATED_WIDTH))
+                .flex_none()
+                .overflow_hidden()
+                .child(header_cell(SortColumn::Updated, sort, true, theme)),
+        )
         .test_support();
 
     let mut table = v_flex()
         .id("home-table")
         .w_full()
+        .min_w_0()
         .rounded(theme.radius)
         .border_1()
         .border_color(theme.border)
@@ -992,17 +1087,19 @@ mod tests {
     use flint_core::cluster_status::FeedSource;
     use flint_core::keep_watching::KeepWatching;
     use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemReason, ProblemSubject};
-    use flint_core::settings::HomeLayout;
+    use flint_core::settings::{ClusterPin, HomeLayout};
     use flint_core::thresholds::ThresholdLevel;
     use jiff::Timestamp;
 
     use super::super::clusters::Coverage;
     use super::super::dashboard::cluster_card::{CardState, ClusterRead};
-    use super::super::home::{self, HomeCard, HomeRead, STALE_AFTER_SECS, WatchedCard};
+    use super::super::home::{self, HOME_PAD_X, HomeCard, HomeRead, STALE_AFTER_SECS, WatchedCard};
+    use super::super::workspace::{DEFAULT_SIDEBAR_WIDTH, MIN_WINDOW_SIZE};
     use super::{
         COMPACT_THRESHOLD, CoverageFilter, HomeFilter, SeverityFilter, SortColumn, TableRow,
-        TableSort, healthy_fold_label, is_healthy_checked, matches_filter, resolve_layout,
-        should_fold_healthy, sort_rows,
+        TableSort, compact_table_fixed_width, healthy_fold_label, is_healthy_checked,
+        matches_filter, matches_name, matches_unwatched, partition_healthy, resolve_layout,
+        should_fold_healthy, sort_rows, table_row_groups,
     };
 
     fn watching() -> Coverage {
@@ -1256,59 +1353,226 @@ mod tests {
             query: "prod".into(),
             ..Default::default()
         };
-        assert!(matches_filter(&a, &by_name, None));
-        assert!(matches_filter(&b, &by_name, None));
-        assert!(!matches_filter(&c, &by_name, None));
+        assert!(matches_filter(&a, None, &by_name, None));
+        assert!(matches_filter(&b, None, &by_name, None));
+        assert!(!matches_filter(&c, None, &by_name, None));
 
-        // Set filter restricts to members.
-        let set_members = vec!["ctx-a".to_owned(), "ctx-c".to_owned()];
+        // Set filter restricts to members whose context and server match the pin.
+        let set_members = vec![
+            ClusterPin::new("ctx-a".to_owned(), "https://ctx-a.example:6443".to_owned()),
+            ClusterPin::new("ctx-c".to_owned(), "https://ctx-c.example:6443".to_owned()),
+        ];
         let by_set = HomeFilter {
             set: Some("subset".into()),
             ..Default::default()
         };
-        assert!(matches_filter(&a, &by_set, Some(&set_members)));
-        assert!(!matches_filter(&b, &by_set, Some(&set_members)));
-        assert!(matches_filter(&c, &by_set, Some(&set_members)));
+        assert!(matches_filter(&a, None, &by_set, Some(&set_members)));
+        assert!(!matches_filter(&b, None, &by_set, Some(&set_members)));
+        assert!(matches_filter(&c, None, &by_set, Some(&set_members)));
 
         // Severity filter.
         let problems_only = HomeFilter {
             severity: SeverityFilter::Problems,
             ..Default::default()
         };
-        assert!(!matches_filter(&a, &problems_only, None));
-        assert!(matches_filter(&b, &problems_only, None));
-        assert!(matches_filter(&c, &problems_only, None));
+        assert!(!matches_filter(&a, None, &problems_only, None));
+        assert!(matches_filter(&b, None, &problems_only, None));
+        assert!(matches_filter(&c, None, &problems_only, None));
 
         let crit_only = HomeFilter {
             severity: SeverityFilter::Critical,
             ..Default::default()
         };
-        assert!(matches_filter(&b, &crit_only, None));
-        assert!(!matches_filter(&c, &crit_only, None));
+        assert!(matches_filter(&b, None, &crit_only, None));
+        assert!(!matches_filter(&c, None, &crit_only, None));
 
         let healthy_only = HomeFilter {
             severity: SeverityFilter::Healthy,
             ..Default::default()
         };
-        assert!(matches_filter(&a, &healthy_only, None));
-        assert!(!matches_filter(&b, &healthy_only, None));
-        assert!(!matches_filter(&d, &healthy_only, None));
+        assert!(matches_filter(&a, None, &healthy_only, None));
+        assert!(!matches_filter(&b, None, &healthy_only, None));
+        assert!(!matches_filter(&d, None, &healthy_only, None));
 
         // Coverage filter.
         let unchecked = HomeFilter {
             coverage: CoverageFilter::Unchecked,
             ..Default::default()
         };
-        assert!(!matches_filter(&a, &unchecked, None));
-        assert!(matches_filter(&d, &unchecked, None));
-        assert!(matches_filter(&e, &unchecked, None));
+        assert!(!matches_filter(&a, None, &unchecked, None));
+        assert!(matches_filter(&d, None, &unchecked, None));
+        assert!(matches_filter(&e, None, &unchecked, None));
 
         let sign_in_only = HomeFilter {
             coverage: CoverageFilter::SignIn,
             ..Default::default()
         };
-        assert!(!matches_filter(&d, &sign_in_only, None));
-        assert!(matches_filter(&e, &sign_in_only, None));
+        assert!(!matches_filter(&d, None, &sign_in_only, None));
+        assert!(matches_filter(&e, None, &sign_in_only, None));
+    }
+
+    #[test]
+    fn set_filter_requires_matching_server() {
+        let pin = ClusterPin::new("ctx-a".to_owned(), "https://ctx-a.example:6443".to_owned());
+        let set_members = vec![pin];
+        let by_set = HomeFilter {
+            set: Some("prod".into()),
+            ..Default::default()
+        };
+
+        let matching_card = make_card("ctx-a", CardState::Live, None);
+        let mut wrong_server_card = make_card("ctx-a", CardState::Live, None);
+        wrong_server_card.card.server = "https://other.example:6443".to_owned();
+
+        let watched_matching = watched("ctx-a", "ctx-a", watching(), Some(&matching_card));
+        let watched_wrong_card = watched("ctx-a", "ctx-a", watching(), Some(&wrong_server_card));
+        let watched_no_card = watched("ctx-a", "ctx-a", watching(), None);
+
+        // Matching context and server is in the set.
+        assert!(matches_filter(
+            &watched_matching,
+            Some("https://ctx-a.example:6443"),
+            &by_set,
+            Some(&set_members),
+        ));
+        // Card read from another server is excluded even when context name matches.
+        assert!(!matches_filter(
+            &watched_wrong_card,
+            Some("https://other.example:6443"),
+            &by_set,
+            Some(&set_members),
+        ));
+        // Repointed kubeconfig server excludes a stale card from the old server too.
+        assert!(!matches_filter(
+            &watched_matching,
+            Some("https://other.example:6443"),
+            &by_set,
+            Some(&set_members),
+        ));
+        // Without a card yet, the kubeconfig server decides membership.
+        assert!(matches_filter(
+            &watched_no_card,
+            Some("https://ctx-a.example:6443"),
+            &by_set,
+            Some(&set_members),
+        ));
+        assert!(!matches_filter(
+            &watched_no_card,
+            Some("https://other.example:6443"),
+            &by_set,
+            Some(&set_members),
+        ));
+        assert!(!matches_filter(
+            &watched_no_card,
+            None,
+            &by_set,
+            Some(&set_members),
+        ));
+
+        // Unwatched rows apply the same server check.
+        assert!(matches_unwatched(
+            "ctx-a",
+            "ctx-a",
+            Some("https://ctx-a.example:6443"),
+            &by_set,
+            Some(&set_members),
+        ));
+        assert!(!matches_unwatched(
+            "ctx-a",
+            "ctx-a",
+            Some("https://other.example:6443"),
+            &by_set,
+            Some(&set_members),
+        ));
+        assert!(!matches_unwatched(
+            "ctx-a",
+            "ctx-a",
+            None,
+            &by_set,
+            Some(&set_members),
+        ));
+    }
+
+    #[test]
+    fn name_filter_uses_sidebar_fuzzy_matcher() {
+        assert!(matches_name("prod", "prod", "prd"));
+        assert!(matches_name("kind-prod-east", "Prod East", "prd"));
+        assert!(matches_name("kind-alpha", "kind-alpha", "ka"));
+        assert!(!matches_name("staging", "Staging", "prd"));
+        assert!(matches_name("staging", "Staging", "   "));
+    }
+
+    #[test]
+    fn table_row_groups_sorts_all_rows_together_when_fold_hidden() {
+        let crit_card = make_card(
+            "prod-z",
+            CardState::Live,
+            Some(vec![problem(ProblemKind::CrashLoop, "web-0")]),
+        );
+        let healthy_card = make_card("prod-a", CardState::Live, None);
+        let watched_items = vec![
+            watched("prod-z", "prod-z", watching(), Some(&crit_card)),
+            watched("prod-a", "prod-a", watching(), Some(&healthy_card)),
+        ];
+        let rows: Vec<TableRow> = watched_items.iter().map(TableRow::from_watched).collect();
+        let (attention_idx, healthy_idx) = partition_healthy(&watched_items);
+        let sort = TableSort {
+            column: SortColumn::Name,
+            descending: false,
+        };
+
+        // During search ("prod"), fold_healthy is false and healthy_expanded is false: no fold
+        // separator is shown, so all rows must be sorted together as one list.
+        let search_filter = HomeFilter {
+            query: "prod".into(),
+            ..Default::default()
+        };
+        let fold_during_search = should_fold_healthy(&search_filter, false);
+        assert!(!fold_during_search);
+        let (attention_order, healthy_order) = table_row_groups(
+            &rows,
+            &attention_idx,
+            &healthy_idx,
+            fold_during_search,
+            false,
+            sort,
+        );
+        let shown_order: Vec<&str> = attention_order
+            .iter()
+            .map(|&i| rows[i].cluster.as_str())
+            .collect();
+        assert_eq!(shown_order, ["prod-a", "prod-z"]);
+        assert!(healthy_order.is_empty());
+
+        // When the fold separator IS shown (folded or expanded), groups remain separated around it.
+        let (folded_attn, folded_healthy) =
+            table_row_groups(&rows, &attention_idx, &healthy_idx, true, false, sort);
+        assert_eq!(
+            folded_attn
+                .iter()
+                .map(|&i| rows[i].cluster.as_str())
+                .collect::<Vec<_>>(),
+            ["prod-z"]
+        );
+        assert_eq!(
+            folded_healthy
+                .iter()
+                .map(|&i| rows[i].cluster.as_str())
+                .collect::<Vec<_>>(),
+            ["prod-a"]
+        );
+    }
+
+    #[test]
+    fn compact_table_fits_within_min_window_width() {
+        let available = MIN_WINDOW_SIZE.0 - DEFAULT_SIDEBAR_WIDTH - 2. * HOME_PAD_X;
+        let fixed = compact_table_fixed_width();
+        assert!(
+            fixed + 60. <= available,
+            "compact table fixed width ({fixed}px) must fit within {available}px at {}px window \
+             width with room for the flexible Cluster column",
+            MIN_WINDOW_SIZE.0,
+        );
     }
 
     #[test]
