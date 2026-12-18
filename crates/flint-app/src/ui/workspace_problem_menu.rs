@@ -458,7 +458,7 @@ impl Workspace {
 
     fn problem_replay(&self, row: &ProblemRowTarget) -> Option<registry::OpenRecording> {
         let find = |subject: &flint_core::alerts::AlertSubject| {
-            crate::ui::since_last_looked::matching_subject(
+            crate::ui::since_last_looked::problem_recording(
                 subject,
                 &row.cluster,
                 row.read.as_ref().map(|r| r.server.as_str()),
@@ -467,16 +467,12 @@ impl Workspace {
             )
         };
         // Auto-record follows the owner. A manual recording can follow the pod itself.
-        let id = find(&row.alert.key.subject).or_else(|| {
+        find(&row.alert.key.subject).or_else(|| {
             if row.count != 1 || row.owner.is_none() {
                 return None;
             }
             let direct = flint_core::alerts::AlertKey::of(row.kind, &row.subject, None);
             find(&direct.subject)
-        })?;
-        Some(registry::OpenRecording {
-            id: id.0,
-            at_ms: row.at_ms,
         })
     }
 

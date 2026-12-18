@@ -24,6 +24,9 @@ impl TelemetrySnapshot {
             Availability::Checked | Availability::Partial
         ) && *self.kind(watched) == KindCheck::Current
             && *self.kind(WatchedKind::Pods) == KindCheck::Current
+            // Pod problems reach their Deployment through the owning ReplicaSet.
+            && (kind != WorkloadKind::Deployment
+                || *self.kind(WatchedKind::ReplicaSets) == KindCheck::Current)
             && self.checked.saw_workload(watched, namespace, name)
             && !self.problems.iter().any(|problem| {
                 problem.workload().is_some_and(|(ns, owner)| {
@@ -153,11 +156,32 @@ mod tests {
         snapshot.availability = Availability::Partial;
         snapshot.checked = checked.clone().into();
         snapshot.kinds[kind as usize].1 = KindCheck::Current;
+        snapshot.kinds[WatchedKind::ReplicaSets as usize].1 = KindCheck::Current;
         assert!(!snapshot.healthy_workload(WorkloadKind::Deployment, "demo", "web"));
         snapshot.kinds[WatchedKind::Pods as usize].1 = KindCheck::Current;
         assert!(snapshot.healthy_workload(WorkloadKind::Deployment, "demo", "web"));
         checked.record::<Deployment>(kind, None);
         assert!(!checked.saw_workload(kind, "demo", "web"));
+    }
+
+    #[test]
+    fn deployment_comparison_requires_current_replica_sets() {
+        use k8s_openapi::api::apps::v1::Deployment;
+
+        let mut checked = CheckedObjects::default();
+        let deployment = Deployment {
+            metadata: pod("demo", "web", None).metadata,
+            ..Default::default()
+        };
+        checked.record(WatchedKind::Deployments, Some(&[deployment]));
+        let mut snapshot = TelemetrySnapshot::starting("east".into(), jiff::Timestamp::now());
+        snapshot.availability = Availability::Partial;
+        snapshot.checked = checked.into();
+        snapshot.kinds[WatchedKind::Deployments as usize].1 = KindCheck::Current;
+        snapshot.kinds[WatchedKind::Pods as usize].1 = KindCheck::Current;
+        assert!(!snapshot.healthy_workload(WorkloadKind::Deployment, "demo", "web"));
+        snapshot.kinds[WatchedKind::ReplicaSets as usize].1 = KindCheck::Current;
+        assert!(snapshot.healthy_workload(WorkloadKind::Deployment, "demo", "web"));
     }
 
     #[test]

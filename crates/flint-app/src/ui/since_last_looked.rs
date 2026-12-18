@@ -279,44 +279,61 @@ pub(super) fn matching_recording(
     alert: &RecentAlert,
     recordings: &[RecordingSummary],
 ) -> Option<RecordingId> {
+    let at_ms = alert.at.as_millisecond();
     matching_subject(
         alert_subject(&alert.event)?,
         &alert.notification.cluster,
         alert.origin.pin.server.as_deref(),
-        Some(alert.at.as_millisecond()),
         recordings,
+        |rec| {
+            rec.started_ms <= at_ms.saturating_add(RECORDING_START_GRACE_MS)
+                && rec
+                    .ended_ms
+                    .is_none_or(|end| end >= at_ms.saturating_sub(RECORDING_END_GRACE_MS))
+        },
     )
+    .map(|rec| rec.id)
 }
 
-pub(super) fn matching_subject(
+/// A live problem can be recorded at any point after it began.
+pub(super) fn problem_recording(
     subject: &AlertSubject,
     cluster: &str,
     server: Option<&str>,
-    at: Option<i64>,
+    since_ms: Option<i64>,
     recordings: &[RecordingSummary],
-) -> Option<RecordingId> {
+) -> Option<OpenRecording> {
+    let rec = matching_subject(subject, cluster, server, recordings, |rec| {
+        rec.ended_ms
+            .zip(since_ms)
+            .is_none_or(|(end, start)| end >= start)
+    })?;
+    Some(OpenRecording {
+        id: rec.id.0,
+        at_ms: since_ms.map(|start| start.max(rec.started_ms)),
+    })
+}
+
+fn matching_subject<'a>(
+    subject: &AlertSubject,
+    cluster: &str,
+    server: Option<&str>,
+    recordings: &'a [RecordingSummary],
+    matches_time: impl Fn(&RecordingSummary) -> bool,
+) -> Option<&'a RecordingSummary> {
     let (namespace, target) = subject_target(subject)?;
 
-    recordings
-        .iter()
-        .find(|rec| {
-            rec.context == cluster
-                && rec
-                    .server
-                    .as_deref()
-                    .is_none_or(|actual| server == Some(actual))
-                && rec.namespace == namespace
-                && rec.target == target
-                && (rec.ended_ms.is_some() || !rec.abandoned)
-                && at.is_none_or(|at_ms| {
-                    rec.started_ms <= at_ms.saturating_add(RECORDING_START_GRACE_MS)
-                        && match rec.ended_ms {
-                            Some(end) => end >= at_ms.saturating_sub(RECORDING_END_GRACE_MS),
-                            None => true,
-                        }
-                })
-        })
-        .map(|rec| rec.id)
+    recordings.iter().find(|rec| {
+        rec.context == cluster
+            && rec
+                .server
+                .as_deref()
+                .is_none_or(|actual| server == Some(actual))
+            && rec.namespace == namespace
+            && rec.target == target
+            && (rec.ended_ms.is_some() || !rec.abandoned)
+            && matches_time(rec)
+    })
 }
 
 fn alert_subject(event: &AlertEvent) -> Option<&AlertSubject> {
@@ -1075,6 +1092,47 @@ mod tests {
             fleet_summary.clusters[0].incidents[0].kind,
             IncidentKind::Warning
         );
+    }
+
+    #[test]
+    fn late_recording_overlaps_a_live_problem_but_misses_the_original_alert() {
+        let alert = recent(
+            "t-now",
+            "prod",
+            workload_alert("prod", "payments", "Deployment", "checkout", false),
+            "2026-12-18T15:00:00Z",
+            false,
+            false,
+        );
+        let start = alert.at.as_millisecond();
+        let subject = super::alert_subject(&alert.event).unwrap();
+        let replay = |rec: &RecordingSummary| {
+            super::problem_recording(
+                subject,
+                "prod",
+                None,
+                Some(start),
+                std::slice::from_ref(rec),
+            )
+        };
+        let mut rec = recording(
+            20,
+            "prod",
+            "payments",
+            RecordingTarget::Workload {
+                kind: "Deployment".into(),
+                name: "checkout".into(),
+            },
+            "2026-12-18T15:30:00Z",
+            None,
+        );
+        assert_eq!(matching_recording(&alert, std::slice::from_ref(&rec)), None);
+        assert_eq!(replay(&rec).unwrap().at_ms, Some(rec.started_ms));
+        rec.ended_ms = Some(rec.started_ms + 1000);
+        assert_eq!(replay(&rec).unwrap().id, 20);
+        rec.started_ms = start - 2000;
+        rec.ended_ms = Some(start - 1000);
+        assert!(replay(&rec).is_none());
     }
 
     #[test]
