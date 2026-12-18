@@ -71,6 +71,9 @@ pub use super::settings_view::{
     EditWatchMode, NextSettingsControl, OpenSettings, PreviousSettingsControl, RevertSettings,
     SaveSettings, ShowSettingsSection,
 };
+pub use super::settings_webhook::{
+    AddWebhook, EditWebhookPreset, EditWebhookUrl, RemoveWebhook, SendTestWebhook,
+};
 
 actions!(
     flint,
@@ -2652,7 +2655,8 @@ const CLUSTER_ALERTS: &[Arg] = &[
 ];
 const SETTINGS_SECTION: &[Arg] = &[arg(
     "section",
-    "appearance, alerts, watching, thresholds, cluster_overrides, logs, paths, safety or network",
+    "appearance, alerts, watching, thresholds, cluster_overrides, logs, paths, safety, network \
+     or webhook",
     ArgKind::Choice(&[
         "appearance",
         "alerts",
@@ -2663,6 +2667,7 @@ const SETTINGS_SECTION: &[Arg] = &[arg(
         "paths",
         "safety",
         "network",
+        "webhook",
     ]),
 )];
 const THRESHOLD_METRICS: &[&str] = &[
@@ -2765,6 +2770,21 @@ const EDIT_PROXY_URL: &[Arg] = &[arg(
     "url",
     "http://, socks5:// or socks5h://host:port; empty uses HTTPS_PROXY from the environment",
     ArgKind::Text,
+)];
+const EDIT_WEBHOOK_PRESET: &[Arg] = &[arg(
+    "preset",
+    "generic, slack or ntfy",
+    ArgKind::Choice(&["generic", "slack", "ntfy"]),
+)];
+const EDIT_WEBHOOK_URL: &[Arg] = &[arg(
+    "url",
+    "the webhook's https:// URL; http:// only to this machine",
+    ArgKind::Text,
+)];
+const WEBHOOK_INDEX: &[Arg] = &[arg(
+    "index",
+    "the webhook's place in the list, from 0",
+    ArgKind::Number,
 )];
 const EDIT_NO_PROXY: &[Arg] = &[arg(
     "no_proxy",
@@ -3423,6 +3443,37 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ApplyProxy>(
             "Apply Proxy",
             "Save the proxy typed in Settings and reconnect every cluster on it, after asking.",
+        )
+        .of(C::Flint, S::Settings),
+        Spec::with_args::<EditWebhookPreset>(
+            "Edit Webhook Kind…",
+            "Choose Webhook, Slack or ntfy for the next alert webhook added in Settings.",
+            EDIT_WEBHOOK_PRESET,
+        )
+        .of(C::Flint, S::Settings),
+        Spec::with_args::<EditWebhookUrl>(
+            "Edit Webhook URL…",
+            "Set the URL of the alert webhook to add in Settings; Add Webhook asks for consent.",
+            EDIT_WEBHOOK_URL,
+        )
+        .of(C::Flint, S::Settings)
+        // The URL is a secret, which the palette's argument field would show.
+        .hidden(),
+        Spec::unit::<AddWebhook>(
+            "Add Webhook",
+            "Send alerts to the webhook typed in Settings, after asking for consent.",
+        )
+        .of(C::Flint, S::Settings),
+        Spec::with_args::<RemoveWebhook>(
+            "Remove Webhook…",
+            "Stop sending alerts to a webhook and forget its URL.",
+            WEBHOOK_INDEX,
+        )
+        .of(C::Flint, S::Settings),
+        Spec::with_args::<SendTestWebhook>(
+            "Send Test to Webhook…",
+            "Send a test message to an alert webhook.",
+            WEBHOOK_INDEX,
         )
         .of(C::Flint, S::Settings),
         Spec::with_args::<EditThreshold>(

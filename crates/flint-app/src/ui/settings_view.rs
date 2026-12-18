@@ -42,6 +42,7 @@ use super::settings_network::{self as network, NetworkFields, NetworkStop};
 use super::settings_thresholds::{
     self, KnownCluster, OverridesLayout, ThresholdStop, ThresholdsPage,
 };
+use super::settings_webhook::{self as webhook, WebhookFields, WebhookStop, WebhookView};
 #[cfg(any(test, feature = "automation"))]
 use super::view_state::SettingsState;
 
@@ -143,10 +144,11 @@ pub enum Section {
     Paths,
     Safety,
     Network,
+    Webhook,
 }
 
 impl Section {
-    pub const ALL: [Section; 10] = [
+    pub const ALL: [Section; 11] = [
         Section::Appearance,
         Section::Keyboard,
         Section::Alerts,
@@ -157,6 +159,7 @@ impl Section {
         Section::Paths,
         Section::Safety,
         Section::Network,
+        Section::Webhook,
     ];
 
     pub fn label(self) -> &'static str {
@@ -171,6 +174,7 @@ impl Section {
             Section::Paths => "Paths",
             Section::Safety => "Write safety",
             Section::Network => "Network",
+            Section::Webhook => "Alert webhook",
         }
     }
 
@@ -186,6 +190,7 @@ impl Section {
             Section::Paths => "settings-section-paths",
             Section::Safety => "settings-section-safety",
             Section::Network => "settings-section-network",
+            Section::Webhook => "settings-section-webhook",
         }
     }
 
@@ -206,6 +211,8 @@ impl Section {
             Section::Safety => *field == Field::ProtectLocalClusters,
             // The proxy is applied on its own, never through the draft.
             Section::Network => false,
+            // Webhooks are added and removed on their own, never through the draft.
+            Section::Webhook => false,
         }
     }
 }
@@ -232,6 +239,8 @@ pub enum Stop {
     ProtectLocalClusters,
     /// A control of the Network section.
     Network(NetworkStop),
+    /// A control of the Alert webhook section.
+    Webhook(WebhookStop),
     Revert,
     Save,
 }
@@ -259,6 +268,7 @@ impl Stop {
             Stop::AddKubeconfig => "settings-kubeconfig-add".into(),
             Stop::ProtectLocalClusters => "settings-protect-local-clusters".into(),
             Stop::Network(stop) => stop.id().into(),
+            Stop::Webhook(stop) => stop.id(),
             Stop::Revert => "settings-revert".into(),
             Stop::Save => "settings-save".into(),
         }
@@ -266,12 +276,14 @@ impl Stop {
 }
 
 /// The controls in the order Tab visits them, with `section` shown, the on-disk banner shown or
-/// not, Cluster overrides drawn as `overrides` says, and `kubeconfigs` files in the Paths list.
+/// not, Cluster overrides drawn as `overrides` says, `kubeconfigs` files in the Paths list and
+/// `webhooks` saved.
 pub fn stops(
     section: Section,
     banner: bool,
     overrides: OverridesLayout,
     kubeconfigs: usize,
+    webhooks: usize,
 ) -> Vec<Stop> {
     let mut stops = vec![Stop::Close];
     if banner {
@@ -299,6 +311,7 @@ pub fn stops(
         Section::Paths => stops.extend(logs_paths::paths_stops(kubeconfigs)),
         Section::Safety => stops.push(Stop::ProtectLocalClusters),
         Section::Network => stops.extend(network::stops()),
+        Section::Webhook => stops.extend(webhook::stops(webhooks)),
     }
     stops.extend([Stop::Revert, Stop::Save]);
     stops
@@ -339,6 +352,8 @@ pub struct SettingsPage {
     pub logs_paths: LogsPathsFields,
     /// The Network section's proxy fields and the last Apply.
     pub network: NetworkFields,
+    /// The Alert webhook section's preset, URL field and last note.
+    pub webhook: WebhookFields,
     /// The scrolling content, so the keyboard cursor can bring a control into view.
     pub scroll: ScrollHandle,
 }
@@ -357,6 +372,7 @@ impl SettingsPage {
             thresholds: ThresholdsPage::default(),
             logs_paths: LogsPathsFields::default(),
             network: NetworkFields::default(),
+            webhook: WebhookFields::default(),
             scroll: ScrollHandle::new(),
         }
     }
@@ -408,6 +424,8 @@ impl SettingsPage {
             kubeconfig_note: self.logs_paths.kubeconfig_note.clone(),
             thresholds: settings_thresholds::view_state(self, &shown, clusters, views),
             network: network::view_state(&self.network, &file.proxy, invalid),
+            // Filled from the app by the workspace, which can read the saved webhooks.
+            webhook: Default::default(),
             changed_on_disk: banner_shown(self, file),
             invalid,
             can_save: self.saving.is_none() && can_save(&self.draft, invalid),
@@ -523,6 +541,8 @@ pub struct AlertsNotes {
     pub refusal: Option<String>,
     pub delivery: Option<String>,
     pub test: Option<String>,
+    /// The saved alert webhooks.
+    pub webhooks: WebhookView,
 }
 
 impl AlertsNotes {
@@ -531,6 +551,7 @@ impl AlertsNotes {
             refusal: alert_center::refusal(cx),
             delivery: alert_center::delivery_status(cx),
             test: alert_center::test_status(cx),
+            webhooks: WebhookView::from_app(cx),
         }
     }
 }
@@ -882,6 +903,7 @@ fn section_body(
         Section::Paths => logs_paths::paths_body(page, shown, theme),
         Section::Safety => one(logs_paths::safety_body(page, shown, theme)),
         Section::Network => network::body(page, &shown.proxy, invalid, theme),
+        Section::Webhook => webhook::body(page, &notes.webhooks, theme),
     }
 }
 

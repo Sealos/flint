@@ -667,6 +667,10 @@ pub struct AlertTracker {
     /// Unique to this process, so a notification left from an earlier run matches nothing.
     run: String,
     next: u64,
+    /// The events of the notifications to deliver since the last [`Self::take_outbox`], for the
+    /// alert webhooks: kept apart from the inbox, whose bounds can drop an entry in the pass that
+    /// made it.
+    outbox: Vec<AlertEvent>,
 }
 
 impl AlertTracker {
@@ -683,7 +687,13 @@ impl AlertTracker {
             listed: HashMap::new(),
             run,
             next: 0,
+            outbox: Vec::new(),
         }
+    }
+
+    /// Takes the events of the notifications to deliver since the last call.
+    pub fn take_outbox(&mut self) -> Vec<AlertEvent> {
+        std::mem::take(&mut self.outbox)
     }
 
     /// A tracker whose engine runs on `config`, so a test need not wait the default outage.
@@ -993,6 +1003,9 @@ impl AlertTracker {
     ) -> Notification {
         let tag = self.next_tag();
         let notification = Notification::from_event(&event, &input.label).tagged(tag);
+        if input.deliver {
+            self.outbox.push(event.clone());
+        }
         self.make_room(&notification.cluster, input.origin.pin.server.as_deref());
         self.recent.push_back(RecentAlert {
             id: format!("{}-{}", self.run, self.next),
@@ -1737,6 +1750,8 @@ impl AlertCenter {
         let expired = self.tracker.expire_snoozes(now);
         let notifications = self.tracker.observe(&inputs, now);
         drop(inputs);
+        // What is posted as a notification also goes to the webhooks with consent (#1303).
+        super::alert_webhook::forward(&self.tracker.take_outbox(), now, cx);
         // The badge and the list follow the inbox, which changes even when nothing is sent.
         if expired || self.tracker.inbox_version() != before {
             cx.notify();

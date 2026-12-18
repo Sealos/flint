@@ -7,6 +7,9 @@
 
 mod accent;
 mod alert_center;
+mod alert_webhook;
+#[cfg(test)]
+mod alert_webhook_tests;
 mod app_menus;
 #[cfg(test)]
 mod app_menus_tests;
@@ -103,6 +106,9 @@ mod settings_thresholds_tests;
 mod settings_view;
 #[cfg(test)]
 mod settings_view_tests;
+mod settings_webhook;
+#[cfg(test)]
+mod settings_webhook_tests;
 mod since_last_looked;
 mod single_instance;
 mod startup;
@@ -261,6 +267,7 @@ pub fn run(boot: Bootstrap) {
         let model = cx.new(|cx| ClustersModel::new(core, settings, startup_cluster, cx));
         handle_appearance_menu(&model, cx);
         alert_center::install(&model, cx);
+        alert_webhook::install(cx);
         // A window opened later (after the last one closed while clusters are kept watching)
         // starts from the saved layout, with no startup view.
         let reopen_model = model.clone();

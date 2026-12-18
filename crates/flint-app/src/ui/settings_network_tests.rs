@@ -160,7 +160,7 @@ fn the_report_names_what_reconnected_and_what_did_not() {
 
 #[test]
 fn the_keyboard_reaches_the_fields_and_apply() {
-    let ids: Vec<String> = stops(Section::Network, false, Default::default(), 0)
+    let ids: Vec<String> = stops(Section::Network, false, Default::default(), 0, 0)
         .into_iter()
         .map(|stop| stop.id().to_string())
         .collect();

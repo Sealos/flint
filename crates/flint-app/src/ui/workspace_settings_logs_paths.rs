@@ -32,6 +32,7 @@ use super::super::settings_logs_paths::{
 };
 use super::super::settings_thresholds::ThresholdStop;
 use super::super::settings_view::{self, Section, Stop, Then};
+use super::super::settings_webhook::WebhookStop;
 use super::Workspace;
 
 /// The edit that turns local cluster protection on or off. Turning it off is confirmed at Save,
@@ -511,6 +512,7 @@ impl Workspace {
         let input = match page.cursor {
             Some(Stop::Text(field)) => page.logs_paths.input(field).cloned(),
             Some(Stop::Network(stop)) => page.network.input(stop).cloned(),
+            Some(Stop::Webhook(WebhookStop::Url)) => page.webhook.input().cloned(),
             _ => None,
         };
         match input {
@@ -518,6 +520,7 @@ impl Workspace {
             None => {
                 if page.logs_paths.focused(window, cx).is_some()
                     || page.network.focused(window, cx).is_some()
+                    || page.webhook.focused(window, cx)
                     || page
                         .sign_in_focus
                         .values()

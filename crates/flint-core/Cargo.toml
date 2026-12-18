@@ -35,6 +35,10 @@ http.workspace = true
 hyper = { version = "1.12.0", default-features = false, features = ["client"] }
 hyper-util = { workspace = true, features = ["client-legacy", "client-proxy", "http1"] }
 hyper-timeout.workspace = true
+# Alert webhooks over HTTPS (`alert_webhook`), checked against the platform's trust store as kube's
+# own client is; both already in the tree through kube.
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "tls12"] }
+rustls-platform-verifier = "0.7.1"
 tower.workspace = true
 # The port-forward WebSocket with its own size limits (`port_forward::wire`), with `hyper` above;
 # all already in the tree through kube.
