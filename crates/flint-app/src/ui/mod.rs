@@ -45,6 +45,7 @@ mod held;
 mod helm_view;
 mod home;
 mod home_sets;
+mod home_table;
 mod icons;
 mod keep_watching;
 mod keymap;

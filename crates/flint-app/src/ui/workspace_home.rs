@@ -11,6 +11,7 @@
 use std::rc::Rc;
 
 use flint_core::keep_watching::KeepWatching;
+use flint_core::settings::HomeLayout;
 use flint_core::telemetry::SideNeed;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -30,6 +31,7 @@ use super::super::home::{
     self, HomeCard, HomePlan, HomeRead, HomeRow, HomeView, OnSignIn, WatchedCard,
 };
 use super::super::home_sets;
+use super::super::home_table::{self, HomeFilter, SortColumn, TableSort};
 use super::super::keep_watching;
 use super::super::registry::{self, OpenHome, SelectCluster};
 use super::Workspace;
@@ -76,6 +78,12 @@ pub(in crate::ui) struct HomePage {
     dirty: bool,
     /// The cards follow the sidebar's order, and not worst first.
     sidebar_order: bool,
+    /// Healthy, fully checked clusters are expanded instead of folded into one summary line.
+    healthy_expanded: bool,
+    /// Active column sort in compact table mode.
+    table_sort: TableSort,
+    /// Home-local filters (set, severity, coverage); name query follows the sidebar filter.
+    filter: HomeFilter,
     /// The problem list shows every row, and not only its top ones.
     problems_expanded: bool,
     /// Why the last card's Sign in was refused, until the next one.
@@ -221,6 +229,66 @@ impl Workspace {
     /// Puts the cards worst first, or back in the sidebar's order.
     pub(super) fn toggle_home_order(&mut self, cx: &mut Context<Self>) {
         self.home.sidebar_order = !self.home.sidebar_order;
+        cx.notify();
+    }
+
+    /// Switches Home between compact table and cards, saving the choice in `state.toml`.
+    pub(super) fn toggle_home_layout(&mut self, cx: &mut Context<Self>) {
+        let watched_count = self.home_plan(cx).watched.len();
+        let current = home_table::resolve_layout(self.ui_state.home_layout(), watched_count);
+        let next = match current {
+            HomeLayout::Cards => HomeLayout::Compact,
+            HomeLayout::Compact => HomeLayout::Cards,
+        };
+        let save = self.ui_state.set_home_layout(Some(next));
+        self.persist(save, cx);
+        cx.notify();
+    }
+
+    /// Expands or folds healthy, fully checked clusters on Home.
+    pub(super) fn toggle_home_healthy(&mut self, cx: &mut Context<Self>) {
+        self.home.healthy_expanded = !self.home.healthy_expanded;
+        cx.notify();
+    }
+
+    /// Sorts the Home compact table by `column`, flipping direction if already active.
+    pub(super) fn sort_home_table(&mut self, column: &str, cx: &mut Context<Self>) {
+        let Some(column) = SortColumn::from_id(column) else {
+            return;
+        };
+        self.home.table_sort = self.home.table_sort.toggle(column);
+        cx.notify();
+    }
+
+    pub(super) fn cycle_home_severity_filter(&mut self, cx: &mut Context<Self>) {
+        self.home.filter.severity = self.home.filter.severity.next();
+        cx.notify();
+    }
+
+    pub(super) fn cycle_home_coverage_filter(&mut self, cx: &mut Context<Self>) {
+        self.home.filter.coverage = self.home.filter.coverage.next();
+        cx.notify();
+    }
+
+    pub(super) fn cycle_home_set_filter(&mut self, cx: &mut Context<Self>) {
+        let names: Vec<String> = self
+            .sets
+            .saved()
+            .iter()
+            .map(|set| set.name.clone())
+            .collect();
+        self.home.filter.set = match &self.home.filter.set {
+            None => names.into_iter().next(),
+            Some(current) => names
+                .iter()
+                .position(|name| name == current)
+                .and_then(|pos| names.get(pos + 1).cloned()),
+        };
+        cx.notify();
+    }
+
+    pub(super) fn clear_home_filters(&mut self, cx: &mut Context<Self>) {
+        self.home.filter = HomeFilter::default();
         cx.notify();
     }
 
@@ -577,7 +645,8 @@ impl Workspace {
         let coverage = home::FleetCoverage::of(&watched);
         let problems = problems.with_home_coverage(coverage.clone());
         let fleet = super::super::fleet_view::home::offers(self, problems.workload_groups(), cx);
-        let sets = home_sets::rank(self.sets.saved(), |cluster| {
+        let saved_sets = self.sets.saved();
+        let sets = home_sets::rank(saved_sets, |cluster| {
             watched
                 .iter()
                 .find(|watched| watched.cluster == cluster)
@@ -586,36 +655,89 @@ impl Workspace {
                     home_sets::MemberState::from_watched,
                 )
         });
+        let set_names: Vec<String> = saved_sets.iter().map(|set| set.name.clone()).collect();
+        let total_watched = watched.len();
+        let layout = home_table::resolve_layout(self.ui_state.home_layout(), total_watched);
+        let sidebar_query = if self.panes.clusters_collapsed {
+            String::new()
+        } else {
+            self.cluster_filter.read(cx).value().to_string()
+        };
+        let active_set = self
+            .home
+            .filter
+            .set
+            .as_ref()
+            .filter(|name| set_names.iter().any(|saved| saved == *name))
+            .cloned();
+        let filter = HomeFilter {
+            query: sidebar_query,
+            set: active_set,
+            severity: self.home.filter.severity,
+            coverage: self.home.filter.coverage,
+        };
+        let set_members: Option<&[flint_core::settings::ClusterPin]> =
+            filter.set.as_deref().and_then(|name| {
+                saved_sets
+                    .iter()
+                    .find(|set| set.name == name)
+                    .map(|set| set.members.as_slice())
+            });
+        if filter.is_active() {
+            watched.retain(|item| {
+                let server = self
+                    .cluster_summary(&item.cluster, cx)
+                    .and_then(|summary| summary.info.server.as_deref());
+                home_table::matches_filter(item, server, &filter, set_members)
+            });
+        }
+        let unwatched = plan
+            .unwatched
+            .into_iter()
+            .filter_map(|cluster| {
+                let label = names.of(&cluster);
+                let summary = self.cluster_summary(&cluster, cx);
+                if filter.is_active()
+                    && !home_table::matches_unwatched(
+                        &cluster,
+                        &label,
+                        summary.and_then(|summary| summary.info.server.as_deref()),
+                        &filter,
+                        set_members,
+                    )
+                {
+                    return None;
+                }
+                let view = model.keep_watching(&cluster);
+                let coverage =
+                    summary.map_or(Coverage::NotWatched, |summary| model.coverage(summary));
+                let state = home::row_state(&coverage);
+                let state_tip = view.and_then(keep_watching::session_tip);
+                Some(HomeRow {
+                    label,
+                    tag: summary.and_then(|c| model.cluster_tag(c)),
+                    keep: home::keep_button(view, settings_ok),
+                    state,
+                    state_tip,
+                    cluster,
+                })
+            })
+            .collect();
         HomeView {
             worst_first: !self.home.sidebar_order,
+            layout,
+            sort: self.home.table_sort,
+            healthy_expanded: self.home.healthy_expanded,
+            filter,
+            total_watched,
             coverage,
             watched,
             sets,
+            set_names,
             fleet,
             problems,
             error: self.home.sign_in_error.clone(),
-            unwatched: plan
-                .unwatched
-                .into_iter()
-                .map(|cluster| {
-                    let view = model.keep_watching(&cluster);
-                    let coverage = self
-                        .cluster_summary(&cluster, cx)
-                        .map_or(Coverage::NotWatched, |summary| model.coverage(summary));
-                    let state = home::row_state(&coverage);
-                    let state_tip = view.and_then(keep_watching::session_tip);
-                    HomeRow {
-                        label: names.of(&cluster),
-                        tag: self
-                            .cluster_summary(&cluster, cx)
-                            .and_then(|c| model.cluster_tag(c)),
-                        keep: home::keep_button(view, settings_ok),
-                        state,
-                        state_tip,
-                        cluster,
-                    }
-                })
-                .collect(),
+            unwatched,
         }
     }
 
@@ -765,6 +887,13 @@ impl Workspace {
             HomeCardState, HomeRowState, HomeSetState, Main, level_name,
         };
         let view = self.home_view(cx);
+        let (_, healthy) = home_table::partition_healthy(&view.watched);
+        let folded_healthy = if home_table::should_fold_healthy(&view.filter, view.healthy_expanded)
+        {
+            healthy.len()
+        } else {
+            0
+        };
         Main::Home {
             sets: view
                 .sets
@@ -776,6 +905,9 @@ impl Workspace {
                 .collect(),
             coverage: view.coverage.line(),
             worst_first: view.worst_first,
+            compact: view.layout == HomeLayout::Compact,
+            healthy_expanded: view.healthy_expanded,
+            folded_healthy,
             problems: view.problems.view_state(),
             watched: view
                 .watched

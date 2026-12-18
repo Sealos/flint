@@ -932,6 +932,18 @@ pub struct State {
     /// sorted, as a JSON array) and kind id.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub set_list_widths: ListWidths,
+    /// Saved layout preference for the Home screen (`cards` or `compact`). Missing means auto
+    /// (compact table above the default cluster-count threshold).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_layout: Option<HomeLayout>,
+}
+
+/// How the Home screen lays out watched clusters (`state.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeLayout {
+    Cards,
+    Compact,
 }
 
 /// Saved column widths by scope (a context name, or a set key) and then kind id.

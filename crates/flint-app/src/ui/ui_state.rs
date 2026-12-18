@@ -9,7 +9,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use flint_core::redact::safe_error_summary;
-use flint_core::settings::{self, ListSort, ListWidths, PaneWidths, SavedColumnWidths, State};
+use flint_core::settings::{
+    self, HomeLayout, ListSort, ListWidths, PaneWidths, SavedColumnWidths, State,
+};
 
 pub struct UiState {
     dir: PathBuf,
@@ -208,6 +210,20 @@ impl UiState {
             return None;
         }
         self.state.panes = panes;
+        Some(self.to_save())
+    }
+
+    /// The saved Home layout preference (`None` = auto based on cluster count).
+    pub fn home_layout(&self) -> Option<HomeLayout> {
+        self.state.home_layout
+    }
+
+    /// Remembers the Home layout preference. Returns what to save if anything changed.
+    pub fn set_home_layout(&mut self, layout: Option<HomeLayout>) -> Option<(PathBuf, State)> {
+        if self.state.home_layout == layout {
+            return None;
+        }
+        self.state.home_layout = layout;
         Some(self.to_save())
     }
 
@@ -516,6 +532,29 @@ mod tests {
         assert_eq!(reloaded.list_sort("kind-flint-dev", "pods"), None);
         let text = std::fs::read_to_string(dir.path().join(settings::STATE_FILE)).unwrap();
         assert!(!text.contains("kind-flint-dev"), "{text}");
+    }
+
+    #[test]
+    fn home_layout_persists_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = UiState::load(dir.path().to_owned());
+        assert_eq!(ui.home_layout(), None);
+        assert!(ui.set_home_layout(None).is_none());
+
+        save(ui.set_home_layout(Some(HomeLayout::Compact)).unwrap());
+        assert!(ui.set_home_layout(Some(HomeLayout::Compact)).is_none());
+        let mut reloaded = UiState::load(dir.path().to_owned());
+        assert_eq!(reloaded.home_layout(), Some(HomeLayout::Compact));
+
+        save(reloaded.set_home_layout(Some(HomeLayout::Cards)).unwrap());
+        let mut reloaded = UiState::load(dir.path().to_owned());
+        assert_eq!(reloaded.home_layout(), Some(HomeLayout::Cards));
+
+        save(reloaded.set_home_layout(None).unwrap());
+        let reloaded = UiState::load(dir.path().to_owned());
+        assert_eq!(reloaded.home_layout(), None);
+        let text = std::fs::read_to_string(dir.path().join(settings::STATE_FILE)).unwrap();
+        assert!(!text.contains("home_layout"), "{text}");
     }
 
     #[test]
