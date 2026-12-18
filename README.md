@@ -164,8 +164,8 @@ remove cluster names, server URLs and other private details. See [Build and run]
 
 **The command-line binary.** The app's executable is also the `flint` command, for `flint --version`.
 `flint --help` lists its commands, options and the environment variables it reads. If you installed the DMG rather than
-the [Homebrew formula](#macos-with-homebrew-builds-from-source), link it to `/usr/local/bin/flint`, one stable path for your shell. `-f` replaces a
-`flint` installed earlier from the command-line archive below:
+the [Homebrew formula](#macos-with-homebrew-builds-from-source), link it to `/usr/local/bin/flint`, one stable path
+for your shell. `-f` replaces a `flint` installed earlier from the command-line archive below:
 
 ```sh
 sudo mkdir -p /usr/local/bin
