@@ -50,14 +50,15 @@ for png in "$shots"/site-*-light.png "$shots"/site-*-dark.png; do
 done
 [ "$found" = 1 ] || { echo "no site-*-light.png or site-*-dark.png in $shots" >&2; exit 1; }
 
-# The social card: the dark Home shot cut to 1.905:1 from the top, then 1200x630.
+# The social card: the dark Home shot cut to 1.905:1 from the top, then 1200x630. sips ignores an
+# offset of 0 0 and crops the centre, so the offset is 1 1 (one pixel in).
 home="$shots/site-home-dark.png"
 if [ -f "$home" ]; then
   w=$(width_of "$home")
   h=$(height_of "$home")
   crop=$((w * 630 / 1200))
   [ "$crop" -le "$h" ] || crop=$h
-  sips -s format png --cropToHeightWidth "$crop" "$w" --cropOffset 0 0 "$home" --out "$tmp/og.png" >/dev/null
+  sips -s format png --cropToHeightWidth "$crop" "$w" --cropOffset 1 1 "$home" --out "$tmp/og.png" >/dev/null
   sips -z 630 1200 "$tmp/og.png" --out "$out/og.png" >/dev/null
   written+=("og.png")
 fi

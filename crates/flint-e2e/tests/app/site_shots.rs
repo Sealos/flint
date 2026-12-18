@@ -660,7 +660,7 @@ fn site_set_dashboard() -> Result<()> {
     app.wait_for("/sets/open/label", Equals(SET.into()))?;
     app.dispatch("cluster_sets::OpenClusterSetDashboard", Value::Null)?;
     until(
-        "a live card per member, the troubled one first",
+        "a live card with metrics per member, the troubled one first",
         || app.state().unwrap_or(Value::Null),
         |state| {
             let cards = state["sets"]["open"]["dashboard"]["cards"]
@@ -669,7 +669,9 @@ fn site_set_dashboard() -> Result<()> {
                 .unwrap_or_default();
             cards.len() == 3
                 && cards[0]["cluster"] == TROUBLED
-                && cards.iter().all(|card| card["state"] == "live")
+                && cards
+                    .iter()
+                    .all(|card| card["state"] == "live" && card["note"].is_null())
         },
     )?;
     app.wait_for(

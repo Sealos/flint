@@ -92,8 +92,8 @@
         <p class="kicker">Watch</p>
         <h2>Watch many Kubernetes clusters in the background</h2>
         <p>Choose <b>Keep Watching Cluster…</b> on a cluster and Flint keeps it watched while you work elsewhere, up
-          to 32 at once. A new problem posts a desktop notification that names the cluster; click it to open that
-          cluster.</p>
+          to 32 at once. A new problem posts a desktop notification that names the cluster; on macOS, click it to
+          open that cluster.</p>
         <ul class="ticks">
           <li><b>Problems, not noise.</b> Crash loops, pods Pending past five minutes, stalled rollouts, autoscalers at
             their limits, failed Helm releases and broken secret stores.</li>
@@ -141,8 +141,8 @@
           deletes, actions and shells are off until you unlock it for the session or trust it. Both ask first and
           name the server.</p>
         <ul class="ticks">
-          <li><b>Every write asks first</b>, with a server dry run and a diff, and shows the blast radius before a
-            destructive change.</li>
+          <li><b>Every write asks first.</b> Edits and workload actions dry-run on the server, YAML edits show a
+            diff, and destructive changes show their blast radius.</li>
           <li><b>Your kubeconfig, untouched.</b> Flint reads it the way <code>kubectl</code> does and never writes to
             it.</li>
           <li><b>RBAC named.</b> An action your permissions forbid says which permission is missing.</li>
