@@ -279,6 +279,8 @@ pub struct HelmView {
     last_selected: Option<(String, String)>,
     /// A release (namespace, name) to select once the list holds it, as a problem asks for.
     wanted: Option<(String, String)>,
+    /// Says that the release asked for was not in the list read, so the selection is not it.
+    missing: Option<String>,
     pane: Pane,
     content: Load<Lines>,
     list_scroll: UniformListScrollHandle,
@@ -357,6 +359,7 @@ impl HelmView {
             selected: None,
             last_selected: None,
             wanted: None,
+            missing: None,
             pane: Pane::Details,
             content: Load::Loading,
             list_scroll: UniformListScrollHandle::new(),
@@ -514,11 +517,14 @@ impl HelmView {
                 self.limited = (!notes.is_empty()).then(|| notes.join(" "));
                 self.read_at = Some(jiff::Timestamp::now());
                 self.read_error = None;
-                let wanted = pending.and_then(|(namespace, name)| {
+                let wanted = pending.as_ref().and_then(|(namespace, name)| {
                     releases
                         .iter()
-                        .position(|r| r.name == name && r.namespace == namespace)
+                        .position(|r| &r.name == name && &r.namespace == namespace)
                 });
+                self.missing = pending
+                    .filter(|_| wanted.is_none())
+                    .map(|(namespace, name)| missing_note(&namespace, &name));
                 self.selected = wanted.or_else(|| {
                     keep_selection(
                         &releases,
@@ -611,7 +617,8 @@ impl HelmView {
         }
     }
 
-    /// Selects the release named, now if the list holds it, else once the list is read.
+    /// Selects the release named, now if the list holds it, else once the list is read; a list
+    /// read without it says so.
     pub(in crate::ui) fn select_when_ready(
         &mut self,
         namespace: &str,
@@ -619,6 +626,7 @@ impl HelmView {
         cx: &mut Context<Self>,
     ) {
         // The previous list stays ready while a refresh is in flight.
+        self.missing = None;
         if self.try_select_named(namespace, name, cx) {
             self.wanted = None;
         } else {
@@ -1026,6 +1034,21 @@ impl Render for HelmView {
                             .on_click(registry::on_click(RefreshHelmReleases)),
                     ),
             )
+            .when_some(self.missing.clone(), |el, note| {
+                el.child(
+                    div()
+                        .id("helm-missing-release")
+                        .px_3()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .aria_label(note.clone())
+                        .child(note)
+                        .test_support(),
+                )
+            })
             .when_some(self.limited.clone(), |el, note| {
                 el.child(
                     div()
@@ -1044,6 +1067,11 @@ impl Render for HelmView {
             .child(body)
             .test_support()
     }
+}
+
+/// What the view says when the release asked for is not in the list read.
+fn missing_note(namespace: &str, name: &str) -> String {
+    format!("Helm release {namespace}/{name} is not in this list. It may have been uninstalled.")
 }
 
 #[cfg(test)]
@@ -1711,13 +1739,28 @@ mod tests {
         view.update(cx, |view, cx| view.select_when_ready("demo", "web", cx));
         assert_eq!(selected(cx), Some(("demo".into(), "web".into())));
 
-        // A release the list lacks leaves the selection alone.
+        // A release the list lacks leaves the selection alone, and the view says it is missing.
         view.update(cx, |view, cx| {
             view.select_when_ready("demo", "gone", cx);
             view.list_loaded(Ok(list()), cx);
             assert!(view.wanted.is_none());
         });
         assert_eq!(selected(cx), Some(("demo".into(), "web".into())));
+        t.wait_for_element(cx, "helm-missing-release").await;
+        assert_eq!(
+            t.label(cx, "helm-missing-release").as_deref(),
+            Some("Helm release demo/gone is not in this list. It may have been uninstalled.")
+        );
+        // Asking for one it holds, or reading again, clears the note.
+        view.update(cx, |view, cx| view.select_when_ready("demo", "api", cx));
+        assert!(view.read_with(cx, |view, _| view.missing.is_none()));
+        view.update(cx, |view, cx| {
+            view.select_when_ready("demo", "gone", cx);
+            view.list_loaded(Ok(list()), cx);
+            assert!(view.missing.is_some());
+            view.list_loaded(Ok(list()), cx);
+            assert!(view.missing.is_none());
+        });
     }
 
     #[gpui_kit::test]

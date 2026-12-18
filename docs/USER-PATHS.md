@@ -698,7 +698,8 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
   read only from the `meta.helm.sh/release-name` and `meta.helm.sh/release-namespace` annotations; the
   `app.kubernetes.io/managed-by: Helm` label alone names nothing, as charts set it also when Argo CD renders them.
   An Argo CD or Flux marker wins for the label. Clicking the line, for plain Helm or a Flux HelmRelease, opens the
-  cluster's Helm releases with that release selected once the list is read. Secrets show it too: those annotations
+  cluster's Helm releases with that release selected once the list is read; a list read without it says the release
+  is not in it. Secrets show it too: those annotations
   are never masked. A name that is not a plain name is ignored.
 - A change to such an object is not warned about as likely reverted: Helm puts no change back, only its next upgrade
   may overwrite it. Argo CD, Flux and External Secrets warnings are unchanged. Pods and ReplicaSets carry no such
