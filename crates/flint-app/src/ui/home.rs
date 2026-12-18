@@ -108,7 +108,9 @@ pub(super) fn blocked_text(
         )),
         Coverage::NeedsSignIn {
             confirming: false, ..
-        } => Some(format!("Sign-in expired. {}", sign_in_step(button))),
+        // Its background sign-in failed, was cancelled, or its credential expired: the state
+        // does not say which, so the note does not either.
+        } => Some(format!("Sign-in needed. {}", sign_in_step(button))),
         _ if button => Some(
             "Sign-in needed. Sign in once to resume watching, or open it to allow background \
              sign-in."
@@ -566,6 +568,27 @@ impl FleetCoverage {
     }
 }
 
+/// The watched clusters in the order Home draws them: the Needs attention rows first, then the
+/// cards, each group in `watched`'s order, with each row's reason ([`WatchedCard::needs_attention`]).
+pub(super) fn drawn_order<'a, 'b>(
+    watched: &'a [WatchedCard<'b>],
+) -> Vec<(&'a WatchedCard<'b>, Option<String>)> {
+    let (mut drawn, healthy): (Vec<_>, Vec<_>) = watched
+        .iter()
+        .map(|watched| (watched, watched.needs_attention()))
+        .partition(|(_, reason)| reason.is_some());
+    drawn.extend(healthy);
+    drawn
+}
+
+/// The first of `drawn` (in drawn order) that a summary link to `filter` jumps to.
+fn first_drawn<T>(drawn: &[(Standing, T)], filter: Option<Standing>) -> Option<&T> {
+    drawn
+        .iter()
+        .find(|(state, _)| filter.is_none_or(|wanted| wanted == *state))
+        .map(|(_, item)| item)
+}
+
 impl WatchedCard<'_> {
     fn standing(&self) -> Standing {
         standing(
@@ -907,6 +930,9 @@ fn watched_actions(watched: &WatchedCard<'_>, on_sign_in: &OnSignIn) -> Div {
 /// A watched cluster that needs attention, as one compact row (#1296): its name, `reason`, its
 /// state, Open and Sign in once (or Cancel). The row itself takes no click: only its buttons act,
 /// so nothing but Sign in once starts a sign-in.
+/// The least width of an attention row's reason, beside a long name and state.
+const NOTE_MIN_WIDTH: f32 = 80.;
+
 fn render_attention(
     watched: &WatchedCard<'_>,
     reason: String,
@@ -924,13 +950,13 @@ fn render_attention(
     // for them and the buttons, the buttons wrap below rather than past the edge.
     let info = h_flex()
         .flex_1()
-        .min_w(px(160.))
+        .min_w(px(180.))
         .gap_2()
         .child(
             h_flex()
                 .flex_shrink(1.)
                 .max_w(px(200.))
-                .min_w_0()
+                .min_w(px(60.))
                 .gap_1()
                 .text_sm()
                 .child(div().min_w_0().truncate().child(shown.clone()))
@@ -941,7 +967,8 @@ fn render_attention(
                 .id(SharedString::from(format!("home-note-{cluster}")))
                 .aria_label(reason.clone())
                 .flex_1()
-                .min_w_0()
+                // Always some of the reason to read and to hover for the whole of it.
+                .min_w(px(NOTE_MIN_WIDTH))
                 .truncate()
                 .text_color(theme.warning)
                 .child(reason)
@@ -1339,11 +1366,7 @@ impl SummaryLinks {
         match target {
             Target::Problems(ProblemSeverity::Critical) => Some(self.critical.clone()),
             Target::Problems(ProblemSeverity::Warning) => Some(self.warning.clone()),
-            Target::Cards(filter) => self
-                .cards
-                .iter()
-                .find(|(state, _)| filter.is_none_or(|wanted| wanted == *state))
-                .map(|(_, anchor)| anchor.clone()),
+            Target::Cards(filter) => first_drawn(&self.cards, filter).cloned(),
         }
     }
 
@@ -1470,14 +1493,15 @@ pub(super) fn render(
 ) -> AnyElement {
     let theme = cx.theme();
     let mut reveals = Reveals::new(blocks, scroll);
+    // Summary links jump to the first cluster in the order drawn, rows before cards.
+    let drawn = drawn_order(&view.watched);
     let links = SummaryLinks {
         critical: ScrollAnchor::for_handle(scroll.clone()),
         warning: warning_anchor,
         expand_warnings: view.problems.warnings_hidden(),
-        cards: view
-            .watched
+        cards: drawn
             .iter()
-            .map(|card| (card.standing(), ScrollAnchor::for_handle(scroll.clone())))
+            .map(|(card, _)| (card.standing(), ScrollAnchor::for_handle(scroll.clone())))
             .collect(),
     };
     let mut content = v_flex()
@@ -1559,11 +1583,10 @@ pub(super) fn render(
         );
     } else {
         // Those that need attention are compact rows above the cards, in the cards' order.
-        let (attention, healthy): (Vec<_>, Vec<_>) = view
-            .watched
-            .iter()
+        let (attention, healthy): (Vec<_>, Vec<_>) = drawn
+            .into_iter()
             .zip(links.cards)
-            .map(|(watched, (_, anchor))| (watched, anchor, watched.needs_attention()))
+            .map(|((watched, reason), (_, anchor))| (watched, anchor, reason))
             .partition(|(_, _, reason)| reason.is_some());
         let order = reveals.block(
             "order",
@@ -1941,7 +1964,7 @@ mod tests {
         }
         assert_eq!(
             blocked_text(&sign_in(false, false), None, None).as_deref(),
-            Some("Sign-in expired. Open it to sign in.")
+            Some("Sign-in needed. Open it to sign in.")
         );
     }
 
@@ -2088,7 +2111,7 @@ mod tests {
         assert!(button.is_ok());
         for (may_need_browser, explanation) in [
             (true, super::keep_watching::OUT_OF_TIME),
-            (false, "Sign-in expired."),
+            (false, "Sign-in needed."),
         ] {
             plugin.may_need_browser = may_need_browser;
             assert_eq!(
@@ -2263,7 +2286,7 @@ mod tests {
         use std::cell::Cell;
         use std::rc::Rc;
 
-        struct TestHome(Vec<HomeCard>, Rc<Cell<usize>>);
+        struct TestHome(Vec<HomeCard>, Rc<Cell<usize>>, Option<String>);
 
         fn target() -> CardSignIn {
             CardSignIn {
@@ -2278,6 +2301,9 @@ mod tests {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let mut watched = views(&self.0);
                 watched[1].sign_in = Some(Ok(target()));
+                if let Some(shown) = &self.2 {
+                    watched[1].shown = shown.clone();
+                }
                 let actions: CardActions = Rc::new(|_, _| None);
                 let runs = Rc::clone(&self.1);
                 let sign_in: OnSignIn = Rc::new(move |clicked, _| {
@@ -2313,7 +2339,7 @@ mod tests {
         }
 
         let expired = blocked_text(&sign_in(false, false), None, Some(&Ok(target()))).unwrap();
-        assert_eq!(expired, "Sign-in expired. Sign in once to resume watching.");
+        assert_eq!(expired, "Sign-in needed. Sign in once to resume watching.");
         let paused = blocked_text(&Coverage::Paused { connected: false }, None, None).unwrap();
         let cards = cards(&[
             spec("west", KeepWatching::Watching, CardState::Live, None),
@@ -2331,12 +2357,12 @@ mod tests {
             ),
         ]);
         let runs = Rc::new(Cell::new(0));
-        let (window, _home) = cx.update(|cx| {
+        let (window, home) = cx.update(|cx| {
             gpui_kit::init(cx);
             registry::init(cx);
             let runs = Rc::clone(&runs);
             gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-                cx.new(|_| TestHome(cards, runs))
+                cx.new(|_| TestHome(cards, runs, None))
             })
             .unwrap()
         });
@@ -2376,6 +2402,30 @@ mod tests {
             })
             .unwrap();
         let (note, button) = note;
+        // Beside a long name, as an EKS ARN is, in a medium pane, the reason keeps some width.
+        let long = "arn:aws:eks:eu-north-1:123456789012:cluster/production-platform-primary";
+        home.update(cx, |home, cx| {
+            home.2 = Some(long.to_owned());
+            cx.notify();
+        });
+        VisualTestContext::from_window(window, cx).simulate_resize(size(px(500.), px(900.)));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let note = window
+                .try_find("home-note-east")
+                .expect("the reason")
+                .bounds();
+            assert!(note.size.width >= px(80.), "{note:?}");
+            let row = window
+                .try_find("home-attention-east")
+                .expect("the row")
+                .bounds();
+            assert!(
+                note.right() <= row.right() + px(0.5),
+                "{note:?} past {row:?}"
+            );
+        })
+        .unwrap();
         // In a narrow pane the buttons wrap inside the row, never past its edge.
         VisualTestContext::from_window(window, cx).simulate_resize(size(px(300.), px(900.)));
         cx.update_window(window, |_, window, cx| {
@@ -3110,6 +3160,72 @@ mod tests {
     // A watched cluster whose background connection failed says why and when it tries again; one
     // queued behind others says it waits its turn. Both count as unavailable, not starting, and
     // draw a warning dot.
+    // #1296: summary links jump to the first cluster as drawn, Needs attention rows before the
+    // cards, not in sidebar order.
+    #[test]
+    fn summary_links_follow_the_drawn_order() {
+        use super::{Standing, drawn_order, first_drawn};
+        let jump = |watched: &[WatchedCard<'_>], filter| {
+            let drawn: Vec<_> = drawn_order(watched)
+                .into_iter()
+                .map(|(card, _)| (card.standing(), card.cluster.clone()))
+                .collect();
+            first_drawn(&drawn, filter).cloned()
+        };
+        let row = |cluster: &str, coverage, unreachable: Option<&str>| WatchedCard {
+            cluster: cluster.to_owned(),
+            shown: cluster.to_owned(),
+            coverage,
+            keep: None,
+            session: None,
+            session_tip: None,
+            card: None,
+            sign_in: None,
+            waiting_for: None,
+            cancel: false,
+            unreachable: unreachable.map(str::to_owned),
+        };
+        // A healthy card first in the sidebar, a sign-in row after it: "2 watched" lands on the
+        // row, which is drawn first.
+        let healthy = cards(&[spec("prod", KeepWatching::Watching, CardState::Live, None)]);
+        let mut watched = views(&healthy);
+        watched.push(row(
+            "staging",
+            sign_in(false, false),
+            Some("Sign-in needed. Open it to sign in."),
+        ));
+        assert!(watched[0].needs_attention().is_none());
+        assert_eq!(jump(&watched, None).as_deref(), Some("staging"));
+        assert_eq!(
+            jump(&watched, Some(Standing::SignIn)).as_deref(),
+            Some("staging")
+        );
+        // A card waiting its turn first, an unreachable row after it: "unavailable" lands on the
+        // row.
+        let watched = [
+            row(
+                "alpha",
+                Coverage::WaitingTurn,
+                Some("Waiting for its turn to connect."),
+            ),
+            row(
+                "beta",
+                Coverage::Unreachable {
+                    reason: flint_core::SafeErrorText::reduced("connection refused."),
+                    retry_at: None,
+                },
+                Some("Can't reach the cluster: connection refused. Trying again now."),
+            ),
+        ];
+        assert!(watched[0].needs_attention().is_none());
+        assert!(watched[1].needs_attention().is_some());
+        assert_eq!(watched[0].standing(), Standing::Unavailable);
+        assert_eq!(
+            jump(&watched, Some(Standing::Unavailable)).as_deref(),
+            Some("beta")
+        );
+    }
+
     #[test]
     fn a_watched_cluster_with_no_feed_says_why_and_counts_as_unavailable() {
         let now = std::time::Instant::now();
