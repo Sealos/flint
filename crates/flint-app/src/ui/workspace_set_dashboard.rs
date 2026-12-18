@@ -407,7 +407,17 @@ impl Workspace {
                 run.last_dashboard = Some(built.clone());
             }
             let core = self.core(cx).clone();
+            // Bound per member, so the core refuses a Helm read of a changed context.
+            let bound = built
+                .cards
+                .iter()
+                .filter_map(|card| {
+                    let member = self.sets.member(&card.cluster)?;
+                    Some((card.cluster.clone(), core.bound_to(member.clone())))
+                })
+                .collect();
             view.update(cx, |view, cx| {
+                view.helm.bound = bound;
                 // Start only after validating the feeds, never from last_dashboard.
                 view.set_model(built, cx);
                 if view.helm.core.is_none() {

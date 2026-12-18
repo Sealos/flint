@@ -24,6 +24,9 @@ type Key = (String, String); // name, namespace
 #[derive(Default)]
 pub(in crate::ui) struct Matrix {
     pub(in crate::ui) core: Option<CoreHandle>,
+    /// Per member, a core bound to the definition the set admitted: a Helm read for a member
+    /// that has changed is refused. A member without one is never read.
+    pub(in crate::ui) bound: BTreeMap<String, CoreHandle>,
     members: Vec<(String, Option<FeedId>)>,
     lists: BTreeMap<String, List>,
     keys: Vec<Key>,
@@ -41,6 +44,16 @@ struct List {
 struct Release {
     status: String,
     versions: Option<Result<(String, String), ()>>,
+}
+
+/// The members to read: showing a feed and bound to the definition the set admitted. A member
+/// without a bound core is never read, so a changed context cannot reach the matrix.
+fn readable<V>(members: &[(String, Option<FeedId>)], bound: &BTreeMap<String, V>) -> Vec<String> {
+    members
+        .iter()
+        .filter(|(cluster, feed)| feed.is_some() && bound.contains_key(cluster))
+        .map(|(cluster, _)| cluster.clone())
+        .collect()
 }
 
 async fn list(core: CoreHandle, cluster: &str) -> Option<List> {
@@ -77,6 +90,7 @@ impl SetDashboardView {
         let Some(core) = self.helm.core.clone() else {
             return;
         };
+        let bound = self.helm.bound.clone();
         // Card severity can change the order on every update. Keep columns stable.
         let mut members: Vec<_> = self
             .model
@@ -93,26 +107,22 @@ impl SetDashboardView {
         if members == self.helm.members {
             return;
         }
-        let clusters: Vec<_> = members
-            .iter()
-            .filter(|(_, feed)| feed.is_some())
-            .map(|(cluster, _)| cluster.clone())
-            .collect();
+        let clusters = readable(&members, &bound);
         self.helm = Matrix {
-            core: Some(core.clone()),
+            core: Some(core),
+            bound: bound.clone(),
             loading: true,
             members,
             ..Default::default()
         };
         self.helm.task = Some(cx.spawn(async move |this, cx| {
-            let lists = stream::iter(clusters)
-                .map(|cluster| {
-                    let core = core.clone();
-                    async move { (cluster.clone(), list(core, &cluster).await) }
-                })
-                .buffer_unordered(PARALLEL)
-                .collect::<Vec<_>>()
-                .await;
+            let lists = stream::iter(clusters.into_iter().filter_map(|cluster| {
+                let core = bound.get(&cluster)?.clone();
+                Some(async move { (cluster.clone(), list(core, &cluster).await) })
+            }))
+            .buffer_unordered(PARALLEL)
+            .collect::<Vec<_>>()
+            .await;
             let _ = this.update(cx, |view, cx| {
                 let matrix = &mut view.helm;
                 for (cluster, list) in lists {
@@ -149,9 +159,10 @@ impl SetDashboardView {
 
     fn helm_page(&mut self, start: usize, cx: &mut Context<Self>) {
         let matrix = &mut self.helm;
-        let Some(core) = matrix.core.clone() else {
+        if matrix.core.is_none() {
             return;
-        };
+        }
+        let bound = matrix.bound.clone();
         if matrix.loading || start > 0 && start >= matrix.keys.len() {
             return;
         }
@@ -165,21 +176,20 @@ impl SetDashboardView {
             }
         }
         matrix.task = Some(cx.spawn(async move |this, cx| {
-            let mut pending = stream::iter(reads)
-                .map(|(cluster, pin, key)| {
-                    let core = core.clone();
-                    async move {
-                        let result = match ReleaseRef::new(&key.0, &key.1) {
-                            Ok(release) => {
-                                core.helm_read(&cluster, &pin, HelmQuery::Details(release))
-                                    .await
-                            }
-                            Err(err) => Err(err),
-                        };
-                        (cluster, key, result)
-                    }
+            let mut pending = stream::iter(reads.into_iter().filter_map(|(cluster, pin, key)| {
+                let core = bound.get(&cluster)?.clone();
+                Some(async move {
+                    let result = match ReleaseRef::new(&key.0, &key.1) {
+                        Ok(release) => {
+                            core.helm_read(&cluster, &pin, HelmQuery::Details(release))
+                                .await
+                        }
+                        Err(err) => Err(err),
+                    };
+                    (cluster, key, result)
                 })
-                .buffer_unordered(PARALLEL);
+            }))
+            .buffer_unordered(PARALLEL);
             while let Some((cluster, key, result)) = pending.next().await {
                 let _ = this.update(cx, |view, cx| {
                     let Some(release) = view
@@ -443,7 +453,22 @@ impl SetDashboardView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cell, Release, Row};
+    use std::collections::BTreeMap;
+
+    use super::super::super::feed::FeedId;
+    use super::{Cell, Release, Row, readable};
+
+    #[test]
+    fn a_member_without_a_bound_core_is_never_read() {
+        let feed = |n: &str| Some(FeedId::for_test(n));
+        let members = vec![
+            ("a".to_owned(), feed("1")),
+            ("b".to_owned(), feed("2")),
+            ("c".to_owned(), None),
+        ];
+        let bound = BTreeMap::from([("a".to_owned(), ()), ("c".to_owned(), ())]);
+        assert_eq!(readable(&members, &bound), vec!["a".to_owned()]);
+    }
 
     fn deployed(cluster: &str, chart: &str) -> Cell {
         let release = Release {
