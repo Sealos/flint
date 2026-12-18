@@ -1,6 +1,6 @@
 //! "Press ⌘Q again to quit": the quit shortcut's first press says so in the window it was pressed
 //! in, and a second one within [`SHOWN_FOR`] quits. What quitting does and asks is in
-//! [`super::closing`]; this is the key press and the message.
+//! [`super::closing`]; when it only stops kept watches, the message says so. This is the key press and the message.
 //!
 //! Only the shortcut gets this. On macOS the key reaches the window before the menu bar, so GPUI
 //! dispatches it as a keystroke, and a click on the menu's Quit as a bare action. A keystroke
@@ -55,7 +55,9 @@ enum Press {
 /// The message on screen.
 struct Shown {
     window: AnyWindowHandle,
-    keys: SharedString,
+    text: SharedString,
+    /// How many kept watches it says quitting stops.
+    watching: usize,
     /// Takes the message away. Dropped, and so stopped, with it.
     _timeout: Task<()>,
 }
@@ -139,25 +141,35 @@ fn bound_keys(keystroke: &Keystroke, cx: &App) -> Option<SharedString> {
     Some(keystroke_hint(key.modifiers(), key.key(), cx.platform_info().os).into())
 }
 
+/// What the message says for `keys` while `watching` clusters are kept watching.
+fn text(keys: &str, watching: usize) -> String {
+    match watching {
+        0 => format!("Press {keys} again to quit"),
+        1 => format!("Press {keys} again to quit and stop watching 1 cluster"),
+        n => format!("Press {keys} again to quit and stop watching {n} clusters"),
+    }
+}
+
 /// Shows the message in `window` for [`SHOWN_FOR`], instead of any other.
-pub(super) fn show(window: AnyWindowHandle, keys: SharedString, cx: &mut App) {
+pub(super) fn show(window: AnyWindowHandle, keys: SharedString, watching: usize, cx: &mut App) {
     let timeout = cx.spawn(async move |cx| {
         cx.background_executor().timer(SHOWN_FOR).await;
         cx.update(|cx| cx.global_mut::<QuitKey>().shown = None);
     });
     cx.global_mut::<QuitKey>().shown = Some(Shown {
         window,
-        keys,
+        text: text(&keys, watching).into(),
+        watching,
         _timeout: timeout,
     });
 }
 
-/// Takes the message away if `window` shows it. Whether it did.
-pub(super) fn take_shown(window: AnyWindowHandle, cx: &mut App) -> bool {
+/// Takes the message away if `window` shows it, and returns how many kept watches it said stop.
+pub(super) fn take_shown(window: AnyWindowHandle, cx: &mut App) -> Option<usize> {
     cx.global_mut::<QuitKey>()
         .shown
         .take_if(|shown| shown.window == window)
-        .is_some()
+        .map(|shown| shown.watching)
 }
 
 /// Draws the view of `cx` again whenever the message comes or goes.
@@ -171,7 +183,7 @@ pub(super) fn message(window: &Window, cx: &App) -> Option<impl IntoElement + us
     if shown.window != window.window_handle() {
         return None;
     }
-    let text = SharedString::from(format!("Press {} again to quit", shown.keys));
+    let text = shown.text.clone();
     let theme = cx.theme();
     Some(
         deferred(

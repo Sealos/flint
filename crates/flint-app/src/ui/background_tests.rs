@@ -217,14 +217,14 @@ async fn closing_the_last_window_with_nothing_watched_quits(cx: &mut TestAppCont
     assert!(sender.0.lock().unwrap().is_empty());
 }
 
-// Cmd-Q with a window open and a cluster kept watching asks first, saying watching stops;
-// confirming quits.
+// Quit from a menu, the palette or the tray, with a window open and a cluster kept watching, asks
+// first, saying watching stops; confirming quits.
 #[gpui_kit::test]
 async fn quitting_while_watching_asks_first(cx: &mut TestAppContext) {
     use gpui_kit::test::TestAppContextExt as _;
     let dir = tempfile::tempdir().unwrap();
     let (t, _) = installed(cx, dir.path(), &[("kind-alpha", KeepWatching::Watching)]).await;
-    t.press_key_of(cx, "flint::Quit");
+    cx.update(|cx| cx.dispatch_action(&super::registry::Quit));
     cx.wait_for(t.window, super::support_tests::WAIT, |window, cx| {
         super::confirm::any_open(window, cx)
     })
@@ -249,6 +249,118 @@ async fn quitting_while_watching_asks_first(cx: &mut TestAppContext) {
         .unwrap();
     cx.run_until_parked();
     assert_eq!(quits(cx), 1);
+}
+
+/// The quit shortcut's message, if it shows.
+fn quit_message(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<String> {
+    t.find(cx, "quit-again")
+        .map(|message| message.label().expect("the message has a name").to_owned())
+}
+
+/// The text of the quit question, once it is open.
+async fn quit_question(cx: &mut TestAppContext, t: &TestWorkspace) -> String {
+    use gpui_kit::test::TestAppContextExt as _;
+    cx.wait_for(t.window, super::support_tests::WAIT, |window, cx| {
+        super::confirm::any_open(window, cx)
+    })
+    .await;
+    let workspace = t.workspace.clone();
+    let dialog = cx
+        .update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.view_state(window, cx).dialog)
+        })
+        .unwrap()
+        .expect("a dialog is open");
+    assert_eq!(dialog.title, "Quit Flint?");
+    dialog.text
+}
+
+fn pass_a_moment(cx: &mut TestAppContext) {
+    cx.executor()
+        .advance_clock(super::quit_prompt::SHOWN_FOR / 4);
+}
+
+// covers UP-42, UP-159: with only kept watches to stop, the quit shortcut's message says how many
+// instead of asking, and the second press quits.
+#[gpui_kit::test]
+async fn the_quit_key_says_watching_stops(cx: &mut TestAppContext) {
+    use KeepWatching::Watching;
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = installed(cx, dir.path(), &[]).await;
+    let key = super::registry::key_hint("secondary-q");
+    let cases: [(&[_], &str); 2] = [
+        (&[("kind-alpha", Watching)], "1 cluster"),
+        (
+            &[("kind-alpha", Watching), ("kind-beta", Watching)],
+            "2 clusters",
+        ),
+    ];
+    for (quit, (statuses, clusters)) in cases.into_iter().enumerate() {
+        t.model.update(cx, |model, _| {
+            model.set_keep_watching_for_test(views(statuses));
+        });
+        t.press_key_of(cx, "flint::Quit");
+        assert_eq!(
+            quit_message(cx, &t),
+            Some(format!(
+                "Press {key} again to quit and stop watching {clusters}"
+            ))
+        );
+        assert!(!t.has_dialog(cx));
+        assert_eq!(quits(cx), quit);
+
+        pass_a_moment(cx);
+        t.press_key_of(cx, "flint::Quit");
+        assert_eq!(quits(cx), quit + 1);
+        assert!(!t.has_dialog(cx), "no question");
+    }
+}
+
+// covers UP-42: with a shell running too, the first press opens the question, kept watches
+// included. One that starts between the presses is asked about on the second.
+#[gpui_kit::test]
+async fn the_quit_key_asks_when_more_than_watching_ends(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = installed(cx, dir.path(), &[("kind-alpha", KeepWatching::Watching)]).await;
+    t.press_key_of(cx, "flint::Quit");
+    assert!(quit_message(cx, &t).is_some());
+    let (_, _shell) = super::support_tests::open_fake_shell(cx, &t);
+    // On Linux a focused shell keeps Ctrl-Q.
+    t.focus_workspace(cx);
+
+    for press in ["second", "first"] {
+        pass_a_moment(cx);
+        t.press_key_of(cx, "flint::Quit");
+        let text = quit_question(cx, &t).await;
+        assert!(text.contains("1 shell"), "{press}: {text}");
+        assert!(
+            text.contains("stops watching 1 cluster in the background"),
+            "{press}: {text}"
+        );
+        assert_eq!(quit_message(cx, &t), None, "{press}");
+        t.dispatch(cx, "ui::Cancel", serde_json::Value::Null)
+            .unwrap();
+        t.wait_for_no_confirmation(cx).await;
+        assert_eq!(quits(cx), 0, "{press}");
+    }
+}
+
+// covers UP-42: a cluster kept watching since the message came is not in it, so the second press
+// asks.
+#[gpui_kit::test]
+async fn the_quit_key_asks_about_watching_it_did_not_mention(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = installed(cx, dir.path(), &[]).await;
+    t.press_key_of(cx, "flint::Quit");
+    assert!(quit_message(cx, &t).is_some());
+    t.model.update(cx, |model, _| {
+        model.set_keep_watching_for_test(views(&[("kind-alpha", KeepWatching::Watching)]));
+    });
+    pass_a_moment(cx);
+    t.press_key_of(cx, "flint::Quit");
+    let text = quit_question(cx, &t).await;
+    assert!(text.contains("stops watching 1 cluster"), "{text}");
+    assert_eq!(quits(cx), 0);
 }
 
 // Closing one of two windows is not closing the last.
