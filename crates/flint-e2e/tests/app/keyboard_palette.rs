@@ -146,17 +146,19 @@ fn up_33_panes_sections_and_go_back_by_key() -> Result<()> {
     app.wait_for("/list/sync", Equals("live".into()))?;
     app.wait_for("/focus", Equals("list".into()))?;
 
-    // Esc and Down leave the text filter for the rows, and keep what it holds.
-    for key in ["escape", "down"] {
-        press(&app, "secondary-f", "/focus", "list_filter")?;
-        if app.state()?["list"]["filter"] == "" {
-            app.type_text("crash")?;
-            app.wait_for("/list/filter", Equals("crash".into()))?;
-        }
-        press(&app, key, "/focus", "list")?;
-        assert_eq!(app.state()?["list"]["filter"], "crash", "after {key}");
-    }
+    // Down leaves the text filter for the rows and keeps what it holds.
     press(&app, "secondary-f", "/focus", "list_filter")?;
+    app.type_text("crash")?;
+    app.wait_for("/list/filter", Equals("crash".into()))?;
+    press(&app, "down", "/focus", "list")?;
+    assert_eq!(app.state()?["list"]["filter"], "crash", "after down");
+    // Esc in the filter clears its text first and keeps focus there.
+    press(&app, "secondary-f", "/focus", "list_filter")?;
+    press(&app, "escape", "/list/filter", "")?;
+    assert_eq!(app.state()?["focus"], "list_filter", "after one escape");
+    // Type it again to check that Backspace also clears the filter.
+    app.type_text("crash")?;
+    app.wait_for("/list/filter", Equals("crash".into()))?;
     for _ in 0.."crash".len() {
         app.press_key("backspace")?;
     }
@@ -168,6 +170,7 @@ fn up_33_panes_sections_and_go_back_by_key() -> Result<()> {
         "/list/rows",
         Any(json!({"name": first.as_str(), "selected": true})),
     )?;
+    // Esc on the empty filter returns to the rows.
     press(&app, "escape", "/focus", "list")?;
     app.wait_for("/detail/name", Equals(first.as_str().into()))?;
 
