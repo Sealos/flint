@@ -44,7 +44,7 @@ launch**.
 - **What it does.** A watched cluster runs one telemetry feed while it is not selected, so its overview data and
   alerts stay current. Watched clusters start at launch; all others still load when opened. In either watch mode,
   a cluster that is selected or an open set member finds problems on its own connection (#715); keep watching adds
-  the feed while it is neither. Alerts go through the existing alert center.
+  the feed while it is neither, and a feed already up goes on while it is either. Alerts go through the existing alert center.
 - **Limit.** At most 32 clusters, the capacity of `TrendStore`. The 33rd is refused with a message.
 - **Read only.** The feed has its own connection with a read client and no write client. The slot's connection,
   write credential and write gate are unchanged, so a background cluster gains no write path.
@@ -52,7 +52,9 @@ launch**.
   starts no feed of its own, so nothing is listed again. Leaving the cluster keeps the same feed running. Only a
   feed that is up, on the slot and whole definition it was started for, is handed over; a changed definition or
   ended consent drops it, and the slot's own connection starts a feed. Writes still go through the slot and its
-  gate. A feed still connecting is dropped on selection, as before.
+  gate. A feed still connecting is dropped on selection, as before. Opening a cluster set with a watched cluster
+  hands its running feed over the same way, so the cluster never goes back to connecting while the member's own
+  connection is made, nor when the set closes.
 - **Warm lists.** While a watched cluster is selected and its feed's connection is up, its resource watches read
   through that connection's read client too. Leaving the cluster keeps up to 8 kinds running: those its views
   showed last, then Pods, Deployments, Services and Nodes, never Events, Leases or EndpointSlices. Selecting it
@@ -62,7 +64,8 @@ launch**.
   lists again on the slot's own connection, and a background one stops its watches.
 - **A handed-over feed that fails.** If the feed's credential fails while its cluster is selected, the feed ends
   without stopping keep watching: the slot's working connection starts a feed in its place, so alerts go on, and
-  leaving the cluster starts a background feed again. A failure in the background still waits for a sign-in.
+  leaving the cluster starts a background feed again. The same holds for a set member whose own connection is up. A
+  failure in the background still waits for a sign-in.
 - **Members of a cluster set** ([ADR-0014](./0014-cluster-sets-and-combined-views.md)). The consent below also lets a
   set member that is not selected connect its own slot under the same rules: no prompt, a null stdin, bound to the
   whole definition, and no auth providers. That connection stays when the member is selected and when

@@ -85,7 +85,7 @@ impl ClusterManager {
     /// Whether `id` should have a feed now: it is selected or in the running set, its connection
     /// is up and not paused, and that connection's credential can go on being used in its role.
     /// A credential that runs a program is used only in the foreground, unless background sign-in
-    /// was consented to. A selected cluster whose kept feed was handed over needs none.
+    /// was consented to. A selected cluster or member whose kept feed was handed over needs none.
     ///
     /// The watch mode does not matter: problem detection runs in On view too (#715), on the
     /// connection the cluster already has. It never connects, so a cluster neither selected nor
@@ -111,7 +111,8 @@ impl ClusterManager {
             })
     }
 
-    fn can_read_slot(&self, id: &str) -> bool {
+    /// Whether `id`'s slot connection is up and may be read in the role it has now.
+    pub(super) fn can_read_slot(&self, id: &str) -> bool {
         let Some(slot) = self.cluster(id) else {
             return false;
         };
