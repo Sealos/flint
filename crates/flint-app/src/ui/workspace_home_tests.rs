@@ -469,9 +469,10 @@ async fn a_home_card_selects_its_cluster_from_the_keyboard(cx: &mut TestAppConte
     );
     dispatch(cx, &t, "workspace::OpenHome", json!(null));
     render(cx, &t);
-    // The first stop is the order button over the cards.
-    t.press(cx, "down");
-    t.press(cx, "down");
+    // The first stops are the order, layout, severity and coverage buttons over the cards.
+    for _ in 0..5 {
+        t.press(cx, "down");
+    }
     t.press(cx, "enter");
     let workspace = t.workspace.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| {
@@ -606,10 +607,11 @@ async fn a_cards_sign_in_is_reachable_from_the_keyboard(cx: &mut TestAppContext)
     render(cx, &t);
     assert!(offers_sign_in(cx, &t, "kind-beta"));
 
-    // The first stop is the order button over the cards, then the card's Open header.
-    t.press(cx, "down");
-    t.press(cx, "down");
-    t.press(cx, "down");
+    // The first stops are the order, layout, severity and coverage buttons over the cards, then
+    // the card's Open header.
+    for _ in 0..6 {
+        t.press(cx, "down");
+    }
     t.press(cx, "enter");
 
     let workspace = t.workspace.clone();
