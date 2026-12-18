@@ -669,7 +669,7 @@ pub(crate) enum Request {
 
 /// The client for one request of a reviewed write, its context's pin, and its connection's
 /// credential, all read in one step.
-pub(crate) type BoundWriteClient = (GatedClient, ContextPin, WriteCredential);
+pub(crate) type BoundWriteClient = (GatedClient, ContextPin, WriteCredential, Option<String>);
 
 /// Connection state of one cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1078,6 +1078,7 @@ pub struct CoreHandle {
     disconnects: crate::manager::DisconnectCount,
     forwards: crate::manager::ForwardSignals,
     access: Arc<crate::access::AccessCache>,
+    action_log: crate::action_log::ActionLog,
     /// Set by [`Self::bound_to`]: one-off reads go only to this member.
     bound: Option<Arc<AdmittedMember>>,
     runtime: tokio::runtime::Handle,
@@ -1139,12 +1140,32 @@ impl CoreHandle {
             disconnects,
             forwards,
             access: Arc::default(),
+            action_log: crate::action_log::ActionLog::new(&config_dir),
             bound: None,
             runtime: runtime.handle().clone(),
             config_dir,
             _runtime: Arc::new(RuntimeGuard(Some(runtime), recordings)),
         };
         Ok((handle, manager.run(cmd_rx, req_rx)))
+    }
+
+    /// Where a write, a fleet run and a followed rollout log what they did.
+    pub(crate) fn action_log(&self) -> &crate::action_log::ActionLog {
+        &self.action_log
+    }
+
+    /// What Flint changed from this computer ([`crate::action_log`]), everything that ended
+    /// before this call included. Asks no cluster anything. Works on any executor.
+    pub fn read_action_log(
+        &self,
+    ) -> impl Future<Output = Result<crate::action_log::ActionLogRead, String>> + Send + 'static
+    {
+        self.action_log.read()
+    }
+
+    /// Moves each time this Flint adds to the action log.
+    pub fn action_log_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.action_log.changes()
     }
 
     pub fn problem_suppressions(&self) -> Vec<crate::suppressions::Suppression> {

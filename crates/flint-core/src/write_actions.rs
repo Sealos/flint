@@ -35,6 +35,7 @@ use kube::{Client, Resource, ResourceExt as _};
 use serde_json::{Value, json};
 
 use crate::action_kinds::{self, ScalePaths};
+use crate::action_log;
 use crate::api_path::{self, PathError};
 use crate::autoscaler_hold::{self, HoldChange, HoldState};
 use crate::cluster::ClusterError;
@@ -711,6 +712,7 @@ pub(crate) async fn run(
         uid: Some(object.uid.clone()),
         stored,
         drain,
+        entry: None,
     };
     let checked = recheck(gate, kind, target, change, reviewed).await?;
     let mode = PatchMode {
@@ -1025,6 +1027,7 @@ async fn send_patch(
         let bytes = response.into_body().collect_bytes().await?;
         Ok::<_, kube::Error>((status, bytes))
     };
+    action_log::note_sending();
     let Ok(answer) = tokio::time::timeout(REQUEST_TIMEOUT, answer).await else {
         return Err(ActionError::Failed(timed_out()));
     };
@@ -1096,6 +1099,9 @@ pub(crate) enum ActionError {
 impl ActionError {
     fn of(error: kube::Error) -> Self {
         let code = api_code(&error);
+        if let Some(code) = code {
+            action_log::note_answer(code);
+        }
         let replaced = names_another_uid(&error);
         let message = error_text(error);
         match code {
@@ -1174,9 +1180,9 @@ async fn send_delete(
         dry_run: mode.dry_run,
         ..Default::default()
     };
-    timed(object.api(client)?.delete(&object.name, &params))
-        .await
-        .map(drop)
+    let api = object.api(client)?;
+    action_log::note_sending();
+    timed(api.delete(&object.name, &params)).await.map(drop)
 }
 
 /// Changes a workload's replicas from `from`, the count reviewed, to `to`. A JSON Patch tests the
@@ -1423,6 +1429,7 @@ async fn send_trigger(
     };
     let client = gate.client().await?;
     let api: Api<DynamicObject> = Api::namespaced_with(client, namespace, &jobs);
+    action_log::note_sending();
     // A create's only conflict is a Job of that name there already.
     let created = match timed(api.create(&params, &body)).await {
         Err(ActionError::Conflict(_)) => {
@@ -1464,6 +1471,7 @@ fn trigger_outcome(job: &JobManifest, answer: &Value) -> WriteOutcome {
             answer,
         ),
         drain: None,
+        entry: None,
     }
 }
 

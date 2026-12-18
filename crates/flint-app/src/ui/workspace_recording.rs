@@ -275,7 +275,7 @@ impl Workspace {
     /// Whether the detail pane is what the person sees: no other screen covers it and the dock
     /// is not maximized over it.
     fn detail_visible(&self, cx: &App) -> bool {
-        self.recordings.is_none() && !self.home_shown(cx) && !self.dock_maximized
+        !self.local_screen_open() && !self.home_shown(cx) && !self.dock_maximized
     }
 
     /// Why Record Selected Object can't record the pane's object, though it shows one: another

@@ -333,6 +333,9 @@ impl CredentialId {
 pub(crate) struct Presented {
     pub(crate) client: Client,
     pub(crate) binding: CredentialBinding,
+    /// The user name the server gave for it, when its identity was checked. Not a secret: for the
+    /// action log to name who a write was sent as.
+    pub(crate) username: Option<String>,
 }
 
 impl WriteCredential {
@@ -399,10 +402,11 @@ impl WriteCredential {
         let parts = &self.0;
         let lease = parts.grant.lease();
         let (client, material) = self.resolve(client, &lease).await?;
-        let identity = if parts.check_identity {
-            Some(authenticated_identity(&client).await?)
+        let (identity, username) = if parts.check_identity {
+            let (identity, username) = authenticated_identity(&client).await?;
+            (Some(identity), Some(username))
         } else {
-            None
+            (None, None)
         };
         still_held(&lease)?;
         Ok(Presented {
@@ -411,6 +415,7 @@ impl WriteCredential {
                 material: material.finish().ok_or(WriteError::CredentialUnreadable)?,
                 identity,
             },
+            username,
         })
     }
 
@@ -654,8 +659,8 @@ where
     }
 }
 
-/// Who the server says `client`'s credential is, as a digest.
-async fn authenticated_identity(client: &Client) -> Result<Digest, WriteError> {
+/// Who the server says `client`'s credential is, as a digest, and its user name.
+async fn authenticated_identity(client: &Client) -> Result<(Digest, String), WriteError> {
     let api: Api<SelfSubjectReview> = Api::all(client.clone());
     let review = tokio::time::timeout(
         IDENTITY_TIMEOUT,
@@ -693,7 +698,8 @@ async fn authenticated_identity(client: &Client) -> Result<Digest, WriteError> {
             digester.add(value.as_bytes());
         }
     }
-    digester.finish().ok_or(WriteError::IdentityUnverified)
+    let digest = digester.finish().ok_or(WriteError::IdentityUnverified)?;
+    Ok((digest, username))
 }
 
 /// A server that does not know the API answers 404, or 405 on a path it routes otherwise.

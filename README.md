@@ -95,7 +95,9 @@ stops it once it has been healthy for 30 minutes, with one notification when it 
 (masked values are never written back), delete, scale, rollout restart, cordon and drain, **Undo Rollout…** on a
 Deployment (back to the previous revision, with a diff), and for a CronJob **Suspend…**, **Resume Schedule…** and
 **Trigger Now…**. Every write asks first. Actions your RBAC clearly
-forbids are disabled and name the missing permission; the API server still decides every request.
+forbids are disabled and name the missing permission; the API server still decides every request. **Action Log** (in
+the sidebar) lists what Flint changed from this computer and how each change and fleet run ended, and exports it; it is
+local activity, not a team audit log.
 
 **Connect.** **Forward Port** on a pod or service, listening on `127.0.0.1` only, and **Show Port Forwards** to
 manage them. **Show Helm Releases…** reads releases, with history, masked values and manifest, read-only, straight

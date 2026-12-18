@@ -16,6 +16,9 @@
 //! - A resource action rechecks the live object before it runs, and a different uid or GitOps
 //!   manager is a conflict.
 //!
+//! - Every write logs what it did once it has ended ([`crate::action_log`]): `run_write_entry` is
+//!   the one way to `execute`. The log changes nothing a write does.
+//!
 //! To add an action: a [`WriteProposal`] variant, a [`WriteAction`] variant, and an arm in
 //! `prepare` and in `execute`. Each request goes through `RequestGate::client`. The resource
 //! actions (delete, scale, restart, cordon, drain, an autoscaler's pause, a CronJob's
@@ -29,6 +32,7 @@ use kube::api::{DynamicObject, Patch, PatchParams, PostParams};
 use serde_json::Value;
 
 use crate::ClusterId;
+use crate::action_log::{self, EntryId, FleetTurn};
 use crate::api_error::ApiError;
 use crate::autoscaler_hold::{HoldChange, HoldState};
 use crate::blast_radius::{self, BlastRadius};
@@ -271,6 +275,22 @@ pub enum ResourceChange {
     },
 }
 
+impl ResourceChange {
+    /// Whether the review has the server dry-run it before it is offered: RBAC, a webhook or a
+    /// quota refusing it shows at review, and nothing is stored.
+    pub(crate) fn dry_run_at_review(&self) -> bool {
+        matches!(
+            self,
+            ResourceChange::Autoscaler { .. }
+                | ResourceChange::Disruption { .. }
+                | ResourceChange::RefreshExternalSecret { .. }
+                | ResourceChange::Suspend { .. }
+                | ResourceChange::TriggerNow { .. }
+                | ResourceChange::UndoRollout { .. }
+        )
+    }
+}
+
 /// What [`CoreHandle::run_write`] runs.
 #[derive(Debug, Clone)]
 pub struct WriteIntent {
@@ -424,6 +444,8 @@ pub struct WriteOutcome {
     pub stored: Stored,
     /// What a drain did, also when it stopped early.
     pub drain: Option<DrainReport>,
+    /// Its entry in the action log.
+    pub entry: Option<EntryId>,
 }
 
 impl WriteOutcome {
@@ -437,6 +459,7 @@ impl WriteOutcome {
                 .generation
                 .map_or(Stored::Unknown, Stored::Generation),
             drain: None,
+            entry: None,
         }
     }
 }
@@ -583,7 +606,7 @@ impl RequestGate {
     /// A client for the next request. Call it again for every request: never keep the client.
     pub(crate) async fn client(&mut self) -> Result<Client, WriteError> {
         self.check_disconnects()?;
-        let (client, pin, credential) = self
+        let (client, pin, credential, user) = self
             .core
             .bound_write_client(
                 &self.cluster,
@@ -625,6 +648,7 @@ impl RequestGate {
         self.core.check_write_pin(&self.cluster, pin).await?;
         self.check_disconnects()?;
         self.credential = Some(presented.binding);
+        action_log::note_identity(user, presented.username);
         Ok(presented.client)
     }
 }
@@ -749,15 +773,31 @@ impl CoreHandle {
         intent: WriteIntent,
         progress: Option<async_channel::Sender<DrainProgress>>,
     ) -> impl Future<Output = Result<WriteOutcome, WriteError>> + Send + 'static {
+        self.run_write_entry(intent, progress, None)
+    }
+
+    /// [`CoreHandle::run_write_telling`], logged as a member's `turn` of a fleet run if it is
+    /// one. The entry is added once the write has ended, by a thread of the log's own
+    /// ([`crate::action_log`]): it delays, changes and fails nothing here.
+    pub(crate) fn run_write_entry(
+        &self,
+        intent: WriteIntent,
+        progress: Option<async_channel::Sender<DrainProgress>>,
+        turn: Option<FleetTurn>,
+    ) -> impl Future<Output = Result<WriteOutcome, WriteError>> + Send + 'static {
         let core = self.clone();
         let task = self.on_runtime(async move {
-            check_bound(&intent)?;
-            let mut gate = RequestGate::new(core.clone(), &intent.target);
-            gate.pin = Some(intent.action.pin().clone());
-            gate.read = intent.action.read().cloned();
-            gate.credential = Some(intent.action.credential().clone());
-            let kind = kind_of(&core, &intent.target).await?;
-            execute(&mut gate, &kind, intent, progress).await
+            let entry = core.action_log().begin(&intent, turn);
+            let write = async move {
+                check_bound(&intent)?;
+                let mut gate = RequestGate::new(core.clone(), &intent.target);
+                gate.pin = Some(intent.action.pin().clone());
+                gate.read = intent.action.read().cloned();
+                gate.credential = Some(intent.action.credential().clone());
+                let kind = kind_of(&core, &intent.target).await?;
+                execute(&mut gate, &kind, intent, progress).await
+            };
+            entry.run(write).await
         });
         async move { task.await.unwrap_or(Err(WriteRefusal::Stopped.into())) }
     }
@@ -905,6 +945,7 @@ fn timed_out() -> WriteError {
 
 fn write_error(error: kube::Error) -> WriteError {
     if let Some(status) = ApiError::from_kube(&error) {
+        action_log::note_answer(status.code);
         return match status.code {
             404 => WriteError::Gone,
             409 => WriteError::Conflict,
@@ -1110,18 +1151,7 @@ async fn prepare(
             )?;
             let reviewed =
                 write_actions::reviewed(gate, kind, &target.name, live, &change, scale).await?;
-            // The server checks a pause, a node's protection, a refresh, a CronJob's suspension or
-            // the Job its trigger creates before it is offered: RBAC, a webhook or a quota
-            // refusing it shows at review, and nothing is stored.
-            if matches!(
-                change,
-                ResourceChange::Autoscaler { .. }
-                    | ResourceChange::Disruption { .. }
-                    | ResourceChange::RefreshExternalSecret { .. }
-                    | ResourceChange::Suspend { .. }
-                    | ResourceChange::TriggerNow { .. }
-                    | ResourceChange::UndoRollout { .. }
-            ) {
+            if change.dry_run_at_review() {
                 let answer = write_actions::dry_run(gate, kind, target, &change, &reviewed).await?;
                 // An undo is held to the template the server stored in its dry run, admission
                 // and defaults applied: the write must store that one.
@@ -1429,6 +1459,7 @@ async fn replace(
         Some(&target.name),
     )
     .map_err(write_actions::ActionError::from)?;
+    action_log::note_sending();
     tokio::time::timeout(WRITE_TIMEOUT, api.replace(&target.name, &params, &object))
         .await
         .map_err(|_| timed_out())?
@@ -1457,6 +1488,7 @@ async fn patch_object(
         Some(&target.name),
     )
     .map_err(write_actions::ActionError::from)?;
+    action_log::note_sending();
     tokio::time::timeout(
         WRITE_TIMEOUT,
         api.patch(&target.name, &params, &Patch::Merge(patch)),
@@ -1493,6 +1525,7 @@ async fn create(
         Some(&target.name),
     )
     .map_err(write_actions::ActionError::from)?;
+    action_log::note_sending();
     tokio::time::timeout(WRITE_TIMEOUT, api.create(&params, &object))
         .await
         .map_err(|_| timed_out())?

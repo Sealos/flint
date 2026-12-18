@@ -24,7 +24,7 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 /// it in one step, so a failed or overlapping save never shows a partial file. A replaced file
 /// keeps its mode, a new one is private, and a link is followed. Anything but a regular file is
 /// refused.
-pub(super) fn replace_file<T>(
+pub(in crate::ui) fn replace_file<T>(
     path: &Path,
     write: impl FnOnce(&File) -> io::Result<T>,
 ) -> io::Result<T> {

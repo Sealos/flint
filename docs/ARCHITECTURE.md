@@ -1173,6 +1173,16 @@ generous rows, and the keyboard is a primary way to use the app.
   kubeconfigs share the directory. A file that is unreadable, too large or of another version reads as empty, and one
   bad record is skipped alone. A record is listed once its context shows the same server, compared exactly, and gets
   a tag of the new run.
+- `actions.jsonl`: what Flint changed on clusters (`action_log`, UP-166). Every object write goes through
+  `CoreHandle::run_write_entry`, which adds one entry once the cluster has answered or the write was refused, a fleet
+  member's with its run and its place in it; a fleet run adds the members it did not try, and a followed rollout's end
+  is a second line that a read joins to its entry. An entry has the time, context, server, kubeconfig user (and who the
+  cluster said it is, when Flint had to ask), object, action, dry run, outcome and rollout, in names, counts and
+  Flint's own words: no manifest, Secret value or server message. A thread of its own writes it, so no write waits for
+  the disk or fails with it; what could not be saved is tried again with the next entry, and the Action Log screen
+  says so. Owner-only, one JSON object a line since a line can be appended and a torn one spoils itself alone; at
+  8 MiB it becomes `actions.old.jsonl`, in place of the one before. It is this computer's record, not an audit log:
+  its user can edit it. Shells and port-forwards are not in it.
 - `flint.log`: process diagnostics from the app, in `~/Library/Logs/Flint/` on macOS and
   `$XDG_STATE_HOME/flint/` on Linux (default `~/.local/state/flint/`). The file is owner-only and keeps three
   backups, rotating by size at 4 MiB. Its events come from Flint targets. If the file is unavailable, diagnostics

@@ -7,6 +7,7 @@
 
 // module-tests: recordings_tests.rs
 
+use flint_core::ClusterId;
 use flint_core::recordings::RecordingId;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -114,6 +115,7 @@ impl Workspace {
         // Nothing of a cluster stays open behind the screen: no list or detail whose writes and
         // sessions the keys could still reach, no overview or External Secrets reading on.
         self.close_list(cx);
+        self.close_action_log(cx);
         self.recordings_over = self.cluster.clone();
         let view = match &self.recordings {
             Some(view) => view.clone(),
@@ -154,16 +156,26 @@ impl Workspace {
         if self.recordings.is_none() {
             return;
         }
-        let moved = self.cluster != self.recordings_over
+        if self.main_moved_from(&self.recordings_over) {
+            self.close_recordings(cx);
+        }
+    }
+
+    /// Whether the main area shows something else since a screen opened over it on `cluster`.
+    pub(super) fn main_moved_from(&self, cluster: &Option<ClusterId>) -> bool {
+        self.cluster != *cluster
             || self.home.open
             || self.sets.is_open()
             || self.list.is_some()
             || self.detail.is_some()
             || self.dashboard.is_some()
-            || self.external_secrets.is_some();
-        if moved {
-            self.close_recordings(cx);
-        }
+            || self.external_secrets.is_some()
+    }
+
+    /// Whether a screen that reads only this computer (Recordings, the Action Log) stands in
+    /// place of the main area's other panes.
+    pub(super) fn local_screen_open(&self) -> bool {
+        self.recordings.is_some() || self.action_log.is_some()
     }
 
     /// The open screen's focus, for the Tab order.

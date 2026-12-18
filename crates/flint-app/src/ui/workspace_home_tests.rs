@@ -1291,6 +1291,7 @@ async fn tab_reaches_the_home_screen(cx: &mut TestAppContext) {
     for id in [
         "open-home",
         "open-recordings",
+        "open-action-log",
         "toggle-cluster-picking",
         "open-settings",
     ] {

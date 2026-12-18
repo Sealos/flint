@@ -210,6 +210,8 @@ pub(super) enum Pane {
     Detail,
     /// The Recordings screen, which stands in place of the main area's other panes.
     Recordings,
+    /// The Action Log screen, which stands there too.
+    ActionLog,
     Dock,
 }
 
@@ -347,7 +349,7 @@ impl Workspace {
         if let Some(filter) = &filter {
             panes.push((Pane::ClusterFilter, filter.clone()));
         }
-        // The sidebar's buttons (Home, Recordings, saved sets, New Cluster Set, Settings) in
+        // The sidebar's buttons (Home, Recordings, Action Log, saved sets, New Cluster Set, Settings) in
         // visual order, before moving on to the next pane.
         for stop in tab_stops_within(&self.sidebar_focus, window, cx) {
             if filter.as_ref() != Some(&stop) {
@@ -357,8 +359,12 @@ impl Workspace {
         if !self.panes.navigation_collapsed && self.nav_shown(cx) {
             panes.push((Pane::Navigation, self.nav.read(cx).focus_handle().clone()));
         }
-        if let Some(recordings) = self.recordings_focus(cx).filter(|_| !self.dock_maximized) {
-            panes.push((Pane::Recordings, recordings));
+        let screen = (self
+            .recordings_focus(cx)
+            .map(|focus| (Pane::Recordings, focus)))
+        .or_else(|| Some((Pane::ActionLog, self.action_log_focus(cx)?)));
+        if let Some(screen) = screen.filter(|_| !self.dock_maximized) {
+            panes.push(screen);
             if let Some(dock) = self.dock.read(cx).shown_tab_focus(cx) {
                 panes.push((Pane::Dock, dock));
             }
@@ -453,8 +459,8 @@ impl Workspace {
             window.focus(&self.settings_page.focus, cx);
             return;
         }
-        if let Some(recordings) = self.recordings_focus(cx) {
-            window.focus(&recordings, cx);
+        if let Some(screen) = self.recordings_focus(cx).or(self.action_log_focus(cx)) {
+            window.focus(&screen, cx);
             return;
         }
         if self.home_shown(cx) {

@@ -222,7 +222,7 @@ impl CoreHandle {
         let core = self.clone();
         let cluster = cluster.to_owned();
         let run = self.on_runtime(async move {
-            let Ok((client, pin, credential)) = client.await else {
+            let Ok((client, pin, credential, _)) = client.await else {
                 return Access::Unknown;
             };
             // A set's row stays on the definition admitted, from before its credential is touched.
@@ -237,7 +237,7 @@ impl CoreHandle {
                 .bound_write_client(&cluster, Some(server), Some(on))
                 .await
             {
-                Ok((_, now, current))
+                Ok((_, now, current, _))
                     if now == pin && current.id().is(&credential.id()) && !current.spent() =>
                 {
                     access

@@ -775,6 +775,32 @@ actions!(
     ]
 );
 
+/// Select an entry of the Action Log screen, as clicking it does.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = action_log, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct SelectActionLogEntry {
+    pub id: String,
+}
+
+actions!(
+    action_log,
+    [
+        /// Show what Flint changed from this computer, newest first.
+        ShowActionLog,
+        /// Close the Action Log screen.
+        CloseActionLog,
+        /// Read the action log again.
+        RefreshActionLog,
+        /// Save the whole action log to a file, as JSON lines.
+        ExportActionLog,
+        /// Move to the next entry of the action log, an older one.
+        SelectNextActionLogEntry,
+        /// Move to the previous entry of the action log, a newer one.
+        SelectPreviousActionLogEntry,
+    ]
+);
+
 /// Ask to unlock a protected cluster until Flint quits: opens the confirmation naming its
 /// server (ADR-0015).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -1580,6 +1606,8 @@ pub enum Scope {
     Compare,
     /// The Recordings screen and a recording's timeline.
     Recordings,
+    /// The Action Log screen.
+    ActionLog,
     /// The open command palette.
     Palette,
     /// The focused text field (gpui-component's own actions: Cut, Copy, Paste, Select All).
@@ -2668,6 +2696,8 @@ pub const SIDEBAR_BUTTON: &str = "SidebarButton";
 pub const CLUSTER_FILTER: &str = "ClusterFilter";
 /// The Recordings screen, outside a text field.
 const RECORDINGS_PLAIN: &str = "Recordings && !Input";
+/// The Action Log screen's key context, while it has focus.
+pub const ACTION_LOG: &str = "ActionLog";
 /// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
 const PANE_KEYS: &str = "(Workspace && !Input) || (ClusterFilter > Input)";
 /// The sidebar's rows without its filter or buttons, where Space types a space or clicks a button.
@@ -3212,6 +3242,7 @@ const ROW: &[Arg] = &[
     arg("name", "object name", ArgKind::Text),
 ];
 const RECORDING: &[Arg] = &[arg("id", "the recording's number", ArgKind::Number)];
+const ACTION_LOG_ENTRY: &[Arg] = &[arg("id", "the entry's id", ArgKind::Text)];
 const RECORD_OBJECT: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
     arg(
@@ -4254,6 +4285,40 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Recordings)
         .keys(&["right"], Some(RECORDINGS_PLAIN)),
+        Spec::unit::<ShowActionLog>(
+            "Show Action Log",
+            "See what Flint changed on clusters from this computer, and how each change ended.",
+        )
+        .of(C::View, S::ActionLog),
+        Spec::with_args::<SelectActionLogEntry>(
+            "Select Action Log Entry…",
+            "Show everything the action log says about one change.",
+            ACTION_LOG_ENTRY,
+        )
+        .of(C::View, S::ActionLog)
+        .hidden(),
+        Spec::unit::<SelectNextActionLogEntry>(
+            "Select Next Action Log Entry",
+            "Move to the next entry of the action log, an older one.",
+        )
+        .of(C::View, S::ActionLog)
+        .keys(&["down"], Some(ACTION_LOG)),
+        Spec::unit::<SelectPreviousActionLogEntry>(
+            "Select Previous Action Log Entry",
+            "Move to the previous entry of the action log, a newer one.",
+        )
+        .of(C::View, S::ActionLog)
+        .keys(&["up"], Some(ACTION_LOG)),
+        Spec::unit::<RefreshActionLog>("Refresh Action Log", "Read the action log again.")
+            .of(C::View, S::ActionLog),
+        Spec::unit::<ExportActionLog>(
+            "Export Action Log",
+            "Save the whole action log to a file, one JSON entry a line.",
+        )
+        .of(C::View, S::ActionLog),
+        Spec::unit::<CloseActionLog>("Close Action Log", "Close the Action Log screen.")
+            .of(C::View, S::ActionLog)
+            .keys(&["escape"], Some(ACTION_LOG)),
         Spec::with_args::<UnlockCluster>(
             "Unlock Cluster…",
             "Let Flint change a protected cluster and open shells in it until Flint quits, after \

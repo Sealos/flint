@@ -105,6 +105,7 @@ async fn tab_and_shift_tab_cycle_the_panes(cx: &mut TestAppContext) {
     let buttons = [
         "open-home",
         "open-recordings",
+        "open-action-log",
         "toggle-cluster-picking",
         "open-settings",
     ];
@@ -1222,6 +1223,7 @@ async fn tab_reaches_sidebar_buttons_and_activate_selected_cluster_works_there(
     let buttons = [
         "open-home",
         "open-recordings",
+        "open-action-log",
         "open-set-prod",
         "toggle-cluster-picking",
         "open-settings",

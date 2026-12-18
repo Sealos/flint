@@ -6,6 +6,10 @@
 //! ([`theme`]).
 
 mod accent;
+mod action_log;
+mod action_log_model;
+#[cfg(test)]
+mod action_log_tests;
 mod alert_center;
 mod alert_webhook;
 #[cfg(test)]
