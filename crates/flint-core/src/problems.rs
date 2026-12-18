@@ -360,6 +360,11 @@ impl ProblemKind {
         Self::HelmRelease(HelmIssue::StuckPending),
     ];
 
+    /// Wording for a group whose members may have different reasons.
+    pub fn summary(self) -> &'static str {
+        summary_of(self, None)
+    }
+
     /// The API groups this kind is read from. A pod's owner is read through its ReplicaSet.
     pub const fn api_groups(self) -> &'static [&'static str] {
         match self {
@@ -768,6 +773,16 @@ impl ProblemOwner {
             kind: owner.kind.clone(),
             name: owner.name.clone(),
         })
+    }
+
+    /// The workload kind shared by dashboard grouping and fleet actions.
+    pub fn workload_kind(&self) -> Option<WorkloadKind> {
+        match (self.group.as_str(), self.kind.as_str()) {
+            ("apps", "Deployment") => Some(WorkloadKind::Deployment),
+            ("apps", "StatefulSet") => Some(WorkloadKind::StatefulSet),
+            ("apps", "DaemonSet") => Some(WorkloadKind::DaemonSet),
+            _ => None,
+        }
     }
 
     /// A Deployment, StatefulSet or DaemonSet as an owner.

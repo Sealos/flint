@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use flint_core::alerts::{Alert, AlertKey};
 use flint_core::display::ClusterNames;
-use flint_core::problem_list::{self, ClusterInput, MAX_PROBLEM_ROWS};
+use flint_core::problem_list::{self, ClusterInput, MAX_PROBLEM_ROWS, ProblemEntry};
 use flint_core::problems::{
     ProblemKind, ProblemReason, ProblemSeverity, ProblemSubject, WorkloadKind,
 };
@@ -33,7 +33,7 @@ use super::overview::{OpenScope, object_label, subject_label, subject_parts};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(in crate::ui) struct CrossClusterProblems {
     rows: Vec<Row>,
-    total: usize,
+    entries: Vec<Entry>,
     /// Individual problems before grouping by controller or limiting the visible rows.
     critical: usize,
     warnings: usize,
@@ -53,6 +53,135 @@ pub(in crate::ui) struct CrossClusterProblems {
     groups: Arc<[WorkloadGroup]>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum Entry {
+    Single(usize),
+    Group(Header),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Header {
+    id: String,
+    object: String,
+    coverage: String,
+    members: Vec<usize>,
+    expanded: bool,
+    handle: Option<FocusHandle>,
+}
+
+impl Header {
+    fn render(
+        &self,
+        first: &Row,
+        focus: &FocusHandle,
+        theme: &Theme,
+        anchor: ScrollAnchor,
+    ) -> AnyElement {
+        let title = format!("{} · {}", self.object, self.coverage);
+        let details = format!("{} · {}", first.severity(), first.kind.summary());
+        let label = format!("{title}. {details}");
+        let mut button = Button::new(self.id.clone())
+            .ghost()
+            .max_w_full()
+            .icon(if self.expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .accessibility_label(format!(
+                "{} {label}",
+                if self.expanded { "Collapse" } else { "Expand" }
+            ))
+            .tooltip(label)
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .text_xs()
+                    .child(div().truncate().child(title))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(crate::ui::theme::severity_color(
+                                Some(first.severity),
+                                theme,
+                            ))
+                            .child(details),
+                    ),
+            )
+            .on_click(registry::on_click_in(
+                focus.clone(),
+                registry::ToggleProblemGroup {
+                    row: self.id.clone(),
+                },
+            ));
+        if let Some(handle) = &self.handle {
+            button = button.track_focus(handle);
+        }
+        div()
+            .id(format!("{}-row", self.id))
+            .min_w_0()
+            .anchor_scroll(Some(anchor))
+            .child(button)
+            .into_any_element()
+    }
+}
+
+impl Entry {
+    fn new(entry: ProblemEntry, rows: &[Row]) -> Self {
+        match entry {
+            ProblemEntry::Single(index) => Self::Single(index),
+            ProblemEntry::Group {
+                kind,
+                namespace,
+                name,
+                members,
+                watched,
+            } => {
+                let problem = rows[members[0]].kind;
+                let id = format!(
+                    "problem-group-{problem:?}-{kind:?}-{}:{namespace}-{name}",
+                    namespace.len()
+                );
+                Self::Group(Header {
+                    id,
+                    object: ProblemWorkload {
+                        kind,
+                        namespace,
+                        name,
+                    }
+                    .label(),
+                    coverage: format!("on {} of {watched} watched clusters", members.len()),
+                    members,
+                    expanded: false,
+                    handle: None,
+                })
+            }
+        }
+    }
+
+    fn header(&self) -> Option<&Header> {
+        match self {
+            Self::Group(header) => Some(header),
+            Self::Single(_) => None,
+        }
+    }
+
+    fn header_mut(&mut self) -> Option<&mut Header> {
+        match self {
+            Self::Group(header) => Some(header),
+            Self::Single(_) => None,
+        }
+    }
+
+    fn visible_members(&self) -> &[usize] {
+        match self {
+            Self::Single(index) => std::slice::from_ref(index),
+            Self::Group(header) if header.expanded => &header.members,
+            Self::Group(_) => &[],
+        }
+    }
+}
+
 /// The Deployment, StatefulSet or DaemonSet a problem row names: a fleet action from Home acts
 /// on it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -70,7 +199,7 @@ impl ProblemWorkload {
         let (_, _, namespace, _) = subject_parts(&row.subject);
         let workload = match (&row.owner, &row.subject) {
             (Some(owner), _) if row.count > 1 => Self {
-                kind: workload_kind(&owner.group, &owner.kind)?,
+                kind: owner.workload_kind()?,
                 namespace: namespace.to_owned(),
                 name: owner.name.clone(),
             },
@@ -130,16 +259,6 @@ pub(in crate::ui) fn workload_of_plural(plural: &str) -> Option<WorkloadKind> {
     ]
     .into_iter()
     .find(|kind| workload_plural(*kind) == plural)
-}
-
-/// A controller of the `apps` group a fleet action can act on.
-fn workload_kind(group: &str, kind: &str) -> Option<WorkloadKind> {
-    match (group, kind) {
-        ("apps", "Deployment") => Some(WorkloadKind::Deployment),
-        ("apps", "StatefulSet") => Some(WorkloadKind::StatefulSet),
-        ("apps", "DaemonSet") => Some(WorkloadKind::DaemonSet),
-        _ => None,
-    }
 }
 
 /// An owner Record follows that no fleet action acts on: a Job or a ReplicaSet.
@@ -594,6 +713,7 @@ impl CrossClusterProblems {
             });
             CoverageNote { contexts, text }
         };
+        let entries = list.entries();
         let rows: Vec<Row> = list
             .rows
             .into_iter()
@@ -608,8 +728,11 @@ impl CrossClusterProblems {
             expanded: false,
             view_all_handle: None,
             groups: workload_groups(&rows).into(),
+            entries: entries
+                .into_iter()
+                .map(|entry| Entry::new(entry, &rows))
+                .collect(),
             rows,
-            total: list.total,
             critical,
             warnings: list.total_problems - critical,
             covered: list.covered_clusters,
@@ -632,20 +755,54 @@ impl CrossClusterProblems {
 
     pub fn warnings_hidden(&self) -> bool {
         self.warnings > 0
-            && !self
-                .shown()
-                .iter()
-                .any(|row| row.severity == ProblemSeverity::Warning)
+            && !self.shown().iter().any(|entry| {
+                let index = match entry {
+                    Entry::Single(index) => *index,
+                    Entry::Group(header) => header.members[0],
+                };
+                self.rows[index].severity == ProblemSeverity::Warning
+            })
     }
 
-    /// The rows drawn: all of them when expanded, else the top [`MAX_PROBLEM_ROWS`].
-    fn shown(&self) -> &[Row] {
-        let shown = if self.expandable && self.expanded {
-            self.rows.len()
+    fn shown(&self) -> &[Entry] {
+        if self.expandable && self.expanded {
+            &self.entries
         } else {
-            self.rows.len().min(MAX_PROBLEM_ROWS)
-        };
-        &self.rows[..shown]
+            &self.entries[..self.entries.len().min(MAX_PROBLEM_ROWS)]
+        }
+    }
+
+    /// Only actual cluster rows can be opened or targeted by a menu.
+    fn members(&self) -> impl Iterator<Item = &Row> {
+        self.shown()
+            .iter()
+            .flat_map(Entry::visible_members)
+            .map(|&i| &self.rows[i])
+    }
+
+    /// Returns the header to focus if collapsing the group hides the focused row.
+    pub(in crate::ui) fn toggle_group(
+        &mut self,
+        id: &str,
+        window: &Window,
+        cx: &App,
+    ) -> Option<FocusHandle> {
+        let header = self
+            .entries
+            .iter_mut()
+            .filter_map(Entry::header_mut)
+            .find(|h| h.id == id)?;
+        header.expanded = !header.expanded;
+        if !header.expanded
+            && header
+                .members
+                .iter()
+                .filter_map(|&i| self.rows[i].handle.as_ref())
+                .any(|handle| handle.contains_focused(window, cx))
+        {
+            return header.handle.clone();
+        }
+        None
     }
 
     /// Gives each row the focus handle of the same problem in `previous`, or a new one, so a row
@@ -654,6 +811,9 @@ impl CrossClusterProblems {
         self = self.keep_focus_of(previous);
         if self.view_all_handle.is_none() {
             self.view_all_handle = Some(cx.focus_handle());
+        }
+        for header in self.entries.iter_mut().filter_map(Entry::header_mut) {
+            header.handle.get_or_insert_with(|| cx.focus_handle());
         }
         for row in self.rows.iter_mut().filter(|row| row.handle.is_none()) {
             row.handle = Some(cx.focus_handle());
@@ -668,6 +828,18 @@ impl CrossClusterProblems {
         self.view_all_handle = self
             .view_all_handle
             .or_else(|| previous.view_all_handle.clone());
+        let headers: HashMap<_, _> = previous
+            .entries
+            .iter()
+            .filter_map(Entry::header)
+            .map(|h| (&h.id, h))
+            .collect();
+        for header in self.entries.iter_mut().filter_map(Entry::header_mut) {
+            if let Some(old) = headers.get(&header.id) {
+                header.handle = old.handle.clone();
+                header.expanded = old.expanded;
+            }
+        }
         let old: HashMap<_, _> = previous
             .rows
             .iter()
@@ -682,22 +854,23 @@ impl CrossClusterProblems {
         self
     }
 
-    /// The row focus is in, by its handle, if any.
-    pub fn focused_row(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
+    fn handles(&self) -> impl Iterator<Item = &FocusHandle> {
         self.shown()
             .iter()
-            .filter_map(|row| row.handle.clone())
-            .find(|handle| handle.contains_focused(window, cx))
+            .filter_map(Entry::header)
+            .filter_map(|h| h.handle.as_ref())
+            .chain(self.members().filter_map(|row| row.handle.as_ref()))
     }
 
-    /// Whether the row `held` (a handle from [`Self::focused_row`] of `previous`) is gone from
-    /// this list.
+    pub fn focused_row(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
+        self.handles()
+            .find(|handle| handle.contains_focused(window, cx))
+            .cloned()
+    }
+
+    /// Handles follow their stable row or group id across refreshes.
     pub fn dropped_row_held(&self, previous: &Self, held: &FocusHandle) -> bool {
-        let now: std::collections::HashSet<_> = self.shown().iter().map(Row::id).collect();
-        previous
-            .shown()
-            .iter()
-            .any(|row| row.handle.as_ref() == Some(held) && !now.contains(&row.id()))
+        previous.handles().any(|h| h == held) && !self.handles().any(|h| h == held)
     }
 
     /// The focus handle of the `index`th row, for tests.
@@ -714,12 +887,12 @@ impl CrossClusterProblems {
 
     /// The element ids of the rows drawn.
     pub fn row_ids(&self) -> Vec<String> {
-        self.shown().iter().map(Row::id).collect()
+        self.members().map(Row::id).collect()
     }
 
     /// What the menu of the row drawn as `id` needs, if it is drawn.
     pub fn row_target(&self, id: &str) -> Option<ProblemRowTarget> {
-        let row = self.shown().iter().find(|row| row.id() == id)?;
+        let row = self.members().find(|row| row.id() == id)?;
         Some(ProblemRowTarget {
             id: id.to_owned(),
             cluster: row.open.cluster.clone()?,
@@ -736,7 +909,7 @@ impl CrossClusterProblems {
     }
 
     pub fn contains(&self, action: &OpenCrossClusterProblem) -> bool {
-        self.shown().iter().any(|row| {
+        self.members().any(|row| {
             row.open == action.object
                 && action
                     .feed
@@ -764,13 +937,17 @@ impl CrossClusterProblems {
 
     fn status(&self) -> String {
         let shown = self.shown().len();
-        if shown < self.total {
-            format!("Showing {shown} of {} problem rows.", self.total)
-        } else if self.total > 0 {
+        if shown < self.entries.len() {
+            format!("Showing {shown} of {} problem rows.", self.entries.len())
+        } else if !self.entries.is_empty() {
             format!(
                 "{} problem {}.",
-                self.total,
-                if self.total == 1 { "row" } else { "rows" }
+                self.entries.len(),
+                if self.entries.len() == 1 {
+                    "row"
+                } else {
+                    "rows"
+                }
             )
         } else if self.fully_checked() {
             "No problems found.".to_owned()
@@ -785,13 +962,13 @@ impl CrossClusterProblems {
 
     /// The button that shows every row or only the top ones, when there are more than the top.
     fn view_all(&self, theme: &Theme) -> Option<impl IntoElement> {
-        if !self.expandable || self.rows.len() <= MAX_PROBLEM_ROWS {
+        if !self.expandable || self.entries.len() <= MAX_PROBLEM_ROWS {
             return None;
         }
         let label = if self.expanded {
             format!("Show only the top {MAX_PROBLEM_ROWS}")
         } else {
-            format!("View all {} problem rows", self.rows.len())
+            format!("View all {} problem rows", self.entries.len())
         };
         Some(
             div().text_xs().text_color(theme.muted_foreground).child(
@@ -831,19 +1008,32 @@ impl CrossClusterProblems {
     ) -> (AnyElement, AfterMove) {
         let (mut critical, mut warning) = anchors.unzip();
         let mut reveal = Vec::new();
-        let rows: Vec<_> = self
-            .shown()
-            .iter()
-            .map(|row| {
-                let anchor = match row.severity {
-                    ProblemSeverity::Critical => critical.take(),
-                    ProblemSeverity::Warning => warning.take(),
-                }
-                .unwrap_or_else(|| ScrollAnchor::for_handle(scroll.clone()));
-                reveal.extend(row.handle.clone().map(|handle| (handle, anchor.clone())));
-                row.render(focus, theme, anchor)
-            })
-            .collect();
+        let mut rows = Vec::new();
+        let mut anchor_for = |row: &Row, handle: &Option<FocusHandle>| {
+            let anchor = match row.severity {
+                ProblemSeverity::Critical => critical.take(),
+                ProblemSeverity::Warning => warning.take(),
+            }
+            .unwrap_or_else(|| ScrollAnchor::for_handle(scroll.clone()));
+            reveal.extend(handle.clone().map(|handle| (handle, anchor.clone())));
+            anchor
+        };
+        for entry in self.shown() {
+            if let Some(header) = entry.header() {
+                let first = &self.rows[header.members[0]];
+                let anchor = anchor_for(first, &header.handle);
+                rows.push(header.render(first, focus, theme, anchor));
+            }
+            for &index in entry.visible_members() {
+                let row = &self.rows[index];
+                let member = row.render(focus, theme, anchor_for(row, &row.handle));
+                rows.push(if entry.header().is_some() {
+                    div().pl_4().min_w_0().child(member).into_any_element()
+                } else {
+                    member.into_any_element()
+                });
+            }
+        }
         // The button under the rows scrolls into view as they do.
         let view_all = self.view_all(theme).map(|button| {
             let anchor = ScrollAnchor::for_handle(scroll.clone());
@@ -1047,24 +1237,47 @@ impl CrossClusterProblems {
             rows: self
                 .shown()
                 .iter()
-                .map(|row| CrossClusterProblemState {
-                    id: row.id(),
-                    cluster: row
-                        .open
-                        .cluster
-                        .clone()
-                        .expect("a problem row names its cluster"),
-                    object: row.object.clone(),
-                    severity: row.severity(),
-                    summary: row.summary,
-                    description: row.description.clone(),
-                    reason: row.reason,
-                    age: row.age.clone(),
-                    count: row.count,
-                    recordable: row.record.is_some(),
+                .flat_map(|entry| {
+                    let header = entry.header().map(|h| {
+                        let row = &self.rows[h.members[0]];
+                        CrossClusterProblemState {
+                            id: h.id.clone(),
+                            cluster: String::new(),
+                            object: h.object.clone(),
+                            severity: row.severity(),
+                            summary: row.kind.summary(),
+                            description: format!("{} {}", row.kind.summary(), h.coverage),
+                            reason: None,
+                            age: String::new(),
+                            count: h.members.len(),
+                            recordable: false,
+                        }
+                    });
+                    header.into_iter().chain(
+                        entry
+                            .visible_members()
+                            .iter()
+                            .map(|&index| &self.rows[index])
+                            .map(|row| CrossClusterProblemState {
+                                id: row.id(),
+                                cluster: row
+                                    .open
+                                    .cluster
+                                    .clone()
+                                    .expect("a problem row names its cluster"),
+                                object: row.object.clone(),
+                                severity: row.severity(),
+                                summary: row.summary,
+                                description: row.description.clone(),
+                                reason: row.reason,
+                                age: row.age.clone(),
+                                count: row.count,
+                                recordable: row.record.is_some(),
+                            }),
+                    )
                 })
                 .collect(),
-            total: self.total,
+            total: self.entries.len(),
             not_covered: self.not_covered.contexts.clone(),
             partial: self.partial.contexts.clone(),
             expanded: self.expanded,

@@ -85,6 +85,14 @@ impl Render for TestDashboard {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         link_focus(v_flex().id("test-dashboard"), &self.focus)
             .track_focus(&self.focus)
+            .on_action(
+                cx.listener(|this, action: &registry::ToggleProblemGroup, window, cx| {
+                    if let Some(header) = this.problems.toggle_group(&action.row, window, cx) {
+                        window.focus(&header, cx);
+                    }
+                    cx.notify();
+                }),
+            )
             .on_action(cx.listener(|this, action: &OpenCrossClusterProblem, _, _| {
                 this.opened.push(action.object.clone());
             }))
@@ -651,6 +659,91 @@ fn short(cluster: &str, name: &str, uid: Option<&str>, since: i64) -> Problem {
         since: Some(at(since)),
         detail: None,
     }
+}
+
+// #1344: the header only expands. Each ordinary row retains its own keyboard actions.
+#[gpui_kit::test]
+fn expanding_a_problem_keeps_actions_on_each_member(cx: &mut TestAppContext) {
+    let a = card("a", vec![short("a", "web", Some("uid-a"), 120)], vec![]);
+    let b = card("b", vec![short("b", "web", Some("uid-b"), 100)], vec![]);
+    let build =
+        || CrossClusterProblems::build([("a", Some(&a)), ("b", Some(&b)), ("c", None)], at(180));
+    let problems = cx.update(|cx| build().with_focus(&CrossClusterProblems::default(), cx));
+    let state = problems.view_state();
+    assert_eq!(state.total, 1);
+    assert_eq!(state.rows[0].object, "Deployment demo/web");
+    assert!(
+        state.rows[0]
+            .description
+            .contains("on 2 of 3 watched clusters")
+    );
+    let (first, second) = (problems.row_id(0), problems.row_id(1));
+    assert!(problems.row_target(&first).is_none());
+    let (window, view) = open(cx, problems);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for key in [
+            "down",
+            "enter",
+            "down",
+            "shift-f10",
+            "down",
+            "shift-f10",
+            "r",
+            "enter",
+        ] {
+            window.press(key, cx);
+            window.render_frame(cx);
+        }
+    })
+    .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        let view = view.read(cx);
+        assert_eq!(view.menus, [first, second.clone()]);
+        assert_eq!(view.opened.len(), 1);
+        assert_eq!(view.opened[0].cluster.as_deref(), Some("b"));
+        assert_eq!(view.recorded[0].uid, "uid-b");
+        assert_eq!(view.recorded[0].server, "https://b");
+        let mut refreshed = build().keep_focus_of(&view.problems);
+        let target = refreshed.row_target(&second).unwrap();
+        assert_eq!(target.read.unwrap().server, "https://b");
+        assert_eq!(target.alert.cluster.as_ref(), "b");
+        assert!(refreshed.contains(&target.open));
+        let _ = refreshed.toggle_group(&state.rows[0].id, window, cx);
+        assert!(refreshed.row_target(&second).is_none());
+        assert!(!refreshed.contains(&target.open));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn clicking_to_collapse_a_group_returns_member_focus_to_its_header(cx: &mut TestAppContext) {
+    let a = card("a", vec![short("a", "web", None, 120)], vec![]);
+    let b = card("b", vec![short("b", "web", None, 100)], vec![]);
+    let problems = cx.update(|cx| {
+        CrossClusterProblems::build([("a", Some(&a)), ("b", Some(&b))], at(180))
+            .with_focus(&CrossClusterProblems::default(), cx)
+    });
+    let header = problems.entries[0].header().unwrap();
+    let id = gpui_kit::SharedString::from(header.id.clone());
+    let handle = header.handle.clone().unwrap();
+    let member = problems.handle_for_test(header.members[0]);
+    let member_id = problems.row_id(header.members[0]);
+    let (window, view) = open(cx, problems);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for key in ["down", "enter", "down"] {
+            window.press(key, cx);
+            window.render_frame(cx);
+        }
+        assert!(member.is_focused(window));
+        window.click(id, cx);
+        window.render_frame(cx);
+        assert!(window.try_find(member_id).is_none());
+        assert!(handle.is_focused(window));
+        assert!(view.read(cx).focus.contains_focused(window, cx));
+    })
+    .unwrap();
 }
 
 // covers UP-103: each cluster of a group carries the workload's uid where one of its rows says
