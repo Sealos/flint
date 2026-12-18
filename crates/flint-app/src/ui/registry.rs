@@ -410,6 +410,10 @@ actions!(
         CloseActiveTab,
         /// List every dock tab, with its cluster and status, to show one.
         ShowTabList,
+        /// Scroll the dock's tab strip one tab to the left without changing the active tab.
+        ScrollTabsLeft,
+        /// Scroll the dock's tab strip one tab to the right without changing the active tab.
+        ScrollTabsRight,
         /// Show the dock's next tab.
         NextTab,
         /// Show the dock's previous tab.
@@ -4694,6 +4698,16 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Dock)
         .keys(&["secondary-shift-j"], Some(WORKSPACE)),
+        Spec::unit::<ScrollTabsLeft>(
+            "Scroll Dock Tabs Left",
+            "Scroll the dock's tab strip one tab to the left without changing the active tab.",
+        )
+        .of(C::View, S::Dock),
+        Spec::unit::<ScrollTabsRight>(
+            "Scroll Dock Tabs Right",
+            "Scroll the dock's tab strip one tab to the right without changing the active tab.",
+        )
+        .of(C::View, S::Dock),
         Spec::unit::<ReconnectLogs>(
             "Reconnect Logs",
             "Open the active log tab's stream again once it ended or failed, in a new tab beside \

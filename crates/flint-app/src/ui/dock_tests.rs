@@ -1389,6 +1389,43 @@ async fn the_tab_strip_never_shows_half_a_tab(cx: &mut TestAppContext) {
     assert_eq!(fit.first, 0, "scrolled back to the start");
 }
 
+// covers #1341: each chevron reveals one more tab on its side of the strip.
+#[gpui_kit::test]
+async fn strip_chevrons_scroll_one_tab_at_a_time(cx: &mut TestAppContext) {
+    let (window, dock) = open_dock(cx);
+    let mut tabs = Vec::new();
+    let mut fakes = Vec::new();
+    for n in 1..=9 {
+        let (id, fake) = open_shell_in(cx, window, &dock, &format!("web-{n}"));
+        tabs.push(id);
+        fakes.push(fake);
+    }
+    draw(cx, window);
+    draw(cx, window);
+    let fit = dock.read_with(cx, |d, _| d.strip_fit());
+    assert!(fit.hidden_before() > 0);
+    let previous = tabs[fit.first - 1];
+    assert_eq!(tab_place(cx, window, previous), "out");
+
+    cx.update_window(window, |_, window, cx| window.click("dock-tabs-left", cx))
+        .unwrap();
+    draw(cx, window);
+    draw(cx, window);
+    let left = dock.read_with(cx, |d, _| d.strip_fit());
+    assert_eq!(left.first, fit.first - 1);
+    assert_eq!(tab_place(cx, window, previous), "in");
+    assert!(left.hidden_after() > 0);
+    let next = tabs[left.first + left.shown];
+    assert_eq!(tab_place(cx, window, next), "out");
+
+    cx.update_window(window, |_, window, cx| window.click("dock-tabs-right", cx))
+        .unwrap();
+    draw(cx, window);
+    draw(cx, window);
+    assert_eq!(dock.read_with(cx, |d, _| d.strip_fit().first), fit.first);
+    assert_eq!(tab_place(cx, window, next), "in");
+}
+
 // covers #270: tabs out of the strip are counted in a button beside it, which lists every tab;
 // with every tab in view there is no count.
 #[gpui_kit::test]

@@ -553,8 +553,9 @@ adds a `DockTab` and `TabKey` variant; the module documentation lists the steps.
   copies the failure's full text as the tab shows it, with credentials hidden. A shell the server refused for
   want of permission offers no Restart shell, which would fail the same way.
 - **Many tabs.** The strip shows whole tabs only (`dock_model::strip_fit`): the tabs are measured while painting and
-  fitted from the first one shown, the wheel moves it a tab at a time, and chevrons at its ends with a `+N` count
-  button say how many are out of view. The room it leaves is the bar less the measured width of the buttons that end it.
+  fitted from the first one shown. The wheel and the chevrons (`dock::ScrollTabsLeft` and `dock::ScrollTabsRight`)
+  scroll one tab at a time without changing the active tab. Each chevron is enabled only when tabs are hidden on
+  its side. The `+N` button counts all hidden tabs. The strip leaves room for the measured width of the end buttons.
   The offset changes with the strip's width, so no tab is drawn cut for a frame.
 - **Keeping the active tab in view.** The strip brings it into view whenever a tab opens, is shown or closes, when the
   tab bar changes width, and when the tabs' widths change (a kubeconfig reload changes chips). The request stays until
