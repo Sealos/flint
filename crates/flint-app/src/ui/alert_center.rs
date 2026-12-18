@@ -45,7 +45,7 @@ use flint_core::incident_history::{
 use flint_core::keep_watching::{KeepWatchView, KeepWatching};
 use flint_core::problems::ProblemKind;
 use flint_core::telemetry::{ClusterTelemetry, FeedDiscovery, KeptCoverage, TelemetrySnapshot};
-use gpui_kit::base::actions::{Confirm, SelectDown};
+use gpui_kit::base::actions::{Cancel, Confirm, SelectDown};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Sizable as _, WindowExt as _};
@@ -2429,6 +2429,13 @@ pub(in crate::ui) fn install_full(
                     .update(cx, |_, window, cx| {
                         let why = button_blocker(&focus, window, cx);
                         if why.is_none() && !inbox::focus_open_inbox(window, cx) {
+                            // Like the command palette, dismiss the popup before it loses focus.
+                            if window.context_stack().iter().any(|context| {
+                                context.contains("PopupMenu") || context.contains("PopoverContent")
+                            }) && let Some(previous) = window.focused(cx)
+                            {
+                                previous.dispatch_action(&Cancel, window, cx);
+                            }
                             focus.focus(window, cx);
                             center.read(cx).select_first_on_open.set(true);
                             focus.dispatch_action(&Confirm { secondary: false }, window, cx);

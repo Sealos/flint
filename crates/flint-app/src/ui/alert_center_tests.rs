@@ -1354,6 +1354,26 @@ async fn a_kept_cluster_unreachable_from_launch_raises_cluster_unavailable(
 }
 
 #[gpui_kit::test]
+async fn show_alerts_dismisses_the_namespace_popover(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    cx.update(|cx| super::install(&t.model, cx));
+    t.open_pods(cx, &[("demo", "web", 0)]).await;
+    t.click(cx, "namespace-filter-button");
+    t.wait_for_element(cx, "ns-all").await;
+
+    t.dispatch(cx, "workspace::ShowAlerts", serde_json::Value::Null)
+        .unwrap();
+    assert!(t.find(cx, "ns-all").is_none());
+    assert_eq!(t.find(cx, "popup-menu").unwrap().focused(), Some(true));
+
+    t.press(cx, "escape");
+    assert!(t.find(cx, "popup-menu").is_none());
+    assert!(t.find(cx, "ns-all").is_none());
+    assert_eq!(t.find(cx, "alerts-menu").unwrap().focused(), Some(true));
+}
+
+#[gpui_kit::test]
 async fn acknowledging_in_the_inbox_updates_the_rows_and_count(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
