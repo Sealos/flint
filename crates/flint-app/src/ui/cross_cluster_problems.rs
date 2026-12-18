@@ -761,15 +761,19 @@ impl CrossClusterProblems {
         (self.critical, self.warnings)
     }
 
-    pub fn warnings_hidden(&self) -> bool {
-        self.warnings > 0
-            && !self.shown().iter().any(|entry| {
-                let index = match entry {
-                    Entry::Single(index) => *index,
-                    Entry::Group(header) => header.members[0],
-                };
-                self.rows[index].severity == ProblemSeverity::Warning
+    /// The first row of `severity` drawn, if any is, with its focus handle.
+    pub fn first_shown(&self, severity: ProblemSeverity) -> Option<Option<&FocusHandle>> {
+        self.shown().iter().find_map(|entry| {
+            let (index, header) = match entry {
+                Entry::Single(index) => (*index, None),
+                Entry::Group(header) => (header.members[0], Some(header)),
+            };
+            let row = &self.rows[index];
+            (row.severity == severity).then_some(match header {
+                Some(header) => header.handle.as_ref(),
+                None => row.handle.as_ref(),
             })
+        })
     }
 
     fn shown(&self) -> &[Entry] {

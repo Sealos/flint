@@ -469,8 +469,9 @@ async fn a_home_card_selects_its_cluster_from_the_keyboard(cx: &mut TestAppConte
     );
     dispatch(cx, &t, "workspace::OpenHome", json!(null));
     render(cx, &t);
-    // The first stops are the order, layout, severity and coverage buttons over the cards.
-    for _ in 0..5 {
+    // The first stops are the summary's links (not checked, watched and need sign-in), then the
+    // order, layout, severity and coverage buttons over the cards.
+    for _ in 0..8 {
         t.press(cx, "down");
     }
     t.press(cx, "enter");
@@ -607,9 +608,9 @@ async fn a_cards_sign_in_is_reachable_from_the_keyboard(cx: &mut TestAppContext)
     render(cx, &t);
     assert!(offers_sign_in(cx, &t, "kind-beta"));
 
-    // The first stops are the order, layout, severity and coverage buttons over the cards, then
-    // the card's Open header.
-    for _ in 0..6 {
+    // The first stops are the summary's links (not checked, watched and need sign-in), the
+    // order, layout, severity and coverage buttons over the cards, then the card's Open header.
+    for _ in 0..9 {
         t.press(cx, "down");
     }
     t.press(cx, "enter");
@@ -1176,10 +1177,10 @@ async fn a_helm_release_problem_keeps_its_server_pin(cx: &mut TestAppContext) {
     );
 }
 
-// #1299: the coverage link scrolls to the sign-in cluster without starting a sign-in; since
-// #1296 that is its compact row under Needs attention.
+// #1299: the coverage link brings the sign-in cluster into view without starting a sign-in;
+// since #1296 that is its compact row under Needs attention.
 #[gpui_kit::test]
-async fn home_sign_in_count_jumps_to_the_first_matching_card(cx: &mut TestAppContext) {
+async fn home_sign_in_count_shows_the_first_matching_row(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     keep_watching(cx, &t, &[("kind-alpha", KeepWatching::SignInNeeded)]);
@@ -1187,16 +1188,13 @@ async fn home_sign_in_count_jumps_to_the_first_matching_card(cx: &mut TestAppCon
     VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(900.), px(300.)));
     assert!(t.find(cx, "home-card-kind-alpha").is_none());
     assert_eq!(
-        t.label(cx, ("home-coverage", 2usize)).as_deref(),
+        t.label(cx, "home-coverage-sign-in").as_deref(),
         Some("1 needs sign-in")
     );
     let view = t.find(cx, "home").unwrap().bounds();
     let before = t.find(cx, "home-attention-kind-alpha").unwrap().bounds();
-    t.click(cx, ("home-coverage", 2usize));
-    cx.update_window(t.window, |_, window, cx| {
-        window.simulate_next_frame(cx);
-    })
-    .unwrap();
+    t.click(cx, "home-coverage-sign-in");
+    render(cx, &t);
     let after = t.find(cx, "home-attention-kind-alpha").unwrap().bounds();
     // Scrolled into view, if it was below it.
     if before.bottom() > view.bottom() {
@@ -1403,12 +1401,13 @@ async fn closing_a_dialog_over_home_returns_focus_to_home(cx: &mut TestAppContex
         t.press(cx, "down");
         render(cx, &t);
         assert_eq!(
-            t.find(cx, "home-order").unwrap().focused(),
+            t.find(cx, "home-health-not-checked").unwrap().focused(),
             Some(true),
             "Down moves into Home's controls after the dialog closes"
         );
-        // Step past the toolbar buttons (layout, severity, coverage) to the card header.
-        for _ in 0..4 {
+        // Step past the summary's links and the toolbar buttons (order, layout, severity,
+        // coverage) to the card header.
+        for _ in 0..7 {
             t.press(cx, "down");
             render(cx, &t);
             if t.find(cx, "home-open-kind-beta")

@@ -23,6 +23,7 @@ use super::focus::Reveals;
 use super::home::{self, HomeCard, OnSignIn, Standing, WatchedCard};
 use super::registry::{self, SelectCluster, SortHomeTable, ToggleHomeHealthy};
 use super::theme::{severity_color, status_dot};
+use super::version_skew::VersionFilter;
 
 /// Watched clusters above this count default to compact table mode when no layout is saved.
 pub(super) const COMPACT_THRESHOLD: usize = 8;
@@ -82,7 +83,7 @@ pub(super) enum CoverageFilter {
     Starting,
     SignIn,
     Unavailable,
-    /// Anything not fully checked.
+    /// Nothing was read: it needs a sign-in, is starting or is unavailable.
     Unchecked,
 }
 
@@ -110,6 +111,42 @@ impl CoverageFilter {
             Self::Unavailable => Self::All,
         }
     }
+
+    /// Whether it keeps a cluster that stands as `standing`. Home's counts count by this too.
+    pub(super) fn keeps(self, standing: Standing) -> bool {
+        match self {
+            Self::All => true,
+            Self::Checked => standing == Standing::Checked,
+            Self::Partial => standing == Standing::Partial,
+            Self::Starting => standing == Standing::Starting,
+            Self::SignIn => standing == Standing::SignIn,
+            Self::Unavailable => standing == Standing::Unavailable,
+            Self::Unchecked => matches!(
+                standing,
+                Standing::Starting | Standing::SignIn | Standing::Unavailable
+            ),
+        }
+    }
+
+    /// The name [`registry::FilterHomeCoverage`] takes.
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Checked => "checked",
+            Self::Partial => "partial",
+            Self::Starting => "starting",
+            Self::SignIn => "sign-in",
+            Self::Unavailable => "unavailable",
+            Self::Unchecked => "not-checked",
+        }
+    }
+
+    pub(super) fn from_id(id: &str) -> Option<Self> {
+        std::iter::successors(Some(Self::All), |filter| {
+            Some(filter.next()).filter(|next| *next != Self::All)
+        })
+        .find(|filter| filter.id() == id)
+    }
 }
 
 /// Active filters on the Home screen.
@@ -121,22 +158,41 @@ pub(super) struct HomeFilter {
     pub set: Option<String>,
     pub severity: SeverityFilter,
     pub coverage: CoverageFilter,
+    pub version: VersionFilter,
 }
 
 impl HomeFilter {
+    /// Only the clusters `coverage` keeps.
+    pub(super) fn by_coverage(coverage: CoverageFilter) -> Self {
+        Self {
+            coverage,
+            ..Self::default()
+        }
+    }
+
+    /// Only the clusters `version` keeps.
+    pub(super) fn by_version(version: VersionFilter) -> Self {
+        Self {
+            version,
+            ..Self::default()
+        }
+    }
+
     /// Whether any filter dimension is active.
     pub(super) fn is_active(&self) -> bool {
-        !self.query.trim().is_empty()
-            || self.set.is_some()
-            || self.severity != SeverityFilter::All
-            || self.coverage != CoverageFilter::All
+        !self.query.trim().is_empty() || self.has_local_filters()
     }
 
     /// Whether any Home-local filter (other than the sidebar name query) is active.
     pub(super) fn has_local_filters(&self) -> bool {
-        self.set.is_some()
-            || self.severity != SeverityFilter::All
+        self.set.is_some() || self.reads_clusters()
+    }
+
+    /// Whether it filters by what was read from a cluster, which only a watched one has.
+    fn reads_clusters(&self) -> bool {
+        self.severity != SeverityFilter::All
             || self.coverage != CoverageFilter::All
+            || self.version != VersionFilter::All
     }
 }
 
@@ -203,12 +259,14 @@ pub(super) fn is_healthy_checked(watched: &WatchedCard<'_>) -> bool {
 
 /// Whether healthy, fully checked clusters should fold into the summary line.
 ///
-/// Expanding manually, filtering explicitly for healthy clusters, or searching by name shows
-/// matching healthy clusters directly rather than hiding them behind the fold.
+/// Expanding manually, filtering for healthy clusters, by coverage or by version, or searching by
+/// name shows matching healthy clusters directly rather than hiding them behind the fold.
 pub(super) fn should_fold_healthy(filter: &HomeFilter, healthy_expanded: bool) -> bool {
     !healthy_expanded
         && filter.query.trim().is_empty()
         && filter.severity != SeverityFilter::Healthy
+        && filter.coverage == CoverageFilter::All
+        && filter.version == VersionFilter::All
 }
 
 /// Splits `watched` indices into `(attention, healthy)`, preserving their order.
@@ -297,20 +355,11 @@ pub(super) fn matches_filter(
     if !severity_ok {
         return false;
     }
-    let standing = watched.standing();
-    match filter.coverage {
-        CoverageFilter::All => true,
-        CoverageFilter::Checked => standing == Standing::Checked,
-        CoverageFilter::Partial => standing == Standing::Partial,
-        CoverageFilter::Starting => standing == Standing::Starting,
-        CoverageFilter::SignIn => standing == Standing::SignIn,
-        CoverageFilter::Unavailable => standing == Standing::Unavailable,
-        CoverageFilter::Unchecked => standing != Standing::Checked,
-    }
+    filter.coverage.keeps(watched.standing()) && filter.version.matches(watched.version())
 }
 
-/// Whether an unwatched row matches `filter`. Unwatched clusters match only when no severity or
-/// coverage filter is active (since they have no telemetry), and they match name and set.
+/// Whether an unwatched row matches `filter`. Unwatched clusters match only when no severity,
+/// coverage or version filter is active (since they have no telemetry), and they match name and set.
 pub(super) fn matches_unwatched(
     cluster: &str,
     shown: &str,
@@ -318,7 +367,7 @@ pub(super) fn matches_unwatched(
     filter: &HomeFilter,
     set_members: Option<&[ClusterPin]>,
 ) -> bool {
-    if filter.severity != SeverityFilter::All || filter.coverage != CoverageFilter::All {
+    if filter.reads_clusters() {
         return false;
     }
     if !matches_name(cluster, shown, &filter.query) {
@@ -689,12 +738,7 @@ fn problems_color(row: &TableRow, theme: &Theme) -> Hsla {
 }
 
 /// Renders the expandable "N healthy clusters" toggle line, shared between Cards and Compact mode.
-pub(super) fn render_healthy_fold(
-    count: usize,
-    expanded: bool,
-    anchor: Option<ScrollAnchor>,
-    theme: &Theme,
-) -> impl IntoElement {
+pub(super) fn render_healthy_fold(count: usize, expanded: bool, theme: &Theme) -> impl IntoElement {
     let label = healthy_fold_label(count);
     let chevron = if expanded { "▾" } else { "▸" };
     let action_hint = if expanded {
@@ -704,7 +748,6 @@ pub(super) fn render_healthy_fold(
     };
     div()
         .id("home-healthy-fold-wrap")
-        .when_some(anchor, |el, anchor| el.anchor_scroll(Some(anchor)))
         .child(
             Button::new("home-healthy-fold")
                 .xsmall()
@@ -785,7 +828,6 @@ fn render_table_row(
     row: &TableRow,
     on_sign_in: &OnSignIn,
     card_handle: &FocusHandle,
-    anchor: ScrollAnchor,
     reveals: &mut Reveals<'_>,
     theme: &Theme,
     cx: &App,
@@ -817,7 +859,6 @@ fn render_table_row(
     let row_el = h_flex()
         .id(SharedString::from(format!("home-table-row-{cluster}")))
         .track_focus(card_handle)
-        .anchor_scroll(Some(anchor))
         .aria_label(format!(
             "{shown}: {}, {}, problems {}, CPU {}, memory {}, {}",
             row.health.label(),
@@ -956,11 +997,10 @@ fn render_table_row(
 /// Renders the compact table header and rows, with optional folded healthy clusters.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_table(
-    attention: &[(&WatchedCard<'_>, TableRow, ScrollAnchor)],
-    healthy: &[(&WatchedCard<'_>, TableRow, ScrollAnchor)],
+    attention: &[(&WatchedCard<'_>, TableRow)],
+    healthy: &[(&WatchedCard<'_>, TableRow)],
     fold_healthy: bool,
     healthy_expanded: bool,
-    fold_anchor: Option<ScrollAnchor>,
     sort: TableSort,
     on_sign_in: &OnSignIn,
     card_handles: &mut Vec<FocusHandle>,
@@ -1038,18 +1078,11 @@ pub(super) fn render_table(
         .border_color(theme.border)
         .child(reveals.block("table-header", header, cx));
 
-    for (watched, row, anchor) in attention {
+    for (watched, row) in attention {
         let handle = reveals.handle(format!("card-{}", watched.cluster), cx);
         card_handles.push(handle.clone());
         table = table.child(render_table_row(
-            watched,
-            row,
-            on_sign_in,
-            &handle,
-            anchor.clone(),
-            reveals,
-            theme,
-            cx,
+            watched, row, on_sign_in, &handle, reveals, theme, cx,
         ));
     }
 
@@ -1057,23 +1090,16 @@ pub(super) fn render_table(
         if fold_healthy || healthy_expanded {
             table = table.child(div().px_2().py_1().child(reveals.block(
                 "healthy-fold",
-                render_healthy_fold(healthy.len(), !fold_healthy, fold_anchor, theme),
+                render_healthy_fold(healthy.len(), !fold_healthy, theme),
                 cx,
             )));
         }
         if !fold_healthy {
-            for (watched, row, anchor) in healthy {
+            for (watched, row) in healthy {
                 let handle = reveals.handle(format!("card-{}", watched.cluster), cx);
                 card_handles.push(handle.clone());
                 table = table.child(render_table_row(
-                    watched,
-                    row,
-                    on_sign_in,
-                    &handle,
-                    anchor.clone(),
-                    reveals,
-                    theme,
-                    cx,
+                    watched, row, on_sign_in, &handle, reveals, theme, cx,
                 ));
             }
         }
@@ -1094,6 +1120,7 @@ mod tests {
     use super::super::clusters::Coverage;
     use super::super::dashboard::cluster_card::{CardState, ClusterRead};
     use super::super::home::{self, HOME_PAD_X, HomeCard, HomeRead, STALE_AFTER_SECS, WatchedCard};
+    use super::super::version_skew::VersionFilter;
     use super::super::workspace::{DEFAULT_SIDEBAR_WIDTH, MIN_WINDOW_SIZE};
     use super::{
         COMPACT_THRESHOLD, CoverageFilter, HomeFilter, SeverityFilter, SortColumn, TableRow,
@@ -1310,6 +1337,12 @@ mod tests {
             ..Default::default()
         };
         assert!(!should_fold_healthy(&by_healthy, false));
+
+        // A count's filter shows every cluster it counted.
+        let by_coverage = HomeFilter::by_coverage(CoverageFilter::Checked);
+        assert!(!should_fold_healthy(&by_coverage, false));
+        let by_version = HomeFilter::by_version(VersionFilter::Minor((1, 37)));
+        assert!(!should_fold_healthy(&by_version, false));
     }
 
     #[test]
@@ -1400,7 +1433,8 @@ mod tests {
             ..Default::default()
         };
         assert!(!matches_filter(&a, None, &unchecked, None));
-        assert!(matches_filter(&d, None, &unchecked, None));
+        // Read in part is not "not checked", as in the summary's count.
+        assert!(!matches_filter(&d, None, &unchecked, None));
         assert!(matches_filter(&e, None, &unchecked, None));
 
         let sign_in_only = HomeFilter {
@@ -1409,6 +1443,36 @@ mod tests {
         };
         assert!(!matches_filter(&d, None, &sign_in_only, None));
         assert!(matches_filter(&e, None, &sign_in_only, None));
+    }
+
+    #[test]
+    fn a_coverage_filter_is_found_by_its_id() {
+        let mut filter = CoverageFilter::All;
+        loop {
+            assert_eq!(CoverageFilter::from_id(filter.id()), Some(filter));
+            filter = filter.next();
+            if filter == CoverageFilter::All {
+                break;
+            }
+        }
+        assert_eq!(CoverageFilter::from_id("other"), None);
+    }
+
+    #[test]
+    fn version_filter_keeps_its_clusters_and_no_unwatched_one() {
+        let mut card = make_card("ctx-a", CardState::Live, None);
+        card.card.version = Some("v1.37.1".into());
+        let read = watched("ctx-a", "ctx-a", watching(), Some(&card));
+        let unread = watched("ctx-b", "ctx-b", watching(), None);
+        let keeps =
+            |version, item| matches_filter(item, None, &HomeFilter::by_version(version), None);
+        assert!(keeps(VersionFilter::Minor((1, 37)), &read));
+        assert!(!keeps(VersionFilter::Minor((1, 35)), &read));
+        assert!(!keeps(VersionFilter::Unread, &read));
+        assert!(keeps(VersionFilter::Unread, &unread));
+        let filter = HomeFilter::by_version(VersionFilter::Unread);
+        assert!(filter.is_active() && filter.has_local_filters());
+        assert!(!matches_unwatched("ctx-c", "ctx-c", None, &filter, None));
     }
 
     #[test]

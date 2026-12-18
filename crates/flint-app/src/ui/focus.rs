@@ -62,6 +62,26 @@ impl RevealBlocks {
         let drawn = self.drawn.borrow().clone();
         reveal_focused(&drawn, scroll, window, cx);
     }
+
+    /// The focus handle `key` has while it is drawn.
+    pub fn handle(&self, key: &str) -> Option<FocusHandle> {
+        self.handles.borrow().get(key).cloned()
+    }
+
+    /// Scrolls `scroll` so the blocks `keys`, those of them drawn, are together inside its view.
+    pub fn reveal(&self, keys: &[String], scroll: &ScrollHandle, window: &mut Window) {
+        let wanted: Vec<_> = keys.iter().filter_map(|key| self.handle(key)).collect();
+        let drawn = self
+            .drawn
+            .borrow()
+            .iter()
+            .filter(|(handle, _)| wanted.contains(handle))
+            .filter_map(|(_, at)| at.get())
+            .reduce(|(all, offset), (bounds, _)| (all.union(&bounds), offset));
+        if let Some((bounds, offset)) = drawn {
+            reveal(scroll, bounds, offset, window);
+        }
+    }
 }
 
 /// Where a block was last drawn, and the scroll offset it was drawn at.
