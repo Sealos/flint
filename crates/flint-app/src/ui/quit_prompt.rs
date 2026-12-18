@@ -22,8 +22,9 @@ use super::registry::{Quit, keystroke_hint};
 /// How long the message shows, and how long a second press quits.
 pub(super) const SHOWN_FOR: Duration = Duration::from_secs(2);
 
-/// X11 reports a held key as releases each followed at once by a press, not as held. A press
-/// this soon after a release is one of those: nobody lets go and presses again as fast.
+/// X11 repeats a held key as a release followed at once by a press, and GPUI does not mark the
+/// press as held. GPUI drops most of those releases; a press this soon after one that got through
+/// is a repeat too, since nobody lets go and presses again as fast.
 const REPEAT_GAP: Duration = Duration::from_millis(30);
 
 /// Over everything else deferred (menus, popovers).
@@ -52,7 +53,8 @@ enum Press {
 struct Shown {
     window: AnyWindowHandle,
     keys: SharedString,
-    /// When the shortcut was last let go, where the platform reports it.
+    /// When a key was last let go since the message came. macOS reports no release while Cmd is
+    /// down.
     released: Option<Instant>,
     /// Takes the message away. Dropped, and so stopped, with it.
     _timeout: Task<()>,
@@ -97,8 +99,9 @@ pub(super) fn listen(el: Div) -> Div {
         let window = window.window_handle();
         cx.defer(move |cx| closing::quit_key_pressed(window, keys, cx));
     })
-    .capture_key_up(|event, _, cx| {
-        if cx.global::<QuitKey>().shown.is_some() && bound_keys(&event.keystroke, cx).is_some() {
+    .capture_key_up(|_, _, cx| {
+        // Any key: the modifier may be up already, so the keystroke need not be the shortcut.
+        if cx.global::<QuitKey>().shown.is_some() {
             let now = cx.background_executor().now();
             if let Some(shown) = &mut cx.global_mut::<QuitKey>().shown {
                 shown.released = Some(now);
@@ -107,14 +110,20 @@ pub(super) fn listen(el: Div) -> Div {
     })
 }
 
-/// Whether a press now, with the message showing, is a held key repeating ([`REPEAT_GAP`]).
+/// Whether a press now, not marked as held, is still a held key repeating under the message.
 fn repeats(cx: &App) -> bool {
-    let released = cx
-        .global::<QuitKey>()
-        .shown
-        .as_ref()
-        .and_then(|shown| shown.released);
-    released.is_some_and(|at| cx.background_executor().now().duration_since(at) < REPEAT_GAP)
+    let Some(shown) = &cx.global::<QuitKey>().shown else {
+        return false;
+    };
+    let now = cx.background_executor().now();
+    let since_release = shown.released.map(|at| now.duration_since(at));
+    is_repeat(since_release, cx.platform_info().os)
+}
+
+/// [`repeats`], given how long ago a key was let go, if one was since the message came. Linux
+/// reports every real release, so a press without one is a repeat; macOS marks its repeats.
+pub(super) fn is_repeat(since_release: Option<Duration>, os: OperatingSystem) -> bool {
+    since_release.map_or(os == OperatingSystem::Linux, |since| since < REPEAT_GAP)
 }
 
 /// `keystroke` as the OS writes it, if it is bound to Quit.
