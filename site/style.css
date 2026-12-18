@@ -179,6 +179,7 @@ h3 { margin: 0 0 6px; font-size: 16px; }
 .grid-2 { grid-template-columns: repeat(2, 1fr); }
 .card { min-width: 0; background: var(--surface); padding: 22px; }
 .card p { margin: 0; color: var(--muted); font-size: 15px; }
+.card .ticks li { font-size: 15px; }
 .card p + p, .card pre + p { margin-top: 12px; }
 .card .note { font-size: 13px; }
 
