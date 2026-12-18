@@ -18,6 +18,8 @@
 //!
 //! The total stays within the budget plus what sessions take in between two reports (a block
 //! per session, and up to 100 ms of lines), and the shown tab's own cap when it alone is over.
+//! A tab that shows several sessions at once splits that cap between them
+//! ([`super::LogOptions::buffer_share`]).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

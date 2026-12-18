@@ -128,16 +128,11 @@ impl Workspace {
             Err(why) => return Err((*why).to_owned()),
         };
         let problems = self.shown_problems(cx).expect("the row is drawn");
-        // Every drawn row of the same workload, by cluster, the row's own first.
+        // Every row of the same workload, drawn or not, by cluster, the row's own first.
         let mut plan: Plan = vec![(row.cluster.clone(), row.read.clone())];
-        for id in problems.row_ids() {
-            let Some(other) = problems.row_target(&id) else {
-                continue;
-            };
-            if other.logs.as_ref().ok() == Some(&subject)
-                && !plan.iter().any(|(cluster, _)| *cluster == other.cluster)
-            {
-                plan.push((other.cluster, other.read));
+        for (cluster, read) in problems.reads_of(&subject) {
+            if !plan.iter().any(|(planned, _)| *planned == cluster) {
+                plan.push((cluster, read));
             }
         }
         if !self.home_shown(cx) {
@@ -263,13 +258,15 @@ impl Workspace {
             let bound = self.bind_plan(&plan, cx)?;
             Ok((plan.0, bound))
         });
-        let (subject, bound) = match bound {
+        let (subject, mut bound) = match bound {
             Ok(bound) => bound,
             Err(why) => {
                 self.refuse(refused(Opening::Logs, &why), cx);
                 return;
             }
         };
+        // By name, so the same workload on the same clusters is one tab whichever row opened it.
+        bound.sort_by(|(a, _), (b, _)| a.cmp(b));
         // The tab is bound to every member's read too: once one is read on another
         // connection, opening it again makes a new tab rather than showing this one.
         let binding = {
@@ -285,9 +282,8 @@ impl Workspace {
             hasher.finish().max(1)
         };
         let names = self.cluster_names(cx);
-        // By name, so the same workload on the same clusters is one tab whichever row opened it.
-        let mut clusters: Vec<_> = bound.iter().map(|(cluster, _)| cluster.clone()).collect();
-        clusters.sort();
+        let clusters: Vec<_> = bound.iter().map(|(cluster, _)| cluster.clone()).collect();
+        let reading = bound.iter().filter(|(_, b)| b.is_ok()).count();
         let request = SetLogRequest {
             origin: clusters[0].clone(),
             subject: subject.clone(),
@@ -316,7 +312,7 @@ impl Workspace {
                                 &cluster,
                                 read_on,
                                 subject.clone(),
-                                SetLogRequest::options(),
+                                SetLogRequest::options(reading),
                             )
                         }),
                         shown,

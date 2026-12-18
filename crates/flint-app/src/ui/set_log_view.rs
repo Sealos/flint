@@ -12,10 +12,12 @@
 //!
 //! The fan-out is bounded: at most [`MAX_MEMBERS`] member sessions, each asking for at most
 //! [`TAIL_LINES`] lines per container to start with, and the tab keeps at most [`MEMBER_LINES`]
-//! of each member's newest lines.
+//! of each member's newest lines. The members share one session's buffer caps, so the tab shown
+//! holds no more than any other log tab, and a tab not shown does not merge until it is.
 
 // module-tests: set_log_view_tests.rs
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -96,10 +98,12 @@ impl SetLogRequest {
         }
     }
 
-    /// Follow from the newest [`TAIL_LINES`] lines of each container.
-    pub fn options() -> flint_core::LogOptions {
+    /// Follow from the newest [`TAIL_LINES`] lines of each container, as one of `reading`
+    /// sessions that share one tab's buffer.
+    pub fn options(reading: usize) -> flint_core::LogOptions {
         flint_core::LogOptions {
             tail_lines: Some(TAIL_LINES),
+            buffer_share: reading.clamp(1, MAX_MEMBERS) as u32,
             ..Default::default()
         }
     }
@@ -121,6 +125,44 @@ struct Member {
     refused: Option<String>,
     /// Its latest snapshot; `None` for a member not read.
     snapshot: Option<Arc<LogSnapshot>>,
+    /// Its newest lines, as taken from the buffer `taken` names.
+    newest: Vec<SetLine>,
+    /// The first and end ids of the lines `newest` was taken from: the same ones need no new read.
+    taken: Option<(u64, u64)>,
+}
+
+impl Member {
+    /// Takes the newest lines from the latest snapshot if its lines changed. Whether it did.
+    fn take_newest(&mut self, ix: usize) -> bool {
+        let (Some(session), Some(snapshot)) = (&self.session, &self.snapshot) else {
+            return false;
+        };
+        let cutoff = session.trim_cutoff();
+        let lines = &snapshot.lines;
+        let held = (lines.first_id().max(cutoff), lines.end_id());
+        if self.taken == Some(held) {
+            return false;
+        }
+        self.newest = newest_lines(ix, lines, cutoff, MEMBER_LINES);
+        self.taken = Some(held);
+        true
+    }
+
+    /// Its failed streams a retry can still reach: none once its session has ended.
+    fn failed_streams(&self) -> impl Iterator<Item = (&LogSession, &flint_core::StreamStatus)> {
+        let session = self.session.as_ref().filter(|s| s.can_retry());
+        let pods = self
+            .snapshot
+            .as_ref()
+            .filter(|s| !s.state.has_ended())
+            .and_then(|s| s.pods.as_ref());
+        session.zip(pods).into_iter().flat_map(|(session, pods)| {
+            pods.streams
+                .iter()
+                .filter(|s| failed_stream(s))
+                .map(move |stream| (session, stream))
+        })
+    }
 }
 
 /// One line of the merged view.
@@ -133,31 +175,33 @@ pub struct SetLine {
     pub text: Arc<str>,
 }
 
-/// Each member's newest `keep` lines, merged by time. A line without a timestamp keeps its
-/// place after the line before it in its own stream; lines of the same time keep their members'
-/// order, and each member's own order.
-pub fn merge(members: &[(usize, &LogLines, u64)], keep: usize) -> Vec<SetLine> {
-    let mut merged = Vec::new();
-    for &(member, lines, cutoff) in members {
-        // The member's own merged order: by time, a line without a timestamp kept after the
-        // line before it in its own stream. Its newest `keep` lines by that order.
-        let ordered = lines.ordered(LogOrder::Merged);
-        let mut kept: Vec<_> = ordered.iter().filter(|(id, _)| *id >= cutoff).collect();
-        let skip = kept.len().saturating_sub(keep);
-        kept.drain(..skip);
-        // Lines before the member's first timestamp take that timestamp, so they do not all
-        // sort ahead of every other member's lines.
-        let mut last = kept.iter().find_map(|(_, line)| line.timestamp);
-        for (_, line) in kept {
+/// The newest `keep` lines of member `member` from `cutoff` on, in its own merged order: by time,
+/// a line without a timestamp kept after the line before it in its own stream. Reads only those
+/// lines, however many the buffer holds. Each line carries the time it sorts by: its own, else
+/// the one before it; lines before the first timestamp take that one, so they do not all sort
+/// ahead of every other member's lines.
+pub fn newest_lines(member: usize, lines: &LogLines, cutoff: u64, keep: usize) -> Vec<SetLine> {
+    let ordered = lines.trimmed(cutoff).ordered(LogOrder::Merged);
+    let len = ordered.len();
+    let kept: Vec<_> = ordered.shown(len.saturating_sub(keep), len).collect();
+    let mut last = kept.iter().find_map(|(_, line)| line.timestamp);
+    kept.into_iter()
+        .map(|(_, line)| {
             last = line.timestamp.or(last);
-            merged.push(SetLine {
+            SetLine {
                 member,
                 timestamp: last,
                 source: line.source.clone(),
                 text: line.text.clone(),
-            });
-        }
-    }
+            }
+        })
+        .collect()
+}
+
+/// The members' lines ([`newest_lines`]) merged by time; lines of the same time keep their
+/// members' order, and each member's own order.
+pub fn merge<'a>(members: impl IntoIterator<Item = &'a [SetLine]>) -> Vec<SetLine> {
+    let mut merged: Vec<_> = members.into_iter().flatten().cloned().collect();
     // Stable: equal times keep the order they were pushed in, member by member.
     merged.sort_by_key(|line| line.timestamp);
     merged
@@ -190,11 +234,27 @@ pub fn member_status(snapshot: &LogSnapshot) -> String {
         LogState::Ended { error: Some(e), .. } => format!("ended: {e}"),
         LogState::Ended { .. } => "ended".to_owned(),
     };
+    let mut parts = vec![base];
     match failed {
-        0 => base,
-        1 => format!("{base}, 1 stream failed"),
-        n => format!("{base}, {n} streams failed"),
+        0 => {}
+        1 => parts.push("1 stream failed".to_owned()),
+        n => parts.push(format!("{n} streams failed")),
     }
+    // Containers with no stream at all: what is not read is said, never left out.
+    if let Some(pods) = &snapshot.pods
+        && !snapshot.state.has_ended()
+    {
+        if pods.waiting > 0 {
+            parts.push(format!("{} waiting to start", pods.waiting));
+        }
+        if pods.capped > 0 {
+            parts.push(format!(
+                "{} not read (at most {} streams at once)",
+                pods.capped, pods.max_streams
+            ));
+        }
+    }
+    parts.join(", ")
 }
 
 /// The tab's status from its members': live while any reads, failed once none can.
@@ -226,6 +286,13 @@ pub struct SetLogView {
     request: SetLogRequest,
     members: Vec<Member>,
     lines: Vec<SetLine>,
+    /// Whether the dock shows this tab. One it does not show takes snapshots without merging.
+    shown: Cell<bool>,
+    /// Snapshots arrived since `lines` was merged.
+    stale: bool,
+    /// Times the members' lines were merged.
+    #[cfg(test)]
+    merges: usize,
     scroll: UniformListScrollHandle,
     _pumps: Vec<Task<()>>,
 }
@@ -258,6 +325,8 @@ impl SetLogView {
                     session,
                     refused,
                     snapshot,
+                    newest: Vec::new(),
+                    taken: None,
                 }
             })
             .collect();
@@ -266,10 +335,14 @@ impl SetLogView {
             request,
             members,
             lines: Vec::new(),
+            shown: Cell::new(false),
+            stale: true,
+            #[cfg(test)]
+            merges: 0,
             scroll: UniformListScrollHandle::new(),
             _pumps: pumps,
         };
-        view.remerge();
+        view.refresh(cx);
         view
     }
 
@@ -293,13 +366,37 @@ impl SetLogView {
             return;
         };
         member.snapshot = Some(snapshot);
+        self.stale = true;
+        // A tab not shown merges when it is drawn next.
+        if self.shown.get() {
+            self.refresh(cx);
+        }
+        cx.notify();
+    }
+
+    /// Merges what arrived since the last merge, reading again only the members whose lines
+    /// changed, and follows the newest line if it was in view.
+    fn refresh(&mut self, cx: &App) {
+        if !std::mem::take(&mut self.stale) {
+            return;
+        }
+        let mut changed = false;
+        for (ix, member) in self.members.iter_mut().enumerate() {
+            changed |= member.take_newest(ix);
+        }
+        if !changed {
+            return;
+        }
         let follow = self.at_end(cx);
-        self.remerge();
+        self.lines = merge(self.members.iter().map(|m| m.newest.as_slice()));
+        #[cfg(test)]
+        {
+            self.merges += 1;
+        }
         if follow && !self.lines.is_empty() {
             self.scroll
                 .scroll_to_item(self.lines.len() - 1, ScrollStrategy::Bottom);
         }
-        cx.notify();
     }
 
     /// Whether the newest line is in view, so new lines keep it there.
@@ -310,19 +407,6 @@ impl SetLogView {
         -offset.y >= max.y - at_base(LINE_HEIGHT).to_pixels(cx.theme().font_size)
     }
 
-    fn remerge(&mut self) {
-        let views: Vec<_> = self
-            .members
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, m)| {
-                let (session, snapshot) = (m.session.as_ref()?, m.snapshot.as_ref()?);
-                Some((ix, &snapshot.lines, session.trim_cutoff()))
-            })
-            .collect();
-        self.lines = merge(&views, MEMBER_LINES);
-    }
-
     #[cfg(test)]
     pub fn request(&self) -> &SetLogRequest {
         &self.request
@@ -331,6 +415,7 @@ impl SetLogView {
     /// Tells every member's session whether this tab is the one shown: the shared log budget
     /// trims the sessions of tabs not shown first.
     pub fn set_shown(&self, shown: bool) {
+        self.shown.set(shown);
         for session in self.members.iter().filter_map(|m| m.session.as_ref()) {
             session.set_shown(shown);
         }
@@ -338,22 +423,8 @@ impl SetLogView {
 
     /// Asks each member's failed pod streams to start again: each session's own retry.
     pub fn retry_failed(&mut self, cx: &mut Context<Self>) {
-        for member in &self.members {
-            let (Some(session), Some(pods)) = (
-                &member.session,
-                member.snapshot.as_ref().and_then(|s| s.pods.as_ref()),
-            ) else {
-                continue;
-            };
-            for stream in &pods.streams {
-                if failed_stream(stream) {
-                    session.retry_stream(
-                        stream.source.pod(),
-                        &stream.uid,
-                        stream.source.container(),
-                    );
-                }
-            }
+        for (session, stream) in self.members.iter().flat_map(Member::failed_streams) {
+            session.retry_stream(stream.source.pod(), &stream.uid, stream.source.container());
         }
         cx.notify();
     }
@@ -377,12 +448,9 @@ impl SetLogView {
     }
 
     fn has_failed_streams(&self) -> bool {
-        self.members.iter().any(|m| {
-            m.snapshot
-                .as_ref()
-                .and_then(|s| s.pods.as_ref())
-                .is_some_and(|pods| pods.streams.iter().any(failed_stream))
-        })
+        self.members
+            .iter()
+            .any(|m| m.failed_streams().next().is_some())
     }
 
     /// Each member as the header says it: its name and what it is doing, or why it is not read.
@@ -426,9 +494,15 @@ impl SetLogView {
 
     fn status_text(&self) -> String {
         let reading = self.members.iter().filter(|m| m.session.is_some()).count();
+        // From the snapshots, so a tab not merged while hidden still counts right.
+        let lines: usize = self
+            .members
+            .iter()
+            .filter_map(|m| m.snapshot.as_ref())
+            .map(|s| s.lines.len().min(MEMBER_LINES))
+            .sum();
         format!(
-            "{} lines from {reading} of {} clusters",
-            self.lines.len(),
+            "{lines} lines from {reading} of {} clusters",
             self.members.len()
         )
     }
@@ -562,6 +636,7 @@ impl DockItem for SetLogView {
 
 impl Render for SetLogView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh(cx);
         let theme = cx.theme().clone();
         let members = self
             .member_lines()

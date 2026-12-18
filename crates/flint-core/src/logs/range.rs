@@ -65,6 +65,7 @@ mod tests {
             previous: true,
             tail_lines: Some(7),
             since: Some(LogSince::Seconds(9)),
+            buffer_share: 2,
         };
         let at: Timestamp = "2024-05-01T12:00:00Z".parse().unwrap();
         let of = |range: LogRange| range.apply(base.clone());

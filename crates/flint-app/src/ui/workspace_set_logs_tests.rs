@@ -298,3 +298,33 @@ async fn a_row_on_one_cluster_has_nothing_to_merge(cx: &mut TestAppContext) {
     );
     assert!(set_log_tabs(cx, &t).is_empty());
 }
+
+// Opened from either cluster's row, the tab has the same key and binding, so the second finds
+// the first while its streams are live.
+#[gpui_kit::test]
+async fn either_clusters_row_names_the_same_tab(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, alpha) = home_with_web_on_both(cx, dir.path(), false).await;
+    connect_beta(cx, &t);
+    let beta = t.workspace.read_with(cx, |ws, cx| {
+        let ids = ws.home_problems(cx).row_ids();
+        ids.into_iter().find(|id| *id != alpha).unwrap()
+    });
+    let mut opened = Vec::new();
+    for row in [alpha, beta] {
+        t.dispatch(cx, "home::OpenProblemLogsAcross", json!({ "row": row }))
+            .unwrap();
+        opened.push(t.workspace.read_with(cx, |ws, cx| {
+            let dock = ws.dock.read(cx);
+            // The sessions may have ended by now (this core connects to nothing), which opens
+            // a new tab; its identity must be the same either way.
+            let id = *dock.tab_ids().last().expect("a tab");
+            let tab = dock.tab(id).expect("the tab");
+            (
+                tab.item(cx).tab_key(),
+                dock.tab_cluster(id).expect("its cluster").0.clone(),
+            )
+        }));
+    }
+    assert_eq!(opened[0], opened[1]);
+}
