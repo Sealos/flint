@@ -199,15 +199,29 @@ impl ProblemCounts {
             .fold(0, |total, count| total.saturating_add(*count))
     }
 
+    /// Known problems for card status and ordering. A high warning-event rate counts as
+    /// one problem, regardless of how many events were seen in the hour.
+    pub fn problem_total(&self, thresholds: &Thresholds) -> u32 {
+        ProblemCategory::ALL.into_iter().fold(0, |total, category| {
+            let count = match category {
+                ProblemCategory::WarningEvents => {
+                    u32::from(self.level(category, thresholds) == ThresholdLevel::Warning)
+                }
+                _ => self.get(category).unwrap_or_default(),
+            };
+            total.saturating_add(count)
+        })
+    }
+
     /// How many categories could not be read.
     fn unknown_categories(&self) -> usize {
         self.counts.iter().filter(|count| count.is_none()).count()
     }
 
     /// This cluster's place in a worst-first order. See [`AttentionRank`].
-    pub fn attention_rank(&self) -> AttentionRank {
+    pub fn attention_rank(&self, thresholds: &Thresholds) -> AttentionRank {
         AttentionRank {
-            known_problems: Reverse(self.known_total()),
+            known_problems: Reverse(self.problem_total(thresholds)),
             unknown_categories: Reverse(self.unknown_categories()),
         }
     }
@@ -241,7 +255,7 @@ impl ProblemCounts {
 /// unreadable cluster, while any unknown category sorts ahead of a fully healthy cluster.
 ///
 /// Clusters with the same two numbers rank equal, whichever categories they fall in. Known
-/// problems saturate as in [`ProblemCounts::known_total`]. Callers that need a stable display
+/// problems saturate as in [`ProblemCounts::problem_total`]. Callers that need a stable display
 /// order break ties themselves, for example by cluster name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AttentionRank {

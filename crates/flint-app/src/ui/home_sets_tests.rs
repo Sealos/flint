@@ -399,6 +399,31 @@ fn mixed_causes_are_listed_in_coverage_order() {
 }
 
 #[test]
+fn a_saved_set_ignores_warning_events_below_the_members_threshold() {
+    use super::super::dashboard::cluster_card::{CardTone, WORRY_NONE};
+    use flint_core::dashboard::ProblemCategory;
+    use flint_core::thresholds::ThresholdMetric;
+
+    let limit = Thresholds::default().get(ThresholdMetric::WarningEventsLastHour);
+    for (events, worry, tone) in [
+        (limit - 1, WORRY_NONE, CardTone::Plain),
+        (limit, WORRY_WARNING, CardTone::Warning),
+    ] {
+        let mut member = card_of("b", CardState::Live, &[]);
+        member.counts = ProblemCounts::from_fn(|category| {
+            Some(if category == ProblemCategory::WarningEvents {
+                events
+            } else {
+                0
+            })
+        });
+        let cards = [card_of("a", CardState::Live, &[]), member];
+        let sets = ranked(&[set("s", &["a", "b"])], &cards);
+        assert_eq!((sets[0].worry, sets[0].tone), (worry, tone));
+    }
+}
+
+#[test]
 fn problems_counted_without_listed_problems_says_problems_found_not_yet_listed() {
     let mut counted = card_of("b", CardState::Live, &[]);
     counted.counts = ProblemCounts::from_fn(|_| Some(1));

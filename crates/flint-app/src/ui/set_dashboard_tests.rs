@@ -57,6 +57,7 @@ fn card_with(cluster: &str, state: CardState, failing: Option<u32>, feed: &str) 
         tag: None,
         tiles: tiles(count),
         counts: ProblemCounts::from_fn(count),
+        thresholds: Default::default(),
         level: ThresholdLevel::Healthy,
         cpu: None,
         memory: None,

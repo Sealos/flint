@@ -750,7 +750,7 @@ const fn category_label(category: ProblemCategory) -> &'static str {
     match category {
         ProblemCategory::FailingPods => "Failing pods",
         ProblemCategory::NotReadyNodes => "Nodes not ready",
-        ProblemCategory::WarningEvents => "Warning events",
+        ProblemCategory::WarningEvents => "Warning events · 1 h",
         ProblemCategory::PendingClaims => "Pending claims",
         ProblemCategory::FailedJobs => "Failed jobs",
         ProblemCategory::ShortWorkloads => "Short workloads",

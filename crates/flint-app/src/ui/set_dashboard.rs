@@ -144,7 +144,7 @@ pub(in crate::ui) fn assemble(mut cards: Vec<SetCard>) -> SetDashboardModel {
             (
                 Reverse(card.worry()),
                 Reverse(card.problem_count()),
-                card.counts.attention_rank(),
+                card.counts.attention_rank(&card.thresholds),
             )
         };
         (rank(a), &a.shown, &a.cluster).cmp(&(rank(b), &b.shown, &b.cluster))

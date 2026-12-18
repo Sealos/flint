@@ -36,6 +36,7 @@ fn card(cluster: &str, state: CardState, failing: Option<u32>) -> SetCard {
             })
             .collect(),
         counts: ProblemCounts::from_fn(count),
+        thresholds: Default::default(),
         level: ThresholdLevel::Healthy,
         cpu: None,
         memory: None,

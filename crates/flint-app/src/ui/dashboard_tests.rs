@@ -380,7 +380,7 @@ fn missing_events_and_claims_explain_their_own_reads() {
         let events = tile(&model, ProblemCategory::WarningEvents);
         assert_eq!(
             events.description(),
-            format!("Warning events: cannot be checked: {reason}")
+            format!("Warning events · 1 h: cannot be checked: {reason}")
         );
         assert_eq!(
             events.missing.tile_note(),
@@ -613,6 +613,61 @@ fn one_node_capacity(cpu: u64, memory: u64) -> ClusterCapacity {
             pods: Some(0),
         }]),
     }
+}
+
+#[test]
+fn warning_events_only_raise_card_worry_at_the_members_hourly_threshold() {
+    use cluster_card::{CardTone, WORRY_NONE, WORRY_WARNING};
+
+    let member = |name: &str, events: usize, threshold| {
+        let mut overrides = ThresholdOverrides::default();
+        overrides
+            .set(ThresholdMetric::WarningEventsLastHour, Some(threshold))
+            .unwrap();
+        let mut telemetry =
+            ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+        telemetry.snapshot = Arc::new(checked());
+        telemetry.reads.pending_claims = SideRead::Current(Arc::from([]));
+        telemetry.reads.warning_events = SideRead::Current(
+            (0..events)
+                .map(|i| warning(&format!("pod-{i}"), ago(60)))
+                .collect(),
+        );
+        cluster_card::card(
+            cluster_card::ClusterRead {
+                definition: 0,
+                fingerprint: 0,
+                cluster: name.into(),
+                shown: name.into(),
+                tag: None,
+                blocked: None,
+                telemetry: Some(telemetry),
+                server: String::new(),
+                thresholds: Thresholds::default().merged(&overrides),
+            },
+            now(),
+        )
+    };
+    let below = member("b", 58, 60);
+    assert_eq!(below.problem_count(), 0);
+    assert_eq!((below.worry(), below.tone()), (WORRY_NONE, CardTone::Plain));
+    assert!(below.description().contains("Warning events · 1 h: 58"));
+    assert!(!below.description().contains("High warning-event rate"));
+
+    let high = member("c", 58, 50);
+    assert_eq!(
+        (high.worry(), high.tone()),
+        (WORRY_WARNING, CardTone::Warning)
+    );
+    assert!(high.note().unwrap().contains("High warning-event rate"));
+
+    let model = set::assemble(vec![below, high, member("a", 0, 60)]);
+    let order: Vec<_> = model
+        .cards
+        .iter()
+        .map(|card| card.cluster.as_str())
+        .collect();
+    assert_eq!(order, ["c", "a", "b"]);
 }
 
 #[test]
@@ -1058,7 +1113,7 @@ async fn draws_a_full_dashboard(cx: &mut TestAppContext) {
     let (window, _) = open(cx, model);
     assert_eq!(
         label(cx, window, tile_id(&first)).as_deref(),
-        Some("Warning events: 2")
+        Some("Warning events · 1 h: 2")
     );
     assert_eq!(
         label(cx, window, tile_content_id(&first)).as_deref(),
