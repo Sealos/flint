@@ -12,6 +12,7 @@ use flint_core::redact::safe_error_summary;
 use flint_core::settings::{
     self, HomeLayout, ListSort, ListWidths, PaneWidths, SavedColumnWidths, State,
 };
+use jiff::Timestamp;
 
 pub struct UiState {
     dir: PathBuf,
@@ -224,6 +225,20 @@ impl UiState {
             return None;
         }
         self.state.home_layout = layout;
+        Some(self.to_save())
+    }
+
+    /// When the user last looked at Flint, for Home's "Since you last looked" summary.
+    pub fn last_looked_at(&self) -> Option<Timestamp> {
+        self.state.last_looked_at
+    }
+
+    /// Remembers when the user last looked at Flint. Returns what to save if anything changed.
+    pub fn set_last_looked_at(&mut self, at: Option<Timestamp>) -> Option<(PathBuf, State)> {
+        if self.state.last_looked_at == at {
+            return None;
+        }
+        self.state.last_looked_at = at;
         Some(self.to_save())
     }
 
@@ -555,6 +570,37 @@ mod tests {
         assert_eq!(reloaded.home_layout(), None);
         let text = std::fs::read_to_string(dir.path().join(settings::STATE_FILE)).unwrap();
         assert!(!text.contains("home_layout"), "{text}");
+    }
+
+    #[test]
+    fn last_looked_at_persists_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ui = UiState::load(dir.path().to_owned());
+        assert_eq!(ui.last_looked_at(), None);
+        assert!(ui.set_last_looked_at(None).is_none());
+
+        let t1: Timestamp = "2026-12-18T14:30:00Z".parse().unwrap();
+        save(ui.set_last_looked_at(Some(t1)).unwrap());
+        assert!(ui.set_last_looked_at(Some(t1)).is_none());
+
+        let mut reloaded = UiState::load(dir.path().to_owned());
+        assert_eq!(reloaded.last_looked_at(), Some(t1));
+        let text = std::fs::read_to_string(dir.path().join(settings::STATE_FILE)).unwrap();
+        assert!(
+            text.contains("last_looked_at = \"2026-12-18T14:30:00Z\""),
+            "{text}"
+        );
+
+        let t2: Timestamp = "2026-12-18T16:45:12Z".parse().unwrap();
+        save(reloaded.set_last_looked_at(Some(t2)).unwrap());
+        let mut reloaded = UiState::load(dir.path().to_owned());
+        assert_eq!(reloaded.last_looked_at(), Some(t2));
+
+        save(reloaded.set_last_looked_at(None).unwrap());
+        let reloaded = UiState::load(dir.path().to_owned());
+        assert_eq!(reloaded.last_looked_at(), None);
+        let text = std::fs::read_to_string(dir.path().join(settings::STATE_FILE)).unwrap();
+        assert!(!text.contains("last_looked_at"), "{text}");
     }
 
     #[test]

@@ -609,6 +609,31 @@ impl RecentAlert {
             event: self.event.clone(),
         })
     }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn for_test(
+        notification: Notification,
+        event: AlertEvent,
+        origin: AlertOrigin,
+        delivery: Delivery,
+        at: Timestamp,
+        earlier_run: bool,
+        acknowledged: bool,
+    ) -> Self {
+        let id = format!("id-{}", notification.tag);
+        Self {
+            notification,
+            event,
+            origin,
+            delivery,
+            acknowledged,
+            snoozed_until: None,
+            at,
+            id,
+            revision: 0,
+            earlier_run,
+        }
+    }
 }
 
 /// Decides what to notify about from each pass; see the [module docs](self).
@@ -2267,6 +2292,11 @@ impl AlertCenter {
             .filter(|r| !r.earlier_run && !matches!(r.event, AlertEvent::FleetSummary(_)))
             .find(|r| *r.notification.cluster == *cluster.info.name && r.origin.holds(cluster))
             .map(|r| r.notification.body.clone())
+    }
+
+    /// Every incident currently in the inbox, newest first (current run and earlier runs).
+    pub(in crate::ui) fn recent_alerts(&self) -> impl Iterator<Item = &RecentAlert> {
+        self.tracker.recent()
     }
 
     #[cfg(any(test, feature = "automation"))]

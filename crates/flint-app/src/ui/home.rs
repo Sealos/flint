@@ -38,6 +38,7 @@ use super::registry::{
     CycleHomeSeverityFilter, FocusHomeProblems, FocusNextHomeCard, FocusPreviousHomeCard,
     SelectCluster, ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder, ToggleKeepWatching,
 };
+use super::since_last_looked::SinceLastLooked;
 
 /// Horizontal padding on each side of the Home scroll area (`px_6` = 24 px).
 pub(super) const HOME_PAD_X: f32 = 24.;
@@ -858,6 +859,8 @@ pub(super) struct HomeView<'a> {
     pub healthy_expanded: bool,
     /// Active Home filter (name follows the sidebar filter; set/severity/coverage are local).
     pub filter: HomeFilter,
+    /// New and resolved incidents per cluster since the user last looked (#1307).
+    pub since_last_looked: Option<SinceLastLooked>,
     /// Why the last Sign in was refused.
     pub error: Option<String>,
 }
@@ -1668,6 +1671,9 @@ pub(super) fn render(
                         el.child(super::version_skew::render(line, theme))
                     }),
             )
+        })
+        .when_some(view.since_last_looked.as_ref(), |el, summary| {
+            el.child(super::since_last_looked::render(summary, theme))
         })
         .when_some(view.error.clone(), |el, error| {
             el.child(
@@ -2625,6 +2631,7 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
+                        since_last_looked: None,
                         error: None,
                     },
                     &actions,
@@ -2817,6 +2824,7 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
+                        since_last_looked: None,
                         error: None,
                     },
                     &actions,
@@ -2979,6 +2987,7 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
+                        since_last_looked: None,
                         error: None,
                     },
                     &actions,
@@ -3140,6 +3149,7 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
+                        since_last_looked: None,
                         error: None,
                     },
                     &actions,

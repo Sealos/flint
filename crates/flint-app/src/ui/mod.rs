@@ -103,6 +103,7 @@ mod settings_thresholds_tests;
 mod settings_view;
 #[cfg(test)]
 mod settings_view_tests;
+mod since_last_looked;
 mod single_instance;
 mod startup;
 #[cfg(test)]

@@ -936,6 +936,41 @@ pub struct State {
     /// (compact table above the default cluster-count threshold).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_layout: Option<HomeLayout>,
+    /// When the user last looked at Flint (RFC 3339 timestamp), for Home's "Since you last looked"
+    /// summary (#1307). Missing before the window has ever lost focus or closed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "option_timestamp"
+    )]
+    pub last_looked_at: Option<jiff::Timestamp>,
+}
+
+mod option_timestamp {
+    use jiff::Timestamp;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &Option<Timestamp>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(ts) => serializer.serialize_str(&ts.to_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Timestamp>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let Some(text) = Option::<String>::deserialize(deserializer)? else {
+            return Ok(None);
+        };
+        text.parse::<Timestamp>()
+            .map(Some)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// How the Home screen lays out watched clusters (`state.toml`).
