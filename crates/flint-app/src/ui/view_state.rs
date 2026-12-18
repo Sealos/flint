@@ -624,7 +624,7 @@ impl Banner {
 /// The open command palette: what was typed, what it asks for, and the rows it lists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PaletteState {
-    /// `actions` (Cmd-Shift-P), `resources` (Cmd-P), or `clusters` (Cmd-K).
+    /// `actions` (Cmd-Shift-P), `resources` (Cmd-P), `clusters` (Cmd-K), or `problems` (Cmd-Shift-M).
     pub mode: &'static str,
     pub query: String,
     /// The action whose argument it asks for, by name (`logs::OpenSelectorLogs`), or `null`

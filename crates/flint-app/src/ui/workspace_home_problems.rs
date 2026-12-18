@@ -7,19 +7,26 @@
 
 // module-tests: workspace_home_problems_tests.rs
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use flint_core::SlotBinding;
 use flint_core::dashboard::ProblemCategory;
 use flint_core::handle::ReadPin;
+use flint_core::problem_list::{self, ClusterInput};
+use flint_core::problems::ProblemSeverity;
 use gpui_kit::*;
 
 use super::super::Workspace;
 use super::super::forwards::{Confirmed, SWITCH_QUESTION};
 use crate::ui::clusters::PickedCluster;
+use crate::ui::dashboard::cluster_card::counted_problems;
+use crate::ui::dashboard::cross_cluster::problem_target;
 use crate::ui::dashboard::{HELM_RELEASES_KIND, ProblemList, counted_list, set::category_named};
+use crate::ui::palette::Choice;
 use crate::ui::registry::{
-    ActionError, OpenCrossClusterProblem, OpenHomeProblemList, OpenObject, ShowHelmReleases,
+    ActionError, OpenCrossClusterProblem, OpenHomeProblemList, OpenObject, SelectProblem,
+    ShowHelmReleases,
 };
 
 #[cfg(test)]
@@ -48,6 +55,9 @@ pub(in crate::ui) struct ProblemActivation {
     /// Home was opened while an activation was out: the cluster it moves to is no one's
     /// navigation, so Home stays, until the next navigation.
     pub(in crate::ui) adopt: bool,
+    /// The last accepted keyboard pick. The open object alone cannot distinguish
+    /// containers in one Pod, and a Helm tab can leave a different object selected.
+    cursor: Option<String>,
     _activate_problem: Vec<Task<()>>,
     /// Ends the wait for a fuller discovery.
     _partial_wait: Option<Task<()>>,
@@ -65,6 +75,7 @@ pub(in crate::ui) struct Reselect {
 #[derive(Clone)]
 enum ProblemClick {
     Row(OpenCrossClusterProblem),
+    Watched(SelectProblem),
     Count(OpenHomeProblemList),
 }
 
@@ -97,6 +108,8 @@ pub(in crate::ui) struct PendingProblem {
     pub(in crate::ui) epoch: u64,
     /// The running set at the click. A different one opened since is not this click's.
     pub(in crate::ui) set: Option<EntityId>,
+    /// Return focus to the workspace after a keyboard pick.
+    keyboard: bool,
     /// The discovery that could not vouch for every API group and left the object unopened: the
     /// click waits for the next one, and is refused if that fails as well.
     pub(in crate::ui) partial: Option<Arc<flint_core::ClusterDiscovery>>,
@@ -123,7 +136,163 @@ impl ProblemActivation {
     }
 }
 
+struct WatchedProblem {
+    choice: Choice,
+    object: OpenObject,
+}
+
 impl Workspace {
+    /// Home stops refreshing its cards while a resource is open. Read only the
+    /// current feeds here, with Home's settling filter and without its display cap.
+    fn watched_problems(&self, cx: &App) -> Vec<WatchedProblem> {
+        let model = self.model.read(cx);
+        let names = model.names();
+        let sources: HashMap<_, _> = model
+            .clusters
+            .iter()
+            .filter_map(|summary| {
+                let cluster = summary.info.name.as_str();
+                if summary.paused || summary.info.server.is_none() {
+                    return None;
+                }
+                #[cfg(test)]
+                if self.home.frozen {
+                    let status = model
+                        .keep_watching(cluster)
+                        .map_or(flint_core::keep_watching::KeepWatching::Off, |view| {
+                            view.status
+                        });
+                    let card = self.home_card(cluster, status, cx)?;
+                    if !model.coverage(summary).watching()
+                        || Some(&card.card.server) != summary.info.server.as_ref()
+                    {
+                        return None;
+                    }
+                    return Some((cluster, (summary, card.card.problems.clone()?)));
+                }
+                let status = model.core().cluster_status(cluster)?;
+                if status.generation != summary.generation || !status.presence.watching() {
+                    return None;
+                }
+                let feed = status.telemetry?;
+                if feed.carried || feed.snapshot.problem_badge().is_none() {
+                    return None;
+                }
+                Some((cluster, (summary, counted_problems(&feed.snapshot))))
+            })
+            .collect();
+        let inputs = sources
+            .iter()
+            .map(|(&cluster, (_, problems))| ClusterInput::Covered { cluster, problems });
+        problem_list::build_capped(inputs, jiff::Timestamp::now(), usize::MAX)
+            .rows
+            .into_iter()
+            .map(|row| {
+                let summary = sources[row.cluster.as_str()].0;
+                let (label, object) = problem_target(&row, summary.info.server.clone());
+                let severity = match row.severity {
+                    ProblemSeverity::Critical => "Critical",
+                    ProblemSeverity::Warning => "Warning",
+                };
+                let shown = names.exact(&row.cluster);
+                // Use the grouped owner when present, so a change of representative
+                // Pod does not move the cursor. A bare container includes its Pod uid.
+                let subject = match &row.owner {
+                    Some(owner) if row.count > 1 => format!("{owner:?}"),
+                    _ => format!("{:?}", row.subject),
+                };
+                let value = format!(
+                    "{:?}/{:?}/{:?}/{:?}/{subject}",
+                    row.cluster,
+                    summary.slot_binding(),
+                    row.kind,
+                    object.namespace
+                );
+                let choice = Choice {
+                    value,
+                    label: format!("{shown} · {label}"),
+                    detail: Some(format!("{severity} · {}", row.summary)),
+                    aliases: vec![format!(
+                        "{} {label} {severity} {}",
+                        row.cluster, row.summary
+                    )],
+                };
+                WatchedProblem { choice, object }
+            })
+            .collect()
+    }
+
+    pub(in crate::ui::workspace) fn problem_choices(&self, cx: &App) -> Vec<Choice> {
+        self.watched_problems(cx)
+            .into_iter()
+            .map(|row| row.choice)
+            .collect()
+    }
+
+    pub(in crate::ui::workspace) fn step_problem(
+        &mut self,
+        step: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.watched_problems(cx);
+        if rows.is_empty() {
+            self.refuse("No known problems on watched clusters.".into(), cx);
+            return;
+        }
+        let current = rows
+            .iter()
+            .position(|row| Some(&row.choice.value) == self.home.cursor.as_ref());
+        let index = match current {
+            Some(at) => crate::ui::palette_model::step(at, rows.len(), step),
+            None if step < 0 => rows.len() - 1,
+            None => 0,
+        };
+        let row = rows.into_iter().nth(index).expect("wrapped index");
+        self.open_watched_problem(row, &Confirmed::none(), window, cx);
+    }
+
+    pub(in crate::ui::workspace) fn select_problem(
+        &mut self,
+        pick: &SelectProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_problem_confirmed(
+            &ProblemClick::Watched(pick.clone()),
+            &Confirmed::none(),
+            window,
+            cx,
+        );
+    }
+
+    fn open_watched_problem(
+        &mut self,
+        row: WatchedProblem,
+        confirmed: &Confirmed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cluster = row.object.cluster.as_deref().expect("a watched cluster");
+        let summary = self
+            .cluster_summary(cluster, cx)
+            .expect("from watched clusters");
+        let checked = (
+            summary.read_pin(),
+            summary.slot_binding(),
+            Destination::Object(row.object),
+        );
+        self.open_problem_checked(
+            &ProblemClick::Watched(SelectProblem {
+                problem: row.choice.value,
+            }),
+            checked,
+            confirmed,
+            window,
+            cx,
+        );
+    }
+
     /// A row can only open while the dashboard still shows data from its cluster and server.
     pub(in crate::ui::workspace) fn check_cross_cluster_problem(
         &self,
@@ -243,27 +412,41 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.with_confirmed(confirmed, |ws| {
-            ws.open_problem_checked(action, confirmed, window, cx)
-        });
+        let checked = match action {
+            ProblemClick::Row(row) => self
+                .check_cross_cluster_problem(row, cx)
+                .map(|(pin, slot)| (pin, slot, Destination::Object(row.object.clone()))),
+            ProblemClick::Watched(pick) => {
+                let Some(row) = self
+                    .watched_problems(cx)
+                    .into_iter()
+                    .find(|row| row.choice.value == pick.problem)
+                else {
+                    self.refuse("This problem is no longer on a watched cluster.".into(), cx);
+                    return;
+                };
+                self.with_confirmed(confirmed, |ws| {
+                    ws.open_watched_problem(row, confirmed, window, cx)
+                });
+                return;
+            }
+            ProblemClick::Count(count) => self.check_home_problem_list(count, cx),
+        };
+        if let Ok(checked) = checked {
+            self.with_confirmed(confirmed, |ws| {
+                ws.open_problem_checked(action, checked, confirmed, window, cx)
+            });
+        }
     }
 
     fn open_problem_checked(
         &mut self,
         action: &ProblemClick,
+        (pin, slot, destination): (ReadPin, SlotBinding, Destination),
         confirmed: &Confirmed,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let checked = match action {
-            ProblemClick::Row(row) => self
-                .check_cross_cluster_problem(row, cx)
-                .map(|(pin, slot)| (pin, slot, Destination::Object(row.object.clone()))),
-            ProblemClick::Count(count) => self.check_home_problem_list(count, cx),
-        };
-        let Ok((pin, slot, destination)) = checked else {
-            return;
-        };
         let again = action.clone();
         if self.asks_before_leaving(window, cx, move |ws, window, cx| {
             ws.open_problem_confirmed(&again, &Confirmed::none(), window, cx);
@@ -276,11 +459,12 @@ impl Workspace {
         }) {
             return;
         }
-        let cluster = match action {
-            ProblemClick::Row(row) => row.object.cluster.as_deref().expect("checked above"),
-            ProblemClick::Count(count) => &count.cluster,
+        let cluster = match (&destination, action) {
+            (Destination::Object(object), _) => object.cluster.clone().expect("checked above"),
+            (_, ProblemClick::Count(count)) => count.cluster.clone(),
+            _ => unreachable!("problem rows open objects"),
         };
-        let mv = self.switch_move(cluster, self.sets.is_open());
+        let mv = self.switch_move(&cluster, self.sets.is_open());
         let again = action.clone();
         if self.asks_before_ending_forwards(
             &mv,
@@ -295,7 +479,13 @@ impl Workspace {
             return;
         }
         self.expect_forward_ends(&mv, cx);
-        self.begin_destination(cluster, destination, slot, pin, window, cx);
+        let keyboard = if let ProblemClick::Watched(pick) = action {
+            self.home.cursor = Some(pick.problem.clone());
+            true
+        } else {
+            false
+        };
+        self.begin_destination(&cluster, (pin, slot, destination), keyboard, window, cx);
     }
 
     /// The click on a problem, once the dashboard it is on and anything open have agreed.
@@ -311,15 +501,20 @@ impl Workspace {
             .cluster
             .clone()
             .expect("a problem row names its cluster");
-        self.begin_destination(&cluster, Destination::Object(object), slot, pin, window, cx);
+        self.begin_destination(
+            &cluster,
+            (pin, slot, Destination::Object(object)),
+            false,
+            window,
+            cx,
+        );
     }
 
     fn begin_destination(
         &mut self,
         cluster: &str,
-        destination: Destination,
-        slot: SlotBinding,
-        pin: ReadPin,
+        (pin, slot, destination): (ReadPin, SlotBinding, Destination),
+        keyboard: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -335,6 +530,7 @@ impl Workspace {
             slot,
             epoch,
             set: self.sets.running.as_ref().map(|r| r.list.entity_id()),
+            keyboard,
             partial: None,
         });
         // Opened at once only with no activation out: a later answer to an earlier one would
@@ -542,6 +738,14 @@ impl Workspace {
             Destination::Helm => {
                 self.show_helm_releases(&ShowHelmReleases::of(pending.cluster), window, cx)
             }
+        }
+        if pending.keyboard {
+            // Again once the opened tab or list has settled: an existing tab claims focus
+            // when it is shown.
+            cx.defer_in(window, |ws, window, cx| {
+                window.focus(&ws.focus, cx);
+                crate::ui::focus::release_unfocused_input(window, cx);
+            });
         }
         cx.notify();
         true

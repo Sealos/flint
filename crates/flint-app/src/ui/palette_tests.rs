@@ -248,6 +248,27 @@ async fn lists_available_actions_with_categories_and_shortcuts(cx: &mut TestAppC
     );
 }
 
+#[gpui_kit::test]
+async fn problem_navigation_is_available_from_the_palette_without_known_problems(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    open_palette(cx, &t).await;
+    t.type_text(cx, "problem");
+    let actions = shown(cx, &t);
+    for command in ["Go to Problem", "Next Problem", "Previous Problem"] {
+        assert!(labels(&actions).contains(&command));
+    }
+    t.press(cx, "escape");
+    t.press_key_of(cx, "palette::ToggleProblemSwitcher");
+    let picker = shown(cx, &t);
+    assert_eq!(picker.mode, "problems");
+    assert!(picker.rows.is_empty());
+    t.press(cx, "backspace");
+    assert!(palette_closed(cx, &t));
+}
+
 // covers #1069: the direct picker runs Select Cluster, and every accepted pick counts.
 #[gpui_kit::test]
 async fn cluster_picker_selects_and_remembers_clusters(cx: &mut TestAppContext) {
@@ -273,7 +294,10 @@ async fn cluster_picker_selects_and_remembers_clusters(cx: &mut TestAppContext) 
 
     t.type_text(cx, "bta");
     assert_eq!(selected(&shown(cx, &t)), "Production");
-    assert_eq!(shown(cx, &t).rows[0].detail.as_deref(), Some("kind-beta"));
+    assert_eq!(
+        shown(cx, &t).rows[0].detail.as_deref(),
+        Some("Not watched · kind-beta")
+    );
     t.press(cx, "enter");
     let workspace = t.workspace.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| {

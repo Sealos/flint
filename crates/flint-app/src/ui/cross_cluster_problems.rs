@@ -193,6 +193,37 @@ struct Row {
     count: usize,
 }
 
+/// The same label and destination for a dashboard row and keyboard navigation,
+/// including a controller grouping several findings and a Helm release.
+pub(in crate::ui) fn problem_target(
+    row: &problem_list::ProblemRow,
+    server: Option<String>,
+) -> (String, OpenObject) {
+    let scope = OpenScope {
+        cluster: row.cluster.clone(),
+        server,
+    };
+    let (kind, _, namespace, name) = subject_parts(&row.subject);
+    match &row.owner {
+        Some(owner) if row.count > 1 => {
+            let qualifier = if owner.group.is_empty() {
+                "v1"
+            } else {
+                &owner.group
+            };
+            let kind = format!("{}.{qualifier}", owner.kind);
+            (
+                object_label(&owner.kind, namespace, &owner.name),
+                scope.object(kind, namespace, &owner.name),
+            )
+        }
+        _ => (
+            subject_label(&row.subject),
+            scope.object(kind.to_owned(), namespace, name),
+        ),
+    }
+}
+
 impl Row {
     fn new(row: problem_list::ProblemRow, card: &ClusterCard) -> Self {
         let workload = ProblemWorkload::of(&row);
@@ -202,30 +233,9 @@ impl Row {
             (&card.server, card.definition, card.fingerprint),
         );
         let description = cleaned(&row.description());
-        let scope = OpenScope {
-            cluster: row.cluster,
-            server: (!card.server.is_empty()).then(|| card.server.clone()),
-        };
-        let (kind, _, namespace, name) = subject_parts(&row.subject);
         let grouped = row.owner.is_some() && row.count > 1;
-        let (object, open) = match row.owner {
-            Some(owner) if row.count > 1 => {
-                let qualifier = if owner.group.is_empty() {
-                    "v1"
-                } else {
-                    &owner.group
-                };
-                let kind = format!("{}.{qualifier}", owner.kind);
-                (
-                    object_label(&owner.kind, namespace, &owner.name),
-                    scope.object(kind, namespace, &owner.name),
-                )
-            }
-            _ => (
-                subject_label(&row.subject),
-                scope.object(kind.to_owned(), namespace, name),
-            ),
-        };
+        let (object, open) =
+            problem_target(&row, (!card.server.is_empty()).then(|| card.server.clone()));
         Self {
             cluster: cleaned(&card.shown),
             object,

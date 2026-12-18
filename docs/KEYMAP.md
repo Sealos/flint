@@ -10,10 +10,17 @@ The keys are layered over the registered actions: each one runs an action the co
 handler and the same checks as the menu or a click. With the keymap on, the command palette shows the extra key beside
 the action's own shortcut.
 
-## Cluster and resource pickers
+## Cluster, problem and resource pickers
 
 Cmd-K (Ctrl-K on Linux) opens Go to Cluster. Type part of a display name or full context name and press Enter to
-switch. With an empty search, recent picks come first, followed by the remaining clusters in sidebar order.
+switch. Rows show health or connection status, plus Keep Watching and Protected when active.
+With an empty search, recent picks come first, followed by the remaining clusters in sidebar order.
+
+Cmd-Shift-M (Ctrl-Shift-M on Linux) opens Go to Problem across watched clusters. Critical problems come before
+warnings, newest first within each severity. Type to filter and press Enter to open the selected object or Helm release.
+
+Cmd-Alt-] and Cmd-Alt-[ (Ctrl-Alt-] and Ctrl-Alt-[ on Linux) open the next and previous problem in that order.
+Both wrap around and return focus to the workspace. Separate container problems in one Pod are separate stops.
 
 Cmd-P (Ctrl-P on Linux) and the command palette's Open Kind… action accept Kubernetes plural, singular and short
 names, including short names from CRD discovery. For example, `deploy`, `svc`, `po` and `cm` select Deployments,

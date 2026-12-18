@@ -65,10 +65,14 @@ async fn home_with_problem(
     dir: &std::path::Path,
     helm: bool,
 ) -> TestWorkspace {
-    use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject, WorkloadKind};
-    use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
-
     let t = open_workspace(cx, dir).await;
+    show_alpha_problem(cx, &t, helm);
+    t
+}
+
+fn show_alpha_problem(cx: &mut TestAppContext, t: &TestWorkspace, helm: bool) {
+    use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject, WorkloadKind};
+
     VisualTestContext::from_window(t.window, cx).simulate_resize(size(px(1100.), px(1000.)));
     t.model.update(cx, |model, cx| {
         let view = KeepWatchView {
@@ -93,11 +97,7 @@ async fn home_with_problem(
     });
     t.dispatch(cx, "workspace::OpenHome", json!(null)).unwrap();
 
-    let mut telemetry =
-        ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
-    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
-    snapshot.cluster = "kind-alpha".into();
-    snapshot.problems = vec![Problem {
+    let problems = vec![Problem {
         id: ProblemId {
             cluster: "kind-alpha".into(),
             kind: if helm {
@@ -125,23 +125,40 @@ async fn home_with_problem(
         reason: None,
         since: None,
         detail: None,
-    }]
-    .into();
+    }];
+    let server = row(cx, t).object.server.expect("kind-alpha has a server");
+    let card = problem_card("kind-alpha", server, problems);
+    t.workspace
+        .update(cx, |ws, cx| ws.show_home_cards_for_test(vec![card], cx));
+    cx.run_until_parked();
+}
+
+fn problem_card(
+    cluster: &str,
+    server: String,
+    problems: Vec<flint_core::problems::Problem>,
+) -> crate::ui::home::HomeCard {
+    use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
+
+    let mut telemetry =
+        ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    snapshot.cluster = cluster.into();
+    snapshot.problems = problems.into();
     snapshot.unchecked.clear();
     for (_, check) in &mut snapshot.kinds {
         *check = KindCheck::Current;
     }
     snapshot.recount_problems();
     snapshot.counts = *snapshot.objects.counts();
-    let server = row(cx, &t).object.server.expect("kind-alpha has a server");
     let mut card = crate::ui::home::build(
         vec![crate::ui::home::HomeRead {
             last_read: None,
             read: crate::ui::dashboard::cluster_card::ClusterRead {
                 definition: 0,
                 fingerprint: 0,
-                cluster: "kind-alpha".into(),
-                shown: "kind-alpha".into(),
+                cluster: cluster.into(),
+                shown: cluster.into(),
                 tag: None,
                 blocked: None,
                 telemetry: Some(telemetry),
@@ -156,10 +173,7 @@ async fn home_with_problem(
     .remove(0);
     // Read from no feed the core runs, so Home keeps it.
     card.card.feed = None;
-    t.workspace
-        .update(cx, |ws, cx| ws.show_home_cards_for_test(vec![card], cx));
-    cx.run_until_parked();
-    t
+    card
 }
 
 /// The click on that row.
@@ -340,4 +354,174 @@ async fn a_waiting_click_is_dropped_when_its_cluster_was_replaced(cx: &mut TestA
         });
     })
     .unwrap();
+}
+
+// #1343: the two critical rows share a Pod. The warning opens a Helm tab,
+// leaving no resource selection from which to infer the next row.
+#[gpui_kit::test]
+async fn problem_keys_follow_severity_across_watched_clusters_and_wrap(cx: &mut TestAppContext) {
+    use crate::ui::support_tests::{
+        CURRENT_GENERATION, discovery, kubeconfig_yaml, open_workspace_with,
+    };
+    use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject};
+
+    let dir = tempfile::tempdir().unwrap();
+    // Neither connection should race the discovery supplied below.
+    let t = open_workspace_with(cx, dir.path(), |dir, servers| {
+        let path = dir.join("kubeconfig");
+        std::fs::write(
+            &path,
+            kubeconfig_yaml(&[
+                ("kind-alpha", &servers.silent),
+                ("kind-beta", &servers.silent),
+                ("production", &servers.silent),
+            ]),
+        )
+        .unwrap();
+        vec![path]
+    })
+    .await;
+    show_alpha_problem(cx, &t, true);
+    t.model.update(cx, |model, cx| {
+        let mut view = model.keep_watching("kind-alpha").unwrap().clone();
+        // Both feeds keep serving their problems while a selected slot connects.
+        view.feed_up = true;
+        model.set_keep_watching_for_test(
+            [
+                ("kind-alpha".into(), view.clone()),
+                ("kind-beta".into(), view),
+            ]
+            .into(),
+        );
+        cx.notify();
+    });
+    let crashes = ["api", "worker"].map(|container| Problem {
+        id: ProblemId {
+            cluster: "kind-beta".into(),
+            kind: ProblemKind::CrashLoop,
+            subject: ProblemSubject::Container {
+                namespace: "demo".into(),
+                pod: "backend".into(),
+                pod_uid: None,
+                container: container.into(),
+            },
+        },
+        owner: None,
+        owner_known: true,
+        affected: 0,
+        reason: None,
+        since: None,
+        detail: None,
+    });
+    let beta = problem_card(
+        "kind-beta",
+        row(cx, &t).object.server.unwrap(),
+        crashes.into(),
+    );
+    t.workspace.update(cx, |ws, cx| {
+        let mut cards = ws.home.cards.clone();
+        cards.push(beta);
+        ws.show_home_cards_for_test(cards, cx);
+    });
+    cx.run_until_parked();
+    t.press(cx, "secondary-k");
+    let clusters = t.workspace.read_with(cx, |ws, cx| {
+        ws.palette_view().unwrap().read(cx).view_state()
+    });
+    let detail = |name| {
+        clusters
+            .rows
+            .iter()
+            .find(|row| row.label == name)
+            .unwrap()
+            .detail
+            .as_deref()
+            .unwrap()
+    };
+    assert!(detail("kind-alpha").contains("Keep Watching"));
+    assert!(detail("production").contains("Protected"));
+    assert!(!detail("production").contains("Keep Watching"));
+    t.press(cx, "secondary-shift-m");
+    let picker = t.workspace.read_with(cx, |ws, cx| {
+        ws.palette_view().unwrap().read(cx).view_state()
+    });
+    assert_eq!(picker.mode, "problems");
+    assert_eq!(picker.rows.len(), 3);
+    assert!(picker.rows[0].label.contains("backend (api)"));
+    assert!(picker.rows[1].label.contains("backend (worker)"));
+    assert!(picker.rows[2].label.contains("demo/web"));
+    assert!(
+        picker.rows[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .starts_with("Critical")
+    );
+    assert!(
+        picker.rows[2]
+            .detail
+            .as_deref()
+            .unwrap()
+            .starts_with("Warning")
+    );
+    t.press(cx, "escape");
+
+    for (key, cluster, index) in [
+        ("secondary-alt-]", "kind-beta", 0),
+        ("secondary-alt-]", "kind-beta", 1),
+        ("secondary-alt-]", "kind-alpha", 2),
+        ("secondary-alt-]", "kind-beta", 0),
+        ("secondary-alt-[", "kind-alpha", 2),
+        ("secondary-alt-]", "kind-beta", 0),
+    ] {
+        t.press(cx, key);
+        answered(cx, &t).await;
+        let workspace = t.workspace.clone();
+        cx.wait_for(t.window, WAIT, move |_, cx| {
+            workspace.read(cx).shown_cluster() == Some(cluster)
+        })
+        .await;
+        t.feed(
+            cx,
+            flint_core::Event::DiscoveryChanged {
+                cluster: cluster.into(),
+                generation: CURRENT_GENERATION,
+                discovery: Some(Arc::new(discovery(standard_sections()))),
+                error: None,
+            },
+        );
+        cx.run_until_parked();
+        cx.update_window(t.window, |_, window, cx| {
+            let ws = t.workspace.read(cx);
+            assert!(!ws.problem_waiting_for_test());
+            // A Helm release opens a tab that takes focus when it is shown again; the next
+            // step below proves the keys still work from there.
+            let helm_tab = index == 2 && ws.dock.read(cx).tab_count() > 0;
+            assert!(
+                ws.focus.is_focused(window) || helm_tab,
+                "{key} {cluster} {index}"
+            );
+            assert_eq!(
+                ws.home.cursor.as_ref(),
+                Some(&ws.problem_choices(cx)[index].value)
+            );
+            if cluster == "kind-beta" {
+                assert_eq!(ws.list.as_ref().unwrap().read(cx).kind().plural(), "pods");
+            } else {
+                assert!(ws.dock.read(cx).tab_count() > 0);
+            }
+        })
+        .unwrap();
+    }
+    t.press(cx, "secondary-shift-m");
+    t.type_text(cx, "worker");
+    t.press(cx, "enter");
+    answered(cx, &t).await;
+    t.workspace.read_with(cx, |ws, cx| {
+        assert!(ws.palette_view().is_none());
+        assert_eq!(
+            ws.home.cursor.as_ref(),
+            Some(&ws.problem_choices(cx)[1].value)
+        );
+    });
 }

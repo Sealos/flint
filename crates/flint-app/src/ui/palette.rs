@@ -32,8 +32,8 @@ use super::palette_model::{self, Candidate, Recents};
 use super::registry::{
     self, ActionError, ActionSpec, Arg, ArgKind, Bind, Category, CloseWindow, OnView, OpenObject,
     OpenView, PaletteBack, PaletteConfirm, PaletteDismiss, PaletteDown, PalettePick, PaletteUp,
-    PasteText, Quit, Scope, SelectCluster, ShowDrainReport, ToggleClusterSwitcher,
-    ToggleCommandPalette, ToggleResourceSwitcher, Visibility,
+    PasteText, Quit, Scope, SelectCluster, SelectProblem, ShowDrainReport, ToggleClusterSwitcher,
+    ToggleCommandPalette, ToggleProblemSwitcher, ToggleResourceSwitcher, Visibility,
 };
 use super::switcher_model::{Index, Search};
 
@@ -61,6 +61,8 @@ pub enum Mode {
     Resources,
     /// The cluster argument of Select Cluster (Cmd-K).
     Clusters,
+    /// Problems on watched clusters (Cmd-Shift-M).
+    Problems,
 }
 
 /// One value an argument can take, as the palette lists it.
@@ -502,9 +504,13 @@ impl CommandPalette {
     /// Lists the actions available from where the palette came from, with their shortcuts
     /// there. Must not run while the workspace is being updated (the guards read it).
     pub fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode == Mode::Clusters {
-            let spec = registry::find(SelectCluster::name_for_type())
-                .expect("Select Cluster is registered");
+        let picker = match self.mode {
+            Mode::Clusters => Some(SelectCluster::name_for_type()),
+            Mode::Problems => Some(SelectProblem::name_for_type()),
+            _ => None,
+        };
+        if let Some(name) = picker {
+            let spec = registry::find(name).expect("picker action is registered");
             self.ask(spec, 0, Map::new(), Vec::new(), window, cx);
             return;
         }
@@ -686,11 +692,16 @@ impl CommandPalette {
                         ArgInput::Text => true,
                     };
                 let mut hits = palette_model::rank(&query, &self.candidates);
+                // Filtering problems preserves the order used by Next and Previous.
+                if self.mode == Mode::Problems {
+                    hits.sort_by_key(|hit| hit.index);
+                }
                 // Listed values equal to what was typed come first, the stored value before
                 // what is shown for it: with contexts `cluster/prod` and an EKS ARN shown as
                 // `cluster/prod`, Enter on "cluster/prod" takes the context of that name. The
                 // sort is stable, so the rest keep their fuzzy order.
                 if let ArgInput::Choices { items, .. } = input
+                    && self.mode != Mode::Problems
                     && !typed.is_empty()
                 {
                     // The typed text lowered once, and a sort only when something is exact.
@@ -926,7 +937,7 @@ impl CommandPalette {
     /// Goes back a step: to the argument asked before, with the earlier picks kept, or to the
     /// actions, with the query that found this one. `false` while it lists actions.
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.mode == Mode::Clusters {
+        if matches!(self.mode, Mode::Clusters | Mode::Problems) {
             return false;
         }
         let Step::Argument {
@@ -1004,7 +1015,7 @@ impl CommandPalette {
     /// Backspace: in the empty field of an argument step, goes back a step; else the field
     /// deletes, as usual.
     fn backspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.query_text.is_empty() && self.mode == Mode::Clusters {
+        if self.query_text.is_empty() && matches!(self.mode, Mode::Clusters | Mode::Problems) {
             self.dismiss(window, cx);
         } else if !self.query_text.is_empty() || !self.back(window, cx) {
             cx.propagate();
@@ -1218,7 +1229,9 @@ impl CommandPalette {
                 },
                 None,
             ) => Some((
-                if items.is_empty() {
+                if items.is_empty() && self.mode == Mode::Problems {
+                    "No known problems on watched clusters".into()
+                } else if items.is_empty() {
                     nothing_to_pick(spec.args[*arg].kind, *free)
                 } else {
                     "Nothing matches".into()
@@ -1248,6 +1261,7 @@ impl CommandPalette {
                 Mode::Actions => "actions",
                 Mode::Resources => "resources",
                 Mode::Clusters => "clusters",
+                Mode::Problems => "problems",
             },
             query: self.query_text.clone(),
             action,
@@ -1403,7 +1417,9 @@ fn candidates_of(input: &ArgInput, spec: &ActionSpec, cx: &App) -> Vec<Candidate
             .iter()
             .map(|c| Candidate {
                 label: c.label.clone(),
-                alt: if c.aliases.is_empty() {
+                alt: if spec.name == SelectProblem::name_for_type() {
+                    Some(c.aliases.join(" "))
+                } else if c.aliases.is_empty() {
                     (c.value != c.label).then(|| c.value.clone())
                 } else {
                     Some(format!("{} {}", c.value, c.aliases.join(" ")))
@@ -1549,6 +1565,9 @@ impl Render for CommandPalette {
             .map(|el| match self.mode {
                 Mode::Actions => {
                     el.on_mouse_down_out(registry::on_click_passing(ToggleCommandPalette))
+                }
+                Mode::Problems => {
+                    el.on_mouse_down_out(registry::on_click_passing(ToggleProblemSwitcher))
                 }
                 Mode::Clusters => {
                     el.on_mouse_down_out(registry::on_click_passing(ToggleClusterSwitcher))
