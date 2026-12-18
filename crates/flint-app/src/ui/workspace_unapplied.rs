@@ -24,8 +24,8 @@ pub(super) struct HeldEdit {
     _notify: Subscription,
 }
 
-/// The question for an edit of `object`.
-pub(super) fn dialog(object: &ObjectRef) -> DialogText {
+/// The question for an edit of `object`, also asked by the edit's own Cancel (#1328).
+pub(in crate::ui) fn dialog(object: &ObjectRef) -> DialogText {
     let name = match &object.namespace {
         Some(namespace) => format!("{}/{}", single_line(namespace), single_line(&object.name)),
         None => single_line(&object.name),

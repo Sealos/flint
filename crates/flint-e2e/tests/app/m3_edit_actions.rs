@@ -788,7 +788,11 @@ fn editor_keeps_focus_after_a_dialog_closes() -> Result<()> {
         app.dispatch("detail::EditYaml", Value::Null)?;
         app.wait_for("/detail/edit", Equals("editing".into()))?;
         assert_editor_keeps_keys(&app, &exec)?;
+        // The typed draft asks before it goes (#1328).
         app.dispatch("detail::CancelYamlEdit", Value::Null)?;
+        app.wait_for("/dialog/title", Equals("Discard unapplied edit?".into()))?;
+        app.dispatch("ui::Confirm", Value::Null)?;
+        app.wait_for("/dialog", Equals(Value::Null))?;
         app.wait_for("/detail/edit", Equals(Value::Null))?;
     }
     Ok(())

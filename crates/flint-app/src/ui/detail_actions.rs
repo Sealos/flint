@@ -178,7 +178,7 @@ impl DetailView {
             .bind::<ApplyYamlEdit>(|view, _, window, cx| view.apply_edit(window, cx))
             .bind::<ReloadYamlEdit>(|view, _, window, cx| view.reload_edit(window, cx))
             .bind::<BackToYamlEdit>(|view, _, window, cx| view.back_to_edit(window, cx))
-            .bind::<CancelYamlEdit>(|view, _, _, cx| view.cancel_edit(cx))
+            .bind::<CancelYamlEdit>(|view, _, window, cx| view.cancel_edit(window, cx))
             .bind::<ToggleLabels>(|view, _, _, cx| {
                 view.show_labels = !view.show_labels;
                 cx.notify();

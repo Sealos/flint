@@ -40,6 +40,23 @@ pub(super) fn type_edit(
     namespace: &str,
     name: &str,
 ) {
+    open_edit(cx, t, detail, namespace, name);
+    let (from, to) = (format!("name: {name}"), format!("name: {name} # typed"));
+    cx.update_window(t.window, |_, window, cx| {
+        detail.update(cx, |d, cx| d.replace_in_edit(&from, &to, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Loads `name` into the open pane and opens its YAML for editing, unchanged.
+fn open_edit(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    detail: &Entity<DetailView>,
+    namespace: &str,
+    name: &str,
+) {
     let (api_version, kind) = detail.read_with(cx, |detail, _| {
         if detail.object().kind.as_str() == "replicasets.apps" {
             ("apps/v1", "ReplicaSet")
@@ -68,12 +85,6 @@ pub(super) fn type_edit(
     .unwrap();
     cx.run_until_parked();
     t.dispatch(cx, "detail::EditYaml", Value::Null).unwrap();
-    cx.run_until_parked();
-    let (from, to) = (format!("name: {name}"), format!("name: {name} # typed"));
-    cx.update_window(t.window, |_, window, cx| {
-        detail.update(cx, |d, cx| d.replace_in_edit(&from, &to, window, cx))
-    })
-    .unwrap();
     cx.run_until_parked();
 }
 
@@ -234,6 +245,69 @@ async fn closing_the_pane_asks(cx: &mut TestAppContext) {
     t.click(cx, "ok");
     answered(cx, &t).await;
     assert!(t.detail(cx).is_none(), "Discard closes the pane");
+}
+
+// #1328: Cancel on a changed draft asks, by its button and its action. Keep editing keeps the
+// text and the pane; Discard drops the edit and leaves the pane open.
+#[gpui_kit::test]
+async fn cancel_on_a_changed_draft_asks(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, detail) = editing(cx, dir.path()).await;
+
+    t.click(cx, "yaml-edit-cancel");
+    asked(cx, &t).await;
+    t.press(cx, "escape");
+    answered(cx, &t).await;
+    assert!(has_edit(cx, &detail), "Keep editing keeps the text");
+    assert!(
+        editor_focused(cx, &t, &detail),
+        "focus is back in the editor"
+    );
+
+    t.dispatch(cx, "detail::CancelYamlEdit", Value::Null)
+        .unwrap();
+    asked(cx, &t).await;
+    t.press(cx, "enter");
+    answered(cx, &t).await;
+    assert!(has_edit(cx, &detail), "Enter keeps editing");
+
+    t.dispatch(cx, "detail::CancelYamlEdit", Value::Null)
+        .unwrap();
+    asked(cx, &t).await;
+    t.click(cx, "ok");
+    answered(cx, &t).await;
+    assert!(
+        !detail.read_with(cx, |d, _| d.has_open_edit()),
+        "Discard ends the edit"
+    );
+    assert_eq!(shown_name(cx, &t).as_deref(), Some("web"), "the pane stays");
+}
+
+// #1328: Cancel on an unchanged draft closes the editor at once, without a question.
+#[gpui_kit::test]
+async fn cancel_on_an_unchanged_draft_closes_at_once(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "web", 0)]).await;
+    cx.update_window(t.window, |_, window, _| window.activate_window())
+        .unwrap();
+    t.dispatch(
+        cx,
+        "resource_list::SelectRow",
+        json!({"namespace": "demo", "name": "web"}),
+    )
+    .unwrap();
+    cx.run_until_parked();
+    let detail = t.detail(cx).expect("web is open");
+    open_edit(cx, &t, &detail, "demo", "web");
+    assert!(detail.read_with(cx, |d, _| d.has_open_edit()));
+    assert!(!has_edit(cx, &detail), "nothing typed");
+
+    t.click(cx, "yaml-edit-cancel");
+    cx.run_until_parked();
+    assert!(!t.has_dialog(cx), "nothing to ask about");
+    assert!(!detail.read_with(cx, |d, _| d.has_open_edit()));
+    assert_eq!(shown_name(cx, &t).as_deref(), Some("web"));
 }
 
 // #394: another kind and another cluster ask before the pane goes.
@@ -509,13 +583,20 @@ async fn a_right_click_on_another_row_opens_no_menu(cx: &mut TestAppContext) {
     assert!(!list.read_with(cx, |list, _| list.has_open_row_menu()));
 }
 
-// A review that fails while the question is open: Keep editing returns to the editor.
+// A review that fails while the question is open, from Close or from Cancel (#1328): Keep
+// editing returns to the editor.
 #[gpui_kit::test]
 async fn keep_editing_after_a_failed_review_focuses_the_editor(cx: &mut TestAppContext) {
+    for action in ["detail::Close", "detail::CancelYamlEdit"] {
+        keep_editing_after_a_failed_review(cx, action).await;
+    }
+}
+
+async fn keep_editing_after_a_failed_review(cx: &mut TestAppContext, action: &str) {
     let dir = tempfile::tempdir().unwrap();
     let (t, detail) = editing(cx, dir.path()).await;
     detail.update(cx, |d, cx| d.set_edit_reviewing(cx));
-    t.dispatch(cx, "detail::Close", Value::Null).unwrap();
+    t.dispatch(cx, action, Value::Null).unwrap();
     asked(cx, &t).await;
     cx.update_window(t.window, |_, window, cx| {
         detail.update(cx, |d, cx| {
@@ -533,7 +614,7 @@ async fn keep_editing_after_a_failed_review_focuses_the_editor(cx: &mut TestAppC
     cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
         .unwrap();
     cx.run_until_parked();
-    assert!(editor_focused(cx, &t, &detail));
+    assert!(editor_focused(cx, &t, &detail), "{action}");
 }
 
 // The question names the object and its cluster on one line each, and Enter cannot discard.

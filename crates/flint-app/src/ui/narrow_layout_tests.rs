@@ -602,6 +602,56 @@ async fn editing_from_behind_the_list_shows_the_detail(cx: &mut TestAppContext) 
     assert_eq!(focus(cx, &t), Focus::DetailYaml);
 }
 
+// #1328: Cancel on a changed draft from behind the list brings the edit forward before it asks,
+// and Keep editing returns to its editor.
+#[gpui_kit::test]
+async fn cancelling_a_changed_draft_from_behind_the_list_shows_the_edit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    detail_alone(cx, &t).await;
+    let object = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": "web", "namespace": "demo", "uid": "uid-web", "resourceVersion": "1"},
+    });
+    let fetched = flint_core::ObjectDetail {
+        yaml: serde_saphyr::to_string(&object).unwrap(),
+        object,
+        managed_fields: None,
+        events: Vec::new(),
+        events_truncated: false,
+        events_error: None,
+    };
+    let view = t.detail(cx).unwrap();
+    cx.update_window(t.window, |_, window, cx| {
+        view.update(cx, |view, cx| view.show_fetched(fetched, window, cx))
+    })
+    .unwrap();
+    draw(cx, &t);
+    t.dispatch(cx, "detail::EditYaml", Value::Null).unwrap();
+    draw(cx, &t);
+    cx.update_window(t.window, |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.replace_in_edit("name: web", "name: web # typed", window, cx)
+        })
+    })
+    .unwrap();
+    t.click(cx, "detail-back");
+    draw(cx, &t);
+    assert!(!shown(cx, &t, "detail-back"), "the list is in front");
+
+    t.dispatch(cx, "detail::CancelYamlEdit", Value::Null)
+        .unwrap();
+    draw(cx, &t);
+    assert!(t.has_dialog(cx), "a changed draft asks");
+    assert!(shown(cx, &t, "detail-back"), "the edit is in front");
+    t.press(cx, "escape");
+    draw(cx, &t);
+    assert!(!t.has_dialog(cx));
+    assert!(view.read_with(cx, |view, cx| view.has_unapplied_edit(cx)));
+    assert_eq!(focus(cx, &t), Focus::DetailYaml);
+}
+
 // #421 (UP-33): opening the current kind again brings its list in front of the detail.
 #[gpui_kit::test]
 async fn reopening_the_current_kind_shows_the_list(cx: &mut TestAppContext) {

@@ -57,7 +57,7 @@ use super::notice::{ServerMove, ServerMoves, notice};
 use super::palette::CommandPalette;
 use super::recordings::RecordingsView;
 use super::registry::{
-    self, AddNamespace, BackToList, CopyKubeconfigPath, DefaultWatchAllKinds,
+    self, AddNamespace, BackToList, CancelYamlEdit, CopyKubeconfigPath, DefaultWatchAllKinds,
     DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, FocusFilter, LockCluster, OnView,
     OpenClusterOverview, OpenExternalSecrets, OpenObject, OpenView, RenameCluster, RetryConnection,
     SelectCluster, SelectRow, ShowAllNamespaces, ShowHelmReleases, ShowRowMenu,
@@ -5017,6 +5017,17 @@ impl Render for Workspace {
                 this.leave_home();
             }))
             .capture_action(cx.listener(|this, _: &EditYaml, _, _| this.list_in_front = false))
+            // A changed draft's Cancel asks (#1328): the edit comes to the front first, so the
+            // question opens over it and Keep editing returns there.
+            .capture_action(cx.listener(|this, _: &CancelYamlEdit, _, cx| {
+                if this
+                    .unapplied_edit(cx)
+                    .is_some_and(|detail| detail.read(cx).can_cancel_edit())
+                {
+                    this.list_in_front = false;
+                    this.leave_home();
+                }
+            }))
             .capture_action(cx.listener(|this, _: &FocusFilter, _, _| this.list_in_front = true))
             .child(
                 // The fallback focus target: zero-sized, so no click lands on it.
@@ -5280,7 +5291,7 @@ mod narrow_layout_tests;
 mod state;
 
 #[path = "workspace_unapplied.rs"]
-mod unapplied;
+pub(in crate::ui) mod unapplied;
 
 /// A sidebar row's keep-watching toggle, once the core has reported it.
 type KeepRowState = Option<KeepWatchView>;

@@ -426,9 +426,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   change or remove are sent, and the diff names those keys without showing any value. A changed `data` value must
   be base64; plain text goes under `stringData`. A mask under a key the cluster does not have is refused, and so is
   an Apply after someone else changed the Secret since my review.
-- An edit I have not applied is kept only while Flint runs. Leaving the view or closing the window asks first, but
-  quitting from the Dock menu or logging out does not, and the edit is lost; Flint does not save drafts.
-- Tests: cluster.
+- An edit I have not applied is kept only while Flint runs. Cancel, leaving the view or closing the window asks
+  first (Cancel on an unchanged edit closes at once), but quitting from the Dock menu or logging out does not, and
+  the edit is lost; Flint does not save drafts.
+- Tests: cluster, ui (`workspace_unapplied_tests.rs`).
 
 ### UP-52 Someone else changed it
 - **Given** the object changed after I opened it.

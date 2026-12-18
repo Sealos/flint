@@ -278,7 +278,7 @@ actions!(
         ReloadYamlEdit,
         /// Go back from the diff to the editor.
         BackToYamlEdit,
-        /// Discard the edit.
+        /// Discard the edit, asking first if it has changes.
         CancelYamlEdit
     ]
 );
@@ -4424,8 +4424,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Detail, S::Detail),
         Spec::unit::<BackToYamlEdit>("Back to YAML Edit", "Go back from the diff to the editor.")
             .of(C::Detail, S::Detail),
-        Spec::unit::<CancelYamlEdit>("Cancel YAML Edit", "Discard the edit.")
-            .of(C::Detail, S::Detail),
+        Spec::unit::<CancelYamlEdit>(
+            "Cancel YAML Edit",
+            "Discard the edit, asking first if it has changes.",
+        )
+        .of(C::Detail, S::Detail),
         Spec::unit::<ToggleLabels>("Toggle Labels", "Expand or collapse the labels.")
             .of(C::Detail, S::Detail),
         Spec::unit::<ToggleAnnotations>(
