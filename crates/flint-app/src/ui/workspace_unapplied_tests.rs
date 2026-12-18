@@ -583,13 +583,20 @@ async fn a_right_click_on_another_row_opens_no_menu(cx: &mut TestAppContext) {
     assert!(!list.read_with(cx, |list, _| list.has_open_row_menu()));
 }
 
-// A review that fails while the question is open: Keep editing returns to the editor.
+// A review that fails while the question is open, from Close or from Cancel (#1328): Keep
+// editing returns to the editor.
 #[gpui_kit::test]
 async fn keep_editing_after_a_failed_review_focuses_the_editor(cx: &mut TestAppContext) {
+    for action in ["detail::Close", "detail::CancelYamlEdit"] {
+        keep_editing_after_a_failed_review(cx, action).await;
+    }
+}
+
+async fn keep_editing_after_a_failed_review(cx: &mut TestAppContext, action: &str) {
     let dir = tempfile::tempdir().unwrap();
     let (t, detail) = editing(cx, dir.path()).await;
     detail.update(cx, |d, cx| d.set_edit_reviewing(cx));
-    t.dispatch(cx, "detail::Close", Value::Null).unwrap();
+    t.dispatch(cx, action, Value::Null).unwrap();
     asked(cx, &t).await;
     cx.update_window(t.window, |_, window, cx| {
         detail.update(cx, |d, cx| {
@@ -607,7 +614,7 @@ async fn keep_editing_after_a_failed_review_focuses_the_editor(cx: &mut TestAppC
     cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
         .unwrap();
     cx.run_until_parked();
-    assert!(editor_focused(cx, &t, &detail));
+    assert!(editor_focused(cx, &t, &detail), "{action}");
 }
 
 // The question names the object and its cluster on one line each, and Enter cannot discard.

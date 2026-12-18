@@ -944,6 +944,9 @@ impl DetailView {
         let Some(editor) = self.edit.as_ref().map(|edit| edit.editor.clone()) else {
             return;
         };
+        // As the leave question does: Keep editing returns to the editor, also after a review
+        // that ends while the question is open.
+        self.reveal_edit(window, cx);
         let view = cx.weak_entity();
         confirm::open(
             window,
