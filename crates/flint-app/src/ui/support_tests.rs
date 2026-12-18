@@ -435,6 +435,11 @@ impl TestWorkspace {
         cx.run_until_parked();
     }
 
+    /// Keeps the core's own events from replacing the states this test feeds from here on.
+    pub fn stop_core_events(&self, cx: &mut TestAppContext) {
+        self.model.update(cx, |model, _| model.stop_core_events());
+    }
+
     /// Waits until `cluster`'s connection state satisfies `wanted`.
     pub async fn wait_for_state(
         &self,
@@ -616,6 +621,15 @@ impl TestWorkspace {
             .first()
             .unwrap_or_else(|| panic!("{name} has no key"));
         self.press(cx, key);
+    }
+
+    /// Presses the quit shortcut twice, as someone does who means it: with nothing to ask about,
+    /// the first press only says to press it again.
+    pub fn quit_by_key(&self, cx: &mut TestAppContext) {
+        self.press_key_of(cx, "flint::Quit");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        self.press_key_of(cx, "flint::Quit");
     }
 
     /// Types `text` where focus is.

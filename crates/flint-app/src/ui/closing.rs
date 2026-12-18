@@ -13,6 +13,10 @@
 //! Closing the last window does not stop them: Flint runs on with no window
 //! ([`super::background`]).
 //!
+//! The quit shortcut, with none of the above to ask about or with only kept watches to stop, says
+//! to press it again, and that they stop ([`super::quit_prompt`]), instead of asking. An explicit
+//! Quit (the app menu, the palette, the tray) has no such message, and asks about the watches.
+//!
 //! Quitting from outside the app (the Dock icon's Quit, logging out) is not asked about, and
 //! loses an unapplied YAML edit: GPUI offers no hook that can cancel it.
 
@@ -23,6 +27,7 @@ use gpui_kit::*;
 
 use super::confirm::{self, DialogText};
 use super::dock_model::LiveSessions;
+use super::quit_prompt;
 use super::registry::{CloseWindow, Quit};
 use super::workspace::Workspace;
 
@@ -39,7 +44,12 @@ pub enum Ending {
 pub fn install(cx: &mut App) {
     // Both are dispatched through the front window, which cannot be updated until that
     // dispatch ends: act right after.
-    cx.on_action(|_: &Quit, cx| cx.defer(quit));
+    quit_prompt::install(cx);
+    cx.on_action(|_: &Quit, cx| {
+        if !quit_prompt::takes_key(cx) {
+            cx.defer(quit);
+        }
+    });
     cx.on_action(|_: &CloseWindow, cx| {
         // The front window, or the first one while the app is not in front (macOS may refuse to
         // bring it forward, and a menu item or key reaches the app only once it is).
@@ -85,6 +95,32 @@ fn closes_now(window: &mut Window, cx: &mut App) -> bool {
 
 /// Quits, asking first (over the front window) while a session in any window would end.
 fn quit(cx: &mut App) {
+    quit_prompt::clear(cx);
+    if !asks_before_quitting(0, cx) {
+        quit_now(cx);
+    }
+}
+
+/// The quit shortcut, pressed in `window` as `keys`: the first press says to press it again and
+/// how many kept watches that stops, the second quits. Anything else quitting asks about is asked
+/// on either press, so nobody is asked twice and nothing new is lost unsaid.
+pub(super) fn quit_key_pressed(window: AnyWindowHandle, keys: SharedString, cx: &mut App) {
+    if let Some(told) = quit_prompt::take_shown(window, cx) {
+        if !asks_before_quitting(told, cx) {
+            quit_now(cx);
+        }
+        return;
+    }
+    let watching = super::background::watching(cx);
+    if !asks_before_quitting(watching, cx) {
+        quit_prompt::show(window, keys, watching, cx);
+    }
+}
+
+/// Opens the first question quitting has to ask, if any; its answer goes on to [`quit`]. Whether
+/// the caller must stop. Kept watches alone are not asked about up to `told` of them: the quit
+/// shortcut's message says they stop.
+fn asks_before_quitting(told: usize, cx: &mut App) -> bool {
     // Unsaved settings first, over the window that holds them: Save or Discard come back here.
     for handle in cx.windows() {
         let asked = handle.update(cx, |_, window, cx| {
@@ -95,7 +131,7 @@ fn quit(cx: &mut App) {
             held && asks_about_settings(window, cx, Ending::App, |_, cx| cx.defer(quit))
         });
         if matches!(asked, Ok(true)) {
-            return;
+            return true;
         }
     }
     let mut losses = Losses::default();
@@ -107,6 +143,15 @@ fn quit(cx: &mut App) {
     // Asked about over a window only: with none open, the notice already said Quit stops them.
     losses.watching = super::background::watching(cx);
     let front = cx.active_window().or_else(|| cx.windows().first().copied());
+    if losses.only_watching() && losses.watching <= told {
+        // As [`ask`]: a confirmation already open (Quit's own, say) is answered first.
+        return losses.watching > 0
+            && front.is_some_and(|front| {
+                front
+                    .update(cx, |_, window, cx| confirm::any_open(window, cx))
+                    .unwrap_or(false)
+            });
+    }
     // An edit with more to lose: one question for all of it.
     if losses.edits > 0
         && losses.ends_more()
@@ -116,7 +161,7 @@ fn quit(cx: &mut App) {
             window.activate_window();
             ask(window, cx, Ending::App, losses);
         });
-        return;
+        return true;
     }
     // Each window's edit in turn, over that window: Discard comes back here for the next.
     for handle in cx.windows() {
@@ -129,17 +174,14 @@ fn quit(cx: &mut App) {
             held && asks_about_edit(window, cx, |_, cx| cx.defer(quit))
         });
         if matches!(asked, Ok(true)) {
-            return;
+            return true;
         }
     }
-    let asked = match front {
+    match front {
         Some(front) if losses.ends_more() => front
             .update(cx, |_, window, cx| ask(window, cx, Ending::App, losses))
             .is_ok(),
         _ => false,
-    };
-    if !asked {
-        quit_now(cx);
     }
 }
 
@@ -238,6 +280,14 @@ impl Losses {
                 fleet_runs: super::fleet_view::running(ws, cx),
             }
         })
+    }
+
+    /// Nothing but kept watches would end, if those.
+    fn only_watching(self) -> bool {
+        self == Self {
+            watching: self.watching,
+            ..Self::default()
+        }
     }
 
     /// Sessions, forwards, kept watches or a fleet run would end: what needs the question when

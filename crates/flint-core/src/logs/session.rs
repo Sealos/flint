@@ -86,6 +86,10 @@ pub struct LogOptions {
     pub since: Option<LogSince>,
     /// The previous (terminated) instance of the container. Never followed.
     pub previous: bool,
+    /// How many sessions one tab shows together, this one included: each keeps that fraction of
+    /// a session's line and byte caps, so the shown tab never holds more than one session's own
+    /// cap ([`super::LogBudget`] trims no shown session). 1 for a tab of its own.
+    pub buffer_share: u32,
 }
 
 impl Default for LogOptions {
@@ -96,6 +100,7 @@ impl Default for LogOptions {
             tail_lines: None,
             since: None,
             previous: false,
+            buffer_share: 1,
         }
     }
 }
@@ -332,6 +337,16 @@ impl SessionConfig {
             },
             max_streams: MAX_STREAMS,
             max_pods: usize::MAX,
+        }
+    }
+
+    /// These caps for one of `share` sessions a tab shows together ([`LogOptions::buffer_share`]).
+    pub fn shared_by(self, share: u32) -> Self {
+        let share = share.max(1) as usize;
+        SessionConfig {
+            limit: (self.limit / share).max(1),
+            budget: self.budget / share,
+            ..self
         }
     }
 
@@ -814,6 +829,22 @@ mod tests {
             max_streams: MAX_STREAMS,
             max_pods: usize::MAX,
         }
+    }
+
+    // Sessions one tab shows together hold no more than one session's caps (#1345): the shared
+    // budget trims no shown session, so their own caps are what bounds them.
+    #[test]
+    fn sessions_that_share_a_tab_split_one_sessions_caps() {
+        let whole = SessionConfig::new(100_000, 64 * 1024 * 1024);
+        for share in [1, 2, 5] {
+            let one = whole.shared_by(share);
+            assert!(one.limit * share as usize <= whole.limit, "{share}");
+            assert!(one.budget * share as usize <= whole.budget, "{share}");
+        }
+        let alone = whole.shared_by(0);
+        assert_eq!((alone.limit, alone.budget), (whole.limit, whole.budget));
+        assert_eq!(whole.shared_by(5).limit, 20_000);
+        assert_eq!(whole.shared_by(5).tail(Some(500)), 500);
     }
 
     struct Running {

@@ -1116,7 +1116,8 @@ impl ClusterManager {
                 let config = SessionConfig::new(
                     self.settings.log_buffer_limit(),
                     self.settings.log_buffer_bytes(),
-                );
+                )
+                .shared_by(read.options.buffer_share);
                 let feed = logs::feed(
                     subject,
                     read,

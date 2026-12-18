@@ -34,6 +34,10 @@ impl Dock {
                         let (status, text) = view.read(cx).status_state();
                         (status, text, None, None)
                     }
+                    DockTab::SetLogs(view) => {
+                        let (status, text) = view.read(cx).status_state();
+                        (status, text, None, None)
+                    }
                     DockTab::Compare(_) | DockTab::Forwards(_) => {
                         (TabStatusState::Watching, "Live".to_owned(), None, None)
                     }
@@ -79,6 +83,10 @@ impl Dock {
                     DockTab::Helm(view) => Some(view.read(cx).view_state()),
                     _ => None,
                 };
+                let set_logs = match &tab.tab {
+                    DockTab::SetLogs(view) => Some(view.read(cx).view_state()),
+                    _ => None,
+                };
                 TabState {
                     id: tab.id,
                     kind: tab_kind(&item.tab_key()),
@@ -103,6 +111,7 @@ impl Dock {
                     listing,
                     compare,
                     helm,
+                    set_logs,
                 }
             })
             .collect();
@@ -124,7 +133,9 @@ impl Dock {
         let in_tab = self.tabs.iter().find_map(|tab| match &tab.tab {
             DockTab::Logs(view) => view.read(cx).focus_in(window, cx),
             DockTab::Shell(view) => view.read(cx).focus_in(window, cx),
-            DockTab::Compare(_) | DockTab::Forwards(_) | DockTab::Helm(_) => None,
+            DockTab::Compare(_) | DockTab::Forwards(_) | DockTab::Helm(_) | DockTab::SetLogs(_) => {
+                None
+            }
         });
         Some(in_tab.unwrap_or(Focus::Dock))
     }
@@ -142,6 +153,7 @@ pub fn tab_kind(key: &TabKey) -> &'static str {
         TabKey::Compare(..) => "compare",
         TabKey::Forwards(_) => "port_forwards",
         TabKey::Helm(_) => "helm_releases",
+        TabKey::SetLogs(_) => "set_logs",
     }
 }
 

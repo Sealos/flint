@@ -279,6 +279,13 @@ impl ClusterSets {
         self.opening.is_some()
     }
 
+    /// The open set's members, in the order the core admitted them.
+    pub(super) fn member_contexts(&self) -> Vec<ClusterId> {
+        self.running.as_ref().map_or_else(Vec::new, |run| {
+            run.members.iter().map(|m| m.context().to_owned()).collect()
+        })
+    }
+
     /// The open set's member for `cluster`, as the core admitted it.
     pub(super) fn member(&self, cluster: &str) -> Option<&AdmittedMember> {
         self.running

@@ -241,7 +241,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   menu actions applied live and written to `settings.toml`, kept across an appearance change).
 
 ### UP-33 Use the app from the keyboard
-- **Then** I can move through clusters and lists with the arrow keys, open with Enter, and quit with Cmd-Q. Tab and
+- **Then** I can move through clusters and lists with the arrow keys, open with Enter, and quit with Cmd-Q pressed twice
+  (UP-42). Tab and
   Shift-Tab move focus between the panes: the cluster sidebar, its cluster filter, the navigation, the list, the detail pane and the
   dock's tab (a text field and a shell keep Tab for themselves). The home screen, a cluster set's list, dashboard,
   External Secrets screen or signed-out members, and the overview with its background sign-in switch (a stop of its own,
@@ -318,9 +319,16 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   button, or Cmd-W with no tab shown) or quitting (Cmd-Q) while a shell runs, a log tab follows or a port forward
   runs asks first, naming how many sessions end and how many forwards stop. An unapplied YAML edit joins the same
   question, so it is one prompt, never two. Enter and Escape cancel, and Cancel keeps everything running; confirming
-  needs the Quit or Close Window button (a click, or Space when it has focus). With none running, nothing is asked.
+  needs the Quit or Close Window button (a click, or Space when it has focus). With none running, nothing is asked:
+  closing is immediate, and the first Cmd-Q (Ctrl-Q on Linux) shows "Press ⌘Q again to quit" in the middle of the
+  window, naming the key as bound. A second press within 2 seconds quits; after that the message is gone and the next
+  press starts over. Holding the keys down never quits. Choosing Quit in the app menu, the command palette or the tray
+  needs no second press.
   Quitting from outside Flint (the Dock icon's Quit, or logging out of macOS) is not asked about, stops the forwards
-  and loses any unapplied YAML edit. While a cluster is kept watching, Cmd-Q asks too, saying watching stops, and
+  and loses any unapplied YAML edit. Clusters kept watching stop too: with nothing else to end, the Cmd-Q message
+  says so ("Press ⌘Q again to quit and stop watching 5 clusters") and the second press quits without a question.
+  With something else to end, or started between the two presses, the question opens instead and names them. Quit from
+  the app menu, the palette or the tray asks even when only watching stops, and
   closing the last window leaves Flint running with no window (UP-159). Cmd-J shows and hides the
   dock, and its height is remembered. Every tab names its cluster beside its title, and two clusters never read the
   same. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`; a
@@ -949,8 +957,9 @@ Deferred until cluster sets are scheduled (#199).
   watching N clusters in the background. Quit from the menu to stop." A window comes back when I click the Dock
   icon or open Flint again (macOS), click a Flint notification (macOS), or launch Flint again: a second launch on
   the same config directory and kubeconfig files shows a window in the running app and ends, so only one Flint
-  watches. Quit (Cmd-Q, or the menu) still quits. While a window is open it asks
-  first, and the question names how many clusters stop being watched; with no window open it quits at once. With
+  watches. Quit still quits. While a window is open, Quit in the menu asks first, and the question names how many
+  clusters stop being watched; Cmd-Q says it in its "press again" message and quits on the second press (UP-42). With
+  no window open, Quit quits at once. With
   nothing kept watching, closing the last window quits, as before.
 - Tests: unit and view (`ui/background_tests.rs`, `ui/single_instance.rs`,
   `ui/closing_tests.rs::the_quit_dialog_says_watching_stops`), app e2e
@@ -1035,6 +1044,13 @@ Deferred until cluster sets are scheduled (#199).
   on the row's cluster without selecting it, through the connection that cluster already has, and only while it is
   on the definition the row was read on. A cluster with no connection offers Open the cluster instead, and nothing
   signs in. Snooze acts on the alert entry the problem raised. Closing the menu gives focus back to the row.
+- A row about a workload also offers its logs merged across clusters (#1345): on Home, "Logs on all N clusters" when
+  the same workload has a problem row on several clusters; on the set dashboard, "Logs on every member" (also Open
+  Set Workload Logs from the palette). One dock tab reads the workload on each cluster, up to 5, each line labelled
+  with its cluster and merged by time. Each cluster is read as its own Logs are: through the connection it already
+  has, only while it is on what it was read on, and never with a sign-in. A cluster that can't be read is listed in
+  the tab with why, and one that changes while reading ends with a cluster error while the others go on. Retry
+  failed streams starts each failed pod stream again.
 - Tests: ui and e2e (`app/cluster_sets.rs`).
 
 ### UP-129 See my External Secrets at a glance
