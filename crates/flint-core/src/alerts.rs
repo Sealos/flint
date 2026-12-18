@@ -174,6 +174,11 @@ pub enum AlertSubject {
         namespace: Option<String>,
         name: String,
     },
+    GitOps {
+        kind: crate::problems::GitOpsKind,
+        namespace: String,
+        name: String,
+    },
     /// A Helm release.
     HelmRelease { namespace: String, name: String },
 }
@@ -189,6 +194,9 @@ impl AlertSubject {
             }
             Self::Pod { namespace, name }
             | Self::Job { namespace, name }
+            | Self::GitOps {
+                namespace, name, ..
+            }
             | Self::HelmRelease { namespace, name }
             | Self::Scaler {
                 namespace, name, ..
@@ -226,6 +234,19 @@ fn subject_of(subject: &ProblemSubject, owner: Option<&ProblemOwner>) -> AlertSu
             kind: subject.kind,
             namespace: subject.namespace.clone(),
             name: subject.name.clone(),
+        },
+        (
+            ProblemSubject::GitOps {
+                kind,
+                namespace,
+                name,
+                ..
+            },
+            _,
+        ) => AlertSubject::GitOps {
+            kind: *kind,
+            namespace: namespace.clone(),
+            name: name.clone(),
         },
         (ProblemSubject::HelmRelease { namespace, name }, _) => AlertSubject::HelmRelease {
             namespace: namespace.clone(),
@@ -522,6 +543,7 @@ fn resolved_text(kind: ProblemKind) -> &'static str {
         ProblemKind::WorkloadShort => "Missing replicas no longer reported",
         ProblemKind::PodPending => "Pod no longer reported as stuck Pending",
         ProblemKind::ExternalSecrets(..) => "External Secrets problem no longer reported",
+        ProblemKind::GitOps(..) => "GitOps problem no longer reported",
         // Keyed by one kind for both of its issues: see `alert_kind`.
         ProblemKind::HelmRelease(_) => "Helm release no longer reported as failed or stuck",
         // Keyed by one kind for both of its issues: see `alert_kind`.

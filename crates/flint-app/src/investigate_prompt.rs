@@ -100,6 +100,16 @@ impl<'a> Target<'a> {
                 kind: scaler.kind(),
                 name,
             },
+            AlertSubject::GitOps {
+                kind,
+                namespace,
+                name,
+            } => Self {
+                namespace: Some(namespace),
+                group: kind.group(),
+                kind: kind.kind(),
+                name,
+            },
             // Not a Kubernetes kind: `render` says where Helm keeps a release.
             AlertSubject::HelmRelease { namespace, name } => Self {
                 namespace: Some(namespace),

@@ -298,6 +298,7 @@ pub enum ProblemKind {
     ExternalSecrets(crate::external_secrets::EsKind, ExternalSecretsIssue),
     /// A Helm release whose latest revision failed or is stuck pending.
     HelmRelease(HelmIssue),
+    GitOps(GitOpsKind, GitOpsIssue),
 }
 
 /// What is wrong with a Helm release's latest revision.
@@ -325,7 +326,7 @@ pub enum ExternalSecretsIssue {
 
 impl ProblemKind {
     /// Every kind of problem.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 32] = [
         Self::CrashLoop,
         Self::OomKilled,
         Self::ImagePull,
@@ -358,6 +359,21 @@ impl ProblemKind {
         ),
         Self::HelmRelease(HelmIssue::Failed),
         Self::HelmRelease(HelmIssue::StuckPending),
+        Self::GitOps(GitOpsKind::ArgoApplication, GitOpsIssue::Degraded),
+        Self::GitOps(GitOpsKind::ArgoApplication, GitOpsIssue::OutOfSync),
+        Self::GitOps(GitOpsKind::ArgoApplication, GitOpsIssue::SyncFailed),
+        Self::GitOps(GitOpsKind::FluxKustomization, GitOpsIssue::NotReady),
+        Self::GitOps(
+            GitOpsKind::FluxKustomization,
+            GitOpsIssue::ReconciliationFailed,
+        ),
+        Self::GitOps(GitOpsKind::FluxKustomization, GitOpsIssue::Suspended),
+        Self::GitOps(GitOpsKind::FluxHelmRelease, GitOpsIssue::NotReady),
+        Self::GitOps(
+            GitOpsKind::FluxHelmRelease,
+            GitOpsIssue::ReconciliationFailed,
+        ),
+        Self::GitOps(GitOpsKind::FluxHelmRelease, GitOpsIssue::Suspended),
     ];
 
     /// Wording for a group whose members may have different reasons.
@@ -377,6 +393,7 @@ impl ProblemKind {
             Self::Scaling(Scaler::Keda, _) => &[keda::GROUP, "autoscaling"],
             Self::Scaling(Scaler::NodePool | Scaler::NodeClaim, _) => &[karpenter::GROUP],
             Self::ExternalSecrets(..) => &[crate::external_secrets::GROUP],
+            Self::GitOps(kind, _) => kind.groups(),
             // Helm keeps releases in Secrets, or in ConfigMaps.
             Self::HelmRelease(_) => &[""],
         }
@@ -393,6 +410,7 @@ impl ProblemKind {
             | Self::PodPending
             | Self::Scaling(..)
             | Self::ExternalSecrets(..)
+            | Self::GitOps(..)
             | Self::HelmRelease(_) => ProblemSeverity::Warning,
         }
     }
@@ -728,6 +746,12 @@ pub enum ProblemSubject {
         name: String,
         uid: Option<String>,
     },
+    GitOps {
+        kind: GitOpsKind,
+        namespace: String,
+        name: String,
+        uid: Option<String>,
+    },
     ExternalSecrets(crate::external_secrets::Subject),
     /// A Helm release, named by its namespace and name: every revision is the same release.
     HelmRelease {
@@ -912,6 +936,8 @@ pub struct Problem {
     /// complete read: `owner` then names that ReplicaSet, though a Deployment may control it, and
     /// must not be used as an identity. The alert engine treats the kind as unchecked.
     pub owner_known: bool,
+    /// Per-cluster wait for an undated problem. See [`Problem::hold_down`].
+    pub configured_hold_down: Option<SignedDuration>,
     /// Failing ExternalSecrets grouped under this resource.
     pub affected: usize,
     /// The known reason code, if the object gave one.
@@ -1028,6 +1054,7 @@ impl Problem {
             }
         )
         .then_some(WORKLOAD_HOLD_DOWN)
+        .or(self.configured_hold_down)
     }
 
     /// Flint's description of the problem. Never contains server-supplied text.
@@ -1169,6 +1196,7 @@ pub(crate) fn summary_of(kind: ProblemKind, reason: Option<ProblemReason>) -> &'
         }
         (ProblemKind::ExternalSecrets(_, issue), _) => issue.summary(),
         (ProblemKind::HelmRelease(issue), _) => issue.summary(),
+        (ProblemKind::GitOps(_, issue), _) => issue.summary(),
     }
 }
 
@@ -1189,6 +1217,7 @@ pub struct Classifier {
     now: Timestamp,
     pending_after: SignedDuration,
     helm_pending_after: SignedDuration,
+    gitops_after: SignedDuration,
     at_limit_after: SignedDuration,
 }
 
@@ -1202,6 +1231,7 @@ impl Classifier {
             now,
             pending_after: SignedDuration::ZERO,
             helm_pending_after: SignedDuration::ZERO,
+            gitops_after: SignedDuration::ZERO,
             at_limit_after: SignedDuration::ZERO,
         }
         .with_waits(ProblemWaits::default())
@@ -1226,6 +1256,7 @@ impl Classifier {
     #[must_use]
     pub fn with_waits(mut self, waits: ProblemWaits) -> Self {
         self.helm_pending_after = SignedDuration::from_secs(waits.helm_pending_after.into());
+        self.gitops_after = SignedDuration::from_secs(waits.gitops_after.into());
         self.with_pending_after(waits.pending_after)
             .with_at_limit_after(waits.at_limit_after)
     }
@@ -1760,6 +1791,7 @@ impl Classifier {
             },
             owner,
             owner_known: true,
+            configured_hold_down: None,
             affected: 0,
             reason,
             since,
@@ -1781,6 +1813,8 @@ pub struct ProblemWaits {
     pub pending_after: u32,
     /// How long a Helm release may stay pending.
     pub helm_pending_after: u32,
+    /// Seconds of continuous drift or suspension.
+    pub gitops_after: u32,
     /// How long an autoscaler may stay at its limit.
     pub at_limit_after: u32,
 }
@@ -1796,6 +1830,7 @@ impl ProblemWaits {
     pub fn of(thresholds: &crate::thresholds::Thresholds) -> Self {
         Self {
             helm_pending_after: thresholds.get(ThresholdMetric::PendingHelmSeconds),
+            gitops_after: thresholds.get(ThresholdMetric::GitOpsSeconds),
             pending_after: thresholds.get(ThresholdMetric::PendingPodSeconds),
             at_limit_after: thresholds.get(ThresholdMetric::AtLimitSeconds),
         }
@@ -2072,6 +2107,8 @@ pub use keda::{ScaledObject, ScaledObjectCondition, ScaledObjectStatus};
 mod tests;
 
 mod external_secrets;
+pub(crate) mod gitops;
 mod helm;
+pub use gitops::{GitOpsIssue, GitOpsKind};
 pub use helm::HelmRecord;
 pub(crate) use helm::KEPT_LABELS as HELM_KEPT_LABELS;

@@ -75,6 +75,7 @@ fn problems(critical: usize) -> Vec<Problem> {
         affected: 0,
         reason: None,
         since: None,
+        configured_hold_down: None,
         detail: None,
     };
     (0..critical)

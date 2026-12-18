@@ -231,6 +231,7 @@ pub fn metric_label(metric: ThresholdMetric) -> &'static str {
         ThresholdMetric::WarningEventsLastHour => "Warning events",
         ThresholdMetric::PendingPodSeconds => "Pending pods",
         ThresholdMetric::PendingHelmSeconds => "Pending Helm releases",
+        ThresholdMetric::GitOpsSeconds => "Argo CD out of sync or Flux suspended",
         ThresholdMetric::AtLimitSeconds => "Autoscalers at limit",
         ThresholdMetric::HistoryHours => "History",
     }
@@ -245,6 +246,7 @@ fn metric_unit(metric: ThresholdMetric) -> &'static str {
         ThresholdMetric::WarningEventsLastHour => "Warning events in the last hour",
         ThresholdMetric::PendingPodSeconds => "seconds Pending",
         ThresholdMetric::PendingHelmSeconds => "seconds pending",
+        ThresholdMetric::GitOpsSeconds => "seconds",
         ThresholdMetric::AtLimitSeconds => "seconds an HPA stays at its maximum",
         ThresholdMetric::HistoryHours => "hours of CPU and memory history: 1, 3, 6, 12 or 24",
     }
@@ -258,6 +260,7 @@ fn metric_heading(metric: ThresholdMetric) -> &'static str {
         ThresholdMetric::WarningEventsLastHour => "Warnings/h",
         ThresholdMetric::PendingPodSeconds => "Pending s",
         ThresholdMetric::PendingHelmSeconds => "Helm pending s",
+        ThresholdMetric::GitOpsSeconds => "GitOps s",
         ThresholdMetric::AtLimitSeconds => "At limit s",
         ThresholdMetric::HistoryHours => "History h",
     }

@@ -1,7 +1,7 @@
 //! A cluster's problems and node metrics, kept current with no view open (#448, #20), in either
 //! watch mode (#715). It follows only a connection the cluster already has.
 //!
-//! [`Telemetry`] runs typed watches of the seventeen kinds in [`WatchedKind`], classifies them with
+//! [`Telemetry`] runs typed watches of the kinds in [`WatchedKind`], classifies them with
 //! [`Classifier`](crate::problems::Classifier), counts them with
 //! [`ProblemSummariser`], and polls node metrics into a [`TrendStore`]. Each change is published
 //! as a [`TelemetrySnapshot`].
@@ -10,13 +10,14 @@
 //!
 //! A feed starts only from a gated connection and uses only its read client, so it cannot write,
 //! and it can only follow a connection the manager was allowed to make: a paused context has
-//! none to give. It lists and watches the seventeen kinds, reads node metrics, asks once for the
+//! none to give. It lists and watches these kinds, reads node metrics, asks once for the
 //! server version and asks discovery about add-on kinds, nothing else. ScaledObjects come from
 //! KEDA and NodePools and NodeClaims from Karpenter, add-ons: before listing one of them it asks
 //! discovery whether the cluster serves it, and where it does not it is known to have none,
 //! never listed, and asked about again only every ten minutes. Helm's release Secrets and
 //! ConfigMaps are listed and watched as metadata only, by Helm's own label, so the feed never
-//! receives a release's contents or another Secret.
+//! receives a release's contents or another Secret. Argo CD Applications and Flux
+//! Kustomizations and HelmReleases require positive discovery before a list or watch.
 //! The owner of a connection stops the feed when it pauses or drops that connection.
 //!
 //! # Missing data is never zero
@@ -145,11 +146,14 @@ pub enum WatchedKind {
     HelmSecrets,
     /// The release ConfigMaps of Helm's ConfigMap driver, as metadata only.
     HelmConfigMaps,
+    ArgoApplications,
+    FluxKustomizations,
+    FluxHelmReleases,
 }
 
 impl WatchedKind {
     /// Every watched kind.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 20] = [
         Self::Pods,
         Self::Nodes,
         Self::Jobs,
@@ -167,6 +171,9 @@ impl WatchedKind {
         Self::ClusterSecretStores,
         Self::HelmSecrets,
         Self::HelmConfigMaps,
+        Self::ArgoApplications,
+        Self::FluxKustomizations,
+        Self::FluxHelmReleases,
     ];
 
     pub const fn of_external_secrets(kind: crate::external_secrets::EsKind) -> Self {
@@ -191,6 +198,9 @@ impl WatchedKind {
                 | Self::ClusterExternalSecrets
                 | Self::SecretStores
                 | Self::ClusterSecretStores
+                | Self::ArgoApplications
+                | Self::FluxKustomizations
+                | Self::FluxHelmReleases
         )
     }
 }
@@ -338,6 +348,9 @@ const fn watched_of(kind: ObjectKind) -> WatchedKind {
         ObjectKind::SecretStores => WatchedKind::SecretStores,
         ObjectKind::ClusterSecretStores => WatchedKind::ClusterSecretStores,
         ObjectKind::HelmReleases => WatchedKind::HelmSecrets,
+        ObjectKind::ArgoApplications => WatchedKind::ArgoApplications,
+        ObjectKind::FluxKustomizations => WatchedKind::FluxKustomizations,
+        ObjectKind::FluxHelmReleases => WatchedKind::FluxHelmReleases,
     }
 }
 
@@ -529,6 +542,7 @@ struct Shared {
     /// Seconds a pod may stay Pending before it is a problem. Read on every pass.
     pending_after: AtomicU32,
     helm_pending_after: AtomicU32,
+    gitops_after: AtomicU32,
     /// Seconds an autoscaler may stay at its limit before it is a problem. Read on every pass.
     at_limit_after: AtomicU32,
 }
@@ -542,6 +556,7 @@ impl Shared {
             version: Mutex::default(),
             dirty: Notify::new(),
             helm_pending_after: AtomicU32::new(waits.helm_pending_after),
+            gitops_after: AtomicU32::new(waits.gitops_after),
             pending_after: AtomicU32::new(waits.pending_after),
             at_limit_after: AtomicU32::new(waits.at_limit_after),
         }
@@ -551,6 +566,7 @@ impl Shared {
     fn waits(&self) -> ProblemWaits {
         ProblemWaits {
             helm_pending_after: self.helm_pending_after.load(Ordering::Relaxed),
+            gitops_after: self.gitops_after.load(Ordering::Relaxed),
             pending_after: self.pending_after.load(Ordering::Relaxed),
             at_limit_after: self.at_limit_after.load(Ordering::Relaxed),
         }
@@ -650,6 +666,18 @@ impl Telemetry {
         tasks.spawn(kind.clone().run::<DaemonSet>());
         tasks.spawn(kind.clone().run::<ReplicaSet>());
         tasks.spawn(kind.clone().run::<HorizontalPodAutoscaler>());
+        tasks.spawn(
+            kind.clone()
+                .run::<crate::problems::gitops::ArgoApplication>(),
+        );
+        tasks.spawn(
+            kind.clone()
+                .run::<crate::problems::gitops::FluxKustomization>(),
+        );
+        tasks.spawn(
+            kind.clone()
+                .run::<crate::problems::gitops::FluxHelmRelease>(),
+        );
         tasks.spawn(kind.clone().run::<crate::problems::ScaledObject>());
         tasks.spawn(kind.clone().run::<crate::problems::NodePool>());
         tasks.spawn(kind.clone().run::<crate::problems::NodeClaim>());
@@ -718,7 +746,11 @@ impl Telemetry {
         let helm = shared
             .helm_pending_after
             .swap(waits.helm_pending_after, Ordering::Relaxed);
-        if helm != waits.helm_pending_after
+        let gitops = shared
+            .gitops_after
+            .swap(waits.gitops_after, Ordering::Relaxed);
+        if gitops != waits.gitops_after
+            || helm != waits.helm_pending_after
             || pending != waits.pending_after
             || at_limit != waits.at_limit_after
         {

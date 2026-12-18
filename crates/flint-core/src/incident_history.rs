@@ -419,6 +419,9 @@ impl Incident {
             } => (namespace.as_deref(), name),
             AlertSubject::Pod { namespace, name }
             | AlertSubject::Job { namespace, name }
+            | AlertSubject::GitOps {
+                namespace, name, ..
+            }
             | AlertSubject::HelmRelease { namespace, name }
             | AlertSubject::Scaler {
                 namespace, name, ..

@@ -789,6 +789,30 @@ pub(in crate::ui) fn lists_of(
         lists.insert(category, vec![shown]);
     }
     lists.insert(
+        ProblemCategory::ArgoApplications,
+        vec![list(
+            flint_core::problems::GitOpsKind::ArgoApplication.qualified_plural(),
+            "Argo CD Applications",
+            take(ObjectKind::ArgoApplications),
+        )],
+    );
+    lists.insert(
+        ProblemCategory::FluxKustomizations,
+        vec![list(
+            flint_core::problems::GitOpsKind::FluxKustomization.qualified_plural(),
+            "Flux Kustomizations",
+            take(ObjectKind::FluxKustomizations),
+        )],
+    );
+    lists.insert(
+        ProblemCategory::FluxHelmReleases,
+        vec![list(
+            flint_core::problems::GitOpsKind::FluxHelmRelease.qualified_plural(),
+            "Flux HelmReleases",
+            take(ObjectKind::FluxHelmReleases),
+        )],
+    );
+    lists.insert(
         ProblemCategory::ExternalSecrets,
         EXTERNAL_SECRETS_LIST_ORDER
             .into_iter()

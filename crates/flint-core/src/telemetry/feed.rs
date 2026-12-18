@@ -111,18 +111,36 @@ impl KindFeed {
         let mut recover_by: Option<Instant> = None;
         let recovery = self.timing.relist_recovery;
         loop {
+            let mut api_version = None;
             if let Some(add_on) = K::ADD_ON {
                 let served = add_on
                     .served(&self.client, &self.requests, self.timing.list_timeout)
                     .await;
-                if served == Served::No {
-                    self.invalidate::<K>(KindCheck::Failed(not_served()));
-                    tokio::time::sleep(NOT_SERVED_RECHECK).await;
-                    continue;
+                match served {
+                    Served::Yes(version) => api_version = Some(version.to_owned()),
+                    Served::Unknown if K::REQUIRE_DISCOVERY => {
+                        self.invalidate::<K>(KindCheck::Failed(CheckFailure {
+                            cause: FailureCause::Failed,
+                            detail: SafeErrorText::reduced("GitOps discovery could not be checked"),
+                        }));
+                        tokio::time::sleep(backoff.next()).await;
+                        continue;
+                    }
+                    Served::Unknown => {}
+                    Served::No | Served::OtherVersion => {
+                        let failure = if served == Served::No {
+                            not_served()
+                        } else {
+                            other_version()
+                        };
+                        self.invalidate::<K>(KindCheck::Failed(failure));
+                        tokio::time::sleep(NOT_SERVED_RECHECK).await;
+                        continue;
+                    }
                 }
             }
-            let api_version = if let Some(kind) = K::EXTERNAL_SECRETS {
-                match self
+            if let Some(kind) = K::EXTERNAL_SECRETS {
+                api_version = match self
                     .shared
                     .external_secrets_discovery
                     .discover(&self.client, &self.requests, self.timing.list_timeout)
@@ -148,10 +166,8 @@ impl KindFeed {
                         tokio::time::sleep(backoff.next()).await;
                         continue;
                     }
-                }
-            } else {
-                None
-            };
+                };
+            }
             let api = K::api(self.client.clone(), api_version.as_deref());
             let mut version = match self.list_within(&api, recover_by).await {
                 Ok((items, version)) => {
@@ -324,13 +340,14 @@ impl KindFeed {
         }
     }
 
-    /// Only discovery can confirm the absence of an External Secrets kind.
+    /// Only discovery can confirm the absence of an External Secrets or GitOps kind.
     fn read_failure<K: Tracked>(&self, err: &kube::Error) -> CheckFailure {
         let mut failure = failure_of(err, &self.target);
+        let discovered = K::EXTERNAL_SECRETS.is_some() || K::REQUIRE_DISCOVERY;
+        if discovered && failure.cause == FailureCause::NotServed {
+            failure.cause = FailureCause::Failed;
+        }
         if K::EXTERNAL_SECRETS.is_some() {
-            if failure.cause == FailureCause::NotServed {
-                failure.cause = FailureCause::Failed;
-            }
             failure.detail = SafeErrorText::reduced(match failure.cause {
                 FailureCause::Forbidden => "permission denied",
                 FailureCause::LoginFailed => "sign-in failed",
@@ -508,6 +525,17 @@ fn not_served() -> CheckFailure {
     }
 }
 
+/// An add-on's kind that the cluster serves only at versions the feed does not read. Its objects
+/// exist unseen, so unlike [`not_served`] this does not count as none.
+fn other_version() -> CheckFailure {
+    CheckFailure {
+        cause: FailureCause::Failed,
+        detail: SafeErrorText::reduced(
+            "the cluster serves it only at an API version not read here",
+        ),
+    }
+}
+
 fn whole_objects() -> CheckFailure {
     CheckFailure {
         cause: FailureCause::Failed,
@@ -546,6 +574,265 @@ mod namespace_problem_lane_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    #[expect(clippy::disallowed_methods, reason = "in-process transport")]
+    async fn absent_gitops_crds_only_request_discovery() {
+        use crate::problems::gitops::{ArgoApplication, FluxHelmRelease, FluxKustomization};
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&paths);
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            seen.lock().unwrap().push(request.uri().path().to_owned());
+            async {
+                // The Argo group exists but only serves Workflows. Both Flux groups are absent.
+                let body = serde_json::json!({"items": [{
+                    "metadata": {"name": "argoproj.io"},
+                    "versions": [{"version": "v1alpha1", "resources": [{"resource": "workflows"}]}]
+                }]});
+                Ok::<_, std::convert::Infallible>(http::Response::new(kube::client::Body::from(
+                    body.to_string().into_bytes(),
+                )))
+            }
+        });
+        let shared = Arc::new(Shared::new(Default::default()));
+        let feed = KindFeed {
+            client: Client::new(service, "demo"),
+            shared: Arc::clone(&shared),
+            limiter: Arc::new(Semaphore::new(1)),
+            requests: RequestGate::default(),
+            target: Target::default(),
+            timing: TelemetryTiming::default(),
+        };
+        let tasks = [
+            tokio::spawn(feed.clone().run::<ArgoApplication>()),
+            tokio::spawn(feed.clone().run::<FluxKustomization>()),
+            tokio::spawn(feed.run::<FluxHelmRelease>()),
+        ];
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for task in tasks {
+            task.abort();
+        }
+        assert_eq!(*paths.lock().unwrap(), ["/apis"; 3]);
+        let stores = shared.stores();
+        for check in [
+            &stores.argo_applications.check,
+            &stores.flux_kustomizations.check,
+            &stores.flux_helm_releases.check,
+        ] {
+            assert_eq!(check, &KindCheck::Failed(not_served()));
+        }
+    }
+
+    /// The requests of one GitOps kind's feed and how it ended up, on a server that answers
+    /// `answers` by path, 404 to the rest, and leaves watches open.
+    #[expect(clippy::disallowed_methods, reason = "in-process transport")]
+    async fn gitops_feed<K: Tracked>(
+        answers: Vec<(&'static str, serde_json::Value)>,
+    ) -> (Vec<String>, Arc<Shared>) {
+        use hyper::body::{Bytes, Frame};
+        let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&paths);
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let path = request.uri().path().to_owned();
+            let watch = request.uri().query().is_some_and(|q| q.contains("watch"));
+            let body = answers
+                .iter()
+                .find(|(at, _)| *at == path)
+                .map(|(_, body)| body.to_string());
+            seen.lock().unwrap().push(path);
+            async move {
+                let (code, body) = match body {
+                    Some(body) => (200, body),
+                    None => (404, r#"{"kind":"Status","code":404}"#.to_owned()),
+                };
+                let frame = (!watch)
+                    .then(|| Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from(body))));
+                let stream = futures::stream::iter(frame)
+                    .chain(futures::stream::pending())
+                    .take(if watch { usize::MAX } else { 1 });
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(code)
+                        .body(http_body_util::StreamBody::new(stream))
+                        .unwrap(),
+                )
+            }
+        });
+        let shared = Arc::new(Shared::new(Default::default()));
+        let feed = KindFeed {
+            client: Client::new(service, "demo"),
+            shared: Arc::clone(&shared),
+            limiter: Arc::new(Semaphore::new(1)),
+            requests: RequestGate::default(),
+            target: Target::default(),
+            timing: TelemetryTiming::default(),
+        };
+        let task = tokio::spawn(feed.run::<K>());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        task.abort();
+        let paths = paths.lock().unwrap().clone();
+        (paths, shared)
+    }
+
+    const HELM_V2BETA2: &str = "/apis/helm.toolkit.fluxcd.io/v2beta2/helmreleases";
+    const KUSTOMIZE_V1BETA2: &str = "/apis/kustomize.toolkit.fluxcd.io/v1beta2/kustomizations";
+
+    fn failing(kind: &str, api_version: &str) -> serde_json::Value {
+        serde_json::json!({
+            "kind": format!("{kind}List"), "apiVersion": api_version,
+            "metadata": {"resourceVersion": "1"},
+            "items": [{
+                "apiVersion": api_version, "kind": kind,
+                "metadata": {"namespace": "ops", "name": "shop", "uid": "one"},
+                "status": {"conditions": [{"type": "Ready", "status": "False",
+                                           "message": "upgrade failed"}]}
+            }]
+        })
+    }
+
+    fn aggregated(group: &str, versions: &[&str], resource: &str) -> serde_json::Value {
+        let versions: Vec<_> = versions
+            .iter()
+            .map(|version| {
+                serde_json::json!({"version": version, "freshness": "Current",
+                                   "resources": [{"resource": resource}]})
+            })
+            .collect();
+        serde_json::json!({"items": [{"metadata": {"name": group}, "versions": versions}]})
+    }
+
+    /// The problems a feed's GitOps objects raise.
+    fn gitops_problems<'a>(
+        items: impl IntoIterator<Item = &'a crate::problems::gitops::Object>,
+    ) -> usize {
+        let classifier = Classifier::new("demo", jiff::Timestamp::now());
+        let mut problems = Vec::new();
+        for item in items {
+            classifier.gitops(item, &mut problems);
+        }
+        problems.len()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gitops_older_flux_versions_are_read_where_they_are_served() {
+        use crate::problems::gitops::{FluxHelmRelease, FluxKustomization};
+        let (paths, shared) = gitops_feed::<FluxHelmRelease>(vec![
+            (
+                "/apis",
+                aggregated("helm.toolkit.fluxcd.io", &["v2beta2"], "helmreleases"),
+            ),
+            (
+                HELM_V2BETA2,
+                failing("HelmRelease", "helm.toolkit.fluxcd.io/v2beta2"),
+            ),
+        ])
+        .await;
+        assert_eq!(paths, ["/apis", HELM_V2BETA2, HELM_V2BETA2]);
+        {
+            let stores = shared.stores();
+            let items = stores.flux_helm_releases.current().expect("it was read");
+            assert_eq!(gitops_problems(items.iter().map(|item| &item.0)), 1);
+        }
+
+        let (paths, shared) = gitops_feed::<FluxKustomization>(vec![
+            (
+                "/apis",
+                aggregated(
+                    "kustomize.toolkit.fluxcd.io",
+                    &["v1beta2", "v1beta1"],
+                    "kustomizations",
+                ),
+            ),
+            (
+                KUSTOMIZE_V1BETA2,
+                failing("Kustomization", "kustomize.toolkit.fluxcd.io/v1beta2"),
+            ),
+        ])
+        .await;
+        assert_eq!(paths, ["/apis", KUSTOMIZE_V1BETA2, KUSTOMIZE_V1BETA2]);
+        let stores = shared.stores();
+        let items = stores.flux_kustomizations.current().expect("it was read");
+        assert_eq!(gitops_problems(items.iter().map(|item| &item.0)), 1);
+    }
+
+    // One group request, as before: it names the versions served.
+    #[tokio::test(start_paused = true)]
+    async fn gitops_older_flux_versions_are_found_without_aggregated_discovery() {
+        use crate::problems::gitops::FluxHelmRelease;
+        const GROUP: &str = "/apis/helm.toolkit.fluxcd.io";
+        let group = |version: &str| {
+            let version = serde_json::json!({
+                "groupVersion": format!("helm.toolkit.fluxcd.io/{version}"), "version": version});
+            serde_json::json!({"kind": "APIGroup", "apiVersion": "v1",
+                               "name": "helm.toolkit.fluxcd.io",
+                               "versions": [version], "preferredVersion": version})
+        };
+        let (paths, shared) = gitops_feed::<FluxHelmRelease>(vec![
+            (GROUP, group("v2beta2")),
+            (
+                HELM_V2BETA2,
+                failing("HelmRelease", "helm.toolkit.fluxcd.io/v2beta2"),
+            ),
+        ])
+        .await;
+        assert_eq!(paths, ["/apis", GROUP, HELM_V2BETA2, HELM_V2BETA2]);
+        assert!(shared.stores().flux_helm_releases.current().is_some());
+
+        let (paths, shared) = gitops_feed::<FluxHelmRelease>(vec![(GROUP, group("v3"))]).await;
+        assert_eq!(paths, ["/apis", GROUP]);
+        assert_unknown(&shared.stores().flux_helm_releases.check);
+
+        let (paths, shared) = gitops_feed::<FluxHelmRelease>(vec![]).await;
+        assert_eq!(paths, ["/apis", GROUP]);
+        assert_eq!(
+            shared.stores().flux_helm_releases.check,
+            KindCheck::Failed(not_served())
+        );
+    }
+
+    /// Failed for another reason than absence, which would count as a known zero.
+    fn assert_unknown(check: &KindCheck) {
+        assert!(
+            matches!(check, KindCheck::Failed(failure) if failure.cause == FailureCause::Failed),
+            "{check:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gitops_kinds_served_only_at_an_unread_version_are_unknown() {
+        use crate::problems::gitops::{ArgoApplication, FluxHelmRelease};
+        let (paths, shared) = gitops_feed::<FluxHelmRelease>(vec![(
+            "/apis",
+            aggregated("helm.toolkit.fluxcd.io", &["v3"], "helmreleases"),
+        )])
+        .await;
+        assert_eq!(paths, ["/apis"]);
+        assert_unknown(&shared.stores().flux_helm_releases.check);
+
+        let (paths, shared) = gitops_feed::<ArgoApplication>(vec![(
+            "/apis",
+            aggregated("argoproj.io", &["v1"], "applications"),
+        )])
+        .await;
+        assert_eq!(paths, ["/apis"]);
+        assert_unknown(&shared.stores().argo_applications.check);
+    }
+
+    // The version may have been dropped since discovery named it.
+    #[tokio::test(start_paused = true)]
+    async fn gitops_absence_is_only_confirmed_by_discovery() {
+        use crate::problems::gitops::FluxHelmRelease;
+        let (paths, shared) = gitops_feed::<FluxHelmRelease>(vec![(
+            "/apis",
+            aggregated("helm.toolkit.fluxcd.io", &["v2"], "helmreleases"),
+        )])
+        .await;
+        assert_eq!(
+            paths[..2],
+            ["/apis", "/apis/helm.toolkit.fluxcd.io/v2/helmreleases"]
+        );
+        assert_unknown(&shared.stores().flux_helm_releases.check);
+    }
 
     fn api_error(code: u16) -> kube::Error {
         kube::Error::Api(Box::new(kube::core::Status {

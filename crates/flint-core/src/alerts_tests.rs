@@ -35,6 +35,7 @@ fn observation(kind: ProblemKind, subject: ProblemSubject, owner: Option<&str>) 
         },
         owner: owner.map(|name| ProblemOwner::workload(WorkloadKind::Deployment, name)),
         owner_known: true,
+        configured_hold_down: None,
         affected: 0,
         reason: None,
         since: None,
@@ -118,6 +119,7 @@ fn render(event: &AlertEvent) -> String {
         | AlertSubject::Job { name, .. }
         | AlertSubject::Scaler { name, .. }
         | AlertSubject::Node { name }
+        | AlertSubject::GitOps { name, .. }
         | AlertSubject::HelmRelease { name, .. }
         | AlertSubject::ExternalSecrets { name, .. } => name.clone(),
     };
@@ -497,6 +499,39 @@ fn db_recreated() -> Pass {
 
 fn shortfalls_unchecked() -> Pass {
     Partial(vec![], vec![ProblemKind::WorkloadShort])
+}
+
+#[test]
+fn undated_argo_drift_baselines_existing_apps_and_holds_new_ones() {
+    use crate::problems::{ProblemWaits, gitops::ArgoApplication};
+    let pass = |minute, names: &[&str]| {
+        let classifier = Classifier::new(CLUSTER, at(minute)).with_waits(ProblemWaits {
+            gitops_after: 300,
+            ..Default::default()
+        });
+        let mut problems = Vec::new();
+        for name in names {
+            let app: ArgoApplication = serde_json::from_value(serde_json::json!({
+                "metadata": {"namespace": "ops", "name": name, "uid": name},
+                "status": {"sync": {"status": "OutOfSync"}}
+            }))
+            .unwrap();
+            classifier.gitops(&app.0, &mut problems);
+        }
+        Up(problems)
+    };
+    let both = &["existing", "new"];
+    run_scenarios(vec![(
+        "only new drift raises after five minutes",
+        config(),
+        vec![
+            Step(0, pass(0, &["existing"]), &[]),
+            Step(1, pass(1, both), &[]),
+            Step(5, pass(5, both), &[]),
+            Step(6, pass(6, both), &["raise new x1"]),
+            Step(30, pass(30, both), &[]),
+        ],
+    )]);
 }
 
 #[test]

@@ -18,9 +18,9 @@
 //!
 //! # Hold-down
 //!
-//! A StatefulSet or DaemonSet shortfall only counts once it has lasted [`Problem::hold_down`], so
-//! the summariser keeps one per cluster across passes. A pass that could not check workloads does
-//! not restart that wait.
+//! StatefulSet and DaemonSet shortfalls and undated GitOps drift or suspension count only
+//! after [`Problem::hold_down`]. Keep one summariser per cluster across passes. A pass that
+//! could not check the category leaves the wait running.
 
 // module-tests: dashboard_tests.rs
 
@@ -63,11 +63,14 @@ pub enum ProblemCategory {
     ExternalSecrets,
     /// Helm releases whose latest revision failed or is stuck pending.
     HelmReleases,
+    ArgoApplications,
+    FluxKustomizations,
+    FluxHelmReleases,
 }
 
 impl ProblemCategory {
     /// Every category, in display order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::FailingPods,
         Self::NotReadyNodes,
         Self::WarningEvents,
@@ -79,6 +82,9 @@ impl ProblemCategory {
         Self::Karpenter,
         Self::ExternalSecrets,
         Self::HelmReleases,
+        Self::ArgoApplications,
+        Self::FluxKustomizations,
+        Self::FluxHelmReleases,
     ];
 
     /// The category of an autoscaler's problems. Each autoscaler has its own; Karpenter's
@@ -96,7 +102,14 @@ impl ProblemCategory {
     pub const fn hidden_when_zero(self) -> bool {
         matches!(
             self,
-            Self::Hpas | Self::Keda | Self::Karpenter | Self::ExternalSecrets | Self::HelmReleases
+            Self::Hpas
+                | Self::Keda
+                | Self::Karpenter
+                | Self::ExternalSecrets
+                | Self::HelmReleases
+                | Self::ArgoApplications
+                | Self::FluxKustomizations
+                | Self::FluxHelmReleases
         )
     }
 
@@ -119,6 +132,15 @@ impl ProblemCategory {
             ProblemKind::Scaling(scaler, _) => Self::of_scaler(scaler),
             ProblemKind::ExternalSecrets(..) => Self::ExternalSecrets,
             ProblemKind::HelmRelease(_) => Self::HelmReleases,
+            ProblemKind::GitOps(crate::problems::GitOpsKind::ArgoApplication, _) => {
+                Self::ArgoApplications
+            }
+            ProblemKind::GitOps(crate::problems::GitOpsKind::FluxKustomization, _) => {
+                Self::FluxKustomizations
+            }
+            ProblemKind::GitOps(crate::problems::GitOpsKind::FluxHelmRelease, _) => {
+                Self::FluxHelmReleases
+            }
         }
     }
 
@@ -135,6 +157,9 @@ impl ProblemCategory {
             | Self::Keda
             | Self::Karpenter
             | Self::ExternalSecrets
+            | Self::ArgoApplications
+            | Self::FluxKustomizations
+            | Self::FluxHelmReleases
             | Self::HelmReleases => None,
         }
     }

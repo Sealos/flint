@@ -1508,6 +1508,15 @@ fn object_of(subject: &AlertSubject) -> AlertObject {
             ("jobs".to_owned(), namespace.as_str(), name.as_str())
         }
         AlertSubject::Node { name } => ("nodes".to_owned(), "", name.as_str()),
+        AlertSubject::GitOps {
+            kind,
+            namespace,
+            name,
+        } => (
+            kind.qualified_plural().to_owned(),
+            namespace.as_str(),
+            name.as_str(),
+        ),
         AlertSubject::HelmRelease { namespace, name } => (
             HELM_RELEASES_KIND.to_owned(),
             namespace.as_str(),

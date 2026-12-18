@@ -290,6 +290,12 @@ fn subject_name(subject: &ProblemSubject) -> String {
                 None => format!("{kind}/{}", subject.name),
             }
         }
+        ProblemSubject::GitOps {
+            kind,
+            namespace,
+            name,
+            ..
+        } => format!("{}/{namespace}/{name}", kind.qualified_plural()),
         ProblemSubject::HelmRelease { namespace, name } => format!("helm/{namespace}/{name}"),
     }
 }

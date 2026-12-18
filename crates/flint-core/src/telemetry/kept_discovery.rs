@@ -5,7 +5,7 @@
 //! and every kind stays unchecked. Each round asks only whether the resources problems are read
 //! from are served, and what it found is kept as a [`KeptCoverage`] of fixed size.
 //!
-//! A round sends at most ten requests, one at a time, and every feed takes
+//! A round sends at most thirteen requests, one at a time, and every feed takes
 //! its turns from one [`DiscoveryPace`]. Every request and every publication asks the connection's
 //! grant first, so ending the grant stops discovery without waiting for the manager.
 
@@ -20,12 +20,12 @@ use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
 use super::RequestGate;
-use super::served::{ExternalSecretsDiscovery, external_secrets_preferred};
+use super::served::{AddOnKind, ExternalSecretsDiscovery, Served, external_secrets_preferred};
 use crate::auth_plugin::HeldTokenOnly;
 use crate::cluster;
 use crate::connection::policy::{CredentialGrant, CredentialLease};
 use crate::external_secrets::GROUP as EXTERNAL_SECRETS_GROUP;
-use crate::problems::{ProblemKind, Scaler};
+use crate::problems::{GitOpsKind, ProblemKind, Scaler};
 use crate::read::DISCOVERY_REQUEST_TIMEOUT;
 
 const RETRY_MIN: Duration = Duration::from_secs(1);
@@ -38,26 +38,29 @@ const COVERAGE_LIFETIME: Duration = Duration::from_secs(55);
 const ROUND_TIMEOUT: Duration = Duration::from_secs(25);
 /// The shortest time between two discovery requests of any feeds.
 const REQUEST_GAP: Duration = Duration::from_millis(50);
-/// Two aggregated requests, then one per pinned group and up to two for the operator's
-/// preferred version on a server without aggregated discovery.
+/// Two aggregated requests, then one per pinned group and GitOps kind, and up to two for the
+/// operator's preferred version on a server without aggregated discovery.
 #[cfg(test)]
-const MAX_REQUESTS_PER_ROUND: usize = 4 + GROUPS.len();
+const MAX_REQUESTS_PER_ROUND: usize = 4 + GROUPS.len() + GITOPS.len();
 
-const PODS: u16 = 1 << 0;
-const NODES: u16 = 1 << 1;
-const REPLICA_SETS: u16 = 1 << 2;
-const DEPLOYMENTS: u16 = 1 << 3;
-const STATEFUL_SETS: u16 = 1 << 4;
-const DAEMON_SETS: u16 = 1 << 5;
-const JOBS: u16 = 1 << 6;
-const HPAS: u16 = 1 << 7;
-const SCALED_OBJECTS: u16 = 1 << 8;
-const NODE_POOLS: u16 = 1 << 9;
-const NODE_CLAIMS: u16 = 1 << 10;
+const PODS: u32 = 1 << 0;
+const NODES: u32 = 1 << 1;
+const REPLICA_SETS: u32 = 1 << 2;
+const DEPLOYMENTS: u32 = 1 << 3;
+const STATEFUL_SETS: u32 = 1 << 4;
+const DAEMON_SETS: u32 = 1 << 5;
+const JOBS: u32 = 1 << 6;
+const HPAS: u32 = 1 << 7;
+const SCALED_OBJECTS: u32 = 1 << 8;
+const NODE_POOLS: u32 = 1 << 9;
+const NODE_CLAIMS: u32 = 1 << 10;
 // One complete discovery answer vouches for the entire optional group.
-const EXTERNAL_SECRETS: u16 = 1 << 11;
-const SECRETS: u16 = 1 << 12;
-const CONFIG_MAPS: u16 = 1 << 13;
+const EXTERNAL_SECRETS: u32 = 1 << 11;
+const SECRETS: u32 = 1 << 12;
+const CONFIG_MAPS: u32 = 1 << 13;
+const ARGO_APPLICATIONS: u32 = 1 << 14;
+const FLUX_KUSTOMIZATIONS: u32 = 1 << 15;
+const FLUX_HELM_RELEASES: u32 = 1 << 16;
 
 /// A group the feed reads, at the version it reads, with the resources problems come from.
 ///
@@ -66,13 +69,13 @@ const CONFIG_MAPS: u16 = 1 << 13;
 struct Group {
     name: &'static str,
     version: &'static str,
-    resources: &'static [(&'static str, u16)],
+    resources: &'static [(&'static str, u32)],
     optional: bool,
 }
 
 impl Group {
     /// Every resource's bit.
-    fn all(&self) -> u16 {
+    fn all(&self) -> u32 {
         self.resources.iter().fold(0, |all, (_, bit)| all | bit)
     }
 }
@@ -126,8 +129,25 @@ const GROUPS: [Group; 6] = [
     },
 ];
 
+/// The GitOps kinds, each in a group of its own, and read at one of several versions. A kind's
+/// bit says it is served at a version the feed reads, or confirmed missing.
+const GITOPS: [(AddOnKind, u32); 3] = [
+    (
+        AddOnKind::gitops(GitOpsKind::ArgoApplication),
+        ARGO_APPLICATIONS,
+    ),
+    (
+        AddOnKind::gitops(GitOpsKind::FluxKustomization),
+        FLUX_KUSTOMIZATIONS,
+    ),
+    (
+        AddOnKind::gitops(GitOpsKind::FluxHelmRelease),
+        FLUX_HELM_RELEASES,
+    ),
+];
+
 /// The resources `kind` is read from. A pod's owner is read through its ReplicaSet.
-const fn needs(kind: ProblemKind) -> u16 {
+const fn needs(kind: ProblemKind) -> u32 {
     match kind {
         ProblemKind::CrashLoop
         | ProblemKind::OomKilled
@@ -142,6 +162,9 @@ const fn needs(kind: ProblemKind) -> u16 {
         ProblemKind::Scaling(Scaler::NodePool, _) => NODE_POOLS,
         ProblemKind::Scaling(Scaler::NodeClaim, _) => NODE_CLAIMS,
         ProblemKind::ExternalSecrets(..) => EXTERNAL_SECRETS,
+        ProblemKind::GitOps(GitOpsKind::ArgoApplication, _) => ARGO_APPLICATIONS,
+        ProblemKind::GitOps(GitOpsKind::FluxKustomization, _) => FLUX_KUSTOMIZATIONS,
+        ProblemKind::GitOps(GitOpsKind::FluxHelmRelease, _) => FLUX_HELM_RELEASES,
         // Helm keeps a release in Secrets, or in ConfigMaps.
         ProblemKind::HelmRelease(_) => SECRETS | CONFIG_MAPS,
     }
@@ -150,7 +173,7 @@ const fn needs(kind: ProblemKind) -> u16 {
 /// Which resources a kept connection last confirmed, and until when that counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeptCoverage {
-    served: u16,
+    served: u32,
     until: Option<Instant>,
 }
 
@@ -175,7 +198,7 @@ impl KeptCoverage {
             .collect()
     }
 
-    fn complete(served: u16) -> bool {
+    fn complete(served: u32) -> bool {
         ProblemKind::ALL
             .iter()
             .all(|kind| served & needs(*kind) == needs(*kind))
@@ -220,7 +243,7 @@ struct DiscoveryCache {
 }
 
 #[derive(Default)]
-struct CachedDiscovery(Option<(Digest, Option<u16>)>);
+struct CachedDiscovery(Option<(Digest, Option<u32>)>);
 
 enum AggregatedError {
     Unsupported,
@@ -232,8 +255,8 @@ impl CachedDiscovery {
     fn read(
         &mut self,
         body: &str,
-        decode: impl FnOnce(&str) -> Result<Option<u16>, serde_json::Error>,
-    ) -> Result<(Option<u16>, bool), serde_json::Error> {
+        decode: impl FnOnce(&str) -> Result<Option<u32>, serde_json::Error>,
+    ) -> Result<(Option<u32>, bool), serde_json::Error> {
         let fingerprint = digest::digest(&digest::SHA256, body.as_bytes());
         if let Some((last, served)) = &self.0
             && last.as_ref() == fingerprint.as_ref()
@@ -356,8 +379,8 @@ impl KeptDiscovery {
         &self,
         client: &kube::Client,
         cache: &mut DiscoveryCache,
-        so_far: &mut u16,
-    ) -> Option<(u16, bool)> {
+        so_far: &mut u32,
+    ) -> Option<(u32, bool)> {
         match self.served_aggregated(client, cache, so_far).await {
             Ok(coverage) => Some(coverage),
             Err(AggregatedError::Unsupported) => {
@@ -374,8 +397,8 @@ impl KeptDiscovery {
         &self,
         client: &kube::Client,
         cache: &mut DiscoveryCache,
-        so_far: &mut u16,
-    ) -> Result<(u16, bool), AggregatedError> {
+        so_far: &mut u32,
+    ) -> Result<(u32, bool), AggregatedError> {
         let (core, core_unchanged) = self
             .aggregated(client, "/api", &mut cache.core, served_in_core)
             .await?;
@@ -393,8 +416,8 @@ impl KeptDiscovery {
         client: &kube::Client,
         path: &str,
         cache: &mut CachedDiscovery,
-        project: impl FnOnce(&APIGroupDiscoveryList) -> Option<u16>,
-    ) -> Result<(u16, bool), AggregatedError> {
+        project: impl FnOnce(&APIGroupDiscoveryList) -> Option<u32>,
+    ) -> Result<(u32, bool), AggregatedError> {
         let request = http::Request::get(path)
             .header(http::header::ACCEPT, ACCEPT_AGGREGATED_DISCOVERY_V2)
             .body(Vec::new())
@@ -419,7 +442,7 @@ impl KeptDiscovery {
 
     /// For a server without aggregated discovery: one request per group problems are read from,
     /// however many groups it has. A group that cannot be read vouches for none of its resources.
-    async fn served_by_group(&self, client: &kube::Client, served: &mut u16) -> u16 {
+    async fn served_by_group(&self, client: &kube::Client, served: &mut u32) -> u32 {
         for group in &GROUPS {
             let answer = if group.name.is_empty() {
                 self.ask(client.list_core_api_resources(group.version))
@@ -442,6 +465,14 @@ impl KeptDiscovery {
                         *served |= bit;
                     }
                 }
+            }
+        }
+        for (kind, bit) in GITOPS {
+            let answer = self
+                .ask(async { Ok(kind.served_by_group(client).await) })
+                .await;
+            if let Some(Ok(Served::Yes(_) | Served::No)) = answer {
+                *served |= bit;
             }
         }
         // This group follows the preferred version instead of pinning one version.
@@ -493,13 +524,13 @@ fn not_aggregated(error: &kube::Error) -> bool {
     }
 }
 
-fn served_in_core(core: &APIGroupDiscoveryList) -> Option<u16> {
+fn served_in_core(core: &APIGroupDiscoveryList) -> Option<u32> {
     core.items
         .first()
         .map(|listed| served_of(listed, &GROUPS[0]))
 }
 
-fn served_in_apis(apis: &APIGroupDiscoveryList) -> u16 {
+fn served_in_apis(apis: &APIGroupDiscoveryList) -> u32 {
     let mut served = 0;
     for group in &GROUPS[1..] {
         let listed = apis.items.iter().find(|listed| {
@@ -512,6 +543,11 @@ fn served_in_apis(apis: &APIGroupDiscoveryList) -> u16 {
             None => {}
         }
     }
+    for (kind, bit) in GITOPS {
+        if let Some(Served::Yes(_) | Served::No) = kind.in_aggregated(apis) {
+            served |= bit;
+        }
+    }
     let eso = apis.items.iter().find(|listed| {
         listed.metadata.as_ref().and_then(|m| m.name.as_deref()) == Some(EXTERNAL_SECRETS_GROUP)
     });
@@ -521,7 +557,7 @@ fn served_in_apis(apis: &APIGroupDiscoveryList) -> u16 {
     served
 }
 
-fn served_of(listed: &APIGroupDiscovery, group: &Group) -> u16 {
+fn served_of(listed: &APIGroupDiscovery, group: &Group) -> u32 {
     let Some(version) = listed
         .versions
         .iter()
@@ -778,6 +814,9 @@ mod tests {
             | SCALED_OBJECTS
             | NODE_POOLS
             | NODE_CLAIMS
+            | ARGO_APPLICATIONS
+            | FLUX_KUSTOMIZATIONS
+            | FLUX_HELM_RELEASES
             | EXTERNAL_SECRETS;
         assert_eq!(
             cache.read(&original, decode).unwrap(),
@@ -1007,7 +1046,14 @@ mod tests {
                     EsKind::ClusterSecretStore,
                     ExternalSecretsIssue::StoreNotReady
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(
+                ProblemKind::ALL
+                    .into_iter()
+                    .filter(|kind| matches!(kind, ProblemKind::GitOps(..)))
+            )
+            .collect::<Vec<_>>(),
             "only the kinds read from the groups the round did not reach are unchecked"
         );
     }
@@ -1074,6 +1120,9 @@ mod tests {
             | SCALED_OBJECTS
             | NODE_POOLS
             | NODE_CLAIMS
+            | ARGO_APPLICATIONS
+            | FLUX_KUSTOMIZATIONS
+            | FLUX_HELM_RELEASES
             | EXTERNAL_SECRETS
             | SECRETS
             | CONFIG_MAPS;
@@ -1167,11 +1216,83 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gitops_is_vouched_for_at_a_version_the_feed_reads() {
+        const ALL: u32 = ARGO_APPLICATIONS | FLUX_KUSTOMIZATIONS | FLUX_HELM_RELEASES;
+        let with = |group: Value| {
+            let mut reported = apis(&["jobs"]);
+            reported["items"].as_array_mut().unwrap().push(group);
+            served_in_apis(&list(reported)) & ALL
+        };
+        let helm = |version| group_at("helm.toolkit.fluxcd.io", version, &["helmreleases"]);
+        for version in ["v2", "v2beta2", "v2beta1"] {
+            assert_eq!(with(helm(version)), ALL, "{version}");
+        }
+        assert_eq!(with(helm("v3")), ALL & !FLUX_HELM_RELEASES);
+        let mut stale = helm("v2beta2");
+        stale["versions"][0]["freshness"] = "Stale".into();
+        assert_eq!(with(stale), ALL & !FLUX_HELM_RELEASES);
+        let kustomize =
+            |version| group_at("kustomize.toolkit.fluxcd.io", version, &["kustomizations"]);
+        for version in ["v1", "v1beta2", "v1beta1"] {
+            assert_eq!(with(kustomize(version)), ALL, "{version}");
+        }
+        assert_eq!(with(kustomize("v2")), ALL & !FLUX_KUSTOMIZATIONS);
+        // Argo Workflows shares the group and says nothing of Applications.
+        assert_eq!(
+            with(group_at("argoproj.io", "v1alpha1", &["workflows"])),
+            ALL
+        );
+        assert_eq!(
+            with(group_at("argoproj.io", "v1", &["applications"])),
+            ALL & !ARGO_APPLICATIONS
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gitops_versions_are_checked_without_aggregated_discovery() {
+        const GROUP: &str = "/apis/helm.toolkit.fluxcd.io";
+        let helm = ProblemKind::GitOps(
+            GitOpsKind::FluxHelmRelease,
+            crate::problems::GitOpsIssue::NotReady,
+        );
+        // Read after Flux's groups, so it shows that the round passed them.
+        let eso =
+            ProblemKind::ExternalSecrets(EsKind::SecretStore, ExternalSecretsIssue::StoreNotReady);
+        for (version, vouched) in [(Some("v2beta2"), true), (Some("v3"), false), (None, true)] {
+            let fake = Fake::default();
+            fake.answer(
+                "/api/v1",
+                200,
+                json!({"groupVersion": "v1", "resources": []}),
+            );
+            if let Some(version) = version {
+                let version = json!({"version": version,
+                                     "groupVersion": format!("helm.toolkit.fluxcd.io/{version}")});
+                fake.answer(
+                    GROUP,
+                    200,
+                    json!({"kind": "APIGroup", "apiVersion": "v1",
+                           "name": "helm.toolkit.fluxcd.io",
+                           "versions": [version], "preferredVersion": version}),
+                );
+            }
+            let running = follow(&fake, &access(), &Arc::default());
+            until(&running.found, |c| c.until.is_some()).await;
+            let found = *running.found.borrow();
+            assert_eq!(found.vouches_for(helm), vouched, "{version:?}");
+            assert!(!found.vouches_for(eso), "the fake lists no groups");
+            let asked = |path: &str| fake.paths().iter().filter(|at| *at == path).count();
+            assert_eq!(asked(GROUP), 1);
+            assert!(fake.paths().len() <= MAX_REQUESTS_PER_ROUND);
+        }
+    }
+
     // covers UP-141
     #[test]
     fn up_141_coverage_is_a_small_fixed_size_value() {
         assert!(size_of::<KeptCoverage>() <= 32);
-        assert_eq!(MAX_REQUESTS_PER_ROUND, 10);
+        assert_eq!(MAX_REQUESTS_PER_ROUND, 13);
     }
 
     // covers UP-141

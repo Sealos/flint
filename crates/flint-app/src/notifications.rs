@@ -149,6 +149,11 @@ fn subject_label(subject: &AlertSubject) -> String {
         AlertSubject::Pod { namespace, name } | AlertSubject::Job { namespace, name } => {
             format!("{}/{}", clean(namespace), clean(name))
         }
+        AlertSubject::GitOps {
+            kind,
+            namespace,
+            name,
+        } => format!("{}/{}/{}", clean(namespace), kind.kind(), clean(name)),
         AlertSubject::HelmRelease { namespace, name } => {
             format!("{}/Helm release/{}", clean(namespace), clean(name))
         }

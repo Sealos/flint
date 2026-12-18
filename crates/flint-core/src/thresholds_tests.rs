@@ -39,6 +39,7 @@ fn defaults_are_in_range_with_unique_keys() {
         (WarningEventsLastHour, "warning_events_last_hour", 10),
         (PendingPodSeconds, "pending_pod_seconds", 300),
         (PendingHelmSeconds, "pending_helm_seconds", 300),
+        (ThresholdMetric::GitOpsSeconds, "gitops_seconds", 300),
         (AtLimitSeconds, "at_limit_seconds", 900),
         (HistoryHours, "history_hours", 6),
     ];

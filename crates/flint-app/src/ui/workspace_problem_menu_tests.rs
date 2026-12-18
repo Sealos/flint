@@ -147,6 +147,7 @@ fn show_home(cx: &mut TestAppContext, t: &TestWorkspace, read: ReadOn) {
         },
         owner: None,
         owner_known: true,
+        configured_hold_down: None,
         affected: 0,
         reason: Some(ProblemReason::CrashLoopBackOff),
         detail: None,

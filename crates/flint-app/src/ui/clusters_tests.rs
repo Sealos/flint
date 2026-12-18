@@ -905,6 +905,7 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
         },
         owner: None,
         owner_known: true,
+        configured_hold_down: None,
         affected: 1,
         reason: None,
         since: None,

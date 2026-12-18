@@ -76,6 +76,7 @@ fn short_web(cluster: &str) -> ClusterTelemetry {
         reason: None,
         detail: None,
         since: None,
+        configured_hold_down: None,
     }]
     .into();
     snapshot.unchecked.clear();

@@ -31,6 +31,7 @@ pub fn namespace(subject: &ProblemSubject) -> Option<&str> {
         | ProblemSubject::Job { namespace, .. }
         | ProblemSubject::Workload { namespace, .. }
         | ProblemSubject::Scaler { namespace, .. }
+        | ProblemSubject::GitOps { namespace, .. }
         | ProblemSubject::HelmRelease { namespace, .. } => Some(namespace.as_str()),
     }
     .filter(|ns| !ns.is_empty())
@@ -207,6 +208,7 @@ mod tests {
             },
             owner: None,
             owner_known: true,
+            configured_hold_down: None,
             affected: 1,
             reason: None,
             since: None,
