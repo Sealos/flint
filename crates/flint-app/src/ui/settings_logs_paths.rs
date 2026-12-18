@@ -529,6 +529,7 @@ pub fn content_row(stop: Stop, kubeconfigs: usize) -> Option<usize> {
         Stop::AddKubeconfig => Some(add),
         Stop::Text(TextField::Path) => Some(add + 1),
         Stop::Network(stop) => Some(stop.row()),
+        Stop::Webhook(stop) => Some(stop.row()),
         Stop::Appearance(_)
         | Stop::Keymap(_)
         | Stop::SendTestNotification

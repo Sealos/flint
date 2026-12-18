@@ -76,10 +76,11 @@ pub const WHAT_IS_SENT: &str = "Each alert sends only the cluster's name, the al
      only for clusters whose notifications are on.";
 
 /// How the body is shaped for the destination.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Preset {
     /// A JSON object with the four fields of [`Payload`].
+    #[default]
     Generic,
     /// A Slack incoming webhook: `{"text": …}`.
     Slack,

@@ -5272,6 +5272,9 @@ mod settings_logs_paths;
 #[path = "workspace_settings_network.rs"]
 mod settings_network;
 
+#[path = "workspace_settings_webhook.rs"]
+mod settings_webhook;
+
 #[path = "workspace_row_actions.rs"]
 mod row_actions;
 

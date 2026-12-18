@@ -338,7 +338,7 @@ async fn save_writes_only_the_edited_fields(cx: &mut TestAppContext) {
 fn the_alerts_section_has_a_keyboard_stop_for_sending_a_test() {
     use super::settings_view::{Section, Stop, stops};
 
-    let controls = stops(Section::Alerts, false, Default::default(), 0);
+    let controls = stops(Section::Alerts, false, Default::default(), 0, 0);
     assert!(
         controls
             .windows(2)

@@ -47,7 +47,9 @@ writable from the start.
   need `Flint.app`; on Linux they go through `notify-send`, and clicking one does not reopen the window. **Set Cluster Alerts…** overrides that for one cluster. The header's Alerts inbox keeps recent
   incidents across restarts, even with notifications off, with one entry per cluster saying what is new on it. Each alert inside
   has **Open**, **Acknowledge** and **Snooze**, and **Acknowledge all** clears the inbox at once. **Investigate with agent** on an
-  alert copies a prompt describing it, for the AI agent of your choice.
+  alert copies a prompt describing it, for the AI agent of your choice. **Settings > Alert webhook** can also send
+  each alert to a webhook, Slack or ntfy, off by default and only after you consent to that URL: only the cluster's
+  name, the level, Flint's title for the alert and the time are sent.
 - **Open clusters together.** Choose two to five clusters in the sidebar and **Open Together** for one combined list
   with a Cluster column (or one section per cluster), problems first when you sort by status.
 - **Save a cluster set.** Name the choice, reopen it later, and open its dashboard: a card per cluster with problem
@@ -326,7 +328,8 @@ Settings live in `~/Library/Application Support/Flint/settings.toml` (or in `$FL
 Settings… (Cmd-, on macOS, Ctrl-, on Linux) opens a window over the main one with sections for the appearance, desktop
 notifications, the default watch mode, the warning thresholds and metrics history length, per-cluster overrides of
 thresholds, alerts, watch mode and Record trouble (Cluster overrides), the three log buffer limits, the extra kubeconfig files, the
-`path` override, `protect_local_clusters` and the proxy (Network: the URL and `no_proxy`). Its edits
+`path` override, `protect_local_clusters`, the proxy (Network: the URL and `no_proxy`) and the alert webhooks (kept
+in their own owner-only `alert-webhooks.toml`, added and removed at once). Its edits
 wait for Save, which writes only what you changed, all in one save; a value out of range or a path that cannot be used
 blocks Save until it is fixed. Turning `protect_local_clusters` off asks for confirmation at Save; turning it on does
 not. Other keys are edited in the file:

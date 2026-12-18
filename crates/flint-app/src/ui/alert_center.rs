@@ -1744,6 +1744,11 @@ impl AlertCenter {
         if notifications.is_empty() {
             return;
         }
+        // What is posted as a notification also goes to the webhooks with consent (#1303).
+        let events = notifications
+            .iter()
+            .filter_map(|n| self.tracker.find(&n.tag));
+        super::alert_webhook::forward(events.map(|recent| &recent.event), now, cx);
         if self.awaiting_permission {
             for notification in notifications {
                 self.tracker

@@ -230,6 +230,8 @@ pub struct SettingsState {
     pub thresholds: ThresholdsState,
     /// The Network section's proxy.
     pub network: NetworkState,
+    /// The Alert webhook section.
+    pub webhook: WebhookState,
     /// The file changed under the draft: the Reload / Save anyway banner.
     pub changed_on_disk: bool,
     /// `settings.toml` cannot be read; Save is disabled.
@@ -241,6 +243,30 @@ pub struct SettingsState {
     pub note: Option<String>,
     /// The element id of the control under the keyboard cursor.
     pub cursor: Option<String>,
+}
+
+/// Settings' Alert webhook section (#1303). Never a URL beyond its scheme and host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct WebhookState {
+    /// The kind chosen for the next one added.
+    pub preset: flint_core::alert_webhook::Preset,
+    pub saved: Vec<SavedWebhook>,
+    /// What the last Add or Remove said.
+    pub note: Option<String>,
+    /// Why the saved webhooks could not be read or written.
+    pub error: Option<String>,
+}
+
+/// One saved webhook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SavedWebhook {
+    pub preset: flint_core::alert_webhook::Preset,
+    /// Scheme and host only.
+    pub shown: String,
+    /// Consent names its exact URL, so alerts go there.
+    pub consented: bool,
+    /// The last delivery, as the section says it.
+    pub status: Option<String>,
 }
 
 /// Settings' Network section (#743). Never a proxy's password: the saved URL is masked, and

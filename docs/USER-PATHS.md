@@ -911,6 +911,25 @@ Deferred until cluster sets are scheduled (#199).
 - **Send test notification** in Settings > Alerts (or the command palette, which opens that page) works even with desktop alerts off, and never asks the system for permission: only turning notifications on does. Settings shows the system's answer beside the test button and reports delivery for real alerts separately. The last permission answer and the last real delivery stay shown after alerts are turned off; a refusal is shown once. Clicking a test notification does not bring Flint forward.
 - Tests: e2e (`flint-e2e/tests/app/notifications.rs`), ui (`ui/alert_inbox_tests.rs`).
 
+### UP-164 Get alerts on my phone or in Slack through a webhook
+- **Given** Settings > Alert webhook, off by default: with no webhook added it reads "Off: no webhook added. Nothing
+  leaves this machine."
+- **When** I choose Webhook (JSON), Slack or ntfy, type the URL (`https://`, or `http://` only to this machine) and
+  choose Add….
+- **Then** Flint asks first, naming the destination's scheme and host and saying exactly what is sent: the cluster's
+  name, the alert level (critical, warning, resolved), Flint's title for it and the time. No object names, specs,
+  logs, tokens or kubeconfig details. Enter and Cancel add nothing; only **Send Alerts There** gives consent, for that
+  exact URL. A URL changed while the question was open is not added.
+- From then on, every alert Flint posts as a desktop notification also goes to the webhook, once, and its recovery
+  once: the webhook follows the notification settings, so a cluster with notifications off sends nothing, though its
+  incidents are still recorded. Sending never holds up an alert: each try has a timeout, with one retry for a timeout,
+  a failed connection, a 429 or a 5xx.
+- Each webhook shows its host, when consent was given and its last delivery, with **Send test** and **Remove**, which
+  withdraws the consent. The URL is a secret: it is kept in `alert-webhooks.toml` beside `settings.toml`, readable only
+  by me, and never shown, logged or put in an error past its scheme and host. At most four webhooks.
+- Tests: unit (`flint-core/src/alert_webhook_tests.rs`: local receiver, consent, payload, retry), ui
+  (`ui/alert_webhook_tests.rs`, `ui/settings_webhook_tests.rs`).
+
 ### UP-159 Keep watching with no window open
 - **Given** at least one cluster kept watching (UP-123), background sign-in included.
 - **When** I close the last window.

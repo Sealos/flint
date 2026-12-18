@@ -101,37 +101,39 @@ impl Workspace {
             ws.settings_page.open && ws.settings_page.saving.is_none()
         }
         // Show Settings Section opens Settings when it is closed.
-        Self::network_guards(Self::logs_paths_guards(Self::threshold_guards(guards)))
-            .when::<CloseSettings>(open)
-            .when::<NextSettingsControl>(open)
-            .when::<PreviousSettingsControl>(open)
-            .when::<ActivateSettingsControl>(open)
-            .when::<EditAppearance>(editable)
-            .when::<EditKeymap>(editable)
-            .when::<EditDesktopNotifications>(editable)
-            .when::<EditWatchMode>(editable)
-            // A threshold still being typed is entered by Save, which then checks the draft,
-            // and dropped by Revert.
-            // With a value rejected, Save shows its field instead of writing.
-            .when::<SaveSettings>(|ws, cx| {
-                ws.can_save_settings(cx)
-                    || ws.settings_field_error_to_show()
-                    || (ws.settings_page.thresholds.entry.is_some()
-                        && ws.settings_page.saving.is_none()
-                        && !ws.settings_invalid(cx))
-            })
-            // Revert also closes a field left open, as its button shows.
-            .when::<RevertSettings>(|ws, _| {
-                (ws.settings_page.draft.is_dirty()
-                    || ws.settings_page.thresholds.entry.is_some()
-                    || ws.settings_page.network.is_unapplied())
+        Self::webhook_guards(Self::network_guards(Self::logs_paths_guards(
+            Self::threshold_guards(guards),
+        )))
+        .when::<CloseSettings>(open)
+        .when::<NextSettingsControl>(open)
+        .when::<PreviousSettingsControl>(open)
+        .when::<ActivateSettingsControl>(open)
+        .when::<EditAppearance>(editable)
+        .when::<EditKeymap>(editable)
+        .when::<EditDesktopNotifications>(editable)
+        .when::<EditWatchMode>(editable)
+        // A threshold still being typed is entered by Save, which then checks the draft,
+        // and dropped by Revert.
+        // With a value rejected, Save shows its field instead of writing.
+        .when::<SaveSettings>(|ws, cx| {
+            ws.can_save_settings(cx)
+                || ws.settings_field_error_to_show()
+                || (ws.settings_page.thresholds.entry.is_some()
                     && ws.settings_page.saving.is_none()
-            })
+                    && !ws.settings_invalid(cx))
+        })
+        // Revert also closes a field left open, as its button shows.
+        .when::<RevertSettings>(|ws, _| {
+            (ws.settings_page.draft.is_dirty()
+                || ws.settings_page.thresholds.entry.is_some()
+                || ws.settings_page.network.is_unapplied())
+                && ws.settings_page.saving.is_none()
+        })
     }
 
     pub(in crate::ui) fn bind_settings_actions<B: Bind<Self>>(bind: B) -> B {
-        Self::bind_network_actions(Self::bind_logs_paths_actions(Self::bind_threshold_actions(
-            bind,
+        Self::bind_webhook_actions(Self::bind_network_actions(Self::bind_logs_paths_actions(
+            Self::bind_threshold_actions(bind),
         )))
         .bind::<OpenSettings>(|ws, _, window, cx| ws.open_settings(window, cx))
         .bind::<CloseSettings>(|ws, _, window, cx| ws.close_settings(window, cx))
@@ -187,6 +189,7 @@ impl Workspace {
         self.settings_page.cursor = None;
         self.ensure_settings_inputs(window, cx);
         self.ensure_network_inputs(window, cx);
+        self.ensure_webhook_input(window, cx);
         let workspace = cx.entity();
         let modal = cx.new(|cx| SettingsModal {
             workspace: workspace.downgrade(),
@@ -310,7 +313,8 @@ impl Workspace {
                 .as_ref()
                 .is_some_and(|entry| entry.input.focus_handle(cx).is_focused(window))
             || page.logs_paths.focused(window, cx).is_some()
-            || page.network.focused(window, cx).is_some();
+            || page.network.focused(window, cx).is_some()
+            || page.webhook.focused(window, cx);
         let focus = page.focus.clone();
         if !in_settings && !confirm::any_open(window, cx) {
             window.defer(cx, move |window, cx| {
@@ -537,7 +541,14 @@ impl Workspace {
         let banner = self.settings_banner_shown(cx);
         let layout = self.overrides_layout(cx);
         let kubeconfigs = self.settings_kubeconfigs(cx);
-        let stops = settings_view::stops(self.settings_page.section, banner, layout, kubeconfigs);
+        let webhooks = super::super::alert_webhook::destinations(cx).len();
+        let stops = settings_view::stops(
+            self.settings_page.section,
+            banner,
+            layout,
+            kubeconfigs,
+            webhooks,
+        );
         let at = self
             .settings_page
             .cursor
@@ -565,8 +576,15 @@ impl Workspace {
         let banner = self.settings_banner_shown(cx);
         let layout = self.overrides_layout(cx);
         let kubeconfigs = self.settings_kubeconfigs(cx);
-        if !settings_view::stops(self.settings_page.section, banner, layout, kubeconfigs)
-            .contains(&stop)
+        let webhooks = super::super::alert_webhook::destinations(cx).len();
+        if !settings_view::stops(
+            self.settings_page.section,
+            banner,
+            layout,
+            kubeconfigs,
+            webhooks,
+        )
+        .contains(&stop)
         {
             return;
         }
@@ -597,6 +615,7 @@ impl Workspace {
             Stop::WatchMode(mode) => self.edit_settings(Change::WatchMode(mode), cx),
             Stop::Threshold(stop) => self.activate_threshold_stop(stop, window, cx),
             Stop::Network(stop) => self.activate_network_stop(stop, window, cx),
+            Stop::Webhook(stop) => self.activate_webhook_stop(stop, window, cx),
             Stop::Text(_)
             | Stop::RemoveKubeconfig(_)
             | Stop::AddKubeconfig
@@ -668,6 +687,10 @@ impl Workspace {
         state.alerts_refusal = notes.refusal.filter(|_| alerts.is_on());
         state.alerts_delivery = notes.delivery;
         state.alerts_test = notes.test;
+        state.webhook = super::super::settings_webhook::view_state(
+            &self.settings_page.webhook,
+            &notes.webhooks,
+        );
         state
     }
 

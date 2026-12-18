@@ -104,6 +104,7 @@ fn the_keyboard_reaches_every_control_of_the_sections() {
             false,
             Default::default(),
             shown.kubeconfig_paths.len(),
+            0,
         )
         .into_iter()
         .map(|stop| stop.id().to_string())
