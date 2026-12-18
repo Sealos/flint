@@ -2785,23 +2785,45 @@ impl Workspace {
                             .child(shown_subtitle)
                             .test_support(),
                     )
-                    .when_some(keep_badge, |col, badge| {
-                        col.child(
-                            div()
-                                .id(SharedString::from(format!("cluster-watching-{name}")))
-                                .aria_label(badge.clone())
-                                .pt_0p5()
-                                .flex()
-                                .child(if coverage.watching() {
-                                    Tag::secondary().outline().xsmall().child(badge)
-                                } else {
-                                    Tag::warning().outline().xsmall().child(badge)
-                                })
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(keep_tip.clone()).build(window, cx)
-                                })
-                                .test_support(),
-                        )
+                    // One chip slot on every row, filled or not, so a row keeps its height as
+                    // its cluster connects: the keep-watching badge, else what the connection
+                    // is doing.
+                    .child(match (keep_badge, coverage.state_chip()) {
+                        (Some(badge), _) => div()
+                            .id(SharedString::from(format!("cluster-watching-{name}")))
+                            .aria_label(badge.clone())
+                            .pt_0p5()
+                            .flex()
+                            .child(if coverage.watching() {
+                                Tag::secondary().outline().xsmall().child(badge)
+                            } else {
+                                Tag::warning().outline().xsmall().child(badge)
+                            })
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(keep_tip.clone()).build(window, cx)
+                            })
+                            .test_support()
+                            .into_any_element(),
+                        (None, Some((chip, amber))) => div()
+                            .id(SharedString::from(format!("cluster-state-{name}")))
+                            .aria_label(chip)
+                            .pt_0p5()
+                            .flex()
+                            .child(if amber {
+                                Tag::warning().outline().xsmall().child(chip)
+                            } else {
+                                Tag::secondary().outline().xsmall().child(chip)
+                            })
+                            .test_support()
+                            .into_any_element(),
+                        // Nothing to say: an invisible chip holds the slot's height.
+                        (None, None) => div()
+                            .id(SharedString::from(format!("cluster-state-{name}")))
+                            .pt_0p5()
+                            .flex()
+                            .invisible()
+                            .child(Tag::secondary().outline().xsmall().child("·"))
+                            .into_any_element(),
                     })
                     // The sessions open on this cluster: what disconnecting it would end.
                     .when_some(live, |col, LiveBadge { label, tip }| {

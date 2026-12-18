@@ -1059,6 +1059,10 @@ pub trait CoverageView {
     fn word(&self) -> &'static str;
     /// A background choice may outlive its connection or be superseded by an active watch.
     fn keep_badge(&self, view: &KeepWatchView) -> Option<String>;
+    /// The sidebar row's chip for a cluster with no keep-watching badge: what its connection is
+    /// doing, and whether that is said in amber. `None` leaves the chip's slot empty, at the
+    /// same height, so a row never changes height as its cluster connects.
+    fn state_chip(&self) -> Option<(&'static str, bool)>;
     fn dot(&self, theme: &Theme) -> (Hsla, DotShape);
     /// The row's marker, in the footprint of a dot, so rows do not shift between states.
     fn marker(&self, theme: &Theme) -> Div;
@@ -1094,6 +1098,21 @@ impl CoverageView for Coverage {
             Self::Paused { .. } => "Paused",
             Self::NotWatched | Self::Idle => "Not watched",
             Self::Failed(_) => "Unavailable",
+        }
+    }
+
+    fn state_chip(&self) -> Option<(&'static str, bool)> {
+        match self {
+            Self::Connecting { .. } => Some(("connecting…", true)),
+            Self::Reconnecting { .. } => Some(("reconnecting…", true)),
+            Self::Unreachable { .. } => Some(("can't reach · retrying", true)),
+            Self::NeedsSignIn { .. } => Some(("sign-in needed", true)),
+            Self::Failed(_) => Some(("unavailable", true)),
+            Self::WaitingTurn => Some(("waiting to connect", false)),
+            Self::Watching { .. } => Some(("connected", false)),
+            Self::Paused { .. } => Some(("paused", false)),
+            Self::OffThisSession => Some(("off · this session", false)),
+            Self::NotWatched | Self::Idle => None,
         }
     }
 
