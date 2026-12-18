@@ -1251,6 +1251,7 @@ fn turning_off_keep_watching_on_a_partial_cluster_reports_no_recovery_or_outage(
         cause: flint_core::telemetry::FailureCause::Forbidden,
         detail: flint_core::SafeErrorText::reduced("denied"),
     });
+    partial.unchecked = vec![ProblemKind::NodeNotReady];
     let reading = feed_of(&partial, &discovery);
     assert!(tracker.observe(&[kept(&prod, reading)], at(0)).is_empty());
     assert_eq!(tracker.observe(&[kept(&prod, reading)], at(1)).len(), 1);
@@ -1505,8 +1506,7 @@ async fn a_kept_cluster_unreachable_from_launch_raises_cluster_unavailable(
         let servers = [(&a, "a", Some("demo")), (&b, "b", Some("demo"))];
         write_kubeconfigs(&path, &servers).unwrap();
         let settings = format!(
-            "coverage_loss_after_seconds = 1\n\n[[watched_clusters]]\ncontext = \"b\"\n\
-             server = \"{}\"\n",
+            "[[watched_clusters]]\ncontext = \"b\"\nserver = \"{}\"\n",
             b.url()
         );
         std::fs::write(dir.join(SETTINGS_FILE), settings).unwrap();
@@ -1517,6 +1517,12 @@ async fn a_kept_cluster_unreachable_from_launch_raises_cluster_unavailable(
     let model = t.model.clone();
     let notifier = Arc::clone(&sender);
     let center = cx.update(|cx| cx.new(|cx| AlertCenter::new(model, notifier, cx)));
+    // Shorter than any grace the settings allow, so the test needs no minute of waiting.
+    center.update(cx, |center, _| {
+        let grace = SignedDuration::from_secs(1);
+        center.tracker.engine.set_coverage_loss_after(grace);
+        center.tracker.quiet_engine.set_coverage_loss_after(grace);
+    });
 
     pass_until(cx, &center, "b reports it can't be checked", |center| {
         center.tracker.recent().any(|r| {

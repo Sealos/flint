@@ -1398,6 +1398,8 @@ pub struct AlertCenter {
     /// What was last handed to be saved, and its revision.
     saved: Vec<Incident>,
     revision: u64,
+    /// The coverage-loss grace last taken from the settings, applied again only when it changes.
+    coverage_loss_after: Option<SignedDuration>,
     _note: Task<()>,
     _tasks: Vec<Task<()>>,
     _observe: [Subscription; 2],
@@ -1632,6 +1634,7 @@ impl AlertCenter {
             history,
             saved,
             revision: 0,
+            coverage_loss_after: None,
             _note: Task::ready(()),
             _tasks: vec![on_change, on_timer],
             _observe: [observe, save],
@@ -1693,8 +1696,11 @@ impl AlertCenter {
             .settings
             .coverage_loss_after()
             .unwrap_or_else(|| AlertConfig::default().coverage_loss_after);
-        self.tracker.engine.set_coverage_loss_after(delay);
-        self.tracker.quiet_engine.set_coverage_loss_after(delay);
+        if self.coverage_loss_after != Some(delay) {
+            self.coverage_loss_after = Some(delay);
+            self.tracker.engine.set_coverage_loss_after(delay);
+            self.tracker.quiet_engine.set_coverage_loss_after(delay);
+        }
         let watching = model.any_kept_watching();
         let global = model.settings.global_alerts_while(watching).is_on() && readable;
         let muted: HashSet<String> = model
