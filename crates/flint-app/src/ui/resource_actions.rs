@@ -275,6 +275,10 @@ impl WriteKey {
         )
     }
 
+    pub(in crate::ui) fn kind(&self) -> &KindId {
+        &self.kind
+    }
+
     /// Why no other action can run on this object while `running` does.
     fn busy(&self, running: RunningWrite) -> String {
         format!("{} is being {}", self.name, running.doing())

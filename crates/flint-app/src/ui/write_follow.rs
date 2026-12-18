@@ -15,16 +15,16 @@
 
 use std::collections::BTreeMap;
 
-use flint_core::WriteRefusal;
 use flint_core::display::single_line;
 use flint_core::rollout_follow::{RolloutEnd, RolloutFailure, RolloutFollow};
 use flint_core::write::{WriteError, WriteOutcome};
+use flint_core::{KindId, WriteRefusal};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, Theme};
 use gpui_kit::*;
 
-use super::notice::{notice_stack, notice_with};
+use super::notice::{notice_stack, notice_with, stacked_notice_with};
 use super::registry::{self, StopFollowingRollout, StopFollowingRollouts};
 use super::resource_actions::WriteKey;
 use super::write_confirm::{DONE_SHOWN, FAILED_SHOWN, Tone, show};
@@ -50,6 +50,9 @@ struct Active {
     key: WriteKey,
     /// What the write did, which names its object.
     done: String,
+    /// The object's kind, which `done` leaves out: a Deployment and a StatefulSet of one name
+    /// are followed apart.
+    kind: String,
     text: String,
     /// The window whose strip shows it, and whose Stop all ends it; `None` (a confirmation
     /// without a window) is shown in none and stopped only as every follow is.
@@ -68,6 +71,7 @@ impl Follows {
         self.next += 1;
         let text = format!("{done} {FOLLOWING}");
         let active = Active {
+            kind: kind_word(key.kind()),
             key,
             done,
             text,
@@ -254,6 +258,30 @@ pub(in crate::ui) async fn follow_rollout(
     }
 }
 
+/// The kind of a followed object as a row names it: the workload kinds whose rollouts are
+/// followed by their names, any other by its resource.
+fn kind_word(kind: &KindId) -> String {
+    match kind.plural() {
+        "deployments" => "Deployment".to_owned(),
+        "statefulsets" => "StatefulSet".to_owned(),
+        "daemonsets" => "DaemonSet".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// What a followed rollout's row says: its object's kind, then where it stands.
+fn row_text(active: &Active) -> String {
+    format!("{}: {}", active.kind, active.text)
+}
+
+/// The accessible name of a row's Stop following, which says whose rollout it stops.
+fn stop_label(active: &Active) -> String {
+    format!(
+        "Stop following the {} rollout: {}",
+        active.kind, active.done
+    )
+}
+
 /// What the Stop all control of a strip with `count` lines says; `None` with one line, whose own
 /// Stop following is enough.
 fn stop_all_label(count: usize) -> Option<String> {
@@ -269,13 +297,13 @@ pub(in crate::ui) fn follow_strips(window: WindowId, theme: &Theme, cx: &App) ->
     let rows: Vec<AnyElement> = follows
         .shown_in(window)
         .map(|(id, active)| {
-            let text = active.text.clone();
+            let text = row_text(active);
             let stop = Button::new(("write-stop-following", id))
                 .label("Stop following")
-                .accessibility_label(format!("Stop following: {}", active.done))
+                .accessibility_label(stop_label(active))
                 .xsmall()
                 .on_click(registry::on_click(StopFollowingRollout { id }));
-            notice_with(("write-following", id), text.clone(), theme.info, stop)
+            stacked_notice_with(("write-following", id), text.clone(), theme.info, stop)
                 .aria_label(text)
                 .test_support()
                 .into_any_element()
@@ -386,7 +414,7 @@ mod tests {
 
     use super::{
         Follows, Tone, WriteKey, followed_text, is_active, is_following, is_following_in,
-        rolling_text, start, stop_all_label, stop_in, stop_object, stop_one,
+        rolling_text, row_text, start, stop_all_label, stop_in, stop_label, stop_object, stop_one,
     };
 
     fn key(name: &str) -> WriteKey {
@@ -421,6 +449,33 @@ mod tests {
         assert_eq!(shown(&follows, here), ["api"]);
         assert_eq!(shown(&follows, there), ["db"]);
         assert!(!follows.remove_where(|id, _| id == web), "already gone");
+    }
+
+    // covers #1330: a Deployment and a StatefulSet of one name, both restarted, have rows and
+    // Stop following controls that say which is which.
+    #[test]
+    fn rows_name_the_kind_they_follow() {
+        let here = WindowId::from(1);
+        let done = "Restarted demo/web on prod.";
+        let mut follows = Follows::default();
+        let kinds = [
+            ("deployments", "Deployment"),
+            ("statefulsets", "StatefulSet"),
+        ];
+        for (plural, _) in kinds {
+            let key = WriteKey::new("prod", &KindId::new("apps", plural), Some("demo"), "web");
+            follows.add(key, done.to_owned(), Some(here));
+        }
+        let rows: Vec<_> = follows.shown_in(here).map(|(_, a)| row_text(a)).collect();
+        let labels: Vec<_> = follows.shown_in(here).map(|(_, a)| stop_label(a)).collect();
+        for (ix, (_, word)) in kinds.iter().enumerate() {
+            assert_eq!(rows[ix], format!("{word}: {done} Following the rollout…"));
+            assert_eq!(
+                labels[ix],
+                format!("Stop following the {word} rollout: {done}")
+            );
+        }
+        assert_ne!(rows[0], rows[1]);
     }
 
     // covers #1330: Stop all appears only with more than one rollout, and counts them.
