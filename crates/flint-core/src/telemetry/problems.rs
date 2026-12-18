@@ -32,12 +32,18 @@ pub(super) async fn run(
     shared: Arc<Shared>,
     sender: watch::Sender<Arc<TelemetrySnapshot>>,
     timing: TelemetryTiming,
+    suppressions: crate::suppressions::Feed,
 ) {
-    let mut memory = PassMemory::default();
+    let mut changes = suppressions.changes();
+    let mut memory = PassMemory {
+        suppressions,
+        ..Default::default()
+    };
     let mut tick = tokio::time::interval(timing.evaluate_every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = changes.changed() => {}
             () = shared.dirty.notified() => {}
             _ = tick.tick() => {}
         }
@@ -70,6 +76,7 @@ pub(super) async fn run(
 /// What a feed keeps from one pass to the next.
 #[derive(Default)]
 pub(super) struct PassMemory {
+    suppressions: crate::suppressions::Feed,
     summariser: ProblemSummariser,
     /// One per autoscaler, by [`Scaler::index`].
     scalers: [ScalerHistory; Scaler::ALL.len()],
@@ -141,6 +148,24 @@ fn evaluate(
         problems.extend(classifier.helm_releases(&records));
     }
 
+    let mut suppressed = std::collections::BTreeSet::new();
+    let mut hidden_parents = std::collections::HashSet::new();
+    memory.suppressions.filter(&mut problems, now, |p| {
+        suppressed.insert(crate::alerts::key_of(p));
+        if let crate::problems::ProblemSubject::ExternalSecrets(parent) = &p.id.subject {
+            hidden_parents.insert(parent.clone());
+        }
+    });
+    let grouped_external_secrets: Vec<_> = grouped_external_secrets
+        .into_iter()
+        .filter_map(|(child, parent)| (!hidden_parents.contains(&parent)).then_some(child))
+        .collect();
+    // Several pods can share one alert. Leave it open while any sibling still fails.
+    if !suppressed.is_empty() {
+        for p in &problems {
+            suppressed.remove(&crate::alerts::key_of(p));
+        }
+    }
     let kinds = stores.checks();
     let current = |kind: WatchedKind| kinds[kind as usize].1 == KindCheck::Current;
     // An optional kind the cluster does not serve, while something else can be read: a cluster
@@ -226,6 +251,7 @@ fn evaluate(
         availability: availability(&kinds),
         kinds,
         problems: problems.into(),
+        suppressed: suppressed.into_iter().collect(),
         partial: partial
             .into_iter()
             .filter(|kind| unchecked.contains(kind))
@@ -492,7 +518,13 @@ mod tests {
             evaluate_gap: std::time::Duration::from_millis(1),
             ..TelemetryTiming::default()
         };
-        let task = tokio::spawn(run("one".into(), Arc::clone(&shared), sender, timing));
+        let task = tokio::spawn(run(
+            "one".into(),
+            Arc::clone(&shared),
+            sender,
+            timing,
+            Default::default(),
+        ));
         wait_for_pending(&mut latest, true).await;
 
         // Stops being Pending, and nothing says so but the next tick.
@@ -513,7 +545,13 @@ mod tests {
             evaluate_gap: std::time::Duration::from_millis(1),
             ..TelemetryTiming::default()
         };
-        let task = tokio::spawn(run("one".into(), Arc::clone(&shared), sender, timing));
+        let task = tokio::spawn(run(
+            "one".into(),
+            Arc::clone(&shared),
+            sender,
+            timing,
+            Default::default(),
+        ));
         tokio::time::timeout(std::time::Duration::from_secs(5), latest.changed())
             .await
             .expect("the first pass publishes")
@@ -545,7 +583,13 @@ mod tests {
             evaluate_gap: std::time::Duration::from_millis(1),
             ..TelemetryTiming::default()
         };
-        let task = tokio::spawn(run("one".into(), Arc::clone(&shared), sender, timing));
+        let task = tokio::spawn(run(
+            "one".into(),
+            Arc::clone(&shared),
+            sender,
+            timing,
+            Default::default(),
+        ));
         wait_for_pending(&mut latest, false).await;
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
@@ -561,6 +605,78 @@ mod tests {
         shared.dirty.notify_one();
         wait_for_pending(&mut latest, false).await;
         task.abort();
+    }
+
+    #[test]
+    fn suppressed_pod_is_counted_and_alerts_again_at_expiry() {
+        use crate::alerts::{AlertConfig, AlertEngine, AlertEvent};
+        use crate::suppressions::{Scope, Store, Suppression};
+
+        let mut stores = all_current();
+        stores.pods.replace(vec![untrimmed(pending_pod(
+            now() - jiff::SignedDuration::from_secs(600),
+        ))]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::load(dir.path());
+        let expiry = now() + jiff::SignedDuration::from_secs(60);
+        let cluster = Arc::from("one");
+        let mut memory = PassMemory {
+            suppressions: store.feed(Some("server")),
+            ..Default::default()
+        };
+        let mut engine = AlertEngine::new(AlertConfig {
+            alert_on_existing: true,
+            ..Default::default()
+        });
+        let mut observe = |at| {
+            let snapshot = evaluate(
+                &cluster,
+                &stores,
+                &mut memory,
+                MetricsCheck::Waiting,
+                VersionCheck::Waiting,
+                at,
+                ProblemWaits::default(),
+            );
+            engine.suppress(&cluster, &snapshot.suppressed);
+            let events = engine
+                .observe(&cluster, at, snapshot.alert_snapshot())
+                .unwrap();
+            assert_eq!(
+                snapshot.problem_badge().unwrap().total(),
+                snapshot.counts.known_total()
+            );
+            (snapshot.counts.known_total(), events)
+        };
+        let rule = Suppression {
+            cluster: "one".into(),
+            server: "server".into(),
+            kind: ProblemKind::PodPending,
+            scope: Scope::Namespace("ns".into()),
+            who: "operator".into(),
+            reason: "maintenance".into(),
+            expires_at: expiry,
+        };
+        store.add(dir.path(), rule.clone(), now()).unwrap();
+        assert_eq!(observe(now()), (0, vec![]));
+        assert_eq!(
+            observe(expiry - jiff::SignedDuration::from_secs(1)),
+            (0, vec![])
+        );
+        let (count, events) = observe(expiry);
+        assert_eq!(count, 1);
+        assert!(matches!(events.as_slice(), [AlertEvent::Raised(_)]));
+        store
+            .add(
+                dir.path(),
+                Suppression {
+                    expires_at: expiry + jiff::SignedDuration::from_secs(60),
+                    ..rule
+                },
+                expiry,
+            )
+            .unwrap();
+        assert_eq!(observe(expiry), (0, vec![]), "no false recovery");
     }
 
     #[test]

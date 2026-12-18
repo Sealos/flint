@@ -52,6 +52,7 @@ fn snapshot(availability: Availability, metrics: MetricsCheck) -> TelemetrySnaps
         KindCheck::Starting
     };
     TelemetrySnapshot {
+        suppressed: Vec::new(),
         cluster: Arc::from(CLUSTER),
         at: now(),
         availability,

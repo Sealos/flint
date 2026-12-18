@@ -70,6 +70,7 @@ pub mod rollout_undo;
 pub mod secret_edit;
 pub mod settings;
 pub mod store;
+pub mod suppressions;
 pub mod table;
 pub mod telemetry;
 pub mod terminal;

@@ -286,6 +286,7 @@ impl Entry {
 /// The running feeds by cluster. The manager writes it; clones read it.
 #[derive(Clone, Debug)]
 pub(crate) struct TelemetryBoard {
+    pub(crate) suppressions: crate::suppressions::Store,
     feeds: Arc<Mutex<BTreeMap<ClusterId, Entry>>>,
     /// Each cluster's last values from a feed that was replaced or stopped (#1261).
     carried: Arc<Mutex<BTreeMap<ClusterId, Carried>>>,
@@ -299,6 +300,7 @@ pub(crate) struct TelemetryBoard {
 impl Default for TelemetryBoard {
     fn default() -> Self {
         Self {
+            suppressions: Default::default(),
             feeds: Arc::default(),
             carried: Arc::default(),
             version: watch::channel(0).0,

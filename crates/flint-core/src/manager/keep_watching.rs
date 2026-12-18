@@ -1459,6 +1459,7 @@ impl ClusterManager {
                     requests,
                     waits,
                     self.telemetry.side_demand(id),
+                    self.telemetry.suppressions.feed(kept.pin.server()),
                 );
                 // A slot gone by now has no generation a summary could match.
                 let generation = kept.generation.unwrap_or(u64::MAX);

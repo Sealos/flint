@@ -63,6 +63,8 @@ pub enum ThresholdMetric {
     WarningEventsLastHour,
     /// Seconds a pod may stay Pending before it counts as a problem.
     PendingPodSeconds,
+    /// Seconds a Helm release may remain pending.
+    PendingHelmSeconds,
     /// Seconds an autoscaler may stay at its limit before it counts as a problem: an HPA at its
     /// maximum replicas, and the other autoscalers' limits as they are added.
     AtLimitSeconds,
@@ -85,11 +87,12 @@ struct MetricSpec {
 
 impl ThresholdMetric {
     /// Every metric, in display order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::CpuPercent,
         Self::MemoryPercent,
         Self::WarningEventsLastHour,
         Self::PendingPodSeconds,
+        Self::PendingHelmSeconds,
         Self::AtLimitSeconds,
         Self::HistoryHours,
     ];
@@ -114,6 +117,11 @@ impl ThresholdMetric {
             Self::PendingPodSeconds => MetricSpec {
                 key: "pending_pod_seconds",
                 default: DEFAULT_PENDING_POD_SECONDS,
+                range: WAIT_SECONDS_RANGE,
+            },
+            Self::PendingHelmSeconds => MetricSpec {
+                key: "pending_helm_seconds",
+                default: 300,
                 range: WAIT_SECONDS_RANGE,
             },
             Self::AtLimitSeconds => MetricSpec {

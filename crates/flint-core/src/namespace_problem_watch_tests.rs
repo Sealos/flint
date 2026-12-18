@@ -86,6 +86,7 @@ async fn lanes_follow_scope_only_while_cluster_wide_access_is_denied() {
         RequestGate::default(),
         scope_rx,
         ProblemWaits::default(),
+        Default::default(),
     );
 
     timeout(RECHECK_ACCESS, access.probed.notified())

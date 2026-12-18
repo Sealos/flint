@@ -38,7 +38,9 @@ pub const STALE_MIN_LATE: SignedDuration = SignedDuration::from_secs(5 * 60);
 pub const TARGET_MISSING_GRACE: SignedDuration = SignedDuration::from_secs(60);
 
 /// Which object a finding or problem is about.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct Subject {
     pub kind: EsKind,
     /// `None` for the cluster-scoped kinds.

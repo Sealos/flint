@@ -23,7 +23,10 @@ impl ExternalSecretsIssue {
 impl Classifier {
     /// Classifies the already grouped failures. Per-resource findings remain available for list
     /// badges, including failures grouped under a store or ClusterExternalSecret.
-    pub(crate) fn external_secrets(&self, inventory: &Inventory) -> (Vec<Problem>, Vec<Subject>) {
+    pub(crate) fn external_secrets(
+        &self,
+        inventory: &Inventory,
+    ) -> (Vec<Problem>, Vec<(Subject, Subject)>) {
         let assessment = inventory.assess(self.now);
         let problems = assessment
             .problems
@@ -33,8 +36,7 @@ impl Classifier {
         let grouped = assessment
             .findings
             .into_iter()
-            .filter(|finding| finding.behind.is_some())
-            .map(|finding| finding.subject)
+            .filter_map(|finding| Some((finding.subject, finding.behind?)))
             .collect();
         (problems, grouped)
     }

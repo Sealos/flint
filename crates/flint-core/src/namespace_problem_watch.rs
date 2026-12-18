@@ -79,6 +79,7 @@ impl ProblemWatch {
         requests: RequestGate,
         scope: watch::Receiver<Arc<[String]>>,
         waits: ProblemWaits,
+        suppressions: crate::suppressions::Feed,
     ) {
         if !self.needs_task() {
             return;
@@ -86,6 +87,7 @@ impl ProblemWatch {
         self.set_waits(waits);
         let waits = self.waits.subscribe();
         let source = Source {
+            suppressions,
             cluster: self.cluster.clone(),
             client,
             target,
@@ -164,6 +166,7 @@ fn publish(
 }
 
 struct Source {
+    suppressions: crate::suppressions::Feed,
     cluster: Arc<str>,
     client: kube::Client,
     target: Target,
@@ -230,6 +233,7 @@ impl Source {
         let mut tasks = JoinSet::new();
         let changed = Arc::new(Notify::new());
         let mut lanes = HashMap::<String, (Arc<NamespaceProblemLane>, AbortHandle)>::new();
+        let mut rules = self.suppressions.changes();
         let mut summariser = ProblemSummariser::default();
         let mut tick = interval(self.timing.evaluate_every);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -269,6 +273,7 @@ impl Source {
                 &mut summariser,
                 Timestamp::now(),
                 *waits.borrow_and_update(),
+                &self.suppressions,
             ));
 
             sleep(self.timing.evaluate_gap).await;
@@ -276,6 +281,7 @@ impl Source {
                 () = changed.notified() => {}
                 _ = tick.tick() => {}
                 result = scope.changed() => if result.is_err() { return },
+                _ = rules.changed() => {}
                 result = waits.changed() => if result.is_err() { return },
                 _ = tasks.join_next(), if !tasks.is_empty() => {}
             }
@@ -289,6 +295,7 @@ pub(crate) fn evaluate<'a>(
     summariser: &mut ProblemSummariser,
     now: Timestamp,
     waits: ProblemWaits,
+    suppressions: &crate::suppressions::Feed,
 ) -> NamespaceProblemCounts {
     let classifier = Classifier::new(cluster.clone(), now).with_waits(waits);
     let mut problems = Vec::new();
@@ -304,6 +311,7 @@ pub(crate) fn evaluate<'a>(
             )
         })
         .collect();
+    suppressions.filter(&mut problems, now, |_| {});
     let mut found = summariser
         .tally(
             &ProblemSnapshot {

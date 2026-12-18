@@ -697,6 +697,8 @@ impl ClusterManager {
         );
         let engine_config = Arc::new(EngineConfig::with_timing(&config.watch_timing));
         let log_budget = logs::LogBudget::new(config.settings.log_total_bytes());
+        let mut telemetry = crate::telemetry::TelemetryBoard::default();
+        telemetry.suppressions = crate::suppressions::Store::load(&config.config_dir);
         Self {
             settings: Arc::new(config.settings.clone()),
             settings_error: config.settings_error.clone(),
@@ -728,7 +730,7 @@ impl ClusterManager {
             log_sessions: HashMap::new(),
             recordings: Default::default(),
             log_budget,
-            telemetry: Default::default(),
+            telemetry,
             telemetry_timing: Default::default(),
             histories: Default::default(),
             unlocks,

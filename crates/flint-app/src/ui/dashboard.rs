@@ -42,7 +42,7 @@ pub(in crate::ui) mod cross_cluster;
 #[path = "dashboard_feed.rs"]
 mod feed;
 #[path = "dashboard_overview.rs"]
-mod overview;
+pub(in crate::ui) mod overview;
 pub(in crate::ui) use overview::HELM_RELEASES_KIND;
 #[path = "set_dashboard.rs"]
 pub(in crate::ui) mod set;
@@ -656,6 +656,7 @@ impl DashboardModel {
                 readable,
                 !snapshot.unchecked.is_empty() || !snapshot.unverified.is_empty(),
                 &scope,
+                input.now,
             ),
             warnings: warnings(input, &scope),
             capacity: capacity_panel(snapshot.capacity.as_ref(), input.node_usage),

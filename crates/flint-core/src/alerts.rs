@@ -214,7 +214,7 @@ pub struct AlertKey {
 }
 
 /// The alert group of a problem. A workload's own problem is keyed by the workload itself.
-fn key_of(problem: &Problem) -> AlertKey {
+pub(crate) fn key_of(problem: &Problem) -> AlertKey {
     AlertKey::of(problem.kind(), &problem.id.subject, problem.owner.as_ref())
 }
 
@@ -971,6 +971,16 @@ impl AlertEngine {
     /// Change the grace period without losing pending outages or problem baselines.
     pub fn set_coverage_loss_after(&mut self, delay: SignedDuration) {
         self.config.coverage_loss_after = delay;
+    }
+
+    /// Suppression is not a recovery. Forget these groups without sending a resolution,
+    /// so the next observation after expiry can raise a fresh alert.
+    pub fn suppress(&mut self, cluster: &str, keys: &[AlertKey]) {
+        if let Some(state) = self.clusters.get_mut(cluster) {
+            for key in keys {
+                state.tracked.remove(key);
+            }
+        }
     }
 
     /// Whether `cluster` has history here.

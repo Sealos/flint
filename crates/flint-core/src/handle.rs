@@ -1144,6 +1144,20 @@ impl CoreHandle {
         Ok((handle, manager.run(cmd_rx, req_rx)))
     }
 
+    pub fn problem_suppressions(&self) -> Vec<crate::suppressions::Suppression> {
+        self.telemetry.suppressions.active(jiff::Timestamp::now())
+    }
+
+    /// Blocks on the config lock. Running feeds wake after the atomic write.
+    pub fn suppress_problem(
+        &self,
+        rule: crate::suppressions::Suppression,
+    ) -> Result<(), crate::settings::SettingsError> {
+        self.telemetry
+            .suppressions
+            .add(&self.config_dir, rule, jiff::Timestamp::now())
+    }
+
     /// [`Command::RevokeBackgroundSignIn`], and the consent saved for `cluster` (#1016) removed
     /// from `settings.toml` before this returns, whatever its route: for a quit, which does not
     /// wait for the manager's queue to write the removal (#1099). Removing it is the safe

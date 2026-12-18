@@ -292,6 +292,7 @@ pub(in crate::ui) struct WorkloadOn {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
+    subject: ProblemSubject,
     open: OpenObject,
     /// Record for the workload or pod the row names, on the server its card was read from.
     record: Option<RecordObject>,
@@ -400,6 +401,8 @@ impl PartialEq for RowBounds {
 /// What a problem row's menu needs of it, taken when the menu opens.
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct ProblemRowTarget {
+    pub subject: ProblemSubject,
+    pub kind: ProblemKind,
     /// The row's element id, which its menu's actions name it by.
     pub id: String,
     /// The kubeconfig context.
@@ -504,6 +507,7 @@ impl Row {
         let (object, open) =
             problem_target(&row, (!card.server.is_empty()).then(|| card.server.clone()));
         Self {
+            subject: row.subject.clone(),
             cluster: cleaned(&card.shown),
             object,
             open,
@@ -894,6 +898,8 @@ impl CrossClusterProblems {
     pub fn row_target(&self, id: &str) -> Option<ProblemRowTarget> {
         let row = self.members().find(|row| row.id() == id)?;
         Some(ProblemRowTarget {
+            subject: row.subject.clone(),
+            kind: row.kind,
             id: id.to_owned(),
             cluster: row.open.cluster.clone()?,
             shown: row.cluster.clone(),

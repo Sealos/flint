@@ -1,5 +1,5 @@
 use super::ThresholdMetric::{
-    AtLimitSeconds, CpuPercent, HistoryHours, MemoryPercent, PendingPodSeconds,
+    AtLimitSeconds, CpuPercent, HistoryHours, MemoryPercent, PendingHelmSeconds, PendingPodSeconds,
     WarningEventsLastHour,
 };
 use super::*;
@@ -38,6 +38,7 @@ fn defaults_are_in_range_with_unique_keys() {
         (MemoryPercent, "memory_percent", 90),
         (WarningEventsLastHour, "warning_events_last_hour", 10),
         (PendingPodSeconds, "pending_pod_seconds", 300),
+        (PendingHelmSeconds, "pending_helm_seconds", 300),
         (AtLimitSeconds, "at_limit_seconds", 900),
         (HistoryHours, "history_hours", 6),
     ];
@@ -297,9 +298,12 @@ fn settings_round_trip_through_toml_and_stay_out_when_empty() {
     let host = Host {
         other: 4,
         thresholds: ThresholdSettings {
-            global: overrides(&[(CpuPercent, 80)]),
+            global: overrides(&[(CpuPercent, 80), (PendingHelmSeconds, 600)]),
             clusters: vec![
-                cluster("prod.example", &[(MemoryPercent, 60)]),
+                cluster(
+                    "prod.example",
+                    &[(MemoryPercent, 60), (PendingHelmSeconds, 900)],
+                ),
                 cluster("dev", &[(WarningEventsLastHour, 2)]),
             ],
         },

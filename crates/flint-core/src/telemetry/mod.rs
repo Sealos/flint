@@ -288,6 +288,8 @@ pub struct TelemetrySnapshot {
     pub kinds: [(WatchedKind, KindCheck); WatchedKind::ALL.len()],
     /// Problems of the kinds that could be read.
     pub problems: Arc<[Problem]>,
+    /// Fully suppressed groups to retire silently from alert tracking.
+    pub suppressed: Vec<AlertKey>,
     /// Problem kinds this pass could not fully determine.
     pub unchecked: Vec<ProblemKind>,
     /// Of [`Self::unchecked`], the kinds whose problems found are certain though others may be
@@ -348,6 +350,7 @@ impl TelemetrySnapshot {
             availability: Availability::Starting,
             kinds: WatchedKind::ALL.map(|kind| (kind, KindCheck::Starting)),
             problems: Arc::from([]),
+            suppressed: Vec::new(),
             unchecked: problems::ALL_PROBLEM_KINDS.to_vec(),
             unverified: Vec::new(),
             partial: Vec::new(),
@@ -457,6 +460,7 @@ impl TelemetrySnapshot {
         self.availability == other.availability
             && self.kinds == other.kinds
             && self.problems == other.problems
+            && self.suppressed == other.suppressed
             && self.unchecked == other.unchecked
             && self.unverified == other.unverified
             && self.partial == other.partial
@@ -524,6 +528,7 @@ struct Shared {
     dirty: Notify,
     /// Seconds a pod may stay Pending before it is a problem. Read on every pass.
     pending_after: AtomicU32,
+    helm_pending_after: AtomicU32,
     /// Seconds an autoscaler may stay at its limit before it is a problem. Read on every pass.
     at_limit_after: AtomicU32,
 }
@@ -536,6 +541,7 @@ impl Shared {
             metrics: Mutex::default(),
             version: Mutex::default(),
             dirty: Notify::new(),
+            helm_pending_after: AtomicU32::new(waits.helm_pending_after),
             pending_after: AtomicU32::new(waits.pending_after),
             at_limit_after: AtomicU32::new(waits.at_limit_after),
         }
@@ -544,6 +550,7 @@ impl Shared {
     /// The waits in force now.
     fn waits(&self) -> ProblemWaits {
         ProblemWaits {
+            helm_pending_after: self.helm_pending_after.load(Ordering::Relaxed),
             pending_after: self.pending_after.load(Ordering::Relaxed),
             at_limit_after: self.at_limit_after.load(Ordering::Relaxed),
         }
@@ -603,6 +610,7 @@ impl Telemetry {
         requests: RequestGate,
         waits: ProblemWaits,
         demand: watch::Receiver<SideDemand>,
+        suppressions: crate::suppressions::Feed,
     ) -> Self {
         let shared = Arc::new(Shared::new(waits));
         let first = Arc::new(TelemetrySnapshot::starting(
@@ -683,7 +691,13 @@ impl Telemetry {
             timing.metrics_every,
             reads,
         ));
-        tasks.spawn(problems::run(cluster, Arc::clone(&shared), sender, timing));
+        tasks.spawn(problems::run(
+            cluster,
+            Arc::clone(&shared),
+            sender,
+            timing,
+            suppressions,
+        ));
         Self {
             latest,
             side,
@@ -701,7 +715,13 @@ impl Telemetry {
         let at_limit = shared
             .at_limit_after
             .swap(waits.at_limit_after, Ordering::Relaxed);
-        if pending != waits.pending_after || at_limit != waits.at_limit_after {
+        let helm = shared
+            .helm_pending_after
+            .swap(waits.helm_pending_after, Ordering::Relaxed);
+        if helm != waits.helm_pending_after
+            || pending != waits.pending_after
+            || at_limit != waits.at_limit_after
+        {
             shared.dirty.notify_one();
         }
     }
@@ -803,6 +823,7 @@ pub async fn start_for_tests(
         RequestGate::default(),
         ProblemWaits::default(),
         watch::channel(SideDemand::EVERYTHING).1,
+        Default::default(),
     ))
 }
 

@@ -848,6 +848,7 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
     let warn = problem(ProblemKind::PodPending, "worker");
     let at = jiff::Timestamp::UNIX_EPOCH;
     let mut snapshot = TelemetrySnapshot {
+        suppressed: Vec::new(),
         cluster: "demo".into(),
         at,
         availability: Availability::Partial,
