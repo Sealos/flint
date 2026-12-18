@@ -2360,22 +2360,37 @@ impl ClusterManager {
         pin: &ContextPin,
         on: &crate::handle::ReadOn,
     ) -> Result<Client, LogError> {
+        // A cluster error, so an open stream's recheck ends it too, not only a new lookup.
         if let Some(changed) = self.read_changed(cluster, &on.server, on.definition, on.fingerprint)
         {
-            return Err(LogError::fatal(changed));
+            return Err(LogError::cluster(changed));
         }
-        let unconnected = self.cluster(cluster).is_some_and(|slot| {
-            slot.client.is_none() && matches!(slot.state, ConnectionState::Disconnected)
-        });
-        if unconnected {
-            return Err(LogError::cluster(format!(
-                "\"{cluster}\" has no connection. Open the cluster to sign in"
-            )));
+        let slot_client = self
+            .cluster(cluster)
+            .is_some_and(|slot| slot.client.is_some());
+        if !slot_client {
+            // A cluster kept watching in the background: its kept feed's read client, already
+            // made under that feed's own consent. On the same definition, as `read_changed` and
+            // the feed's own fingerprint check say.
+            if let Some((_, client)) = self.kept_read_client(cluster) {
+                self.log_slot_checked(cluster, pin)?;
+                return Ok(client);
+            }
+            let unconnected = self
+                .cluster(cluster)
+                .is_some_and(|slot| matches!(slot.state, ConnectionState::Disconnected));
+            if unconnected {
+                return Err(LogError::cluster(format!(
+                    "\"{cluster}\" has no connection. Open the cluster to sign in"
+                )));
+            }
         }
         self.log_client(cluster, pin)
     }
 
-    fn log_client(&mut self, cluster: &str, pin: &ContextPin) -> Result<Client, LogError> {
+    /// The checks every log lookup makes before it takes a client: not ended by a disconnect,
+    /// the context still the one `pin` read, and its slot on the endpoints `pin` names.
+    fn log_slot_checked(&self, cluster: &str, pin: &ContextPin) -> Result<&Cluster, LogError> {
         if let Some(ended) = self.disconnected_logs(cluster) {
             return Err(ended);
         }
@@ -2401,24 +2416,31 @@ impl ClusterManager {
                 "\"{cluster}\" is uncertain while a kubeconfig file can't be read"
             )));
         };
+        Ok(slot)
+    }
+
+    fn log_client(&mut self, cluster: &str, pin: &ContextPin) -> Result<Client, LogError> {
+        let slot = self.log_slot_checked(cluster, pin)?;
         if let Some(clients) = &slot.client {
             return Ok(clients.read.clone());
         }
-        match &slot.state {
-            ConnectionState::Failed(error) => Err(LogError::retry(format!(
-                "\"{cluster}\" is not connected: {error}"
-            ))),
-            ConnectionState::AwaitingConfirmation => Err(LogError::retry(format!(
+        let waiting = match &slot.state {
+            ConnectionState::Failed(error) => {
+                Some(format!("\"{cluster}\" is not connected: {error}"))
+            }
+            ConnectionState::AwaitingConfirmation => Some(format!(
                 "\"{cluster}\" is waiting for its kubeconfig to be confirmed"
-            ))),
-            ConnectionState::Disconnected => {
-                self.ensure_connected(cluster);
-                Err(LogError::retry(format!("connecting to \"{cluster}\"")))
-            }
+            )),
+            ConnectionState::Disconnected => None,
             ConnectionState::Connecting | ConnectionState::Connected(_) => {
-                Err(LogError::retry(format!("connecting to \"{cluster}\"")))
+                Some(format!("connecting to \"{cluster}\""))
             }
+        };
+        if let Some(waiting) = waiting {
+            return Err(LogError::retry(waiting));
         }
+        self.ensure_connected(cluster);
+        Err(LogError::retry(format!("connecting to \"{cluster}\"")))
     }
 
     /// The client for a shell on `cluster`, with its pin, read in the same step: a shell is
