@@ -17,14 +17,15 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
 - **Warm resource lists add up to 1.35 million cached objects.** At most 3 watched clusters keep their resource
   lists in the background, each with at most 8 kinds plus its CustomResourceDefinition list, at 50,000 objects
   per kind: 3 clusters by 9 kinds by 50,000 objects, on top of the keep-watching figure above.
-- **With no window open, Flint has no menu bar icon or tray.** While clusters are kept watching, closing the last
-  window leaves Flint running (UP-159). On macOS it stays in the Dock and its menu bar has Quit. On Linux nothing
-  shows that it runs: launch Flint again to show its window (the second launch hands over to the running app and
-  ends), and quit from that window. Clicking a notification on Linux does not bring the window back: `notify-send`
-  reports no click to Flint. A launch that cannot reach the running app's socket (`instance.sock` in the config
-  directory), whose running app reads other kubeconfig files (`KUBECONFIG`), or whose running app does not show a
-  window within a few seconds, starts a second app. On Linux such a second app, having no socket of its own, quits
-  when its last window closes, watches or not.
+- **The Linux tray needs a desktop that supports StatusNotifierItem.** While clusters are kept watching,
+  closing the last window leaves Flint running (UP-159). The macOS menu bar or Linux tray item shows the worst
+  current problem severity and count across those clusters and lists clusters waiting for sign-in. Choose Open
+  Flint to bring back the window, Alerts to open the inbox, or Quit to stop watching and exit. On Linux without
+  a tray host, launch Flint again to show its window. Clicking a notification on Linux does not bring the window
+  back because `notify-send` reports no click to Flint. A launch that cannot reach the running app's socket
+  (`instance.sock` in the config directory), uses different kubeconfig files (`KUBECONFIG`), or waits more than a
+  few seconds for the running app to show a window starts a second app. On Linux such a second app, having no
+  socket of its own, quits when its last window closes, watches or not.
 - **Closing the last window keeps a selected cluster selected when it has a keep-watching choice.** A selected
   cluster with no choice is disconnected, but one set for the session or saved (even when off) stays selected and
   connected until Quit, because disconnecting would end a choice for the session.

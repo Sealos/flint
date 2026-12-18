@@ -603,7 +603,7 @@ impl ClustersModel {
         }
     }
 
-    fn sidebar_problems(
+    pub(super) fn sidebar_problems(
         &self,
         cluster: &ClusterSummary,
         coverage: &Coverage,

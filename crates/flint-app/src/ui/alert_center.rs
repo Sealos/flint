@@ -2353,6 +2353,41 @@ fn button_blocker(focus: &FocusHandle, window: &mut Window, cx: &mut App) -> Opt
     }
 }
 
+/// Opens the inbox, as Show Alerts does, for the tray.
+pub(super) fn open_inbox(cx: &mut App) {
+    show_alerts(&cx.global::<Alerts>().0.clone(), cx);
+}
+
+/// Shows the window and opens its inbox, or focuses the inbox when it is open already.
+fn show_alerts(center: &Entity<AlertCenter>, cx: &mut App) {
+    super::background::show_window(cx);
+    let focus = center.read(cx).button_focus.clone();
+    let refused = match alerts_window(cx) {
+        Some(window) => window
+            .update(cx, |_, window, cx| {
+                let why = button_blocker(&focus, window, cx);
+                if why.is_none() && !inbox::focus_open_inbox(window, cx) {
+                    // Like the command palette, dismiss the popup before it loses focus.
+                    if window.context_stack().iter().any(|context| {
+                        context.contains("PopupMenu") || context.contains("PopoverContent")
+                    }) && let Some(previous) = window.focused(cx)
+                    {
+                        previous.dispatch_action(&Cancel, window, cx);
+                    }
+                    focus.focus(window, cx);
+                    center.read(cx).select_first_on_open.set(true);
+                    focus.dispatch_action(&Confirm { secondary: false }, window, cx);
+                }
+                why
+            })
+            .unwrap_or(Some(NO_BUTTON)),
+        None => Some(NO_BUTTON),
+    };
+    if let Some(why) = refused {
+        center.update(cx, |center, cx| center.refuse(why.to_owned(), cx));
+    }
+}
+
 /// Whether Show Alerts would reach the button, for its menu item. With no window it would open
 /// one.
 pub(in crate::ui) fn can_show(cx: &mut App) -> bool {
@@ -2419,36 +2454,9 @@ pub(in crate::ui) fn install_full(
     });
     let c = center.clone();
     cx.on_action(move |_: &ShowAlerts, cx| {
-        let focus = c.read(cx).button_focus.clone();
         let center = c.clone();
         // The palette dispatches through the window. Focus it once dispatch finishes.
-        cx.defer(move |cx| {
-            super::background::show_window(cx);
-            let refused = match alerts_window(cx) {
-                Some(window) => window
-                    .update(cx, |_, window, cx| {
-                        let why = button_blocker(&focus, window, cx);
-                        if why.is_none() && !inbox::focus_open_inbox(window, cx) {
-                            // Like the command palette, dismiss the popup before it loses focus.
-                            if window.context_stack().iter().any(|context| {
-                                context.contains("PopupMenu") || context.contains("PopoverContent")
-                            }) && let Some(previous) = window.focused(cx)
-                            {
-                                previous.dispatch_action(&Cancel, window, cx);
-                            }
-                            focus.focus(window, cx);
-                            center.read(cx).select_first_on_open.set(true);
-                            focus.dispatch_action(&Confirm { secondary: false }, window, cx);
-                        }
-                        why
-                    })
-                    .unwrap_or(Some(NO_BUTTON)),
-                None => Some(NO_BUTTON),
-            };
-            if let Some(why) = refused {
-                center.update(cx, |center, cx| center.refuse(why.to_owned(), cx));
-            }
-        });
+        cx.defer(move |cx| show_alerts(&center, cx));
     });
     let c = center.clone();
     cx.on_action(move |action: &AcknowledgeAlert, cx| {

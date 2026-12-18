@@ -33,7 +33,7 @@ fn view(status: KeepWatching) -> KeepWatchView {
     }
 }
 
-fn views(statuses: &[(&str, KeepWatching)]) -> BTreeMap<ClusterId, KeepWatchView> {
+pub(super) fn views(statuses: &[(&str, KeepWatching)]) -> BTreeMap<ClusterId, KeepWatchView> {
     statuses
         .iter()
         .map(|(name, status)| (ClusterId::from(*name), view(*status)))
@@ -111,7 +111,7 @@ fn the_notice_says_how_many_and_how_to_stop() {
 
 /// Records what it is asked to send.
 #[derive(Default)]
-struct Recording(Mutex<Vec<Notification>>);
+pub(super) struct Recording(Mutex<Vec<Notification>>);
 
 impl NotificationSender for Recording {
     fn prepare(&self) -> Result<(), DeliveryError> {
@@ -138,7 +138,7 @@ impl Render for Blank {
 
 /// The workspace, with [`background::install`] as the app runs it; a reopen opens a blank
 /// window.
-async fn installed(
+pub(super) async fn installed(
     cx: &mut TestAppContext,
     dir: &std::path::Path,
     statuses: &[(&str, KeepWatching)],
@@ -165,7 +165,7 @@ async fn installed(
     (t, sender)
 }
 
-fn close_all(cx: &mut TestAppContext) {
+pub(super) fn close_all(cx: &mut TestAppContext) {
     for window in cx.windows() {
         let _ = window.update(cx, |_, window, _| window.remove_window());
     }
