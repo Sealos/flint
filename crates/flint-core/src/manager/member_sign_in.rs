@@ -34,7 +34,7 @@ const SIGN_IN_CANCELED: &str = "sign-in canceled";
 
 /// A click made at `clicked`, as the sign-in window counts it, while that window is still open:
 /// never later than now, so a click can't stretch it. `None` once it is [`SIGN_IN_WINDOW`] old.
-fn click_in_time(clicked: Instant) -> Option<Instant> {
+pub(super) fn click_in_time(clicked: Instant) -> Option<Instant> {
     let asked = clicked.min(Instant::now());
     (asked.elapsed() < SIGN_IN_WINDOW).then_some(asked)
 }
@@ -60,7 +60,7 @@ fn within_window(asked: Instant, launch: SendCheck) -> SendCheck {
 }
 
 /// The refusal of a click [`click_in_time`] no longer counts.
-fn click_too_old(id: &str) -> String {
+pub(super) fn click_too_old(id: &str) -> String {
     format!("\"{id}\": that Sign in was clicked too long ago. Sign in again.")
 }
 
@@ -175,6 +175,7 @@ impl ClusterManager {
         }
         match self.cancel_kept_sign_in(id) {
             Some(true) => {
+                self.queued_sign_in_canceled(id);
                 self.publish_keep_watching();
                 return;
             }
@@ -214,6 +215,21 @@ impl ClusterManager {
     /// or selected. Both entry points ask this; a set member's also asks whether it was
     /// disconnected.
     fn sign_in_held(&self, id: &str, definition: Option<u64>, paused: bool) -> Option<String> {
+        if let Some(why) = self.sign_in_changed(id, definition, paused) {
+            return Some(why);
+        }
+        (self.active.as_deref() == Some(id))
+            .then(|| format!("\"{id}\" is selected: it signs in as the selected cluster."))
+    }
+
+    /// [`Self::sign_in_held`] leaving out whether `id` is selected: why what its Sign in was
+    /// drawn with no longer stands.
+    pub(super) fn sign_in_changed(
+        &self,
+        id: &str,
+        definition: Option<u64>,
+        paused: bool,
+    ) -> Option<String> {
         let Some(slot) = self.cluster(id) else {
             return Some(format!("cluster \"{id}\" no longer exists"));
         };
@@ -239,11 +255,6 @@ impl ClusterManager {
         if slot.fingerprint.is_none() || slot.fingerprint != definition {
             return Some(format!(
                 "\"{id}\" changed. Check its sign-in and try again."
-            ));
-        }
-        if self.active.as_deref() == Some(id) {
-            return Some(format!(
-                "\"{id}\" is selected: it signs in as the selected cluster."
             ));
         }
         None
@@ -321,7 +332,7 @@ impl ClusterManager {
             }
             SignIn::Unknown => return Err(format!("\"{id}\" has a user Flint can't read.")),
         };
-        if !self.start_kept_once(id, consent, asked, revoked) {
+        if !self.start_kept_once(id, Arc::new(consent), asked, revoked) {
             return Err(format!("\"{id}\" can't sign in now."));
         }
         Ok(())
@@ -337,14 +348,13 @@ impl ClusterManager {
     pub(super) fn start_kept_once(
         &mut self,
         id: &str,
-        consent: PluginConsent,
+        consent: Arc<PluginConsent>,
         asked: Instant,
         revoked: u64,
     ) -> bool {
         if !self.kept_feed_room(id) {
             return false;
         }
-        let consent = Arc::new(consent);
         let verify = within_window(asked, self.launch_check(id, Arc::clone(&consent)));
         let attempt = self.next_kept_attempt();
         let spent = self.internal_tx.clone();
@@ -463,5 +473,6 @@ impl ClusterManager {
     /// Forgets every sign-in asked for and not yet started: what they were asked on is gone.
     pub(super) fn drop_member_sign_ins(&mut self) {
         self.signing_in.clear();
+        self.end_sign_in_queue("Flint is reading its clusters again. Sign in again.".to_owned());
     }
 }

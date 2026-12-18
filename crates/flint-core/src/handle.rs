@@ -92,6 +92,10 @@ pub enum Command {
     /// the sign-in slot: nothing starts, and the cluster asks for a sign-in again. Ignored once
     /// its program has started.
     CancelSignIn(ClusterId),
+    /// Ends the sign-in queue with this id ([`CoreHandle::start_sign_ins`]) and forgets it: no
+    /// cluster still waiting in it signs in. The one signing in now is withdrawn too, unless its
+    /// program has started. Ignored once another queue took its place.
+    StopSignInQueue(u64),
     /// Stops everything Flint runs for a cluster in the foreground (watches, retries, log
     /// streams, port-forwards, clients). Nothing connects its slot again until it is selected or
     /// a set with it is opened. A cluster its saved choice alone keeps watching goes on being
@@ -411,6 +415,20 @@ pub(crate) enum Request {
         /// How many times its grant had been ended when clicked.
         revoked: u64,
         /// When the person clicked: the sign-in window runs from here.
+        clicked: Instant,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Signs watched clusters in one after another ([`CoreHandle::start_sign_ins`]), each with
+    /// how many times its grant had been ended when clicked.
+    StartSignIns {
+        targets: Vec<(crate::keep_watching::SignInTarget, u64)>,
+        clicked: Instant,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Agrees to the next runs a sign-in queue asks for ([`CoreHandle::allow_sign_ins`]).
+    AllowSignIns {
+        queue: u64,
+        targets: Vec<crate::keep_watching::SignInTarget>,
         clicked: Instant,
         reply: oneshot::Sender<Result<(), String>>,
     },
@@ -995,6 +1013,9 @@ pub enum Event {
     KeepWatchingChanged(
         Arc<std::collections::BTreeMap<ClusterId, crate::keep_watching::KeepWatchView>>,
     ),
+    /// The sign-in queue, when it changed ([`CoreHandle::start_sign_ins`]). `None` once it was
+    /// stopped or dismissed.
+    SignInQueueChanged(Option<Arc<crate::keep_watching::SignInQueueView>>),
     ActiveChanged(Option<ClusterId>),
     /// Some cluster's state changed ([`CoreHandle::cluster_status`]).
     ClusterStatusChanged,
@@ -1705,6 +1726,67 @@ impl CoreHandle {
             clicked,
             reply,
         });
+        async move {
+            if sent.is_err() {
+                return Err("the core is not running".to_owned());
+            }
+            rx.await
+                .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
+    /// For a click on Home's Sign in for several watched clusters alone: signs `targets` in one
+    /// after another, each by the rules of [`Self::sign_in_watched`]. The click is the consent for
+    /// one run for each target whose
+    /// [`SharedCredential::execution`](crate::keep_watching::SharedCredential) is the first
+    /// one's, so what it was drawn with must name those clusters. The queue stops before any
+    /// other run and asks for it ([`SignInQueueView::asks`](crate::keep_watching::SignInQueueView),
+    /// [`Self::allow_sign_ins`]); so it does for one whose turn came more than a minute after its
+    /// click. A change of any target's definition, server or program ends the queue. Nothing
+    /// runs if a target changed before the click arrived, or while another queue goes on.
+    pub fn start_sign_ins(
+        &self,
+        targets: Vec<crate::keep_watching::SignInTarget>,
+        clicked: Instant,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        // As in `sign_in_watched`: a stop or disconnect since refuses that cluster's run.
+        let targets = targets
+            .into_iter()
+            .map(|target| {
+                let revoked = self.kept.revocations(&target.cluster);
+                (target, revoked)
+            })
+            .collect();
+        self.ask_sign_ins(move |reply| Request::StartSignIns {
+            targets,
+            clicked,
+            reply,
+        })
+    }
+
+    /// For a click on what sign-in queue `queue` asks alone: the consent for one run for each of
+    /// `targets`, as [`SignInAsk`](crate::keep_watching::SignInAsk) showed them. Refused, and
+    /// nothing runs, if the queue asks for anything else by now.
+    pub fn allow_sign_ins(
+        &self,
+        queue: u64,
+        targets: Vec<crate::keep_watching::SignInTarget>,
+        clicked: Instant,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        self.ask_sign_ins(move |reply| Request::AllowSignIns {
+            queue,
+            targets,
+            clicked,
+            reply,
+        })
+    }
+
+    fn ask_sign_ins(
+        &self,
+        request: impl FnOnce(oneshot::Sender<Result<(), String>>) -> Request,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let sent = self.requests.push(request(reply));
         async move {
             if sent.is_err() {
                 return Err("the core is not running".to_owned());

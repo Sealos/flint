@@ -425,6 +425,7 @@ mod tests {
             saved: false,
             route: None,
             grant_route: None,
+            credential: None,
         }
     }
 

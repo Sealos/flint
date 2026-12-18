@@ -682,6 +682,15 @@ impl KeepWatch {
     pub(super) fn has_feed(&self, id: &str) -> bool {
         self.feeds.contains_key(id)
     }
+
+    /// The key views name definitions under.
+    pub(super) fn view_key(&self) -> Option<&ViewKey> {
+        self.view_key.as_ref()
+    }
+
+    pub(super) fn quitting(&self) -> bool {
+        self.grants.quitting()
+    }
 }
 
 impl ClusterManager {
@@ -857,6 +866,18 @@ impl ClusterManager {
     /// starts one of its own. The feed has only a read client: writes still go through the slot.
     pub(super) fn kept_feed_handed_over(&self, id: &str) -> bool {
         self.wants_watches(id) && self.live_kept_feed(id).is_some()
+    }
+
+    /// The attempt number of `id`'s kept connection, if it has one, and whether it is up.
+    pub(super) fn kept_attempt(&self, id: &str) -> Option<(u64, bool)> {
+        let kept = self.keep.feeds.get(id)?;
+        Some((kept.attempt, kept.feed.is_some()))
+    }
+
+    /// The attempt number of `id`'s kept connection, if it has one, and the access it runs under.
+    pub(super) fn kept_access(&self, id: &str) -> Option<(u64, CredentialAccess)> {
+        let kept = self.keep.feeds.get(id)?;
+        Some((kept.attempt, kept.access.clone()))
     }
 
     /// Whether `id`'s kept feed is up and may run now.
@@ -1043,6 +1064,7 @@ impl ClusterManager {
             }
         }
         self.sync_warm_lists();
+        self.pump_sign_ins();
         self.publish_keep_watching();
     }
 
@@ -1446,6 +1468,14 @@ impl ClusterManager {
             return;
         }
         kept.connecting = None;
+        if let Err(error) = &result {
+            let interrupted = kept.interrupted;
+            let unread = (!error.sign_in && kept.access.launched()).then(|| error.reason.clone());
+            self.queued_connect_failed(id, attempt, interrupted, unread);
+        }
+        let Some(kept) = self.keep.feeds.get_mut(id) else {
+            return;
+        };
         match result {
             Ok((client, identity)) => {
                 self.keep.failures.remove(id);
@@ -2549,10 +2579,10 @@ impl ClusterManager {
             .map(|slot| {
                 let id = slot.info.name.clone();
                 let found = self.sign_in(&id);
-                let (sign_in, command, shown_sign_in) = match &*found {
-                    SignIn::Static => (BackgroundSignIn::NotNeeded, None, None),
+                let (sign_in, command, shown_sign_in, credential) = match &*found {
+                    SignIn::Static => (BackgroundSignIn::NotNeeded, None, None, None),
                     SignIn::Provider | SignIn::Unknown => {
-                        (BackgroundSignIn::Unavailable, None, None)
+                        (BackgroundSignIn::Unavailable, None, None, None)
                     }
                     SignIn::Plugin(definition) => {
                         let on = self
@@ -2568,6 +2598,10 @@ impl ClusterManager {
                             },
                             Some(definition.command.clone()),
                             self.keep.view_key.as_ref().map(|key| key.name(definition)),
+                            self.keep
+                                .view_key
+                                .as_ref()
+                                .map(|key| key.credential(definition)),
                         )
                     }
                 };
@@ -2596,6 +2630,7 @@ impl ClusterManager {
                     saved: self.settings.watched_cluster(&id).is_some(),
                     route: self.kept_route(&id).map(str::to_owned),
                     grant_route: slot.info.grant_server(),
+                    credential,
                 };
                 (id, view)
             })

@@ -79,6 +79,7 @@ fn view(saved: bool, session: Option<bool>) -> KeepWatchView {
         saved,
         route: None,
         grant_route: None,
+        credential: None,
     }
 }
 

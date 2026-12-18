@@ -268,7 +268,7 @@ async fn a_click_too_old_at_the_start_runs_nothing() {
 
     let r = revoked(&manager);
 
-    assert!(manager.start_kept_once("dev", consent, asked, r));
+    assert!(manager.start_kept_once("dev", std::sync::Arc::new(consent), asked, r));
 
     nothing_starts(&plugin).await;
 }
@@ -367,7 +367,7 @@ async fn a_stop_after_the_click_wins() {
     let shown = view.shown_sign_in.unwrap();
     let consent = manager.seal_shown_plugin("dev", shown).unwrap();
     let before = revoked(&manager) - 1;
-    assert!(manager.start_kept_once("dev", consent, Instant::now(), before));
+    assert!(manager.start_kept_once("dev", std::sync::Arc::new(consent), Instant::now(), before));
     let access = manager.keep.feeds["dev"].access.clone();
     assert!(
         !access.grant(CredentialSource::Plugin).allowed(),

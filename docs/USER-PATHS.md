@@ -896,6 +896,14 @@ Deferred until cluster sets are scheduled (#199).
   click waits, its card or chip offers Cancel instead of Sign in: Cancel withdraws it and runs nothing. A click
   that waited past its 60 s asks for a sign-in again without running anything, and a definition changed during
   the wait runs nothing.
+- When two or more watched clusters need a sign-in for the same reason through the same credential source, Home
+  shows them as one group with "Sign in to these N". The row names the command and every cluster it runs for. The click
+  runs the command once for each of those, one after another, and each is then read again. A cluster of the group whose
+  run differs in any part (another argument, environment or identity, as EKS contexts of one profile do) is named as
+  asked for later: the queue waits before it for a click of its own. So it does for one whose turn came more than 60 s
+  after its click. A changed definition, server or program of any cluster in the queue stops all of it, and a failed
+  sign-in is that cluster's alone. Stop ends it, and the rows keep each cluster's own Sign in once. Once over, Home says
+  which clusters signed in, which failed, and which are reachable but can't have every kind checked (#1306).
 - Disconnect ends what I opened on the cluster (its views, shells, log follows, port-forwards and edits) and keeps
   its saved Keep Watching and background sign-in: a cluster saved on goes back to being watched in the background,
   its home card and alerts go on, and the note (or the confirmation, when a shell would end) says so and names Stop
@@ -905,8 +913,9 @@ Deferred until cluster sets are scheduled (#199).
 - Tests: e2e (`flint-e2e/tests/keep_watching.rs`, `flint-e2e/tests/disconnect.rs`,
   `flint-e2e/tests/app/cluster_sets.rs::disconnect_keeps_a_watched_cluster_watching`), core
   (`auth_plugin/run_queue.rs`, `auth_plugin_tests.rs`, `manager/keep_watching_tests.rs`,
-  `manager/watched_sign_in_tests.rs`, `manager/keep_watching_session_tests.rs`), ui
+  `manager/watched_sign_in_tests.rs`, `manager/sign_in_queue_tests.rs`, `manager/keep_watching_session_tests.rs`), ui
   (`ui/workspace_home_tests.rs::a_sign_in_waiting_for_another_names_it`,
+  `ui/workspace_home_tests.rs::clusters_sharing_a_credential_sign_in_together`,
   `ui/workspace_sets_tests.rs::a_waiting_members_chip_names_the_sign_in_and_offers_cancel`,
   `ui/workspace_disconnect_tests.rs`, `ui/connection_progress.rs`).
 

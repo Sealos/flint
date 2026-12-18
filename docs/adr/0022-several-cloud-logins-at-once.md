@@ -251,7 +251,10 @@ identity fails it.
   browser anyway could compete with a sign-in for the same callback port.
 - **One consent per program or per cloud session.** Fewer clicks for many clusters of one cloud. But one click would
   then start programs for clusters the person did not name, which breaks ADR-0012's binding of consent to one
-  definition.
+  definition. (#1306 lets one click on Home sign in several clusters, within this binding: it names every cluster and
+  the one command it runs for them, covers only clusters whose plugin runs are the same in every part, and gives each
+  its own seal and one run in the click's 60 s. A cluster whose run differs waits for its own click, and any change
+  ends the queue.)
 - **Prompt in the background.** ADR-0012 rejected this: it would open a browser or a prompt for a cluster the
   person is not looking at.
 

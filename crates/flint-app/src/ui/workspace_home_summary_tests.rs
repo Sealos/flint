@@ -55,6 +55,7 @@ fn keep_watching(status: KeepWatching) -> KeepWatchView {
         saved: false,
         route: None,
         grant_route: None,
+        credential: None,
     }
 }
 

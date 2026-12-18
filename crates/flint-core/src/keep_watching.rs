@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kube::config::{AuthInfo, ExecConfig, Kubeconfig};
+use kube::config::{AuthInfo, ExecConfig, Kubeconfig, NamedCluster};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use ring::{digest, hmac};
 use serde::{Deserialize, Serialize};
@@ -649,7 +649,19 @@ impl ViewKey {
 
     /// What names `definition` in a view. Says nothing of it, and differs after any change.
     pub(crate) fn name(&self, definition: &PluginDefinition) -> u64 {
-        let tag = hmac::sign(&self.0, &definition.canonical);
+        self.tag(&definition.canonical)
+    }
+
+    /// What names the credential `definition` signs in with, for grouping clusters that share it.
+    pub(crate) fn credential(&self, definition: &PluginDefinition) -> SharedCredential {
+        SharedCredential {
+            source: self.tag(&definition.source),
+            execution: self.tag(&definition.execution),
+        }
+    }
+
+    fn tag(&self, bytes: &[u8]) -> u64 {
+        let tag = hmac::sign(&self.0, bytes);
         let mut name = [0u8; 8];
         name.copy_from_slice(&tag.as_ref()[..8]);
         u64::from_le_bytes(name)
@@ -718,6 +730,12 @@ pub(crate) struct PluginDefinition {
     /// The named context and its user and cluster entries, in a stable form. Holds credentials, so
     /// it never leaves this struct except through a seal.
     canonical: Vec<u8>,
+    /// What the program is run with, whichever context asks: the whole user entry's contents,
+    /// and the cluster entry where the program is told of it ([`execution_of`]). Holds
+    /// credentials, as `canonical` does.
+    execution: Vec<u8>,
+    /// `execution` without what only names the cluster a token is for ([`source_of`]).
+    source: Vec<u8>,
 }
 
 impl std::fmt::Debug for PluginDefinition {
@@ -812,12 +830,60 @@ pub(crate) fn sign_in_of(kubeconfig: &Kubeconfig, context: &str) -> SignIn {
                     command,
                     program,
                     canonical: value.to_string().into_bytes(),
+                    execution: match execution_of(auth, cluster) {
+                        Some(execution) => execution,
+                        None => return SignIn::Unknown,
+                    },
+                    source: match source_of(auth) {
+                        Some(source) => source,
+                        None => return SignIn::Unknown,
+                    },
                 }),
                 _ => SignIn::Unknown,
             }
         }
         CredentialSource::Definition | CredentialSource::TokenFile(_) => SignIn::Static,
     }
+}
+
+/// `value` in a stable form.
+fn stable(value: impl Serialize) -> Option<Vec<u8>> {
+    let mut value = serde_json::to_value(value).ok()?;
+    // Exec `env` items are maps, serialized in a different order at each load.
+    value.sort_all_objects();
+    Some(value.to_string().into_bytes())
+}
+
+/// What running `auth`'s plugin for `cluster` is, whichever context asks: every field of the user
+/// entry, the impersonated identity included, and the cluster entry too when the plugin is told of
+/// it. Two contexts give the same bytes only if their runs are the same.
+fn execution_of(auth: &AuthInfo, cluster: Option<&NamedCluster>) -> Option<Vec<u8>> {
+    let told = auth.exec.as_ref()?.provide_cluster_info;
+    stable((auth, cluster.filter(|_| told)))
+}
+
+/// Arguments that name the cluster a token is for, not the account it comes from.
+const CLUSTER_ARGS: [&str; 2] = ["--cluster-name", "--cluster-id"];
+
+/// The credential source behind `auth`: its whole entry without the values of [`CLUSTER_ARGS`], so
+/// `aws eks get-token` for two clusters of one profile is one source. It only groups clusters on
+/// screen: consent goes by [`execution_of`].
+fn source_of(auth: &AuthInfo) -> Option<Vec<u8>> {
+    let mut auth = auth.clone();
+    let exec = auth.exec.as_mut()?;
+    let mut names_cluster = false;
+    for arg in exec.args.iter_mut().flatten() {
+        if std::mem::take(&mut names_cluster) {
+            arg.clear();
+        } else if let Some((name, _)) = arg.split_once('=') {
+            if CLUSTER_ARGS.contains(&name) {
+                *arg = name.to_owned();
+            }
+        } else {
+            names_cluster = CLUSTER_ARGS.contains(&arg.as_str());
+        }
+    }
+    stable(auth)
 }
 
 /// The plugin's program as written, and its arguments with anything that looks secret hidden.
@@ -952,6 +1018,80 @@ pub struct KeepWatchView {
     /// session sends it back ([`SessionKeepWatching`]), so one sent before a proxy change and
     /// handled after it is refused.
     pub grant_route: Option<String>,
+    /// Which other clusters sign in with the same credential, when it is an exec plugin.
+    pub credential: Option<SharedCredential>,
+}
+
+/// Names the credential an exec plugin signs in with, for this run of the app. Says nothing of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SharedCredential {
+    /// The same for clusters whose plugin runs differ only in the cluster they name: what
+    /// clusters needing a sign-in are grouped by. Never what a consent goes by.
+    pub source: u64,
+    /// The same only for clusters whose plugin runs are the same in every part: command,
+    /// arguments, environment and identity. One click may ask for several clusters' runs only
+    /// where this is the same ([`SignInAsk`]).
+    pub execution: u64,
+}
+
+/// A watched cluster as its Sign in was drawn: anything changed since refuses the click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInTarget {
+    pub cluster: crate::ClusterId,
+    /// The API server shown.
+    pub server: String,
+    /// [`KeepWatchView::definition`].
+    pub definition: Option<u64>,
+    /// [`KeepWatchView::shown_sign_in`].
+    pub shown: Option<u64>,
+}
+
+/// The sign-ins of several watched clusters, one after another
+/// ([`CoreHandle::start_sign_ins`](crate::CoreHandle::start_sign_ins)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInQueueView {
+    /// Names this queue, for a click or a Stop meant for it.
+    pub id: u64,
+    /// The cluster signing in now.
+    pub running: Option<crate::ClusterId>,
+    /// Those still to sign in, in order.
+    pub waiting: Vec<crate::ClusterId>,
+    /// What the queue waits for a click on, if it does: nothing runs until then.
+    pub asks: Option<SignInAsk>,
+    /// Those done with, in order.
+    pub finished: Vec<(crate::ClusterId, SignInResult)>,
+    /// Why it ended before its last cluster, if it did.
+    pub stopped: Option<String>,
+}
+
+impl SignInQueueView {
+    /// Whether it still has a cluster to sign in.
+    pub fn live(&self) -> bool {
+        self.running.is_some() || !self.waiting.is_empty()
+    }
+}
+
+/// The next consent a sign-in queue needs: one run of `command` for each of `targets`, whose
+/// [`SharedCredential::execution`] is the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInAsk {
+    pub command: String,
+    pub targets: Vec<SignInTarget>,
+    /// They were agreed to, but the click ran out of time before their turn came.
+    pub again: bool,
+}
+
+/// How one cluster of a sign-in queue went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInResult {
+    /// It is connected and being read again.
+    SignedIn,
+    Failed,
+    /// Its program ran and nothing asks for another sign-in, but the cluster could not be read,
+    /// and why, as the app may show it.
+    Unread(crate::cluster::SafeErrorText),
+    /// It was passed over and nothing more ran for it, and why.
+    Skipped(String),
 }
 
 /// What an approval of the background sign-in toggle is for (#962), named when its offer is asked
@@ -1046,6 +1186,65 @@ mod tests {
             definition(&config(&plugin("/usr/bin/aws"))).command,
             "/usr/bin/aws eks get-token --token [hidden] --key=[hidden]"
         );
+    }
+
+    fn shared(user: &str, cluster: &str) -> SharedCredential {
+        let key = ViewKey(hmac::Key::new(hmac::HMAC_SHA256, b"one key"));
+        let yaml = format!(
+            "apiVersion: v1\nkind: Config\nclusters:\n- name: {cluster}\n  cluster:\n    \
+             server: https://{cluster}.example\nusers:\n- name: {cluster}-user\n  user:\n{user}\
+             contexts:\n- name: dev\n  context:\n    cluster: {cluster}\n    user: {cluster}-user\n"
+        );
+        key.credential(&definition(&Kubeconfig::from_yaml(&yaml).unwrap()))
+    }
+
+    // One click may ask for two clusters' runs only where `execution` is the same, so anything
+    // the program or the identity depends on must tell them apart (#1306).
+    #[test]
+    fn only_identical_plugin_runs_share_an_execution() {
+        let aws = plugin("/usr/bin/aws");
+        let base = shared(&aws, "a");
+        assert_eq!(
+            base,
+            shared(&aws, "b"),
+            "the same run for another cluster, under another user name"
+        );
+        let told = format!("{aws}      provideClusterInfo: true\n");
+        for (what, user, cluster) in [
+            ("command", aws.replace("bin/aws", "bin/aws2"), "b"),
+            ("argument", aws.replace("get-token,", "get-token, -v,"), "b"),
+            ("hidden argument", aws.replace("xyz", "other"), "b"),
+            ("environment", aws.replace("prod", "staging"), "b"),
+            ("identity", format!("{aws}    as: admin\n"), "b"),
+        ] {
+            let other = shared(&user, cluster);
+            assert_ne!(other.execution, base.execution, "{what}");
+            assert_ne!(other.source, base.source, "{what}");
+        }
+        assert_ne!(
+            shared(&told, "a").execution,
+            shared(&told, "b").execution,
+            "a program told of its cluster runs differently for each"
+        );
+        assert_eq!(shared(&told, "a").source, shared(&told, "b").source);
+    }
+
+    #[test]
+    fn runs_that_differ_in_the_cluster_they_name_share_a_source_only() {
+        let eks = |name: &str| {
+            plugin("/usr/bin/aws").replace("get-token,", &format!("get-token, {name},"))
+        };
+        for (a, b) in [
+            ("--cluster-name, one", "--cluster-name, two"),
+            ("--cluster-name=one", "--cluster-name=two"),
+            ("--cluster-id, one", "--cluster-id, two"),
+        ] {
+            let (a, b) = (shared(&eks(a), "a"), shared(&eks(b), "b"));
+            assert_eq!(a.source, b.source);
+            assert_ne!(a.execution, b.execution);
+        }
+        let named = |name: &str| shared(&eks(&format!("--profile, {name}")), "a").source;
+        assert_ne!(named("one"), named("two"), "another account");
     }
 
     /// Waits until `consent`'s background read of its program is over.
