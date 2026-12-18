@@ -17,8 +17,8 @@ pub struct ViewQuery {
     /// kinds.
     pub namespaces: Vec<String>,
     /// Case-insensitive substring of the name, namespace, any cell text, a `key=value` label, or
-    /// `managed by <manager>` (so `managed` finds every GitOps-managed object, `argo` or `flux`
-    /// those of one controller). A Secret's masked columns and its manager are not searched.
+    /// `managed by <manager>` (so `managed` finds every object GitOps or a Helm release manages,
+    /// `argo`, `flux` or `helm release` those of one). A Secret's masked columns and its manager are not searched.
     pub text: String,
     pub sort: Option<SortBy>,
 }
@@ -117,7 +117,7 @@ fn matches_text(row: &Row, needle: &str, now: i64, masked: impl Fn(usize) -> boo
         .any(|(k, v)| contains_ignore_case(&format!("{k}={v}"), needle))
 }
 
-/// Whether the row's GitOps manager, read as `managed by <manager>`, holds `needle`.
+/// Whether the row's manager (GitOps or a Helm release), read as `managed by <manager>`, holds `needle`.
 fn matches_manager(row: &Row, needle: &str) -> bool {
     row.managed_by()
         .is_some_and(|manager| contains_ignore_case(&format!("managed by {manager}"), needle))

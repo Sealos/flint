@@ -2778,11 +2778,10 @@ impl Workspace {
             if !has_server {
                 return menu;
             }
-            let menu = menu.item(PopupMenuItem::new("Helm Releases…").on_click(
-                registry::on_click(ShowHelmReleases {
-                    cluster: rename.clone(),
-                }),
-            ));
+            let menu = menu.item(
+                PopupMenuItem::new("Helm Releases…")
+                    .on_click(registry::on_click(ShowHelmReleases::of(rename.clone()))),
+            );
             let menu = menu.item(
                 PopupMenuItem::new(keep_watching::button_label(keep_view.as_ref())).on_click(
                     registry::on_click(ToggleKeepWatching {

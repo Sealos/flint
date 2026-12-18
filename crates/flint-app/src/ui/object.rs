@@ -1,7 +1,7 @@
 //! What the generic detail view shows of an object, read from its JSON. GPUI-free so it can be
 //! unit tested.
 
-use flint_core::gitops::{self, ManagedBy};
+use flint_core::gitops::{self, HelmRelease, ManagedBy, Manager};
 use flint_core::redact::{self, is_safe_secret_annotation};
 use serde_json::Value;
 
@@ -30,8 +30,12 @@ pub struct Overview {
     /// For workloads: the containers of the pod template, init containers first, for the Logs
     /// picker. None of them is the default: Logs without one reads every container.
     pub template_containers: Vec<PodContainer>,
-    /// The Argo CD or Flux object that manages this one, from its labels and shown annotations.
+    /// The Argo CD or Flux object that manages this one, from its labels and shown annotations,
+    /// else the plain Helm release that installed it.
     pub managed_by: Option<ManagedBy>,
+    /// The Helm release the managed-by line opens: set when plain Helm or a Flux HelmRelease
+    /// manages the object and its shown annotations name the release.
+    pub helm_release: Option<HelmRelease>,
 }
 
 /// One container of a Pod, for the Logs action and its container picker.
@@ -287,17 +291,32 @@ pub fn overview(object: &Value, is_secret: bool) -> Overview {
     if is_secret {
         mask_secret_annotations(&mut annotations);
     }
+    let annotation = |key: &str| {
+        annotations
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
     let managed_by = if is_secret {
         gitops::managed_by_secret(object)
     } else {
-        gitops::managed_by(&gitops::Identity::of(object), |key| {
-            labels
-                .iter()
-                .chain(&annotations)
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.as_str())
-        })
+        gitops::managed_by(
+            &gitops::Identity::of(object),
+            |key| {
+                labels
+                    .iter()
+                    .chain(&annotations)
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.as_str())
+            },
+            annotation,
+        )
     };
+    let helm_release = managed_by
+        .as_ref()
+        .is_some_and(|m| matches!(m.manager, Manager::Helm | Manager::FluxHelmRelease))
+        .then(|| gitops::helm_release(annotation))
+        .flatten();
     Overview {
         name: str_at(meta, &["name"]).unwrap_or_default().to_owned(),
         namespace: str_at(meta, &["namespace"]).map(str::to_owned),
@@ -333,6 +352,7 @@ pub fn overview(object: &Value, is_secret: bool) -> Overview {
             Vec::new()
         },
         template_containers: template_containers(object),
+        helm_release,
         managed_by,
     }
 }
@@ -916,6 +936,38 @@ mod tests {
             json!("plain-value:/Secret:demo/creds");
         let shown = overview(&tracked, true).managed_by.unwrap().to_string();
         assert_eq!(shown, "Argo CD");
+    }
+
+    // covers UP-164: the header links to the Helm release plain Helm or a Flux HelmRelease
+    // installed, a Secret's included; an Argo CD application's object links nowhere.
+    #[test]
+    fn the_helm_release_is_linked_for_helm_and_flux_helm_releases() {
+        let object = |labels: Value, annotations: Value| {
+            json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {
+                "name": "web", "namespace": "shop", "labels": labels, "annotations": annotations,
+            }})
+        };
+        let helm = json!({"meta.helm.sh/release-name": "web",
+                          "meta.helm.sh/release-namespace": "shop"});
+        let linked = |object: &Value, is_secret| {
+            overview(object, is_secret)
+                .helm_release
+                .map(|r| format!("{}/{}", r.namespace, r.name))
+        };
+        let plain = object(json!({}), helm.clone());
+        assert_eq!(
+            overview(&plain, false).managed_by.unwrap().to_string(),
+            "Helm release: shop/web"
+        );
+        assert_eq!(linked(&plain, false).as_deref(), Some("shop/web"));
+        let flux = object(json!({"helm.toolkit.fluxcd.io/name": "web"}), helm.clone());
+        assert_eq!(linked(&flux, false).as_deref(), Some("shop/web"));
+        let mut argo_annotations = helm.clone();
+        argo_annotations["argocd.argoproj.io/tracking-id"] = json!("shop:apps/Deployment:shop/web");
+        assert_eq!(linked(&object(json!({}), argo_annotations), false), None);
+        let mut secret = secret();
+        secret["metadata"]["annotations"]["meta.helm.sh/release-namespace"] = json!("shop");
+        assert_eq!(linked(&secret, true).as_deref(), Some("shop/app"));
     }
 
     #[test]
