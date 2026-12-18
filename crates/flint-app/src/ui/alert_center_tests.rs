@@ -1385,9 +1385,7 @@ async fn acknowledging_in_the_inbox_updates_the_rows_and_count(cx: &mut TestAppC
     );
     t.dispatch(cx, "workspace::ShowAlerts", serde_json::Value::Null)
         .unwrap();
-    assert_eq!(t.find(cx, "alerts-menu").unwrap().focused(), Some(true));
-    t.press(cx, "enter");
-    assert!(t.find(cx, "popup-menu").is_some());
+    assert_eq!(t.find(cx, "popup-menu").unwrap().focused(), Some(true));
     t.press(cx, "escape");
     t.dispatch(
         cx,
@@ -2340,6 +2338,8 @@ async fn show_alerts_reaches_the_inbox_on_home(cx: &mut TestAppContext) {
     assert!(t.find(cx, "alerts-menu").is_some(), "Home shows the inbox");
     t.dispatch(cx, "workspace::ShowAlerts", serde_json::Value::Null)
         .unwrap();
+    assert_eq!(t.find(cx, "popup-menu").unwrap().focused(), Some(true));
+    t.press(cx, "escape");
     assert_eq!(t.find(cx, "alerts-menu").unwrap().focused(), Some(true));
 }
 

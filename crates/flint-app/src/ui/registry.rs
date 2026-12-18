@@ -3161,9 +3161,10 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Flint, S::App),
         Spec::unit::<ShowAlerts>(
             "Show Alerts",
-            "Focus the alerts button. Press Enter to open the inbox.",
+            "Open the alerts inbox with the first item selected.",
         )
-        .of(C::Flint, S::App),
+        .of(C::Flint, S::App)
+        .keys(&["secondary-shift-a"], Some(WORKSPACE)),
         Spec::with_args::<AcknowledgeAlert>(
             "Acknowledge Alert…",
             "Mark one alert as acknowledged.",
