@@ -205,8 +205,9 @@ fn beta_web_1() -> LogSubject {
 }
 
 fn menu_open(cx: &mut TestAppContext, t: &TestWorkspace, row: &str) -> bool {
-    t.find(cx, gpui_kit::SharedString::from(format!("row-menu-{row}")))
-        .is_some()
+    let owner = gpui_kit::ElementId::from(gpui_kit::SharedString::from(format!("row-menu-{row}")));
+    t.find(cx, "popup-menu")
+        .is_some_and(|popup| popup.path().contains(&owner))
 }
 
 fn row_focused(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
@@ -218,7 +219,7 @@ fn row_focused(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
     .unwrap()
 }
 
-// The issue's check: Tab reaches the problem row, and its menu opens Logs for that object
+// The issue's check: the keyboard reaches the problem row, and its menu opens Logs for that object
 // without switching the active cluster. Escape gives focus back to the row.
 #[gpui_kit::test]
 async fn tab_reaches_a_problem_row_whose_menu_opens_its_logs_in_place(cx: &mut TestAppContext) {
@@ -229,9 +230,14 @@ async fn tab_reaches_a_problem_row_whose_menu_opens_its_logs_in_place(cx: &mut T
         assert_eq!(ws.shown_cluster(), Some("kind-alpha"));
         assert!(ws.home_shown(cx));
     });
+    // Tab into Home, where P jumps to its problem list (#1302).
     let mut presses = 0;
-    while !row_focused(cx, &t) {
-        assert!(presses < 60, "Tab never reached the problem row");
+    loop {
+        t.press(cx, "p");
+        if row_focused(cx, &t) {
+            break;
+        }
+        assert!(presses < 60, "the keyboard never reached the problem row");
         t.press(cx, "tab");
         presses += 1;
     }

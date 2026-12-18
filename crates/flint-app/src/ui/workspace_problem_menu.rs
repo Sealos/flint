@@ -271,6 +271,14 @@ impl Workspace {
         );
         self.problem_rows_drawn = self.shown_problems(cx).map(|problems| problems.row_ids());
         self.problem_menu_read = row.read.clone();
+        // Opened with the pointer from elsewhere, the menu still gives focus back to its row.
+        if let Some(handle) = row
+            .handle
+            .as_ref()
+            .filter(|h| !h.contains_focused(window, cx))
+        {
+            window.focus(handle, cx);
+        }
         let build = problem_menu(entries);
         row_menu::show_row_menu_with(self, row.id.clone(), position, build, window, cx);
     }

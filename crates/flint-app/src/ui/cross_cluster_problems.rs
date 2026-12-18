@@ -296,6 +296,8 @@ pub(in crate::ui) struct ProblemRowTarget {
     pub alert: Alert,
     /// Where the row was last drawn.
     pub bounds: Option<Bounds<Pixels>>,
+    /// The row's focus, which its menu gives back when it closes.
+    pub handle: Option<FocusHandle>,
 }
 
 impl ProblemRowTarget {
@@ -720,6 +722,7 @@ impl CrossClusterProblems {
             logs: row.logs.clone(),
             alert: row.alert.clone(),
             bounds: row.bounds.get(),
+            handle: row.handle.clone(),
         })
     }
 

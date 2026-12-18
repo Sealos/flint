@@ -514,6 +514,8 @@ enum Internal {
         cluster: ClusterId,
         /// The session's context as it was when the session opened.
         pin: ContextPin,
+        /// What the session's object was read on, for a session bound to it.
+        read_on: Option<crate::handle::ReadOn>,
         reply: oneshot::Sender<Result<Client, LogError>>,
     },
     /// Time for a pass of automatic recording ([`ClusterManager::sync_auto_recordings`]).
@@ -1072,10 +1074,6 @@ impl ClusterManager {
                 budget,
                 retries,
             } => {
-                // Checked in the step that takes the pin below, so nothing can change between.
-                let changed = read_on.as_ref().and_then(|on| {
-                    self.read_changed(&cluster, &on.server, on.definition, on.fingerprint)
-                });
                 let internal = self.internal_tx.clone();
                 let context = cluster.clone();
                 // Pinned now, to the server shown (the tab's): a reconnect must never read logs
@@ -1095,14 +1093,11 @@ impl ClusterManager {
                     (None, None) => self.session_pin(&cluster),
                 };
                 let lookup: logs::ClientLookup = Arc::new(move || {
-                    if let Some(changed) = &changed {
-                        let error = LogError::fatal(changed.clone());
-                        return Box::pin(async move { Err(error) });
-                    }
                     let (reply, rx) = oneshot::channel();
                     let _ = internal.send(Internal::LogClient {
                         cluster: cluster.clone(),
                         pin: pin.clone(),
+                        read_on: read_on.clone(),
                         reply,
                     });
                     Box::pin(async move {
@@ -2261,9 +2256,14 @@ impl ClusterManager {
             Internal::LogClient {
                 cluster,
                 pin,
+                read_on,
                 reply,
             } => {
-                let _ = reply.send(self.log_client(&cluster, &pin));
+                let client = match read_on {
+                    Some(on) => self.read_log_client(&cluster, &pin, &on),
+                    None => self.log_client(&cluster, &pin),
+                };
+                let _ = reply.send(client);
             }
             Internal::RecordingClient {
                 cluster,
@@ -2351,6 +2351,30 @@ impl ClusterManager {
     /// retried here, so a broken exec plugin does not run again at every session retry. A
     /// context re-pointed or removed since `pin` (when the session opened) ends the session
     /// ([`ContextHistory::check`]).
+    /// [`Self::log_client`] for a session bound to what its object was read on: refused at
+    /// every lookup once the context is not on that whole definition, and given only a client
+    /// the cluster already has. It never connects, so it never signs in or runs a plugin.
+    fn read_log_client(
+        &mut self,
+        cluster: &str,
+        pin: &ContextPin,
+        on: &crate::handle::ReadOn,
+    ) -> Result<Client, LogError> {
+        if let Some(changed) = self.read_changed(cluster, &on.server, on.definition, on.fingerprint)
+        {
+            return Err(LogError::fatal(changed));
+        }
+        let unconnected = self.cluster(cluster).is_some_and(|slot| {
+            slot.client.is_none() && matches!(slot.state, ConnectionState::Disconnected)
+        });
+        if unconnected {
+            return Err(LogError::cluster(format!(
+                "\"{cluster}\" has no connection. Open the cluster to sign in"
+            )));
+        }
+        self.log_client(cluster, pin)
+    }
+
     fn log_client(&mut self, cluster: &str, pin: &ContextPin) -> Result<Client, LogError> {
         if let Some(ended) = self.disconnected_logs(cluster) {
             return Err(ended);
@@ -9444,6 +9468,56 @@ users:
         .expect("the session ends");
         let error = error.expect("with why");
         assert!(error.contains("changed since this was read"), "{error}");
+    }
+
+    // #1332: logs bound to what a row was read on take only a client the cluster already has:
+    // on a cluster with no connection they end, and the lookup starts no connection (no
+    // sign-in, no exec plugin).
+    #[tokio::test]
+    async fn logs_bound_to_a_read_never_connect() {
+        use crate::handle::ReadOn;
+        let dir = tempfile::tempdir().unwrap();
+        let first = kubeconfig_with("https://dev");
+        let second = kubeconfig_with("https://prod");
+        let mut manager = manager_reading_two(dir.path(), &first, &second).await;
+        manager.cluster_mut("dev").unwrap().state = ConnectionState::Disconnected;
+        let slot = manager.cluster("dev").expect("dev");
+        assert!(slot.client.is_none());
+        assert!(matches!(slot.state, ConnectionState::Disconnected));
+        let server = slot.info.server.clone().expect("a server");
+        let on = ReadOn {
+            definition: manager.contexts.shown("dev", Some(&server)).definition,
+            fingerprint: slot.fingerprint.expect("a fingerprint"),
+            server,
+        };
+        let pin = manager.session_pin("dev");
+        let ended = manager
+            .read_log_client("dev", &pin, &on)
+            .err()
+            .expect("no client");
+        assert!(
+            ended.message.contains("has no connection"),
+            "{}",
+            ended.message
+        );
+        let slot = manager.cluster("dev").expect("dev");
+        assert!(
+            matches!(slot.state, ConnectionState::Disconnected),
+            "nothing connected"
+        );
+        let moved = ReadOn {
+            fingerprint: on.fingerprint.wrapping_add(1),
+            ..on
+        };
+        let ended = manager
+            .read_log_client("dev", &pin, &moved)
+            .err()
+            .expect("refused");
+        assert!(
+            ended.message.contains("changed since this was read"),
+            "{}",
+            ended.message
+        );
     }
 
     // covers UP-04: selecting or reconnecting a cluster while its exec auth plugin still runs
