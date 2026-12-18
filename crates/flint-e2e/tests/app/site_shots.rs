@@ -637,7 +637,7 @@ fn site_alerts() -> Result<()> {
         app.dispatch(action, Value::Null)?;
         app.wait_for("/appearance", Equals(theme.into()))?;
         app.click("alerts-menu")?;
-        app.wait_for("/focus", Equals("menu".into()))?;
+        app.wait_for("/menu/entries", Test::at_least(2))?;
         app.screenshot(&format!("site-alerts-{theme}"))?;
         app.press_key("escape")?;
         app.wait_for("/menu", Equals(Value::Null))?;
