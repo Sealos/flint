@@ -1537,7 +1537,9 @@ async fn home_toggles_compact_table_and_persists_choice(cx: &mut TestAppContext)
     assert!(compact(cx));
     assert!(shown(cx, &t, "home-table"));
     assert!(shown(cx, &t, "home-table-row-kind-alpha"));
-    assert!(shown(cx, &t, "home-table-row-kind-beta"));
+    // A cluster that needs sign-in stays a Needs attention row above the table.
+    assert!(shown(cx, &t, "home-attention-kind-beta"));
+    assert!(!shown(cx, &t, "home-table-row-kind-beta"));
     assert!(!shown(cx, &t, "home-cards"));
 
     // Persisted in UiState.
@@ -1608,7 +1610,7 @@ async fn home_folds_and_expands_healthy_clusters(cx: &mut TestAppContext) {
     assert_eq!(folded_healthy, 1);
     assert!(shown(cx, &t, "home-healthy-fold"));
     assert!(!shown(cx, &t, "home-card-kind-alpha"));
-    assert!(shown(cx, &t, "home-card-kind-beta"));
+    assert!(shown(cx, &t, "home-attention-kind-beta"));
 
     dispatch(cx, &t, "workspace::ToggleHomeHealthy", json!(null));
     render(cx, &t);
@@ -1640,13 +1642,14 @@ async fn home_follows_sidebar_filter(cx: &mut TestAppContext) {
     );
     render(cx, &t);
     assert!(shown(cx, &t, "home-card-kind-alpha"));
-    assert!(shown(cx, &t, "home-card-kind-beta"));
+    assert!(shown(cx, &t, "home-attention-kind-beta"));
 
     t.click(cx, "cluster-filter");
     t.type_text(cx, "alpha");
     render(cx, &t);
     assert!(shown(cx, &t, "home-card-kind-alpha"));
-    assert!(!shown(cx, &t, "home-card-kind-beta"));
+    // Home filters apply to the Needs attention rows too.
+    assert!(!shown(cx, &t, "home-attention-kind-beta"));
     assert!(shown(cx, &t, "home-filter-query"));
     assert!(shown(cx, &t, "home-filter-count"));
 }
