@@ -906,6 +906,16 @@ fn status_tone(text: &str) -> Tone {
     }
 }
 
+/// Whether `text` in a Status or Phase cell is a healthy, running state (Running, Active,
+/// Bound, ...), drawn in the success color.
+pub fn healthy_status(column: &str, text: &str) -> bool {
+    use flint_core::problems::{StatusHealth, status_health};
+    let status_column = ["status", "phase"]
+        .iter()
+        .any(|name| column.eq_ignore_ascii_case(name));
+    status_column && status_health(text.trim()) == StatusHealth::Healthy
+}
+
 /// Whether a current list without an object proves it gone. A namespace-limited list proves it
 /// only once the object's own namespace was listed after `seen`, the revision of the rows it
 /// was last in: a namespace no longer covered, or republished from old rows, says nothing.

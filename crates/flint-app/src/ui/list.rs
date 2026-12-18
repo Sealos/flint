@@ -48,7 +48,7 @@ use super::registry::{
 
 /// The list's key context; the registry binds the list's keys in it.
 pub const CONTEXT: &str = "ResourceList";
-pub const ROW_HEIGHT: f32 = 24.;
+pub const ROW_HEIGHT: f32 = 30.;
 const COLUMN_HEADER_HEIGHT: f32 = ROW_HEIGHT + 2.;
 
 // the kit's tooltips paint plain text that view tests cannot observe.
@@ -1701,9 +1701,6 @@ impl ResourceList {
                 .id(SharedString::from(format!("row-{}", row.uid)))
                 .h(px(ROW_HEIGHT))
                 .w_full()
-                .border_b_1()
-                .border_color(theme.table_row_border)
-                .when(ix % 2 == 1, |el| el.bg(theme.table_even))
                 .relative()
                 .when(is_selected, |el| {
                     let style = super::theme::selected_row_style(theme, focused);
@@ -1810,6 +1807,15 @@ impl ResourceList {
                     .flex_none()
                     .when(mono, |el| el.font_family(theme.mono_font_family.clone()))
                     .map(|el| match tone {
+                        // A healthy status reads green, so the Status column is colored text
+                        // throughout (green, amber, red) with no badges or dots.
+                        list_model::Tone::Normal
+                            if health
+                                && !muted
+                                && list_model::healthy_status(&column.name, &shown) =>
+                        {
+                            el.text_color(theme.success)
+                        }
                         list_model::Tone::Normal => el,
                         list_model::Tone::Danger => el.text_color(theme.danger),
                         list_model::Tone::Warning => el.text_color(theme.warning),
@@ -1879,10 +1885,7 @@ impl ResourceList {
             .flex_none()
             .bg(theme.table_head)
             .text_color(theme.table_head_foreground)
-            .border_b_1()
-            .border_color(theme.border)
-            .text_xs()
-            .font_semibold();
+            .text_xs();
         let sorted_col = self.drawn_sort_column();
         for &(col, width) in &self.drawn {
             let column = &self.shown_columns[col];
@@ -1922,7 +1925,7 @@ impl ResourceList {
                             el
                         }
                     })
-                    .child(div().truncate().child(name.to_uppercase()))
+                    .child(div().truncate().child(name))
                     .when_some(sorted, |el, descending| {
                         el.child(
                             Icon::new(if descending {
