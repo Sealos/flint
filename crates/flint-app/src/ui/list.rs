@@ -970,6 +970,8 @@ impl ResourceList {
         });
         let columns = self.usage.columns_for(&snapshot.columns);
         let usage_source = self.usage.source().clone();
+        let usage_revision = self.usage.source_revision();
+        let cached_usage = self.usage.reuse(&self.shown, &snapshot);
         let namespace_summary = self.namespace_summary.clone();
         let namespaces_list = self.kind == KindId::namespaces();
         let usage_generation = self.usage.generation();
@@ -1069,7 +1071,8 @@ impl ResourceList {
                     .filter(|&&i| filter.awaits_check(&job_snapshot.rows[i as usize]))
                     .count()
             });
-            let usage = Arc::new(usage_source.values(&job_snapshot.rows));
+            let usage =
+                cached_usage.unwrap_or_else(|| Arc::new(usage_source.values(&job_snapshot.rows)));
             let rows = job_sort
                 .and_then(|sort| {
                     let role = job_columns[sort.column].role;
@@ -1180,7 +1183,7 @@ impl ResourceList {
                 list.old_revisions = old_revisions;
                 list.remember_widths(&columns, &widths, cx);
                 list.rows_in_one_namespace = one_namespace;
-                list.usage.set_values(usage);
+                list.usage.set_values(usage_revision, usage);
                 list.shown_namespace_summary = namespace_summary;
                 list.problems.set_awaiting(awaiting);
                 list.apply(snapshot, rows, uid, position, job_sort.is_some(), cx);

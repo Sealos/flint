@@ -660,6 +660,10 @@ pub(in crate::ui) struct ListUsage {
     source: UsageSource,
     /// The values of the snapshot drawn, replaced with it.
     values: Arc<UsageValues>,
+    // A newer reading can arrive while a job runs. Its predecessor can still
+    // be drawn, but must never become the cache entry for the new source.
+    source_revision: u64,
+    values_revision: Option<u64>,
     /// Moves whenever the readings stop being valid, so a job started before cannot land.
     generation: u64,
     /// The last server columns and the same with usage columns, so that snapshots share them.
@@ -707,6 +711,7 @@ impl ListUsage {
             self.generation += 1;
             self.values = Arc::default();
         }
+        self.source_revision += 1;
         self.source = source;
         true
     }
@@ -766,7 +771,21 @@ impl ListUsage {
         self.source == UsageSource::NoFeed
     }
 
-    pub(in crate::ui) fn set_values(&mut self, values: Arc<UsageValues>) {
+    pub(in crate::ui) fn source_revision(&self) -> u64 {
+        self.source_revision
+    }
+
+    pub(in crate::ui) fn reuse(
+        &self,
+        shown: &Arc<KindSnapshot>,
+        next: &Arc<KindSnapshot>,
+    ) -> Option<Arc<UsageValues>> {
+        (Arc::ptr_eq(shown, next) && self.values_revision == Some(self.source_revision))
+            .then(|| self.values.clone())
+    }
+
+    pub(in crate::ui) fn set_values(&mut self, revision: u64, values: Arc<UsageValues>) {
+        self.values_revision = Some(revision);
         self.values = values;
     }
 
@@ -963,6 +982,28 @@ mod tests {
             }),
             false,
         )
+    }
+
+    #[test]
+    fn filter_jobs_reuse_only_the_same_snapshot_and_reading() {
+        let mut usage = ListUsage::default();
+        usage.set_source(nodes(&[("a", 1, 2)]));
+        let snapshot = Arc::new(KindSnapshot::default());
+        let revision = usage.source_revision();
+        let values = Arc::new(usage.source().values(&snapshot.rows));
+        usage.set_values(revision, values.clone());
+        assert!(Arc::ptr_eq(
+            &usage.reuse(&snapshot, &snapshot).unwrap(),
+            &values
+        ));
+        assert!(
+            usage
+                .reuse(&snapshot, &Arc::new(KindSnapshot::default()))
+                .is_none()
+        );
+        usage.set_source(nodes(&[("a", 2, 3)]));
+        usage.set_values(revision, values);
+        assert!(usage.reuse(&snapshot, &snapshot).is_none());
     }
 
     fn nodes(values: &[(&str, u64, u64)]) -> UsageSource {

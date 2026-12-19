@@ -1217,14 +1217,15 @@ impl Workspace {
         let unwatched = plan
             .unwatched
             .into_iter()
-            .filter_map(|cluster| {
+            .filter_map(|(index, coverage)| {
+                let summary = &model.clusters[index];
+                let cluster = summary.info.name.clone();
                 let label = names.of(&cluster);
-                let summary = self.cluster_summary(&cluster, cx);
                 if filter.is_active()
                     && !home_table::matches_unwatched(
                         &cluster,
                         &label,
-                        summary.and_then(|summary| summary.info.server.as_deref()),
+                        summary.info.server.as_deref(),
                         &filter,
                         set_members,
                     )
@@ -1232,13 +1233,11 @@ impl Workspace {
                     return None;
                 }
                 let view = model.keep_watching(&cluster);
-                let coverage =
-                    summary.map_or(Coverage::NotWatched, |summary| model.coverage(summary));
                 let state = home::row_state(&coverage);
                 let state_tip = view.and_then(keep_watching::session_tip);
                 Some(HomeRow {
                     label,
-                    tag: summary.and_then(|c| model.cluster_tag(c)),
+                    tag: model.cluster_tag(summary),
                     keep: home::keep_button(view, settings_ok),
                     state,
                     state_tip,

@@ -4,10 +4,10 @@
 //! [`KindSnapshot`]s: shared, read-only values swapped through a `tokio::sync::watch` channel at
 //! most about every 100 ms.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::cluster::ClusterId;
 use crate::read::{KindId, KindInfo};
@@ -224,6 +224,34 @@ impl KindSnapshot {
     }
 }
 
+/// A second reference, ordered for publication. The UID keeps a replacement and
+/// its predecessor distinct until the old deletion arrives.
+#[derive(Debug, Clone)]
+struct OrderedRow(Arc<Row>);
+
+impl OrderedRow {
+    fn key(&self) -> (Option<&str>, &str, &str) {
+        (self.0.namespace.as_deref(), &self.0.name, &self.0.uid)
+    }
+}
+
+impl PartialEq for OrderedRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+impl Eq for OrderedRow {}
+impl PartialOrd for OrderedRow {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for OrderedRow {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
 /// The rows of one kind, keyed by uid.
 #[derive(Debug)]
 pub(crate) struct Store {
@@ -237,6 +265,8 @@ pub(crate) struct Store {
     nodes: bool,
     layout: Option<Layout>,
     rows: HashMap<Box<str>, Arc<Row>>,
+    /// Only a published list needs an index. Unread watches pay no sorting cost.
+    ordered: OnceLock<BTreeSet<OrderedRow>>,
     /// Rows of a list in progress; swapped in when it completes, so a relist never shows a
     /// half-loaded list.
     pending: Option<HashMap<Box<str>, Arc<Row>>>,
@@ -288,6 +318,7 @@ impl Store {
             nodes: false,
             layout: None,
             rows: HashMap::new(),
+            ordered: OnceLock::new(),
             pending: None,
             pending_layout: None,
             interner: Interner::default(),
@@ -330,6 +361,7 @@ impl Store {
     pub fn finish_resync(&mut self) {
         if let Some(pending) = self.pending.take() {
             self.rows = pending;
+            self.ordered.take();
             if self.pending_layout.is_some() {
                 self.layout = self.pending_layout.take();
             }
@@ -404,15 +436,26 @@ impl Store {
         let mut superseded = false;
         for row in rows {
             if delete {
-                let removed = target.remove(&row.uid).is_some();
-                changed |= removed;
-                superseded |= removed;
+                if let Some(old) = target.remove(&row.uid) {
+                    if visible && let Some(ordered) = self.ordered.get_mut() {
+                        ordered.remove(&OrderedRow(old));
+                    }
+                    changed = true;
+                    superseded = true;
+                }
             } else {
                 match target.get(&row.uid) {
                     Some(old) if **old == row => {}
                     old => {
                         superseded |= old.is_some();
-                        target.insert(row.uid.clone(), Arc::new(row));
+                        let row = Arc::new(row);
+                        let old = target.insert(row.uid.clone(), row.clone());
+                        if visible && let Some(ordered) = self.ordered.get_mut() {
+                            if let Some(old) = old {
+                                ordered.remove(&OrderedRow(old));
+                            }
+                            ordered.insert(OrderedRow(row));
+                        }
                         changed = true;
                     }
                 }
@@ -488,10 +531,12 @@ impl Store {
     }
 
     pub fn snapshot(&self, base: KindSnapshot) -> KindSnapshot {
-        let mut rows: Vec<Arc<Row>> = self.rows.values().cloned().collect();
-        rows.sort_unstable_by(|a, b| {
-            (a.namespace.as_deref(), &*a.name).cmp(&(b.namespace.as_deref(), &*b.name))
-        });
+        let rows = self
+            .ordered
+            .get_or_init(|| self.rows.values().cloned().map(OrderedRow).collect())
+            .iter()
+            .map(|row| row.0.clone())
+            .collect();
         let columns = match &self.layout {
             Some(l) => l.columns.clone(),
             None => Layout::fallback(self.namespaced, self.namespace_totals).columns,
@@ -626,6 +671,31 @@ mod tests {
         store.begin_resync();
         store.abandon_resync();
         assert_eq!(revision(&store), listed);
+    }
+
+    #[test]
+    fn published_order_tracks_replacements_deletes_and_relists() {
+        let mut store = Store::new(true);
+        store.begin_resync();
+        store.apply_changed(
+            obj(
+                &[("a", "ns", "web", "Running"), ("b", "ns", "web", "Pending")],
+                "1",
+            ),
+            false,
+            0,
+        );
+        store.finish_resync();
+        assert!(store.ordered.get().is_none());
+        let snapshot = |s: &Store| s.snapshot(KindSnapshot::default());
+        assert_eq!(snapshot(&store).rows.len(), 2);
+        store.apply_changed(obj(&[("b", "first", "web", "Running")], "2"), false, 0);
+        assert_eq!(&*snapshot(&store).rows[0].uid, "b");
+        store.apply_changed(obj(&[("a", "ns", "web", "Running")], "3"), true, 0);
+        assert_eq!(snapshot(&store).rows.len(), 1);
+        store.begin_resync();
+        store.finish_resync();
+        assert!(snapshot(&store).rows.is_empty());
     }
 
     // covers UP-20

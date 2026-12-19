@@ -464,6 +464,58 @@ impl CombinedList {
         &self.members
     }
 
+    /// Sample at most `limit` rows for column measurement, with the full scoped count.
+    /// Sample each member's namespace spans without sorting a merged list.
+    pub fn sample_scope(&self, namespaces: &[String], limit: usize) -> (Vec<RowRef>, usize) {
+        let mut scopes = Vec::new();
+        let mut count = 0;
+        for (member, view) in self.members.iter().enumerate() {
+            let snapshot = &view.snapshot;
+            let ranges = if namespaces.is_empty() || !snapshot.namespaced {
+                std::iter::once(0..snapshot.rows.len()).collect::<Vec<_>>()
+            } else {
+                let mut ranges: Vec<_> = namespaces
+                    .iter()
+                    .map(|ns| snapshot.namespace_range(ns))
+                    .collect();
+                ranges.sort_unstable_by_key(|r| (r.start, r.end));
+                ranges.dedup();
+                ranges
+            };
+            let rows = ranges.iter().map(|range| range.len()).sum::<usize>();
+            if rows > 0 {
+                scopes.push((rows, member as u32, ranges));
+                count += rows;
+            }
+        }
+        // Give each member a share. Small members go first so their unused
+        // places can be divided among the larger ones.
+        scopes.sort_by_key(|entry| entry.0);
+        let mut sample = Vec::with_capacity(count.min(limit));
+        let members = scopes.len();
+        for (i, (rows, member, ranges)) in scopes.into_iter().enumerate() {
+            let size = rows.min((limit - sample.len()).div_ceil(members - i));
+            let mut offset = 0;
+            let mut taken = 0;
+            for range in ranges {
+                let end = offset + range.len();
+                while taken < size {
+                    let index = taken * rows / size;
+                    if index >= end {
+                        break;
+                    }
+                    sample.push(RowRef {
+                        member,
+                        row: (range.start + index - offset) as u32,
+                    });
+                    taken += 1;
+                }
+                offset = end;
+            }
+        }
+        (sample, count)
+    }
+
     /// The column with this key.
     pub fn column_index(&self, key: &ColumnKey) -> Option<usize> {
         self.columns.iter().position(|c| c.key == *key)
