@@ -1676,35 +1676,17 @@ impl CombinedResourceList {
             };
             let focus = self.focus.clone();
             header = header.child(
-                h_flex()
-                    .id(SharedString::from(header_id(&column.key)))
-                    .aria_label(name.clone())
-                    .h_full()
-                    .px_2()
-                    .gap_1()
-                    .min_w_0()
-                    .when(sortable, |el| {
-                        el.cursor_pointer()
-                            .hover(|el| el.bg(theme.table_hover))
-                            .on_click(registry::on_click_in(focus, click))
-                    })
-                    .w(at_base(width))
-                    .flex_none()
-                    .when(numeric, |el| el.justify_end())
-                    .child(div().truncate().child(name))
-                    .when_some(sorted, |el, descending| {
-                        el.child(
-                            Icon::new(if descending {
-                                IconName::SortDescending
-                            } else {
-                                IconName::SortAscending
-                            })
-                            .xsmall()
-                            .text_color(theme.foreground),
-                        )
-                    })
-                    .tooltip(list_tooltip(tip.into()))
-                    .test_support(),
+                super::HeaderCell {
+                    id: header_id(&column.key),
+                    name,
+                    tip,
+                    width,
+                    sorted,
+                    sortable,
+                    numeric,
+                    centered: false,
+                }
+                .render(theme, Some(focus), click),
             );
         }
         header.child(div().flex_1())

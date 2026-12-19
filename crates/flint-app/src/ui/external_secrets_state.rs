@@ -57,7 +57,7 @@ impl ScreenModel {
                     name: row.name.clone(),
                     namespace: row.namespace.clone(),
                     provider: row.provider.clone(),
-                    ready: row.ready,
+                    ready: row.ready.label(),
                     readers: row.readers,
                 })
                 .collect(),
