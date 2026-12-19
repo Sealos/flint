@@ -263,6 +263,28 @@ impl Workspace {
         self.open_home(window, cx);
     }
 
+    /// Home filters by a set's name: carries the filter, and the dashboard over it, to the name
+    /// that set has now. `before` are the saved sets as they were.
+    pub(super) fn follow_renamed_home_set(&mut self, before: &[ClusterSet]) {
+        let Some(name) = &self.home.filter.set else {
+            return;
+        };
+        let Some(now) = before
+            .iter()
+            .find(|set| set.name == *name)
+            .and_then(|was| self.sets.saved().iter().find(|set| set.id == was.id))
+        else {
+            return;
+        };
+        let name = now.name.clone();
+        if let Some(dashboard) = &mut self.home.dashboard
+            && dashboard.set.id == now.id
+        {
+            dashboard.set.name = name.clone();
+        }
+        self.home.filter.set = Some(name);
+    }
+
     pub(super) fn large_home_set(&self, cx: &App) -> Option<&ClusterSet> {
         let name = self.home.filter.set.as_ref()?;
         if self.home.alerts.is_some() || !self.home_shown(cx) {
@@ -285,9 +307,14 @@ impl Workspace {
         self.home.dashboard_request = Some(cx.spawn_in(window, async move |this, cx| {
             let pins = request.await;
             let _ = this.update_in(cx, |ws, window, cx| {
-                if ws.large_home_set(cx) != Some(&set) {
+                // Renamed meanwhile, it is the same set.
+                let Some(set) = ws
+                    .large_home_set(cx)
+                    .filter(|now| now.id == set.id && now.members == set.members)
+                    .cloned()
+                else {
                     return;
-                }
+                };
                 let Some(pins) = pins else {
                     ws.refuse("Could not read the cluster set.".to_owned(), cx);
                     return;
@@ -924,9 +951,9 @@ impl Workspace {
             });
         // A large set opens here instead of a combined list. Keep its comparisons and
         // fleet offers on the same pins, before applying the other row filters.
-        if self.home.alerts.is_none()
-            && set_members.is_some_and(|pins| pins.len() > MAX_OPEN_TOGETHER_MEMBERS)
-        {
+        let counts_set = self.home.alerts.is_none()
+            && set_members.is_some_and(|pins| pins.len() > MAX_OPEN_TOGETHER_MEMBERS);
+        if counts_set {
             watched.retain(|item| {
                 let server = self
                     .cluster_summary(&item.cluster, cx)
@@ -1005,6 +1032,7 @@ impl Workspace {
             healthy_expanded: self.home.healthy_expanded,
             filter,
             total_watched,
+            counts_set,
             versions,
             coverage,
             watched,

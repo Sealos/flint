@@ -295,6 +295,50 @@ async fn twelve_clusters_open_on_home_and_its_dashboard(cx: &mut TestAppContext)
     });
 }
 
+/// Renames the only saved set, and waits until the new name is written.
+async fn rename_saved_set(cx: &mut TestAppContext, t: &TestWorkspace, name: &'static str) {
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            let id = ws.sets.saved[0].id.clone();
+            ws.rename_set(id, name.to_owned(), window, cx);
+        });
+    })
+    .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).sets.saved[0].name == name
+    })
+    .await;
+}
+
+// A large set is open on Home by its name: a rename keeps its filter and its dashboard.
+#[gpui_kit::test]
+async fn renaming_a_large_set_keeps_its_home_filter_and_dashboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = open_prod_set(cx, dir.path(), 6).await;
+    rename_saved_set(cx, &t, "regions").await;
+    cx.run_until_parked();
+    let on_home = |cx: &mut TestAppContext| {
+        t.workspace
+            .read_with(cx, |ws, cx| ws.large_home_set(cx).map(|s| s.name.clone()))
+    };
+    assert_eq!(on_home(cx).as_deref(), Some("regions"));
+
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+        .unwrap();
+    t.wait_for_element(cx, "back-to-set-filter").await;
+    let view = t
+        .workspace
+        .read_with(cx, |ws, _| ws.set_dashboard().unwrap());
+    rename_saved_set(cx, &t, "fleet").await;
+    cx.run_until_parked();
+    assert_eq!(on_home(cx).as_deref(), Some("fleet"));
+    let kept = t.workspace.read_with(cx, |ws, _| ws.set_dashboard());
+    assert_eq!(kept, Some(view), "the same dashboard stays open");
+    assert!(t.find(cx, "back-to-set-filter").is_some());
+    assert!(!t.server_was_contacted());
+}
+
 #[gpui_kit::test]
 async fn a_saved_set_opens_its_combined_list(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

@@ -758,6 +758,8 @@ pub(super) struct HomeView<'a> {
     pub watched: Vec<WatchedCard<'a>>,
     /// Total watched clusters before filtering.
     pub total_watched: usize,
+    /// The summary counts only the members of the set in `filter`: a large one, opened on Home.
+    pub counts_set: bool,
     pub versions: Option<Skew>,
     pub coverage: FleetCoverage,
     /// The saved cluster sets, worst first.
@@ -801,6 +803,15 @@ impl HomeView<'_> {
         self.healthy_expanded && home_table::should_fold_healthy(&self.filter, false)
     }
 
+    /// What `filter` leaves out of the clusters the summary counts, which is what its links set.
+    fn summary_filter(&self) -> HomeFilter {
+        let mut filter = self.filter.clone();
+        if self.counts_set {
+            filter.set = None;
+        }
+        filter
+    }
+
     /// The watched clusters drawn, in the order drawn: not one filtered out or folded.
     pub(super) fn drawn_clusters(&self) -> Vec<String> {
         self.order()
@@ -810,7 +821,8 @@ impl HomeView<'_> {
     }
 }
 
-/// Like coverage, the summary includes every watched cluster before filtering.
+/// Like coverage, the summary includes every watched cluster before filtering, or every watched
+/// member of a large set open on Home.
 pub(super) fn versions(watched: &[WatchedCard<'_>]) -> Option<Skew> {
     super::version_skew::summary(
         watched
@@ -1520,6 +1532,7 @@ pub(super) fn render(
     let theme = cx.theme();
     let mut reveals = Reveals::new(blocks, scroll);
     let compact = view.layout == HomeLayout::Compact;
+    let summary_filter = view.summary_filter();
     let order = view.order();
     let fold_healthy = order.fold;
     let mut content = v_flex()
@@ -1551,7 +1564,7 @@ pub(super) fn render(
                         home_summary::render_counts(
                             "home-health",
                             home_summary::health(&view.coverage, &view.problems),
-                            &view.filter,
+                            &summary_filter,
                             theme,
                         ),
                         cx,
@@ -1561,7 +1574,7 @@ pub(super) fn render(
                         home_summary::render_counts(
                             "home-coverage",
                             home_summary::coverage(&view.coverage),
-                            &view.filter,
+                            &summary_filter,
                             theme,
                         ),
                         cx,
@@ -1569,7 +1582,7 @@ pub(super) fn render(
                     .when_some(view.versions.as_ref(), |el, versions| {
                         el.child(reveals.block(
                             "summary-versions",
-                            home_summary::render_versions(versions, &view.filter, theme),
+                            home_summary::render_versions(versions, &summary_filter, theme),
                             cx,
                         ))
                     }),
@@ -2521,6 +2534,7 @@ mod tests {
                         coverage: FleetCoverage::of(&watched),
                         watched,
                         total_watched,
+                        counts_set: false,
                         sets: vec![],
                         set_names: vec![],
                         unwatched: vec![],
@@ -2714,6 +2728,7 @@ mod tests {
                         coverage: FleetCoverage::of(&watched),
                         watched,
                         total_watched,
+                        counts_set: false,
                         sets,
                         set_names: vec![],
                         unwatched: vec![],
@@ -2877,6 +2892,7 @@ mod tests {
                         coverage: FleetCoverage::of(&watched),
                         watched,
                         total_watched,
+                        counts_set: false,
                         sets,
                         set_names: vec![],
                         unwatched: vec![],
@@ -3053,6 +3069,7 @@ mod tests {
                         coverage: FleetCoverage::of(&watched),
                         watched,
                         total_watched,
+                        counts_set: false,
                         sets: vec![],
                         set_names: vec![],
                         unwatched: vec![],

@@ -5,6 +5,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use flint_core::cluster_sets::ClusterSet;
+use flint_core::fleet::{FleetAction, FleetObject, FleetPlan, FleetPlanError};
 use flint_core::handle::{Command, CoreHandle, MemberStatus, Subscription};
 use flint_core::settings::ClusterPin;
 use flint_core::{KindId, Settings, SyncState};
@@ -107,6 +109,51 @@ async fn members_connect_and_watch_side_by_side() {
     until_status(&core.handle, "c", |s| *s == MemberStatus::Live).await;
     b.wait_for_watches(&pods(), 1, WAIT).await.unwrap();
     c.wait_for_watches(&pods(), 1, WAIT).await.unwrap();
+}
+
+// covers #1313: a saved set may hold more clusters than run together.
+#[tokio::test]
+async fn a_set_of_twelve_never_connects_its_members() {
+    let [active, others] = servers().await;
+    let names: Vec<String> = (0..12).map(|i| format!("m{i:02}")).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kubeconfig");
+    let entries: Vec<_> = std::iter::once((&active, "a", None))
+        .chain(names.iter().map(|name| (&others, name.as_str(), None)))
+        .collect();
+    write_kubeconfigs(&path, &entries).unwrap();
+    let core = Core::start_on_context(dir, vec![path], Settings::default(), "a").await;
+    let pins: Vec<_> = names
+        .iter()
+        .map(|name| ClusterPin::new(name, others.url()))
+        .collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+
+    let saved = ClusterSet::new("prod", pins.clone()).unwrap();
+    let dashboard = core.handle.dashboard_members(saved).await.unwrap();
+    assert_eq!(dashboard.members.len(), 12);
+    assert!(core.handle.open_running_set(pins.clone()).await.is_err());
+    assert!(core.handle.admit_running_set(pins.clone()).await.is_err());
+    set(&core.handle, &names);
+    assert!(core.handle.running_set().await.is_empty());
+    let object = FleetObject {
+        kind: KindId::new("apps", "deployments"),
+        namespace: Some("demo".to_owned()),
+        name: "web".to_owned(),
+    };
+    let plan = FleetPlan::new(FleetAction::RolloutRestart, object, dashboard.members);
+    assert_eq!(plan.unwrap_err(), FleetPlanError::TooManyTargets);
+
+    // Long enough for the members' queue to start an attempt, had one been asked for.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let reached = others.arrivals();
+    assert!(reached.is_empty(), "{reached:?}");
+
+    // Five of them still run together.
+    let opened = core.handle.open_running_set(pins[..5].to_vec()).await;
+    assert_eq!(opened.unwrap().members.len(), 5);
+    until_status(&core.handle, names[0], |s| *s == MemberStatus::Live).await;
+    assert!(!others.arrivals().is_empty());
 }
 
 #[tokio::test]

@@ -637,12 +637,18 @@ impl Workspace {
             let result = read.await;
             let _ = this.update(cx, |ws, cx| {
                 match result {
-                    Ok(saved) => ws.sets.saved = saved,
+                    Ok(saved) => ws.set_saved(saved),
                     Err(e) => ws.sets.error = Some(e.safe_reason()),
                 }
                 cx.notify();
             });
         });
+    }
+
+    /// Takes `saved` as the saved sets, just read from or written to the settings file.
+    fn set_saved(&mut self, saved: Vec<ClusterSet>) {
+        let before = std::mem::replace(&mut self.sets.saved, saved);
+        self.follow_renamed_home_set(&before);
     }
 
     fn check_pick(&self, action: &TogglePickedCluster, cx: &App) -> Result<(), ActionError> {
@@ -787,14 +793,14 @@ impl Workspace {
             let _ = this.update_in(cx, |ws, window, cx| {
                 match result {
                     Ok(saved) => {
-                        ws.sets.saved = saved;
+                        ws.set_saved(saved);
                         ws.sets.error = None;
                         done(ws, window, cx);
                     }
                     Err((e, on_disk)) => {
                         ws.sets.error = Some(e.safe_reason());
                         if let Some(saved) = on_disk {
-                            ws.sets.saved = saved;
+                            ws.set_saved(saved);
                         }
                         failed(ws, cx);
                     }

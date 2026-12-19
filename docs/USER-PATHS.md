@@ -57,6 +57,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   the table, with healthy ones unfolded; this replaces any other filter, the sidebar's included. The link is then
   underlined and the Watched heading names the filter with Clear filters; clicking the link again also clears it.
   Watched shows every watched cluster again and goes to the first. Each name after Behind goes to that cluster's card.
+  While a cluster set of more than five is open on Home (UP-83), the counts cover its members only and the links keep
+  that set's filter; Clear filters leaves the set.
   None of them connects a cluster or starts a sign-in. Each card says how old its data is ("updated just now" while its cluster is read, "updated
   12 min ago" once it can no longer be read), in amber from two minutes on. Cards are ordered worst problem first, then by problem count;
   the Worst first button on the Watched heading switches to the sidebar's order and back.
@@ -818,6 +820,7 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 - **Then** sets of two to five clusters open combined. Larger sets open on Home filtered to the saved members.
   I can open their dashboard to compare existing feeds without connecting all the members. A member whose
   context now points to another server is left out and marked changed on the dashboard.
+  Renaming the set keeps its Home filter and its dashboard open.
 - Tests: unit (settings, pinning), ui.
 
 - **When** I choose Edit Members on a saved set (the set bar, or its menu in the sidebar), take clusters out or add

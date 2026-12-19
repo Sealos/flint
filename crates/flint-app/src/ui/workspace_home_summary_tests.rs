@@ -3,8 +3,10 @@
 
 use std::path::Path;
 
+use flint_core::cluster_sets::ClusterSet;
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject};
+use flint_core::settings::ClusterPin;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, TestAppContext, VisualTestContext, point, px, size};
 use jiff::Timestamp;
@@ -100,6 +102,11 @@ async fn open_home(cx: &mut TestAppContext, dir: &Path, critical: usize) -> Test
         );
         cx.notify();
     });
+    // The one server behind every context, as a card read from it names it.
+    let server = t.workspace.read_with(cx, |ws, cx| {
+        let first = ws.cluster_summary(CLUSTERS[0].0, cx).unwrap();
+        first.info.server.clone().unwrap()
+    });
     let reads = CLUSTERS.map(|(name, status, _)| HomeRead {
         read: ClusterRead {
             cluster: name.into(),
@@ -107,7 +114,7 @@ async fn open_home(cx: &mut TestAppContext, dir: &Path, critical: usize) -> Test
             tag: None,
             blocked: None,
             telemetry: None,
-            server: "https://127.0.0.1:1".into(),
+            server: server.clone(),
             definition: 0,
             fingerprint: 0,
             thresholds: Default::default(),
@@ -474,5 +481,130 @@ async fn unknown_names_change_nothing(cx: &mut TestAppContext) {
         settle(cx, &t);
         assert_eq!(drawn(cx, &t), ["auth", "part", "start"], "{action}");
     }
+    untouched(cx, &t);
+}
+
+/// Opens a set of six on Home: the five clusters but `left_out`, and as many not in kubeconfig.
+fn open_large_set(cx: &mut TestAppContext, t: &TestWorkspace, left_out: &str) {
+    let pins = t.workspace.read_with(cx, |ws, cx| {
+        let pin = |name: &str| {
+            let server = ws.cluster_summary(name, cx)?.info.server.clone()?;
+            Some(ClusterPin::new(name, server))
+        };
+        let gone = |i| ClusterPin::new(format!("gone-{i}"), "https://gone.example:6443");
+        CLUSTERS
+            .iter()
+            .filter(|(name, ..)| *name != left_out)
+            .filter_map(|(name, ..)| pin(name))
+            .chain((0..2).map(gone))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(pins.len(), 6);
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            ws.sets.saved = vec![ClusterSet::new("prod", pins).unwrap()];
+            ws.open_home_set("prod".into(), window, cx);
+        });
+    })
+    .unwrap();
+    settle(cx, t);
+}
+
+fn set_filter(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<String> {
+    t.workspace
+        .read_with(cx, |ws, cx| ws.home_filter(cx).set.clone())
+}
+
+// With a large set open on Home the counts cover its members alone, so a count keeps the set.
+#[gpui_kit::test]
+async fn the_links_stay_within_a_large_set_open_on_home(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_home(cx, dir.path(), 1).await;
+    open_large_set(cx, &t, "new");
+    assert_eq!(
+        t.label(cx, "home-coverage").as_deref(),
+        Some("4 watched · 1 fully checked · 1 partly checked · 1 starting · 1 needs sign-in")
+    );
+    let counts: [(ElementId, &[&str]); 7] = [
+        (NOT_CHECKED.into(), &["auth", "start"]),
+        (CHECKED.into(), &["old"]),
+        (PARTIAL.into(), &["part"]),
+        (SIGN_IN.into(), &["auth"]),
+        (NEWEST.into(), &["part"]),
+        (OLDER.into(), &["old"]),
+        (UNREAD.into(), &["auth", "start"]),
+    ];
+    for in_table in [false, true] {
+        set_compact(cx, &t, in_table);
+        let all = drawn(cx, &t);
+        assert_eq!(all, ["auth", "part", "start"]);
+        for (id, wanted) in &counts {
+            click(cx, &t, id.clone());
+            assert_eq!(drawn(cx, &t), *wanted, "{id:?}, table: {in_table}");
+            assert_eq!(set_filter(cx, &t).as_deref(), Some("prod"), "{id:?}");
+            click(cx, &t, id.clone());
+            assert_eq!(drawn(cx, &t), all, "{id:?} again");
+            assert_eq!(set_filter(cx, &t).as_deref(), Some("prod"), "{id:?} again");
+        }
+        click(cx, &t, SIGN_IN);
+        click(cx, &t, WATCHED);
+        assert_eq!(drawn(cx, &t), ["auth", "old", "part", "start"]);
+        assert_eq!(set_filter(cx, &t).as_deref(), Some("prod"));
+        click(cx, &t, SIGN_IN);
+        click(cx, &t, BEHIND);
+        assert!(focused(cx, &t, "home-open-old"), "table: {in_table}");
+        assert_eq!(set_filter(cx, &t).as_deref(), Some("prod"));
+        t.dispatch(cx, "workspace::ToggleHomeHealthy", Value::Null)
+            .unwrap();
+        settle(cx, &t);
+    }
+    // Clear filters leaves the set too.
+    click(cx, &t, "home-filter-clear");
+    assert_eq!(set_filter(cx, &t), None);
+    assert_eq!(
+        t.label(cx, "home-coverage").as_deref(),
+        Some("5 watched · 2 fully checked · 1 partly checked · 1 starting · 1 needs sign-in")
+    );
+    untouched(cx, &t);
+}
+
+// Asked for by name, a cluster outside the set still shows: the set's filter gives way.
+#[gpui_kit::test]
+async fn a_cluster_outside_the_large_set_is_shown_when_asked_for(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_home(cx, dir.path(), 1).await;
+    open_large_set(cx, &t, "new");
+    assert!(!drawn(cx, &t).contains(&"new"));
+    t.dispatch(
+        cx,
+        "workspace::FocusHomeCluster",
+        json!({ "cluster": "new" }),
+    )
+    .unwrap();
+    settle(cx, &t);
+    assert!(focused(cx, &t, "home-open-new"));
+    assert_eq!(set_filter(cx, &t), None);
+    untouched(cx, &t);
+}
+
+// The large set's dashboard covers the summary: its links do nothing to Home under it.
+#[gpui_kit::test]
+async fn the_links_do_nothing_under_a_large_sets_dashboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_home(cx, dir.path(), 1).await;
+    open_large_set(cx, &t, "new");
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+        .unwrap();
+    t.wait_for_element(cx, "back-to-set-filter").await;
+    let before = t.workspace.read_with(cx, |ws, cx| ws.home_filter(cx));
+    t.dispatch(
+        cx,
+        "workspace::FilterHomeCoverage",
+        json!({ "coverage": "checked" }),
+    )
+    .unwrap();
+    settle(cx, &t);
+    let after = t.workspace.read_with(cx, |ws, cx| ws.home_filter(cx));
+    assert!(before == after, "the filter changed out of sight");
     untouched(cx, &t);
 }

@@ -7181,8 +7181,11 @@ users:
         assert_eq!(dashboard.members.len(), 1);
         assert_eq!(dashboard.left_out.len(), 11);
         assert_eq!(MAX_OPEN_TOGETHER_MEMBERS, 5);
-        let refusal = manager.open_running_set(pins).unwrap_err();
-        assert_eq!(refusal, "A running set holds 2 to 5 clusters.");
+        let ids = pins.iter().map(|pin| pin.context.clone()).collect();
+        let limit = "A running set holds 2 to 5 clusters.";
+        assert_eq!(manager.open_running_set(pins.clone()).unwrap_err(), limit);
+        assert_eq!(manager.admit_running_set(pins).unwrap_err(), limit);
+        manager.set_running_set(ids);
         assert!(manager.members.is_empty());
     }
 
