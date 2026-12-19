@@ -66,7 +66,9 @@ needs_full() {
     crates/flint-core/src/* | crates/flint-core/tests/* | crates/flint-core/clippy.toml)
       return 0
       ;;
-    crates/flint-app/src/main.rs | crates/flint-app/src/ui/write_confirm* | \
+    crates/flint-app/src/main.rs | crates/flint-app/src/ui/write_* | \
+      crates/flint-app/src/ui/fleet_* | crates/flint-app/src/ui/confirm.rs | \
+      crates/flint-app/src/ui/row_actions* | crates/flint-app/src/ui/keep_watching.rs | \
       crates/flint-app/src/ui/resource_actions* | crates/flint-app/src/ui/detail_edit* | \
       crates/flint-app/src/ui/protect_tests* | crates/flint-app/src/ui/automation/* | \
       crates/flint-app/src/ui/clusters* | crates/flint-app/src/ui/detail.rs | \
@@ -77,8 +79,9 @@ needs_full() {
       return 0
       ;;
     crates/flint-e2e/src/fake_api/server_writes* | crates/flint-e2e/src/fake_api/kubeconfig.rs | \
+      crates/flint-e2e/tests/fleet_* | crates/flint-e2e/tests/app/fleet_* | \
       crates/flint-e2e/tests/write_* | crates/flint-e2e/tests/protected_cluster.rs | \
-      crates/flint-e2e/tests/kubeconfig_reload.rs | crates/flint-e2e/tests/app/m3_writes.rs | \
+      crates/flint-e2e/tests/kubeconfig_reload.rs | crates/flint-e2e/tests/app/m3*.rs | \
       crates/flint-e2e/tests/app/exec_plugins.rs | crates/flint-e2e/tests/access_checks.rs | \
       crates/flint-e2e/tests/core.rs | crates/flint-e2e/tests/core_support/*)
       return 0

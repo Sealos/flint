@@ -526,6 +526,7 @@ mod tests {
     // binding or automation `dispatch`, reaches what grants it.
     #[test]
     fn no_action_palette_or_automation_path_can_grant_the_sign_in() {
+        // A test-only helper can precede production handlers. Scan each file in full.
         let elsewhere = [
             include_str!("registry.rs"),
             include_str!("palette.rs"),
@@ -534,6 +535,8 @@ mod tests {
             include_str!("row_menu.rs"),
             #[cfg(feature = "automation")]
             include_str!("automation/commands.rs"),
+            #[cfg(feature = "automation")]
+            include_str!("automation/keys.rs"),
             #[cfg(feature = "automation")]
             include_str!("automation/protocol.rs"),
             #[cfg(feature = "automation")]
@@ -564,8 +567,7 @@ mod tests {
             "HeldSignIn",
         ] {
             for source in elsewhere {
-                let code = source.split("#[cfg(test)]").next().unwrap_or(source);
-                assert!(!code.contains(grant), "{grant} is reachable");
+                assert!(!source.contains(grant), "{grant} is reachable");
             }
         }
         // The sign-in actions withdraw waiting Sign ins and never let a command run.
@@ -583,13 +585,12 @@ mod tests {
         assert_eq!(callers, 1, "only the toggle's handler");
         // Settings: the row's switch asks the core for an offer and approves it; a Save carries
         // it, and the core gives the consent with the write.
-        let code = |source: &'static str| source.split("#[cfg(test)]").next().unwrap_or(source);
-        let column = code(include_str!("settings_keep_watching.rs"));
+        let column = include_str!("settings_keep_watching.rs");
         assert_eq!(column.matches("on_consent(&").count(), 1, "only the switch");
-        let page = code(include_str!("workspace_settings.rs"));
+        let page = include_str!("workspace_settings.rs");
         assert_eq!(page.matches(".consent_to_settings_sign_in(").count(), 1);
         assert_eq!(page.matches(".offer_settings_sign_in(").count(), 0);
-        let thresholds = code(include_str!("workspace_thresholds.rs"));
+        let thresholds = include_str!("workspace_thresholds.rs");
         assert_eq!(
             thresholds.matches(".consent_to_settings_sign_in(").count(),
             0
