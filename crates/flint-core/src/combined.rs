@@ -500,7 +500,12 @@ impl CombinedList {
             for range in ranges {
                 let end = offset + range.len();
                 while taken < size {
-                    let index = taken * rows / size;
+                    // Include both ends of a member when the budget allows.
+                    let index = if size == 1 {
+                        0
+                    } else {
+                        (taken as u64 * (rows - 1) as u64 / (size - 1) as u64) as usize
+                    };
                     if index >= end {
                         break;
                     }

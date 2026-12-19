@@ -924,3 +924,27 @@ fn scope_sample_includes_small_final_member_even_with_a_large_first_member() {
     assert_eq!(sample.len(), 10);
     assert_eq!(sample.iter().filter(|at| at.member() == 1).count(), 1);
 }
+
+#[test]
+fn scope_sample_spans_disjoint_namespaces_and_includes_cluster_scoped_rows() {
+    let pods = snapshot(
+        "pods",
+        vec![name_col(), ns_col()],
+        ["a", "b", "b", "c", "d", "d"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, ns)| row(ns, &format!("p{i}"), &i.to_string(), &[]))
+            .collect(),
+    );
+    let mut nodes = snapshot("nodes", vec![name_col()], vec![row("", "node", "n", &[])]);
+    Arc::make_mut(&mut nodes).namespaced = false;
+    let list = list(vec![pods, nodes]);
+    let (sample, count) = list.sample_scope(&["d".into(), "b".into()], 3);
+    assert_eq!(count, 5);
+    let mut names: Vec<_> = sample
+        .into_iter()
+        .map(|at| list.row_info(at).unwrap().name)
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["node", "p1", "p5"]);
+}
