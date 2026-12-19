@@ -38,7 +38,7 @@ while [ $# -gt 0 ]; do
     --profile) profile=${2:-}; shift 2 ;;
     --pods) pods=${2:-}; shift 2 ;;
     --soak-minutes) soak_minutes=${2:-}; shift 2 ;;
-    -h | --help) sed -n '2,29p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,28p' "$0"; exit 0 ;;
     *) out=$1; shift ;;
   esac
 done
