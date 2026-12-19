@@ -818,9 +818,23 @@ async fn keep_watching_for_this_session_is_marked_and_never_saved(cx: &mut TestA
     };
 
     session("workspace::KeepWatchingForSession", &t, cx);
+    // The session's state is its choice; the sidebar badge says what is read: nothing yet, then
+    // watching once the first read arrives.
+    t.wait_for_label(cx, "keep-watching-session-state", "watching · this session")
+        .await;
+    assert_eq!(
+        t.find(cx, "cluster-watching-kind-alpha")
+            .expect("a badge")
+            .label(),
+        Some("starting · this session")
+    );
+    t.model.update(cx, |m, cx| {
+        m.publish_first_read_for_test("kind-alpha");
+        cx.notify();
+    });
     // The button names what its click does to the saved choice (off now: it saves it on); the
     // session's state shows apart.
-    t.wait_for_label(cx, "keep-watching-session-state", "watching · this session")
+    t.wait_for_label(cx, "cluster-watching-kind-alpha", "watching · this session")
         .await;
     assert_eq!(
         t.label(cx, "keep-watching").as_deref(),

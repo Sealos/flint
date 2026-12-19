@@ -29,7 +29,7 @@ use jiff::Timestamp;
 use super::super::clusters::{Coverage, PickedCluster};
 use super::super::dashboard::FeedId;
 use super::super::dashboard::cluster_card::{
-    CardActions, CardTarget, ClusterCard, ClusterRead, unreadable_state,
+    CardActions, CardState, CardTarget, ClusterCard, ClusterRead, unreadable_state,
 };
 use super::super::dashboard::cross_cluster::CrossClusterProblems;
 use super::super::dashboard::set::{AGE_OUT_INTERVAL, OpenSetMember, SetDashboardView};
@@ -275,7 +275,13 @@ impl Workspace {
                             .keep_watching_views()
                             .values()
                             .any(|view| view.retry_at.is_some());
-                    if counting {
+                    if ws.model.read(cx).first_read_due() {
+                        ws.refresh_home(cx);
+                        if ws.home.dashboard.is_none() && ws.set_dashboard().is_some() {
+                            ws.refresh_set_dashboard(cx);
+                        }
+                        cx.notify();
+                    } else if counting {
                         cx.notify();
                     }
                 });
@@ -864,18 +870,23 @@ impl Workspace {
                     self.home_sign_in(cluster, cx).as_ref(),
                 );
                 let server = summary.info.server.clone();
+                let telemetry = blocked
+                    .is_none()
+                    .then(|| model.core().cluster_status(cluster))
+                    .flatten()
+                    .filter(|status| status.generation == summary.generation)
+                    .and_then(|status| status.telemetry);
+                let blocked = blocked.map(|why| {
+                    CardState::blocked(why, matches!(coverage, Coverage::Paused { .. }))
+                });
+                let blocked = model.card_block(summary, &coverage, telemetry.as_ref(), blocked);
                 Some(HomeRead {
                     last_read: self.home.last_read.get(cluster.as_str()).copied(),
                     read: ClusterRead {
                         cluster: cluster.clone(),
                         shown: names.exact(cluster),
                         tag: model.cluster_tag(summary),
-                        telemetry: blocked
-                            .is_none()
-                            .then(|| model.core().cluster_status(cluster))
-                            .flatten()
-                            .filter(|status| status.generation == summary.generation)
-                            .and_then(|status| status.telemetry),
+                        telemetry,
                         blocked,
                         thresholds: model.settings.thresholds_for(cluster, server.as_deref()),
                         server: server.unwrap_or_default(),
@@ -1109,7 +1120,7 @@ impl Workspace {
                 // its state saying so.
                 let card = self
                     .home_card(&cluster, status, cx)
-                    .filter(|card| unreachable.is_none() || card.carried)
+                    .filter(|card| unreachable.is_none() || card.card.carried)
                     .filter(|card| blocked.is_none() || card.card.state.note() == blocked);
                 WatchedCard {
                     coverage,
@@ -1603,10 +1614,14 @@ impl Workspace {
                 .iter()
                 .map(|watched| HomeCardState {
                     cluster: watched.cluster.clone(),
-                    status: super::super::clusters::CoverageView::word(&watched.coverage),
+                    status: watched.read_phase().word().unwrap_or_else(|| {
+                        super::super::clusters::CoverageView::word(&watched.coverage)
+                    }),
                     sign_in_wait: watched.waiting_for.clone(),
                     note: watched.unreachable.clone(),
-                    dot: if !watched.coverage.watching() {
+                    dot: if let Some(word) = watched.read_phase().word() {
+                        word
+                    } else if !watched.coverage.watching() {
                         "warning"
                     } else {
                         "watching"

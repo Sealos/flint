@@ -184,11 +184,64 @@ pub enum CardState {
     Waiting,
     /// Its feed cannot read the cluster now.
     Unavailable(String),
-    /// Paused, moved, left out or needing sign-in: nothing of it may be read or opened.
+    /// An unreadable kubeconfig has paused the cluster.
+    Paused(String),
+    /// Moved, left out or needing sign-in: nothing of it may be read or opened.
     Blocked(String),
 }
 
+/// What the current feed has established, independent of the connection and metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) enum ReadPhase {
+    Starting,
+    TimedOut,
+    Unavailable,
+    Current,
+}
+
+impl ReadPhase {
+    pub(in crate::ui) fn of_card(card: Option<&ClusterCard>) -> Self {
+        Self::of(
+            card.map(|card| &card.state),
+            card.is_some_and(|card| card.carried),
+        )
+    }
+
+    pub(in crate::ui) fn of(state: Option<&CardState>, carried: bool) -> Self {
+        match state {
+            _ if carried => Self::Starting,
+            None | Some(CardState::Waiting) => Self::Starting,
+            Some(CardState::Live | CardState::Partial(_)) => Self::Current,
+            Some(_) => Self::Unavailable,
+        }
+    }
+
+    pub(in crate::ui) fn timeout_state(self) -> Option<CardState> {
+        (self == Self::TimedOut).then(|| CardState::Unavailable(super::START_FAILED.to_owned()))
+    }
+
+    pub(in crate::ui) fn warning(self) -> bool {
+        matches!(self, Self::TimedOut | Self::Unavailable)
+    }
+
+    pub(in crate::ui) fn word(self) -> Option<&'static str> {
+        match self {
+            Self::Starting => Some("starting"),
+            Self::Unavailable | Self::TimedOut => Some("unavailable"),
+            Self::Current => None,
+        }
+    }
+}
+
 impl CardState {
+    pub(in crate::ui) fn blocked(why: String, paused: bool) -> Self {
+        if paused {
+            Self::Paused(why)
+        } else {
+            Self::Blocked(why)
+        }
+    }
+
     /// Whether the card's counts are this member's current values.
     pub fn counts(&self) -> bool {
         matches!(self, Self::Live | Self::Partial(_))
@@ -199,7 +252,7 @@ impl CardState {
     /// it twice.
     fn missing(&self) -> Missing {
         match self {
-            Self::Blocked(why) => Missing::Because(reason_of(why, "")),
+            Self::Blocked(why) | Self::Paused(why) => Missing::Because(reason_of(why, "")),
             Self::Unavailable(why) => {
                 Missing::Because(reason_of(why, "This cluster cannot be checked"))
             }
@@ -211,7 +264,10 @@ impl CardState {
     pub fn note(&self) -> Option<String> {
         match self {
             Self::Live => None,
-            Self::Partial(why) | Self::Unavailable(why) | Self::Blocked(why) => Some(why.clone()),
+            Self::Partial(why)
+            | Self::Unavailable(why)
+            | Self::Blocked(why)
+            | Self::Paused(why) => Some(why.clone()),
             Self::Waiting => Some(super::CHECKING_CLUSTER.to_owned()),
         }
     }
@@ -236,7 +292,7 @@ pub struct ClusterRead {
     pub shown: String,
     pub tag: Option<ClusterTag>,
     /// Why it may not be read, if so. Its feed is then not consulted.
-    pub blocked: Option<String>,
+    pub blocked: Option<CardState>,
     pub telemetry: Option<ClusterTelemetry>,
     pub server: String,
     /// The definition of its context on `server` as read, 0 when unknown.
@@ -290,6 +346,8 @@ pub struct ClusterCard {
     pub badge: Option<SeverityCounts>,
     /// Its problems were judged in full: none of its kinds or alerts went unchecked or unverified.
     pub complete: bool,
+    /// Values from an earlier feed, while the current one starts.
+    pub carried: bool,
     pub server: String,
     /// The definition of its context on `server` as read, 0 when unknown.
     pub definition: u64,
@@ -305,8 +363,10 @@ impl ClusterCard {
     }
 
     pub(super) fn note_color(&self, theme: &Theme) -> Hsla {
-        if matches!(self.state, CardState::Live | CardState::Waiting)
-            && !matches!(self.metrics_notice, Some(MetricsNotice::Warning(_)))
+        if matches!(
+            self.state,
+            CardState::Live | CardState::Waiting | CardState::Paused(_)
+        ) && !matches!(self.metrics_notice, Some(MetricsNotice::Warning(_)))
             && !self.high_warning_rate()
         {
             theme.muted_foreground
@@ -382,7 +442,7 @@ impl ClusterCard {
 
     /// Whether every kind of its cluster was read and its problems judged in full.
     pub(in crate::ui) fn checked_in_full(&self) -> bool {
-        self.state == CardState::Live && self.complete
+        !self.carried && self.state == CardState::Live && self.complete
     }
 
     /// How many objects have a problem, as its badge counts them.
@@ -428,6 +488,7 @@ impl ClusterCard {
         self.problems = None;
         self.badge = None;
         self.complete = false;
+        self.carried = false;
     }
 }
 
@@ -445,7 +506,7 @@ pub(in crate::ui) fn unreadable_state(availability: &Availability) -> Option<Car
 
 fn state_of(read: &ClusterRead, status: &DashboardStatus) -> CardState {
     if let Some(why) = &read.blocked {
-        return CardState::Blocked(why.clone());
+        return why.clone();
     }
     // Every admitted member runs a feed in either watch mode (#715).
     if read.telemetry.is_none() {
@@ -548,6 +609,7 @@ pub(in crate::ui) fn card_with_lists(
             VersionCheck::Known(version) => Some(version.clone()),
             VersionCheck::Waiting | VersionCheck::Unknown => None,
         }),
+        carried: usable.is_some_and(|t| t.carried),
         complete: current.is_some_and(|telemetry| {
             telemetry.snapshot.unchecked.is_empty() && telemetry.snapshot.unverified.is_empty()
         }),

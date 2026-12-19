@@ -476,6 +476,32 @@ fn no_problems_found_only_when_every_cluster_was_fully_checked() {
     assert_eq!(state.not_covered, ["west"]);
 }
 
+#[test]
+fn only_starting_gaps_are_muted() {
+    use cluster_card::CardState;
+    let live = card("live", vec![], vec![]);
+    let mut new = card("new", vec![], vec![]);
+    new.take_down(CardState::Waiting);
+    let list = |other: &ClusterCard| {
+        CrossClusterProblems::build(
+            [
+                ("live", Some(&live)),
+                ("new", Some(&new)),
+                ("other", Some(other)),
+            ],
+            at(180),
+        )
+    };
+    let mut other = card("other", vec![], vec![]);
+    other.problems = None;
+    other.carried = true;
+    assert!(list(&other).only_starting);
+    other.take_down(CardState::Unavailable("timed out".into()));
+    assert!(!list(&other).only_starting);
+    other.take_down(CardState::Blocked("sign in".into()));
+    assert!(!list(&other).only_starting);
+}
+
 // covers UP-128
 #[test]
 fn coverage_uses_card_names_and_the_watched_name_until_a_card_arrives() {
