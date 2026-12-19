@@ -472,7 +472,7 @@ fn install(inputs: MenuInputs, given: Option<Given>, cx: &mut App) {
 }
 
 /// Builds the menu bar again if an item's enabled state changed since it was set, its inputs
-/// being the same. Nothing is cloned or built while no state changed.
+/// being the same. While no state changed, only the states are asked: nothing is set or kept.
 pub(super) fn refresh(cx: &mut App) {
     if !cx.has_global::<Shown>() {
         return;

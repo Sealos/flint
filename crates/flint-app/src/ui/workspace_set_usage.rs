@@ -639,9 +639,15 @@ mod tests {
         let merges = costs(cx, &t).0;
         assert_eq!(merges, before + 3, "the recovery cost one merge");
         assert_eq!(state(cx), (false, 2));
-        let owed = t
-            .workspace
-            .read_with(cx, |ws, _| ws.sets.running.as_ref().unwrap().combined_dirty);
+        let owed = t.workspace.read_with(cx, |ws, cx| {
+            ws.sets
+                .running
+                .as_ref()
+                .unwrap()
+                .list
+                .read(cx)
+                .is_source_owed()
+        });
         assert!(!owed, "a merge that succeeded still owed one");
     }
 
@@ -773,5 +779,123 @@ mod tests {
             ws.detail_view().map(|d| d.read(cx).object().name.clone())
         });
         assert_eq!(shown.as_deref(), Some("zed"));
+    }
+
+    /// One step of the random test: what is done to a set whose list may be covered.
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Cover,
+        Uncover,
+        FeedAlpha(u8),
+        FeedBeta(u8),
+        Park,
+        DropBeta,
+    }
+
+    fn draw_now(cx: &mut TestAppContext, t: &TestWorkspace) {
+        t.workspace.update(cx, |_, cx| cx.notify());
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    fn rows_of(variant: u8) -> Vec<(&'static str, &'static str, i64)> {
+        let extra = ["a", "b", "c"][usize::from(variant % 3)];
+        vec![("default", "web", 1), ("default", extra, 1)]
+    }
+
+    // Whatever order covering, showing, member changes and merges come in, a list shown again
+    // with all the work done is current and shows what a fresh merge of the members shows.
+    #[gpui_kit::test]
+    async fn a_shown_list_ends_current_after_any_order_of_events(cx: &mut TestAppContext) {
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for round in 0..40 {
+            let dir = tempfile::tempdir().unwrap();
+            let t = open_quiet_workspace(cx, dir.path()).await;
+            for cluster in ["kind-alpha", "kind-beta"] {
+                connect(cx, &t, cluster);
+            }
+            open_both(cx, &t).await;
+            let (mut alpha, mut beta, mut beta_left) = (rows_of(0), rows_of(0), false);
+            let mut log = Vec::new();
+            for _ in 0..8 {
+                let step = match next() % 7 {
+                    0 | 1 => Step::Cover,
+                    2 => Step::Uncover,
+                    3 => Step::FeedAlpha((next() % 3) as u8),
+                    4 => Step::FeedBeta((next() % 3) as u8),
+                    5 => Step::Park,
+                    _ => Step::DropBeta,
+                };
+                log.push(step);
+                let workspace = t.workspace.clone();
+                match step {
+                    Step::Cover => {
+                        workspace.update(cx, |ws, _| ws.settings_page.open = true);
+                        draw_now(cx, &t);
+                    }
+                    Step::Uncover => {
+                        workspace.update(cx, |ws, _| ws.settings_page.open = false);
+                        draw_now(cx, &t);
+                    }
+                    Step::FeedAlpha(v) => {
+                        alpha = rows_of(v);
+                        let snapshot = pods_of("kind-alpha", &alpha);
+                        cx.update_window(t.window, |_, window, cx| {
+                            workspace.update(cx, |ws, cx| ws.feed_member(snapshot, window, cx))
+                        })
+                        .unwrap();
+                    }
+                    Step::FeedBeta(v) if !beta_left => {
+                        beta = rows_of(v);
+                        let snapshot = pods_of("kind-beta", &beta);
+                        cx.update_window(t.window, |_, window, cx| {
+                            workspace.update(cx, |ws, cx| ws.feed_member(snapshot, window, cx))
+                        })
+                        .unwrap();
+                    }
+                    Step::FeedBeta(_) => {}
+                    Step::Park => cx.run_until_parked(),
+                    Step::DropBeta if !beta_left => {
+                        beta_left = true;
+                        workspace.update(cx, |ws, cx| ws.discard_member_for_test("kind-beta", cx));
+                    }
+                    Step::DropBeta => {}
+                }
+            }
+            // Shown again, all the work done.
+            t.workspace
+                .update(cx, |ws, _| ws.settings_page.open = false);
+            redraw(cx, &t);
+            redraw(cx, &t);
+            let out_of_date = t.workspace.read_with(cx, |ws, cx| {
+                ws.sets
+                    .running
+                    .as_ref()
+                    .unwrap()
+                    .list
+                    .read(cx)
+                    .is_out_of_date()
+            });
+            assert!(!out_of_date, "round {round}: still loading after {log:?}");
+            let mut expected: Vec<String> = alpha
+                .iter()
+                .map(|r| format!("kind-alpha/{}", r.1))
+                .collect();
+            if !beta_left {
+                expected.extend(beta.iter().map(|r| format!("kind-beta/{}", r.1)));
+            }
+            expected.sort();
+            let shown: Vec<String> = listed(cx, &t)
+                .into_iter()
+                .map(|(cluster, name, _)| format!("{cluster}/{name}"))
+                .collect();
+            assert_eq!(shown, expected, "round {round}: {log:?}");
+        }
     }
 }

@@ -185,8 +185,6 @@ pub(super) struct RunningSet {
     usage: usage::SetUsage,
     building: bool,
     rebuild: bool,
-    /// A change came while the list was covered: its rows are merged again once it is shown.
-    combined_dirty: bool,
     /// The last merge failed and was tried again once.
     merge_failed: bool,
     /// How many merges of the members were started, for tests of what a covered list costs.
@@ -1553,7 +1551,6 @@ impl Workspace {
             usage: Default::default(),
             building: false,
             rebuild: false,
-            combined_dirty: false,
             merge_failed: false,
             #[cfg(test)]
             merges: 0,
@@ -1685,7 +1682,8 @@ impl Workspace {
         if run.list.read(cx).is_shown() == shown {
             return;
         }
-        let merge = shown && std::mem::take(&mut run.combined_dirty);
+        // The list alone knows whether a merge is owed: it is cleared only by one that counted.
+        let merge = shown && run.list.read(cx).is_source_owed();
         run.list
             .update(cx, |list, cx| list.set_shown(shown, merge, cx));
         if merge {
@@ -1701,7 +1699,6 @@ impl Workspace {
         // Another view covers the list: nothing is merged for it until it is shown again, when
         // [`Self::follow_set_list`] asks once for the newest rows.
         if !run.list.read(cx).is_shown() {
-            run.combined_dirty = true;
             run.list.update(cx, |list, _| list.mark_stale());
             return;
         }
@@ -1746,18 +1743,21 @@ impl Workspace {
                         let counted = run
                             .list
                             .update(cx, |list, cx| list.set_source_collected(source, span, cx));
-                        // A merge collected since the list was last shown has the changes
-                        // that came while it was covered: nothing is owed.
                         if counted {
-                            run.combined_dirty = false;
                             run.merge_failed = false;
+                        } else if run.list.read(cx).is_shown() && run.list.read(cx).is_source_owed()
+                        {
+                            // Collected before the list was last shown or covered: a merge that
+                            // counts is still owed, and nothing else would start it.
+                            ws.rebuild_combined(cx);
+                            return;
                         }
                     }
                     Ok(_) => {}
                     // The list keeps saying it is loading, not showing rows from before. One
                     // more try now; after that a change or showing it again tries.
                     Err(_) => {
-                        run.combined_dirty = true;
+                        run.list.update(cx, |list, _| list.owe_source());
                         let retry = !std::mem::replace(&mut run.merge_failed, true);
                         if retry {
                             ws.rebuild_combined(cx);

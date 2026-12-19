@@ -763,6 +763,17 @@ impl CombinedResourceList {
         }
     }
 
+    /// Whether a merge of the members is owed: the only record of it, cleared by a merge that
+    /// counted ([`Self::set_source_collected`]).
+    pub(in crate::ui) fn is_source_owed(&self) -> bool {
+        self.source_owed
+    }
+
+    /// Notes that a merge is owed without saying the rows changed, as when one failed.
+    pub(in crate::ui) fn owe_source(&mut self) {
+        self.source_owed = true;
+    }
+
     /// Records a change `shown` and `view` do not include, for a list that was covered.
     fn note_change(&mut self) {
         self.stale = true;
