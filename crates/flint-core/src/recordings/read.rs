@@ -210,12 +210,12 @@ pub enum Query {
         to_ms: i64,
         include_lines: bool,
     },
-    /// Newest lines strictly after the last (time, row id), returned oldest first.
+    /// Newest lines inserted after the last row id, returned in timestamp order.
     Tail {
         id: RecordingId,
         from_ms: i64,
         to_ms: i64,
-        after: Option<(i64, i64)>,
+        after: Option<i64>,
     },
     /// The newest `limit` lines from `from_ms` up to but not including `before_ms`, returned
     /// oldest first: the lines leading up to a moment.
@@ -246,7 +246,7 @@ pub enum Answer {
     Lines(Vec<StoredLine>),
     Tail {
         lines: Vec<StoredLine>,
-        last: Option<(i64, i64)>,
+        last: Option<i64>,
     },
     Usage(Vec<UsageSlot>),
     Bounds(Option<(i64, i64)>),
@@ -343,35 +343,37 @@ fn tail(
     id: RecordingId,
     from_ms: i64,
     to_ms: i64,
-    after: Option<(i64, i64)>,
+    after: Option<i64>,
 ) -> Result<Answer, RecordingError> {
     known(conn, id)?;
-    // The time index orders ties by rowid. Bound the read from the newest end
-    // even when more than a page arrived while the screen was idle.
-    let (at, row_id) = after.unwrap_or((i64::MIN, i64::MIN));
-    let mut statement = conn.prepare_cached(
+    // Open on the time index. For deltas seek by INTEGER PRIMARY KEY, avoiding
+    // a scan of the entire time window when no new lines have arrived.
+    let mut statement = conn.prepare_cached(if after.is_some() {
+        "SELECT at_ms, pod, container, text, truncated, id FROM log_lines NOT INDEXED
+         WHERE recording_id = ?1 AND at_ms >= ?2 AND at_ms < ?3 AND id > ?4
+         ORDER BY id DESC LIMIT ?5"
+    } else {
         "SELECT at_ms, pod, container, text, truncated, id FROM log_lines
-         WHERE recording_id = ?1 AND at_ms >= ?2 AND at_ms < ?3 AND (at_ms,id) > (?4,?5)
-         ORDER BY at_ms DESC, id DESC LIMIT ?6",
-    )?;
+         WHERE recording_id = ?1 AND at_ms >= ?2 AND at_ms < ?3 AND id > ?4
+         ORDER BY at_ms DESC, id DESC LIMIT ?5"
+    })?;
     let mut rows = statement.query(params![
         id.0,
-        from_ms.max(at),
+        from_ms,
         to_ms,
-        at,
-        row_id,
+        after.unwrap_or(i64::MIN),
         MAX_READ_ROWS as i64
     ])?;
     let mut lines = Vec::new();
     let mut last = None;
     while let Some(row) = rows.next()? {
-        let line = stored_line(row)?;
-        if last.is_none() {
-            last = Some((line.at_ms, row.get(5)?));
-        }
-        lines.push(line);
+        last = last.max(Some(row.get::<_, i64>(5)?));
+        lines.push(stored_line(row)?);
     }
     lines.reverse();
+    if after.is_some() {
+        lines.sort_by_key(|line| line.at_ms);
+    }
     Ok(Answer::Tail { lines, last })
 }
 
@@ -863,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn tail_resumes_after_the_exact_row_even_for_identical_lines() {
+    fn tail_resumes_by_insertion_order_even_for_identical_and_late_lines() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path(), Retention::default()).unwrap();
         let id = running(&mut store);
@@ -889,13 +891,19 @@ mod tests {
             .append(
                 id,
                 &identity,
-                batch(&[(10, "same"), (11, "new"), (20, "outside")], &[]),
+                batch(
+                    &[(10, "same"), (11, "new"), (8, "late"), (20, "outside")],
+                    &[],
+                ),
             )
             .unwrap();
         let Answer::Tail { lines, last } = store.query(query(last)).unwrap() else {
             panic!("not tail")
         };
-        assert_eq!(lines.iter().map(|l| l.at_ms).collect::<Vec<_>>(), [10, 11]);
+        assert_eq!(
+            lines.iter().map(|l| l.at_ms).collect::<Vec<_>>(),
+            [8, 10, 11]
+        );
         assert_eq!(
             store.query(query(last)).unwrap(),
             Answer::Tail {

@@ -10,7 +10,9 @@ use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use serde_json::json;
 
-use super::recordings::{LineUpdate, Load, RecordingsView, Stretch, state_color};
+use super::recordings::{
+    LineRead, LineUpdate, Load, RecordingsView, Stretch, line_read, state_color,
+};
 use super::recordings_model::{LinesRead, TimeAxis, Timeline};
 use super::registry::Scope;
 use super::registry::tests::assert_binds_scope;
@@ -734,6 +736,36 @@ async fn replay_moves_the_logs_to_the_incident(cx: &mut TestAppContext) {
     assert_eq!(view.read_with(cx, |v, _| v.moment_line()), Some(8));
 }
 
+#[test]
+fn live_refresh_reads_around_the_selected_moment_even_as_the_window_slides() {
+    let old = TimeAxis {
+        from_ms: 0,
+        to_ms: 100,
+    };
+    let span = TimeAxis {
+        from_ms: 0,
+        to_ms: 120,
+    };
+    let sliding = TimeAxis {
+        from_ms: 20,
+        to_ms: 120,
+    };
+    for shown in [span, sliding] {
+        assert_eq!(
+            line_read(true, Some(old), shown, span, Some(50)),
+            LineRead::Around(50)
+        );
+    }
+    assert_eq!(
+        line_read(true, Some(old), old, old, Some(50)),
+        LineRead::Around(50)
+    );
+    assert_eq!(
+        line_read(true, Some(old), old, span, Some(50)),
+        LineRead::Keep
+    );
+}
+
 #[gpui_kit::test]
 async fn live_deltas_keep_only_the_newest_page_and_follow_same_time_lines(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -748,19 +780,10 @@ async fn live_deltas_keep_only_the_newest_page_and_follow_same_time_lines(cx: &m
         view.update(cx, |v, cx| v.set_stretch(RecordingId(3), Ok(read), cx));
         cx.run_until_parked();
     };
-    refresh(
-        cx,
-        None,
-        Some((500, n)),
-        vec![line(500, "first"); MAX_READ_ROWS],
-    );
-    refresh(
-        cx,
-        Some((500, n)),
-        Some((500, n + 1)),
-        vec![line(500, "next")],
-    );
-    refresh(cx, Some((500, n + 1)), None, Vec::new());
+    refresh(cx, None, Some(n), vec![line(500, "first"); MAX_READ_ROWS]);
+    refresh(cx, Some(n), Some(n + 1), vec![line(500, "next")]);
+    refresh(cx, Some(n + 1), Some(n + 2), vec![line(400, "late")]);
+    refresh(cx, Some(n + 2), None, Vec::new());
     view.read_with(cx, |v, _| {
         let lines = v.lines().unwrap();
         assert_eq!(lines.len(), MAX_READ_ROWS);

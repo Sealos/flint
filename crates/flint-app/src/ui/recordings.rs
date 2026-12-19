@@ -105,8 +105,8 @@ pub enum LineUpdate {
     Replace(LinesRead),
     Keep,
     Tail {
-        after: Option<(i64, i64)>,
-        last: Option<(i64, i64)>,
+        after: Option<i64>,
+        last: Option<i64>,
         lines: Vec<StoredLine>,
     },
 }
@@ -121,7 +121,7 @@ struct Opened {
     timeline: Load<Timeline>,
     /// The log lines read, and the time they were read over.
     lines: Load<LinesRead>,
-    tail: Option<(i64, i64)>,
+    tail: Option<i64>,
     marks: Option<Entity<EventMarks>>,
     /// The event the keys are on, kept by what it is as the events are read again.
     event_cursor: Option<usize>,
@@ -1380,19 +1380,7 @@ impl RecordingsView {
 impl Opened {
     fn apply_lines(&mut self, shown: TimeAxis, update: LineUpdate) {
         match update {
-            LineUpdate::Keep => {
-                // A zoomed live window slides even while the logs stay on a moment.
-                if let Load::Ready(read) = &mut self.lines
-                    && shown.from_ms > read.from_ms
-                {
-                    let expired = read
-                        .lines
-                        .partition_point(|line| line.at_ms < shown.from_ms);
-                    read.lines.drain(..expired);
-                    read.from_ms = shown.from_ms;
-                    read.cut_before = false;
-                }
-            }
+            LineUpdate::Keep => {}
             LineUpdate::Replace(read) => {
                 self.tail = None;
                 self.lines = Load::Ready(read);
@@ -1408,17 +1396,23 @@ impl Opened {
                         return;
                     }
                     if let Load::Ready(read) = &mut self.lines {
-                        let keep = MAX_READ_ROWS.saturating_sub(lines.len());
-                        let drop_count = read.lines.len().saturating_sub(keep).max(
-                            read.lines
-                                .partition_point(|line| line.at_ms < shown.from_ms),
-                        );
-                        read.lines.drain(..drop_count);
+                        let out_of_order = read
+                            .lines
+                            .last()
+                            .zip(lines.first())
+                            .is_some_and(|(old, new)| old.at_ms > new.at_ms);
                         read.lines.append(&mut lines);
                         lines = std::mem::take(&mut read.lines);
+                        // Late arrivals can precede lines already displayed. Preserve
+                        // insertion order for ties and trim only after merging.
+                        if out_of_order {
+                            lines.sort_by_key(|line| line.at_ms);
+                        }
+                        let expired = lines.partition_point(|line| line.at_ms < shown.from_ms);
+                        lines.drain(..expired.max(lines.len().saturating_sub(MAX_READ_ROWS)));
                     }
                 }
-                self.tail = last.or(after).filter(|(at, _)| shown.contains(*at));
+                self.tail = last.or(after);
                 self.lines = Load::Ready(LinesRead::newest(shown.from_ms, shown.to_ms + 1, lines));
             }
         }
@@ -1470,7 +1464,34 @@ struct StretchAsk {
     moment: Option<i64>,
     /// Previous axis for a refresh, absent on navigation or without a page.
     previous: Option<TimeAxis>,
-    tail: Option<(i64, i64)>,
+    tail: Option<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LineRead {
+    Keep,
+    Around(i64),
+    Tail,
+    First,
+}
+
+pub(super) fn line_read(
+    live: bool,
+    previous: Option<TimeAxis>,
+    shown: TimeAxis,
+    span: TimeAxis,
+    moment: Option<i64>,
+) -> LineRead {
+    let live_end = live && shown.to_ms == span.to_ms;
+    if live && !live_end && previous == Some(shown) {
+        LineRead::Keep
+    } else if let Some(at) = moment {
+        LineRead::Around(at)
+    } else if live_end {
+        LineRead::Tail
+    } else {
+        LineRead::First
+    }
 }
 
 /// Reads a recording's whole run, then the stretch shown: its events and gaps, its usage per
@@ -1507,18 +1528,13 @@ async fn read_stretch(core: &CoreHandle, ask: StretchAsk) -> Result<Stretch, Str
             }
         })
         .filter(|at| shown.contains(*at));
-    let live_end = ask.live && shown.to_ms == span.to_ms;
-    // A selected moment stays on its page. Only the live tail needs more lines.
-    let keep = ask.live
-        && ask.previous.is_some_and(|old| {
-            (old == shown && !live_end) || (moment.is_some() && old.to_ms <= shown.to_ms)
-        });
+    let read = line_read(ask.live, ask.previous, shown, span, moment);
     let mut contents = contents_of(
         core.query_recordings(Query::Timeline {
             id,
             from_ms: shown.from_ms,
             to_ms,
-            include_lines: !keep && moment.is_none() && !live_end,
+            include_lines: read == LineRead::First,
         })
         .await?,
     )?;
@@ -1534,32 +1550,31 @@ async fn read_stretch(core: &CoreHandle, ask: StretchAsk) -> Result<Stretch, Str
         Answer::Usage(usage) => usage,
         _ => return Err(OTHER_ANSWER.to_owned()),
     };
-    let lines = if keep {
-        LineUpdate::Keep
-    } else if let Some(at_ms) = moment {
-        LineUpdate::Replace(read_around(core, id, at_ms, shown).await?)
-    } else if live_end {
-        let after = ask
-            .tail
-            .filter(|_| ask.previous.is_some_and(|old| shown.to_ms >= old.to_ms));
-        match core
-            .query_recordings(Query::Tail {
-                id,
-                from_ms: shown.from_ms,
-                to_ms,
-                after,
-            })
-            .await?
-        {
-            Answer::Tail { lines, last } => LineUpdate::Tail { after, last, lines },
-            _ => return Err(OTHER_ANSWER.to_owned()),
+    let lines = match read {
+        LineRead::Keep => LineUpdate::Keep,
+        LineRead::Around(at_ms) => LineUpdate::Replace(read_around(core, id, at_ms, shown).await?),
+        LineRead::Tail => {
+            let after = ask
+                .tail
+                .filter(|_| ask.previous.is_some_and(|old| shown.to_ms >= old.to_ms));
+            match core
+                .query_recordings(Query::Tail {
+                    id,
+                    from_ms: shown.from_ms,
+                    to_ms,
+                    after,
+                })
+                .await?
+            {
+                Answer::Tail { lines, last } => LineUpdate::Tail { after, last, lines },
+                _ => return Err(OTHER_ANSWER.to_owned()),
+            }
         }
-    } else {
-        LineUpdate::Replace(LinesRead::first(
+        LineRead::First => LineUpdate::Replace(LinesRead::first(
             shown.from_ms,
             to_ms,
             std::mem::take(&mut contents.lines),
-        ))
+        )),
     };
     Ok(Stretch {
         span,
