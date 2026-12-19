@@ -7,6 +7,7 @@ use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ClusterSummary, ConnectionState};
 use flint_core::incident_history::{self, IncidentDelivery, IncidentStore};
 use flint_core::problems::{Problem, ProblemSubject};
+use flint_core::settings::SETTINGS_FILE;
 use flint_core::suppressions::{Scope, Suppression};
 use flint_core::telemetry::{Availability, TelemetrySnapshot};
 use flint_core::thresholds::{ThresholdMetric, ThresholdOverrides, Thresholds};
@@ -17,10 +18,12 @@ use super::super::tests::{
     AlertTracker, PROD, TrackerInput, at, bad_node, complete, connected, feed, feed_of, input,
     kept, large_snapshot, raised, short_outage, snapshot, tracker,
 };
-use super::super::{AlertCenter, AlertJudge, Delivery, PASS_EVERY, PASS_GAP, Reading};
+use super::super::{
+    AlertCenter, AlertJudge, Delivery, MAX_DISCARDED, PASS_EVERY, PASS_GAP, Reading, kept_watching,
+};
 use super::{AlertConfig, Found, Held, Judged, PassInput, Running};
 use crate::notifications::{FreedesktopSender, Notification};
-use crate::ui::support_tests::open_workspace;
+use crate::ui::support_tests::{WAIT, kubeconfig_yaml, open_workspace, open_workspace_with};
 
 /// A tracker that raised `n1`, with a pass over `n1` and the new `n2` on its way.
 struct Late {
@@ -59,12 +62,9 @@ impl Late {
         Self::with(|_| {})
     }
 
-    /// The answer arrives with the cluster as `change` makes it. Returns what is sent, what a later
-    /// pass over the same two nodes sends with nothing changed, and the tracker.
-    fn arrive(
-        self,
-        change: impl FnOnce(&mut TrackerInput<'_>),
-    ) -> (Vec<Notification>, Vec<Notification>, AlertTracker) {
+    /// The answer arrives with nothing changed. Returns what is sent, what a later pass over the
+    /// same two nodes sends, and the tracker.
+    fn arrive_as_is(self) -> (Vec<Notification>, Vec<Notification>, AlertTracker) {
         let Self {
             mut tracker,
             prod,
@@ -73,10 +73,35 @@ impl Late {
             judged,
             ..
         } = self;
+        let usual = [input(&prod, feed_of(&both, &discovery))];
+        let sent = tracker.finish(judged, &usual).expect("it holds");
+        let later = tracker.observe(&usual, at(640));
+        (sent, later, tracker)
+    }
+
+    /// The answer arrives with the cluster as `change` makes it, so it is dropped. Returns what the
+    /// pass that follows at once sends, what one sends once the cluster is as usual again, and the
+    /// tracker.
+    fn arrive_after(
+        self,
+        change: impl FnOnce(&mut TrackerInput<'_>),
+    ) -> (Vec<Notification>, Vec<Notification>, AlertTracker) {
+        let Self {
+            mut tracker,
+            prod,
+            discovery,
+            both,
+            first,
+            judged,
+        } = self;
         let usual = || input(&prod, feed_of(&both, &discovery));
         let mut now = usual();
         change(&mut now);
-        let sent = tracker.finish(judged, &[now]);
+        let now = [now];
+        assert!(tracker.finish(judged, &now).is_none(), "it is dropped");
+        assert_eq!(tracker.recent().count(), 1, "nothing is entered");
+        assert!(!tracker.find(&first.tag).unwrap().acknowledged);
+        let sent = tracker.observe(&now, at(621));
         let later = tracker.observe(&[usual()], at(640));
         (sent, later, tracker)
     }
@@ -90,9 +115,22 @@ fn raises(tracker: &AlertTracker) -> usize {
         .count()
 }
 
+/// How many new problems the inbox tells of, on their own and in summaries.
+fn told(tracker: &AlertTracker) -> u32 {
+    tracker
+        .recent()
+        .map(|r| match &r.event {
+            AlertEvent::Raised(_) => 1,
+            AlertEvent::Summary(summary) => summary.new,
+            AlertEvent::FleetSummary(fleet) => fleet.new,
+            _ => 0,
+        })
+        .sum()
+}
+
 #[test]
 fn a_late_answer_is_told_once_and_timed_by_the_start_of_its_pass() {
-    let (sent, later, tracker) = Late::new().arrive(|_| {});
+    let (sent, later, tracker) = Late::new().arrive_as_is();
     assert_eq!(sent.len(), 1);
     assert!(later.is_empty(), "{later:?}");
     assert_eq!(raises(&tracker), 2);
@@ -104,7 +142,7 @@ fn acknowledging_and_snoozing_while_a_pass_runs_stand() {
     let mut late = Late::new();
     assert!(late.tracker.acknowledge(&late.first.tag));
     let tag = late.first.tag.clone();
-    let (sent, _, tracker) = late.arrive(|_| {});
+    let (sent, _, tracker) = late.arrive_as_is();
     assert!(tracker.find(&tag).unwrap().acknowledged);
     assert!(!tracker.find(&sent[0].tag).unwrap().acknowledged);
 
@@ -112,7 +150,7 @@ fn acknowledging_and_snoozing_while_a_pass_runs_stand() {
     let tag = late.first.tag.clone();
     assert!(late.tracker.snooze(&tag, at(621), 4));
     let until = late.tracker.find(&tag).unwrap().snoozed_until;
-    let (_, _, tracker) = late.arrive(|_| {});
+    let (_, _, tracker) = late.arrive_as_is();
     assert_eq!(tracker.find(&tag).unwrap().snoozed_until, until);
     assert_eq!(tracker.unacknowledged_count(), 1, "only the new one");
 }
@@ -127,7 +165,7 @@ fn acknowledging_all_that_was_drawn_stands_around_a_late_answer() {
         if clicked_first {
             late.tracker.acknowledge_all(&drawn);
         }
-        let (sent, later, mut tracker) = late.arrive(|_| {});
+        let (sent, later, mut tracker) = late.arrive_as_is();
         assert!(later.is_empty(), "{later:?}");
         if !clicked_first {
             tracker.acknowledge_all(&drawn);
@@ -147,7 +185,7 @@ fn acknowledging_all_that_was_drawn_stands_around_a_late_answer() {
     let both = snapshot(PROD, nodes, at(620));
     let pass = [input(&prod, feed_of(&both, &discovery))];
     let judged = tracker.start(&pass, at(620));
-    let sent = tracker.finish(judged, &pass);
+    let sent = tracker.finish(judged, &pass).unwrap();
     tracker.acknowledge_all(&drawn);
     assert!(tracker.find(&first.tag).unwrap().acknowledged);
     assert!(!tracker.find(&sent[0].tag).unwrap().acknowledged);
@@ -155,7 +193,7 @@ fn acknowledging_all_that_was_drawn_stands_around_a_late_answer() {
 
 #[test]
 fn a_cluster_muted_while_a_pass_runs_is_recorded_once_and_not_sent() {
-    let (sent, later, mut tracker) = Late::new().arrive(|now| {
+    let (sent, later, mut tracker) = Late::new().arrive_after(|now| {
         now.deliver = false;
         now.turned_off = 1;
     });
@@ -164,17 +202,12 @@ fn a_cluster_muted_while_a_pass_runs_is_recorded_once_and_not_sent() {
     let newest = tracker.recent().next().unwrap();
     assert_eq!(newest.delivery, Delivery::Off);
     assert_eq!(tracker.take_outbox().len(), 1, "only n1 for the webhooks");
-
-    // Off and on again meanwhile: what was on its way stays unsent.
-    let (sent, later, tracker) = Late::new().arrive(|now| now.turned_off = 1);
-    assert!(sent.is_empty() && later.is_empty(), "{sent:?} {later:?}");
-    assert_eq!(raises(&tracker), 2);
 }
 
 #[test]
 fn a_cluster_unmuted_while_a_pass_runs_is_told_of_its_new_problem_once() {
     let late = Late::with(|input| input.deliver = false);
-    let (sent, later, tracker) = late.arrive(|_| {});
+    let (sent, later, tracker) = late.arrive_after(|_| {});
     assert_eq!(sent.len(), 1);
     assert!(later.is_empty(), "{later:?}");
     assert_eq!(raises(&tracker), 2);
@@ -183,25 +216,10 @@ fn a_cluster_unmuted_while_a_pass_runs_is_told_of_its_new_problem_once() {
 #[test]
 fn an_answer_for_a_cluster_no_longer_watched_waits_for_the_next_pass() {
     // Paused and disconnected clusters both read as not watched.
-    let (sent, later, tracker) = Late::new().arrive(|now| now.reading = Reading::NotWatched);
+    let (sent, later, tracker) = Late::new().arrive_after(|now| now.reading = Reading::NotWatched);
     assert!(sent.is_empty(), "{sent:?}");
     assert_eq!(later.len(), 1, "back at once: still there, so told now");
     assert_eq!(raises(&tracker), 2);
-
-    let late = Late::new();
-    let Late {
-        mut tracker,
-        prod,
-        judged,
-        ..
-    } = late;
-    let paused = [input(&prod, Reading::NotWatched)];
-    assert!(tracker.finish(judged, &paused).is_empty());
-    assert!(!tracker.checked.contains(PROD));
-    assert_eq!(tracker.recent().count(), 1, "nothing is recorded");
-    assert!(tracker.observe(&paused, at(640)).is_empty());
-    assert!(tracker.observe(&paused, at(700)).is_empty());
-    assert_eq!(tracker.recent().count(), 1);
 }
 
 #[test]
@@ -212,9 +230,9 @@ fn an_answer_for_a_removed_or_replaced_cluster_does_nothing() {
         judged,
         ..
     } = late;
-    assert!(tracker.finish(judged, &[]).is_empty());
-    assert!(tracker.checked.is_empty());
+    assert!(tracker.finish(judged, &[]).is_none());
     tracker.observe(&[], at(640));
+    assert!(tracker.checked.is_empty());
     assert_eq!(tracker.recent().count(), 0);
     assert!(tracker.judge.origins.is_empty());
 
@@ -229,11 +247,10 @@ fn an_answer_for_a_removed_or_replaced_cluster_does_nothing() {
     } = late;
     prod.generation += 1;
     let other = [input(&prod, feed_of(&both, &discovery))];
-    assert!(tracker.finish(judged, &other).is_empty());
-    assert!(!tracker.checked.contains(PROD), "its check was another's");
-    assert_eq!(tracker.recent().count(), 1);
+    assert!(tracker.finish(judged, &other).is_none());
     // What it shows first is its baseline, as for any other cluster.
     assert!(tracker.observe(&other, at(640)).is_empty());
+    assert_eq!(tracker.recent().count(), 1);
 }
 
 fn key(problem: &Problem) -> AlertKey {
@@ -271,8 +288,10 @@ fn a_problem_suppressed_while_a_pass_runs_is_not_told_until_the_rule_goes() {
         rules: vec![rule(&n2)],
         ..input(&prod, reading)
     };
+    // The feed still shows it when the pass that follows reads it.
     let now = [with_rule(feed_of(&both, &discovery))];
-    assert!(tracker.finish(judged, &now).is_empty());
+    assert!(tracker.finish(judged, &now).is_none());
+    assert!(tracker.observe(&now, at(621)).is_empty());
     assert_eq!(raises(&tracker), 1);
 
     // The feed follows the rule, then the rule goes.
@@ -307,6 +326,255 @@ fn a_rule_gone_while_a_pass_runs_closes_no_alert() {
 }
 
 #[test]
+fn a_rule_that_expires_while_a_pass_runs_leaves_one_incident_open() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let n1 = bad_node(PROD, "n1");
+    let mut hidden = snapshot(PROD, vec![], at(620));
+    hidden.suppressed.push(key(&n1));
+    let shown = snapshot(PROD, vec![n1.clone()], at(621));
+    let start = || {
+        let mut tracker = tracker();
+        raised(&mut tracker, &prod, "n1");
+        let with_rule = TrackerInput {
+            rules: vec![rule(&n1)],
+            ..input(&prod, feed_of(&hidden, &discovery))
+        };
+        let judged = tracker.start(&[with_rule], at(620));
+        (tracker, judged)
+    };
+    let usual = [input(&prod, feed_of(&shown, &discovery))];
+    // The feed shows the problem again: it is the incident already open.
+    let (mut tracker, judged) = start();
+    assert!(tracker.finish(judged, &usual).is_none());
+    assert!(tracker.observe(&usual, at(621)).is_empty());
+    assert_eq!((raises(&tracker), tracker.unacknowledged_count()), (1, 1));
+
+    // The feed still hides it for a pass: the old one is closed as the new one is raised.
+    let lagging = [input(&prod, feed_of(&hidden, &discovery))];
+    let (mut tracker, judged) = start();
+    assert!(tracker.finish(judged, &lagging).is_none());
+    assert!(tracker.observe(&lagging, at(621)).is_empty());
+    assert_eq!(tracker.observe(&usual, at(622)).len(), 1);
+    assert_eq!((raises(&tracker), tracker.unacknowledged_count()), (2, 1));
+}
+
+#[test]
+fn a_rule_for_another_object_does_not_restart_a_cooldown_that_ends() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let mut tracker = tracker();
+    raised(&mut tracker, &prod, "a");
+    let calm = snapshot(PROD, Vec::new(), at(620));
+    assert!(
+        tracker
+            .observe(&[input(&prod, feed_of(&calm, &discovery))], at(620))
+            .is_empty()
+    );
+    let judged = tracker.start(&[input(&prod, feed_of(&calm, &discovery))], at(1220));
+    let b = bad_node(PROD, "b");
+    let with_rule = |snapshot| TrackerInput {
+        rules: vec![rule(&b)],
+        ..input(&prod, feed_of(snapshot, &discovery))
+    };
+    assert!(tracker.finish(judged, &[with_rule(&calm)]).is_none());
+    assert_eq!(tracker.observe(&[with_rule(&calm)], at(1221)).len(), 1);
+    let newest = tracker.recent().next().unwrap();
+    assert!(matches!(newest.event, AlertEvent::Resolved(_)));
+    let again = snapshot(PROD, vec![bad_node(PROD, "a")], at(1240));
+    assert_eq!(tracker.observe(&[with_rule(&again)], at(1240)).len(), 1);
+}
+
+/// `count` bad nodes of `cluster`, from the `first` on.
+fn nodes(cluster: &str, first: usize, count: usize) -> Vec<Problem> {
+    (first..first + count)
+        .map(|n| bad_node(cluster, &format!("n{n}")))
+        .collect()
+}
+
+/// Eight clusters, each with a feed.
+struct Fleet {
+    clusters: Vec<ClusterSummary>,
+    discovery: ClusterDiscovery,
+    calm: Vec<TelemetrySnapshot>,
+    /// Eight bad nodes each: more than one cluster, and all of them, may send one by one.
+    bad: Vec<TelemetrySnapshot>,
+}
+
+impl Fleet {
+    fn new() -> Self {
+        let clusters: Vec<ClusterSummary> = (0..8).map(|n| connected(&format!("c{n}"))).collect();
+        let snapshots = |count, now| {
+            clusters
+                .iter()
+                .map(|c| snapshot(&c.info.name, nodes(&c.info.name, 0, count), now))
+                .collect()
+        };
+        Self {
+            calm: snapshots(0, at(0)),
+            bad: snapshots(8, at(600)),
+            discovery: complete(),
+            clusters,
+        }
+    }
+
+    fn inputs<'a>(&'a self, snapshots: &'a [TelemetrySnapshot]) -> Vec<TrackerInput<'a>> {
+        self.clusters
+            .iter()
+            .zip(snapshots)
+            .map(|(cluster, snapshot)| input(cluster, feed_of(snapshot, &self.discovery)))
+            .collect()
+    }
+
+    /// A tracker that saw every cluster calm, with a pass over all the bad nodes on its way.
+    fn start(&self) -> (AlertTracker, Judged) {
+        let mut tracker = tracker();
+        tracker.observe(&self.inputs(&self.calm), at(0));
+        let judged = tracker.start(&self.inputs(&self.bad), at(600));
+        (tracker, judged)
+    }
+}
+
+fn bodies(sent: &[Notification]) -> Vec<String> {
+    let mut bodies: Vec<String> = sent
+        .iter()
+        .map(|n| format!("{}: {}", n.title, n.body))
+        .collect();
+    bodies.sort();
+    bodies
+}
+
+fn fleet_message(tracker: &AlertTracker) -> Option<u32> {
+    tracker.recent().find_map(|r| match &r.event {
+        AlertEvent::FleetSummary(fleet) => Some(fleet.clusters),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_problem_suppressed_while_a_pass_runs_is_in_no_summary() {
+    // One cluster, whose own summary tells what is over its limit.
+    let prod = connected(PROD);
+    let discovery = complete();
+    let mut tracker = tracker();
+    feed(&mut tracker, &prod, Vec::new(), at(0));
+    let bad = snapshot(PROD, nodes(PROD, 0, 7), at(600));
+    let judged = tracker.start(&[input(&prod, feed_of(&bad, &discovery))], at(600));
+    let now = [TrackerInput {
+        rules: vec![rule(&bad_node(PROD, "n6"))],
+        ..input(&prod, feed_of(&bad, &discovery))
+    }];
+    assert!(tracker.finish(judged, &now).is_none());
+    for second in [601, 620, 1300, 2000] {
+        tracker.observe(&now, at(second));
+        assert_eq!(told(&tracker), 6, "{second}");
+    }
+
+    // The message about several clusters, with one in each suppressed.
+    let fleet = Fleet::new();
+    let (mut tracker, judged) = fleet.start();
+    let mut now = fleet.inputs(&fleet.bad);
+    for input in &mut now {
+        let mut rule = rule(&bad_node(&input.cluster, "n7"));
+        rule.cluster = input.cluster.to_string();
+        rule.server = input.origin.pin.server.clone().unwrap();
+        input.rules = vec![rule];
+    }
+    assert!(tracker.finish(judged, &now).is_none());
+    tracker.observe(&now, at(601));
+    assert!(fleet_message(&tracker).is_some());
+    for second in [620, 1300, 2000] {
+        tracker.observe(&now, at(second));
+        assert_eq!(told(&tracker), 7 * 8, "{second}");
+    }
+}
+
+#[test]
+fn counts_from_before_a_mute_are_never_sent() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let seven = snapshot(PROD, nodes(PROD, 0, 7), at(600));
+    let ten = snapshot(PROD, nodes(PROD, 0, 10), at(610));
+    let pass = |snapshot, turned_off| TrackerInput {
+        turned_off,
+        ..input(&prod, feed_of(snapshot, &discovery))
+    };
+    // The window's one summary is sent, so three more wait for the next window.
+    let waiting = || {
+        let mut tracker = tracker();
+        feed(&mut tracker, &prod, Vec::new(), at(0));
+        tracker.observe(&[pass(&seven, 0)], at(600));
+        assert_eq!(told(&tracker), 7);
+        tracker.observe(&[pass(&ten, 0)], at(610));
+        assert_eq!(told(&tracker), 7);
+        tracker
+    };
+    let mut tracker = waiting();
+    tracker.observe(&[pass(&ten, 0)], at(1300));
+    assert_eq!(told(&tracker), 10, "without a mute they are sent");
+
+    // Off and on again between two passes.
+    let mut tracker = waiting();
+    assert!(tracker.observe(&[pass(&ten, 1)], at(1300)).is_empty());
+    assert!(tracker.observe(&[pass(&ten, 1)], at(2000)).is_empty());
+    assert_eq!(told(&tracker), 7);
+
+    // Off and on again while the pass that would send them runs.
+    let mut tracker = waiting();
+    let judged = tracker.start(&[pass(&ten, 0)], at(1300));
+    assert!(tracker.finish(judged, &[pass(&ten, 1)]).is_none());
+    assert!(tracker.observe(&[pass(&ten, 1)], at(1301)).is_empty());
+    assert!(tracker.observe(&[pass(&ten, 1)], at(2000)).is_empty());
+    assert_eq!(told(&tracker), 7);
+
+    // What was open stays open, and a new problem is told.
+    let eleven = snapshot(PROD, nodes(PROD, 0, 11), at(2010));
+    assert_eq!(tracker.observe(&[pass(&eleven, 1)], at(2010)).len(), 1);
+}
+
+#[test]
+fn a_cluster_left_while_a_pass_runs_uses_up_nothing_of_the_others() {
+    let fleet = Fleet::new();
+    for left in 0..fleet.clusters.len() {
+        let change = || {
+            let mut inputs = fleet.inputs(&fleet.bad);
+            inputs[left].reading = Reading::NotWatched;
+            inputs
+        };
+        // As if it had been left before the pass.
+        let mut usual = tracker();
+        usual.observe(&fleet.inputs(&fleet.calm), at(0));
+        let expected = usual.observe(&change(), at(601));
+        assert_eq!(fleet_message(&usual), Some(6));
+
+        let (mut tracker, judged) = fleet.start();
+        assert!(tracker.finish(judged, &change()).is_none());
+        let sent = tracker.observe(&change(), at(601));
+        assert_eq!(bodies(&sent), bodies(&expected));
+        for second in [620, 1300, 2000] {
+            assert!(tracker.observe(&change(), at(second)).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_message_about_several_clusters_dropped_once_is_told_once_later() {
+    let fleet = Fleet::new();
+    let (mut usual, judged) = fleet.start();
+    let expected = usual.finish(judged, &fleet.inputs(&fleet.bad)).unwrap();
+    assert!(fleet_message(&usual).is_some());
+
+    let (mut tracker, judged) = fleet.start();
+    assert!(tracker.finish(judged, &[]).is_none());
+    let sent = tracker.observe(&fleet.inputs(&fleet.bad), at(601));
+    assert_eq!(bodies(&sent), bodies(&expected));
+    for second in [620, 1300, 2000] {
+        let again = tracker.observe(&fleet.inputs(&fleet.bad), at(second));
+        assert!(again.is_empty(), "{again:?}");
+    }
+}
+
+#[test]
 fn a_recovery_found_for_a_cluster_left_meanwhile_is_told_after_a_full_cooldown() {
     let prod = connected(PROD);
     let discovery = complete();
@@ -317,7 +585,8 @@ fn a_recovery_found_for_a_cluster_left_meanwhile_is_told_after_a_full_cooldown()
     assert!(tracker.observe(&usual, at(620)).is_empty());
     let judged = tracker.start(&usual, at(1220));
     let paused = [input(&prod, Reading::NotWatched)];
-    assert!(tracker.finish(judged, &paused).is_empty());
+    assert!(tracker.finish(judged, &paused).is_none());
+    assert!(tracker.observe(&paused, at(1221)).is_empty());
     assert!(tracker.observe(&usual, at(1230)).is_empty());
     assert!(tracker.observe(&usual, at(1820)).is_empty());
     let sent = tracker.observe(&usual, at(1830));
@@ -365,197 +634,21 @@ fn a_changed_grace_or_keep_watching_turned_off_withholds_an_outage() {
         (tracker, judged)
     };
     let (mut tracker, judged) = start();
-    assert_eq!(
-        tracker.finish(judged, &[kept(&prod, Reading::Lost)]).len(),
-        1
-    );
+    let sent = tracker.finish(judged, &[kept(&prod, Reading::Lost)]);
+    assert_eq!(sent.unwrap().len(), 1);
 
     let (mut tracker, judged) = start();
     tracker.grace = SignedDuration::from_secs(60);
     let lost = [kept(&prod, Reading::Lost)];
-    assert!(tracker.finish(judged, &lost).is_empty());
+    assert!(tracker.finish(judged, &lost).is_none());
     assert!(tracker.observe(&lost, at(59)).is_empty());
     assert_eq!(tracker.observe(&lost, at(60)).len(), 1, "from the start");
 
     let (mut tracker, judged) = start();
     let off = [input(&prod, Reading::NotWatched)];
-    assert!(tracker.finish(judged, &off).is_empty());
+    assert!(tracker.finish(judged, &off).is_none());
     assert!(tracker.observe(&off, at(20)).is_empty());
     assert_eq!(tracker.recent().count(), 0);
-}
-
-#[test]
-fn a_message_about_several_clusters_leaves_out_those_changed_meanwhile() {
-    let clusters: Vec<ClusterSummary> = (0..8).map(|n| connected(&format!("c{n}"))).collect();
-    let discovery = complete();
-    let snapshots = |nodes: usize, now: Timestamp| -> Vec<TelemetrySnapshot> {
-        clusters
-            .iter()
-            .map(|cluster| {
-                let id = &cluster.info.name;
-                let nodes = (0..nodes).map(|n| bad_node(id, &format!("n{n}")));
-                snapshot(id, nodes.collect(), now)
-            })
-            .collect()
-    };
-    let (calm, bad) = (snapshots(0, at(0)), snapshots(8, at(600)));
-    let inputs = |snapshots| -> Vec<TrackerInput<'_>> {
-        let snapshots: &Vec<TelemetrySnapshot> = snapshots;
-        clusters
-            .iter()
-            .zip(snapshots)
-            .map(|(cluster, snapshot)| input(cluster, feed_of(snapshot, &discovery)))
-            .collect()
-    };
-    let combined = |tracker: &AlertTracker, delivery: &Delivery| {
-        tracker.recent().find_map(|r| match &r.event {
-            AlertEvent::FleetSummary(fleet) if r.delivery == *delivery => {
-                Some((fleet.first.to_string(), fleet.clusters, fleet.new))
-            }
-            _ => None,
-        })
-    };
-    let run = |change: &dyn Fn(&mut Vec<TrackerInput<'_>>)| {
-        let mut tracker = tracker();
-        tracker.observe(&inputs(&calm), at(0));
-        let judged = tracker.start(&inputs(&bad), at(600));
-        let mut now = inputs(&bad);
-        change(&mut now);
-        let sent = tracker.finish(judged, &now);
-        (tracker, sent)
-    };
-    let (tracker, _) = run(&|_| {});
-    let (first, all, new) = combined(&tracker, &Delivery::Sending).expect("one message");
-
-    let gone = |now: &mut Vec<TrackerInput<'_>>| now.retain(|input| *input.cluster != *first);
-    let (tracker, _) = run(&gone);
-    let (next, left, fewer) = combined(&tracker, &Delivery::Sending).expect("still one");
-    assert_ne!(next, first);
-    assert_eq!(left, all - 1);
-    assert!(fewer < new);
-
-    let mute = |now: &mut Vec<TrackerInput<'_>>| {
-        for input in now.iter_mut().filter(|input| *input.cluster == *first) {
-            input.deliver = false;
-            input.turned_off = 1;
-        }
-    };
-    let (tracker, sent) = run(&mute);
-    assert_eq!(
-        combined(&tracker, &Delivery::Sending),
-        Some((next, left, fewer))
-    );
-    assert!(sent.iter().all(|n| *n.cluster != *first), "{sent:?}");
-    let recorded = tracker
-        .recent()
-        .any(|r| *r.notification.cluster == *first && r.delivery == Delivery::Off);
-    assert!(recorded, "its own counts are in the inbox");
-
-    // All of them left and came back: the next pass tells all of it, once.
-    let all_left = |now: &mut Vec<TrackerInput<'_>>| {
-        for input in now {
-            input.reading = Reading::NotWatched;
-        }
-    };
-    let bodies = |sent: &[Notification]| {
-        let mut bodies: Vec<String> = sent.iter().map(|n| n.body.clone()).collect();
-        bodies.sort();
-        bodies
-    };
-    let (_, usual) = run(&|_| {});
-    let (mut tracker, sent) = run(&all_left);
-    assert!(sent.is_empty() && tracker.recent().count() == 0);
-    let later = tracker.observe(&inputs(&bad), at(610));
-    assert_eq!(bodies(&later), bodies(&usual));
-    assert!(combined(&tracker, &Delivery::Sending).is_some());
-    for second in [620, 1300, 2000] {
-        let again = tracker.observe(&inputs(&bad), at(second));
-        assert!(again.is_empty(), "{again:?}");
-    }
-}
-
-#[test]
-fn a_hold_down_counts_from_pass_starts_not_from_late_answers() {
-    let prod = connected(PROD);
-    let discovery = complete();
-    let mut tracker = tracker();
-    feed(&mut tracker, &prod, Vec::new(), at(0));
-    let mut waiting = bad_node(PROD, "n1");
-    waiting.configured_hold_down = Some(SignedDuration::from_secs(120));
-    let held = snapshot(PROD, vec![waiting], at(10));
-    let usual = [input(&prod, feed_of(&held, &discovery))];
-    // However late the first answer is taken, the wait runs from its pass.
-    let judged = tracker.start(&usual, at(10));
-    assert!(tracker.finish(judged, &usual).is_empty());
-    assert!(tracker.observe(&usual, at(129)).is_empty());
-    assert_eq!(tracker.observe(&usual, at(130)).len(), 1);
-}
-
-#[test]
-fn a_failed_pass_loses_nothing_and_repeats_nothing() {
-    let prod = connected(PROD);
-    let discovery = complete();
-    let mut tracker = tracker();
-    raised(&mut tracker, &prod, "n1");
-    let both = [bad_node(PROD, "n1"), bad_node(PROD, "n2")];
-    let both = Arc::new(snapshot(PROD, both.into(), at(620)));
-    let usual = [input(&prod, feed_of(&both, &discovery))];
-
-    // n2 arrives with a pass that panics after judging it.
-    let failing = PassInput {
-        view: tracker.view(&usual),
-        held: vec![Held::Feed {
-            snapshot: Arc::clone(&both),
-            discovery: Some(Arc::new(complete())),
-        }],
-        unacknowledged: Vec::new(),
-        now: at(620),
-    };
-    let mut judge = tracker.judge.clone();
-    judge.panics = true;
-    let (mut judge, judged) = failing.judge(judge);
-    assert!(judged.is_none());
-    judge.panics = false;
-    tracker.judge = judge;
-
-    // The next pass tells it, once, and says nothing again of n1, which still resolves.
-    let sent = tracker.observe(&usual, at(635));
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert!(sent[0].body.contains("n2"));
-    assert!(tracker.observe(&usual, at(650)).is_empty());
-    let calm = snapshot(PROD, Vec::new(), at(660));
-    let calm = [input(&prod, feed_of(&calm, &discovery))];
-    assert!(tracker.observe(&calm, at(660)).is_empty());
-    assert_eq!(tracker.observe(&calm, at(1260)).len(), 2, "both resolve");
-}
-
-#[test]
-fn a_problem_judged_under_old_thresholds_is_told_only_under_the_new_ones() {
-    let metric = ThresholdMetric::ALL[0];
-    let mut overrides = ThresholdOverrides::default();
-    overrides
-        .set(metric, Some(metric.default_value() + 1))
-        .unwrap();
-    let changed = Thresholds::default().merged(&overrides);
-    assert_ne!(changed, Thresholds::default());
-    let late = Late::new();
-    let Late {
-        mut tracker,
-        prod,
-        discovery,
-        both,
-        judged,
-        ..
-    } = late;
-    let now = [TrackerInput {
-        thresholds: changed,
-        ..input(&prod, feed_of(&both, &discovery))
-    }];
-    assert!(tracker.finish(judged, &now).is_empty());
-    assert_eq!(raises(&tracker), 1);
-    assert_eq!(tracker.observe(&now, at(640)).len(), 1);
-    assert!(tracker.observe(&now, at(660)).is_empty());
-    assert_eq!(raises(&tracker), 2);
 }
 
 #[test]
@@ -571,13 +664,13 @@ fn an_outage_and_a_recovery_dropped_once_are_each_told_once_later() {
     assert!(tracker.observe(&lost, at(1)).is_empty());
 
     let judged = tracker.start(&lost, at(10));
-    assert!(tracker.finish(judged, &left).is_empty());
+    assert!(tracker.finish(judged, &left).is_none());
     assert_eq!(tracker.recent().count(), 0);
     assert_eq!(tracker.observe(&lost, at(11)).len(), 1);
     assert!(tracker.observe(&lost, at(12)).is_empty());
 
     let judged = tracker.start(&full, at(20));
-    assert!(tracker.finish(judged, &left).is_empty());
+    assert!(tracker.finish(judged, &left).is_none());
     assert_eq!(tracker.recent().count(), 1);
     assert_eq!(tracker.observe(&full, at(21)).len(), 1);
     assert!(tracker.observe(&full, at(22)).is_empty());
@@ -592,6 +685,69 @@ fn an_outage_and_a_recovery_dropped_once_are_each_told_once_later() {
     ));
 }
 
+#[test]
+fn a_hold_down_counts_from_pass_starts_not_from_late_answers() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let mut tracker = tracker();
+    feed(&mut tracker, &prod, Vec::new(), at(0));
+    let mut waiting = bad_node(PROD, "n1");
+    waiting.configured_hold_down = Some(SignedDuration::from_secs(120));
+    let held = snapshot(PROD, vec![waiting], at(10));
+    let usual = [input(&prod, feed_of(&held, &discovery))];
+    // However late the first answer is taken, the wait runs from its pass.
+    let judged = tracker.start(&usual, at(10));
+    assert!(tracker.finish(judged, &usual).unwrap().is_empty());
+    assert!(tracker.observe(&usual, at(129)).is_empty());
+    assert_eq!(tracker.observe(&usual, at(130)).len(), 1);
+}
+
+#[test]
+fn a_problem_judged_under_old_thresholds_is_told_only_under_the_new_ones() {
+    let metric = ThresholdMetric::ALL[0];
+    let mut overrides = ThresholdOverrides::default();
+    let value = metric.default_value() + 1;
+    overrides.set(metric, Some(value)).unwrap();
+    let changed = Thresholds::default().merged(&overrides);
+    assert_ne!(changed, Thresholds::default());
+    let (sent, later, tracker) = Late::new().arrive_after(|now| now.thresholds = changed);
+    assert_eq!(sent.len(), 1);
+    assert!(later.is_empty(), "{later:?}");
+    assert_eq!(raises(&tracker), 2);
+}
+
+#[test]
+fn a_failed_pass_loses_nothing_and_repeats_nothing() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let mut tracker = tracker();
+    raised(&mut tracker, &prod, "n1");
+    let both = [bad_node(PROD, "n1"), bad_node(PROD, "n2")];
+    let both = Arc::new(snapshot(PROD, both.into(), at(620)));
+    let usual = [input(&prod, feed_of(&both, &discovery))];
+
+    // n2 arrives with a pass that panics after judging it.
+    let held = Held::Feed {
+        snapshot: Arc::clone(&both),
+        discovery: Some(Arc::new(complete())),
+    };
+    let view = tracker.view(&usual);
+    let mut judge = AlertJudge::clone(&tracker.judge);
+    judge.panics = true;
+    let failing = PassInput::new(&mut tracker, view, vec![held], at(620));
+    assert!(failing.judge(&judge).is_none());
+
+    // The next pass tells it, once, and says nothing again of n1, which still resolves.
+    let sent = tracker.observe(&usual, at(635));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].body.contains("n2"));
+    assert!(tracker.observe(&usual, at(650)).is_empty());
+    let calm = snapshot(PROD, Vec::new(), at(660));
+    let calm = [input(&prod, feed_of(&calm, &discovery))];
+    assert!(tracker.observe(&calm, at(660)).is_empty());
+    assert_eq!(tracker.observe(&calm, at(1260)).len(), 2, "both resolve");
+}
+
 async fn center(
     cx: &mut TestAppContext,
     history: Option<IncidentStore>,
@@ -603,51 +759,98 @@ async fn center(
         cx.new(|cx| AlertCenter::with_history(model, Arc::new(FreedesktopSender), history, cx))
     });
     cx.run_until_parked();
+    // Past the rest after its first pass.
+    cx.executor().advance_clock(PASS_GAP);
     (dir, center)
+}
+
+/// Takes the pass under way out of the center's hands, so only the test answers it.
+fn hold(center: &mut AlertCenter) -> async_channel::Receiver<Option<Judged>> {
+    let running = center.running.as_mut().expect("a pass is under way");
+    running.taking = gpui_kit::Task::ready(());
+    running.answer.clone()
 }
 
 #[gpui_kit::test]
 async fn passes_run_one_at_a_time_and_one_asked_for_meanwhile_follows(cx: &mut TestAppContext) {
     let (_dir, center) = center(cx, None).await;
-    let mut started = None;
-    center.update(cx, |center, cx| {
+    let answer = center.update(cx, |center, cx| {
         center.pass(cx);
-        assert!(center.judge.is_none(), "the pass has it");
-        assert!(center.running.is_some() && !center.pass_again);
-        // Only this test takes the answer.
-        let running = center.running.as_mut().unwrap();
-        running.taking = gpui_kit::Task::ready(());
-        started = Some(running.answer.clone());
+        assert!(!center.pass_again);
+        let answer = hold(center);
         // Neither starts a second pass beside it.
         center.pass(cx);
         center.pass(cx);
         assert!(center.pass_again);
         let running = center.running.as_ref().map(|r| r.answer.clone());
-        assert!(running.unwrap().same_channel(started.as_ref().unwrap()));
+        assert!(running.unwrap().same_channel(&answer));
+        answer
     });
-    let answer = started.unwrap().recv().await.unwrap();
+    let judged = answer.recv().await.unwrap();
     center.update(cx, |center, cx| {
-        center.answered(answer, cx);
-        assert!(center.running.is_none() && center.judge.is_some());
-        assert!(center.pass_again, "it waits for the gap");
-        // Nor does one asked for now, whoever asks.
+        center.answered(judged, cx);
+        assert!(center.running.is_none() && center.pass_again, "it waits");
+        // So does one asked for now, whoever asks.
         center.pass(cx);
-        assert!(center.running.is_none() && center.judge.is_some());
+        assert!(center.running.is_none());
     });
     cx.executor().advance_clock(PASS_GAP / 2);
-    center.read_with(cx, |center, _| assert!(center.pass_again && center.resting));
+    center.read_with(cx, |center, _| {
+        assert!(center.pass_again && center.resting);
+    });
     // The gap over, the one pass that was asked for three times runs.
     cx.executor().advance_clock(PASS_GAP / 2);
     center.read_with(cx, |center, _| assert!(!center.pass_again));
     cx.executor().advance_clock(PASS_GAP);
     center.read_with(cx, |center, _| {
-        assert!(center.running.is_none() && center.judge.is_some());
-        assert!(!center.resting && !center.pass_again);
+        assert!(center.running.is_none() && !center.resting && !center.pass_again);
     });
-    // With nothing under way, one starts at once.
+    // With nothing before it, one starts at once.
     center.update(cx, |center, cx| {
         center.pass(cx);
         assert!(center.running.is_some());
+    });
+}
+
+#[gpui_kit::test]
+async fn a_dropped_pass_is_repeated_and_never_starved(cx: &mut TestAppContext) {
+    let (_dir, center) = center(cx, None).await;
+    center.update(cx, |center, cx| center.pass(cx));
+    for dropped in 1..=MAX_DISCARDED {
+        let (answer, before) = center.update(cx, |center, _| {
+            // Anything that decides a pass, changed while one runs.
+            center.grace += SignedDuration::from_secs(1);
+            (hold(center), Arc::clone(&center.judge))
+        });
+        let judged = answer.recv().await.unwrap();
+        center.update(cx, |center, cx| {
+            center.answered(judged, cx);
+            assert_eq!(center.discarded, dropped);
+            assert!(Arc::ptr_eq(&before, &center.judge), "its judge goes too");
+            // The first time another starts at once, then after the gap.
+            assert_eq!(center.running.is_some(), dropped == 1);
+            assert_eq!(center.resting, dropped > 1);
+        });
+        if dropped == MAX_DISCARDED {
+            break;
+        }
+        if dropped > 1 {
+            // Only the timer's own step runs, so the pass it starts is still to be answered.
+            center.update(cx, |center, cx| {
+                center.resting = false;
+                center.pass(cx);
+                assert!(center.running.is_some());
+            });
+        }
+    }
+    // This one runs here, and nothing can change under it.
+    center.update(cx, |center, cx| {
+        let before = Arc::clone(&center.judge);
+        center.resting = false;
+        center.pass(cx);
+        assert!(center.running.is_none());
+        assert_eq!(center.discarded, 0);
+        assert!(!Arc::ptr_eq(&before, &center.judge));
     });
 }
 
@@ -665,16 +868,15 @@ async fn failing_checks_are_shown_and_tried_again_until_one_works(cx: &mut TestA
         .unwrap();
     assert!(t.find(cx, "alerts-failing").is_none());
 
-    // The pass really panics on a background thread of the executor.
+    // The pass really panics on the background executor.
     center.update(cx, |center, cx| {
-        center.judge.as_mut().expect("no pass is running").panics = true;
+        Arc::make_mut(&mut center.judge).panics = true;
         center.tracker.checked.insert("kind-alpha".into());
         center.pass(cx);
     });
     cx.run_until_parked();
     let since = center.read_with(cx, |center, _| {
-        assert!(center.judge.is_some() && center.running.is_none());
-        assert!(center.tracker.checked.is_empty(), "nothing was checked");
+        assert!(center.running.is_none() && center.tracker.checked.is_empty());
         assert!(center.pass_again, "what it was for is still to be judged");
         center.failing_since.expect("failing")
     });
@@ -692,7 +894,7 @@ async fn failing_checks_are_shown_and_tried_again_until_one_works(cx: &mut TestA
     center.update(cx, |center, _| {
         assert_eq!(center.failing_since, Some(since));
         assert!(center.resting && center.pass_again);
-        center.judge.as_mut().expect("no pass is running").panics = false;
+        Arc::make_mut(&mut center.judge).panics = false;
     });
 
     cx.executor().advance_clock(PASS_EVERY);
@@ -701,10 +903,30 @@ async fn failing_checks_are_shown_and_tried_again_until_one_works(cx: &mut TestA
     assert_ne!(t.label(cx, "alerts-menu").unwrap(), label);
 }
 
-/// Puts a pass under way that found a problem on the first cluster, and returns how to answer it.
-fn under_way(center: &mut AlertCenter, cx: &gpui_kit::App) -> impl FnOnce() + use<> {
+/// Puts a pass under way that found what `found` says of the first cluster, and returns how to
+/// answer it.
+fn under_way<F: FnOnce(Arc<str>) -> Found>(
+    center: &mut AlertCenter,
+    found: F,
+    cx: &gpui_kit::App,
+) -> impl FnOnce() + use<F> {
     let (view, _) = center.view(cx);
-    let cluster = Arc::clone(&view.clusters[0].cluster);
+    let found = found(Arc::clone(&view.clusters[0].cluster));
+    let judged = Judged {
+        judge: Arc::clone(&center.judge),
+        view,
+        now: Timestamp::now(),
+        found,
+    };
+    let (done, answer) = async_channel::bounded(1);
+    center.running = Some(Running {
+        answer,
+        taking: gpui_kit::Task::ready(()),
+    });
+    move || assert!(done.try_send(Some(judged)).is_ok())
+}
+
+fn a_problem(cluster: Arc<str>) -> Found {
     let problem = bad_node(&cluster, "n1");
     let event = AlertEvent::Raised(flint_core::alerts::Alert {
         cluster: Arc::clone(&cluster),
@@ -712,23 +934,47 @@ fn under_way(center: &mut AlertCenter, cx: &gpui_kit::App) -> impl FnOnce() + us
         affected: 1,
         summary: problem.summary(),
     });
-    let judged = Judged {
-        view,
-        now: Timestamp::now(),
-        found: Found {
-            events: vec![(cluster, event)],
-            ..Found::default()
-        },
-    };
-    let judge = center.judge.take().expect("no pass is running");
-    let (done, answer) = async_channel::bounded(1);
-    center.running = Some(Running {
-        answer,
-        taking: gpui_kit::Task::ready(()),
-    });
-    move || {
-        assert!(done.try_send((judge, Some(judged))).is_ok());
+    Found {
+        events: vec![(cluster, event)],
+        ..Found::default()
     }
+}
+
+#[gpui_kit::test]
+async fn a_snoozed_alert_closed_by_a_suppression_is_saved_and_drawn_at_once(
+    cx: &mut TestAppContext,
+) {
+    let history = tempfile::tempdir().unwrap();
+    let store = IncidentStore::new(history.path());
+    let (_dir, center) = center(cx, Some(store)).await;
+    let drawn = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = drawn.clone();
+    cx.update(|cx| cx.observe(&center, move |_, _| count.set(count.get() + 1)))
+        .detach();
+    let tag = center.update(cx, |center, cx| {
+        let context = center.model.read(cx).clusters[0].info.name.clone();
+        let tag = center.summary_alert_for_test(&context, cx);
+        assert!(center.tracker.snooze(&tag, Timestamp::now(), 4));
+        cx.notify();
+        tag
+    });
+    cx.run_until_parked();
+    assert!(!incident_history::load(history.path())[0].acknowledged);
+    drawn.set(0);
+
+    let answer = center.update(cx, |center, cx| {
+        let suppressed = |_| Found {
+            suppressed: vec![tag.clone()],
+            ..Found::default()
+        };
+        under_way(center, suppressed, cx)();
+        hold(center)
+    });
+    let judged = answer.recv().await.unwrap();
+    center.update(cx, |center, cx| center.answered(judged, cx));
+    cx.run_until_parked();
+    assert!(drawn.get() > 0);
+    assert!(incident_history::load(history.path())[0].acknowledged);
 }
 
 #[gpui_kit::test]
@@ -758,7 +1004,7 @@ async fn quit_with_a_pass_under_way(cx: &mut TestAppContext, alerts: bool) -> In
             Arc::make_mut(&mut model.settings).desktop_notifications = Some(alerts);
         });
         center.enabled = alerts;
-        let answer = under_way(center, cx);
+        let answer = under_way(center, a_problem, cx);
         (answer, center.save_on_quit(cx))
     });
     cx.run_until_parked();
@@ -776,6 +1022,75 @@ async fn quit_with_a_pass_under_way(cx: &mut TestAppContext, alerts: bool) -> In
     found.unwrap().delivery
 }
 
+#[gpui_kit::test]
+async fn quitting_with_nothing_due_judges_nothing(cx: &mut TestAppContext) {
+    assert_eq!(
+        quit_after_losing_a_cluster(cx, false, false).await,
+        [false; 0]
+    );
+}
+
+#[gpui_kit::test]
+async fn quitting_judges_what_was_still_due(cx: &mut TestAppContext) {
+    assert_eq!(quit_after_losing_a_cluster(cx, false, true).await, [true]);
+}
+
+#[gpui_kit::test]
+async fn quitting_judges_again_what_a_dropped_pass_judged(cx: &mut TestAppContext) {
+    assert_eq!(quit_after_losing_a_cluster(cx, true, false).await, [true]);
+}
+
+/// Quits with an unreachable cluster kept watching and its grace just over, so a last pass reports
+/// it. A pass that goes by the old grace is under way if `under`, and another is due if `due`.
+/// Returns whether each incident saved is that outage.
+async fn quit_after_losing_a_cluster(cx: &mut TestAppContext, under: bool, due: bool) -> Vec<bool> {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, servers| {
+        let path = dir.join("kubeconfig");
+        let contexts = [
+            ("kind-alpha", servers.silent.as_str()),
+            ("kind-beta", servers.refused.as_str()),
+        ];
+        std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
+        let settings = format!(
+            "[[watched_clusters]]\ncontext = \"kind-beta\"\nserver = \"{}\"\n",
+            servers.refused
+        );
+        std::fs::write(dir.join(SETTINGS_FILE), settings).unwrap();
+        vec![path]
+    })
+    .await;
+    let deadline = std::time::Instant::now() + WAIT;
+    while !(t.model).read_with(cx, |m, _| kept_watching(m.keep_watching("kind-beta"))) {
+        assert!(std::time::Instant::now() < deadline, "never kept watching");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+    let history = tempfile::tempdir().unwrap();
+    let store = IncidentStore::new(history.path());
+    let model = t.model.clone();
+    let center = cx.update(|cx| {
+        let sender = Arc::new(FreedesktopSender);
+        cx.new(|cx| AlertCenter::with_history(model, sender, Some(store), cx))
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(PASS_GAP);
+    let saving = center.update(cx, |center, cx| {
+        let answer = under.then(|| under_way(center, a_problem, cx));
+        center.grace = SignedDuration::ZERO;
+        center.pass_again = due;
+        if let Some(answer) = answer {
+            answer();
+        }
+        center.save_on_quit(cx)
+    });
+    saving.await;
+    incident_history::load(history.path())
+        .iter()
+        .map(|i| matches!(i.event, AlertEvent::ClusterUnavailable { .. }))
+        .collect()
+}
+
 #[test]
 #[ignore = "prints how long a pass takes on the UI thread and off it"]
 fn measure_a_pass_over_12500_problems_on_and_off_the_ui_thread() {
@@ -785,12 +1100,12 @@ fn measure_a_pass_over_12500_problems_on_and_off_the_ui_thread() {
     let discovery = Arc::new(complete());
     let large = Arc::new(large_snapshot(PROD, at(1)));
     let mut inbox = super::AlertTracker::new("test".into());
-    let mut judge = AlertJudge::new(AlertConfig::default());
+    let mut judge = Arc::new(AlertJudge::new(AlertConfig::default()));
     let calm = Arc::new(snapshot(PROD, Vec::new(), at(0)));
-    let (mut on, mut off) = (Duration::ZERO, Duration::ZERO);
+    let (mut on, mut off, mut copy) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     for pass in 0..PASSES + 3 {
         if pass == 3 {
-            (on, off) = (Duration::ZERO, Duration::ZERO);
+            (on, off, copy) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
         }
         let source = if pass == 0 { &calm } else { &large };
         let started = Instant::now();
@@ -803,27 +1118,27 @@ fn measure_a_pass_over_12500_problems_on_and_off_the_ui_thread() {
             clusters: vec![input(&prod, held.reading()).standing()],
         };
         let now = at(i64::from(pass));
-        let unacknowledged = inbox.begin(&view, held.suppresses(), now);
         let later = view.clone();
-        let input = PassInput {
-            view,
-            held: vec![held],
-            unacknowledged,
-            now,
-        };
+        let input = PassInput::new(&mut inbox, view, vec![held], now);
         on += started.elapsed();
         let started = Instant::now();
-        let (next, judged) = input.judge(judge);
-        judge = next;
+        drop(AlertJudge::clone(&judge));
+        copy += started.elapsed();
+        let started = Instant::now();
+        let judged = input.judge(&judge).unwrap();
         off += started.elapsed();
         let started = Instant::now();
-        inbox.apply(judged.unwrap(), &later, &mut judge);
+        assert!(judged.holds(&later));
+        let (_, next) = inbox.apply(judged);
+        let old = std::mem::replace(&mut judge, next);
         on += started.elapsed();
+        drop(old);
     }
     eprintln!(
-        "a pass: {:?} on the UI thread, {:?} off it",
+        "a pass: {:?} on the UI thread, {:?} off it, {:?} of that for the copy",
         on / PASSES,
-        off / PASSES
+        off / PASSES,
+        copy / PASSES
     );
     assert!(inbox.recent().count() > 0);
 }

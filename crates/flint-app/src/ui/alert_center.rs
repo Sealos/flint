@@ -92,6 +92,10 @@ const TEST_TAG: &str = "flint-test-notification";
 /// a long pass is never followed by another at once.
 const PASS_GAP: Duration = Duration::from_secs(1);
 
+/// How many passes in a row may be dropped because something changed while they ran. The next one
+/// runs on the UI thread.
+const MAX_DISCARDED: u32 = 3;
+
 /// How long a cluster may have no feed before its history is dropped. A feed restarting on a
 /// reconnect is back well within this, so it keeps its open alerts and does not raise them again.
 const UNWATCHED_GRACE: SignedDuration = SignedDuration::from_secs(30);
@@ -953,13 +957,14 @@ impl AlertTracker {
         incident_history::bounded(listed.chain(self.waiting.iter().cloned()).collect())
     }
 
-    /// Changes whenever an entry is added, removed or acknowledged.
+    /// Changes with every change to what is shown or saved of an entry.
     fn inbox_version(&self) -> InboxVersion {
         (
             self.next,
             self.recent.len(),
             self.waiting.len(),
             self.unacknowledged_count(),
+            self.recent.iter().map(|r| u64::from(r.revision)).sum(),
         )
     }
 
@@ -1099,7 +1104,7 @@ impl AlertTracker {
 }
 
 /// See [`AlertTracker::inbox_version`].
-type InboxVersion = (u64, usize, usize, usize);
+type InboxVersion = (u64, usize, usize, usize, u64);
 
 /// Saves the history. Blocks on the disk.
 fn write_history(store: &IncidentStore, revision: u64, incidents: Vec<Incident>) {
@@ -1149,13 +1154,15 @@ pub struct AlertCenter {
     model: Entity<ClustersModel>,
     sender: Arc<dyn NotificationSender>,
     tracker: AlertTracker,
-    /// What decides on alerts. A pass under way has it.
-    judge: Option<AlertJudge>,
+    /// What decides on alerts, as the last pass taken left it.
+    judge: Arc<AlertJudge>,
     running: Option<Running>,
     /// A pass was asked for while one was under way or [`Self::resting`].
     pass_again: bool,
     /// The last pass ended less than [`PASS_GAP`] ago, or failed less than [`PASS_EVERY`] ago.
     resting: bool,
+    /// How many passes in a row were dropped.
+    discarded: u32,
     /// When the first of the latest passes to fail did, until one works.
     failing_since: Option<Timestamp>,
     /// Whether any cluster may alert.
@@ -1433,10 +1440,11 @@ impl AlertCenter {
             model,
             sender,
             tracker,
-            judge: Some(AlertJudge::new(AlertConfig::default())),
+            judge: Arc::new(AlertJudge::new(AlertConfig::default())),
             running: None,
             pass_again: false,
             resting: false,
+            discarded: 0,
             failing_since: None,
             enabled: false,
             global: false,
@@ -1501,10 +1509,10 @@ impl AlertCenter {
     /// still be on its way to the disk when the process ends.
     ///
     /// A pass under way is waited for, after that save and within the time GPUI gives quit hooks.
-    /// What it found is recorded and saved too, as delivery unknown: no notification or webhook
-    /// is sent this late. If the time runs out first, what it found is not recorded, like a
-    /// change that came too late for a pass. The next run takes what is still wrong as its
-    /// baseline.
+    /// If it was dropped, failed, or another was due, one last pass follows over what the feeds
+    /// hold as the app quits. What they find is recorded and saved too, as delivery unknown: no
+    /// notification or webhook is sent this late. If the time runs out first, it is not recorded,
+    /// and the next run takes what is still wrong as its baseline.
     fn save_on_quit(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let incidents = self.tracker.incidents();
         let saving = if self.revision == 0 && incidents == self.saved {
@@ -1512,23 +1520,37 @@ impl AlertCenter {
         } else {
             self.save(incidents, cx)
         };
-        let (Some(running), Some(store)) = (self.running.take(), self.history.clone()) else {
+        let running = self.running.take();
+        let Some(store) = self.history.clone() else {
             return saving;
         };
-        // Only this future takes the answer now. The model still says which clusters are watched:
-        // quitting ends their feeds without updating it.
-        drop(running.taking);
-        let (view, _) = self.view(cx);
+        if running.is_none() && !self.pass_again {
+            return saving;
+        }
+        // Only the future below takes the answer now. The model still says which clusters are
+        // watched: quitting ends their feeds without updating it.
+        let answer = running.map(|running| running.answer);
+        let (view, held) = self.view(cx);
+        let now = Timestamp::now();
+        let mut judge = Arc::clone(&self.judge);
         let mut tracker = self.tracker.clone();
+        let mut again = self.pass_again;
         self.revision += 1;
         let revision = self.revision;
         cx.background_spawn(async move {
             saving.await;
-            let Ok((mut judge, Some(judged))) = running.answer.recv().await else {
-                return;
-            };
             let before = tracker.incidents();
-            tracker.apply(judged, &view, &mut judge);
+            if let Some(answer) = answer {
+                match answer.recv().await {
+                    Ok(Some(judged)) if judged.holds(&view) => judge = tracker.apply(judged).1,
+                    _ => again = true,
+                }
+            }
+            if again
+                && let Some(judged) = PassInput::new(&mut tracker, view, held, now).judge(&judge)
+            {
+                tracker.apply(judged);
+            }
             let incidents = tracker.incidents();
             if incidents != before {
                 write_history(&store, revision, incidents);
@@ -1736,63 +1758,88 @@ impl AlertCenter {
         if self.tracker.expire_snoozes(now) || rules_changed {
             cx.notify();
         }
-        let Some(judge) = self.judge.take_if(|_| !self.resting) else {
+        if self.running.is_some() || self.resting {
             self.pass_again = true;
             return;
-        };
+        }
+        self.start_pass(cx);
+    }
+
+    fn start_pass(&mut self, cx: &mut Context<Self>) {
+        self.pass_again = false;
         let (view, held) = self.view(cx);
         let before = self.tracker.inbox_version();
-        let suppressing = held.iter().any(Held::suppresses);
-        let unacknowledged = self.tracker.begin(&view, suppressing, now);
+        let input = PassInput::new(&mut self.tracker, view, held, Timestamp::now());
         self.inbox_changed(before, cx);
-        let input = PassInput {
-            view,
-            held,
-            unacknowledged,
-            now,
-        };
+        let judge = Arc::clone(&self.judge);
+        if self.discarded >= MAX_DISCARDED {
+            // Nothing can change while this one runs.
+            self.finish_pass(input.judge(&judge), cx);
+            return;
+        }
         let (done, answer) = async_channel::bounded(1);
         cx.background_spawn(async move {
             // No one is left to take it once the center is gone.
-            let _ = done.try_send(input.judge(judge));
+            let _ = done.try_send(input.judge(&judge));
         })
         .detach();
         let taken = answer.clone();
         let taking = cx.spawn(async move |this, cx| {
             // A pass always answers, unless the app ends first.
-            let Ok(answer) = taken.recv().await else {
+            let Ok(judged) = taken.recv().await else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| this.answered(answer, cx));
+            let _ = this.update(cx, |this, cx| this.answered(judged, cx));
         });
         self.running = Some(Running { answer, taking });
     }
 
-    /// Takes the answer of the pass under way.
-    fn answered(&mut self, (mut judge, judged): Answer, cx: &mut Context<Self>) {
+    /// Takes the answer of the pass under way, or drops it and starts over if what it went by
+    /// changed. The first time that starts at once.
+    fn answered(&mut self, judged: Option<Judged>, cx: &mut Context<Self>) {
         // This runs in that task, so it is let finish rather than dropped.
         if let Some(running) = self.running.take() {
             running.taking.detach();
         }
+        let judged = match judged {
+            Some(judged) if !judged.holds(&self.view(cx).0) => {
+                cx.background_spawn(async move { drop(judged) }).detach();
+                self.discarded += 1;
+                if self.discarded == 1 {
+                    self.start_pass(cx);
+                } else {
+                    self.pass_again = true;
+                    self.rest(PASS_GAP, cx);
+                }
+                return;
+            }
+            judged => judged,
+        };
+        self.finish_pass(judged, cx);
+    }
+
+    /// Enters what a pass found and sends what is to be sent. `None` is a pass that failed: the
+    /// judge is still the one from before it, so the next pass finds all of it.
+    fn finish_pass(&mut self, judged: Option<Judged>, cx: &mut Context<Self>) {
         let Some(judged) = judged else {
             tracing::error!("an alert check failed; trying again in {PASS_EVERY:?}");
-            self.judge = Some(judge);
             self.failing_since.get_or_insert_with(Timestamp::now);
-            // Nothing was checked, and what the pass was for is still to be judged.
             self.tracker.checked.clear();
             self.pass_again = true;
             cx.notify();
             self.rest(PASS_EVERY, cx);
             return;
         };
+        self.discarded = 0;
         if self.failing_since.take().is_some() {
             cx.notify();
         }
-        let (view, _) = self.view(cx);
         let now = judged.now;
         let before = self.tracker.inbox_version();
-        let notifications = self.tracker.apply(judged, &view, &mut judge);
-        self.judge = Some(judge);
+        let (notifications, judge) = self.tracker.apply(judged);
+        let old = std::mem::replace(&mut self.judge, judge);
+        // It can be the last to hold thousands of names.
+        cx.background_spawn(async move { drop(old) }).detach();
         // What is posted as a notification also goes to the webhooks with consent (#1303).
         super::alert_webhook::forward(&self.tracker.take_outbox(), now, cx);
         self.inbox_changed(before, cx);
@@ -2915,7 +2962,7 @@ pub(super) mod inbox;
 
 #[path = "alert_pass.rs"]
 mod pass;
-use pass::{AlertJudge, Answer, Held, PassInput, Running, Standing, View};
+use pass::{AlertJudge, Held, Judged, PassInput, Running, Standing, View};
 
 #[cfg(test)]
 #[path = "alert_center_tests.rs"]

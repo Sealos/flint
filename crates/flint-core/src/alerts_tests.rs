@@ -1868,9 +1868,7 @@ fn pass_all(
             .unwrap();
         delivered.add(&events);
     }
-    delivered.add(&Vec::from_iter(combine_summaries(
-        engine.take_fleet_summaries(now),
-    )));
+    delivered.add(&Vec::from_iter(engine.take_fleet_summary(now)));
     delivered
 }
 
@@ -1978,7 +1976,7 @@ fn forgetting_a_cluster_drops_what_the_budget_held_for_it() {
     for name in &names {
         engine.forget(name);
     }
-    assert_eq!(engine.take_fleet_summaries(at(1)), []);
+    assert_eq!(engine.take_fleet_summary(at(1)), None);
 }
 
 #[test]
@@ -2470,138 +2468,15 @@ fn look(engine: &mut AlertEngine, minute: i64, problems: &[Problem]) -> Vec<Aler
 }
 
 #[test]
-fn a_retracted_raise_is_raised_once_more_where_it_is_still_seen() {
-    let mut engine = AlertEngine::new(config());
-    assert!(look(&mut engine, 0, &[]).is_empty());
-    let bad = [node("n1")];
-    let raised = look(&mut engine, 1, &bad);
-    assert_eq!(raised.len(), 1);
-    engine.retract(&raised[0]);
-    assert!(engine.open(CLUSTER).is_empty());
-    assert_eq!(look(&mut engine, 2, &bad), raised);
-    assert!(look(&mut engine, 3, &bad).is_empty(), "and only once");
-
-    // One gone meanwhile is never reported.
-    let other = look(&mut engine, 4, &[node("n1"), node("n2")]);
-    assert_eq!(other.len(), 1);
-    engine.retract(&other[0]);
-    assert!(look(&mut engine, 5, &bad).is_empty());
-    assert!(look(&mut engine, 30, &bad).is_empty());
-}
-
-#[test]
-fn retracted_raises_do_not_use_up_the_burst_limit() {
+fn a_pass_over_a_copy_leaves_the_original_as_it_was() {
     let mut engine = AlertEngine::new(config());
     look(&mut engine, 0, &[]);
-    let bad: Vec<Problem> = ["a", "b", "c"].map(node).into();
-    for minute in [1, 2, 3] {
-        let events = look(&mut engine, minute, &bad);
-        assert_eq!(events.len(), 3);
-        assert!(events.iter().all(|e| matches!(e, AlertEvent::Raised(_))));
-        for event in events.iter().rev() {
-            engine.retract(event);
-        }
-    }
-}
-
-#[test]
-fn a_retracted_resolution_is_unknown_and_needs_a_full_cooldown_clear() {
-    let mut engine = AlertEngine::new(config());
-    look(&mut engine, 0, &[]);
-    assert_eq!(look(&mut engine, 1, &[node("n1")]).len(), 1);
-    assert!(look(&mut engine, 2, &[]).is_empty());
-    let resolved = look(&mut engine, 12, &[]);
-    assert!(matches!(resolved[..], [AlertEvent::Resolved(_)]));
-    engine.retract(&resolved[0]);
-    assert_eq!(engine.open(CLUSTER)[0].state, OpenAlertState::Unknown);
-    assert!(look(&mut engine, 13, &[]).is_empty());
-    assert!(look(&mut engine, 22, &[]).is_empty());
-    assert_eq!(look(&mut engine, 23, &[]), resolved);
-    assert!(look(&mut engine, 40, &[]).is_empty());
-}
-
-#[test]
-fn a_retracted_outage_and_recovery_are_reported_again_while_they_last() {
-    let mut engine = AlertEngine::new(config());
-    look(&mut engine, 0, &[]);
-    let down = |engine: &mut AlertEngine, minute| {
-        engine
-            .observe(&cluster(), at(minute), ClusterSnapshot::Unavailable)
-            .unwrap()
-    };
-    assert!(down(&mut engine, 1).is_empty());
-    let lost = down(&mut engine, 3);
-    assert!(matches!(lost[..], [AlertEvent::ClusterUnavailable { .. }]));
-    engine.retract(&lost[0]);
-    assert_eq!(down(&mut engine, 4), lost);
-    assert!(down(&mut engine, 5).is_empty());
-
-    let back = look(&mut engine, 6, &[]);
-    assert!(matches!(back[..], [AlertEvent::ClusterAvailable { .. }]));
-    engine.retract(&back[0]);
-    assert_eq!(look(&mut engine, 7, &[]), back);
-    assert!(look(&mut engine, 8, &[]).is_empty());
-}
-
-#[test]
-fn a_retracted_summary_keeps_its_counts() {
-    let mut engine = AlertEngine::new(config());
-    look(&mut engine, 0, &[]);
+    look(&mut engine, 1, &[node("old")]);
+    assert!(look(&mut engine, 2, &[]).is_empty(), "its cooldown runs");
     let bad: Vec<Problem> = (0..5).map(|n| node(&format!("n{n}"))).collect();
-    let summary = look(&mut engine, 1, &bad).pop().unwrap();
-    assert!(matches!(&summary, AlertEvent::Summary(s) if s.new == 2));
-    engine.retract(&summary);
-    let mut later = look(&mut engine, 2, &bad);
-    later.extend(look(&mut engine, 10, &bad));
-    let held = engine.take_fleet_summaries(at(10));
-    later.extend(combine_summaries(held));
-    assert_eq!(later, [summary]);
-}
-
-fn on(cluster: &Arc<str>, mut problem: Problem) -> Problem {
-    problem.id.cluster = Arc::clone(cluster);
-    problem
-}
-
-#[test]
-fn summaries_held_again_leave_at_the_next_pass_or_after_the_message_told() {
-    let names: Vec<Arc<str>> = ["a", "b", "c"].map(Arc::from).into();
-    let problems: Vec<Vec<Problem>> = names
-        .iter()
-        .map(|name| (0..8).map(|n| on(name, node(&format!("n{n}")))).collect())
-        .collect();
-    let observe = |engine: &mut AlertEngine, minute, problems: &[Vec<Problem>]| {
-        for (name, problems) in names.iter().zip(problems) {
-            engine
-                .observe(name, at(minute), ClusterSnapshot::complete(problems))
-                .unwrap();
-        }
-        engine.take_fleet_summaries(at(minute))
-    };
-    let start = || {
-        let mut engine = AlertEngine::new(config());
-        assert!(observe(&mut engine, 0, &vec![Vec::new(); 3]).is_empty());
-        let held = observe(&mut engine, 10, &problems);
-        assert_eq!(held.len(), 2, "the first cluster's went out as its own");
-        (engine, held)
-    };
-
-    let (mut engine, held) = start();
-    engine.hold_again(held.clone(), false);
-    assert_eq!(observe(&mut engine, 11, &problems), held);
-    assert!(observe(&mut engine, 12, &problems).is_empty(), "once");
-    assert!(observe(&mut engine, 30, &problems).is_empty());
-
-    let (mut engine, held) = start();
-    engine.hold_again(held[1..].to_vec(), true);
-    assert!(observe(&mut engine, 11, &problems).is_empty());
-    assert!(observe(&mut engine, 14, &problems).is_empty());
-    assert_eq!(observe(&mut engine, 15, &problems), held[1..]);
-    assert!(observe(&mut engine, 30, &problems).is_empty());
-
-    // One that left meanwhile takes its counts with it.
-    let (mut engine, held) = start();
-    engine.forget(&held[0].cluster);
-    engine.hold_again(held.clone(), false);
-    assert_eq!(engine.take_fleet_summaries(at(11)), held[1..]);
+    let dropped = look(&mut engine.clone(), 12, &bad);
+    assert!(dropped.iter().any(|e| matches!(e, AlertEvent::Resolved(_))));
+    assert!(dropped.iter().any(|e| matches!(e, AlertEvent::Summary(_))));
+    assert_eq!(look(&mut engine, 12, &bad), dropped);
+    assert!(look(&mut engine, 13, &bad).is_empty());
 }

@@ -172,7 +172,7 @@ impl super::AlertTracker {
 /// The inbox and the judge, run one after the other with nothing happening in between.
 pub(super) struct AlertTracker {
     pub(super) inbox: super::AlertTracker,
-    pub(super) judge: AlertJudge,
+    pub(super) judge: Arc<AlertJudge>,
     pub(super) grace: SignedDuration,
 }
 
@@ -184,7 +184,7 @@ impl AlertTracker {
     pub(super) fn with_config(run: String, config: AlertConfig) -> Self {
         Self {
             inbox: super::AlertTracker::new(run),
-            judge: AlertJudge::new(config),
+            judge: Arc::new(AlertJudge::new(config)),
             grace: config.coverage_loss_after,
         }
     }
@@ -196,7 +196,7 @@ impl AlertTracker {
         now: Timestamp,
     ) -> Vec<Notification> {
         let judged = self.start(inputs, now);
-        self.finish(judged, inputs)
+        self.finish(judged, inputs).expect("nothing changed")
     }
 
     /// Starts a pass, with its answer still on its way to the inbox.
@@ -204,17 +204,22 @@ impl AlertTracker {
         let view = self.view(inputs);
         let unacknowledged = self.inbox.begin(&view, true, now);
         let readings = inputs.iter().map(|input| input.reading);
-        Judged::of(&mut self.judge, view, readings, &unacknowledged, now)
+        Judged::of(&self.judge, view, readings, &unacknowledged, now)
     }
 
-    /// Takes the answer of a pass, with the clusters as `inputs` says by then.
+    /// Takes the answer of a pass, with the clusters as `inputs` says by then. `None` if it is
+    /// dropped.
     pub(super) fn finish(
         &mut self,
         judged: Judged,
         inputs: &[TrackerInput<'_>],
-    ) -> Vec<Notification> {
-        let view = self.view(inputs);
-        self.inbox.apply(judged, &view, &mut self.judge)
+    ) -> Option<Vec<Notification>> {
+        if !judged.holds(&self.view(inputs)) {
+            return None;
+        }
+        let (sent, judge) = self.inbox.apply(judged);
+        self.judge = judge;
+        Some(sent)
     }
 
     pub(super) fn view(&self, inputs: &[TrackerInput<'_>]) -> View {

@@ -1,22 +1,21 @@
 //! One alert pass, off the UI thread.
 //!
 //! [`AlertCenter`](super::AlertCenter) starts a pass with what every cluster's feed holds then
-//! ([`PassInput`]) and the time. [`AlertJudge`], which owns the alert engines, works it out in the
-//! background and answers with a [`Judged`]. The inbox stays on the UI thread, which takes the
-//! answer in [`AlertTracker::apply`]: that work grows with the alerts to report, not with the
-//! problems judged.
+//! ([`PassInput`]) and the time. A background task judges it on a copy of the [`AlertJudge`], which
+//! holds the alert engines, and answers with a [`Judged`]: what to report, and the judge as the pass
+//! leaves it. The inbox stays on the UI thread, where [`AlertTracker::apply`] enters the answer.
+//! That work grows with the alerts to report, not with the problems judged.
 //!
-//! - **One at a time, in order.** The judge moves into the running pass and back with its answer,
-//!   so a second pass can't start before. One asked for meanwhile starts once the answer is in.
-//! - **What was done meanwhile wins.** [`View`] is what the UI thread knew as the pass started. It
-//!   is taken again for the answer. What was judged of a cluster that changed in between is given
-//!   back to the engine ([`AlertEngine::retract`]), so it changes nothing here, and a later pass
-//!   reports it if it still holds. An alert of a cluster muted in between is recorded, not sent.
-//! - **Timed by its start.** Hold-downs, cooldowns and an incident's time count from when the
-//!   pass read the feeds, however late its answer is.
-//! - **All or nothing.** A pass runs on a copy of the judge. If it panics, the judge comes back as
-//!   it was before: open alerts stay open, nothing told is told again, and what the failed pass
-//!   would have found is found by the next one that works.
+//! - **Whole or not at all.** [`View`] is what decides a pass besides the feeds. It is taken again
+//!   when the answer arrives. If any of it changed, the answer and its judge are dropped, the judge
+//!   from before stays, and another pass starts from what holds now. So what is done on the UI
+//!   thread while a pass runs always wins, and a dropped pass leaves no trace.
+//! - **One at a time, in order.** Every pass starts from the judge the last one taken left.
+//! - **Never starved.** After [`MAX_DISCARDED`](super::MAX_DISCARDED) dropped in a row, one pass
+//!   runs on the UI thread, where nothing changes meanwhile.
+//! - **A panic is a dropped pass.** It is shown in the Alerts view until a pass works.
+//! - **Timed by its start.** Hold-downs, cooldowns and an incident's time count from when the pass
+//!   read the feeds, however late its answer is.
 
 // module-tests: alert_pass_tests.rs
 
@@ -25,11 +24,11 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use flint_core::alerts::{
-    AlertConfig, AlertEngine, AlertEvent, AlertKey, AlertSummary, ClusterLimitReached,
-    ClusterSnapshot, CoverageLoss, combine_summaries,
+    AlertConfig, AlertEngine, AlertEvent, AlertKey, ClusterLimitReached, ClusterSnapshot,
+    CoverageLoss,
 };
 use flint_core::discovery::ClusterDiscovery;
-use flint_core::problems::ProblemKind;
+use flint_core::problems::{Problem, ProblemKind};
 use flint_core::suppressions::Suppression;
 use flint_core::telemetry::{Availability, KeptCoverage, TelemetrySnapshot};
 use flint_core::thresholds::Thresholds;
@@ -42,8 +41,8 @@ use super::{
 };
 use crate::notifications::Notification;
 
-/// What the UI thread knows of one cluster, besides what its feed holds.
-#[derive(Clone, Debug)]
+/// What decides a pass for one cluster, besides what its feed holds.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Standing {
     pub(super) cluster: Arc<str>,
     pub(super) origin: AlertOrigin,
@@ -58,33 +57,16 @@ pub(super) struct Standing {
     /// Notifications are on for it. Off, its incidents are still followed and listed, and only
     /// the OS notification is left out.
     pub(super) deliver: bool,
-    /// How often its notifications were turned off in this run.
+    /// How often its notifications were turned off in this run. What was counted before the last
+    /// time is never sent.
     pub(super) turned_off: u64,
     /// The suppressions set for it.
     pub(super) rules: Vec<Suppression>,
     pub(super) thresholds: Thresholds,
 }
 
-impl Standing {
-    /// Whether what a pass that started at `then` judged may still be told.
-    fn still_holds(&self, then: &Self) -> bool {
-        self.origin == then.origin && self.followed && (self.watching || !then.watching)
-    }
-
-    /// Whether the rules that decide what counts as a problem are those of `then`.
-    fn same_rules(&self, then: &Self) -> bool {
-        self.rules == then.rules && self.thresholds == then.thresholds
-    }
-
-    /// Whether what was judged under `then` may be sent: never what arose before notifications
-    /// were turned off, even if they are back on.
-    fn sends(&self, then: &Self) -> bool {
-        self.deliver && self.turned_off == then.turned_off
-    }
-}
-
-/// What the UI thread knows of every cluster at one moment.
-#[derive(Clone, Debug)]
+/// What decides a pass, besides what the feeds hold and the time.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct View {
     /// How long a cluster kept watching may go without a full check.
     pub(super) grace: SignedDuration,
@@ -139,7 +121,7 @@ impl Held {
     }
 
     /// Whether its feed hides a problem under a suppression.
-    pub(super) fn suppresses(&self) -> bool {
+    fn suppresses(&self) -> bool {
         matches!(self, Self::Feed { snapshot, .. } | Self::Kept { snapshot, .. }
             if !snapshot.suppressed.is_empty())
     }
@@ -175,43 +157,53 @@ pub(super) struct Unacknowledged {
 
 /// Everything a pass reads.
 pub(super) struct PassInput {
-    pub(super) view: View,
+    view: View,
     /// What is known of each of [`View::clusters`], in its order.
-    pub(super) held: Vec<Held>,
-    pub(super) unacknowledged: Vec<Unacknowledged>,
-    pub(super) now: Timestamp,
+    held: Vec<Held>,
+    unacknowledged: Vec<Unacknowledged>,
+    now: Timestamp,
 }
 
 impl PassInput {
-    /// Runs the pass. The feeds' snapshots are let go of here too: the last holder of one frees
-    /// every problem in it.
-    pub(super) fn judge(self, judge: AlertJudge) -> Answer {
-        let mut trial = judge.clone();
-        // On macOS a panic that leaves a background task ends the app. What it may leave half
-        // done is the copy, which is dropped.
-        let judged = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let readings = self.held.iter().map(Held::reading);
-            Judged::of(
-                &mut trial,
-                self.view,
-                readings,
-                &self.unacknowledged,
-                self.now,
-            )
-        }));
-        match judged {
-            Ok(judged) => (trial, Some(judged)),
-            Err(_) => (judge, None),
+    /// Brings `inbox` in line with `view`, and gathers what a pass over it reads.
+    pub(super) fn new(
+        inbox: &mut AlertTracker,
+        view: View,
+        held: Vec<Held>,
+        now: Timestamp,
+    ) -> Self {
+        let suppressing = held.iter().any(Held::suppresses)
+            || view
+                .clusters
+                .iter()
+                .any(|cluster| !cluster.rules.is_empty());
+        let unacknowledged = inbox.begin(&view, suppressing, now);
+        Self {
+            view,
+            held,
+            unacknowledged,
+            now,
         }
+    }
+
+    /// Runs the pass, leaving `judge` as it is. `None` if it panicked. The feeds' snapshots are let
+    /// go of here too: the last holder of one frees every problem in it.
+    pub(super) fn judge(self, judge: &AlertJudge) -> Option<Judged> {
+        // On macOS a panic that leaves a background task ends the app. Only the copy can be left
+        // half done, and it is dropped.
+        std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let readings = self.held.iter().map(Held::reading);
+            Judged::of(judge, self.view, readings, &self.unacknowledged, self.now)
+        }))
+        .ok()
     }
 }
 
-/// The judge, with what the pass decided. `None` if the pass failed, with the judge as before it.
-pub(super) type Answer = (AlertJudge, Option<Judged>);
-
-/// What a pass decided.
+/// The answer of a pass.
 pub(super) struct Judged {
-    /// What the UI thread knew as the pass started.
+    /// The judge as the pass leaves it.
+    judge: Arc<AlertJudge>,
+    /// What the pass went by.
     view: View,
     pub(super) now: Timestamp,
     found: Found,
@@ -220,36 +212,45 @@ pub(super) struct Judged {
 impl Judged {
     /// A pass over the clusters of `view`, with what `readings` says of each in the same order.
     pub(super) fn of<'a>(
-        judge: &mut AlertJudge,
+        judge: &AlertJudge,
         view: View,
         readings: impl Iterator<Item = Reading<'a>>,
         unacknowledged: &[Unacknowledged],
         now: Timestamp,
     ) -> Self {
+        let mut judge = judge.clone();
         judge.set_coverage_loss_after(view.grace);
         let found = judge.observe(&view.clusters, readings, unacknowledged, now);
-        Self { view, now, found }
+        Self {
+            judge: Arc::new(judge),
+            view,
+            now,
+            found,
+        }
+    }
+
+    /// Whether it still holds, with `view` what decides a pass now.
+    pub(super) fn holds(&self, view: &View) -> bool {
+        self.view == *view
     }
 }
 
 /// What a pass found.
 #[derive(Default)]
-pub(super) struct Found {
-    /// What to report of each cluster, in the order to report it.
+struct Found {
+    /// What to report of each cluster, in the order to report it. A message about several clusters
+    /// is with the first of them.
     events: Vec<(Arc<str>, AlertEvent)>,
-    /// The summaries the app-wide budget held back, of the clusters that notify and of those that
-    /// do not.
-    fleet: [Vec<AlertSummary>; 2],
     /// Clusters this pass could check for every kind of problem.
     checked: BTreeSet<Arc<str>>,
-    /// The cluster and tag of each alert in the inbox whose problem is suppressed.
-    suppressed: Vec<(Arc<str>, String)>,
+    /// The tag of each alert in the inbox whose problem is suppressed.
+    suppressed: Vec<String>,
 }
 
 /// A pass under way.
 pub(super) struct Running {
-    /// Gives the judge back with its answer, once.
-    pub(super) answer: async_channel::Receiver<Answer>,
+    /// Gives its answer, once: `None` if it failed.
+    pub(super) answer: async_channel::Receiver<Option<Judged>>,
     /// Takes the answer on the UI thread.
     pub(super) taking: Task<()>,
 }
@@ -265,6 +266,8 @@ pub struct AlertJudge {
     pub(super) quiet: HashSet<Arc<str>>,
     pub(super) origins: HashMap<Arc<str>, AlertOrigin>,
     unwatched_since: HashMap<Arc<str>, Timestamp>,
+    /// [`Standing::turned_off`] of each cluster in its last pass.
+    turned_off: HashMap<Arc<str>, u64>,
     /// Makes a pass panic once it has judged every cluster.
     #[cfg(test)]
     pub(super) panics: bool,
@@ -278,6 +281,7 @@ impl AlertJudge {
             quiet: HashSet::new(),
             origins: HashMap::new(),
             unwatched_since: HashMap::new(),
+            turned_off: HashMap::new(),
             #[cfg(test)]
             panics: false,
         }
@@ -295,21 +299,18 @@ impl AlertJudge {
         self.unwatched_since.remove(cluster);
     }
 
-    /// Moves `cluster`'s incident state to the engine of its new kind, so what was open stays
-    /// open there: nothing raised again, and a recovery still reported.
-    fn switch_engine(&mut self, cluster: &Arc<str>, deliver: bool) {
-        let (from, to) = if deliver {
-            (&mut self.quiet_engine, &mut self.engine)
-        } else {
-            (&mut self.engine, &mut self.quiet_engine)
-        };
-        if let Some(history) = from.take_history(cluster) {
-            to.adopt_history(cluster, history);
-        }
+    /// Moves `cluster`'s incident state to the engine that follows it while notifications are on,
+    /// if `deliver`, or off. What was open stays open there: nothing raised again, and a recovery
+    /// still reported. What was waiting for a summary is dropped.
+    fn carry(&mut self, cluster: &Arc<str>, deliver: bool) {
+        let history = self.engine_of(cluster).take_history(cluster);
         if deliver {
             self.quiet.remove(cluster);
         } else {
             self.quiet.insert(Arc::clone(cluster));
+        }
+        if let Some(history) = history {
+            self.engine_of(cluster).adopt_history(cluster, history);
         }
     }
 
@@ -333,6 +334,7 @@ impl AlertJudge {
             self.forget(&cluster);
         }
         self.quiet.retain(|known| listed.contains(&**known));
+        self.turned_off.retain(|known, _| listed.contains(&**known));
         let mut found = Found::default();
         for (input, reading) in clusters.iter().zip(readings) {
             // A context that now means another cluster shares no history with the old one.
@@ -344,10 +346,25 @@ impl AlertJudge {
                 self.forget(&input.cluster);
             }
             // Turning notifications on or off for a cluster carries its state to the engine of
-            // its new kind. Its alerts stay listed.
-            if self.quiet.contains(&input.cluster) == input.deliver {
-                self.switch_engine(&input.cluster, input.deliver);
+            // its new kind. Its alerts stay listed. Off and on again since the last pass, it goes
+            // through the same step, which drops what was counted for a summary.
+            let turned_off = (self.turned_off).insert(Arc::clone(&input.cluster), input.turned_off);
+            if self.quiet.contains(&input.cluster) == input.deliver
+                || turned_off.is_some_and(|before| before != input.turned_off)
+            {
+                self.carry(&input.cluster, input.deliver);
             }
+            let late = hide_late(input, reading, now);
+            let reading = match (&late, reading) {
+                (Some(snapshot), Reading::Feed { discovery, .. }) => Reading::Feed {
+                    snapshot,
+                    discovery,
+                },
+                (Some(snapshot), Reading::Kept { coverage, .. }) => {
+                    Reading::Kept { snapshot, coverage }
+                }
+                _ => reading,
+            };
             let events = match reading {
                 Reading::NotWatched if !input.watching => {
                     self.note_unwatched(&input.cluster, now);
@@ -386,10 +403,18 @@ impl AlertJudge {
         }
         #[cfg(test)]
         assert!(!self.panics, "a pass made to fail");
-        found.fleet = [
-            self.engine.take_fleet_summaries(now),
-            self.quiet_engine.take_fleet_summaries(now),
-        ];
+        for engine in [&mut self.engine, &mut self.quiet_engine] {
+            let cluster = match engine.take_fleet_summary(now) {
+                Some(AlertEvent::FleetSummary(fleet)) => {
+                    (Arc::clone(&fleet.first), AlertEvent::FleetSummary(fleet))
+                }
+                Some(AlertEvent::Summary(one)) => {
+                    (Arc::clone(&one.cluster), AlertEvent::Summary(one))
+                }
+                _ => continue,
+            };
+            found.events.push(cluster);
+        }
         found
     }
 
@@ -513,6 +538,31 @@ impl AlertJudge {
     }
 }
 
+/// What `reading` holds with the problems `input`'s suppressions hide left out, if it still shows
+/// any: a feed follows a new rule a moment later, and until then would have them told.
+fn hide_late(input: &Standing, reading: Reading<'_>, now: Timestamp) -> Option<TelemetrySnapshot> {
+    let (Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. }) = reading else {
+        return None;
+    };
+    let server = input.origin.pin.server.as_deref()?;
+    let hides =
+        |problem: &Problem| (input.rules.iter()).any(|rule| rule.matches(server, problem, now));
+    if !snapshot.problems.iter().any(hides) {
+        return None;
+    }
+    let key = |problem: &Problem| {
+        AlertKey::of(problem.kind(), &problem.id.subject, problem.owner.as_ref())
+    };
+    let (hidden, shown): (Vec<_>, Vec<_>) = snapshot.problems.iter().cloned().partition(hides);
+    let mut snapshot = snapshot.clone();
+    // Several problems can share one alert. It stays open while any of them shows.
+    let open: HashSet<AlertKey> = shown.iter().map(key).collect();
+    let hidden = hidden.iter().map(key).filter(|key| !open.contains(key));
+    snapshot.suppressed.extend(hidden);
+    snapshot.problems = shown.into();
+    Some(snapshot)
+}
+
 impl Found {
     /// Notes which of `unacknowledged` are about a problem `snapshot` suppresses.
     fn note_suppressed(
@@ -534,7 +584,7 @@ impl Found {
                         && server == Some(alert.server.as_str())
                         && keys.contains(&alert.key)
                 })
-                .map(|alert| (Arc::clone(&input.cluster), alert.tag.clone())),
+                .map(|alert| alert.tag.clone()),
         );
     }
 }
@@ -584,89 +634,35 @@ impl AlertTracker {
             .collect()
     }
 
-    /// Takes the answer of a pass, with `now` what the UI thread knows as it arrives. Returns what
-    /// to send. What no longer holds goes back to `judge`; see the [module docs](self).
-    pub(super) fn apply(
-        &mut self,
-        judged: Judged,
-        now: &View,
-        judge: &mut AlertJudge,
-    ) -> Vec<Notification> {
+    /// Enters the answer of a pass that still [holds](Judged::holds). Returns what to send, and the
+    /// judge to go on with.
+    pub(super) fn apply(&mut self, judged: Judged) -> (Vec<Notification>, Arc<AlertJudge>) {
         let Judged {
+            judge,
             view,
-            now: at,
+            now,
             found,
         } = judged;
-        let (then, current) = (view.by_cluster(), now.by_cluster());
-        // Each cluster as the pass saw it and as it is, if what was judged of it still holds.
-        let standing = |cluster: &str| {
-            let (then, now) = (*then.get(cluster)?, *current.get(cluster)?);
-            now.still_holds(then).then_some((then, now))
-        };
         self.checked = found.checked;
-        self.checked.retain(|cluster| standing(cluster).is_some());
-        for (cluster, tag) in found.suppressed {
-            if standing(&cluster).is_some_and(|(then, now)| now.same_rules(then)) {
-                self.acknowledge(&tag);
-                if self
-                    .find(&tag)
-                    .is_some_and(|entry| entry.delivery == Delivery::AwaitingPermission)
-                {
-                    self.delivered(&tag, Delivery::Cancelled);
-                }
+        for tag in found.suppressed {
+            self.acknowledge(&tag);
+            if self
+                .find(&tag)
+                .is_some_and(|entry| entry.delivery == Delivery::AwaitingPermission)
+            {
+                self.delivered(&tag, Delivery::Cancelled);
             }
         }
+        let clusters = view.by_cluster();
         let mut sent = Vec::new();
-        let mut unused = Vec::new();
         for (cluster, event) in found.events {
-            let held = standing(&cluster).filter(|(then, current)| match &event {
-                AlertEvent::Raised(_) | AlertEvent::Resolved(_) => current.same_rules(then),
-                AlertEvent::ClusterUnavailable { .. } => {
-                    !current.watching || now.grace == view.grace
-                }
-                _ => true,
-            });
-            let Some((then, now)) = held else {
-                unused.push((cluster, event));
+            let Some(of) = clusters.get(&*cluster) else {
                 continue;
             };
-            // A summary counts what arose while notifications were off.
-            let summary = matches!(event, AlertEvent::Summary(_));
-            let send = now.sends(then) && (then.deliver || !summary);
-            let notification = self.enter(event, &now.origin, &now.label, send, at);
-            sent.extend(send.then_some(notification));
+            let notification = self.enter(event, &of.origin, &of.label, of.deliver, now);
+            sent.extend(of.deliver.then_some(notification));
         }
-        for (cluster, event) in unused.iter().rev() {
-            judge.engine_of(cluster).retract(event);
-        }
-        let engines = [&mut judge.engine, &mut judge.quiet_engine];
-        for (engine, held) in engines.into_iter().zip(found.fleet) {
-            if held.is_empty() {
-                continue;
-            }
-            let (mut to_send, mut to_record, mut unused) = (Vec::new(), Vec::new(), Vec::new());
-            for summary in held {
-                match standing(&summary.cluster) {
-                    Some((then, now)) if then.deliver && now.sends(then) => to_send.push(summary),
-                    Some(_) => to_record.push(summary),
-                    None => unused.push(summary),
-                }
-            }
-            let told = !to_send.is_empty() || !to_record.is_empty();
-            engine.hold_again(unused, told);
-            for (summaries, send) in [(to_send, true), (to_record, false)] {
-                let Some(first) = summaries.first().map(|s| Arc::clone(&s.cluster)) else {
-                    continue;
-                };
-                if let (Some(event), Some((_, now))) =
-                    (combine_summaries(summaries), standing(&first))
-                {
-                    let notification = self.enter(event, &now.origin, &now.label, send, at);
-                    sent.extend(send.then_some(notification));
-                }
-            }
-        }
-        sent
+        (sent, judge)
     }
 }
 

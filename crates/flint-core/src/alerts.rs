@@ -1004,61 +1004,52 @@ impl FleetBudget {
             return Some(event);
         }
         if let AlertEvent::Summary(summary) = &event {
-            self.hold(summary);
+            let held = self.held.entry(Arc::clone(&summary.cluster)).or_default();
+            held.new = held.new.saturating_add(summary.new);
+            held.resolved = held.resolved.saturating_add(summary.resolved);
+            held.untracked = held.untracked.saturating_add(summary.untracked);
+            held.highest = held.highest.max(summary.highest);
             return None;
         }
         Some(event)
     }
 
-    /// Adds a cluster's summary to what waits for the combined one.
-    fn hold(&mut self, summary: &AlertSummary) {
-        let held = self.held.entry(Arc::clone(&summary.cluster)).or_default();
-        held.new = held.new.saturating_add(summary.new);
-        held.resolved = held.resolved.saturating_add(summary.resolved);
-        held.untracked = held.untracked.saturating_add(summary.untracked);
-        held.highest = held.highest.max(summary.highest);
-    }
-
-    /// Everything held, by cluster name and at most once per window.
-    fn take_held(&mut self) -> Vec<AlertSummary> {
+    /// Everything held, at most once per window: a single cluster's as its own summary.
+    fn take_combined(&mut self) -> Option<AlertEvent> {
         if self.combined_sent || self.held.is_empty() {
-            return Vec::new();
+            return None;
         }
         self.combined_sent = true;
-        std::mem::take(&mut self.held)
-            .into_iter()
-            .map(|(cluster, held)| AlertSummary {
-                cluster,
-                new: held.new,
-                resolved: held.resolved,
-                untracked: held.untracked,
-                highest: held.highest,
+        let held = std::mem::take(&mut self.held);
+        let clusters = saturating_u32(held.len());
+        let first = held.keys().next().map(Arc::clone)?;
+        let total = held
+            .values()
+            .fold(HeldCounts::default(), |sum, one| HeldCounts {
+                new: sum.new.saturating_add(one.new),
+                resolved: sum.resolved.saturating_add(one.resolved),
+                untracked: sum.untracked.saturating_add(one.untracked),
+                highest: sum.highest.max(one.highest),
+            });
+        Some(if clusters == 1 {
+            AlertEvent::Summary(AlertSummary {
+                cluster: first,
+                new: total.new,
+                resolved: total.resolved,
+                untracked: total.untracked,
+                highest: total.highest,
             })
-            .collect()
+        } else {
+            AlertEvent::FleetSummary(FleetSummary {
+                first,
+                clusters,
+                new: total.new,
+                resolved: total.resolved,
+                untracked: total.untracked,
+                highest: total.highest,
+            })
+        })
     }
-}
-
-/// One message for the summaries of several clusters, in their order: a single cluster's is sent
-/// as its own.
-pub fn combine_summaries(mut held: Vec<AlertSummary>) -> Option<AlertEvent> {
-    if held.len() < 2 {
-        return held.pop().map(AlertEvent::Summary);
-    }
-    let mut total = FleetSummary {
-        first: Arc::clone(&held[0].cluster),
-        clusters: saturating_u32(held.len()),
-        new: 0,
-        resolved: 0,
-        untracked: 0,
-        highest: None,
-    };
-    for one in &held {
-        total.new = total.new.saturating_add(one.new);
-        total.resolved = total.resolved.saturating_add(one.resolved);
-        total.untracked = total.untracked.saturating_add(one.untracked);
-        total.highest = total.highest.max(one.highest);
-    }
-    Some(AlertEvent::FleetSummary(total))
 }
 
 impl ClusterState {
@@ -1161,7 +1152,8 @@ struct Seen {
 
 /// The alert decisions for a set of clusters; see the [module docs](self).
 ///
-/// A copy taken before a pass takes back all of that pass, and shares the names it holds.
+/// A pass over a copy can be dropped whole, leaving no trace here. A copy shares the names it
+/// holds, so it costs no allocation per problem.
 #[derive(Clone, Debug, Default)]
 pub struct AlertEngine {
     config: AlertConfig,
@@ -1351,83 +1343,9 @@ impl AlertEngine {
     }
 
     /// What the app-wide budget held back, at most once per window. Call after each full pass.
-    /// [`combine_summaries`] makes them one message, and [`Self::hold_again`] takes back those it
-    /// left out.
-    pub fn take_fleet_summaries(&mut self, now: Timestamp) -> Vec<AlertSummary> {
+    pub fn take_fleet_summary(&mut self, now: Timestamp) -> Option<AlertEvent> {
         self.fleet.roll(now, &self.config);
-        self.fleet.take_held()
-    }
-
-    /// Takes back an event of the last pass that the caller could not use, because its cluster
-    /// changed while the pass ran. Nothing is lost and nothing is sent twice: a pass that still
-    /// finds the same sends it again. Give several back newest first. A [`FleetSummary`] is taken
-    /// back by [`Self::hold_again`].
-    ///
-    /// - A raised group is forgotten, so it raises again where it is still seen.
-    /// - A resolved group is [`OpenAlertState::Unknown`], as after any gap in its data, so it
-    ///   resolves after a full cooldown clear.
-    pub fn retract(&mut self, event: &AlertEvent) {
-        let cluster = match event {
-            AlertEvent::Raised(alert) | AlertEvent::Resolved(alert) => &alert.cluster,
-            AlertEvent::Summary(summary) => &summary.cluster,
-            AlertEvent::ClusterUnavailable { cluster, .. }
-            | AlertEvent::ClusterAvailable { cluster } => cluster,
-            AlertEvent::FleetSummary(_) => return,
-        };
-        let Some(state) = self.clusters.get_mut(cluster) else {
-            return;
-        };
-        match event {
-            AlertEvent::Raised(alert) => {
-                state.tracked.remove(&alert.key);
-                state.window.raised = state.window.raised.saturating_sub(1);
-                self.fleet.raised = self.fleet.raised.saturating_sub(1);
-            }
-            AlertEvent::Resolved(alert) => {
-                state.tracked.insert(
-                    Arc::new(alert.key.clone()),
-                    Tracked {
-                        status: Status::Unknown,
-                        raised: true,
-                        affected: alert.affected,
-                        summary: alert.summary,
-                    },
-                );
-                state.window.resolved = state.window.resolved.saturating_sub(1);
-                self.fleet.resolved = self.fleet.resolved.saturating_sub(1);
-            }
-            AlertEvent::Summary(summary) => {
-                let window = &mut state.window;
-                window.pending_new += summary.new;
-                window.pending_resolved += summary.resolved;
-                window.pending_untracked += summary.untracked;
-                window.pending_highest = window.pending_highest.max(summary.highest);
-                window.summary_sent = false;
-                self.fleet.summaries = self.fleet.summaries.saturating_sub(1);
-            }
-            AlertEvent::ClusterUnavailable { .. } => {
-                state.unavailable_reported = false;
-                state.unavailable_announced = None;
-                self.availability.sent = self.availability.sent.saturating_sub(1);
-            }
-            AlertEvent::ClusterAvailable { .. } => {
-                state.unavailable_reported = true;
-                self.availability.sent = self.availability.sent.saturating_sub(1);
-            }
-            AlertEvent::FleetSummary(_) => {}
-        }
-    }
-
-    /// Takes back `unused` of the last [`Self::take_fleet_summaries`]. Their counts leave with the
-    /// next message about several clusters: at the next pass, or in the next window if this one's
-    /// message was `told` with the other clusters.
-    pub fn hold_again(&mut self, unused: Vec<AlertSummary>, told: bool) {
-        for summary in unused {
-            if self.clusters.contains_key(&summary.cluster) {
-                self.fleet.hold(&summary);
-            }
-        }
-        self.fleet.combined_sent = told;
+        self.fleet.take_combined()
     }
 
     /// The groups tracked for a cluster, most urgent first.
