@@ -838,12 +838,12 @@ impl ProblemOwner {
 
 /// The outcome of reading a cluster's ReplicaSets, for [`ReplicaSetIndex::from_read`].
 #[derive(Clone, Copy, Debug)]
-pub enum ReplicaSetRead<'a> {
+pub enum ReplicaSetRead<I> {
     /// Every ReplicaSet the pods being classified could belong to.
-    Complete(&'a [ReplicaSet]),
+    Complete(I),
     /// Some ReplicaSets, such as a list that failed part way through its pages. A ReplicaSet
     /// missing from these says nothing about the pod that names it, so they are not used.
-    Partial(&'a [ReplicaSet]),
+    Partial(I),
     /// The read failed.
     Failed,
 }
@@ -875,11 +875,13 @@ impl<'a> FromIterator<&'a ObjectMeta> for ReplicaSetIndex<'a> {
 impl<'a> ReplicaSetIndex<'a> {
     /// The index for the outcome of a read. Only a complete read can resolve an owner: a partial
     /// or failed one is [`Self::unavailable`], never an empty set of owners.
-    pub fn from_read(read: ReplicaSetRead<'a>) -> Self {
+    pub fn from_read(read: ReplicaSetRead<impl IntoIterator<Item = &'a ReplicaSet>>) -> Self {
         match read {
-            ReplicaSetRead::Complete(replica_sets) => {
-                Self::complete(replica_sets.iter().map(|replica_set| &replica_set.metadata))
-            }
+            ReplicaSetRead::Complete(replica_sets) => Self::complete(
+                replica_sets
+                    .into_iter()
+                    .map(|replica_set| &replica_set.metadata),
+            ),
             ReplicaSetRead::Partial(_) | ReplicaSetRead::Failed => Self::unavailable(),
         }
     }
@@ -1549,16 +1551,16 @@ impl Classifier {
     /// problem is left out: unready or failing pods report no metrics, and the workload's own
     /// problem says more. It still counts in `history`, so it is reported at once if the
     /// workload recovers and the autoscaler still cannot read its metrics.
-    pub fn hpas(
+    pub fn hpas<'a>(
         &self,
-        hpas: &[HorizontalPodAutoscaler],
+        hpas: impl IntoIterator<Item = &'a HorizontalPodAutoscaler>,
         others: &[Problem],
         history: &mut ScalerHistory,
     ) -> Vec<Problem> {
         let troubled: HashSet<(&str, ProblemOwner)> =
             others.iter().filter_map(Problem::workload).collect();
         let found = hpas
-            .iter()
+            .into_iter()
             .filter_map(|hpa| {
                 let problem = self.hpa_seen(hpa, history)?;
                 let metrics = problem.reason.is_some_and(ProblemReason::is_metric_read);

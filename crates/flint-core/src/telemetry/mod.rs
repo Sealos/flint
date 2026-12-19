@@ -29,6 +29,14 @@
 //! of the snapshot stay unknown. Those polls, and the one of pod usage, run only while a reader
 //! holds a [`SideInterest`] in them: alerting reads none of them.
 //!
+//! # Locking
+//!
+//! Watches change the stores under one lock, held only for the change. A pass takes a snapshot of
+//! every kind under that lock, so it sees one moment of the cluster, and judges it after letting
+//! go: a watch update never waits for a pass. The snapshot shares the objects, so it costs a
+//! reference for every 128 objects and one sum per node. A change during a pass leaves the feed
+//! marked as changed, so another pass follows. Passes of a feed run one after another.
+//!
 //! # Bounds
 //!
 //! Objects are cut down to what classification reads, and pods' requests and limits to per-node
@@ -39,6 +47,7 @@
 mod board;
 mod capacity;
 mod checked;
+mod chunks;
 mod demand;
 mod external_secrets;
 mod feed;
@@ -52,7 +61,7 @@ mod side;
 mod usage;
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -85,7 +94,7 @@ pub(crate) use feed::NamespaceProblemLane;
 pub use kept_discovery::KeptCoverage;
 pub(crate) use kept_discovery::{DiscoveryPace, KeptDiscovery};
 pub use objects::MAX_OBJECTS_PER_KIND;
-use objects::Stores;
+use objects::{Stores, StoresSnapshot};
 pub use pods::{Controllers, PodIndex, PodOwner, PodRecord};
 use side::SideFeed;
 pub use side::{PodKey, SideRead, SideReads, UsageRead};
@@ -545,6 +554,10 @@ struct Shared {
     gitops_after: AtomicU32,
     /// Seconds an autoscaler may stay at its limit before it is a problem. Read on every pass.
     at_limit_after: AtomicU32,
+    /// The feed was stopped or dropped: a pass still judging publishes nothing.
+    stopped: AtomicBool,
+    #[cfg(test)]
+    during_pass: problems::PassHook,
 }
 
 impl Shared {
@@ -559,6 +572,9 @@ impl Shared {
             gitops_after: AtomicU32::new(waits.gitops_after),
             pending_after: AtomicU32::new(waits.pending_after),
             at_limit_after: AtomicU32::new(waits.at_limit_after),
+            stopped: AtomicBool::new(false),
+            #[cfg(test)]
+            during_pass: Default::default(),
         }
     }
 
@@ -574,6 +590,11 @@ impl Shared {
 
     fn stores(&self) -> MutexGuard<'_, Stores> {
         self.stores.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The stores at one moment, to read without holding up the watches.
+    fn snapshot(&self) -> StoresSnapshot {
+        self.stores().snapshot()
     }
 
     fn set_metrics(&self, check: MetricsCheck) {
@@ -813,9 +834,25 @@ impl Telemetry {
         self.latest.changed().await.is_ok()
     }
 
-    /// Stops every task and waits until they have ended.
+    /// Stops every task and waits until they have ended. Nothing is published once this has begun.
     pub async fn stop(mut self) {
+        self.stop_publishing();
         self.tasks.shutdown().await;
+    }
+
+    /// Has a pass still judging publish nothing. Aborting its task is not enough: it ends only at
+    /// its next await, which comes after it publishes.
+    fn stop_publishing(&self) {
+        self.shared.stopped.store(true, Ordering::Release);
+        // A pass checks the flag and publishes under the channel's write lock, so this waits for
+        // one that passed the check, and any later one sees the flag.
+        drop(self.latest.borrow());
+    }
+}
+
+impl Drop for Telemetry {
+    fn drop(&mut self) {
+        self.stop_publishing();
     }
 }
 
