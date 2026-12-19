@@ -340,9 +340,8 @@ async fn home_keeps_the_active_cluster(cx: &mut TestAppContext) {
     assert!(!shown(cx, &t, "home"));
 }
 
-// #1261: the selected cluster the sidebar calls watching is watching on Home too, with a card
-// read from its own feed's board entry, not a "not watched" row. Selecting another cluster puts
-// it back in the list.
+// #1261, #1214: the selected cluster gets a card as soon as its feed starts, even before
+// its first read. Selecting another cluster puts it back in the list.
 #[gpui_kit::test]
 async fn the_selected_cluster_is_watching_on_home_as_in_the_sidebar(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -396,7 +395,7 @@ async fn the_selected_cluster_is_watching_on_home_as_in_the_sidebar(cx: &mut Tes
             .iter()
             .map(|card| (card.cluster.as_str(), card.status))
             .collect::<Vec<_>>(),
-        [("kind-alpha", "watching")]
+        [("kind-alpha", "starting")]
     );
     assert_eq!(unwatched, [row("kind-beta", true)]);
 
@@ -1493,6 +1492,13 @@ async fn a_selected_cluster_needing_confirmation_is_watching_with_its_counts(
     // reads none, and then Home over it.
     dispatch(cx, &t, "workspace::OpenView", json!({"kind": "nodes"}));
     dispatch(cx, &t, "workspace::OpenHome", json!(null));
+    // Wait for the checked feed to reach the asynchronously built card.
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        matches!(workspace.read(cx).home_state(cx), Main::Home { watched, .. }
+            if watched.iter().any(|w| w.cluster == "b" && w.status == "watching"))
+    })
+    .await;
     render(cx, &t);
     let Main::Home { watched, .. } = state(cx, &t).main else {
         panic!("not the home screen");

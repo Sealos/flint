@@ -1254,7 +1254,7 @@ mod tests {
 
         // Carried values never fold.
         let mut carried_card = make_card("car", CardState::Live, None);
-        carried_card.carried = true;
+        carried_card.card.carried = true;
         assert!(!is_healthy_checked(&watched(
             "car",
             "car",

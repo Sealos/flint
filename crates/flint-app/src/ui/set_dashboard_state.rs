@@ -13,7 +13,7 @@ fn state_name(card: &SetCard) -> &'static str {
         CardState::Partial(_) => "partial",
         CardState::Waiting => "waiting",
         CardState::Unavailable(_) => "unavailable",
-        CardState::Blocked(_) => "blocked",
+        CardState::Blocked(_) | CardState::Paused(_) => "blocked",
     }
 }
 

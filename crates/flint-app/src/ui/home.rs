@@ -25,7 +25,7 @@ use jiff::Timestamp;
 use super::cluster_tag::tag_dot;
 use super::clusters::{Coverage, CoverageView as _};
 use super::dashboard::cluster_card::{
-    self, CARD_WIDTH, CardActions, CardLayout, CardState, ClusterCard, ClusterRead, render_card,
+    self, CARD_WIDTH, CardActions, CardLayout, ClusterCard, ClusterRead, ReadPhase, render_card,
 };
 use super::dashboard::cross_cluster::CrossClusterProblems;
 use super::fleet_view::home::HomeFleet;
@@ -325,9 +325,6 @@ pub(super) struct HomeCard {
     pub latest_alert: Option<String>,
     /// Seconds since its feed last read the cluster, when it has read it at all.
     pub age: Option<u64>,
-    /// Its values were read by an earlier feed, and the one serving it now has not read yet:
-    /// shown, but no check of the cluster now ([`flint_core::telemetry::ClusterTelemetry::carried`]).
-    pub carried: bool,
 }
 
 /// A card's values older than this are drawn as stale. A feed that reads its cluster refreshes
@@ -401,7 +398,7 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
                     Some(now.duration_since(seen).as_secs().max(0).unsigned_abs())
                 }
             });
-            let carried = telemetry.is_some_and(|t| t.carried);
+
             let (card, lists) = cluster_card::card_with_lists(home.read, now);
             let live = card.state.counts();
             HomeCard {
@@ -411,7 +408,6 @@ pub(super) fn build(reads: Vec<HomeRead>, now: Timestamp) -> Vec<HomeCard> {
                 inventory: inventory.filter(|_| live),
                 latest_alert: home.latest_alert,
                 age,
-                carried,
             }
         })
         .collect()
@@ -440,28 +436,24 @@ pub(super) enum Standing {
 }
 
 /// The [`Standing`] of a watched cluster. `sign_in`: it needs a sign-in; `stopped`: paused or
-/// failed; `unreachable`: no feed can read it now ([`unreachable_text`]); `carried`: its card
-/// shows values carried from an earlier feed, which check nothing now.
+/// failed; `unreachable`: no feed can read it now ([`unreachable_text`]).
 pub(super) fn standing(
     sign_in: bool,
     stopped: bool,
     unreachable: bool,
-    carried: bool,
     card: Option<&ClusterCard>,
 ) -> Standing {
-    match card.map(|card| &card.state) {
+    match ReadPhase::of_card(card) {
         _ if sign_in => Standing::SignIn,
         _ if stopped => Standing::Unavailable,
         // Shown from an earlier feed, a connection waiting its turn included: the one serving it
         // now has checked nothing yet.
-        _ if carried => Standing::Starting,
+        _ if card.is_some_and(|card| card.carried) => Standing::Starting,
         _ if unreachable => Standing::Unavailable,
-        Some(CardState::Live) if card.is_some_and(ClusterCard::checked_in_full) => {
-            Standing::Checked
-        }
-        Some(CardState::Live | CardState::Partial(_)) => Standing::Partial,
-        Some(CardState::Unavailable(_) | CardState::Blocked(_)) => Standing::Unavailable,
-        Some(CardState::Waiting) | None => Standing::Starting,
+        ReadPhase::Current if card.is_some_and(ClusterCard::checked_in_full) => Standing::Checked,
+        ReadPhase::Current => Standing::Partial,
+        ReadPhase::Unavailable | ReadPhase::TimedOut => Standing::Unavailable,
+        ReadPhase::Starting => Standing::Starting,
     }
 }
 
@@ -663,12 +655,16 @@ impl DrawnOrder {
 }
 
 impl WatchedCard<'_> {
+    pub(super) fn read_phase(&self) -> ReadPhase {
+        let phase = ReadPhase::of_card(self.card.map(|home| &home.card));
+        self.coverage.display_phase(phase)
+    }
+
     pub(super) fn standing(&self) -> Standing {
         standing(
             matches!(self.coverage, Coverage::NeedsSignIn { .. }),
             matches!(self.coverage, Coverage::Paused { .. } | Coverage::Failed(_)),
             self.unreachable.is_some(),
-            self.card.is_some_and(|card| card.carried),
             self.card.map(|card| &card.card),
         )
     }
@@ -929,7 +925,10 @@ pub(super) fn card_column() -> Div {
 fn status_of(watched: &WatchedCard<'_>) -> (SharedString, String) {
     let text = SharedString::from(match &watched.waiting_for {
         Some(wait) => keep_watching::for_session(wait, watched.session),
-        None => state_word(&watched.coverage, watched.session),
+        None => watched.read_phase().word().map_or_else(
+            || state_word(&watched.coverage, watched.session),
+            |word| keep_watching::for_session(word, watched.session),
+        ),
     });
     let tip = match watched.session_tip {
         Some(tip) => format!("{text}. {tip}"),
@@ -944,7 +943,8 @@ fn status_element(watched: &WatchedCard<'_>, theme: &Theme) -> Div {
     let (status_text, status_tip) = status_of(watched);
     // Red and amber dots on Home mean problem severity only (#1297): a cluster that is not
     // currently watching gets a muted ring rather than a warning-coloured dot.
-    let status_color = if !watched.coverage.watching() {
+    let current = watched.coverage.watching() && watched.read_phase() == ReadPhase::Current;
+    let status_color = if !current {
         theme.muted_foreground
     } else {
         theme.success
@@ -952,10 +952,7 @@ fn status_element(watched: &WatchedCard<'_>, theme: &Theme) -> Div {
     h_flex()
         .gap_1()
         .min_w_0()
-        .child(super::theme::status_dot(
-            status_color,
-            watched.coverage.watching(),
-        ))
+        .child(super::theme::status_dot(status_color, current))
         .child(
             div()
                 .id(SharedString::from(format!("home-status-{cluster}")))
@@ -1042,7 +1039,11 @@ fn render_attention(
                 // Always some of the reason to read and to hover for the whole of it.
                 .min_w(px(NOTE_MIN_WIDTH))
                 .truncate()
-                .text_color(theme.warning)
+                .text_color(if matches!(watched.coverage, Coverage::Paused { .. }) {
+                    theme.muted_foreground
+                } else {
+                    theme.warning
+                })
                 .child(reason)
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .test_support(),
@@ -2257,7 +2258,7 @@ mod tests {
             cluster: cluster.to_owned(),
             shown: cluster.to_owned(),
             tag: None,
-            blocked,
+            blocked: blocked.map(CardState::Blocked),
             telemetry: None,
             server: "https://127.0.0.1:6443".to_owned(),
             thresholds: Thresholds::default(),
@@ -2522,6 +2523,33 @@ mod tests {
                 unreachable: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn unread_cards_have_no_green_status_or_checked_coverage() {
+        use super::{ReadPhase, status_of};
+        let mut cards = cards(&[
+            spec("new", KeepWatching::Watching, CardState::Waiting, None),
+            spec("old", KeepWatching::Watching, CardState::Live, None),
+            spec(
+                "late",
+                KeepWatching::Watching,
+                CardState::Unavailable(crate::ui::dashboard::START_FAILED.into()),
+                None,
+            ),
+        ]);
+        cards[1].card.carried = true;
+        let watched = views(&cards);
+        for w in &watched[..2] {
+            assert_eq!(w.read_phase(), ReadPhase::Starting);
+            assert_eq!(status_of(w).0.as_ref(), "starting");
+        }
+        assert_eq!(status_of(&watched[2]).0.as_ref(), "unavailable");
+        let coverage = FleetCoverage::of(&watched);
+        assert_eq!(
+            (coverage.starting, coverage.unavailable, coverage.checked),
+            (2, 1, 0)
+        );
     }
 
     // #1296: a cluster needing sign-in, and one paused, are compact rows under "Needs attention"
@@ -3540,7 +3568,7 @@ mod tests {
         assert_eq!(panel(&signed_in(&["again"])), None, "nothing to say");
 
         let mut carried = cards.clone();
-        carried[1].carried = true;
+        carried[1].card.carried = true;
         let watched = views(&carried);
         let panel = QueuePanel::new(&signed_in(&["some"]), &watched, str::to_owned);
         assert_eq!(
@@ -3685,7 +3713,7 @@ mod tests {
     fn a_card_with_carried_values_is_starting() {
         let mut cards = cards(&[spec("a", KeepWatching::Watching, CardState::Live, None)]);
         assert_eq!(FleetCoverage::of(&views(&cards)).checked, 1);
-        cards[0].carried = true;
+        cards[0].card.carried = true;
         let coverage = FleetCoverage::of(&views(&cards));
         assert_eq!((coverage.checked, coverage.starting), (0, 1));
         // Its connection waiting its turn: still starting, its values shown.
