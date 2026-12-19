@@ -203,6 +203,20 @@ pub enum Query {
         to_ms: i64,
         limit: usize,
     },
+    /// Events and gaps for a timeline. Usage comes separately, as summed slots.
+    Timeline {
+        id: RecordingId,
+        from_ms: i64,
+        to_ms: i64,
+        include_lines: bool,
+    },
+    /// Newest lines strictly after the last (time, row id), returned oldest first.
+    Tail {
+        id: RecordingId,
+        from_ms: i64,
+        to_ms: i64,
+        after: Option<(i64, i64)>,
+    },
     /// The newest `limit` lines from `from_ms` up to but not including `before_ms`, returned
     /// oldest first: the lines leading up to a moment.
     LinesBefore {
@@ -230,6 +244,10 @@ pub enum Answer {
     List(Vec<RecordingSummary>),
     Contents(Contents),
     Lines(Vec<StoredLine>),
+    Tail {
+        lines: Vec<StoredLine>,
+        last: Option<(i64, i64)>,
+    },
     Usage(Vec<UsageSlot>),
     Bounds(Option<(i64, i64)>),
 }
@@ -273,6 +291,25 @@ fn answer(
             to_ms,
             limit,
         } => Answer::Contents(contents(conn, id, from_ms, to_ms, limit)?),
+        Query::Timeline {
+            id,
+            from_ms,
+            to_ms,
+            include_lines,
+        } => Answer::Contents(read_contents(
+            conn,
+            id,
+            from_ms,
+            to_ms,
+            MAX_READ_ROWS,
+            ReadKind::Timeline { include_lines },
+        )?),
+        Query::Tail {
+            id,
+            from_ms,
+            to_ms,
+            after,
+        } => tail(conn, id, from_ms, to_ms, after)?,
         Query::LinesBefore {
             id,
             from_ms,
@@ -301,6 +338,53 @@ fn known(conn: &Connection, id: RecordingId) -> Result<(), RecordingError> {
     }
 }
 
+fn tail(
+    conn: &Connection,
+    id: RecordingId,
+    from_ms: i64,
+    to_ms: i64,
+    after: Option<(i64, i64)>,
+) -> Result<Answer, RecordingError> {
+    known(conn, id)?;
+    // The time index orders ties by rowid. Bound the read from the newest end
+    // even when more than a page arrived while the screen was idle.
+    let (at, row_id) = after.unwrap_or((i64::MIN, i64::MIN));
+    let mut statement = conn.prepare_cached(
+        "SELECT at_ms, pod, container, text, truncated, id FROM log_lines
+         WHERE recording_id = ?1 AND at_ms >= ?2 AND at_ms < ?3 AND (at_ms,id) > (?4,?5)
+         ORDER BY at_ms DESC, id DESC LIMIT ?6",
+    )?;
+    let mut rows = statement.query(params![
+        id.0,
+        from_ms.max(at),
+        to_ms,
+        at,
+        row_id,
+        MAX_READ_ROWS as i64
+    ])?;
+    let mut lines = Vec::new();
+    let mut last = None;
+    while let Some(row) = rows.next()? {
+        let line = stored_line(row)?;
+        if last.is_none() {
+            last = Some((line.at_ms, row.get(5)?));
+        }
+        lines.push(line);
+    }
+    lines.reverse();
+    Ok(Answer::Tail { lines, last })
+}
+
+fn stored_line(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredLine> {
+    Ok(StoredLine {
+        at_ms: row.get(0)?,
+        pod: row.get(1)?,
+        container: row.get(2)?,
+        text: row.get(3)?,
+        truncated: row.get(4)?,
+    })
+}
+
 fn lines_before(
     conn: &Connection,
     id: RecordingId,
@@ -316,15 +400,7 @@ fn lines_before(
              WHERE recording_id = ?1 AND at_ms >= ?2 AND at_ms < ?3
              ORDER BY at_ms DESC, id DESC LIMIT ?4",
         )?
-        .query_map(params![id.0, from_ms, before_ms, limit], |row| {
-            Ok(StoredLine {
-                at_ms: row.get(0)?,
-                pod: row.get(1)?,
-                container: row.get(2)?,
-                text: row.get(3)?,
-                truncated: row.get(4)?,
-            })
-        })?
+        .query_map(params![id.0, from_ms, before_ms, limit], stored_line)?
         .collect::<Result<_, _>>()?;
     lines.reverse();
     Ok(lines)
@@ -363,23 +439,26 @@ fn usage(
     Ok(slots)
 }
 
+// SQLite can seek to an index endpoint for a single MIN or MAX per SELECT.
+// Gap ends have no time index, but the writer caps each recording at MAX_GAPS.
+const BOUNDS: &str = "SELECT MIN(endpoint), MAX(endpoint) FROM (
+    SELECT MIN(at_ms) AS endpoint FROM log_lines WHERE recording_id = ?1
+    UNION ALL SELECT MAX(at_ms) FROM log_lines WHERE recording_id = ?1
+    UNION ALL SELECT MIN(at_ms) FROM events WHERE recording_id = ?1
+    UNION ALL SELECT MAX(at_ms) FROM events WHERE recording_id = ?1
+    UNION ALL SELECT MIN(at_ms) FROM metric_samples WHERE recording_id = ?1
+    UNION ALL SELECT MAX(at_ms) FROM metric_samples WHERE recording_id = ?1
+    UNION ALL SELECT MIN(from_ms) FROM gaps WHERE recording_id = ?1
+    UNION ALL SELECT MAX(from_ms) FROM gaps WHERE recording_id = ?1
+    UNION ALL SELECT MIN(to_ms) FROM gaps WHERE recording_id = ?1
+    UNION ALL SELECT MAX(to_ms) FROM gaps WHERE recording_id = ?1)";
+
 fn bounds(conn: &Connection, id: RecordingId) -> Result<Option<(i64, i64)>, RecordingError> {
     known(conn, id)?;
-    let found: (Option<i64>, Option<i64>) = conn
-        .prepare_cached(
-            "SELECT MIN(at_ms), MAX(at_ms) FROM (
-                 SELECT at_ms FROM log_lines WHERE recording_id = ?1
-                 UNION ALL SELECT at_ms FROM events WHERE recording_id = ?1
-                 UNION ALL SELECT at_ms FROM metric_samples WHERE recording_id = ?1
-                 UNION ALL SELECT from_ms FROM gaps WHERE recording_id = ?1
-                 UNION ALL SELECT to_ms FROM gaps
-                     WHERE recording_id = ?1 AND to_ms IS NOT NULL)",
-        )?
+    let (first, last): (Option<i64>, Option<i64>) = conn
+        .prepare_cached(BOUNDS)?
         .query_row([id.0], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    Ok(match found {
-        (Some(first), Some(last)) => Some((first, last)),
-        _ => None,
-    })
+    Ok(first.zip(last))
 }
 
 /// Names, in `answer`'s list, the server of every recording made on one of `connections`: an
@@ -475,25 +554,41 @@ fn contents(
     to_ms: i64,
     limit: usize,
 ) -> Result<Contents, RecordingError> {
+    read_contents(conn, id, from_ms, to_ms, limit, ReadKind::All)
+}
+
+enum ReadKind {
+    All,
+    Timeline { include_lines: bool },
+}
+
+fn read_contents(
+    conn: &Connection,
+    id: RecordingId,
+    from_ms: i64,
+    to_ms: i64,
+    limit: usize,
+    kind: ReadKind,
+) -> Result<Contents, RecordingError> {
     known(conn, id)?;
     let limit = i64::try_from(limit.min(MAX_READ_ROWS)).unwrap_or(0);
     let range = params![id.0, from_ms, to_ms, limit];
-    let lines = conn
-        .prepare_cached(
+    let lines = if matches!(
+        kind,
+        ReadKind::Timeline {
+            include_lines: false
+        }
+    ) {
+        Vec::new()
+    } else {
+        conn.prepare_cached(
             "SELECT at_ms, pod, container, text, truncated FROM log_lines
              WHERE recording_id = ?1 AND at_ms >= ?2 AND at_ms < ?3
              ORDER BY at_ms, id LIMIT ?4",
         )?
-        .query_map(range, |row| {
-            Ok(StoredLine {
-                at_ms: row.get(0)?,
-                pod: row.get(1)?,
-                container: row.get(2)?,
-                text: row.get(3)?,
-                truncated: row.get(4)?,
-            })
-        })?
-        .collect::<Result<_, _>>()?;
+        .query_map(range, stored_line)?
+        .collect::<Result<_, _>>()?
+    };
     let events = conn
         .prepare_cached(
             "SELECT at_ms, kind, reason, object_kind, object_name, message, count FROM events
@@ -517,8 +612,10 @@ fn contents(
             })
         })?
         .collect::<Result<_, _>>()?;
-    let samples = conn
-        .prepare_cached(
+    let samples = if matches!(kind, ReadKind::Timeline { .. }) {
+        Vec::new()
+    } else {
+        conn.prepare_cached(
             "SELECT at_ms, pod, cpu_millicores, memory_bytes FROM metric_samples
              WHERE recording_id = ?1 AND at_ms >= ?2 AND at_ms < ?3
              ORDER BY at_ms, id LIMIT ?4",
@@ -531,7 +628,8 @@ fn contents(
                 memory_bytes: row.get(3)?,
             })
         })?
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<_, _>>()?
+    };
     let gaps = conn
         .prepare_cached(
             "SELECT from_ms, to_ms, reason FROM gaps
@@ -708,6 +806,116 @@ mod tests {
             }),
             Err(RecordingError::UnknownRecording)
         ));
+    }
+
+    #[test]
+    fn bounds_seek_both_ends_of_each_time_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), Retention::default()).unwrap();
+        let id = running(&mut store);
+        let plan = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {BOUNDS}"))
+            .unwrap()
+            .query_map([id.0], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        for table in ["log_lines", "events", "metric_samples", "gaps"] {
+            let search = format!("SEARCH {table} USING COVERING INDEX {table}_by_time");
+            assert_eq!(
+                plan.iter().filter(|step| step.contains(&search)).count(),
+                2,
+                "{plan:?}"
+            );
+        }
+        // A range scan can also say SEARCH. Check the actual work on a long run.
+        let lines: Vec<_> = (0..1000).map(|i| (i, "x")).collect();
+        store
+            .append(id, &ConnectionIdentity::for_tests(1), batch(&lines, &[]))
+            .unwrap();
+        let mut statement = store.conn.prepare(BOUNDS).unwrap();
+        assert_eq!(
+            statement
+                .query_row([id.0], |row| row.get::<_, i64>(1))
+                .unwrap(),
+            999
+        );
+        assert!(statement.get_status(rusqlite::StatementStatus::VmStep) < 1000);
+    }
+
+    #[test]
+    fn bounds_include_closed_gap_ends_and_ignore_missing_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), Retention::default()).unwrap();
+        let id = running(&mut store);
+        assert_eq!(
+            store.query(Query::Bounds { id }).unwrap(),
+            Answer::Bounds(None)
+        );
+        store.pause(id, GapReason::Disconnected, 10).unwrap();
+        store.resume(id, 50).unwrap();
+        store.pause(id, GapReason::Disconnected, 30).unwrap();
+        assert_eq!(
+            store.query(Query::Bounds { id }).unwrap(),
+            Answer::Bounds(Some((10, 50)))
+        );
+    }
+
+    #[test]
+    fn tail_resumes_after_the_exact_row_even_for_identical_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), Retention::default()).unwrap();
+        let id = running(&mut store);
+        let identity = ConnectionIdentity::for_tests(1);
+        store
+            .append(
+                id,
+                &identity,
+                batch(&[(10, "same"), (10, "same")], &[(10, "pod", 1, 1)]),
+            )
+            .unwrap();
+        let query = |after| Query::Tail {
+            id,
+            from_ms: 0,
+            to_ms: 20,
+            after,
+        };
+        let Answer::Tail { lines, last } = store.query(query(None)).unwrap() else {
+            panic!("not tail")
+        };
+        assert_eq!(lines.len(), 2);
+        store
+            .append(
+                id,
+                &identity,
+                batch(&[(10, "same"), (11, "new"), (20, "outside")], &[]),
+            )
+            .unwrap();
+        let Answer::Tail { lines, last } = store.query(query(last)).unwrap() else {
+            panic!("not tail")
+        };
+        assert_eq!(lines.iter().map(|l| l.at_ms).collect::<Vec<_>>(), [10, 11]);
+        assert_eq!(
+            store.query(query(last)).unwrap(),
+            Answer::Tail {
+                lines: vec![],
+                last: None
+            }
+        );
+        let Answer::Contents(contents) = store
+            .query(Query::Timeline {
+                id,
+                from_ms: -500,
+                to_ms: 20,
+                include_lines: false,
+            })
+            .unwrap()
+        else {
+            panic!("not contents")
+        };
+        assert!(!contents.events.is_empty());
+        assert!(contents.lines.is_empty() && contents.samples.is_empty());
     }
 
     #[test]

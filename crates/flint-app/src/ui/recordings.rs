@@ -97,7 +97,18 @@ pub struct Stretch {
     /// The stretch shown when zoomed in; `None` shows the whole run.
     pub view: Option<TimeAxis>,
     pub timeline: Timeline,
-    pub lines: LinesRead,
+    pub lines: LineUpdate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineUpdate {
+    Replace(LinesRead),
+    Keep,
+    Tail {
+        after: Option<(i64, i64)>,
+        last: Option<(i64, i64)>,
+        lines: Vec<StoredLine>,
+    },
 }
 
 /// A recording opened as a timeline.
@@ -109,9 +120,11 @@ struct Opened {
     view: Option<TimeAxis>,
     timeline: Load<Timeline>,
     /// The log lines read, and the time they were read over.
-    lines: Load<Arc<LinesRead>>,
+    lines: Load<LinesRead>,
+    tail: Option<(i64, i64)>,
+    marks: Option<Entity<EventMarks>>,
     /// The event the keys are on, kept by what it is as the events are read again.
-    event_cursor: Option<StoredEvent>,
+    event_cursor: Option<usize>,
     /// The moment the logs were moved to, and the line it found.
     moment: Option<i64>,
     moment_line: Option<usize>,
@@ -391,7 +404,7 @@ impl RecordingsView {
     /// The event the keys are on, as its place among the events shown.
     #[cfg(test)]
     pub fn event_cursor(&self) -> Option<usize> {
-        self.opened.as_ref()?.event_index()
+        self.opened.as_ref()?.event_cursor
     }
 
     /// Reads the list again, then the open timeline: the list brings its state (still
@@ -499,6 +512,8 @@ impl RecordingsView {
             view: None,
             timeline: Load::Loading,
             lines: Load::Loading,
+            tail: None,
+            marks: None,
             event_cursor: None,
             moment,
             moment_line: None,
@@ -572,6 +587,17 @@ impl RecordingsView {
             span: opened.span,
             view: opened.view,
             moment: opened.moment,
+            // Zoom and pan change the requested view before its read starts.
+            // Only reuse a page on refresh of the same view.
+            previous: match (&opened.timeline, &opened.lines) {
+                (Load::Ready(timeline), Load::Ready(_))
+                    if Some(timeline.axis) == opened.view.or(opened.span) =>
+                {
+                    Some(timeline.axis)
+                }
+                _ => None,
+            },
+            tail: opened.tail,
         };
         let core = self.core.clone();
         opened.read_task = Some(cx.spawn(async move |this, cx| {
@@ -598,9 +624,8 @@ impl RecordingsView {
                 opened.view = stretch.view;
                 let shown = stretch.timeline.axis;
                 opened.event_cursor = opened
-                    .event_cursor
-                    .take()
-                    .filter(|event| stretch.timeline.events.contains(event));
+                    .selected_event()
+                    .and_then(|event| stretch.timeline.events.iter().position(|e| e == event));
                 if first {
                     opened.moment = opened.moment.map(|at| at.clamp(shown.from_ms, shown.to_ms));
                 }
@@ -608,17 +633,23 @@ impl RecordingsView {
                     opened.moment = None;
                     opened.moment_line = None;
                 }
+                opened.marks = Some(cx.new(|_| EventMarks {
+                    axis: shown,
+                    events: stretch.timeline.events.clone(),
+                }));
                 opened.timeline = Load::Ready(stretch.timeline);
                 // A moment asked for while this was read keeps its own read of lines.
                 if opened.lines_task.is_none() {
-                    let lines = stretch.lines;
                     // A live recording opens on its newest lines, and keeps up with them while
                     // the logs are at their end: not once scrolled up, or moved to a moment.
                     let follows = opened.summary.running()
                         && opened.moment.is_none()
                         && (first || opened.logs_at_end());
-                    let last = lines.lines.len().checked_sub(1);
-                    opened.lines = Load::Ready(Arc::new(lines));
+                    opened.apply_lines(shown, stretch.lines);
+                    let last = match &opened.lines {
+                        Load::Ready(read) => read.lines.len().checked_sub(1),
+                        _ => None,
+                    };
                     opened.place_moment(cx);
                     if follows && let Some(last) = last {
                         opened
@@ -650,8 +681,9 @@ impl RecordingsView {
         };
         let at_ms = event.at_ms;
         let shown = timeline.axis;
-        opened.event_cursor = Some(event.clone());
+        opened.event_cursor = Some(index);
         opened.moment = Some(at_ms);
+        opened.tail = None;
         let held = matches!(&opened.lines, Load::Ready(read) if read.holds(at_ms));
         if held {
             opened.lines_task = None;
@@ -681,7 +713,8 @@ impl RecordingsView {
         opened.lines_task = None;
         match result {
             Ok(read) => {
-                opened.lines = Load::Ready(Arc::new(read));
+                opened.tail = None;
+                opened.lines = Load::Ready(read);
                 opened.place_moment(cx);
             }
             Err(error) => opened.lines = Load::Failed(error),
@@ -745,10 +778,10 @@ impl RecordingsView {
                 return;
             }
             let at = opened
-                .event_index()
+                .event_cursor
                 .map_or(if by > 0 { -1 } else { 0 }, |c| c as isize);
             let next = (at + by).rem_euclid(count as isize) as usize;
-            opened.event_cursor = Some(timeline.events[next].clone());
+            opened.event_cursor = Some(next);
             cx.notify();
             return;
         }
@@ -772,7 +805,7 @@ impl RecordingsView {
     /// Return: opens the recording the keys are on, or moves the logs to their event.
     pub fn activate(&mut self, cx: &mut Context<Self>) {
         if let Some(opened) = &self.opened {
-            if let Some(ix) = opened.event_index() {
+            if let Some(ix) = opened.event_cursor {
                 self.show_event(ix, cx);
             }
             return;
@@ -945,7 +978,7 @@ impl RecordingsView {
             Load::Failed(error) => Self::message("recording-error", error.clone(), theme),
             Load::Ready(timeline) => {
                 let moment = opened.moment.map(|at| timeline.axis.fraction(at));
-                let selected = opened.event_cursor.as_ref().map(event_text);
+                let selected = opened.selected_event().map(event_text);
                 v_flex()
                     .id("recording-tracks")
                     .flex_none()
@@ -976,7 +1009,7 @@ impl RecordingsView {
                         EVENT_TRACK_HEIGHT,
                         moment,
                         theme,
-                        self.event_marks(timeline, opened.event_cursor.as_ref(), theme),
+                        event_marks(opened, timeline.axis, theme),
                     ))
                     .child(track(
                         "CPU",
@@ -1103,28 +1136,6 @@ impl RecordingsView {
                     .child("Logs"),
             )
             .child(div().id("recording-logs").flex_1().min_h_0().child(logs))
-            .into_any_element()
-    }
-
-    /// The events on the track, each at its moment, the one the keys are on ringed.
-    fn event_marks(
-        &self,
-        timeline: &Timeline,
-        cursor: Option<&StoredEvent>,
-        theme: &Theme,
-    ) -> AnyElement {
-        div()
-            .size_full()
-            .relative()
-            .children(timeline.events.iter().enumerate().map(|(ix, event)| {
-                event_mark(
-                    ix,
-                    event,
-                    timeline.axis.fraction(event.at_ms),
-                    cursor == Some(event),
-                    theme,
-                )
-            }))
             .into_any_element()
     }
 
@@ -1367,15 +1378,59 @@ impl RecordingsView {
 }
 
 impl Opened {
-    /// Where the event the keys are on is among the events shown.
-    fn event_index(&self) -> Option<usize> {
-        let (Some(event), Load::Ready(timeline)) = (&self.event_cursor, &self.timeline) else {
-            return None;
-        };
-        timeline.events.iter().position(|e| e == event)
+    fn apply_lines(&mut self, shown: TimeAxis, update: LineUpdate) {
+        match update {
+            LineUpdate::Keep => {
+                // A zoomed live window slides even while the logs stay on a moment.
+                if let Load::Ready(read) = &mut self.lines
+                    && shown.from_ms > read.from_ms
+                {
+                    let expired = read
+                        .lines
+                        .partition_point(|line| line.at_ms < shown.from_ms);
+                    read.lines.drain(..expired);
+                    read.from_ms = shown.from_ms;
+                    read.cut_before = false;
+                }
+            }
+            LineUpdate::Replace(read) => {
+                self.tail = None;
+                self.lines = Load::Ready(read);
+            }
+            LineUpdate::Tail {
+                after,
+                last,
+                mut lines,
+            } => {
+                if let Some(cursor) = after {
+                    // A jump to an event may have replaced the base of this delta.
+                    if self.tail != Some(cursor) {
+                        return;
+                    }
+                    if let Load::Ready(read) = &mut self.lines {
+                        let keep = MAX_READ_ROWS.saturating_sub(lines.len());
+                        let drop_count = read.lines.len().saturating_sub(keep).max(
+                            read.lines
+                                .partition_point(|line| line.at_ms < shown.from_ms),
+                        );
+                        read.lines.drain(..drop_count);
+                        read.lines.append(&mut lines);
+                        lines = std::mem::take(&mut read.lines);
+                    }
+                }
+                self.tail = last.or(after).filter(|(at, _)| shown.contains(*at));
+                self.lines = Load::Ready(LinesRead::newest(shown.from_ms, shown.to_ms + 1, lines));
+            }
+        }
     }
 
-    /// Finds the moment's line in the lines read, and scrolls to it.
+    fn selected_event(&self) -> Option<&StoredEvent> {
+        let Load::Ready(timeline) = &self.timeline else {
+            return None;
+        };
+        timeline.events.get(self.event_cursor?)
+    }
+
     /// Whether the logs show their last line: scrolled to the end, or on the way there, or all
     /// in view.
     fn logs_at_end(&self) -> bool {
@@ -1413,6 +1468,9 @@ struct StretchAsk {
     view: Option<TimeAxis>,
     /// The moment the logs were moved to.
     moment: Option<i64>,
+    /// Previous axis for a refresh, absent on navigation or without a page.
+    previous: Option<TimeAxis>,
+    tail: Option<(i64, i64)>,
 }
 
 /// Reads a recording's whole run, then the stretch shown: its events and gaps, its usage per
@@ -1439,12 +1497,28 @@ async fn read_stretch(core: &CoreHandle, ask: StretchAsk) -> Result<Stretch, Str
         .filter(|view| *view != span);
     let shown = view.unwrap_or(span);
     let to_ms = shown.to_ms + 1;
+    let moment = ask
+        .moment
+        .map(|at| {
+            if ask.span.is_none() {
+                at.clamp(shown.from_ms, shown.to_ms)
+            } else {
+                at
+            }
+        })
+        .filter(|at| shown.contains(*at));
+    let live_end = ask.live && shown.to_ms == span.to_ms;
+    // A selected moment stays on its page. Only the live tail needs more lines.
+    let keep = ask.live
+        && ask.previous.is_some_and(|old| {
+            (old == shown && !live_end) || (moment.is_some() && old.to_ms <= shown.to_ms)
+        });
     let mut contents = contents_of(
-        core.query_recordings(Query::Contents {
+        core.query_recordings(Query::Timeline {
             id,
             from_ms: shown.from_ms,
             to_ms,
-            limit: MAX_READ_ROWS,
+            include_lines: !keep && moment.is_none() && !live_end,
         })
         .await?,
     )?;
@@ -1460,31 +1534,32 @@ async fn read_stretch(core: &CoreHandle, ask: StretchAsk) -> Result<Stretch, Str
         Answer::Usage(usage) => usage,
         _ => return Err(OTHER_ANSWER.to_owned()),
     };
-    let lines = match ask
-        .moment
-        .map(|at| {
-            if ask.span.is_none() {
-                at.clamp(shown.from_ms, shown.to_ms)
-            } else {
-                at
-            }
-        })
-        .filter(|at| shown.contains(*at))
-    {
-        Some(at_ms) => read_around(core, id, at_ms, shown).await?,
-        None if ask.live && shown.to_ms == span.to_ms => {
-            let newest = lines_of(
-                core.query_recordings(Query::LinesBefore {
-                    id,
-                    from_ms: shown.from_ms,
-                    before_ms: to_ms,
-                    limit: MAX_READ_ROWS,
-                })
-                .await?,
-            )?;
-            LinesRead::newest(shown.from_ms, to_ms, newest)
+    let lines = if keep {
+        LineUpdate::Keep
+    } else if let Some(at_ms) = moment {
+        LineUpdate::Replace(read_around(core, id, at_ms, shown).await?)
+    } else if live_end {
+        let after = ask
+            .tail
+            .filter(|_| ask.previous.is_some_and(|old| shown.to_ms >= old.to_ms));
+        match core
+            .query_recordings(Query::Tail {
+                id,
+                from_ms: shown.from_ms,
+                to_ms,
+                after,
+            })
+            .await?
+        {
+            Answer::Tail { lines, last } => LineUpdate::Tail { after, last, lines },
+            _ => return Err(OTHER_ANSWER.to_owned()),
         }
-        None => LinesRead::first(shown.from_ms, to_ms, std::mem::take(&mut contents.lines)),
+    } else {
+        LineUpdate::Replace(LinesRead::first(
+            shown.from_ms,
+            to_ms,
+            std::mem::take(&mut contents.lines),
+        ))
     };
     Ok(Stretch {
         span,
@@ -1637,22 +1712,84 @@ fn usage_plot(
         .into_any_element()
 }
 
-/// An event on its track: a mark at its moment, warnings in the warning color.
-fn event_mark(
-    ix: usize,
-    event: &StoredEvent,
-    at: f32,
-    cursor: bool,
-    theme: &Theme,
-) -> impl IntoElement {
-    let color = match event.kind {
-        flint_core::recordings::EventKind::Warning => theme.warning,
-        flint_core::recordings::EventKind::Normal => theme.info,
-    };
+// The cursor is a sibling of the cached buttons. Moving it only moves the ring.
+fn event_marks(opened: &Opened, axis: TimeAxis, theme: &Theme) -> AnyElement {
     div()
-        .id(("recording-event", ix))
-        .role(gpui_kit::accesskit::Role::Button)
-        .aria_label(event_text(event))
+        .size_full()
+        .relative()
+        .children(
+            opened
+                .marks
+                .clone()
+                .map(|marks| marks.cached(StyleRefinement::default().size_full())),
+        )
+        .children(opened.selected_event().map(|event| {
+            mark_shape(div(), axis.fraction(event.at_ms))
+                .border_1()
+                .border_color(theme.ring)
+        }))
+        .into_any_element()
+}
+
+struct EventMarks {
+    axis: TimeAxis,
+    events: Arc<Vec<StoredEvent>>,
+}
+
+impl EventMarks {
+    // Events arrive in time order. Keep the first warning in each occupied column,
+    // or the first normal event when there are no warnings.
+    fn columns(&self, width: f32) -> Vec<usize> {
+        if width <= 0. {
+            return Vec::new();
+        }
+        let last = width.ceil() as usize - 1;
+        let mut selected = Vec::new();
+        let mut previous = None;
+        for (ix, event) in self.events.iter().enumerate() {
+            let column = ((self.axis.fraction(event.at_ms) * width) as usize).min(last);
+            if previous != Some(column) {
+                selected.push(ix);
+                previous = Some(column);
+            } else if event.kind == flint_core::recordings::EventKind::Warning
+                && let Some(index) = selected.last_mut()
+                && self.events[*index].kind != event.kind
+            {
+                *index = ix;
+            }
+        }
+        selected
+    }
+}
+
+impl Render for EventMarks {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let marks = cx.entity();
+        canvas(
+            move |bounds, window, cx| {
+                let marks = marks.read(cx);
+                let mut buttons =
+                    div()
+                        .size_full()
+                        .relative()
+                        .children(marks.columns(f32::from(bounds.size.width)).into_iter().map(
+                            |ix| {
+                                let event = &marks.events[ix];
+                                event_mark(ix, event, marks.axis.fraction(event.at_ms), cx.theme())
+                            },
+                        ))
+                        .into_any_element();
+                buttons.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                buttons
+            },
+            |_, mut buttons, window, cx| buttons.paint(window, cx),
+        )
+        .size_full()
+    }
+}
+
+fn mark_shape(element: Div, at: f32) -> Div {
+    element
         .absolute()
         .top_0()
         .bottom_0()
@@ -1660,10 +1797,20 @@ fn event_mark(
         .w(px(EVENT_MARK_WIDTH))
         .ml(px(-EVENT_MARK_WIDTH / 2.))
         .rounded(px(2.))
+}
+
+/// An event on its track: a mark at its moment, warnings in the warning color.
+fn event_mark(ix: usize, event: &StoredEvent, at: f32, theme: &Theme) -> impl IntoElement {
+    let color = match event.kind {
+        flint_core::recordings::EventKind::Warning => theme.warning,
+        flint_core::recordings::EventKind::Normal => theme.info,
+    };
+    mark_shape(div(), at)
+        .id(("recording-event", ix))
+        .role(gpui_kit::accesskit::Role::Button)
+        .aria_label(event_text(event))
         .bg(color)
         .cursor_pointer()
-        .border_1()
-        .border_color(super::theme::cursor_ring(theme, cursor))
         .on_click(registry::on_click(ShowRecordingEvent { index: ix }))
         .test_support()
 }
