@@ -575,13 +575,16 @@ impl HelmView {
             // until we can hand focus back, unless the user has already moved elsewhere.
             let input = find.input.focus_handle(cx);
             let helm = self.focus.clone();
-            cx.defer(move |cx| {
+            // Spawned, not deferred: a pane click runs inside the window's update, which would
+            // refuse a second update of the same window.
+            cx.spawn(async move |_, cx| {
                 let _ = find.window.update(cx, |_, window, cx| {
                     if input.is_focused(window) {
                         window.focus(&helm, cx);
                     }
                 });
-            });
+            })
+            .detach();
         }
         self.pane_line = 0;
         self.pane_scroll.scroll_to_item(0, ScrollStrategy::Top);
