@@ -715,6 +715,20 @@ pub enum WorkloadKind {
     DaemonSet,
 }
 
+impl WorkloadKind {
+    /// The API group of every workload kind.
+    pub(crate) const GROUP: &'static str = "apps";
+
+    /// The Kubernetes kind.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Deployment => "Deployment",
+            Self::StatefulSet => "StatefulSet",
+            Self::DaemonSet => "DaemonSet",
+        }
+    }
+}
+
 /// The object a problem concerns. UIDs are optional only because the API types make them so.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ProblemSubject {
@@ -823,14 +837,9 @@ impl ProblemOwner {
 
     /// A Deployment, StatefulSet or DaemonSet as an owner.
     pub fn workload(kind: WorkloadKind, name: &str) -> Self {
-        let kind = match kind {
-            WorkloadKind::Deployment => "Deployment",
-            WorkloadKind::StatefulSet => "StatefulSet",
-            WorkloadKind::DaemonSet => "DaemonSet",
-        };
         Self {
-            group: "apps".to_owned(),
-            kind: kind.to_owned(),
+            group: WorkloadKind::GROUP.to_owned(),
+            kind: kind.name().to_owned(),
             name: name.to_owned(),
         }
     }

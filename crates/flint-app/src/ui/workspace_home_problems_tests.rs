@@ -343,7 +343,7 @@ async fn a_background_card_count_opens_only_its_counted_workloads(cx: &mut TestA
     let t = home_with_a_row(cx, dir.path()).await;
     assert_eq!(
         t.label(cx, "set-card-kind-alpha-failing_pods").as_deref(),
-        Some("Failing pods: 0")
+        Some("kind-alpha, Failing pods: 0")
     );
     t.click(cx, "set-card-kind-alpha-failing_pods");
     t.workspace.read_with(cx, |ws, _| {

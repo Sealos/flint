@@ -675,8 +675,15 @@ fn latin_look_alike(c: char) -> char {
 /// another context's name or short name, or as another custom name, is not used. Saved names
 /// that collide stay in the settings file unchanged; each of those clusters shows its real short
 /// name instead.
+///
+/// Cloning shares what was built, so a copy is cheap; [`ClusterNames::is_same_build`] tells
+/// whether two are the same build.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ClusterNames {
+pub struct ClusterNames(std::sync::Arc<NameTables>);
+
+/// What [`ClusterNames`] holds.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct NameTables {
     custom: HashMap<String, String>,
     /// What each context is called where it must be told from every other
     /// ([`distinct_labels`]).
@@ -717,21 +724,28 @@ impl ClusterNames {
             .collect();
         let labels = distinct_labels(&contexts, &custom);
         let compact = compact_labels(&contexts, &custom);
-        ClusterNames {
+        ClusterNames(std::sync::Arc::new(NameTables {
             custom,
             labels,
             compact,
-        }
+        }))
+    }
+
+    /// Whether `other` is a copy of these very names, not just equal to them: nothing was built
+    /// in between.
+    pub fn is_same_build(&self, other: &ClusterNames) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// The custom name of `context`, if it has a usable one.
     pub fn custom(&self, context: &str) -> Option<&str> {
-        self.custom.get(context).map(String::as_str)
+        self.0.custom.get(context).map(String::as_str)
     }
 
     /// What `context` is called on screen.
     pub fn of(&self, context: &str) -> String {
-        self.compact
+        self.0
+            .compact
             .get(context)
             .cloned()
             .unwrap_or_else(|| short_single_line(context))
@@ -742,7 +756,8 @@ impl ClusterNames {
     /// The real name is one line, and says more when the result would read like another
     /// context's. Bounded, so a dialog's title leaves room for what it pins.
     pub fn with_real(&self, context: &str) -> String {
-        self.labels
+        self.0
+            .labels
             .get(context)
             .cloned()
             .unwrap_or_else(|| short_single_line(context))
@@ -752,7 +767,8 @@ impl ClusterNames {
     /// context that left kubeconfig has no label told from the others, and a short form could
     /// read as one of them.
     pub fn exact(&self, context: &str) -> String {
-        self.labels
+        self.0
+            .labels
             .get(context)
             .cloned()
             .unwrap_or_else(|| single_line(context))
@@ -760,7 +776,7 @@ impl ClusterNames {
 
     /// Whether `context` was among those these names were built for, so still in kubeconfig.
     pub fn is_known(&self, context: &str) -> bool {
-        self.labels.contains_key(context)
+        self.0.labels.contains_key(context)
     }
 
     /// The second line of `context`'s compact row: with a custom name, the real name comes

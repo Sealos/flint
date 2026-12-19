@@ -65,7 +65,7 @@ impl Workspace {
         }
     }
 
-    fn usage_panes_covered(&self, cx: &App) -> bool {
+    pub(super) fn usage_panes_covered(&self, cx: &App) -> bool {
         self.home_shown(cx)
             || self.local_screen_open()
             || self.dock_maximized
@@ -244,10 +244,13 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{connect, open_both, open_quiet_workspace};
+    use super::super::tests::{connect, open_both, open_quiet_workspace, pods_of, select_row};
     use super::{Arc, Task, Thresholds, UsageSource};
+    use crate::ui::support_tests::TestWorkspace;
     use flint_core::metrics::{ContainerMetrics, PodMetrics, Usage};
-    use gpui_kit::{App, TestAppContext};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{App, AppContext as _, TestAppContext};
+    use serde_json::Value;
 
     #[gpui_kit::test]
     async fn losing_a_member_revokes_its_cells_and_drops_a_late_poll(cx: &mut TestAppContext) {
@@ -332,5 +335,760 @@ mod tests {
                     .contains_key("kind-beta")
             );
         });
+    }
+
+    /// What covers the set's list.
+    #[derive(Clone, Copy, Debug)]
+    enum Cover {
+        Home,
+        Dashboard,
+        Settings,
+    }
+
+    fn redraw(cx: &mut TestAppContext, t: &TestWorkspace) {
+        t.workspace.update(cx, |_, cx| cx.notify());
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// (merges of the members started, filter-and-sort jobs started) of the open set's list.
+    fn costs(cx: &mut TestAppContext, t: &TestWorkspace) -> (usize, usize) {
+        cx.run_until_parked();
+        t.workspace.read_with(cx, |ws, cx| {
+            let run = ws.sets.running.as_ref().unwrap();
+            (run.merges, run.list.read(cx).computes())
+        })
+    }
+
+    /// The set's list rows as (cluster, name, CPU).
+    fn listed(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<(String, String, String)> {
+        cx.run_until_parked();
+        t.workspace.read_with(cx, |ws, cx| {
+            let run = ws.sets.running.as_ref().unwrap();
+            let mut rows: Vec<_> = run
+                .list
+                .read(cx)
+                .view_state()
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.cells_by_column["Cluster"].clone(),
+                        r.name,
+                        r.cells_by_column.get("CPU").cloned().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        })
+    }
+
+    fn cpu_sources(clusters: &[&str], cpu: &str) -> Arc<super::MemberSources> {
+        Arc::new(
+            clusters
+                .iter()
+                .map(|cluster| {
+                    let metrics = PodMetrics {
+                        namespace: "default".into(),
+                        name: "web".into(),
+                        timestamp: Some(jiff::Timestamp::from_second(100).unwrap()),
+                        window: Some(jiff::SignedDuration::from_secs(10)),
+                        containers: vec![ContainerMetrics {
+                            name: "app".into(),
+                            usage: Usage {
+                                cpu: cpu.parse().unwrap(),
+                                memory: "10Mi".parse().unwrap(),
+                            },
+                        }],
+                    };
+                    let samples = [(
+                        (metrics.namespace.clone(), metrics.name.clone()),
+                        metrics.sample(),
+                    )];
+                    (
+                        (*cluster).to_owned(),
+                        (
+                            UsageSource::Pods(Arc::new(samples.into()), None),
+                            Thresholds::default(),
+                        ),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    async fn cover_the_set_list(cx: &mut TestAppContext, t: &TestWorkspace, cover: Cover) {
+        match cover {
+            Cover::Home => t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap(),
+            Cover::Dashboard => t
+                .dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+                .unwrap(),
+            Cover::Settings => t.dispatch(cx, "flint::OpenSettings", Value::Null).unwrap(),
+        };
+        redraw(cx, t);
+        let shown = t.workspace.read_with(cx, |ws, cx| {
+            ws.sets.running.as_ref().unwrap().list.read(cx).is_shown()
+        });
+        assert!(!shown, "{cover:?} covers the list");
+    }
+
+    fn uncover_the_set_list(cx: &mut TestAppContext, t: &TestWorkspace, cover: Cover) {
+        let workspace = t.workspace.clone();
+        if let Cover::Settings = cover {
+            t.press(cx, "escape");
+        } else {
+            cx.update_window(t.window, |_, window, cx| {
+                workspace.update(cx, |ws, cx| match cover {
+                    Cover::Dashboard => ws.close_set_dashboard(window, cx),
+                    _ => ws.leave_home(),
+                })
+            })
+            .unwrap();
+        }
+        redraw(cx, t);
+    }
+
+    async fn a_covered_set_list_merges_nothing_until_it_is_shown(
+        cx: &mut TestAppContext,
+        cover: Cover,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_quiet_workspace(cx, dir.path()).await;
+        for cluster in ["kind-alpha", "kind-beta"] {
+            connect(cx, &t, cluster);
+        }
+        open_both(cx, &t).await;
+        t.workspace.update(cx, |ws, _| {
+            ws.sets.running.as_mut().unwrap().usage.follow = Task::ready(());
+        });
+        cover_the_set_list(cx, &t, cover).await;
+        let before = costs(cx, &t);
+
+        // Rows, readings and a later reading arrive while the list is covered; a pod goes.
+        let gates = t.workspace.read_with(cx, |ws, _| {
+            ws.sets.running.as_ref().unwrap().usage.gates.clone()
+        });
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.feed_member(pods_of("kind-alpha", &[("default", "api", 1)]), window, cx);
+                ws.feed_member(
+                    pods_of("kind-beta", &[("default", "web", 2), ("default", "job", 1)]),
+                    window,
+                    cx,
+                );
+                ws.set_usage_sources(&gates, cpu_sources(&["kind-beta"], "9m"), cx);
+                ws.set_usage_sources(&gates, cpu_sources(&["kind-beta"], "12m"), cx);
+            })
+        })
+        .unwrap();
+        assert_eq!(costs(cx, &t), before, "{cover:?}: a covered list worked");
+        let rows = listed(cx, &t);
+        assert!(
+            rows.is_empty(),
+            "{cover:?}: a covered list reported rows: {rows:?}"
+        );
+        let selected = t.workspace.read_with(cx, |ws, cx| {
+            ws.sets
+                .running
+                .as_ref()
+                .unwrap()
+                .list
+                .read(cx)
+                .selected_object()
+        });
+        assert!(selected.is_none());
+
+        uncover_the_set_list(cx, &t, cover);
+        assert_eq!(
+            costs(cx, &t),
+            (before.0 + 1, before.1 + 1),
+            "{cover:?}: one merge and one compute when shown"
+        );
+        assert_eq!(
+            listed(cx, &t),
+            [
+                ("kind-alpha".to_owned(), "api".to_owned(), String::new()),
+                ("kind-beta".to_owned(), "job".to_owned(), "—".to_owned()),
+                ("kind-beta".to_owned(), "web".to_owned(), "12m".to_owned()),
+            ],
+            "{cover:?}: the newest rows, and no pod that was removed"
+        );
+        // A selection works again on the rows that are listed.
+        select_row(cx, &t, "kind-beta");
+
+        // Shown again with nothing changed meanwhile: nothing to do.
+        let settled = costs(cx, &t);
+        cover_the_set_list(cx, &t, cover).await;
+        uncover_the_set_list(cx, &t, cover);
+        assert_eq!(costs(cx, &t), settled, "{cover:?}");
+    }
+
+    #[gpui_kit::test]
+    async fn home_over_the_set_list_merges_nothing_until_it_is_shown(cx: &mut TestAppContext) {
+        a_covered_set_list_merges_nothing_until_it_is_shown(cx, Cover::Home).await;
+    }
+
+    #[gpui_kit::test]
+    async fn the_dashboard_over_the_set_list_merges_nothing_until_it_is_shown(
+        cx: &mut TestAppContext,
+    ) {
+        a_covered_set_list_merges_nothing_until_it_is_shown(cx, Cover::Dashboard).await;
+    }
+
+    #[gpui_kit::test]
+    async fn settings_over_the_set_list_merge_nothing_until_it_is_shown(cx: &mut TestAppContext) {
+        a_covered_set_list_merges_nothing_until_it_is_shown(cx, Cover::Settings).await;
+    }
+
+    // Not parked after it is shown: the merge has not landed, so no old row is current.
+    #[gpui_kit::test]
+    async fn a_set_list_shown_again_reports_no_current_rows_until_the_merge_lands(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_quiet_workspace(cx, dir.path()).await;
+        for cluster in ["kind-alpha", "kind-beta"] {
+            connect(cx, &t, cluster);
+        }
+        open_both(cx, &t).await;
+        select_row(cx, &t, "kind-beta");
+        cover_the_set_list(cx, &t, Cover::Home).await;
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.feed_member(pods_of("kind-alpha", &[("default", "api", 1)]), window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, _| ws.leave_home());
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let current = |cx: &mut TestAppContext| {
+            t.workspace.read_with(cx, |ws, cx| {
+                let list = ws.sets.running.as_ref().unwrap().list.read(cx);
+                (
+                    list.is_shown(),
+                    list.is_out_of_date(),
+                    list.selected_object().is_some(),
+                    list.view_state().rows.len(),
+                )
+            })
+        };
+        assert_eq!(
+            current(cx),
+            (true, true, false, 0),
+            "before the merge lands"
+        );
+        cx.run_until_parked();
+        let (shown, out_of_date, _, rows) = current(cx);
+        assert!(
+            shown && !out_of_date && rows == 2,
+            "{shown} {out_of_date} {rows}"
+        );
+    }
+
+    // The merge fails while the list was covered: it keeps saying it is loading, shows no old
+    // row as current, tries once more, and recovers when the rows can be merged.
+    #[gpui_kit::test]
+    async fn a_failed_merge_leaves_a_covered_list_loading_and_recovers(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_quiet_workspace(cx, dir.path()).await;
+        for cluster in ["kind-alpha", "kind-beta"] {
+            connect(cx, &t, cluster);
+        }
+        open_both(cx, &t).await;
+        cover_the_set_list(cx, &t, Cover::Home).await;
+        let before = costs(cx, &t).0;
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                // The same cluster twice cannot be merged.
+                let run = ws.sets.running.as_mut().unwrap();
+                let twice = run.snapshots[0].clone();
+                run.snapshots.push(twice);
+                ws.feed_member(pods_of("kind-alpha", &[("default", "api", 1)]), window, cx);
+            })
+        })
+        .unwrap();
+        uncover_the_set_list(cx, &t, Cover::Home);
+        let state = |cx: &mut TestAppContext| {
+            t.workspace.read_with(cx, |ws, cx| {
+                let list = ws.sets.running.as_ref().unwrap().list.read(cx);
+                (list.is_out_of_date(), list.view_state().rows.len())
+            })
+        };
+        assert_eq!(state(cx), (true, 0), "old rows shown as current");
+        assert_eq!(costs(cx, &t).0, before + 2, "one try and one more");
+
+        // Fixed: the next change merges and the list is current again.
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.sets.running.as_mut().unwrap().snapshots.pop();
+                ws.feed_member(pods_of("kind-alpha", &[("default", "api", 1)]), window, cx);
+            })
+        })
+        .unwrap();
+        let merges = costs(cx, &t).0;
+        assert_eq!(merges, before + 3, "the recovery cost one merge");
+        assert_eq!(state(cx), (false, 2));
+        let owed = t.workspace.read_with(cx, |ws, cx| {
+            ws.sets
+                .running
+                .as_ref()
+                .unwrap()
+                .list
+                .read(cx)
+                .is_source_owed()
+        });
+        assert!(!owed, "a merge that succeeded still owed one");
+    }
+
+    /// A set with `kind-beta`'s row selected and its detail alone in a narrow window.
+    async fn narrow_with_a_detail_open(
+        cx: &mut TestAppContext,
+        dir: &std::path::Path,
+    ) -> TestWorkspace {
+        use gpui_kit::{px, size};
+        let t = open_quiet_workspace(cx, dir).await;
+        for cluster in ["kind-alpha", "kind-beta"] {
+            connect(cx, &t, cluster);
+        }
+        open_both(cx, &t).await;
+        select_row(cx, &t, "kind-beta");
+        cx.run_until_parked();
+        gpui_kit::VisualTestContext::from_window(t.window, cx)
+            .simulate_resize(size(px(500.), px(700.)));
+        redraw(cx, &t);
+        redraw(cx, &t);
+        let alone = t.workspace.read_with(cx, |ws, _| ws.set_detail_alone());
+        assert!(alone, "a narrow window shows the detail alone");
+        t
+    }
+
+    fn feed(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str, rows: &[(&str, &str, i64)]) {
+        let workspace = t.workspace.clone();
+        let snapshot = pods_of(cluster, rows);
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.feed_member(snapshot, window, cx))
+        })
+        .unwrap();
+        redraw(cx, t);
+    }
+
+    // The detail on screen keeps its list working: a deleted object is marked gone.
+    #[gpui_kit::test]
+    async fn a_detail_alone_in_a_narrow_window_learns_its_object_is_gone(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = narrow_with_a_detail_open(cx, dir.path()).await;
+        feed(cx, &t, "kind-beta", &[("default", "api", 2)]);
+        let gone = t.workspace.read_with(cx, |ws, cx| {
+            ws.detail_view().is_some_and(|d| d.read(cx).is_gone())
+        });
+        assert!(gone, "the deleted object was still shown as live");
+    }
+
+    // Stepping through the rows still works after an update behind a narrow window's detail.
+    #[gpui_kit::test]
+    async fn stepping_works_after_an_update_behind_a_narrow_detail(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = narrow_with_a_detail_open(cx, dir.path()).await;
+        feed(
+            cx,
+            &t,
+            "kind-alpha",
+            &[("default", "web", 1), ("default", "zed", 1)],
+        );
+        let selected = |cx: &mut TestAppContext| {
+            t.workspace.read_with(cx, |ws, cx| {
+                ws.sets
+                    .running
+                    .as_ref()
+                    .unwrap()
+                    .list
+                    .read(cx)
+                    .selected()
+                    .cloned()
+            })
+        };
+        // A step moves the detail, and the layout then gives it focus again: focus the list
+        // before each key, as one pressing it with the list in front would have it.
+        let step = |cx: &mut TestAppContext, action: &str| {
+            let workspace = t.workspace.clone();
+            cx.update_window(t.window, |_, window, cx| {
+                let handle = workspace
+                    .read(cx)
+                    .sets
+                    .running
+                    .as_ref()
+                    .unwrap()
+                    .list
+                    .read(cx)
+                    .focus_handle()
+                    .clone();
+                window.focus(&handle, cx);
+            })
+            .unwrap();
+            t.dispatch(cx, action, Value::Null).unwrap();
+        };
+        let before = selected(cx);
+        step(cx, "resource_list::SelectFirst");
+        let first = selected(cx);
+        assert!(
+            first.is_some() && first != before,
+            "stepping did nothing: {before:?} {first:?}"
+        );
+    }
+
+    // Discard on an unapplied edit opens the row asked for, though the list updated meanwhile.
+    #[gpui_kit::test]
+    async fn discard_opens_the_chosen_row_after_an_update(cx: &mut TestAppContext) {
+        use super::super::super::unapplied_tests::{answered, asked, type_edit};
+        let dir = tempfile::tempdir().unwrap();
+        let t = narrow_with_a_detail_open(cx, dir.path()).await;
+        cx.update_window(t.window, |_, window, _| window.activate_window())
+            .unwrap();
+        let detail = t.detail(cx).expect("the row's detail");
+        type_edit(cx, &t, &detail, "default", "web");
+        feed(
+            cx,
+            &t,
+            "kind-alpha",
+            &[("default", "web", 1), ("default", "zed", 1)],
+        );
+        t.dispatch(
+            cx,
+            "combined_list::SelectCombinedRow",
+            serde_json::json!({ "cluster": "kind-alpha", "uid": "uid-zed" }),
+        )
+        .unwrap();
+        asked(cx, &t).await;
+        t.click(cx, "ok");
+        answered(cx, &t).await;
+        let shown = t.workspace.read_with(cx, |ws, cx| {
+            ws.detail_view().map(|d| d.read(cx).object().name.clone())
+        });
+        assert_eq!(shown.as_deref(), Some("zed"));
+    }
+
+    /// One step of the random test: what is done to a set whose list may be covered.
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Cover,
+        Uncover,
+        FeedAlpha(u8),
+        FeedBeta(u8),
+        Park,
+        DropBeta,
+    }
+
+    /// The kind a set shows. Pods have usage readings, whose follow-up merges can hide a missed
+    /// merge; deployments have none, so nothing else starts a merge.
+    #[derive(Clone, Copy, Debug)]
+    enum Flavor {
+        Pods,
+        Deployments,
+    }
+
+    fn kind_of(flavor: Flavor) -> flint_core::KindId {
+        match flavor {
+            Flavor::Pods => flint_core::KindId::pods(),
+            Flavor::Deployments => flint_core::KindId::new("apps", "deployments"),
+        }
+    }
+
+    fn snap(
+        flavor: Flavor,
+        cluster: &str,
+        rows: &[(&str, &str, i64)],
+    ) -> Arc<flint_core::KindSnapshot> {
+        let mut s = (*crate::ui::support_tests::objects(
+            kind_of(flavor),
+            rows,
+            flint_core::SyncState::Synced,
+            1,
+        ))
+        .clone();
+        s.cluster = cluster.into();
+        Arc::new(s)
+    }
+
+    fn draw_now(cx: &mut TestAppContext, t: &TestWorkspace) {
+        t.workspace.update(cx, |_, cx| cx.notify());
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+
+    /// Covers the set's list with Home, or shows it again, and draws once, without letting work
+    /// that was started finish. Asserts the list followed: a cover that does nothing would make
+    /// every test around it pass.
+    fn set_cover(cx: &mut TestAppContext, t: &TestWorkspace, covered: bool) {
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            if covered {
+                crate::ui::registry::dispatch("workspace::OpenHome", Value::Null, window, cx)
+                    .unwrap();
+            } else {
+                workspace.update(cx, |ws, _| ws.leave_home());
+            }
+        })
+        .unwrap();
+        draw_now(cx, t);
+        let shown = t.workspace.read_with(cx, |ws, cx| {
+            ws.sets.running.as_ref().unwrap().list.read(cx).is_shown()
+        });
+        assert_eq!(shown, !covered, "the list did not follow the cover");
+    }
+
+    fn rows_of(variant: u8) -> Vec<(&'static str, &'static str, i64)> {
+        let extra = ["a", "b", "c"][usize::from(variant % 3)];
+        vec![("default", "web", 1), ("default", extra, 1)]
+    }
+
+    fn feed_one(
+        cx: &mut TestAppContext,
+        t: &TestWorkspace,
+        flavor: Flavor,
+        cluster: &str,
+        rows: &[(&str, &str, i64)],
+    ) {
+        let workspace = t.workspace.clone();
+        let snapshot = snap(flavor, cluster, rows);
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.feed_member(snapshot, window, cx))
+        })
+        .unwrap();
+    }
+
+    /// A set of both members showing `flavor`'s kind with `rows_of(0)` each, nothing owed. The
+    /// members' own feeds are stopped, as they would overwrite what the test feeds.
+    async fn open_set_of(
+        cx: &mut TestAppContext,
+        dir: &std::path::Path,
+        flavor: Flavor,
+    ) -> TestWorkspace {
+        let t = open_quiet_workspace(cx, dir).await;
+        for cluster in ["kind-alpha", "kind-beta"] {
+            connect(cx, &t, cluster);
+        }
+        open_both(cx, &t).await;
+        if let Flavor::Deployments = flavor {
+            let workspace = t.workspace.clone();
+            cx.update_window(t.window, |_, window, cx| {
+                workspace.update(cx, |ws, cx| {
+                    ws.show_set_kind(kind_of(flavor), "Deployments".into(), window, cx)
+                })
+            })
+            .unwrap();
+        }
+        t.workspace.update(cx, |ws, _| {
+            ws.sets.running.as_mut().unwrap()._feeds.clear();
+        });
+        for cluster in ["kind-alpha", "kind-beta"] {
+            feed_one(cx, &t, flavor, cluster, &rows_of(0));
+        }
+        cx.run_until_parked();
+        let (out_of_date, names) = state_of_list(cx, &t);
+        assert!(!out_of_date, "{flavor:?}: the set did not open current");
+        assert_eq!(
+            names,
+            [
+                "kind-alpha/a",
+                "kind-alpha/web",
+                "kind-beta/a",
+                "kind-beta/web"
+            ],
+            "{flavor:?}"
+        );
+        t
+    }
+
+    fn state_of_list(cx: &mut TestAppContext, t: &TestWorkspace) -> (bool, Vec<String>) {
+        let out_of_date = t.workspace.read_with(cx, |ws, cx| {
+            ws.sets
+                .running
+                .as_ref()
+                .unwrap()
+                .list
+                .read(cx)
+                .is_out_of_date()
+        });
+        let names = listed(cx, t)
+            .into_iter()
+            .map(|(cluster, name, _)| format!("{cluster}/{name}"))
+            .collect();
+        (out_of_date, names)
+    }
+
+    fn building(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
+        t.workspace
+            .read_with(cx, |ws, _| ws.sets.running.as_ref().unwrap().building)
+    }
+
+    // Whatever order covering, showing, member changes and merges come in, a list shown again
+    // with all the work done is current and shows what a fresh merge of the members shows.
+    #[gpui_kit::test]
+    async fn a_shown_list_ends_current_after_any_order_of_events(cx: &mut TestAppContext) {
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for round in 0..120 {
+            let flavor = if round % 2 == 0 {
+                Flavor::Deployments
+            } else {
+                Flavor::Pods
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let t = open_set_of(cx, dir.path(), flavor).await;
+            let (mut alpha, mut beta, mut beta_left) = (rows_of(0), rows_of(0), false);
+            let mut log = Vec::new();
+            for _ in 0..10 {
+                let step = match next() % 7 {
+                    0 | 1 => Step::Cover,
+                    2 => Step::Uncover,
+                    3 => Step::FeedAlpha((next() % 3) as u8),
+                    4 => Step::FeedBeta((next() % 3) as u8),
+                    5 => Step::Park,
+                    _ => Step::DropBeta,
+                };
+                log.push(step);
+                let workspace = t.workspace.clone();
+                match step {
+                    Step::Cover => set_cover(cx, &t, true),
+                    Step::Uncover => set_cover(cx, &t, false),
+                    Step::FeedAlpha(v) => {
+                        alpha = rows_of(v);
+                        feed_one(cx, &t, flavor, "kind-alpha", &alpha);
+                    }
+                    Step::FeedBeta(v) if !beta_left => {
+                        beta = rows_of(v);
+                        feed_one(cx, &t, flavor, "kind-beta", &beta);
+                    }
+                    Step::FeedBeta(_) => {}
+                    Step::Park => cx.run_until_parked(),
+                    Step::DropBeta if !beta_left => {
+                        beta_left = true;
+                        workspace.update(cx, |ws, cx| ws.discard_member_for_test("kind-beta", cx));
+                    }
+                    Step::DropBeta => {}
+                }
+            }
+            // Shown again, all the work done.
+            set_cover(cx, &t, false);
+            redraw(cx, &t);
+            redraw(cx, &t);
+            let (out_of_date, shown) = state_of_list(cx, &t);
+            assert!(
+                !out_of_date,
+                "round {round} {flavor:?}: still loading after {log:?}"
+            );
+            let mut expected: Vec<String> = alpha
+                .iter()
+                .map(|r| format!("kind-alpha/{}", r.1))
+                .collect();
+            if !beta_left {
+                expected.extend(beta.iter().map(|r| format!("kind-beta/{}", r.1)));
+            }
+            expected.sort();
+            assert_eq!(shown, expected, "round {round} {flavor:?}: {log:?}");
+        }
+    }
+
+    // Changed while covered, shown and covered again before the merge lands, then shown again
+    // with nothing more arriving: the list must still end current.
+    async fn covered_again_before_its_merge_lands(cx: &mut TestAppContext, flavor: Flavor) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_set_of(cx, dir.path(), flavor).await;
+        let cover = |cx: &mut TestAppContext, covered: bool| set_cover(cx, &t, covered);
+        cover(cx, true);
+        feed_one(cx, &t, flavor, "kind-alpha", &rows_of(1));
+        cover(cx, false);
+        assert!(building(cx, &t), "the merge should be in flight");
+        cover(cx, true);
+        assert!(building(cx, &t), "still in flight when covered again");
+        cx.run_until_parked();
+        cover(cx, false);
+        redraw(cx, &t);
+        redraw(cx, &t);
+        let (out_of_date, names) = state_of_list(cx, &t);
+        assert!(!out_of_date, "{flavor:?}: still loading");
+        assert_eq!(
+            names,
+            [
+                "kind-alpha/b",
+                "kind-alpha/web",
+                "kind-beta/a",
+                "kind-beta/web"
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn a_pod_list_covered_again_before_its_merge_lands_ends_current(cx: &mut TestAppContext) {
+        covered_again_before_its_merge_lands(cx, Flavor::Pods).await;
+    }
+
+    #[gpui_kit::test]
+    async fn a_list_without_usage_covered_again_before_its_merge_lands_ends_current(
+        cx: &mut TestAppContext,
+    ) {
+        covered_again_before_its_merge_lands(cx, Flavor::Deployments).await;
+    }
+
+    // A kind shown while the list is covered, after a change that is owed a merge, and nothing
+    // more arriving: shown again, the list is current (it has no rows of the new kind yet).
+    #[gpui_kit::test]
+    async fn a_kind_switched_while_covered_ends_current(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_set_of(cx, dir.path(), Flavor::Pods).await;
+        set_cover(cx, &t, true);
+        feed_one(cx, &t, Flavor::Pods, "kind-alpha", &rows_of(1));
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.show_set_kind(
+                    kind_of(Flavor::Deployments),
+                    "Deployments".into(),
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+        t.workspace.update(cx, |ws, _| {
+            ws.sets.running.as_mut().unwrap()._feeds.clear();
+        });
+        cx.run_until_parked();
+        set_cover(cx, &t, false);
+        redraw(cx, &t);
+        redraw(cx, &t);
+        let (out_of_date, names) = state_of_list(cx, &t);
+        assert!(!out_of_date, "still loading");
+        assert!(names.is_empty(), "{names:?}");
+        // And its rows, when they come, are shown.
+        for cluster in ["kind-alpha", "kind-beta"] {
+            feed_one(
+                cx,
+                &t,
+                Flavor::Deployments,
+                cluster,
+                &[("default", "shop", 1)],
+            );
+        }
+        redraw(cx, &t);
+        let (out_of_date, names) = state_of_list(cx, &t);
+        assert!(!out_of_date);
+        assert_eq!(names, ["kind-alpha/shop", "kind-beta/shop"]);
     }
 }
