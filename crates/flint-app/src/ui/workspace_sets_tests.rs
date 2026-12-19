@@ -3223,16 +3223,10 @@ async fn a_healthy_member_can_be_left_out_of_a_fleet_scale(cx: &mut TestAppConte
         "Scale web to 5 on 1 of 2 clusters?",
     )
     .await;
-    // The fake API never rolls the scale out, so the run waits for it until it is stopped.
-    t.wait_for_label(
-        cx,
-        ("fleet-result", 1usize),
-        "kind-beta: waiting for rollout…",
-    )
-    .await;
-    t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
-        .unwrap();
-    wait_for_strip(cx, t, "Scaling web to 5 on 1 cluster: Stopped:").await;
+    // The fake API answers every scale with 2 replicas, which the run reports: it is the write
+    // to beta alone that matters here, sent once.
+    t.wait_for_label(cx, "fleet-summary", "Finished: 1 failed, 1 left out.")
+        .await;
     assert_eq!(
         row.alpha_writes.load(Ordering::SeqCst),
         1,
