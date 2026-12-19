@@ -1041,7 +1041,7 @@ impl ProblemBadge {
         )
     }
 
-    fn color(self, theme: &Theme) -> Hsla {
+    pub(super) fn color(self, theme: &Theme) -> Hsla {
         let severity = if self.critical > 0 {
             ProblemSeverity::Critical
         } else {

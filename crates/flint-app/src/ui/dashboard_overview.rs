@@ -121,7 +121,7 @@ pub(super) fn subject_parts(subject: &ProblemSubject) -> (&'static str, &'static
             namespace,
             name,
             ..
-        } => (scaler.resource(), scaler.kind(), namespace, name),
+        } => (scaler.qualified_plural(), scaler.kind(), namespace, name),
         ProblemSubject::ExternalSecrets(subject) => (
             subject.kind.qualified_plural(),
             subject.kind.kind(),
@@ -592,6 +592,45 @@ mod tests {
             ProblemsPanel::Rows { rows, .. } => rows,
             ProblemsPanel::Unknown => panic!("unknown"),
         }
+    }
+
+    #[test]
+    fn a_node_pool_problem_opens_karpenter_when_two_groups_serve_node_pools() {
+        use crate::ui::support_tests::{discovery, entry, section};
+        use flint_core::problems::{Scaler, ScalingIssue};
+        use flint_core::{KindId, SectionKind};
+
+        let groups = ["other.example.com", "karpenter.sh"];
+        let discovery = discovery(
+            groups
+                .into_iter()
+                .map(|group| {
+                    section(
+                        group,
+                        SectionKind::ApiGroup,
+                        vec![entry(group, "nodepools", "NodePool", "NodePools", false)],
+                    )
+                })
+                .collect(),
+        );
+        assert!(discovery.nav_entry("nodepools").is_err());
+        let pool = problem(
+            ProblemKind::Scaling(Scaler::NodePool, ScalingIssue::CannotScale),
+            ProblemSubject::Scaler {
+                scaler: Scaler::NodePool,
+                namespace: String::new(),
+                name: "general".into(),
+                uid: None,
+            },
+            Some(1),
+        );
+        let open = problem_row(&pool, &scope()).open;
+        assert_eq!(
+            discovery.nav_entry(&open.kind).unwrap().id,
+            KindId::new("karpenter.sh", "nodepools")
+        );
+        assert_eq!(open.name, "general");
+        assert_eq!(open.namespace, None);
     }
 
     #[test]

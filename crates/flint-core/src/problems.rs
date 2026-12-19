@@ -249,7 +249,17 @@ impl Scaler {
         }
     }
 
-    /// The plural resource name of its objects, which names their list.
+    /// The resource to open, unambiguous even when another group serves the same plural.
+    pub const fn qualified_plural(self) -> &'static str {
+        match self {
+            Self::Hpa => "horizontalpodautoscalers.autoscaling",
+            Self::Keda => "scaledobjects.keda.sh",
+            Self::NodePool => "nodepools.karpenter.sh",
+            Self::NodeClaim => "nodeclaims.karpenter.sh",
+        }
+    }
+
+    /// The plural resource name within its group.
     pub const fn resource(self) -> &'static str {
         match self {
             Self::Hpa => "horizontalpodautoscalers",

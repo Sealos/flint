@@ -1470,6 +1470,80 @@ async fn a_saved_set_is_renamed_and_its_open_view_follows(cx: &mut TestAppContex
     assert_eq!((label.as_str(), title.as_str()), ("pair", "Pods · pair"));
 }
 
+#[gpui_kit::test]
+async fn a_set_rollout_closes_the_old_revision_unless_it_has_an_edit(cx: &mut TestAppContext) {
+    use crate::ui::support_tests::{entry, replicasets};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    for cluster in ["kind-alpha", "kind-beta"] {
+        connect(cx, &t, cluster);
+        let mut sections = standard_sections();
+        sections[0].entries.push(entry(
+            "apps",
+            "replicasets",
+            "ReplicaSet",
+            "Replica Sets",
+            true,
+        ));
+        t.feed(
+            cx,
+            Event::DiscoveryChanged {
+                cluster: cluster.into(),
+                generation: CURRENT_GENERATION,
+                discovery: Some(Arc::new(discovery(sections))),
+                error: None,
+            },
+        );
+    }
+    open_both(cx, &t).await;
+    let feed = |cx: &mut TestAppContext, count, version| {
+        let mut snapshot = replicasets(&[("web", count)], version);
+        Arc::make_mut(&mut snapshot).cluster = "kind-beta".into();
+        cx.update_window(t.window, |_, window, cx| {
+            t.workspace.update(cx, |ws, cx| {
+                ws.feed_set_rows_for_test(vec![snapshot], window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    cx.update_window(t.window, |_, window, cx| {
+        window.activate_window();
+        t.workspace.update(cx, |ws, cx| {
+            ws.show_set_kind(
+                flint_core::KindId::new("apps", "replicasets"),
+                "Replica Sets".into(),
+                window,
+                cx,
+            );
+        })
+    })
+    .unwrap();
+    let list = t
+        .workspace
+        .read_with(cx, |ws, _| ws.sets.running.as_ref().unwrap().list.clone());
+    feed(cx, 1, 1);
+    select_row(cx, &t, "kind-beta");
+    cx.run_until_parked();
+    assert!(t.detail(cx).is_some());
+    feed(cx, 0, 2);
+    assert!(t.detail(cx).is_none());
+    assert!(list.read_with(cx, |list, _| list.selected().is_none()));
+
+    feed(cx, 1, 3);
+    select_row(cx, &t, "kind-beta");
+    cx.run_until_parked();
+    let detail = t.detail(cx).unwrap();
+    type_edit(cx, &t, &detail, "demo", "web");
+    assert!(has_edit(cx, &detail));
+    feed(cx, 0, 4);
+    assert_eq!(t.detail(cx).unwrap().entity_id(), detail.entity_id());
+    assert!(has_edit(cx, &detail));
+    assert!(list.read_with(cx, |list, _| list.selected_object().is_some()));
+    assert!(!t.has_dialog(cx));
+}
+
 /// Both clusters as a set with `kind-beta`'s `web` open and an edit typed.
 pub(super) async fn editing_a_row(
     cx: &mut TestAppContext,
