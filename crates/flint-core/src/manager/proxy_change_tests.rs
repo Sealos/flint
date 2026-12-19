@@ -12,9 +12,11 @@ use crate::connection::member::{Member, ServerIdentity};
 use crate::connection::policy::CredentialAccess;
 use crate::connection::proxy;
 use crate::credential::{CredentialSource, WriteCredential};
+use crate::fleet_connect::FleetConnectTarget;
 use crate::handle::{ConnectionState, CoreConfig, ForwardReconnect, ProxyReconnectReport};
 use crate::manager::ClusterManager;
 use crate::manager::Internal;
+use crate::manager::keep_watching::tests::{land, land_kept};
 use crate::port_forward::{DialError, ForwardGrant, ForwardState};
 use crate::protection::SessionUnlocks;
 use crate::recheck::Pinned;
@@ -970,6 +972,83 @@ async fn child_a_kept_forward_reconnects_on_its_port_when_its_cluster_is_not_sel
             ended: None,
         }]
     );
+}
+
+// covers UP-103, UP-125: a cluster disconnected before a fleet action connected it, with a forward
+// started meanwhile. A proxy change replaces its connection: the disconnect waits for the forward,
+// which goes on with the new one, and holds again once that ends.
+#[test]
+fn a_disconnect_waits_for_a_forward_through_a_proxy_change() {
+    in_child("child_a_disconnect_waits_for_a_forward_through_a_proxy_change");
+}
+
+#[tokio::test]
+async fn child_a_disconnect_waits_for_a_forward_through_a_proxy_change() {
+    if is_child() {
+        forward_through_a_proxy_change(false).await;
+    }
+}
+
+// The same when the action ends before its connection was seen replaced.
+#[test]
+fn a_disconnect_waits_for_a_forward_when_the_action_ends_at_a_proxy_change() {
+    in_child("child_a_disconnect_waits_for_a_forward_when_the_action_ends_at_a_proxy_change");
+}
+
+#[tokio::test]
+async fn child_a_disconnect_waits_for_a_forward_when_the_action_ends_at_a_proxy_change() {
+    if is_child() {
+        forward_through_a_proxy_change(true).await;
+    }
+}
+
+async fn forward_through_a_proxy_change(action_ends: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = manager_in(dir.path()).await;
+    manager.active = Some("dev".to_owned());
+    let route = manager.cluster("own").unwrap().info.grant_server().unwrap();
+    manager.unlocks.unlock("own", &route);
+    let definition = manager.keep_watching_views()["own"].definition;
+    manager
+        .set_keep_watching("own".to_owned(), definition)
+        .await;
+    manager.sync_keep_watching();
+    land_kept(&mut manager, "own").await;
+    manager.disconnect_cluster("own".to_owned()).await;
+    manager.sync_keep_watching();
+    let target = FleetConnectTarget {
+        cluster: "own".to_owned(),
+        connection: manager.connection_of("own").unwrap(),
+    };
+    let asked = manager.disconnect_count().of("own");
+    let opened = manager.connect_fleet(vec![(target, asked)]);
+    let opened = opened.map_err(|refused| refused.why).unwrap();
+    manager.sync_keep_watching();
+    land(&mut manager, "own").await;
+    manager.sync_keep_watching();
+    let grant = manager.bound_forward_for_tests("own", 8080);
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "the forward runs");
+
+    apply(&mut manager).await;
+    if action_ends {
+        drop(opened);
+    }
+    manager.sync_keep_watching();
+    manager.sync_forwards();
+    assert!(grant.ended.borrow().is_none(), "it waits for the slot");
+    stop_attempt(&mut manager, "own");
+    connect(&mut manager, "own");
+    manager.sync_keep_watching();
+    manager.sync_forwards();
+    assert!(!grant.binding.borrow().rebinding, "bound again");
+    assert!(manager.check_forward(grant.id).is_ok());
+    assert!(manager.disconnected_logs("own").is_none());
+
+    drop(grant);
+    manager.sync_forwards();
+    assert_no_connection(&manager, "own");
+    assert!(manager.disconnected_logs("own").is_some(), "so again");
 }
 
 // covers UP-125: a kept forward whose cluster's definition changed while it reconnected in the

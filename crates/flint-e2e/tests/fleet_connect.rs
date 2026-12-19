@@ -891,6 +891,68 @@ async fn a_disconnect_holds_again_once_a_port_forward_lets_go() {
     eventually(async || kept.writable("b").await).await;
 }
 
+/// Stops `forward` and waits until it says so, asking the core nothing.
+async fn stopped(forward: &PortForward) {
+    forward.stop();
+    eventually(async || forward.snapshot().state == ForwardState::Stopped).await;
+}
+
+// The end of the last port-forward is enough: with nothing else asked of the core since, the log
+// tab's next lookup is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_lookup_right_after_the_port_forward_ends_is_refused() {
+    let (kept, forward, mut logs) = left_to_a_forward().await;
+    stopped(&forward).await;
+    let why = logs_look_up_again(&kept, &mut logs).await;
+    assert!(
+        why.as_ref().is_some_and(|why| why.contains("disconnected")),
+        "{why:?}"
+    );
+}
+
+// Nor does a request that comes right after that end get the connection it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_forward_right_after_the_last_one_ends_is_refused() {
+    let (kept, last, _logs) = left_to_a_forward().await;
+    stopped(&last).await;
+    let next = forward(&kept, "b");
+    let ForwardState::Failed(failure) = until_started(&next).await else {
+        panic!("{:?}", next.snapshot().state);
+    };
+    assert!(
+        failure.message.contains("not connected"),
+        "{}",
+        failure.message
+    );
+}
+
+// The connection goes when the last port-forward ends, on a core nobody asks anything, however
+// that forward ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_connection_goes_by_itself_when_the_port_forward_ends() {
+    for dropped in [false, true] {
+        let (kept, forward, _logs) = left_to_a_forward().await;
+        said(&kept.events).await;
+        if dropped {
+            drop(forward);
+        } else {
+            stopped(&forward).await;
+        }
+        let gone = tokio::time::timeout(WAIT, async {
+            while let Ok(event) = kept.events.recv().await {
+                if let Event::ConnectionChanged { cluster, state } = event
+                    && cluster == "b"
+                {
+                    return state;
+                }
+            }
+            panic!("the core stopped");
+        });
+        let state = gone.await.expect("the core notices by itself");
+        assert_eq!(state, ConnectionState::Disconnected);
+    }
+}
+
 // A second action on the cluster, while the port-forward still has its connection, changes none
 // of that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
