@@ -944,7 +944,7 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             (seed >> 33) as u32
         };
-        for round in 0..40 {
+        for round in 0..120 {
             let flavor = if round % 2 == 0 {
                 Flavor::Deployments
             } else {
@@ -954,7 +954,7 @@ mod tests {
             let t = open_set_of(cx, dir.path(), flavor).await;
             let (mut alpha, mut beta, mut beta_left) = (rows_of(0), rows_of(0), false);
             let mut log = Vec::new();
-            for _ in 0..8 {
+            for _ in 0..10 {
                 let step = match next() % 7 {
                     0 | 1 => Step::Cover,
                     2 => Step::Uncover,
@@ -1047,13 +1047,14 @@ mod tests {
         covered_again_before_its_merge_lands(cx, Flavor::Deployments).await;
     }
 
-    // A kind shown while the list is covered, and its rows arriving then: shown again, the list
-    // is current and has the new kind's rows.
+    // A kind shown while the list is covered, after a change that is owed a merge, and nothing
+    // more arriving: shown again, the list is current (it has no rows of the new kind yet).
     #[gpui_kit::test]
     async fn a_kind_switched_while_covered_ends_current(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let t = open_set_of(cx, dir.path(), Flavor::Pods).await;
         set_cover(cx, &t, true);
+        feed_one(cx, &t, Flavor::Pods, "kind-alpha", &rows_of(1));
         let workspace = t.workspace.clone();
         cx.update_window(t.window, |_, window, cx| {
             workspace.update(cx, |ws, cx| {
@@ -1069,6 +1070,14 @@ mod tests {
         t.workspace.update(cx, |ws, _| {
             ws.sets.running.as_mut().unwrap()._feeds.clear();
         });
+        cx.run_until_parked();
+        set_cover(cx, &t, false);
+        redraw(cx, &t);
+        redraw(cx, &t);
+        let (out_of_date, names) = state_of_list(cx, &t);
+        assert!(!out_of_date, "still loading");
+        assert!(names.is_empty(), "{names:?}");
+        // And its rows, when they come, are shown.
         for cluster in ["kind-alpha", "kind-beta"] {
             feed_one(
                 cx,
@@ -1078,11 +1087,9 @@ mod tests {
                 &[("default", "shop", 1)],
             );
         }
-        set_cover(cx, &t, false);
-        redraw(cx, &t);
         redraw(cx, &t);
         let (out_of_date, names) = state_of_list(cx, &t);
-        assert!(!out_of_date, "still loading");
+        assert!(!out_of_date);
         assert_eq!(names, ["kind-alpha/shop", "kind-beta/shop"]);
     }
 }
