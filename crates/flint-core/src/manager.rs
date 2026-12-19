@@ -38,6 +38,7 @@ use crate::write::WriteError;
 
 mod disconnect;
 mod file_watch;
+mod fleet_connect;
 mod forwards;
 mod helm;
 mod history;
@@ -429,6 +430,8 @@ enum Internal {
     },
     /// Time to connect kept clusters that failed for a reason worth retrying.
     KeepWatchRetry,
+    /// A fleet connection was dropped ([`crate::fleet_connect::FleetConnection`]).
+    FleetConnectionEnded,
     /// A background sign-in consent saved with `cluster`'s keep-watching entry was read back
     /// (#1016): `consent` is `None` if it no longer holds.
     SignInRestored {
@@ -611,6 +614,8 @@ pub(crate) struct ClusterManager {
     signing_in: HashMap<ClusterId, member_sign_in::PendingSignIn>,
     /// The sign-ins of several watched clusters asked for at once.
     sign_in_queue: sign_in_queue::SignInQueues,
+    /// The clusters connected for a fleet run ([`Self::connect_fleet`]).
+    fleet_connects: fleet_connect::FleetConnects,
     /// When members' background connection attempts may start.
     schedule: Schedule<ClusterId>,
     /// Automatic retries of the selected cluster.
@@ -721,6 +726,7 @@ impl ClusterManager {
             members: HashMap::new(),
             signing_in: HashMap::new(),
             sign_in_queue: Default::default(),
+            fleet_connects: Default::default(),
             schedule: Schedule::default(),
             retries: Default::default(),
             disconnects: Default::default(),
@@ -1279,6 +1285,18 @@ impl ClusterManager {
                 reply,
             } => {
                 let _ = reply.send(self.allow_sign_ins(queue, &targets, clicked));
+            }
+            Request::ConnectFleet { targets, reply } => {
+                // Not taken any more: dropped here, which ends it.
+                let _ = reply.send(self.connect_fleet(targets));
+            }
+            Request::SignInFleet {
+                connection,
+                targets,
+                clicked,
+                reply,
+            } => {
+                let _ = reply.send(self.sign_in_fleet(connection, targets, clicked));
             }
             Request::HelmPin { cluster, reply } => {
                 let _ = reply.send(self.helm_pin(&cluster));
@@ -2164,8 +2182,8 @@ impl ClusterManager {
                 self.kept_started(&cluster, attempt);
             }
             Internal::KeepWatchFailed { cluster, attempt } => self.kept_failed(&cluster, attempt),
-            // The loop's sync starts what is due.
-            Internal::KeepWatchRetry => {}
+            // The loop's sync starts what is due, and lets go of an ended fleet connection.
+            Internal::KeepWatchRetry | Internal::FleetConnectionEnded => {}
             Internal::SignInRestored {
                 cluster,
                 sign_in,

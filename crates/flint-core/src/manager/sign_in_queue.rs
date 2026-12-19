@@ -45,8 +45,20 @@ pub(super) struct SignInQueues {
     shown: Option<Arc<SignInQueueView>>,
 }
 
+/// What a queue signs its clusters in for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QueueFor {
+    /// Their watching connections, from Home.
+    Watching,
+    /// Their own slots, for a fleet run (`fleet_connect.rs`), which shows where they stand: it is
+    /// not on show as Home's queue, and never waits for a click. A cluster its click does not
+    /// reach in time is passed over, and asks again there.
+    Fleet,
+}
+
 struct SignInQueue {
     id: u64,
+    signs_in: QueueFor,
     running: Option<Running>,
     waiting: VecDeque<Queued>,
     /// Those whose turn is over, the ones passed over included: a change of one still ends the
@@ -128,6 +140,17 @@ impl ClusterManager {
         targets: Vec<(SignInTarget, u64)>,
         clicked: Instant,
     ) -> Result<(), String> {
+        self.start_sign_in_queue(targets, clicked, QueueFor::Watching)
+    }
+
+    /// [`Self::start_sign_ins`], for `signs_in`. A fleet run's click covers every target or none:
+    /// it is refused if one of their runs differs.
+    pub(super) fn start_sign_in_queue(
+        &mut self,
+        targets: Vec<(SignInTarget, u64)>,
+        clicked: Instant,
+        signs_in: QueueFor,
+    ) -> Result<(), String> {
         if self
             .sign_in_queue
             .current
@@ -152,6 +175,11 @@ impl ClusterManager {
                 continue;
             }
             let (credential, command) = self.queued_definition(&target)?;
+            if signs_in == QueueFor::Fleet && credential.execution != agreed {
+                return Err(
+                    "These clusters sign in with different commands. Sign in to each.".to_owned(),
+                );
+            }
             // One passed over is sealed too: a change of it still ends the queue.
             let seal = target
                 .shown
@@ -160,7 +188,7 @@ impl ClusterManager {
                     let id = &target.cluster;
                     format!("\"{id}\": its sign-in command can't be checked.")
                 })?;
-            let refusal = self.queued_refusal(&target, revoked);
+            let refusal = self.queued_refusal(signs_in, &target, revoked);
             let queued = Queued {
                 target,
                 revoked,
@@ -190,6 +218,7 @@ impl ClusterManager {
         self.sign_in_queue.last_id += 1;
         self.sign_in_queue.current = Some(SignInQueue {
             id: self.sign_in_queue.last_id,
+            signs_in,
             running: None,
             waiting: waiting.into(),
             ran,
@@ -227,7 +256,12 @@ impl ClusterManager {
 
     /// Why `target` can't sign in from the queue now, if so. `revoked`: the count of its ended
     /// grants when asked for.
-    fn queued_refusal(&self, target: &SignInTarget, revoked: u64) -> Result<(), Refusal> {
+    fn queued_refusal(
+        &self,
+        signs_in: QueueFor,
+        target: &SignInTarget,
+        revoked: u64,
+    ) -> Result<(), Refusal> {
         let id = target.cluster.as_str();
         self.queued_definition(target).map_err(Refusal::Changed)?;
         let passed = |why: &str| Err(Refusal::Passed(why.to_owned()));
@@ -243,11 +277,16 @@ impl ClusterManager {
         {
             return passed("it was stopped");
         }
-        let waiting = matches!(
-            self.keep_status(id),
-            KeepWatching::NeedsConfirming | KeepWatching::SignInNeeded
-        );
-        if !waiting || self.keep.has_feed(id) {
+        let waiting = match signs_in {
+            QueueFor::Watching => {
+                matches!(
+                    self.keep_status(id),
+                    KeepWatching::NeedsConfirming | KeepWatching::SignInNeeded
+                ) && !self.keep.has_feed(id)
+            }
+            QueueFor::Fleet => self.fleet_waits_for_sign_in(id),
+        };
+        if !waiting {
             return passed("it is not waiting for a sign-in");
         }
         Ok(())
@@ -312,7 +351,7 @@ impl ClusterManager {
             self.end_queue(queue, why);
         }
         if let Some(running) = &queue.running {
-            let Some(result) = self.queued_result(running) else {
+            let Some(result) = self.queued_result(queue.signs_in, running) else {
                 return;
             };
             let again = queue.stopped.is_none() && running.ran_out_waiting();
@@ -326,7 +365,7 @@ impl ClusterManager {
         }
         // All of them, not just the next: what is asked for names only those still to sign in.
         for queued in std::mem::take(&mut queue.waiting) {
-            match self.queued_refusal(&queued.target, queued.revoked) {
+            match self.queued_refusal(queue.signs_in, &queued.target, queued.revoked) {
                 Ok(()) => queue.waiting.push_back(queued),
                 Err(Refusal::Passed(why)) => queue.finish(queued, SignInResult::Skipped(why)),
                 Err(Refusal::Changed(why)) => return self.end_queue(queue, why),
@@ -348,9 +387,16 @@ impl ClusterManager {
                     .collect(),
             };
             let seal = Arc::clone(&next.seal);
-            if self.start_kept_once(&cluster, seal, asked, next.revoked, Some(run))
-                && let Some((attempt, access)) = self.kept_access(&cluster)
-            {
+            let started = match queue.signs_in {
+                QueueFor::Watching => self
+                    .start_kept_once(&cluster, seal, asked, next.revoked, Some(run))
+                    .then(|| self.kept_access(&cluster))
+                    .flatten(),
+                QueueFor::Fleet => {
+                    self.start_fleet_sign_in(&cluster, seal, asked, next.revoked, run)
+                }
+            };
+            if let Some((attempt, access)) = started {
                 queue.running = Some(Running {
                     queued: next,
                     attempt,
@@ -361,6 +407,28 @@ impl ClusterManager {
             }
             let why = "it can't sign in now".to_owned();
             queue.finish(next, SignInResult::Skipped(why));
+        }
+        if queue.signs_in == QueueFor::Fleet {
+            for queued in std::mem::take(&mut queue.waiting) {
+                let why = click_too_old(&queued.target.cluster);
+                queue.finish(queued, SignInResult::Skipped(why));
+            }
+        }
+    }
+
+    /// Whether a fleet run's queue still has `id` to sign in.
+    pub(super) fn fleet_queue_has(&self, id: &str) -> bool {
+        self.sign_in_queue.current.as_ref().is_some_and(|queue| {
+            queue.signs_in == QueueFor::Fleet
+                && queue.waiting.iter().any(|q| q.target.cluster == id)
+        })
+    }
+
+    /// Ends a fleet run's queue with that run: nothing waiting in it starts.
+    pub(super) fn close_fleet_queue(&mut self) {
+        let fleets = |queue: &mut SignInQueue| queue.signs_in == QueueFor::Fleet;
+        if let Some(mut queue) = self.sign_in_queue.current.take_if(fleets) {
+            self.end_queue(&mut queue, String::new());
         }
     }
 
@@ -385,13 +453,23 @@ impl ClusterManager {
             })
     }
 
+    /// Whether `running`'s connection is up, or `None` once it is gone.
+    fn queued_attempt_up(&self, signs_in: QueueFor, running: &Running) -> Option<bool> {
+        let id = running.cluster();
+        match signs_in {
+            QueueFor::Watching => self
+                .kept_attempt(id)
+                .filter(|(attempt, _)| *attempt == running.attempt)
+                .map(|(_, up)| up),
+            QueueFor::Fleet => self.fleet_attempt_up(id, running.attempt),
+        }
+    }
+
     /// How `running` went, once it is over.
-    fn queued_result(&self, running: &Running) -> Option<SignInResult> {
+    fn queued_result(&self, signs_in: QueueFor, running: &Running) -> Option<SignInResult> {
         let id = running.cluster().as_str();
-        match self.kept_attempt(id) {
-            Some((attempt, up)) if attempt == running.attempt => {
-                up.then_some(SignInResult::SignedIn)
-            }
+        match self.queued_attempt_up(signs_in, running) {
+            Some(up) => up.then_some(SignInResult::SignedIn),
             _ if self.active.as_deref() == Some(id) || self.members.contains_key(id) => {
                 Some(SignInResult::Skipped("it was opened meanwhile".to_owned()))
             }
@@ -435,10 +513,15 @@ impl ClusterManager {
     fn end_queue(&mut self, queue: &mut SignInQueue, why: String) {
         queue.waiting.clear();
         queue.stopped.get_or_insert(why);
-        if let Some(running) = &queue.running
-            && self.kept_attempt(running.cluster()).map(|(at, _)| at) == Some(running.attempt)
-            && self.cancel_kept_sign_in(running.cluster()) == Some(true)
-        {
+        let withdrawn = queue.running.as_ref().is_some_and(|running| {
+            let id = running.cluster();
+            self.queued_attempt_up(queue.signs_in, running).is_some()
+                && match queue.signs_in {
+                    QueueFor::Watching => self.cancel_kept_sign_in(id) == Some(true),
+                    QueueFor::Fleet => self.withdraw_fleet_sign_in(id, running.attempt),
+                }
+        });
+        if withdrawn {
             let skipped = SignInResult::Skipped("withdrawn before it started".to_owned());
             if let Some(running) = queue.running.take() {
                 queue.finish(running.queued, skipped);
@@ -486,7 +569,11 @@ impl ClusterManager {
     }
 
     pub(super) fn sign_in_queue_view(&self) -> Option<SignInQueueView> {
-        let queue = self.sign_in_queue.current.as_ref()?;
+        let queue = self
+            .sign_in_queue
+            .current
+            .as_ref()
+            .filter(|queue| queue.signs_in == QueueFor::Watching)?;
         Some(SignInQueueView {
             id: queue.id,
             running: queue.running.as_ref().map(|r| r.cluster().clone()),

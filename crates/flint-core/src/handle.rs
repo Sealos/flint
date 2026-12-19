@@ -437,6 +437,22 @@ pub(crate) enum Request {
         clicked: Instant,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// Connects the slots of `targets` for a fleet action, without selecting any
+    /// ([`CoreHandle::connect_fleet`]), each with how many times it was disconnected when asked.
+    ConnectFleet {
+        targets: Vec<(crate::fleet_connect::FleetConnectTarget, u64)>,
+        reply: oneshot::Sender<Result<crate::fleet_connect::FleetOpened, String>>,
+    },
+    /// Signs clusters of that connection in ([`FleetConnection::sign_in`]), each with how many
+    /// times its grant had been ended when clicked.
+    ///
+    /// [`FleetConnection::sign_in`]: crate::fleet_connect::FleetConnection::sign_in
+    SignInFleet {
+        connection: u64,
+        targets: Vec<(crate::keep_watching::SignInTarget, u64)>,
+        clicked: Instant,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// The read client of `member`, checked in the same step.
     MemberClient {
         member: AdmittedMember,
@@ -1809,6 +1825,44 @@ impl CoreHandle {
             }
             rx.await
                 .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
+    /// Connects each of `targets`' own slot, for a fleet action to review and write on, without
+    /// selecting it: the active cluster stays, and no watch starts. Nothing is connected for more
+    /// clusters than one run takes
+    /// ([`MAX_OPEN_TOGETHER_MEMBERS`](crate::cluster_sets::MAX_OPEN_TOGETHER_MEMBERS)), nor while
+    /// another such connection is held. A cluster is connected only while it is exactly what
+    /// `targets` says, not paused or unconfirmed, and kept watching by a feed that is up, unless
+    /// its slot is connected already. One whose credential runs a command runs none until its own
+    /// click ([`FleetConnection::sign_in`](crate::fleet_connect::FleetConnection::sign_in)).
+    /// Dropping the result lets go of every slot connected for it.
+    pub fn connect_fleet(
+        &self,
+        targets: Vec<crate::fleet_connect::FleetConnectTarget>,
+    ) -> impl Future<Output = Result<crate::fleet_connect::FleetConnection, String>> + Send + 'static
+    {
+        // A disconnect sent since, as in `activate_pinned`, refuses that cluster.
+        let targets = targets
+            .into_iter()
+            .map(|target| {
+                let asked = self.disconnects.of(&target.cluster);
+                (target, asked)
+            })
+            .collect();
+        let (reply, rx) = oneshot::channel();
+        let sent = self.requests.push(Request::ConnectFleet { targets, reply });
+        let (requests, kept) = (self.requests.clone(), self.kept.clone());
+        async move {
+            if sent.is_err() {
+                return Err("the core is not running".to_owned());
+            }
+            let opened = rx
+                .await
+                .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))?;
+            Ok(crate::fleet_connect::FleetConnection::new(
+                opened, requests, kept,
+            ))
         }
     }
 

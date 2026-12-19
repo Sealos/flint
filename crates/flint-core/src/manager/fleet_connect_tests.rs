@@ -1,0 +1,253 @@
+//! The slots of a fleet run's clusters, connected without being selected: what is asked before
+//! one starts, and what is left once the connection is let go. flint-e2e's fleet_connect.rs has
+//! the same against the fake API.
+
+use std::time::{Duration, Instant};
+
+use super::super::ClusterManager;
+use super::super::keep_watching::tests::{land, land_kept, land_kept_through, manager_on, sync};
+use crate::auth_plugin::tests::FakePlugin;
+use crate::cluster_sets::MAX_OPEN_TOGETHER_MEMBERS;
+use crate::fleet_connect::{FleetConnectTarget, FleetOpened, FleetSignIn, FleetSlotState};
+use crate::handle::ConnectionState;
+use crate::keep_watching::KeepWatching;
+
+const SERVER: &str = "http://127.0.0.1:1";
+
+/// `other` selected; `dev`, which signs in with a plugin that never answers, and `plain`, which
+/// runs nothing, only kept watching, their feeds up.
+async fn watched(plugin: &FakePlugin, config: &tempfile::TempDir) -> ClusterManager {
+    let context = |name: &str| format!("- name: {name}\n  context:\n    cluster: c\n    user: s\n");
+    let more = [context("other"), context("plain")].concat();
+    let (mut manager, _) = manager_on(plugin, config.path().to_owned(), &more);
+    manager.active = Some("other".to_owned());
+    manager.sync_roles();
+    for id in ["dev", "plain"] {
+        let definition = manager.keep_watching_views()[id].definition;
+        manager.set_keep_watching(id.to_owned(), definition).await;
+        sync(&mut manager);
+    }
+    land_kept(&mut manager, "plain").await;
+    let view = manager.keep_watching_views()["dev"].clone();
+    let revoked = manager.kept_grants().revocations("dev");
+    let shown = view.shown_sign_in;
+    let now = Instant::now();
+    manager
+        .sign_in_watched("dev", SERVER, view.definition, shown, revoked, now)
+        .unwrap();
+    plugin.wait_started().await;
+    land_kept_through(&mut manager, "dev", "other").await;
+    sync(&mut manager);
+    for id in ["dev", "plain"] {
+        assert_eq!(manager.keep_status(id), KeepWatching::Watching);
+    }
+    manager
+}
+
+fn open(manager: &mut ClusterManager, ids: &[&str]) -> Result<FleetOpened, String> {
+    let targets = ids
+        .iter()
+        .map(|id| {
+            let target = FleetConnectTarget {
+                cluster: (*id).to_owned(),
+                connection: manager.connection_of(id).expect("a connection identity"),
+            };
+            (target, manager.disconnects.count.of(id))
+        })
+        .collect();
+    let opened = manager.connect_fleet(targets);
+    sync(manager);
+    opened
+}
+
+fn state(opened: &FleetOpened, id: &str) -> FleetSlotState {
+    let slots = opened.slots.borrow();
+    let slot = slots.iter().find(|slot| slot.cluster == id);
+    slot.expect("a cluster of the connection").state.clone()
+}
+
+fn sign_in(opened: &FleetOpened) -> FleetSignIn {
+    match state(opened, "dev") {
+        FleetSlotState::NeedsSignIn(sign_in) => sign_in,
+        other => panic!("dev waits for no sign-in: {other:?}"),
+    }
+}
+
+fn slot_state(manager: &ClusterManager, id: &str) -> ConnectionState {
+    manager.cluster(id).unwrap().state.clone()
+}
+
+#[tokio::test]
+async fn letting_go_puts_the_slot_back_and_leaves_the_watch() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    let feed = manager.keep.feeds["plain"].attempt;
+    let opened = open(&mut manager, &["plain"]).unwrap();
+    land(&mut manager, "plain").await;
+    sync(&mut manager);
+    assert!(manager.can_read_slot("plain"));
+    assert!(manager.cluster("plain").unwrap().telemetry.is_none());
+
+    drop(opened);
+    sync(&mut manager);
+    assert_eq!(slot_state(&manager, "plain"), ConnectionState::Disconnected);
+    let slot = manager.cluster("plain").unwrap();
+    assert!(slot.client.is_none() && slot.write_credential.is_none());
+    assert_eq!(manager.keep.feeds["plain"].attempt, feed, "the same feed");
+    assert_eq!(manager.active.as_deref(), Some("other"));
+}
+
+// A cluster disconnected earlier connects for the run, and stays disconnected after it.
+#[tokio::test]
+async fn a_cluster_disconnected_before_is_so_again_after() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    manager.disconnects.mark("plain");
+    let opened = open(&mut manager, &["plain"]).unwrap();
+    assert_eq!(slot_state(&manager, "plain"), ConnectionState::Connecting);
+
+    drop(opened);
+    sync(&mut manager);
+    assert!(manager.disconnects.holds("plain"));
+    assert_eq!(slot_state(&manager, "plain"), ConnectionState::Disconnected);
+}
+
+// A disconnect asked for between the click and here counts.
+#[tokio::test]
+async fn a_disconnect_since_the_click_refuses() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    let target = FleetConnectTarget {
+        cluster: "plain".to_owned(),
+        connection: manager.connection_of("plain").unwrap(),
+    };
+    let asked = manager.disconnects.count.of("plain");
+    let opened = manager
+        .connect_fleet(vec![(target, asked + 1)])
+        .expect("opens, with the cluster refused");
+    assert!(matches!(
+        state(&opened, "plain"),
+        FleetSlotState::Refused(_)
+    ));
+    assert_eq!(slot_state(&manager, "plain"), ConnectionState::Disconnected);
+}
+
+#[tokio::test]
+async fn more_clusters_than_a_run_takes_connect_none() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    let connection = manager.connection_of("plain").unwrap();
+    let targets = (0..=MAX_OPEN_TOGETHER_MEMBERS)
+        .map(|at| {
+            let cluster = if at == 0 {
+                "plain".to_owned()
+            } else {
+                format!("cluster-{at}")
+            };
+            let connection = connection.clone();
+            (
+                FleetConnectTarget {
+                    cluster,
+                    connection,
+                },
+                0,
+            )
+        })
+        .collect();
+    assert!(manager.connect_fleet(targets).is_err());
+    sync(&mut manager);
+    assert_eq!(slot_state(&manager, "plain"), ConnectionState::Disconnected);
+
+    let twice = open(&mut manager, &["plain", "plain"]).err().unwrap();
+    assert!(twice.contains("twice"), "{twice}");
+    assert!(open(&mut manager, &[]).is_err());
+}
+
+// A cluster that is not watched now, or whose feed is down, is nothing Home drew live.
+#[tokio::test]
+async fn a_cluster_without_a_live_feed_is_refused() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    let attempt = manager.keep.feeds["plain"].attempt;
+    manager.kept_failed("plain", attempt);
+    let opened = open(&mut manager, &["plain"]).unwrap();
+    assert!(matches!(
+        state(&opened, "plain"),
+        FleetSlotState::Refused(_)
+    ));
+}
+
+// The click's window, its cluster's grants and the connection it names all hold, or nothing runs.
+#[tokio::test]
+async fn a_click_that_no_longer_holds_runs_nothing() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    let before = plugin.starts().len();
+    let opened = open(&mut manager, &["dev"]).unwrap();
+    let target = sign_in(&opened).target;
+    let revoked = manager.kept_grants().revocations("dev");
+    let now = Instant::now();
+    let late = now.checked_sub(Duration::from_secs(61)).unwrap();
+
+    let mut click = |id, target: &_, revoked, at| {
+        let clicked = manager.sign_in_fleet(id, vec![(target.clone(), revoked)], at);
+        sync(&mut manager);
+        clicked
+    };
+    assert!(click(opened.id, &target, revoked, late).is_err());
+    assert!(click(opened.id, &target, revoked + 1, now).is_err());
+    assert!(click(opened.id + 1, &target, revoked, now).is_err());
+    let mut other = target.clone();
+    other.shown = other.shown.map(|shown| shown ^ 1);
+    assert!(click(opened.id, &other, revoked, now).is_err());
+    assert!(
+        !matches!(slot_state(&manager, "dev"), ConnectionState::Connecting),
+        "nothing started"
+    );
+    assert_eq!(plugin.starts().len(), before);
+    sign_in(&opened);
+}
+
+// Home's own sign-ins and a fleet action's share one queue: neither starts over the other.
+#[tokio::test]
+async fn a_fleet_sign_in_waits_for_no_other_queue() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    let opened = open(&mut manager, &["dev"]).unwrap();
+    let target = sign_in(&opened).target;
+    let revoked = manager.kept_grants().revocations("dev");
+    let targets = vec![(target, revoked)];
+    manager
+        .sign_in_fleet(opened.id, targets.clone(), Instant::now())
+        .unwrap();
+    sync(&mut manager);
+    assert_eq!(state(&opened, "dev"), FleetSlotState::Connecting);
+    let access = manager.cluster("dev").unwrap().access.clone();
+    assert!(access.signed_in_once_access() && access.takes_no_input());
+    assert!(
+        manager.start_sign_ins(targets, Instant::now()).is_err(),
+        "one queue at a time"
+    );
+    assert!(manager.sign_in_queue_view().is_none(), "not Home's queue");
+
+    drop(opened);
+    sync(&mut manager);
+    assert!(
+        !manager
+            .cluster("dev")
+            .unwrap()
+            .access
+            .signed_in_once_access()
+            || {
+                let grant = crate::credential::CredentialSource::Plugin;
+                !manager
+                    .cluster("dev")
+                    .unwrap()
+                    .access
+                    .grant(grant)
+                    .allowed()
+            }
+    );
+    assert_eq!(slot_state(&manager, "dev"), ConnectionState::Disconnected);
+    assert_eq!(manager.keep_status("dev"), KeepWatching::Watching);
+}

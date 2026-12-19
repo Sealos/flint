@@ -35,6 +35,7 @@ pub mod events;
 pub mod exec;
 pub mod external_secrets;
 pub mod fleet;
+pub mod fleet_connect;
 pub mod gitops;
 pub mod handle;
 pub mod helm;

@@ -81,6 +81,12 @@ impl Disconnects {
         self.clusters.remove(id);
     }
 
+    /// `id` was let go of by what had lifted its mark for a while: nothing connects it again
+    /// until the person chooses it.
+    pub(super) fn mark(&mut self, id: &str) {
+        self.clusters.insert(id.to_owned());
+    }
+
     /// The signal that ends log session `session` of `cluster`, asked for when `cluster` had
     /// been disconnected `asked` times: already given if it was disconnected since.
     pub(super) fn track_logs(
