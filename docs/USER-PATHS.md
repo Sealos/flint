@@ -1635,7 +1635,8 @@ Deferred until cluster sets are scheduled (#199).
   or replaced uid and reuse only on the same object, `recordings/capture_tests.rs` admitted pods,
   `ui/recordings_tests.rs`, `cross_cluster_problems_tests.rs` uids and fingerprints), ui (`row_actions_tests.rs`
   menus, `workspace_sets_tests.rs` a moved set row and another user on the same server, before and after Record is
-  built), e2e (fake API server with pod churn, a repoint before the screen hears, another user on the same server, an
+  built), e2e (`tests/recordings.rs`: the same running Deployment recording keeps both pods' logs, events and
+  usage across a pod replacement on the fake API server, a repoint before the screen hears, another user on the same server, an
   object replaced under its name, a replacement's pod logs, a workload that cannot be read and the running recordings
   published as they start and end; app `tests/app/recordings.rs`: the row menu, the detail pane, the palette,
   Home, and a recording that ends by itself showing on the pane), cluster.
@@ -1673,7 +1674,8 @@ Deferred until cluster sets are scheduled (#199).
   automatic recording settings.
 - Tests: unit (`recordings_model` an interrupted axis, `recordings/read.rs`, `recordings/store_tests.rs` gone writers,
   `manager/recordings_tests.rs`), ui (`ui/recordings_tests.rs`, leaks too), e2e (`tests/recordings.rs`: a recording a
-  gone Flint left; planned: open a seeded recording and click an event).
+  gone Flint left), app e2e (`tests/app/recordings.rs`: open a seeded recording and click an OOMKilled event
+  to bring the log lines before and after it into view).
 
 ### UP-113 Recordings stay within their limits
 - **When** recordings reach their age or size limits.

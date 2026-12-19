@@ -1,6 +1,6 @@
 //! Recordings (ADR-0018) in the app: Record and Stop Recording on a workload or pod, from its
 //! row's menu, the detail pane, the palette and a Home problem row (UP-110), and Stop, Star and
-//! Delete on the Recordings screen (UP-112). Against the fake API server: recording reads only.
+//! Delete and replay on the Recordings screen (UP-112). Recording reads only from the fake API.
 
 use anyhow::{Context as _, Result};
 use flint_e2e::app::{App, AppOptions};
@@ -260,6 +260,111 @@ fn up_111_an_automatic_recording_shows_on_the_open_recordings_screen() -> Result
         Any(json!({"target": "Pod crashing", "running": true})),
         std::time::Duration::from_secs(90),
     )?;
+    app.quit()?;
+    Ok(())
+}
+
+// covers UP-112: an event near the end of a stopped recording brings the lines on both
+// sides of it into view, away from the first screen of logs.
+#[test]
+#[ignore = "app e2e: needs a GUI session (see docs/TESTING.md)"]
+fn up_112_clicking_an_event_shows_the_logs_around_it() -> Result<()> {
+    use flint_core::keyfile::DigestKey;
+    use flint_core::recordings::{
+        Batch, ConnectionIdentity, EventKind, EventRow, LogSource, RecordingTarget, Store,
+    };
+    use flint_e2e::scratch::Scratch;
+    use std::time::SystemTime;
+
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let scratch = Scratch::new()?;
+    let identity = ConnectionIdentity::of(
+        &DigestKey::with_secret(&[7; 32]),
+        &fake.kubeconfig(None),
+        &cluster.context,
+        &kube::Config::new(fake.url().parse()?),
+    )
+    .context("the fake cluster's recording identity")?;
+    let mut store = Store::open(&scratch.config_dir(), Default::default())?;
+    let end = i64::try_from(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    let start = end - 300_000;
+    store.set_enabled(&identity, &cluster.context, true, start)?;
+    let target = RecordingTarget::Pod { name: "web".into() };
+    let id = store.start(&identity, "demo", &target, start)?;
+    let source = LogSource::new("web", "nginx");
+    let mut batch = Batch::default();
+    // The event sits in the middle: a screen's worth of lines and more on both sides, so the
+    // right view is neither the first screen nor the last.
+    for i in 0..100 {
+        batch
+            .lines
+            .push(source.row(start + i * 1000, format!("request {i}"), false));
+    }
+    let at = start + 101_000;
+    batch
+        .lines
+        .push(source.row(at - 1000, "memory high".into(), false));
+    batch
+        .lines
+        .push(source.row(at + 1000, "restarted".into(), false));
+    for i in 0..100 {
+        batch
+            .lines
+            .push(source.row(at + 2000 + i * 1000, format!("after {i}"), false));
+    }
+    batch.events.push(EventRow {
+        at_ms: at,
+        kind: EventKind::Warning,
+        reason: "OOMKilled".into(),
+        object_kind: "Pod".into(),
+        object_name: "web".into(),
+        message: "Memory limit exceeded".into(),
+        count: 1,
+    });
+    store.append(id, &identity, batch)?;
+    store.stop(id, end)?;
+    drop(store);
+
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig).reuse(scratch))?;
+    let state = listed(&app, "Pod web", json!({"running": false}))?;
+    let id = recording_id(&state, "Pod web")?;
+    app.dispatch("recordings::OpenRecording", json!({"id": id}))?;
+    app.wait_for("/main/recording", Equals(id.into()))?;
+    let opening = app.wait_for(
+        "/main/visible_lines/0",
+        Equals("web/nginx request 0".into()),
+    )?;
+
+    let around = [json!("web/nginx memory high"), json!("web/nginx restarted")];
+    let first = opening["main"]["visible_lines"]
+        .as_array()
+        .context("opening logs")?;
+    assert!(around.iter().all(|line| !first.contains(line)), "{first:?}");
+
+    app.click_with("recording-event#0", &[])?;
+    let state = app.wait_for(
+        "/main/visible_lines",
+        Contains("web/nginx restarted".into()),
+    )?;
+    let lines = state["main"]["visible_lines"]
+        .as_array()
+        .context("visible logs")?;
+    // The view puts the first line at or after the event at its top (`place_moment`): that
+    // line and the ones after it show, the line before it is just above the view. The view is
+    // neither the opening screen nor the end of the log.
+    assert_eq!(
+        lines.first(),
+        Some(&json!("web/nginx restarted")),
+        "{lines:?}"
+    );
+    assert!(lines.contains(&json!("web/nginx after 0")), "{lines:?}");
+    assert!(!lines.contains(&json!("web/nginx request 0")), "{lines:?}");
+    assert!(!lines.contains(&json!("web/nginx after 99")), "{lines:?}");
     app.quit()?;
     Ok(())
 }
