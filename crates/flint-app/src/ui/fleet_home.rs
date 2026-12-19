@@ -5,21 +5,25 @@
 //! with each cluster's feed and connection as Home drew them, and is refused unless Home still
 //! shows exactly those rows, each on that connection. The core then admits each cluster on the
 //! server its row was read from and on exactly the connection Home drew it on, under the checks
-//! that admit a cluster set's member, without opening a set or connecting anything; it is held
-//! to that again once the core has answered. From there it is a cluster set's fleet action: the
-//! same preview, target list (unless its clusters were chosen from Home's own list, which asks
-//! when there are more than a run takes), plan, confirmation and run, with each cluster's review bound to the workload's
-//! uid its row showed and, in the core, to the connection Home drew. A cluster that is not
+//! that admit a cluster set's member, without opening a set; it is held to that again once the
+//! core has answered. A cluster only kept watching is connected for the action before that, on
+//! that same connection and without being selected ([`super::connect`]). From there it is a
+//! cluster set's fleet action: the same preview, target list (unless its clusters were chosen
+//! from Home's own list, which asks when there are more than a run takes), plan, confirmation and
+//! run, with each cluster's review bound to the workload's uid its row showed and, in the core, to the connection Home drew. A cluster that is not
 //! connected, paused or protected is left out with why, by its own checks and not any cluster
 //! set's row, and the run stops once any acting cluster's connection is no longer the one it was
 //! reviewed on. Continue holds the clusters left to the same connections and uids.
 
 use flint_core::ConnectionIdentity;
+use flint_core::ConnectionState;
 use flint_core::KindId;
 use flint_core::cluster_sets::{MAX_OPEN_TOGETHER_MEMBERS, MIN_CLUSTER_SET_MEMBERS};
 use flint_core::display::ClusterNames;
 use flint_core::fleet::{FleetAction, FleetObject};
+use flint_core::fleet_connect::FleetConnectTarget;
 use flint_core::handle::{AdmittedMember, LeftOutMember, LeftOutReason, OpenedSet};
+use flint_core::keep_watching::KeepWatching;
 use flint_core::problems::WorkloadKind;
 use flint_core::settings::ClusterPin;
 use gpui_kit::*;
@@ -32,6 +36,7 @@ use super::super::dashboard::cross_cluster::{
 use super::super::fleet_plan::{FleetChoice, TargetRow, nothing_to_run, plan_lines};
 use super::super::registry::FleetFromHomeProblem;
 use super::super::workspace::Workspace;
+use super::connect::{self, Reached};
 use super::{Origin, Planned, ask_replicas, plan_from, refusal, start_preview};
 
 /// A cluster of a Home fleet action as Home drew it: its card's feed, its connection then, and
@@ -122,7 +127,8 @@ fn chooses_first(count: usize) -> bool {
 
 /// Why `cluster` can't be changed from Home now, if it can't, by its own cluster's checks: what
 /// the plan would leave it out for, or that it is still connecting and has no write connection
-/// yet. A cluster only watched in the background says how to connect it.
+/// yet. One only watched in the background is connected first ([`connects_first`]), and says how
+/// to connect it where that can't be done from here.
 fn cluster_blocked(
     ws: &Workspace,
     names: &ClusterNames,
@@ -134,10 +140,11 @@ fn cluster_blocked(
         .cluster_summary(cluster, cx)
         .map(|summary| &summary.state);
     ws.cluster_sessions_blocked(cluster, cx)
+        .filter(|_| !connects_first(ws, cluster, cx))
         .map(|why| match state {
             // Its watching connection is read-only: a write needs the cluster's own.
             Some(flint_core::ConnectionState::Disconnected) => format!(
-                "{shown} is only watched in the background: select it once to connect it, \
+                "{shown} is not being read in the background now: select it once to connect it, \
                  then act from Home"
             ),
             _ => why,
@@ -152,6 +159,42 @@ fn cluster_blocked(
             ws.is_protected(cluster, cx)
                 .then(|| super::protected_reason(&shown))
         })
+}
+
+/// Whether `cluster` has no connection of its own but is kept watching by a feed that is up: a
+/// fleet action connects it first. The core asks the same, and more, before it does.
+pub(super) fn connects_first(ws: &Workspace, cluster: &str, cx: &App) -> bool {
+    let model = ws.clusters_model();
+    let model = model.read(cx);
+    let unconnected = ws.cluster_summary(cluster, cx).is_some_and(|summary| {
+        matches!(
+            summary.state,
+            ConnectionState::Disconnected | ConnectionState::Failed(_)
+        ) && summary.connection_identity().is_some()
+            && !model.sessions_paused(summary)
+    });
+    unconnected
+        && model.active.as_deref() != Some(cluster)
+        && model
+            .keep_watching(cluster)
+            .is_some_and(|view| view.status == KeepWatching::Watching && view.feed_up)
+}
+
+/// Those of `clusters`, each with the connection it was drawn on, that a fleet action can change:
+/// what it connects first, those connected already included.
+pub(super) fn to_connect(
+    ws: &Workspace,
+    clusters: impl Iterator<Item = (String, ConnectionIdentity)>,
+    cx: &App,
+) -> Vec<FleetConnectTarget> {
+    let names = ws.cluster_names(cx);
+    clusters
+        .filter(|(cluster, _)| cluster_blocked(ws, &names, cluster, cx).is_none())
+        .map(|(cluster, connection)| FleetConnectTarget {
+            cluster,
+            connection,
+        })
+        .collect()
 }
 
 /// How many clusters' reasons a disabled button names before it only counts the rest.
@@ -351,8 +394,9 @@ fn refused(action: &FleetFromHomeProblem, why: &str) -> String {
     }
 }
 
-/// Starts `action` from Home: the core admits each of its clusters on the server Home showed,
-/// and, if Home still shows the same, the cluster set's fleet path takes over.
+/// Starts `action` from Home: its clusters only kept watching are connected, the core admits
+/// each of its clusters on the server Home showed, and, if Home still shows the same, the
+/// cluster set's fleet path takes over.
 pub(in crate::ui) fn request(
     ws: &mut Workspace,
     action: &FleetFromHomeProblem,
@@ -387,6 +431,39 @@ fn start(
         drawn: checked.drawn,
         ..action.clone()
     };
+    let drawn = held
+        .drawn
+        .iter()
+        .filter_map(|d| Some((d.cluster.clone(), d.connection.clone()?)));
+    let targets = to_connect(ws, drawn, cx);
+    let then =
+        move |ws: &mut Workspace,
+              reached: Reached,
+              window: &mut Window,
+              cx: &mut Context<Workspace>| { admit(ws, held, chosen, reached, window, cx) };
+    let (choice, object) = (checked.choice, checked.object);
+    connect::first(ws, choice, &object, targets, window, cx, then);
+}
+
+/// Has the core admit `held`'s clusters, once those only kept watching are connected, or left
+/// out, as `reached` says.
+fn admit(
+    ws: &mut Workspace,
+    held: FleetFromHomeProblem,
+    chosen: bool,
+    reached: Reached,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let order = held.clusters.clone();
+    let held = without_left_out(held, &reached);
+    let checked = match check(ws, &held, cx) {
+        Ok(checked) => checked,
+        Err(why) => {
+            ws.refuse_held(refused(&held, &why), cx);
+            return;
+        }
+    };
     // The core admits each cluster only on the connection Home drew, even before this window
     // has caught up with a change.
     let pins = checked.pins.into_iter().zip(held.drawn.iter());
@@ -399,11 +476,36 @@ fn start(
         let admitted = admit.await;
         let _ = cx.update_window(handle, |_, window, cx| {
             let _ = this.update(cx, |ws, cx| {
-                admitted_then(ws, &held, chosen, admitted, window, cx)
+                admitted_then(ws, &held, &order, chosen, reached, admitted, window, cx)
             });
         });
     });
     ws.set_write_review(task);
+}
+
+/// `action` without the clusters `reached` leaves out, which may have changed since: they hold
+/// back none of the others. Whole if that leaves too few to admit.
+fn without_left_out(action: FleetFromHomeProblem, reached: &Reached) -> FleetFromHomeProblem {
+    let goes = |cluster: &String| !reached.left.iter().any(|(left, _)| left == cluster);
+    let clusters: Vec<String> = action
+        .clusters
+        .iter()
+        .filter(|c| goes(c))
+        .cloned()
+        .collect();
+    if clusters.len() < MIN_CLUSTER_SET_MEMBERS {
+        return action;
+    }
+    FleetFromHomeProblem {
+        drawn: action
+            .drawn
+            .iter()
+            .filter(|d| goes(&d.cluster))
+            .cloned()
+            .collect(),
+        clusters,
+        ..action
+    }
 }
 
 /// Asks which of `action`'s clusters to act on, when there are more than a run takes: each with
@@ -427,11 +529,18 @@ fn choose_clusters(
             if chosen {
                 left -= 1;
             }
+            let says = match &blocked {
+                Some(why) => format!("can't: {why}"),
+                None if connects_first(ws, cluster, cx) => {
+                    "only watched in the background: connected first".to_owned()
+                }
+                None => String::new(),
+            };
             TargetRow {
                 cluster: cluster.clone(),
                 shown: names.exact(cluster),
                 choosable: blocked.is_none(),
-                says: blocked.map_or_else(String::new, |why| format!("can't: {why}")),
+                says,
                 chosen,
             }
         })
@@ -530,11 +639,15 @@ fn chosen_state(rows: &[TargetRow]) -> (String, bool) {
 }
 
 /// Plans `action` on the clusters the core admitted, once Home still shows what it showed.
-/// `chosen` as [`start`] takes it.
+/// `order` is every cluster asked for, also those `reached` leaves out; `chosen` as [`start`]
+/// takes it.
+#[allow(clippy::too_many_arguments)]
 fn admitted_then(
     ws: &mut Workspace,
     action: &FleetFromHomeProblem,
+    order: &[String],
     chosen: bool,
+    reached: Reached,
     admitted: Result<OpenedSet, String>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -580,10 +693,13 @@ fn admitted_then(
             )),
         }
     }
-    let mut planned = plan_admitted(ws, members, &action.clusters, cx);
+    let mut planned = plan_admitted(ws, members, order, reached, cx);
     planned.chosen = chosen;
     planned.refused.extend(refused);
     for left in &opened.left_out {
+        if planned.refused.iter().any(|(c, _)| *c == left.context) {
+            continue;
+        }
         let why = left_out_why(left, &names);
         planned.refused.push((left.context.clone(), why));
     }
@@ -611,11 +727,12 @@ fn admitted_then(
 /// each left out where its own cluster's checks say, or once its connection is not the one Home
 /// drew. Each review is bound to that connection and to the uid its row showed. Also what
 /// Continue plans on: the clusters as admitted then, which a credentials change and restore at
-/// the same server no longer matches.
+/// the same server no longer matches. Those `reached` leaves out are left out, saying why.
 pub(super) fn plan_admitted(
     ws: &Workspace,
     admitted: Vec<HomeMember>,
     only: &[String],
+    reached: Reached,
     cx: &App,
 ) -> Planned {
     let names = ws.cluster_names(cx);
@@ -623,8 +740,10 @@ pub(super) fn plan_admitted(
         .iter()
         .filter_map(|cluster| admitted.iter().find(|m| m.member.context() == cluster))
         .collect();
+    let left = |cluster: &str| reached.left.iter().find(|(c, _)| c == cluster);
     let members = chosen
         .iter()
+        .filter(|home| left(home.member.context()).is_none())
         .map(|home| {
             let cluster = home.member.context();
             let now = ws
@@ -645,6 +764,8 @@ pub(super) fn plan_admitted(
         .collect();
     let mut planned = plan_from(ws, &names, members, shown, Origin::Home(admitted), cx);
     planned.drawn = drawn;
+    planned.refused.extend(reached.left);
+    planned.connection = reached.connection;
     planned.order = only.to_vec();
     planned
 }

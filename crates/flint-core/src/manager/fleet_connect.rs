@@ -547,7 +547,11 @@ impl ClusterManager {
                 }
                 Some(slot) => match &slot.state {
                     ConnectionState::Failed(why) => FleetSlotState::Failed(why.clone()),
-                    _ => FleetSlotState::Connecting,
+                    ConnectionState::Connected(_) | ConnectionState::Connecting => {
+                        FleetSlotState::Connecting
+                    }
+                    // Selected or in a set, which nothing connects now: no more is done here.
+                    _ => FleetSlotState::Refused("it is not connected".to_owned()),
                 },
                 None => FleetSlotState::Connecting,
             },
