@@ -527,6 +527,19 @@ fn counts_from_before_a_mute_are_never_sent() {
     assert!(tracker.observe(&[pass(&ten, 1)], at(2000)).is_empty());
     assert_eq!(told(&tracker), 7);
 
+    // While it stays off, on and off again in between loses nothing of the record.
+    let off = |snapshot, turned_off| TrackerInput {
+        deliver: false,
+        ..pass(snapshot, turned_off)
+    };
+    let mut recorded = AlertTracker::with_config("test".into(), AlertConfig::default());
+    let calm = snapshot(PROD, Vec::new(), at(0));
+    for (seen, turned_off, second) in [(&calm, 0, 0), (&seven, 0, 600), (&ten, 0, 610)] {
+        recorded.observe(&[off(seen, turned_off)], at(second));
+    }
+    assert!(recorded.observe(&[off(&ten, 1)], at(1300)).is_empty());
+    assert_eq!(told(&recorded), 10);
+
     // What was open stays open, and a new problem is told.
     let eleven = snapshot(PROD, nodes(PROD, 0, 11), at(2010));
     assert_eq!(tracker.observe(&[pass(&eleven, 1)], at(2010)).len(), 1);

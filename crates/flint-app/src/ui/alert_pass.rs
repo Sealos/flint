@@ -350,7 +350,7 @@ impl AlertJudge {
             // through the same step, which drops what was counted for a summary.
             let turned_off = (self.turned_off).insert(Arc::clone(&input.cluster), input.turned_off);
             if self.quiet.contains(&input.cluster) == input.deliver
-                || turned_off.is_some_and(|before| before != input.turned_off)
+                || (input.deliver && turned_off.is_some_and(|before| before != input.turned_off))
             {
                 self.carry(&input.cluster, input.deliver);
             }
@@ -404,16 +404,14 @@ impl AlertJudge {
         #[cfg(test)]
         assert!(!self.panics, "a pass made to fail");
         for engine in [&mut self.engine, &mut self.quiet_engine] {
-            let cluster = match engine.take_fleet_summary(now) {
-                Some(AlertEvent::FleetSummary(fleet)) => {
-                    (Arc::clone(&fleet.first), AlertEvent::FleetSummary(fleet))
-                }
-                Some(AlertEvent::Summary(one)) => {
-                    (Arc::clone(&one.cluster), AlertEvent::Summary(one))
-                }
+            let event = engine.take_fleet_summary(now);
+            let cluster = match &event {
+                Some(AlertEvent::FleetSummary(fleet)) => &fleet.first,
+                Some(AlertEvent::Summary(summary)) => &summary.cluster,
                 _ => continue,
             };
-            found.events.push(cluster);
+            let cluster = Arc::clone(cluster);
+            found.events.extend(event.map(|event| (cluster, event)));
         }
         found
     }
