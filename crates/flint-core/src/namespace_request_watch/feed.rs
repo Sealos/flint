@@ -145,13 +145,14 @@ impl Source {
             loop {
                 let started = Instant::now();
                 match self.events(&path, &mut version, &mut tally, &report).await {
-                    Ok(()) => {
-                        if started.elapsed() < Duration::from_secs(1) {
-                            backoff(&mut retry).await;
-                        } else {
-                            retry = Duration::from_secs(1);
-                        }
+                    Ok(()) if started.elapsed() < Duration::from_secs(5) => {
+                        // A proxy can close every response immediately, even after a
+                        // bookmark. Back off and re-list instead of trusting the old tally.
+                        report(None);
+                        backoff(&mut retry).await;
+                        break;
                     }
+                    Ok(()) => retry = Duration::from_secs(1),
                     Err(
                         FetchError::Denied(_)
                         | FetchError::NotFound(_)
@@ -161,15 +162,14 @@ impl Source {
                         sleep(Duration::from_secs(15)).await;
                         break;
                     }
-                    Err(error) => {
+                    Err(_) => {
                         report(None);
                         if started.elapsed() >= Duration::from_secs(30) {
                             retry = Duration::from_secs(1);
                         }
                         backoff(&mut retry).await;
-                        if matches!(error, FetchError::Expired(_) | FetchError::Invalid(_)) {
-                            break;
-                        }
+                        // Once unavailable, only a fresh list restores the totals.
+                        break;
                     }
                 }
             }
@@ -238,8 +238,6 @@ impl Source {
         .await
         .map_err(|_| FetchError::Other("pod requests watch timed out".into()))?
         .map_err(|error| FetchError::from_kube(error, &self.target))?;
-        // A resumed stream can catch up from the last seen version.
-        report(Some(tally));
         let mut lines = Box::pin(stream).lines();
         let mut dirty = false;
         let mut flush = tokio::time::interval(Duration::from_millis(100));
