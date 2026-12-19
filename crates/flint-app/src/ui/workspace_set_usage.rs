@@ -706,48 +706,46 @@ mod tests {
             "kind-alpha",
             &[("default", "web", 1), ("default", "zed", 1)],
         );
-        let list = t.list(cx);
-        let before = t.workspace.read_with(cx, |ws, cx| {
-            ws.sets
-                .running
-                .as_ref()
-                .unwrap()
-                .list
-                .read(cx)
-                .selected()
-                .cloned()
-        });
-        let workspace = t.workspace.clone();
-        cx.update_window(t.window, |_, window, cx| {
-            let handle = workspace
-                .read(cx)
-                .sets
-                .running
-                .as_ref()
-                .unwrap()
-                .list
-                .read(cx)
-                .focus_handle()
-                .clone();
-            window.focus(&handle, cx);
-        })
-        .unwrap();
-        drop(list);
-        t.dispatch(cx, "resource_list::SelectFirst", Value::Null)
+        let selected = |cx: &mut TestAppContext| {
+            t.workspace.read_with(cx, |ws, cx| {
+                ws.sets
+                    .running
+                    .as_ref()
+                    .unwrap()
+                    .list
+                    .read(cx)
+                    .selected()
+                    .cloned()
+            })
+        };
+        // A step moves the detail, and the layout then gives it focus again: focus the list
+        // before each key, as one pressing it with the list in front would have it.
+        let step = |cx: &mut TestAppContext, action: &str| {
+            let workspace = t.workspace.clone();
+            cx.update_window(t.window, |_, window, cx| {
+                let handle = workspace
+                    .read(cx)
+                    .sets
+                    .running
+                    .as_ref()
+                    .unwrap()
+                    .list
+                    .read(cx)
+                    .focus_handle()
+                    .clone();
+                window.focus(&handle, cx);
+            })
             .unwrap();
-        t.dispatch(cx, "resource_list::SelectLast", Value::Null)
-            .unwrap();
-        let after = t.workspace.read_with(cx, |ws, cx| {
-            ws.sets
-                .running
-                .as_ref()
-                .unwrap()
-                .list
-                .read(cx)
-                .selected()
-                .cloned()
-        });
-        assert!(after.is_some() && after != before, "{before:?} {after:?}");
+            t.dispatch(cx, action, Value::Null).unwrap();
+        };
+        step(cx, "resource_list::SelectFirst");
+        let first = selected(cx);
+        step(cx, "resource_list::SelectLast");
+        let last = selected(cx);
+        assert!(
+            first.is_some() && last.is_some() && first != last,
+            "{first:?} {last:?}"
+        );
     }
 
     // Discard on an unapplied edit opens the row asked for, though the list updated meanwhile.
