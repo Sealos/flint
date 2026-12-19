@@ -454,11 +454,17 @@ async fn a_cancel_on_a_waiting_clusters_card_takes_it_out_of_the_queue() {
 }
 
 // What the program did and what came after it are told apart: one that failed is a failed sign-in,
-// also when it ran; a cluster that can't be read with the credential it gave is not.
+// also when it ran, and so is one that answered with no credential; a cluster that can't be read
+// with the credential it gave is not.
 #[tokio::test]
 async fn a_program_that_fails_is_a_failed_sign_in_and_an_unread_cluster_is_not() {
     let failing = FakePlugin::new("echo $$ >> \"$PLUGIN_DIR/starts\"\nexit 1\n");
-    for (plugin, unread) in [(failing, false), (token_plugin(), true)] {
+    let empty = FakePlugin::new(
+        "echo $$ >> \"$PLUGIN_DIR/starts\"\n\
+         printf '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\
+         \"kind\":\"ExecCredential\",\"status\":{}}'\n",
+    );
+    for (plugin, unread) in [(failing, false), (empty, false), (token_plugin(), true)] {
         let config = tempfile::tempdir().unwrap();
         let mut manager = waiting_three(&plugin, config.path().to_owned()).await;
         start(&mut manager, &["dev"]).unwrap();

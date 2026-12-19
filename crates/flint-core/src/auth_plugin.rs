@@ -184,6 +184,8 @@ pub(crate) async fn resolve_with_grant(
             return Err(AuthError::InvalidBearerToken(invalid));
         }
         Some(_) => {}
+        // An answer with nothing in it is no credential.
+        None if matches!(credential, Credential::None) => {}
         None => lease.note_credential(),
     }
     Ok(match credential {
