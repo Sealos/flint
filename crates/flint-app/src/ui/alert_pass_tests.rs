@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use flint_core::alerts::{AlertEvent, AlertKey};
 use flint_core::discovery::ClusterDiscovery;
-use flint_core::handle::ClusterSummary;
+use flint_core::handle::{ClusterSummary, ConnectionState};
 use flint_core::incident_history::{self, IncidentDelivery, IncidentStore};
 use flint_core::problems::{Problem, ProblemSubject};
 use flint_core::suppressions::{Scope, Suppression};
@@ -496,9 +496,7 @@ async fn alerts_go_on_after_a_pass_that_failed(cx: &mut TestAppContext) {
 
 /// Puts a pass under way that found a problem on the first cluster, and returns how to answer it.
 fn under_way(center: &mut AlertCenter, cx: &gpui_kit::App) -> impl FnOnce() + use<> {
-    let (mut view, _) = center.view(cx);
-    // As the cluster will be found when the answer is taken.
-    view.clusters[0].followed = true;
+    let (view, _) = center.view(cx);
     let cluster = Arc::clone(&view.clusters[0].cluster);
     let problem = bad_node(&cluster, "n1");
     let event = AlertEvent::Raised(flint_core::alerts::Alert {
@@ -531,11 +529,13 @@ async fn quitting_records_what_the_pass_under_way_finds(cx: &mut TestAppContext)
     let history = tempfile::tempdir().unwrap();
     let store = IncidentStore::new(history.path());
     let (_dir, center) = center(cx, Some(store)).await;
-    let followed = center.read_with(cx, |center, cx| center.view(cx).0.clusters[0].followed);
-    assert!(followed, "the open cluster has a feed");
     let (answer, saving) = center.update(cx, |center, cx| {
         let context = center.model.read(cx).clusters[0].info.name.clone();
         center.summary_alert_for_test(&context, cx);
+        // A connection on its way counts as followed, and needs no server to answer.
+        center.model.update(cx, |model, _| {
+            model.clusters[0].state = ConnectionState::Connecting;
+        });
         let answer = under_way(center, cx);
         (answer, center.save_on_quit(cx))
     });
