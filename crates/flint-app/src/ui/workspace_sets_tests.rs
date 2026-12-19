@@ -3131,8 +3131,8 @@ async fn a_healthy_member_can_be_left_out_of_a_fleet_delete(cx: &mut TestAppCont
 }
 
 /// From `choice`'s target list, titled `list`: with no member chosen it does not go on; with
-/// only beta chosen, the plan, titled `plan`, and the run leave alpha out, which gets its dry run
-/// and nothing more.
+/// only beta chosen, the plan, titled `plan`, and the run leave alpha out. Returns once beta is
+/// written.
 async fn leave_alpha_out(
     cx: &mut TestAppContext,
     row: &OpenRow,
@@ -3167,14 +3167,13 @@ async fn leave_alpha_out(
         plan.text
     );
     press_only_ok(cx, t).await;
-    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
+    let beta = row.beta_writes.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| beta.load(Ordering::SeqCst) == 2)
         .await;
     assert_eq!(
-        row.alpha_writes.load(Ordering::SeqCst),
-        1,
-        "its dry run only"
+        t.label(cx, ("fleet-result", 0usize)).as_deref(),
+        Some("kind-alpha: left out: you left it out")
     );
-    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 2);
 }
 
 // covers #1153, UP-100: a member whose dry run passed can be left out of a restart.
@@ -3190,6 +3189,15 @@ async fn a_healthy_member_can_be_left_out_of_a_fleet_restart(cx: &mut TestAppCon
         "Restart web on 1 of 2 clusters?",
     )
     .await;
+    row.t
+        .wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
+        .await;
+    assert_eq!(
+        row.alpha_writes.load(Ordering::SeqCst),
+        1,
+        "its dry run only"
+    );
+    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 2);
 }
 
 // covers #1153, UP-100: a member whose dry run passed can be left out of a scale, whose list
@@ -3215,6 +3223,22 @@ async fn a_healthy_member_can_be_left_out_of_a_fleet_scale(cx: &mut TestAppConte
         "Scale web to 5 on 1 of 2 clusters?",
     )
     .await;
+    // The fake API never rolls the scale out, so the run waits for it until it is stopped.
+    t.wait_for_label(
+        cx,
+        ("fleet-result", 1usize),
+        "kind-beta: waiting for rollout…",
+    )
+    .await;
+    t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
+        .unwrap();
+    wait_for_strip(cx, t, "Scaling web to 5 on 1 cluster: Stopped:").await;
+    assert_eq!(
+        row.alpha_writes.load(Ordering::SeqCst),
+        1,
+        "its dry run only"
+    );
+    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 2);
 }
 
 // covers #1153, UP-100: a member whose connection changes while a restart's target list is open
