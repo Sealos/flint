@@ -1606,6 +1606,12 @@ impl ClusterManager {
                 // connection made for a definition the slot no longer has writes into none: the
                 // next sync drops it.
                 let fingerprint = kept.fingerprint.filter(|print| current == Some(*print));
+                // One the person asked for from Home works: the background sign-in no longer
+                // waits for that, and a set with the cluster does not ask again. One made in the
+                // background is no act of the person.
+                if fingerprint.is_some() && kept.access.signed_in_once_access() {
+                    self.keep.stopped.remove(id);
+                }
                 let trends = self.histories.store(id, fingerprint);
                 super::history::set_hours(&trends, hours);
                 let discovery = KeptDiscovery {

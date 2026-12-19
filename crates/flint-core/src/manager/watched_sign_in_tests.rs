@@ -3,8 +3,9 @@
 use std::time::{Duration, Instant};
 
 use super::super::{ClusterManager, Internal};
-use super::tests::{open_set, set_manager, sync, token_plugin};
+use super::tests::{allow, land_kept, open_set, set_manager, sync, token_plugin};
 use crate::auth_plugin::tests::FakePlugin;
+use crate::connection::member::MemberState;
 use crate::credential::CredentialSource;
 use crate::keep_watching::{BackgroundSignIn, KeepWatching};
 
@@ -94,6 +95,77 @@ async fn a_watched_cluster_signs_in_once_from_its_card() {
     assert!(!manager.keep.consents.contains_key("dev"), "nothing kept");
     let view = &manager.keep_watching_views()["dev"];
     assert_eq!(view.sign_in, BackgroundSignIn::Off);
+}
+
+// A sign-in from the card ends the wait of a background sign-in that failed: with consent for it
+// standing, a set opened then connects the cluster with no second click. A failure after it waits
+// for the person again.
+#[tokio::test]
+async fn a_card_sign_in_ends_the_wait_of_a_failed_background_one() {
+    for fails_again in [false, true] {
+        let plugin = token_plugin();
+        let config = tempfile::tempdir().unwrap();
+        let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+        allow(&mut manager).await;
+        sync(&mut manager);
+        let attempt = manager.keep.feeds["dev"].attempt;
+        manager.kept_failed("dev", attempt);
+        sync(&mut manager);
+        assert_eq!(manager.keep_status("dev"), KeepWatching::SignInNeeded);
+
+        click(&mut manager).unwrap();
+        assert!(manager.keep.stopped("dev"), "not before it worked");
+        let attempt = land_kept(&mut manager, "dev").await;
+        sync(&mut manager);
+        assert!(!manager.keep.stopped("dev"));
+        if fails_again {
+            manager.kept_failed("dev", attempt);
+            sync(&mut manager);
+            assert_eq!(manager.keep_status("dev"), KeepWatching::SignInNeeded);
+        }
+        open_set(&mut manager);
+
+        let state = manager.members["dev"].state();
+        if fails_again {
+            assert!(matches!(state, MemberState::SignInNeeded { .. }));
+        } else {
+            assert_eq!(*state, MemberState::Connecting);
+            let slot = manager.cluster("dev").unwrap();
+            assert!(slot.access.unattended(), "under its standing consent");
+        }
+    }
+}
+
+// Without that consent the card's sign-in covers its own connection alone: the set asks.
+#[tokio::test]
+async fn a_set_still_asks_after_a_card_sign_in_without_consent() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = waiting_dev(&plugin, config.path().to_owned()).await;
+    click(&mut manager).unwrap();
+    land_kept(&mut manager, "dev").await;
+    sync(&mut manager);
+
+    open_set(&mut manager);
+
+    let state = manager.members["dev"].state();
+    assert!(matches!(state, MemberState::SignInNeeded { .. }));
+}
+
+// A background connection that comes up is no act of the person, and ends no wait.
+#[tokio::test]
+async fn a_background_connection_ends_no_wait() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    allow(&mut manager).await;
+    sync(&mut manager);
+    let fingerprint = manager.cluster("dev").unwrap().fingerprint;
+    manager.keep.stopped.insert("dev".to_owned(), fingerprint);
+
+    land_kept(&mut manager, "dev").await;
+
+    assert!(manager.keep.stopped("dev"));
 }
 
 // The refused second start stops the feed with no retry: the card needs a sign-in again, and
