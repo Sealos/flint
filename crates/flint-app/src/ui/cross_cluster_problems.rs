@@ -27,7 +27,7 @@ use super::super::registry::{
 };
 use super::FeedId;
 use super::cleaned;
-use super::cluster_card::{CardState, ClusterCard};
+use super::cluster_card::{CardState, ClusterCard, ReadPhase};
 use super::overview::{OpenScope, object_label, subject_label, subject_parts};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -40,6 +40,7 @@ pub(in crate::ui) struct CrossClusterProblems {
     covered: usize,
     home_coverage: Option<crate::ui::home::FleetCoverage>,
     not_covered: CoverageNote,
+    only_starting: bool,
     /// Clusters with problem data of which some kinds could not be read, in name order.
     partial: CoverageNote,
     /// Whether the list offers to show every row, as Home does, and not only the top
@@ -749,6 +750,10 @@ impl CrossClusterProblems {
             warnings: list.total_problems - critical,
             covered: list.covered_clusters,
             home_coverage: None,
+            only_starting: list
+                .not_covered
+                .iter()
+                .all(|name| ReadPhase::of_card(cards[name.as_str()]) == ReadPhase::Starting),
             not_covered: note("Not covered", list.not_covered),
         }
     }
@@ -973,6 +978,8 @@ impl CrossClusterProblems {
     }
 
     pub fn with_home_coverage(mut self, coverage: crate::ui::home::FleetCoverage) -> Self {
+        // Home also knows why a card is absent (still building, paused or waiting for sign-in).
+        self.only_starting = coverage.starting == self.not_covered.contexts.len();
         self.home_coverage = Some(coverage);
         self
     }
@@ -1130,7 +1137,11 @@ impl CrossClusterProblems {
                 el.child(note(
                     "cross-cluster-problem-coverage",
                     coverage,
-                    theme.warning,
+                    if self.only_starting {
+                        theme.muted_foreground
+                    } else {
+                        theme.warning
+                    },
                 ))
             })
             .when_some(self.partial.text.clone(), |el, partly| {

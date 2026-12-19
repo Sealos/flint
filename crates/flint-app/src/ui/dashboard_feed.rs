@@ -43,7 +43,7 @@ const AGE_OUT_INTERVAL: Duration = Duration::from_secs(15);
 /// How long an open dashboard waits for its cluster's feed to appear before it says it could not
 /// start reading the cluster. A running feed shows "Checking…" itself, so this only covers a feed
 /// that never began, such as a registration the core did not take.
-const FEED_START_TIMEOUT: Duration = Duration::from_secs(30);
+pub(in crate::ui) const FEED_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The list behind one problem tile.
 #[derive(Clone, Debug, PartialEq, Eq)]

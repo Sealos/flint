@@ -29,7 +29,7 @@ fn card_of(cluster: &str, state: CardState, kinds: &[ProblemKind]) -> ClusterCar
             cluster: cluster.to_owned(),
             shown: cluster.to_owned(),
             tag: None,
-            blocked: Some("not read".to_owned()),
+            blocked: Some(CardState::Blocked("not read".to_owned())),
             telemetry: None,
             server: server(cluster),
             thresholds: Thresholds::default(),
@@ -82,7 +82,6 @@ fn ranked(saved: &[ClusterSet], cards: &[ClusterCard]) -> Vec<HomeSet> {
                 status: KeepWatching::Watching,
                 unreachable: false,
                 card: Some(card),
-                carried: false,
             })
     })
 }
@@ -192,13 +191,11 @@ fn starting_members_with_waiting_card_or_no_card_yet_say_starting() {
             status: KeepWatching::Watching,
             unreachable: false,
             card: Some(&waiting),
-            carried: false,
         },
         "b" => MemberState::Watched {
             status: KeepWatching::Watching,
             unreachable: false,
             card: None,
-            carried: false,
         },
         _ => MemberState::NotWatched,
     });
@@ -210,20 +207,19 @@ fn starting_members_with_waiting_card_or_no_card_yet_say_starting() {
 // in full, as Home's own count says.
 #[test]
 fn a_member_with_carried_values_says_starting() {
-    let a = card_of("a", CardState::Live, &[]);
+    let mut a = card_of("a", CardState::Live, &[]);
+    a.carried = true;
     let b = card_of("b", CardState::Live, &[]);
     let sets = rank(&[set("s", &["a", "b"])], |cluster| match cluster {
         "a" => MemberState::Watched {
             status: KeepWatching::Watching,
             unreachable: false,
             card: Some(&a),
-            carried: true,
         },
         "b" => MemberState::Watched {
             status: KeepWatching::Watching,
             unreachable: false,
             card: Some(&b),
-            carried: false,
         },
         _ => MemberState::NotWatched,
     });
@@ -235,13 +231,11 @@ fn a_member_with_carried_values_says_starting() {
             status: KeepWatching::Watching,
             unreachable: true,
             card: Some(&a),
-            carried: true,
         },
         "b" => MemberState::Watched {
             status: KeepWatching::Watching,
             unreachable: false,
             card: Some(&b),
-            carried: false,
         },
         _ => MemberState::NotWatched,
     });
@@ -257,13 +251,11 @@ fn sign_in_members_say_needs_or_need_sign_in() {
             status: KeepWatching::Watching,
             unreachable: false,
             card: Some(&ok),
-            carried: false,
         },
         "b" => MemberState::Watched {
             status: KeepWatching::SignInNeeded,
             unreachable: false,
             card: Some(&blocked),
-            carried: false,
         },
         _ => MemberState::NotWatched,
     });
@@ -275,13 +267,11 @@ fn sign_in_members_say_needs_or_need_sign_in() {
             status: KeepWatching::SignInNeeded,
             unreachable: false,
             card: None,
-            carried: false,
         },
         "b" => MemberState::Watched {
             status: KeepWatching::NeedsConfirming,
             unreachable: false,
             card: None,
-            carried: false,
         },
         _ => MemberState::NotWatched,
     });
@@ -297,19 +287,16 @@ fn paused_unreachable_and_unavailable_members_say_unavailable() {
             status: KeepWatching::Paused,
             unreachable: false,
             card: None,
-            carried: false,
         },
         "b" => MemberState::Watched {
             status: KeepWatching::Watching,
             unreachable: true,
             card: None,
-            carried: false,
         },
         "c" => MemberState::Watched {
             status: KeepWatching::Watching,
             unreachable: false,
             card: Some(&unavail),
-            carried: false,
         },
         _ => MemberState::NotWatched,
     });
@@ -340,13 +327,11 @@ fn mixed_causes_are_listed_in_coverage_order() {
             status: KeepWatching::Watching,
             unreachable: false,
             card: None,
-            carried: false,
         },
         "b" => MemberState::Watched {
             status: KeepWatching::SignInNeeded,
             unreachable: false,
             card: None,
-            carried: false,
         },
         _ => MemberState::NotWatched,
     });
@@ -371,25 +356,21 @@ fn mixed_causes_are_listed_in_coverage_order() {
             status: KeepWatching::Watching,
             unreachable: false,
             card: Some(&partial),
-            carried: false,
         },
         "si" => MemberState::Watched {
             status: KeepWatching::SignInNeeded,
             unreachable: false,
             card: None,
-            carried: false,
         },
         "un" => MemberState::Watched {
             status: KeepWatching::Paused,
             unreachable: false,
             card: None,
-            carried: false,
         },
         "m" => MemberState::Watched {
             status: KeepWatching::Watching,
             unreachable: false,
             card: Some(&moved),
-            carried: false,
         },
         _ => MemberState::NotWatched,
     });
