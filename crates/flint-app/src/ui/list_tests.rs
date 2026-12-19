@@ -2778,10 +2778,17 @@ async fn usage_demand_follows_the_columns_beside_detail(cx: &mut TestAppContext)
         .unwrap()
     };
     assert!(held(cx), "scrollable columns");
-    cx.update_window(window, |_, window, cx| window.click("row-uid-api", cx))
-        .unwrap();
+    // The scrollable row's center is outside the 280 px viewport. Click in Name.
+    cx.update_window(window, |_, window, cx| {
+        window.click_at("row-uid-api", Point::new(px(16.), px(10.)), cx);
+    })
+    .unwrap();
     cx.run_until_parked();
-    assert!(!held(cx), "neither column fits");
+    assert!(list.read_with(cx, |list, _| list.selected.is_some()));
+    let held_beside_detail = held(cx);
+    assert!(!has_header(cx, window, "CPU"));
+    assert!(!has_header(cx, window, "Memory"));
+    assert!(!held_beside_detail, "neither column fits");
     list.update(cx, |list, cx| {
         list.pin_usage_source(UsageSource::Hidden, cx)
     });
