@@ -72,11 +72,15 @@ impl FirstReads {
             self.0.remove(name);
             return phase;
         }
-        let source = match coverage {
-            Coverage::Watching { source } => Some(*source),
-            _ => None,
+        // Only a registered feed has a deadline. A connect or sign-in may take up to the core's own
+        // longer timeout, which reports its failure, and a deadline must never outlive the
+        // connection it was started for.
+        let Coverage::Watching { source } = coverage else {
+            self.0.remove(name);
+            return ReadPhase::Starting;
         };
-        let feed = source.and_then(|_| telemetry.map(FeedId::of));
+        let source = Some(*source);
+        let feed = telemetry.map(FeedId::of);
         if let Some(pending) = self.0.get(name)
             && pending.generation == generation
             && pending.source == source
@@ -764,7 +768,10 @@ impl ClustersModel {
     ) -> (ReadPhase, Option<ProblemBadge>) {
         let feed = self.current_feed(cluster, coverage);
         let phase = match coverage {
-            Coverage::Idle | Coverage::NotWatched | Coverage::OffThisSession => ReadPhase::Current,
+            Coverage::Idle | Coverage::NotWatched | Coverage::OffThisSession => {
+                self.first_reads.borrow_mut().0.remove(&cluster.info.name);
+                ReadPhase::Current
+            }
             _ => coverage.display_phase(self.read_phase(cluster, coverage, feed.as_ref())),
         };
         let problems = feed
@@ -1800,6 +1807,33 @@ mod tests {
         c.generation += 1;
         assert_eq!(
             reads.observe(&c, &kept, Some(&t), end + FEED_START_TIMEOUT),
+            ReadPhase::Starting
+        );
+    }
+
+    #[test]
+    fn a_connect_has_no_deadline_and_leaving_clears_it() {
+        use super::{FEED_START_TIMEOUT, FirstReads, ReadPhase};
+        let c = cluster("qa");
+        let start = std::time::Instant::now();
+        let late = start + FEED_START_TIMEOUT * 2;
+        let connecting = Coverage::Connecting { waiting_for: None };
+        for before in [connecting, Coverage::Idle, Coverage::NotWatched] {
+            let mut reads = FirstReads::default();
+            assert_eq!(reads.observe(&c, &before, None, start), ReadPhase::Starting);
+            assert_eq!(reads.observe(&c, &before, None, late), ReadPhase::Starting);
+            assert!(!reads.due(late));
+            // Becoming a watch starts a fresh deadline, not one from the earlier attempt.
+            assert_eq!(
+                reads.observe(&c, &watching(), None, late),
+                ReadPhase::Starting
+            );
+        }
+        let mut reads = FirstReads::default();
+        reads.observe(&c, &watching(), None, start);
+        reads.observe(&c, &Coverage::Idle, None, start + FEED_START_TIMEOUT / 2);
+        assert_eq!(
+            reads.observe(&c, &watching(), None, late),
             ReadPhase::Starting
         );
     }
