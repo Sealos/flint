@@ -56,11 +56,13 @@ impl CombinedResourceList {
         let ready_col = list_model::ready_column(&self.shown.columns);
         let ready_shown = ready_col.is_some_and(|col| columns.contains(&col));
         let now = unix_now();
+        // A covered list that changed has no rows to report until it computes them again.
+        let out_of_date = self.out_of_date();
         let rows = self
             .view
             .rows()
             .iter()
-            .take(ListState::ROW_LIMIT)
+            .take(if out_of_date { 0 } else { ListState::ROW_LIMIT })
             .filter_map(|&at| {
                 let info = list.row_info(at)?;
                 let id = list.row_id(at)?;
@@ -163,11 +165,11 @@ impl CombinedResourceList {
             label: self.label.clone(),
             sync,
             total: self.shown.total_rows(),
-            shown: self.view.matched(),
+            shown: if out_of_date { 0 } else { self.view.matched() },
             count: self.count(),
             columns: names,
             rows,
-            rows_truncated: self.view.rows().len() > ListState::ROW_LIMIT,
+            rows_truncated: !out_of_date && self.view.rows().len() > ListState::ROW_LIMIT,
             filter: self.query.text.clone(),
             sort: self.applied_sort.as_ref().and_then(|sort| {
                 let col = list.column_index(&sort.column)?;
@@ -180,13 +182,18 @@ impl CombinedResourceList {
             show_old_revisions: None,
             old_revisions_hidden: None,
             problems_only: self.problems.is_on(),
-            placeholder: self.empty_state().map(|empty| match empty {
-                list_model::combined::EmptyState::Loading => "loading",
-                list_model::combined::EmptyState::NoRows
-                | list_model::combined::EmptyState::NoRowsListed => "empty",
-                list_model::combined::EmptyState::NoMatch => "no_match",
-                list_model::combined::EmptyState::Unresolved => "failed",
-            }),
+            placeholder: self.empty_state().filter(|_| !out_of_date).map_or(
+                out_of_date.then_some("loading"),
+                |empty| {
+                    Some(match empty {
+                        list_model::combined::EmptyState::Loading => "loading",
+                        list_model::combined::EmptyState::NoRows
+                        | list_model::combined::EmptyState::NoRowsListed => "empty",
+                        list_model::combined::EmptyState::NoMatch => "no_match",
+                        list_model::combined::EmptyState::Unresolved => "failed",
+                    })
+                },
+            ),
             banners,
         }
     }

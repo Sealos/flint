@@ -228,6 +228,15 @@ pub struct CombinedResourceList {
     measured: Option<MeasuredWidths>,
     computing: bool,
     dirty: bool,
+    /// Whether the list is where the person can see it. While another view covers it, nothing
+    /// is filtered or sorted: a change only marks the list as changed ([`Self::stale`]).
+    visible: bool,
+    /// The list changed while it was covered, or something under it did: `shown` and `view` are
+    /// not what a computation now would give, and are not trusted until one lands.
+    stale: bool,
+    /// How many filter-and-sort jobs were started, for tests of what a covered list costs.
+    #[cfg(test)]
+    computes: usize,
     remeasure: bool,
     pub(in super::super) drawn: Vec<(usize, f32)>,
     width_probe: super::WidthProbe,
@@ -321,6 +330,10 @@ impl CombinedResourceList {
             measured: None,
             computing: false,
             dirty: false,
+            visible: true,
+            stale: false,
+            #[cfg(test)]
+            computes: 0,
             remeasure: false,
             drawn: Vec::new(),
             width_probe: super::WidthProbe::default(),
@@ -381,7 +394,8 @@ impl CombinedResourceList {
 
     /// Whether the selected row is listed and rows have a menu: what [`ShowRowMenu`] needs.
     pub(in crate::ui) fn can_show_row_menu(&self) -> bool {
-        self.row_menus.has_builder()
+        !self.out_of_date()
+            && self.row_menus.has_builder()
             && self
                 .selected
                 .as_ref()
@@ -411,6 +425,9 @@ impl CombinedResourceList {
             cx.propagate();
             return;
         }
+        if self.out_of_date() {
+            return;
+        }
         let Some(id) = self.selected.clone().filter(|id| !self.problems_hide(id)) else {
             return;
         };
@@ -436,6 +453,9 @@ impl CombinedResourceList {
 
     /// The selected row's object, while the row is listed.
     pub fn selected_object(&self) -> Option<CombinedObject> {
+        if self.out_of_date() {
+            return None;
+        }
         let id = self.selected.as_ref()?;
         let line = model::line_of(&self.shown.list, &self.view, id)?;
         let Some(CombinedLine::Row(at)) = self.view.line(line) else {
@@ -564,12 +584,16 @@ impl CombinedResourceList {
     ) {
         self.select_first_in = None;
         self.pending_object = Some((identity, window.window_handle()));
-        if self.view_ready && !self.computing {
+        if self.view_ready && !self.computing && !self.out_of_date() {
             self.select_pending_object(window, cx);
         }
     }
 
     fn select_pending_object(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // It waits for the rows of a list that was covered: a computation lands when it is shown.
+        if self.out_of_date() {
+            return;
+        }
         let Some((target, _)) = &self.pending_object else {
             return;
         };
@@ -631,6 +655,9 @@ impl CombinedResourceList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.out_of_date() {
+            return;
+        }
         if let Some(line) = model::line_of(&self.shown.list, &self.view, wanted) {
             self.select_line(line, window, cx);
         }
@@ -646,7 +673,49 @@ impl CombinedResourceList {
         Arc::make_mut(&mut self.latest.usage).forget(cluster);
         Arc::make_mut(&mut self.shown.usage).forget(cluster);
         self.filter_revision += 1;
+        // The order and the filters of the view may have used what was taken away.
+        self.stale |= !self.visible;
         cx.notify();
+    }
+
+    /// Whether the list is shown to the person.
+    pub(in crate::ui) fn is_shown(&self) -> bool {
+        self.visible
+    }
+
+    /// Sets whether another view covers the list. Covered, it computes nothing; shown again, it
+    /// computes once, over the newest rows, if anything changed meanwhile. `source_follows`: a
+    /// newer source is on its way ([`Self::set_source`] computes), so the old one is not.
+    pub(in crate::ui) fn set_shown(
+        &mut self,
+        shown: bool,
+        source_follows: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.visible == shown {
+            return;
+        }
+        self.visible = shown;
+        if shown && self.stale && !source_follows {
+            self.recompute(cx);
+        }
+    }
+
+    /// Notes that the rows the list would show changed while it was covered.
+    pub(in crate::ui) fn mark_stale(&mut self) {
+        self.stale |= !self.visible;
+    }
+
+    /// Whether `shown` and `view` are older than what the list was given: only a covered list
+    /// can be, as a shown one computes at once. Nothing reads a row or acts on one then.
+    pub(super) fn out_of_date(&self) -> bool {
+        !self.visible && self.stale
+    }
+
+    /// How many filter-and-sort jobs were started since the list was made.
+    #[cfg(test)]
+    pub(in crate::ui) fn computes(&self) -> usize {
+        self.computes
     }
 
     /// Replaces what the list shows. Filters on clusters that left the list are dropped.
@@ -862,12 +931,22 @@ impl CombinedResourceList {
     /// Starts a filter-and-sort over the newest source, unless one is running; then it runs
     /// again when that one ends, so bursts of changes coalesce.
     fn recompute(&mut self, cx: &mut Context<Self>) {
+        // A covered list only notes that it changed: it computes once when it is shown again.
+        if !self.visible {
+            self.stale = true;
+            return;
+        }
+        self.stale = false;
         if self.computing {
             self.dirty = true;
             return;
         }
         self.computing = true;
         self.dirty = false;
+        #[cfg(test)]
+        {
+            self.computes += 1;
+        }
         let source = self.latest.clone();
         let sort = model::effective_sort(&source, self.query.sort.as_ref(), self.show_wide);
         let mut query = CombinedQuery {
@@ -1100,6 +1179,9 @@ impl CombinedResourceList {
     }
 
     fn select_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.out_of_date() {
+            return;
+        }
         let Some(CombinedLine::Row(at)) = self.view.line(line) else {
             return;
         };
@@ -1138,6 +1220,9 @@ impl CombinedResourceList {
             cluster: action.cluster.as_str().into(),
             uid: action.uid.as_str().into(),
         };
+        if self.out_of_date() {
+            return;
+        }
         let Some(line) = model::line_of(&self.shown.list, &self.view, &id) else {
             return;
         };
@@ -1166,7 +1251,7 @@ impl CombinedResourceList {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        if model::line_of(&self.shown.list, &self.view, &id).is_some() {
+        if !self.out_of_date() && model::line_of(&self.shown.list, &self.view, &id).is_some() {
             cx.emit(CombinedListEvent::Reopened(id));
         }
     }
@@ -1197,6 +1282,7 @@ impl CombinedResourceList {
 
     fn select_first_if_none(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected.is_none()
+            && !self.out_of_date()
             && let Some(line) = model::edge_row(&self.view, false)
         {
             self.select_line(line, window, cx);
@@ -2226,7 +2312,9 @@ impl RowMenuHost for CombinedResourceList {
     }
 
     fn is_listed_row(&self, row: &CombinedRowId) -> bool {
-        model::line_of(&self.shown.list, &self.view, row).is_some() && !self.problems_hide(row)
+        !self.out_of_date()
+            && model::line_of(&self.shown.list, &self.view, row).is_some()
+            && !self.problems_hide(row)
     }
 
     fn rows_focus(&self) -> &FocusHandle {

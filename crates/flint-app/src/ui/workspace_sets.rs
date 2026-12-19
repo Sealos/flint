@@ -185,6 +185,11 @@ pub(super) struct RunningSet {
     usage: usage::SetUsage,
     building: bool,
     rebuild: bool,
+    /// A change came while the list was covered: its rows are merged again once it is shown.
+    combined_dirty: bool,
+    /// How many merges of the members were started, for tests of what a covered list costs.
+    #[cfg(test)]
+    merges: usize,
     pub(super) _feeds: Vec<Task<()>>,
     _build: Task<()>,
     _reports: Task<()>,
@@ -1546,6 +1551,9 @@ impl Workspace {
             usage: Default::default(),
             building: false,
             rebuild: false,
+            combined_dirty: false,
+            #[cfg(test)]
+            merges: 0,
             _feeds: feeds,
             _build: Task::ready(()),
             _reports: reports,
@@ -1656,8 +1664,43 @@ impl Workspace {
         self.refuse(why, cx);
     }
 
+    /// Whether another view covers the running set's combined list: its dashboard, External
+    /// Secrets, Home, the Alerts inbox, a local screen, a maximized dock, Settings, or the
+    /// selected row's detail alone in a narrow window.
+    fn set_list_covered(&self, cx: &App) -> bool {
+        self.usage_panes_covered(cx) || self.set_detail_alone() || self.settings_page.open
+    }
+
+    /// Tells the running set's list whether it is covered, as the workspace draws. A list shown
+    /// again merges and computes once, over the newest rows.
+    pub(super) fn follow_set_list(&mut self, cx: &mut Context<Self>) {
+        let shown = !self.set_list_covered(cx);
+        let Some(run) = &mut self.sets.running else {
+            return;
+        };
+        if run.list.read(cx).is_shown() == shown {
+            return;
+        }
+        let merge = shown && std::mem::take(&mut run.combined_dirty);
+        run.list
+            .update(cx, |list, cx| list.set_shown(shown, merge, cx));
+        if merge {
+            self.rebuild_combined(cx);
+        }
+    }
+
     /// Merges the members off the UI thread; changes during a merge are merged once after it.
     fn rebuild_combined(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = &mut self.sets.running else {
+            return;
+        };
+        // Another view covers the list: nothing is merged for it until it is shown again, when
+        // [`Self::follow_set_list`] asks once for the newest rows.
+        if !run.list.read(cx).is_shown() {
+            run.combined_dirty = true;
+            run.list.update(cx, |list, _| list.mark_stale());
+            return;
+        }
         let Some(run) = &self.sets.running else {
             return;
         };
@@ -1667,6 +1710,13 @@ impl Workspace {
             }
             return;
         }
+        #[cfg(test)]
+        if let Some(run) = &mut self.sets.running {
+            run.merges += 1;
+        }
+        let Some(run) = &self.sets.running else {
+            return;
+        };
         let members = self.combined_members(&run.snapshots, cx);
         let sources = run.usage.sources.clone();
         let revoked = run.usage.revoked;

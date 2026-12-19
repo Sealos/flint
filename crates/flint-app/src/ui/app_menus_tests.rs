@@ -1,16 +1,18 @@
 //! The File, Cluster and Resource menus (#781): their items, and when each is enabled.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use flint_core::Appearance;
+use flint_core::{Appearance, Event};
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Action, AppContext as _, Keystroke, Menu, MenuItem, TestAppContext};
 use serde_json::Value;
 
 use super::alert_center::{self, ShowAlerts};
 use super::all_menus;
 use super::app_menus::{
-    MenuInputs, Unavailable, build_with, cluster_menu, file_menu, installed, resource_menu,
+    MenuInputs, Unavailable, build_with, builds, cluster_menu, file_menu, installed, resource_menu,
 };
 use super::registry::{
     self, CloseActiveTab, CloseWindow, DeleteAcrossSet, DeleteObject, DrainNode,
@@ -356,4 +358,116 @@ async fn show_alerts_restores_the_main_area_from_a_maximized_dock(cx: &mut TestA
     assert!(show_alerts_item(cx).1);
     choose_show_alerts(cx);
     assert!(t.find(cx, "alerts-view").is_some());
+}
+
+/// Draws the workspace again, with nothing changed.
+fn redraw(cx: &mut TestAppContext, t: &TestWorkspace) {
+    for _ in 0..3 {
+        t.workspace.update(cx, |_, cx| cx.notify());
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+/// What the Switch To submenu of the installed bar calls each cluster.
+fn switch_to(cx: &mut TestAppContext) -> Vec<(String, String)> {
+    cx.run_until_parked();
+    cx.update(|cx| installed(cx).expect("a menu bar is set").0.clusters)
+}
+
+#[gpui_kit::test]
+async fn an_unchanged_redraw_builds_no_names_and_no_menus(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    redraw(cx, &t);
+    let names = t.model.read_with(cx, |m, _| m.names_built());
+    let menus = builds();
+    assert!(names > 0 && menus > 0, "the first draw builds both");
+
+    redraw(cx, &t);
+    assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names);
+    assert_eq!(builds(), menus, "the menu bar was built for nothing");
+}
+
+#[gpui_kit::test]
+async fn a_renamed_added_or_removed_cluster_shows_at_once(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    redraw(cx, &t);
+    let shown = |cx: &mut TestAppContext, context: &str| {
+        switch_to(cx)
+            .into_iter()
+            .find(|(c, _)| c == context)
+            .map(|(_, name)| name)
+    };
+    assert_eq!(shown(cx, "kind-alpha").as_deref(), Some("kind-alpha"));
+    let (names, menus) = (t.model.read_with(cx, |m, _| m.names_built()), builds());
+
+    // Renamed: the saved names changed, the clusters did not.
+    let mut settings = t.model.read_with(cx, |m, _| (*m.settings).clone());
+    settings
+        .cluster_names
+        .insert("kind-alpha".into(), "Alpha Prime".into());
+    t.feed(
+        cx,
+        Event::SettingsChanged {
+            settings: Arc::new(settings),
+            error: None,
+            trust_settled: 0,
+        },
+    );
+    redraw(cx, &t);
+    assert!(
+        shown(cx, "kind-alpha").unwrap().contains("Alpha Prime"),
+        "{:?}",
+        switch_to(cx)
+    );
+    assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names + 1);
+    assert!(builds() > menus);
+
+    // Added.
+    let snapshot = t.model.read_with(cx, |m, _| {
+        let mut gamma = m.clusters[0].clone();
+        gamma.info.name = "kind-gamma".into();
+        flint_core::ClustersSnapshot {
+            clusters: m.clusters.iter().cloned().chain([gamma]).collect(),
+            ..Default::default()
+        }
+    });
+    t.feed(cx, Event::ClustersChanged(Arc::new(snapshot)));
+    redraw(cx, &t);
+    assert!(shown(cx, "kind-gamma").is_some(), "{:?}", switch_to(cx));
+    assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names + 2);
+
+    // Removed.
+    let snapshot = t.model.read_with(cx, |m, _| flint_core::ClustersSnapshot {
+        clusters: m
+            .clusters
+            .iter()
+            .filter(|c| c.info.name != "kind-beta")
+            .cloned()
+            .collect(),
+        ..Default::default()
+    });
+    t.feed(cx, Event::ClustersChanged(Arc::new(snapshot)));
+    redraw(cx, &t);
+    assert!(shown(cx, "kind-beta").is_none(), "{:?}", switch_to(cx));
+    assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names + 3);
+}
+
+// An item still enables and disables at the moment its guard says so, with no change to what the
+// bar is made from.
+#[gpui_kit::test]
+async fn an_items_enabled_state_still_rebuilds_the_bar_alone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = alerts_workspace(cx, dir.path()).await;
+    redraw(cx, &t);
+    let before = installed_states(cx);
+    let (names, menus) = (t.model.read_with(cx, |m, _| m.names_built()), builds());
+    t.dispatch(cx, "flint::About", Value::Null).unwrap();
+    redraw(cx, &t);
+    assert_ne!(installed_states(cx), before, "Show Alerts stayed enabled");
+    assert!(builds() > menus);
+    assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names);
 }

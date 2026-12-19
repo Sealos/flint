@@ -65,7 +65,7 @@ impl Workspace {
         }
     }
 
-    fn usage_panes_covered(&self, cx: &App) -> bool {
+    pub(super) fn usage_panes_covered(&self, cx: &App) -> bool {
         self.home_shown(cx)
             || self.local_screen_open()
             || self.dock_maximized
@@ -244,10 +244,13 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{connect, open_both, open_quiet_workspace};
+    use super::super::tests::{connect, open_both, open_quiet_workspace, pods_of, select_row};
     use super::{Arc, Task, Thresholds, UsageSource};
+    use crate::ui::support_tests::TestWorkspace;
     use flint_core::metrics::{ContainerMetrics, PodMetrics, Usage};
-    use gpui_kit::{App, TestAppContext};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{App, AppContext as _, TestAppContext};
+    use serde_json::Value;
 
     #[gpui_kit::test]
     async fn losing_a_member_revokes_its_cells_and_drops_a_late_poll(cx: &mut TestAppContext) {
@@ -332,5 +335,211 @@ mod tests {
                     .contains_key("kind-beta")
             );
         });
+    }
+
+    /// What covers the set's list.
+    #[derive(Clone, Copy, Debug)]
+    enum Cover {
+        Home,
+        Dashboard,
+        Settings,
+    }
+
+    fn redraw(cx: &mut TestAppContext, t: &TestWorkspace) {
+        t.workspace.update(cx, |_, cx| cx.notify());
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// (merges of the members started, filter-and-sort jobs started) of the open set's list.
+    fn costs(cx: &mut TestAppContext, t: &TestWorkspace) -> (usize, usize) {
+        cx.run_until_parked();
+        t.workspace.read_with(cx, |ws, cx| {
+            let run = ws.sets.running.as_ref().unwrap();
+            (run.merges, run.list.read(cx).computes())
+        })
+    }
+
+    /// The set's list rows as (cluster, name, CPU).
+    fn listed(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<(String, String, String)> {
+        cx.run_until_parked();
+        t.workspace.read_with(cx, |ws, cx| {
+            let run = ws.sets.running.as_ref().unwrap();
+            let mut rows: Vec<_> = run
+                .list
+                .read(cx)
+                .view_state()
+                .rows
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.cells_by_column["Cluster"].clone(),
+                        r.name,
+                        r.cells_by_column.get("CPU").cloned().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        })
+    }
+
+    fn cpu_sources(clusters: &[&str], cpu: &str) -> Arc<super::MemberSources> {
+        Arc::new(
+            clusters
+                .iter()
+                .map(|cluster| {
+                    let metrics = PodMetrics {
+                        namespace: "default".into(),
+                        name: "web".into(),
+                        timestamp: Some(jiff::Timestamp::from_second(100).unwrap()),
+                        window: Some(jiff::SignedDuration::from_secs(10)),
+                        containers: vec![ContainerMetrics {
+                            name: "app".into(),
+                            usage: Usage {
+                                cpu: cpu.parse().unwrap(),
+                                memory: "10Mi".parse().unwrap(),
+                            },
+                        }],
+                    };
+                    let samples = [(
+                        (metrics.namespace.clone(), metrics.name.clone()),
+                        metrics.sample(),
+                    )];
+                    (
+                        (*cluster).to_owned(),
+                        (
+                            UsageSource::Pods(Arc::new(samples.into()), None),
+                            Thresholds::default(),
+                        ),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    async fn cover_the_set_list(cx: &mut TestAppContext, t: &TestWorkspace, cover: Cover) {
+        match cover {
+            Cover::Home => t.dispatch(cx, "workspace::OpenHome", Value::Null).unwrap(),
+            Cover::Dashboard => t
+                .dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+                .unwrap(),
+            Cover::Settings => t.dispatch(cx, "flint::OpenSettings", Value::Null).unwrap(),
+        };
+        redraw(cx, t);
+        let shown = t.workspace.read_with(cx, |ws, cx| {
+            ws.sets.running.as_ref().unwrap().list.read(cx).is_shown()
+        });
+        assert!(!shown, "{cover:?} covers the list");
+    }
+
+    fn uncover_the_set_list(cx: &mut TestAppContext, t: &TestWorkspace, cover: Cover) {
+        let workspace = t.workspace.clone();
+        if let Cover::Settings = cover {
+            t.press(cx, "escape");
+        } else {
+            cx.update_window(t.window, |_, window, cx| {
+                workspace.update(cx, |ws, cx| match cover {
+                    Cover::Dashboard => ws.close_set_dashboard(window, cx),
+                    _ => ws.leave_home(),
+                })
+            })
+            .unwrap();
+        }
+        redraw(cx, t);
+    }
+
+    async fn a_covered_set_list_merges_nothing_until_it_is_shown(
+        cx: &mut TestAppContext,
+        cover: Cover,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_quiet_workspace(cx, dir.path()).await;
+        for cluster in ["kind-alpha", "kind-beta"] {
+            connect(cx, &t, cluster);
+        }
+        open_both(cx, &t).await;
+        t.workspace.update(cx, |ws, _| {
+            ws.sets.running.as_mut().unwrap().usage.follow = Task::ready(());
+        });
+        cover_the_set_list(cx, &t, cover).await;
+        let before = costs(cx, &t);
+
+        // Rows, readings and a later reading arrive while the list is covered; a pod goes.
+        let gates = t.workspace.read_with(cx, |ws, _| {
+            ws.sets.running.as_ref().unwrap().usage.gates.clone()
+        });
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.feed_member(pods_of("kind-alpha", &[("default", "api", 1)]), window, cx);
+                ws.feed_member(
+                    pods_of("kind-beta", &[("default", "web", 2), ("default", "job", 1)]),
+                    window,
+                    cx,
+                );
+                ws.set_usage_sources(&gates, cpu_sources(&["kind-beta"], "9m"), cx);
+                ws.set_usage_sources(&gates, cpu_sources(&["kind-beta"], "12m"), cx);
+            })
+        })
+        .unwrap();
+        assert_eq!(costs(cx, &t), before, "{cover:?}: a covered list worked");
+        let rows = listed(cx, &t);
+        assert!(
+            rows.is_empty(),
+            "{cover:?}: a covered list reported rows: {rows:?}"
+        );
+        let selected = t.workspace.read_with(cx, |ws, cx| {
+            ws.sets
+                .running
+                .as_ref()
+                .unwrap()
+                .list
+                .read(cx)
+                .selected_object()
+        });
+        assert!(selected.is_none());
+
+        uncover_the_set_list(cx, &t, cover);
+        assert_eq!(
+            costs(cx, &t),
+            (before.0 + 1, before.1 + 1),
+            "{cover:?}: one merge and one compute when shown"
+        );
+        assert_eq!(
+            listed(cx, &t),
+            [
+                ("kind-alpha".to_owned(), "api".to_owned(), String::new()),
+                ("kind-beta".to_owned(), "job".to_owned(), String::new()),
+                ("kind-beta".to_owned(), "web".to_owned(), "12m".to_owned()),
+            ],
+            "{cover:?}: the newest rows, and no pod that was removed"
+        );
+        // A selection works again on the rows that are listed.
+        select_row(cx, &t, "kind-beta");
+
+        // Shown again with nothing changed meanwhile: nothing to do.
+        let settled = costs(cx, &t);
+        cover_the_set_list(cx, &t, cover).await;
+        uncover_the_set_list(cx, &t, cover);
+        assert_eq!(costs(cx, &t), settled, "{cover:?}");
+    }
+
+    #[gpui_kit::test]
+    async fn home_over_the_set_list_merges_nothing_until_it_is_shown(cx: &mut TestAppContext) {
+        a_covered_set_list_merges_nothing_until_it_is_shown(cx, Cover::Home).await;
+    }
+
+    #[gpui_kit::test]
+    async fn the_dashboard_over_the_set_list_merges_nothing_until_it_is_shown(
+        cx: &mut TestAppContext,
+    ) {
+        a_covered_set_list_merges_nothing_until_it_is_shown(cx, Cover::Dashboard).await;
+    }
+
+    #[gpui_kit::test]
+    async fn settings_over_the_set_list_merge_nothing_until_it_is_shown(cx: &mut TestAppContext) {
+        a_covered_set_list_merges_nothing_until_it_is_shown(cx, Cover::Settings).await;
     }
 }

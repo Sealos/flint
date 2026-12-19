@@ -11,6 +11,8 @@
 
 // module-tests: app_menus_tests.rs
 
+use std::cell::Cell;
+
 use flint_core::Appearance;
 use flint_core::settings::ClusterTag;
 use gpui_kit::*;
@@ -52,6 +54,40 @@ pub(super) struct PaneMenu {
     pub navigation_collapsed: bool,
     pub dock_visible: bool,
     pub dock_maximized: bool,
+}
+
+/// What a window last gave the menu bar to show ([`update`]): the next draw that finds the same
+/// has nothing to collect or compare, and only asks whether an item's enabled state changed
+/// ([`refresh`]). Same names are the same clusters and saved names, as
+/// [`flint_core::display::ClusterNames::is_same_build`] says.
+pub(super) struct Given {
+    cluster: Option<String>,
+    panes: PaneMenu,
+    names: flint_core::display::ClusterNames,
+}
+
+impl Given {
+    /// What the window shows now, read without copying anything.
+    pub(super) fn matches(
+        &self,
+        cluster: Option<&str>,
+        panes: PaneMenu,
+        names: &flint_core::display::ClusterNames,
+    ) -> bool {
+        self.cluster.as_deref() == cluster && self.panes == panes && self.names.is_same_build(names)
+    }
+
+    pub(super) fn new(
+        cluster: Option<String>,
+        panes: PaneMenu,
+        names: flint_core::display::ClusterNames,
+    ) -> Self {
+        Self {
+            cluster,
+            panes,
+            names,
+        }
+    }
 }
 
 /// View: the pane items, named for what they do now (Show or Hide, Maximize or Restore). The
@@ -115,6 +151,21 @@ actions!(
     ]
 );
 
+thread_local! {
+    /// Set while only the items' enabled states are read: [`named`] then asks the question and
+    /// builds nothing.
+    static PROBING: Cell<bool> = const { Cell::new(false) };
+    /// How many times the whole bar was built, for tests of what a redraw costs.
+    #[cfg(test)]
+    static BUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many times the whole menu bar was built on this thread.
+#[cfg(test)]
+pub(super) fn builds() -> usize {
+    BUILDS.get()
+}
+
 /// Whether an action would do something now.
 pub(super) type Enabled<'a> = &'a mut dyn FnMut(&dyn Action) -> bool;
 
@@ -131,6 +182,9 @@ fn named(
     checked: bool,
 ) -> MenuItem {
     let ok = enabled(&action);
+    if PROBING.get() {
+        return MenuItem::separator();
+    }
     // The native menu asks only whether the action has a handler, not the registry's guards, and
     // enables the item then whatever `disabled` says.
     let action: Box<dyn Action> = if ok {
@@ -317,6 +371,13 @@ pub(super) fn update(cx: &mut App, change: impl FnOnce(&mut MenuInputs)) {
 
 /// The enabled state of every item built by `build`, in menu order, with the menus.
 pub(super) fn build_with(inputs: &MenuInputs, cx: &mut App) -> (Vec<Menu>, Vec<bool>) {
+    #[cfg(test)]
+    BUILDS.set(BUILDS.get() + 1);
+    build_with_unchecked(inputs, cx)
+}
+
+/// [`build_with`] without counting it as a build.
+fn build_with_unchecked(inputs: &MenuInputs, cx: &mut App) -> (Vec<Menu>, Vec<bool>) {
     // Asked of the window, which the registry's guards cannot see.
     let alerts = alert_center::can_show(cx);
     let mut states = Vec::new();
@@ -332,6 +393,21 @@ pub(super) fn build_with(inputs: &MenuInputs, cx: &mut App) -> (Vec<Menu>, Vec<b
     (menus, states)
 }
 
+/// The enabled state of every item, in menu order, without building the menus: what
+/// [`build_with`] would report, for the cost of the questions alone.
+fn probe_states(inputs: &MenuInputs, cx: &mut App) -> Vec<bool> {
+    /// Ends the probe even if a guard panics.
+    struct Probing;
+    impl Drop for Probing {
+        fn drop(&mut self) {
+            PROBING.set(false);
+        }
+    }
+    PROBING.set(true);
+    let _probing = Probing;
+    build_with_unchecked(inputs, cx).1
+}
+
 /// Whether the menu bar must be built again: nothing was shown yet, or its inputs or an item's
 /// enabled state differ from what the bar shows. The inputs and the states determine the whole
 /// model, so comparing them is comparing the menus.
@@ -343,16 +419,34 @@ pub(super) fn needs_rebuild(
     shown.is_none_or(|(old_inputs, old_enabled)| old_inputs != inputs || old_enabled != enabled)
 }
 
-/// Sets the menu bar when it differs from the last one set. The macOS backend keeps a copy of
-/// every action it is given, so an unchanged bar is never set again (#831).
+/// Sets the menu bar when it differs from the last one set. The enabled states are read first,
+/// without building the menus: an unchanged bar is neither built nor set again, as the macOS
+/// backend keeps a copy of every action it is given (#831).
 fn install(inputs: MenuInputs, cx: &mut App) {
-    let (menus, enabled) = build_with(&inputs, cx);
+    let states = probe_states(&inputs, cx);
     let shown = cx
         .try_global::<Shown>()
         .map(|shown| (&shown.inputs, shown.enabled.as_slice()));
-    if !needs_rebuild(shown, &inputs, &enabled) {
+    if !needs_rebuild(shown, &inputs, &states) {
         return;
     }
+    let (menus, enabled) = build_with(&inputs, cx);
     cx.set_menus(menus);
     cx.set_global(Shown { inputs, enabled });
+}
+
+/// Builds the menu bar again if an item's enabled state changed since it was set, its inputs
+/// being the same. Nothing is cloned or built while no state changed.
+pub(super) fn refresh(cx: &mut App) {
+    if !cx.has_global::<Shown>() {
+        return;
+    }
+    // Taken out while the guards are asked, which need the app.
+    let shown = cx.remove_global::<Shown>();
+    let unchanged = probe_states(&shown.inputs, cx) == shown.enabled;
+    let inputs = (!unchanged).then(|| shown.inputs.clone());
+    cx.set_global(shown);
+    if let Some(inputs) = inputs {
+        install(inputs, cx);
+    }
 }

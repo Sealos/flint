@@ -184,10 +184,23 @@ pub struct ClustersModel {
     /// Each cluster's problem counts, kept with the snapshot they were counted from: the feed
     /// publishes a new snapshot when it changes, so a redraw of the same one reads these.
     problem_counts: std::cell::RefCell<HashMap<ClusterId, CountedProblems>>,
+    /// What each cluster is called on screen, kept while the cluster list and the saved names
+    /// stay the same: a redraw that changed neither reads this, and does not build it again.
+    names: std::cell::RefCell<Option<CachedNames>>,
+    /// How many times [`Self::names`] built the names, for tests of what a redraw costs.
+    #[cfg(test)]
+    names_built: std::cell::Cell<usize>,
     /// Every command sent to the core, in order, for tests to check what a click asked for.
     #[cfg(test)]
     pub(in crate::ui) sent: Vec<Command>,
     _events: Task<()>,
+}
+
+/// The cluster names built for these contexts and saved names.
+struct CachedNames {
+    contexts: Vec<String>,
+    saved: std::collections::BTreeMap<String, String>,
+    names: flint_core::display::ClusterNames,
 }
 
 /// A cluster's problem counts with the snapshot they were counted from.
@@ -255,6 +268,9 @@ impl ClustersModel {
             picked: None,
             first_reads: Default::default(),
             problem_counts: Default::default(),
+            names: Default::default(),
+            #[cfg(test)]
+            names_built: Default::default(),
             #[cfg(test)]
             sent: Vec::new(),
             _events: task,
@@ -631,12 +647,39 @@ impl ClustersModel {
         .detach();
     }
 
-    /// What each cluster is called on screen.
+    /// What each cluster is called on screen. Built again only when the cluster list or the
+    /// saved names changed, so a redraw shares the names of the one before (ask
+    /// [`flint_core::display::ClusterNames::is_same_build`] whether they changed).
     pub fn names(&self) -> flint_core::display::ClusterNames {
-        flint_core::display::ClusterNames::new(
+        let mut cache = self.names.borrow_mut();
+        if let Some(cached) = &*cache
+            && cached.saved == self.settings.cluster_names
+            && cached
+                .contexts
+                .iter()
+                .map(String::as_str)
+                .eq(self.clusters.iter().map(|c| c.info.name.as_str()))
+        {
+            return cached.names.clone();
+        }
+        #[cfg(test)]
+        self.names_built.set(self.names_built.get() + 1);
+        let names = flint_core::display::ClusterNames::new(
             self.clusters.iter().map(|c| c.info.name.as_str()),
             &self.settings.cluster_names,
-        )
+        );
+        *cache = Some(CachedNames {
+            contexts: self.clusters.iter().map(|c| c.info.name.clone()).collect(),
+            saved: self.settings.cluster_names.clone(),
+            names: names.clone(),
+        });
+        names
+    }
+
+    /// How many times the names were built, since the model was made.
+    #[cfg(test)]
+    pub(in crate::ui) fn names_built(&self) -> usize {
+        self.names_built.get()
     }
 
     pub fn set_cluster_pinned(&mut self, cluster: ClusterId, pinned: bool) {

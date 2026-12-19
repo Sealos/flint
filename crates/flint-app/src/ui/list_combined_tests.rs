@@ -1768,3 +1768,161 @@ async fn combined_wide_and_problems_toggles_report_their_checked_state(cx: &mut 
     click(cx, window, "toggle-problems");
     assert_eq!(checked(cx, "toggle-problems"), Some(false));
 }
+
+fn computes(cx: &mut TestAppContext, list: &Entity<CombinedResourceList>) -> usize {
+    cx.run_until_parked();
+    list.read_with(cx, |list, _| list.computes())
+}
+
+fn cover(cx: &mut TestAppContext, list: &Entity<CombinedResourceList>) {
+    list.update(cx, |list, cx| list.set_shown(false, false, cx));
+}
+
+fn show(cx: &mut TestAppContext, list: &Entity<CombinedResourceList>) {
+    list.update(cx, |list, cx| list.set_shown(true, false, cx));
+}
+
+#[gpui_kit::test]
+async fn a_covered_list_computes_nothing_until_it_is_shown_and_then_once(cx: &mut TestAppContext) {
+    let (_window, list) = open(cx, fixture());
+    assert_eq!(order(&state(cx, &list)).len(), 4);
+    cover(cx, &list);
+    let before = computes(cx, &list);
+
+    // Rows, a sort, a grouping and a namespace choice arrive while another view is in front.
+    list.update(cx, |list, cx| {
+        list.set_source(one(prod(&[("api", "Running"), ("web", "Pending")])), cx);
+        list.toggle_sort(&key("flint:name"), cx);
+        list.set_group_by_cluster(true, cx);
+        list.set_namespaces(vec!["default".into()], cx);
+        list.set_source(one(prod(&[("web", "Running"), ("worker", "Pending")])), cx);
+    });
+    assert_eq!(computes(cx, &list), before, "a covered list computed");
+    list.read_with(cx, |list, _| assert!(list.out_of_date()));
+
+    show(cx, &list);
+    assert_eq!(computes(cx, &list), before + 1, "shown again: one compute");
+    assert_eq!(
+        order(&state(cx, &list)),
+        [pair("prod", "web"), pair("prod", "worker")],
+        "the newest rows, filtered and sorted"
+    );
+    list.read_with(cx, |list, _| assert!(!list.out_of_date()));
+
+    // A list that did not change while covered computes nothing when shown.
+    cover(cx, &list);
+    show(cx, &list);
+    assert_eq!(computes(cx, &list), before + 1);
+}
+
+#[gpui_kit::test]
+async fn an_object_removed_while_covered_is_gone_when_the_list_is_shown(cx: &mut TestAppContext) {
+    let (window, list) = open(cx, fixture());
+    click(cx, window, "row-ctx-prod/uid-web");
+    list.read_with(cx, |list, _| assert!(list.selected_object().is_some()));
+    cover(cx, &list);
+    list.update(cx, |list, cx| {
+        list.set_source(one(prod(&[("api", "Running")])), cx);
+    });
+    cx.run_until_parked();
+    show(cx, &list);
+    assert_eq!(order(&state(cx, &list)), [pair("prod", "api")]);
+    list.read_with(cx, |list, _| {
+        assert!(list.selected_object().is_none(), "the removed row stayed");
+    });
+}
+
+#[gpui_kit::test]
+async fn a_covered_list_that_changed_reads_and_acts_on_no_rows(cx: &mut TestAppContext) {
+    let (window, list) = open(cx, fixture());
+    click(cx, window, "row-ctx-prod/uid-web");
+    list.read_with(cx, |list, _| {
+        assert!(list.selected_object().is_some());
+        assert!(!state_rows(list).is_empty());
+    });
+    cover(cx, &list);
+    // Covered but unchanged: what it shows is still true, so it can still be read.
+    list.read_with(cx, |list, _| assert!(list.selected_object().is_some()));
+    list.update(cx, |list, cx| {
+        list.set_source(one(prod(&[("web", "Pending")])), cx)
+    });
+    list.update(cx, |list, cx| {
+        assert!(list.selected_object().is_none(), "selection");
+        assert!(!list.can_show_row_menu(), "row menu");
+        let row = CombinedRowId {
+            cluster: "ctx-prod".into(),
+            uid: "uid-web".into(),
+        };
+        assert!(
+            !crate::ui::row_menu::RowMenuHost::is_listed_row(list, &row),
+            "listed row"
+        );
+        assert!(state_rows(list).is_empty(), "automation state");
+        assert_eq!(list.view_state().placeholder, Some("loading"));
+        list.clear_selection(cx);
+    });
+    cx.update_window(window, |_, window, cx| {
+        list.update(cx, |list, cx| {
+            list.select_first_if_none(window, cx);
+            assert!(list.selected().is_none(), "a key picked a stale row");
+            let row = CombinedRowId {
+                cluster: "ctx-prod".into(),
+                uid: "uid-api".into(),
+            };
+            list.reselect(&row, window, cx);
+            assert!(list.selected().is_none(), "reselect picked a stale row");
+        });
+    })
+    .unwrap();
+}
+
+fn state_rows(list: &CombinedResourceList) -> Vec<String> {
+    list.view_state().rows.into_iter().map(|r| r.name).collect()
+}
+
+#[gpui_kit::test]
+async fn revoked_readings_are_dropped_at_once_from_a_covered_list(cx: &mut TestAppContext) {
+    use crate::ui::list_combined_usage::MemberSources;
+    use crate::ui::list_usage::UsageSource;
+    use flint_core::metrics::{Cpu, Memory, Usage};
+
+    let mut nodes = snapshot("west", "Status", &[("same", "ok")], SyncState::Synced);
+    Arc::make_mut(&mut nodes).kind = KindId::new("", "nodes");
+    let sources: MemberSources = [(
+        "west".into(),
+        (
+            UsageSource::Nodes(
+                Arc::new(
+                    [(
+                        "same".into(),
+                        Usage {
+                            cpu: Cpu::from_nanos(9),
+                            memory: Memory::from_bytes(9),
+                        },
+                    )]
+                    .into(),
+                ),
+                None,
+            ),
+            Default::default(),
+        ),
+    )]
+    .into();
+    let with = CombinedSource::with_usage(vec![member(nodes, "West", None)], &sources).unwrap();
+    let (_window, list) = open(cx, with);
+    list.read_with(cx, |list, _| assert!(list.shown.usage.visible()));
+    cover(cx, &list);
+    let before = computes(cx, &list);
+    list.update(cx, |list, cx| list.forget_usage("west", cx));
+    list.read_with(cx, |list, _| {
+        assert!(!list.shown.usage.visible(), "drawn readings stayed");
+        assert!(
+            !list.latest_usage().visible(),
+            "next source's readings stayed"
+        );
+    });
+    assert_eq!(computes(cx, &list), before);
+    show(cx, &list);
+    assert_eq!(computes(cx, &list), before + 1);
+    list.read_with(cx, |list, _| assert!(!list.shown.usage.visible()));
+}
