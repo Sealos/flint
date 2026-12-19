@@ -1,0 +1,59 @@
+# Connect clusters only kept watching for a fleet action, without selecting them
+
+**Status:** accepted, 2026-12-19 (#1176, #1152).
+
+Home offers Restart and Scale for a workload with a problem on several clusters (UP-103). Most of those clusters are
+only kept watching. Their background connection only reads, so a write to them was refused until each had been
+selected once. Now a fleet action from Home connects them itself: the core brings up each cluster's own slot without
+selecting it, and lets go of it at the end of the action.
+
+## Why not let the watching connection write
+
+Keeping a cluster watched is consent to read it. Its feed has no write client, and its saved sign-in covers that feed
+only. A write stays on the cluster's own slot, behind the write gate, with a credential taken for it.
+
+## How
+
+`CoreHandle::connect_fleet` takes the clusters with the connection Home drew each on, and returns a `FleetConnection`.
+
+- **What is connected.** Only a cluster kept watching whose feed is up, on exactly the definition, server and
+  connection Home drew. A changed, removed, paused, provisional or unconfirmed one is refused, also while it is
+  connecting and for as long as it is held.
+- **How many.** At most five, the limit of a run. A longer list is refused whole, before anything is connected. One
+  fleet action at a time holds clusters, across all windows.
+- **What else changes.** Nothing. The active cluster, what the window shows and port-forwards stay. The slot starts no
+  list, and the kept watch runs on beside it.
+- **Credentials.** A token or a certificate needs no consent. An exec plugin runs once for the connection, after a
+  click on a button that names the cluster and the command. The saved background sign-in is not taken for it, and
+  nothing is saved. One click covers several clusters only through the sign-in queue of
+  [ADR-0022](./0022-several-cloud-logins-at-once.md), where their runs are identical in every part. The legacy auth
+  providers are refused: select that cluster instead.
+- **Writes.** Nothing changes: the gate is asked before every write, reviews are bound to the target and the whole
+  definition, no client is kept and no write is retried. Until the slot is connected the gate refuses.
+
+## How long a slot lives
+
+The `FleetConnection` is the only thing that holds the slots. The connect step, the plan and the run hand it on, and
+the last one to hold it drops it. So the slots are let go of:
+
+- when a dialog is cancelled or closed, or a review is refused;
+- when the run ends, also after a failure. A report left open holds nothing, and Continue connects again, with a new
+  click for a plugin;
+- when the window or Flint closes.
+
+A run already writing keeps them until it has ended. Letting go also withdraws a sign-in that waits and ends one under
+way. There is no idle time: a slot is never warm for longer than the action, and none of them counts as recently used.
+
+One cluster's slot ends earlier when the cluster is disconnected, paused or changed, or its connection fails. A
+credential that runs out is not renewed in the background: the cluster asks for a sign-in again, and writes to it are
+refused until then. None of this ends the kept watch or its sign-in.
+
+A cluster selected, or opened in a running set, meanwhile keeps its slot as any such cluster does. A port-forward
+started on one meanwhile keeps a connection that has a static credential, as one that outlives a switch does.
+
+## Not chosen
+
+- **Say "select it first" for each cluster.** It moves the window away from the problem, once per cluster, and starts
+  the lists of each.
+- **Keep the slots warm afterwards.** Then a click on a fleet button would leave write-capable connections behind,
+  and a plugin's credential would need a consent nobody gave.
