@@ -2481,36 +2481,35 @@ impl Workspace {
                 );
             }
         }
-        for (i, entry) in model.shadowed.iter().enumerate() {
-            let server = entry
-                .origin
-                .as_ref()
-                .map(|s| format!(" ({s})"))
-                .unwrap_or_default();
-            let text = display::single_line(&format!(
-                "Duplicate {} “{}” — using {}{server}",
-                entry.kind,
-                entry.name,
-                display::file_name(&entry.winner)
-            ));
-            let detail = format!(
-                "{text}\nUsing {}\nIgnoring {}\nRename the duplicate to use both definitions.",
-                display::single_line(&entry.winner.display().to_string()),
-                display::single_line(&entry.ignored.display().to_string())
-            );
-            list = list.child(
-                div()
-                    .id(("kubeconfig-duplicate", i))
-                    .aria_label(text.clone())
-                    .aria_description(detail.clone())
-                    .px_2()
-                    .pt_2()
-                    .text_xs()
-                    .text_color(theme.warning)
-                    .child(text)
-                    .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
-                    .test_support(),
-            );
+        let count = model.shadowed.len();
+        if count > 0 {
+            let model = self.model.clone();
+            let warning = theme.warning;
+            let warnings = uniform_list("kubeconfig-duplicates", count, move |range, _, cx| {
+                let entries = &model.read(cx).shadowed;
+                range
+                    .filter_map(|i| {
+                        entries
+                            .get(i)
+                            .map(|entry| duplicate_warning(i, entry, warning))
+                    })
+                    .collect()
+            })
+            .h(super::text_size::at_base(
+                DUPLICATE_HEIGHT * count.min(5) as f32,
+            ))
+            .w_full()
+            .flex_none();
+            list = list
+                .child(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .text_xs()
+                        .text_color(warning)
+                        .child(format!("Duplicate kubeconfig names ({count})")),
+                )
+                .child(warnings);
         }
         for (i, (path, error)) in model.kubeconfig_errors.iter().enumerate() {
             // Only a sanitized summary, here and in the tooltip: the full parse error can quote
@@ -4693,6 +4692,44 @@ fn empty_state(
             el.child(div().text_xs().pl_2().child("(no paths: HOME is not set)"))
         })
         .child(open_paths_settings_button())
+        .into_any_element()
+}
+
+const DUPLICATE_HEIGHT: f32 = 24.;
+
+fn duplicate_warning(
+    i: usize,
+    entry: &flint_core::kubeconfig::ShadowedEntry,
+    warning: Hsla,
+) -> AnyElement {
+    let server = entry
+        .origin
+        .as_ref()
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+    let text = display::single_line(&format!(
+        "{} “{}” — using {}{server}",
+        entry.kind,
+        entry.name,
+        display::file_name(&entry.winner)
+    ));
+    let detail = format!(
+        "{text}\nUsing {}\nIgnoring {}\nRename the duplicate and update references to it in the ignored file.",
+        display::single_line(&entry.winner.display().to_string()),
+        display::single_line(&entry.ignored.display().to_string())
+    );
+    div()
+        .id(("kubeconfig-duplicate", i))
+        .aria_label(text.clone())
+        .aria_description(detail.clone())
+        .h(super::text_size::at_base(DUPLICATE_HEIGHT))
+        .px_2()
+        .text_xs()
+        .text_color(warning)
+        .truncate()
+        .child(text)
+        .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+        .test_support()
         .into_any_element()
 }
 

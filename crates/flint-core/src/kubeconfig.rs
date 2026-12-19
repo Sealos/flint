@@ -287,6 +287,9 @@ pub fn load(paths: &[PathBuf]) -> LoadedKubeconfig {
         ));
         let mut record = |kind, name: &str, sources: &mut HashMap<String, PathBuf>| {
             if let Some(winner) = sources.get(name) {
+                if winner == path {
+                    return false;
+                }
                 shadowed.push(ShadowedEntry {
                     kind,
                     name: name.to_owned(),
@@ -1609,6 +1612,14 @@ mod tests {
             assert_eq!(item.ignored, second);
             assert_eq!(item.origin.as_deref(), Some("https://first.example"));
         }
+
+        let user = loaded
+            .shadowed
+            .iter()
+            .find(|e| e.kind == "user" && e.name == "u1")
+            .unwrap();
+        assert_eq!(user.origin, None);
+        assert!(load(&[first.clone(), first]).shadowed.is_empty());
 
         let dev = loaded.context("dev").unwrap();
         assert_eq!(dev.server_host(), Some("dev.example:6443"));

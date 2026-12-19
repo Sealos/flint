@@ -94,7 +94,14 @@ fn an_off_selection_is_released_even_with_a_saved_watch() {
         ..unsaved.clone()
     };
     assert!(released_on_close(Some(&session)));
-    assert!(!released_on_close(Some(&view(KeepWatching::Watching))));
+    for status in [
+        KeepWatching::Watching,
+        KeepWatching::Paused,
+        KeepWatching::NeedsConfirming,
+        KeepWatching::SignInNeeded,
+    ] {
+        assert!(!released_on_close(Some(&view(status))));
+    }
 }
 
 #[test]

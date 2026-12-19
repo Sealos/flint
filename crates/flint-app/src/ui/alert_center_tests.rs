@@ -3258,9 +3258,33 @@ fn bulk_acknowledgement_skips_new_and_changed_alerts() {
     );
 }
 
-#[test]
-fn header_distinguishes_overrides_from_global_default() {
-    assert_eq!(super::alerts_label(false, 1), "Alerts: default off · 1 on");
-    assert_eq!(super::alerts_label(true, 2), "Alerts: default on · 2 off");
-    assert_eq!(super::alerts_label(true, 0), "Alerts: on");
+#[gpui_kit::test]
+async fn header_distinguishes_overrides_from_global_default(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    cx.update(|cx| super::install_with(&t.model, Arc::new(CountingSender::default()), cx));
+    for (global, choice, readable, want) in [
+        (false, Some(true), true, "Alerts: default off · 1 on"),
+        (false, Some(true), false, "Alerts: off"),
+        (true, Some(false), true, "Alerts: default on · 1 off"),
+        (true, None, true, "Alerts: on"),
+        (false, None, true, "Alerts: off"),
+    ] {
+        t.model.update(cx, |model, cx| {
+            let settings = Arc::make_mut(&mut model.settings);
+            settings.desktop_notifications = Some(global);
+            settings.cluster_alerts = choice
+                .into_iter()
+                .map(|enabled| flint_core::settings::ClusterAlerts {
+                    context: "kind-alpha".into(),
+                    server: t.server.clone(),
+                    enabled,
+                })
+                .collect();
+            model.settings_error = (!readable).then(|| "Unreadable".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(t.label(cx, "alerts-menu").as_deref(), Some(want));
+    }
 }

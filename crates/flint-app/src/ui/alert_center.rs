@@ -1816,7 +1816,9 @@ impl AlertCenter {
             .map(|c| c.info.name.clone())
             .collect();
         let enabled = global || (readable && muted.len() < model.clusters.len());
-        let exceptions = if global {
+        let exceptions = if !readable {
+            0
+        } else if global {
             muted.len()
         } else {
             model.clusters.len() - muted.len()
