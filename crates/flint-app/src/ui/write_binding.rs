@@ -115,6 +115,16 @@ impl ConnectionGuard {
         }
     }
 
+    /// A guard that holds while `holds` says so, for a dialog whose content decides which
+    /// connections it is about now (a fleet target list's chosen members). It marks none.
+    pub(in crate::ui) fn held_while(holds: impl Fn(&App) -> bool + 'static) -> Self {
+        Self {
+            holds: Rc::new(holds),
+            opened: None,
+            marks: Rc::new(|_| Vec::new()),
+        }
+    }
+
     pub(in crate::ui) fn holds(&self, cx: &App) -> bool {
         (self.holds)(cx)
     }

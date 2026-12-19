@@ -61,10 +61,10 @@ writable from the start.
   reads through connections that already exist. A cluster set's dashboard and merged lists also compare members at a
   glance.
 - **Act across a set.** **Rollout Restart Across Set…**, **Scale Across Set…**, **Apply YAML Across Set…** and
-  **Delete Across Set…** dry-run every member, show one confirmation listing each member's change, then write one
-  member at a time and stop at the first failure. Restart, scale and Apply YAML wait for each member's rollout before
-  the next; Delete does not wait. Protected members are left out; nothing
-  here unlocks a cluster.
+  **Delete Across Set…** dry-run every member, let you leave members out, show one confirmation listing each member's
+  change, then write one member at a time and stop at the first failure. Restart, scale and Apply YAML wait for each
+  member's rollout before the next; Delete does not wait. Protected members are left out; nothing here unlocks a
+  cluster.
 
 ## What else it does
 

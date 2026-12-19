@@ -3,10 +3,11 @@
 //! Each read reports its own state. A read that fails replaces what it held, so a list that can no
 //! longer be read is never shown as if it were current.
 //!
-//! Each poll runs only while someone reads it ([`super::demand`]). Reads stay one interval apart:
+//! Each poll runs only while someone reads it ([`super::demand`]). Losing the last reader
+//! cancels an unfinished read without publishing it. Completed reads stay one interval apart:
 //! a first reader gets a read at once unless the last one is under an interval old. If nobody
-//! reads it when an interval ends, the poll stops and forgets what it read, so a later reader
-//! waits for a fresh read rather than seeing old values as current.
+//! reads it when an interval ends or a read is cancelled, the poll forgets what it read.
+//! A later reader waits for a fresh read rather than seeing old values as current.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -161,12 +162,33 @@ impl SideFeed {
             .await;
     }
 
+    /// Race the whole read (including any queue) against the last reader leaving.
+    /// A closed channel keeps its final demand, as in [`wanted`].
+    async fn while_wanted<T>(&self, need: SideNeed, read: impl Future<Output = T>) -> Option<T> {
+        let mut demand = self.demand.clone();
+        let start = *demand.borrow();
+        if !start.wants(need) {
+            return None;
+        }
+        let paused = |now: &SideDemand| now.pauses(need) != start.pauses(need) || !now.wants(need);
+        tokio::select! {
+            biased;
+            Ok(_) = demand.wait_for(paused) => None,
+            result = read => (!paused(&self.demand.borrow())).then_some(result),
+        }
+    }
+
     pub(super) async fn run_pod_usage(mut self) {
         let slot: fn(&mut SideReads) -> &mut UsageRead<PodKey, PodSample> =
             |reads| &mut reads.pod_usage;
         loop {
             wanted(&mut self.demand, SideNeed::PodUsage).await;
-            let next = match read_pods(&self.client, &self.requests).await {
+            let read = read_pods(&self.client, &self.requests);
+            let Some(result) = self.while_wanted(SideNeed::PodUsage, read).await else {
+                self.forget_if_unwanted(SideNeed::PodUsage, slot);
+                continue;
+            };
+            let next = match result {
                 Bounded::Listed(result) => SideReads::pod_usage_of(&result),
                 Bounded::TooLarge => UsageRead::TooLarge,
             };
@@ -186,6 +208,14 @@ impl SideFeed {
         slot: fn(&mut SideReads) -> &mut T,
     ) {
         tokio::time::sleep(every).await;
+        self.forget_if_unwanted(need, slot);
+    }
+
+    fn forget_if_unwanted<T: Default + PartialEq>(
+        &self,
+        need: SideNeed,
+        slot: fn(&mut SideReads) -> &mut T,
+    ) {
         if !self.demand.borrow().wants(need) {
             publish(&self.reads, slot, T::default());
         }
@@ -203,7 +233,11 @@ impl SideFeed {
         let need = SideNeed::EventsAndClaims;
         loop {
             wanted(&mut self.demand, need).await;
-            let next = self.read(&api, params.clone(), trim).await;
+            let read = self.read(&api, params.clone(), trim);
+            let Some(next) = self.while_wanted(need, read).await else {
+                self.forget_if_unwanted(need, slot);
+                continue;
+            };
             publish(&self.reads, slot, next);
             self.rest(need, self.timing.lists_every, slot).await;
         }
@@ -352,6 +386,180 @@ mod tests {
             demand: demands.follow("a"),
         };
         (feed, seen, sent)
+    }
+
+    #[tokio::test]
+    async fn a_pause_between_polls_of_the_future_still_cancels_the_old_read() {
+        let demands = super::super::SideDemands::default();
+        let (feed, _, _) = counted_feed(&demands, Duration::from_secs(60));
+        let reader = demands.want("a", SideNeed::PodUsage);
+        let mut read =
+            std::pin::pin!(feed.while_wanted(SideNeed::PodUsage, std::future::pending::<()>()));
+        assert!(futures::poll!(&mut read).is_pending());
+        drop(demands.want("a", SideNeed::EventsAndClaims));
+        assert!(futures::poll!(&mut read).is_pending(), "unrelated pause");
+        drop(reader);
+        let _again = demands.want("a", SideNeed::PodUsage);
+        assert_eq!(futures::poll!(&mut read), std::task::Poll::Ready(None));
+    }
+
+    #[tokio::test]
+    async fn a_queued_read_gives_up_its_turn_when_the_last_reader_leaves() {
+        let demands = super::super::SideDemands::default();
+        let (feed, mut seen, sent) = counted_feed(&demands, Duration::from_secs(60));
+        let reader = demands.want("a", SideNeed::EventsAndClaims);
+        let limiter = feed.limiter.clone();
+        let held = limiter.acquire().await.unwrap();
+        let mut poll = std::pin::pin!(feed.run_warning_events());
+        assert!(futures::poll!(&mut poll).is_pending());
+        drop(reader);
+        drop(held);
+        assert!(futures::poll!(&mut poll).is_pending());
+        assert_eq!(limiter.available_permits(), 1);
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        assert!(!seen.has_changed().unwrap());
+
+        let _again = demands.want("a", SideNeed::EventsAndClaims);
+        tokio::select! {
+            _ = &mut poll => panic!("poll stopped"),
+            result = tokio::time::timeout(Duration::from_secs(5), seen.changed()) => result.unwrap().unwrap(),
+        }
+        assert!(seen.borrow().warning_events.current().is_some());
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // A stub transport, as in counted_feed.
+    async fn leaving_mid_list_releases_the_slot_and_the_next_reader_starts_at_page_one() {
+        let demands = super::super::SideDemands::default();
+        let (mut feed, mut seen, _) = counted_feed(&demands, Duration::from_secs(60));
+        let (pages, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let mut first = true;
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let continuation = request
+                .uri()
+                .query()
+                .unwrap_or_default()
+                .contains("continue=more");
+            pages.send(continuation).unwrap();
+            let more = std::mem::take(&mut first);
+            async move {
+                if continuation {
+                    std::future::pending::<()>().await;
+                }
+                let page = if more {
+                    r#"{"apiVersion":"v1","kind":"EventList","metadata":{"continue":"more"},"items":[]}"#
+                } else {
+                    r#"{"apiVersion":"v1","kind":"EventList","metadata":{},"items":[]}"#
+                };
+                Ok::<_, std::convert::Infallible>(http::Response::new(kube::client::Body::from(
+                    page.as_bytes().to_vec(),
+                )))
+            }
+        });
+        feed.client = Client::new(service, "default");
+        let limiter = feed.limiter.clone();
+        let reader = demands.want("a", SideNeed::EventsAndClaims);
+        let poll = tokio::spawn(feed.run_warning_events());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(requests.recv().await, Some(false));
+            assert_eq!(requests.recv().await, Some(true));
+            drop(reader);
+            let slot = limiter.acquire().await.unwrap();
+            assert!(!seen.has_changed().unwrap(), "no partial result or failure");
+            let _again = demands.want("a", SideNeed::EventsAndClaims);
+            drop(slot);
+            assert_eq!(requests.recv().await, Some(false));
+            seen.changed().await.unwrap();
+            assert!(seen.borrow().warning_events.current().is_some());
+        })
+        .await
+        .unwrap();
+        poll.abort();
+    }
+
+    #[allow(clippy::disallowed_methods)] // A stub transport, as in counted_feed.
+    async fn check_cancelled_refresh<F>(
+        need: SideNeed,
+        run: impl FnOnce(SideFeed) -> F,
+        page: &'static str,
+        is_current: impl Fn(&SideReads) -> bool,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let demands = super::super::SideDemands::default();
+        let every = Duration::from_millis(5);
+        let (mut feed, mut seen, _) = counted_feed(&demands, every);
+        feed.timing.metrics_every = every;
+        let (started, mut refreshing) = tokio::sync::mpsc::unbounded_channel();
+        let mut first = Some(page);
+        let service = tower::service_fn(move |_: http::Request<kube::client::Body>| {
+            let page = first.take();
+            let started = started.clone();
+            async move {
+                let Some(page) = page else {
+                    started.send(()).unwrap();
+                    return std::future::pending().await;
+                };
+                Ok::<_, std::convert::Infallible>(http::Response::new(kube::client::Body::from(
+                    page.as_bytes().to_vec(),
+                )))
+            }
+        });
+        feed.client = Client::new(service, "default");
+        let reader = demands.want("a", need);
+        let poll = tokio::spawn(run(feed));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            seen.changed().await.unwrap();
+            refreshing.recv().await.unwrap();
+            assert!(is_current(&seen.borrow()));
+            drop(reader);
+            seen.changed().await.unwrap();
+            assert_eq!(*seen.borrow(), SideReads::default());
+        })
+        .await
+        .unwrap();
+        poll.abort();
+    }
+
+    #[tokio::test]
+    async fn leaving_during_a_pod_usage_refresh_forgets_the_previous_sample() {
+        check_cancelled_refresh(
+            SideNeed::PodUsage,
+            SideFeed::run_pod_usage,
+            r#"{"items":[{"metadata":{"namespace":"n","name":"p"},
+                "containers":[{"name":"c","usage":{"cpu":"1m","memory":"1Mi"}}]}]}"#,
+            |reads| reads.pod_usage.get(&("n".into(), "p".into())).is_some(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn leaving_during_an_events_refresh_forgets_the_previous_list() {
+        check_cancelled_refresh(
+            SideNeed::EventsAndClaims,
+            SideFeed::run_warning_events,
+            r#"{"apiVersion":"v1","kind":"EventList","metadata":{},"items":[{"metadata":{"name":"e"}}]}"#,
+            |reads| reads.warning_events.current().is_some_and(|events| events.len() == 1),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn leaving_during_a_claims_refresh_forgets_the_previous_list() {
+        check_cancelled_refresh(
+            SideNeed::EventsAndClaims,
+            SideFeed::run_pending_claims,
+            r#"{"apiVersion":"v1","kind":"PersistentVolumeClaimList","metadata":{},
+                "items":[{"metadata":{"name":"data"}}]}"#,
+            |reads| {
+                reads
+                    .pending_claims
+                    .current()
+                    .is_some_and(|claims| claims.len() == 1)
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
