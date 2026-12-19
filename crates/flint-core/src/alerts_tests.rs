@@ -1868,7 +1868,9 @@ fn pass_all(
             .unwrap();
         delivered.add(&events);
     }
-    delivered.add(&Vec::from_iter(engine.take_fleet_summary(now)));
+    delivered.add(&Vec::from_iter(combine_summaries(
+        engine.take_fleet_summaries(now),
+    )));
     delivered
 }
 
@@ -1976,7 +1978,7 @@ fn forgetting_a_cluster_drops_what_the_budget_held_for_it() {
     for name in &names {
         engine.forget(name);
     }
-    assert_eq!(engine.take_fleet_summary(at(1)), None);
+    assert_eq!(engine.take_fleet_summaries(at(1)), []);
 }
 
 #[test]
@@ -2375,4 +2377,183 @@ fn a_problem_list_row_names_the_alert_its_problems_raised() {
         let key = AlertKey::of(row.kind, &row.subject, row.owner.as_ref());
         assert!(open.contains(&key), "{key:?} not in {open:?}");
     }
+}
+
+/// One of every kind of subject, with and without an owner.
+fn every_subject() -> Vec<Problem> {
+    use crate::external_secrets::Subject;
+    let (namespace, name) = ("ns".to_owned(), "x".to_owned());
+    let uid = Some("uid".to_owned());
+    let mut problems = Vec::new();
+    for owner in [None, Some("web")] {
+        for subject in [
+            ProblemSubject::Container {
+                namespace: namespace.clone(),
+                pod: name.clone(),
+                pod_uid: uid.clone(),
+                container: "c".into(),
+            },
+            ProblemSubject::Pod {
+                namespace: namespace.clone(),
+                name: name.clone(),
+                uid: uid.clone(),
+            },
+            ProblemSubject::Node {
+                name: name.clone(),
+                uid: uid.clone(),
+            },
+            ProblemSubject::Job {
+                namespace: namespace.clone(),
+                name: name.clone(),
+                uid: uid.clone(),
+            },
+            ProblemSubject::Workload {
+                kind: WorkloadKind::DaemonSet,
+                namespace: namespace.clone(),
+                name: name.clone(),
+                uid: uid.clone(),
+            },
+            ProblemSubject::Scaler {
+                scaler: Scaler::NodeClaim,
+                namespace: String::new(),
+                name: name.clone(),
+                uid: uid.clone(),
+            },
+            ProblemSubject::Scaler {
+                scaler: Scaler::Keda,
+                namespace: namespace.clone(),
+                name: name.clone(),
+                uid: uid.clone(),
+            },
+            ProblemSubject::GitOps {
+                kind: crate::problems::GitOpsKind::ArgoApplication,
+                namespace: namespace.clone(),
+                name: name.clone(),
+                uid: uid.clone(),
+            },
+            ProblemSubject::ExternalSecrets(Subject {
+                kind: EsKind::ClusterSecretStore,
+                namespace: None,
+                name: name.clone(),
+                uid: uid.clone(),
+            }),
+            ProblemSubject::HelmRelease {
+                namespace: namespace.clone(),
+                name: name.clone(),
+            },
+        ] {
+            problems.push(observation(ProblemKind::CrashLoop, subject, owner));
+        }
+    }
+    problems
+}
+
+// A pass groups by the borrowed key and tracks by the owned one, so the two must always agree.
+#[test]
+fn a_borrowed_key_is_its_owned_key_and_sorts_as_it_does() {
+    let problems = every_subject();
+    let keys: Vec<(KeyRef<'_>, AlertKey)> = problems
+        .iter()
+        .map(|problem| (KeyRef::of_problem(problem), key_of(problem)))
+        .collect();
+    for (borrowed, owned) in &keys {
+        assert_eq!(*borrowed, owned.borrowed());
+        for (other, other_owned) in &keys {
+            assert_eq!(borrowed.cmp(other), owned.cmp(other_owned), "{owned:?}");
+        }
+    }
+}
+
+/// What `engine` does with `problems` at `minute`.
+fn look(engine: &mut AlertEngine, minute: i64, problems: &[Problem]) -> Vec<AlertEvent> {
+    observe_unverified(engine, minute, problems, &[])
+}
+
+#[test]
+fn a_retracted_raise_is_raised_once_more_where_it_is_still_seen() {
+    let mut engine = AlertEngine::new(config());
+    assert!(look(&mut engine, 0, &[]).is_empty());
+    let bad = [node("n1")];
+    let raised = look(&mut engine, 1, &bad);
+    assert_eq!(raised.len(), 1);
+    engine.retract(&raised[0]);
+    assert!(engine.open(CLUSTER).is_empty());
+    assert_eq!(look(&mut engine, 2, &bad), raised);
+    assert!(look(&mut engine, 3, &bad).is_empty(), "and only once");
+
+    // One gone meanwhile is never reported.
+    let other = look(&mut engine, 4, &[node("n1"), node("n2")]);
+    assert_eq!(other.len(), 1);
+    engine.retract(&other[0]);
+    assert!(look(&mut engine, 5, &bad).is_empty());
+    assert!(look(&mut engine, 30, &bad).is_empty());
+}
+
+#[test]
+fn retracted_raises_do_not_use_up_the_burst_limit() {
+    let mut engine = AlertEngine::new(config());
+    look(&mut engine, 0, &[]);
+    let bad: Vec<Problem> = ["a", "b", "c"].map(node).into();
+    for minute in [1, 2, 3] {
+        let events = look(&mut engine, minute, &bad);
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|e| matches!(e, AlertEvent::Raised(_))));
+        for event in events.iter().rev() {
+            engine.retract(event);
+        }
+    }
+}
+
+#[test]
+fn a_retracted_resolution_is_unknown_and_needs_a_full_cooldown_clear() {
+    let mut engine = AlertEngine::new(config());
+    look(&mut engine, 0, &[]);
+    assert_eq!(look(&mut engine, 1, &[node("n1")]).len(), 1);
+    assert!(look(&mut engine, 2, &[]).is_empty());
+    let resolved = look(&mut engine, 12, &[]);
+    assert!(matches!(resolved[..], [AlertEvent::Resolved(_)]));
+    engine.retract(&resolved[0]);
+    assert_eq!(engine.open(CLUSTER)[0].state, OpenAlertState::Unknown);
+    assert!(look(&mut engine, 13, &[]).is_empty());
+    assert!(look(&mut engine, 22, &[]).is_empty());
+    assert_eq!(look(&mut engine, 23, &[]), resolved);
+    assert!(look(&mut engine, 40, &[]).is_empty());
+}
+
+#[test]
+fn a_retracted_outage_and_recovery_are_reported_again_while_they_last() {
+    let mut engine = AlertEngine::new(config());
+    look(&mut engine, 0, &[]);
+    let down = |engine: &mut AlertEngine, minute| {
+        engine
+            .observe(&cluster(), at(minute), ClusterSnapshot::Unavailable)
+            .unwrap()
+    };
+    assert!(down(&mut engine, 1).is_empty());
+    let lost = down(&mut engine, 3);
+    assert!(matches!(lost[..], [AlertEvent::ClusterUnavailable { .. }]));
+    engine.retract(&lost[0]);
+    assert_eq!(down(&mut engine, 4), lost);
+    assert!(down(&mut engine, 5).is_empty());
+
+    let back = look(&mut engine, 6, &[]);
+    assert!(matches!(back[..], [AlertEvent::ClusterAvailable { .. }]));
+    engine.retract(&back[0]);
+    assert_eq!(look(&mut engine, 7, &[]), back);
+    assert!(look(&mut engine, 8, &[]).is_empty());
+}
+
+#[test]
+fn a_retracted_summary_keeps_its_counts() {
+    let mut engine = AlertEngine::new(config());
+    look(&mut engine, 0, &[]);
+    let bad: Vec<Problem> = (0..5).map(|n| node(&format!("n{n}"))).collect();
+    let summary = look(&mut engine, 1, &bad).pop().unwrap();
+    assert!(matches!(&summary, AlertEvent::Summary(s) if s.new == 2));
+    engine.retract(&summary);
+    let mut later = look(&mut engine, 2, &bad);
+    later.extend(look(&mut engine, 10, &bad));
+    let held = engine.take_fleet_summaries(at(10));
+    later.extend(combine_summaries(held));
+    assert_eq!(later, [summary]);
 }

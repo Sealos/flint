@@ -13,6 +13,7 @@ use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::kubeconfig::ContextInfo;
 use flint_core::problems::{Classifier, Problem, ProblemKind, ProblemSeverity};
 use flint_core::settings::SETTINGS_FILE;
+use flint_core::suppressions::Suppression;
 use flint_core::telemetry::{
     Availability, KindCheck, MetricsCheck, TelemetrySnapshot, WatchedKind,
 };
@@ -28,16 +29,16 @@ use flint_core::incident_history::IncidentStore;
 
 use super::inbox::Source;
 use super::{
-    ALL_KINDS, AlertCenter, AlertOrigin, AlertTracker, Delivery, Discovered, MAX_INCIDENTS,
-    MutedClusters, Reading, TrackerInput, check_origin, kept_reading, kept_watching, menu_row,
+    ALL_KINDS, AlertCenter, AlertJudge, AlertOrigin, Delivery, Discovered, Judged, MAX_INCIDENTS,
+    MutedClusters, Reading, Standing, View, check_origin, kept_reading, kept_watching, menu_row,
     out_of_scope_kinds, reading, send_batch, source_of, verified_discovery,
 };
 use crate::notifications::{DeliveryError, FreedesktopSender, Notification, NotificationSender};
 
-const PROD: &str = "prod";
+pub(super) const PROD: &str = "prod";
 const SERVER: &str = "https://prod.example:6443";
 
-fn at(seconds: i64) -> Timestamp {
+pub(super) fn at(seconds: i64) -> Timestamp {
     static START: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     Timestamp::from_second(*START.get_or_init(|| Timestamp::now().as_second()) + seconds).unwrap()
 }
@@ -65,7 +66,7 @@ fn summary(name: &str, state: ConnectionState) -> ClusterSummary {
     }
 }
 
-fn connected(name: &str) -> ClusterSummary {
+pub(super) fn connected(name: &str) -> ClusterSummary {
     let version = flint_core::ServerVersion {
         git_version: "v1".into(),
         platform: "linux/arm64".into(),
@@ -73,7 +74,7 @@ fn connected(name: &str) -> ClusterSummary {
     summary(name, ConnectionState::Connected(version))
 }
 
-fn bad_node(cluster: &str, name: &str) -> Problem {
+pub(super) fn bad_node(cluster: &str, name: &str) -> Problem {
     let node = Node {
         metadata: ObjectMeta {
             name: Some(name.into()),
@@ -93,7 +94,7 @@ fn bad_node(cluster: &str, name: &str) -> Problem {
     Classifier::new(cluster, at(0)).node(&node).unwrap()
 }
 
-fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) -> TelemetrySnapshot {
+pub(super) fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) -> TelemetrySnapshot {
     let counts = ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), now);
     let mut snapshot = TelemetrySnapshot {
         suppressed: Vec::new(),
@@ -121,15 +122,125 @@ fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) -> TelemetryS
     snapshot
 }
 
-fn complete() -> ClusterDiscovery {
+pub(super) fn complete() -> ClusterDiscovery {
     ClusterDiscovery::new(Vec::new())
 }
 
-fn tracker() -> AlertTracker {
+/// One cluster's input to a pass.
+#[derive(Clone, Debug)]
+pub(super) struct TrackerInput<'a> {
+    pub(super) cluster: Arc<str>,
+    pub(super) origin: AlertOrigin,
+    pub(super) label: String,
+    pub(super) reading: Reading<'a>,
+    pub(super) watching: bool,
+    pub(super) deliver: bool,
+    pub(super) turned_off: u64,
+    pub(super) rules: Vec<Suppression>,
+}
+
+impl TrackerInput<'_> {
+    pub(super) fn standing(&self) -> Standing {
+        Standing {
+            cluster: Arc::clone(&self.cluster),
+            origin: self.origin.clone(),
+            label: self.label.clone(),
+            followed: self.watching || !matches!(self.reading, Reading::NotWatched),
+            watching: self.watching,
+            deliver: self.deliver,
+            turned_off: self.turned_off,
+            rules: self.rules.clone(),
+            thresholds: Default::default(),
+        }
+    }
+}
+
+impl super::AlertTracker {
+    pub(super) fn record(
+        &mut self,
+        event: AlertEvent,
+        input: &TrackerInput<'_>,
+        now: Timestamp,
+    ) -> Notification {
+        self.enter(event, &input.origin, &input.label, input.deliver, now)
+    }
+}
+
+/// The inbox and the judge, run one after the other with nothing happening in between.
+pub(super) struct AlertTracker {
+    pub(super) inbox: super::AlertTracker,
+    pub(super) judge: AlertJudge,
+    pub(super) grace: SignedDuration,
+}
+
+impl AlertTracker {
+    fn new(run: String) -> Self {
+        Self::with_config(run, AlertConfig::default())
+    }
+
+    pub(super) fn with_config(run: String, config: AlertConfig) -> Self {
+        Self {
+            inbox: super::AlertTracker::new(run),
+            judge: AlertJudge::new(config),
+            grace: config.coverage_loss_after,
+        }
+    }
+
+    /// Applies one pass and returns what to send.
+    pub(super) fn observe(
+        &mut self,
+        inputs: &[TrackerInput<'_>],
+        now: Timestamp,
+    ) -> Vec<Notification> {
+        let judged = self.start(inputs, now);
+        self.finish(judged, inputs)
+    }
+
+    /// Starts a pass, with its answer still on its way to the inbox.
+    pub(super) fn start(&mut self, inputs: &[TrackerInput<'_>], now: Timestamp) -> Judged {
+        let view = self.view(inputs);
+        let unacknowledged = self.inbox.begin(&view, true, now);
+        let readings = inputs.iter().map(|input| input.reading);
+        Judged::of(&mut self.judge, view, readings, &unacknowledged, now)
+    }
+
+    /// Takes the answer of a pass, with the clusters as `inputs` says by then.
+    pub(super) fn finish(
+        &mut self,
+        judged: Judged,
+        inputs: &[TrackerInput<'_>],
+    ) -> Vec<Notification> {
+        let view = self.view(inputs);
+        self.inbox.apply(judged, &view, &mut self.judge)
+    }
+
+    pub(super) fn view(&self, inputs: &[TrackerInput<'_>]) -> View {
+        View {
+            grace: self.grace,
+            clusters: inputs.iter().map(TrackerInput::standing).collect(),
+        }
+    }
+}
+
+impl std::ops::Deref for AlertTracker {
+    type Target = super::AlertTracker;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inbox
+    }
+}
+
+impl std::ops::DerefMut for AlertTracker {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inbox
+    }
+}
+
+pub(super) fn tracker() -> AlertTracker {
     AlertTracker::new("test".to_owned())
 }
 
-fn input<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> {
+pub(super) fn input<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> {
     TrackerInput {
         cluster: Arc::from(cluster.info.name.as_str()),
         origin: AlertOrigin::of(cluster),
@@ -137,11 +248,13 @@ fn input<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a>
         reading,
         watching: false,
         deliver: true,
+        turned_off: 0,
+        rules: Vec::new(),
     }
 }
 
 /// [`input`] of a cluster kept watching.
-fn kept<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> {
+pub(super) fn kept<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> {
     TrackerInput {
         watching: true,
         deliver: true,
@@ -150,7 +263,7 @@ fn kept<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> 
 }
 
 /// One pass of `cluster` reading `problems` with complete discovery.
-fn feed(
+pub(super) fn feed(
     tracker: &mut AlertTracker,
     cluster: &ClusterSummary,
     problems: Vec<Problem>,
@@ -166,7 +279,11 @@ fn feed(
 }
 
 /// Takes a healthy baseline, then raises one alert on `name`.
-fn raised(tracker: &mut AlertTracker, cluster: &ClusterSummary, name: &str) -> Notification {
+pub(super) fn raised(
+    tracker: &mut AlertTracker,
+    cluster: &ClusterSummary,
+    name: &str,
+) -> Notification {
     let id = &cluster.info.name;
     assert!(feed(tracker, cluster, Vec::new(), at(0)).is_empty());
     let mut sent = feed(tracker, cluster, vec![bad_node(id, name)], at(600));
@@ -753,7 +870,7 @@ fn only_admitted_contexts_are_tracked() {
         paused.paused = true;
         tracker.observe(&[input(&paused, Reading::Lost)], at(0));
     }
-    assert!(tracker.origins.is_empty());
+    assert!(tracker.judge.origins.is_empty());
 }
 
 #[test]
@@ -1150,7 +1267,7 @@ fn keep_view(status: KeepWatching) -> KeepWatchView {
     }
 }
 
-fn short_outage() -> AlertConfig {
+pub(super) fn short_outage() -> AlertConfig {
     AlertConfig {
         coverage_loss_after: SignedDuration::from_secs(1),
         ..AlertConfig::default()
@@ -1458,7 +1575,7 @@ fn an_expected_outage_restarts_after_a_pause_in_watching() {
             .observe(&[input(&prod, Reading::NotWatched)], at(115))
             .is_empty()
     );
-    assert!(!tracker.origins.contains_key(PROD));
+    assert!(!tracker.judge.origins.contains_key(PROD));
     for second in [125, 200] {
         let sent = tracker.observe(&[kept(&prod, Reading::NotWatched)], at(second));
         assert!(sent.is_empty(), "{sent:?}");
@@ -1479,6 +1596,8 @@ fn a_kept_cluster_waiting_its_first_turn_starts_its_outage_when_tried() {
     let mut tracker = tracker();
     for at_second in [0, 120, 300] {
         let input = TrackerInput {
+            turned_off: 0,
+            rules: Vec::new(),
             watching: kept_watching(Some(&queued)),
             deliver: true,
             ..input(&second, Reading::NotWatched)
@@ -1489,6 +1608,8 @@ fn a_kept_cluster_waiting_its_first_turn_starts_its_outage_when_tried() {
     // Its turn comes and it still cannot be reached: the outage runs from then.
     for at_second in [310, 400] {
         let input = TrackerInput {
+            turned_off: 0,
+            rules: Vec::new(),
             watching: kept_watching(Some(&tried)),
             deliver: true,
             ..input(&second, Reading::NotWatched)
@@ -1549,9 +1670,7 @@ async fn a_kept_cluster_unreachable_from_launch_raises_cluster_unavailable(
     let center = cx.update(|cx| cx.new(|cx| AlertCenter::new(model, notifier, cx)));
     // Shorter than any grace the settings allow, so the test needs no minute of waiting.
     center.update(cx, |center, _| {
-        let grace = SignedDuration::from_secs(1);
-        center.tracker.engine.set_coverage_loss_after(grace);
-        center.tracker.quiet_engine.set_coverage_loss_after(grace);
+        center.grace = SignedDuration::from_secs(1);
     });
 
     pass_until(cx, &center, "b reports it can't be checked", |center| {
@@ -1670,6 +1789,8 @@ async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppConte
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            turned_off: 0,
+            rules: Vec::new(),
             cluster: Arc::from("kind-alpha"),
             origin: AlertOrigin::of(&summary),
             label: "kind-alpha".to_owned(),
@@ -1782,7 +1903,10 @@ fn trimming_preserves_the_resolution_between_raises() {
     }
 }
 
-fn feed_of<'a>(snapshot: &'a TelemetrySnapshot, discovery: &'a ClusterDiscovery) -> Reading<'a> {
+pub(super) fn feed_of<'a>(
+    snapshot: &'a TelemetrySnapshot,
+    discovery: &'a ClusterDiscovery,
+) -> Reading<'a> {
     Reading::Feed {
         snapshot,
         discovery: Some(discovery),
@@ -1790,7 +1914,7 @@ fn feed_of<'a>(snapshot: &'a TelemetrySnapshot, discovery: &'a ClusterDiscovery)
 }
 
 /// [`input`] of a cluster whose notifications are off.
-fn quiet<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> {
+pub(super) fn quiet<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> {
     TrackerInput {
         deliver: false,
         ..input(cluster, reading)
@@ -1977,6 +2101,8 @@ async fn a_stale_alert_click_does_not_override_a_later_navigation(cx: &mut TestA
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            turned_off: 0,
+            rules: Vec::new(),
             cluster: Arc::from("kind-alpha"),
             origin: AlertOrigin::of(&summary),
             label: "kind-alpha".to_owned(),
@@ -2087,6 +2213,8 @@ async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppCon
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            turned_off: 0,
+            rules: Vec::new(),
             cluster: Arc::from("kind-gamma"),
             origin: AlertOrigin::of(&summary),
             label: "kind-gamma".to_owned(),
@@ -2572,10 +2700,10 @@ fn a_cluster_that_left_is_no_longer_followed_as_quiet() {
         &[quiet(&prod, Reading::Lost), quiet(&other, Reading::Lost)],
         at(0),
     );
-    assert_eq!(tracker.quiet.len(), 2);
+    assert_eq!(tracker.judge.quiet.len(), 2);
     tracker.observe(&[quiet(&prod, Reading::Lost)], at(10));
-    assert_eq!(tracker.quiet.len(), 1);
-    assert!(tracker.quiet.contains(PROD));
+    assert_eq!(tracker.judge.quiet.len(), 1);
+    assert!(tracker.judge.quiet.contains(PROD));
 }
 
 #[test]
@@ -3172,7 +3300,7 @@ async fn a_recovery_links_to_its_clusters_incident_history(cx: &mut TestAppConte
 
 /// 10,000 ExternalSecret targets that cannot be verified and 12,500 problems: 10,000 crash loops
 /// over 2,000 Deployments, 2,000 StatefulSets in their hold-down and 500 pods of unknown owner.
-fn large_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
+pub(super) fn large_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
     use flint_core::external_secrets::{EsKind, Subject};
     use flint_core::problems::{ProblemId, ProblemOwner, ProblemSubject, WorkloadKind};
     let problem = |kind, subject, owner| Problem {
@@ -3236,26 +3364,4 @@ fn large_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
         })
         .collect();
     snapshot
-}
-
-#[test]
-#[ignore = "prints how long a pass takes"]
-fn measure_a_pass_over_12500_problems() {
-    const PASSES: u32 = 20;
-    let prod = connected(PROD);
-    let discovery = complete();
-    let mut tracker = tracker();
-    feed(&mut tracker, &prod, Vec::new(), at(0));
-    let large = large_snapshot(PROD, at(1));
-    let reading = feed_of(&large, &discovery);
-    tracker.observe(&[input(&prod, reading)], at(1));
-    tracker.observe(&[input(&prod, reading)], at(2));
-    let started = std::time::Instant::now();
-    for pass in 0..PASSES {
-        tracker.observe(&[input(&prod, reading)], at(3 + i64::from(pass)));
-    }
-    eprintln!(
-        "a pass, all on the UI thread: {:?}",
-        started.elapsed() / PASSES
-    );
 }

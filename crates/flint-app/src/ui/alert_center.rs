@@ -1,8 +1,9 @@
 //! Desktop notifications for problems across clusters (#210).
 //!
-//! [`AlertTracker`] feeds each cluster's telemetry and discovery to the alert engine and turns
-//! what it decides into notifications. [`AlertCenter`] runs it in the app, reports what the OS
-//! answered, and opens or investigates an alert.
+//! [`AlertJudge`] feeds each cluster's telemetry and discovery to the alert engine, off the UI
+//! thread ([`pass`]). [`AlertTracker`] holds the inbox and turns what was decided into
+//! notifications. [`AlertCenter`] runs both in the app, reports what the OS answered, and opens or
+//! investigates an alert.
 //!
 //! - **Reads nothing itself.** It uses what the feeds already hold, so a paused cluster, or one
 //!   with no feed, gets no request from here. A feed runs in either watch mode (#715).
@@ -34,10 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use flint_core::alerts::{
-    AlertConfig, AlertEngine, AlertEvent, AlertKey, AlertSubject, ClusterLimitReached,
-    ClusterSnapshot, CoverageLoss,
-};
+use flint_core::alerts::{AlertConfig, AlertEvent, AlertKey, AlertSubject, CoverageLoss};
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ActivationRefused, ClusterSummary, ConnectionState, ReadPin};
 use flint_core::incident_history::{
@@ -507,22 +505,6 @@ impl MutedClusters {
     }
 }
 
-/// One cluster's input to a pass.
-#[derive(Clone, Debug)]
-pub struct TrackerInput<'a> {
-    pub cluster: Arc<str>,
-    pub origin: AlertOrigin,
-    /// What the notification calls it ([`flint_core::display::ClusterNames::with_real`]).
-    pub label: String,
-    pub reading: Reading<'a>,
-    /// It is kept watching ([`kept_watching`]), so it should be readable whether or not it has
-    /// been read yet: while no feed of it can read it, its outage runs, from the launch on.
-    pub watching: bool,
-    /// Notifications are on for it. Off, its incidents are still followed and listed, and only
-    /// the OS notification is left out.
-    pub deliver: bool,
-}
-
 /// What the OS last said about a notification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delivery {
@@ -709,17 +691,9 @@ impl RecentAlert {
     }
 }
 
-/// Decides what to notify about from each pass; see the [module docs](self).
-#[derive(Debug)]
+/// The inbox, and what each pass adds to it; see the [module docs](self).
+#[derive(Clone, Debug)]
 pub struct AlertTracker {
-    engine: AlertEngine,
-    /// Follows the clusters whose notifications are off, so their incidents are recorded and
-    /// never summarised into, or sent with, those of clusters that notify.
-    quiet_engine: AlertEngine,
-    /// The clusters [`Self::quiet_engine`] follows.
-    quiet: HashSet<Arc<str>>,
-    origins: HashMap<Arc<str>, AlertOrigin>,
-    unwatched_since: HashMap<Arc<str>, Timestamp>,
     /// Clusters whose last pass could check every kind of problem.
     checked: BTreeSet<Arc<str>>,
     recent: VecDeque<RecentAlert>,
@@ -741,11 +715,6 @@ pub struct AlertTracker {
 impl AlertTracker {
     pub fn new(run: String) -> Self {
         Self {
-            engine: AlertEngine::new(AlertConfig::default()),
-            quiet_engine: AlertEngine::new(AlertConfig::default()),
-            quiet: HashSet::new(),
-            origins: HashMap::new(),
-            unwatched_since: HashMap::new(),
             checked: BTreeSet::new(),
             recent: VecDeque::new(),
             waiting: Vec::new(),
@@ -759,24 +728,6 @@ impl AlertTracker {
     /// Takes the events of the notifications to deliver since the last call.
     pub fn take_outbox(&mut self) -> Vec<AlertEvent> {
         std::mem::take(&mut self.outbox)
-    }
-
-    /// A tracker whose engine runs on `config`, so a test need not wait the default outage.
-    #[cfg(test)]
-    pub(super) fn with_config(run: String, config: AlertConfig) -> Self {
-        Self {
-            engine: AlertEngine::new(config),
-            quiet_engine: AlertEngine::new(config),
-            ..Self::new(run)
-        }
-    }
-
-    fn forget(&mut self, cluster: &str) {
-        self.engine.forget(cluster);
-        self.quiet_engine.forget(cluster);
-        self.origins.remove(cluster);
-        self.unwatched_since.remove(cluster);
-        self.checked.remove(cluster);
     }
 
     /// Drops the alerts of contexts that left kubeconfig, whether or not they were still tracked,
@@ -834,15 +785,14 @@ impl AlertTracker {
         (self.recent.len(), self.waiting.len()) != before
     }
 
-    /// Cancels what was still on its way to the OS for `cluster`. Its alerts stay listed and its
-    /// incident state is kept.
-    fn cancel_pending(&mut self, cluster: &str) {
+    /// Cancels what was still on its way to the OS for the clusters `muted` names. Their alerts
+    /// stay listed and their incident state is kept.
+    fn cancel_pending(&mut self, muted: impl Fn(&str) -> bool) {
         for recent in &mut self.recent {
-            if &*recent.notification.cluster == cluster
-                && matches!(
-                    recent.delivery,
-                    Delivery::Sending | Delivery::AwaitingPermission
-                )
+            if matches!(
+                recent.delivery,
+                Delivery::Sending | Delivery::AwaitingPermission
+            ) && muted(&recent.notification.cluster)
             {
                 recent.delivery = Delivery::Cancelled;
                 recent.changed();
@@ -850,263 +800,19 @@ impl AlertTracker {
         }
     }
 
-    /// Moves `cluster`'s incident state to the engine of its new kind, so what was open stays
-    /// open there: nothing raised again, and a recovery still reported. Turning notifications off
-    /// also cancels what was on its way.
-    fn switch_engine(&mut self, cluster: &Arc<str>, deliver: bool) {
-        let (from, to) = if deliver {
-            (&mut self.quiet_engine, &mut self.engine)
-        } else {
-            (&mut self.engine, &mut self.quiet_engine)
-        };
-        if let Some(history) = from.take_history(cluster) {
-            to.adopt_history(cluster, history);
-        }
-        if deliver {
-            self.quiet.remove(cluster);
-        } else {
-            self.quiet.insert(Arc::clone(cluster));
-            self.cancel_pending(cluster);
-        }
-    }
-
-    /// Applies one pass and returns what to send.
-    pub fn observe(&mut self, inputs: &[TrackerInput<'_>], now: Timestamp) -> Vec<Notification> {
-        let gone: Vec<Arc<str>> = self
-            .origins
-            .keys()
-            .filter(|known| !inputs.iter().any(|input| input.cluster == **known))
-            .cloned()
-            .collect();
-        for cluster in gone {
-            self.forget(&cluster);
-        }
-        self.quiet
-            .retain(|known| inputs.iter().any(|input| input.cluster == *known));
-        self.purge_removed(|cluster| {
-            let input = inputs.iter().find(|i| &*i.cluster == cluster)?;
-            Some(input.origin.pin.server.as_deref())
-        });
-        self.resume(now, |cluster| {
-            let input = inputs.iter().find(|i| &*i.cluster == cluster)?;
-            Some(input.origin.clone())
-        });
-        let mut sent = Vec::new();
-        for input in inputs {
-            // A context that now means another cluster shares no history with the old one.
-            if self
-                .origins
-                .get(&input.cluster)
-                .is_some_and(|origin| *origin != input.origin)
-            {
-                self.forget(&input.cluster);
-            }
-            // Turning notifications on or off for a cluster carries its state to the engine of
-            // its new kind. Its alerts stay listed.
-            if self.quiet.contains(&input.cluster) == input.deliver {
-                self.switch_engine(&input.cluster, input.deliver);
-            }
-            let events = match input.reading {
-                Reading::NotWatched if !input.watching => {
-                    self.note_unwatched(&input.cluster, now);
-                    continue;
-                }
-                Reading::Lost | Reading::NotWatched | Reading::SignIn => {
-                    self.unwatched_since.remove(&input.cluster);
-                    self.checked.remove(&input.cluster);
-                    self.unavailable(input, now)
-                }
-                Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. } => {
-                    self.unwatched_since.remove(&input.cluster);
-                    let out_of_scope = match input.reading {
-                        Reading::Kept { coverage, .. } => coverage.unchecked(),
-                        Reading::Feed { discovery, .. } => out_of_scope_kinds(discovery),
-                        _ => ALL_KINDS.to_vec(),
-                    };
-                    let mut unchecked = snapshot.unchecked.clone();
-                    // A kind out of scope is not vouched for at all, even in part.
-                    let partial: Vec<ProblemKind> = snapshot
-                        .partial
-                        .iter()
-                        .filter(|kind| !out_of_scope.contains(kind))
-                        .copied()
-                        .collect();
-                    for kind in out_of_scope {
-                        if !unchecked.contains(&kind) {
-                            unchecked.push(kind);
-                        }
-                    }
-                    let full = snapshot.availability == Availability::Checked
-                        && unchecked.is_empty()
-                        && snapshot.unverified.is_empty();
-                    if full {
-                        self.checked.insert(Arc::clone(&input.cluster));
-                    } else {
-                        self.checked.remove(&input.cluster);
-                    }
-                    self.engine_of(&input.cluster)
-                        .suppress(&input.cluster, &snapshot.suppressed);
-                    if let Some(server) = input.origin.pin.server.as_deref() {
-                        for key in &snapshot.suppressed {
-                            if let Some((tag, _)) = self.problem_alert(&input.cluster, server, key)
-                            {
-                                self.acknowledge(&tag);
-                                if self.find(&tag).is_some_and(|entry| {
-                                    matches!(entry.delivery, Delivery::AwaitingPermission)
-                                }) {
-                                    self.delivered(&tag, Delivery::Cancelled);
-                                }
-                            }
-                        }
-                    }
-                    match snapshot.alert_snapshot() {
-                        ClusterSnapshot::Available {
-                            problems,
-                            unverified,
-                            ..
-                        } => {
-                            let pass = ClusterSnapshot::Available {
-                                problems,
-                                unchecked: &unchecked,
-                                unverified,
-                                partial: &partial,
-                            };
-                            let engine = self.engine_of(&input.cluster);
-                            if !input.watching {
-                                engine.observe(&input.cluster, now, pass)
-                            } else if full {
-                                engine.observe_full_check(&input.cluster, now, pass)
-                            } else {
-                                engine.observe_coverage_loss(
-                                    &input.cluster,
-                                    now,
-                                    pass,
-                                    coverage_loss(snapshot),
-                                )
-                            }
-                        }
-                        ClusterSnapshot::Unavailable => self.unavailable(input, now),
-                    }
-                }
-            };
-            let events = match events {
-                Ok(events) => events,
-                Err(limit) => {
-                    self.checked.remove(&input.cluster);
-                    tracing::warn!("desktop notifications: {limit}");
-                    continue;
-                }
-            };
-            // A cluster the engine did not admit holds no entry here either.
-            if self.engine_of(&input.cluster).tracks(&input.cluster) {
-                self.origins
-                    .insert(Arc::clone(&input.cluster), input.origin.clone());
-            } else {
-                // Its expected outage ended unreported, or it was never admitted.
-                self.origins.remove(&input.cluster);
-            }
-            for event in events {
-                let notification = self.record(event, input, now);
-                if input.deliver {
-                    sent.push(notification);
-                }
-            }
-        }
-        for quiet in [false, true] {
-            let engine = if quiet {
-                &mut self.quiet_engine
-            } else {
-                &mut self.engine
-            };
-            let Some(event) = engine.take_fleet_summary(now) else {
-                continue;
-            };
-            let first = match &event {
-                AlertEvent::FleetSummary(summary) => Some(&summary.first),
-                AlertEvent::Summary(summary) => Some(&summary.cluster),
-                _ => None,
-            };
-            let input = first.and_then(|first| inputs.iter().find(|i| i.cluster == *first));
-            if let Some(input) = input {
-                let notification = self.record(event, input, now);
-                if input.deliver {
-                    sent.push(notification);
-                }
-            }
-        }
-        sent
-    }
-
-    /// The engine that follows `cluster`: the quiet one while its notifications are off.
-    fn engine_of(&mut self, cluster: &str) -> &mut AlertEngine {
-        if self.quiet.contains(cluster) {
-            &mut self.quiet_engine
-        } else {
-            &mut self.engine
-        }
-    }
-
-    /// A pass that could not read `input`'s cluster. One kept watching starts its outage even if
-    /// it has never been read.
-    fn unavailable(
-        &mut self,
-        input: &TrackerInput<'_>,
-        now: Timestamp,
-    ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
-        if input.watching {
-            let reason = match input.reading {
-                Reading::SignIn => CoverageLoss::SignIn,
-                Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. } => {
-                    coverage_loss(snapshot)
-                }
-                _ => CoverageLoss::Unreachable,
-            };
-            self.engine_of(&input.cluster).observe_coverage_loss(
-                &input.cluster,
-                now,
-                ClusterSnapshot::Unavailable,
-                reason,
-            )
-        } else {
-            self.engine_of(&input.cluster).observe(
-                &input.cluster,
-                now,
-                ClusterSnapshot::Unavailable,
-            )
-        }
-    }
-
-    /// A cluster with no feed is unreadable at once, so its groups are unknown and no cooldown
-    /// runs. Its history is dropped once that has lasted [`UNWATCHED_GRACE`].
-    fn note_unwatched(&mut self, cluster: &Arc<str>, now: Timestamp) {
-        self.checked.remove(cluster);
-        if !self.origins.contains_key(cluster) {
-            return;
-        }
-        // An outage only expected has no history to keep: a later one starts its own timer.
-        if self.engine_of(cluster).expected_only(cluster) {
-            self.forget(cluster);
-            return;
-        }
-        self.engine_of(cluster).mark_unknown(cluster);
-        let since = *self
-            .unwatched_since
-            .entry(Arc::clone(cluster))
-            .or_insert(now);
-        if now.duration_since(since) >= UNWATCHED_GRACE {
-            self.forget(cluster);
-        }
-    }
-
-    fn record(
+    /// Lists `event` of the cluster `origin`, called `label`, and returns its notification, which
+    /// is the caller's to send if `deliver`.
+    fn enter(
         &mut self,
         event: AlertEvent,
-        input: &TrackerInput<'_>,
+        origin: &AlertOrigin,
+        label: &str,
+        deliver: bool,
         now: Timestamp,
     ) -> Notification {
         let tag = self.next_tag();
-        let notification = Notification::from_event(&event, &input.label).tagged(tag);
-        if input.deliver {
+        let notification = Notification::from_event(&event, label).tagged(tag);
+        if deliver {
             self.outbox.push(event.clone());
         }
 
@@ -1115,8 +821,8 @@ impl AlertTracker {
             revision: 0,
             notification: notification.clone(),
             event,
-            origin: input.origin.clone(),
-            delivery: if input.deliver {
+            origin: origin.clone(),
+            delivery: if deliver {
                 Delivery::Sending
             } else {
                 Delivery::Off
@@ -1243,7 +949,7 @@ impl AlertTracker {
     }
 
     /// Changes whenever an entry is added, removed or acknowledged.
-    fn inbox_version(&self) -> (u64, usize, usize, usize) {
+    fn inbox_version(&self) -> InboxVersion {
         (
             self.next,
             self.recent.len(),
@@ -1369,6 +1075,19 @@ impl AlertTracker {
     }
 }
 
+/// See [`AlertTracker::inbox_version`].
+type InboxVersion = (u64, usize, usize, usize);
+
+/// Saves the history. Blocks on the disk.
+fn write_history(store: &IncidentStore, revision: u64, incidents: Vec<Incident>) {
+    if let Err(error) = store.save(revision, incidents) {
+        tracing::warn!(
+            "the incident history was not saved: {}",
+            error.safe_reason()
+        );
+    }
+}
+
 /// What the automation channel reports.
 #[cfg(any(test, feature = "automation"))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1407,6 +1126,11 @@ pub struct AlertCenter {
     model: Entity<ClustersModel>,
     sender: Arc<dyn NotificationSender>,
     tracker: AlertTracker,
+    /// What decides on alerts. A pass under way has it.
+    judge: Option<AlertJudge>,
+    running: Option<Running>,
+    /// A pass was asked for while one was under way.
+    pass_again: bool,
     /// Whether any cluster may alert.
     enabled: bool,
     /// The global setting, which a cluster's own choice overrides.
@@ -1444,6 +1168,8 @@ pub struct AlertCenter {
     revision: u64,
     /// The coverage-loss grace last taken from the settings, applied again only when it changes.
     coverage_loss_after: Option<SignedDuration>,
+    /// The grace the passes use.
+    grace: SignedDuration,
     _note: Task<()>,
     _tasks: Vec<Task<()>>,
     _observe: [Subscription; 2],
@@ -1679,6 +1405,9 @@ impl AlertCenter {
             model,
             sender,
             tracker,
+            judge: Some(AlertJudge::new(AlertConfig::default())),
+            running: None,
+            pass_again: false,
             enabled: false,
             global: false,
             muted: Arc::default(),
@@ -1698,6 +1427,7 @@ impl AlertCenter {
             saved,
             revision: 0,
             coverage_loss_after: None,
+            grace: AlertConfig::default().coverage_loss_after,
             _note: Task::ready(()),
             _tasks: vec![on_change, on_timer],
             _observe: [observe, save],
@@ -1738,12 +1468,40 @@ impl AlertCenter {
 
     /// The save on the way out. After any save of this run it writes again, as that one may
     /// still be on its way to the disk when the process ends.
+    ///
+    /// A pass under way is waited for, after that save and within the time GPUI gives quit hooks.
+    /// What it found is recorded and saved too, as delivery unknown: no notification or webhook
+    /// is sent this late. If the time runs out first, what it found is not recorded, like a
+    /// change that came too late for a pass. The next run takes what is still wrong as its
+    /// baseline.
     fn save_on_quit(&mut self, cx: &mut Context<Self>) -> Task<()> {
         let incidents = self.tracker.incidents();
-        if self.revision == 0 && incidents == self.saved {
-            return Task::ready(());
-        }
-        self.save(incidents, cx)
+        let saving = if self.revision == 0 && incidents == self.saved {
+            Task::ready(())
+        } else {
+            self.save(incidents, cx)
+        };
+        let (Some(running), Some(store)) = (self.running.take(), self.history.clone()) else {
+            return saving;
+        };
+        // Only this future takes the answer now.
+        drop(running.taking);
+        let (view, _) = self.view(cx);
+        let mut tracker = self.tracker.clone();
+        self.revision += 1;
+        let revision = self.revision;
+        cx.background_spawn(async move {
+            saving.await;
+            let Ok((mut judge, judged)) = running.answer.recv().await else {
+                return;
+            };
+            let before = tracker.incidents();
+            tracker.apply(judged, &view, &mut judge);
+            let incidents = tracker.incidents();
+            if incidents != before {
+                write_history(&store, revision, incidents);
+            }
+        })
     }
 
     fn save(&mut self, incidents: Vec<Incident>, cx: &mut Context<Self>) -> Task<()> {
@@ -1753,14 +1511,7 @@ impl AlertCenter {
         self.saved.clone_from(&incidents);
         self.revision += 1;
         let revision = self.revision;
-        cx.background_spawn(async move {
-            if let Err(error) = store.save(revision, incidents) {
-                tracing::warn!(
-                    "the incident history was not saved: {}",
-                    error.safe_reason()
-                );
-            }
-        })
+        cx.background_spawn(async move { write_history(&store, revision, incidents) })
     }
 
     /// Follows the setting. Turning on asks the OS for permission and reports its answer.
@@ -1773,8 +1524,7 @@ impl AlertCenter {
             .unwrap_or_else(|| AlertConfig::default().coverage_loss_after);
         if self.coverage_loss_after != Some(delay) {
             self.coverage_loss_after = Some(delay);
-            self.tracker.engine.set_coverage_loss_after(delay);
-            self.tracker.quiet_engine.set_coverage_loss_after(delay);
+            self.grace = delay;
         }
         let watching = model.any_kept_watching();
         let global = model.settings.global_alerts_while(watching).is_on() && readable;
@@ -1800,9 +1550,10 @@ impl AlertCenter {
         if back_on || !newly_muted.is_empty() {
             cx.notify();
         }
-        for cluster in &newly_muted {
-            self.tracker.cancel_pending(cluster);
-            self.held.retain(|n| &*n.cluster != cluster.as_str());
+        if !newly_muted.is_empty() {
+            let muted = |cluster: &str| newly_muted.iter().any(|muted| muted == cluster);
+            self.tracker.cancel_pending(muted);
+            self.held.retain(|n| !muted(&n.cluster));
         }
         if enabled == self.enabled {
             // Its baseline is what it shows now, so a failure after this still alerts.
@@ -1872,16 +1623,15 @@ impl AlertCenter {
         cx.notify();
     }
 
-    /// One pass over every cluster. Reads only what the feeds and the model already hold.
-    pub fn pass(&mut self, cx: &mut Context<Self>) {
+    /// What is known of every cluster now, and what its feed holds. Reads only what the feeds and
+    /// the model already hold.
+    fn view(&self, cx: &App) -> (View, Vec<Held>) {
         let model = self.model.read(cx);
         let names = model.names();
         let core = model.core();
-        let feeds: Vec<_> = model
-            .clusters
-            .iter()
-            .map(|summary| core.telemetry(&summary.info.name))
-            .collect();
+        let rules = core.problem_suppressions();
+        let any_watching = model.any_kept_watching();
+        let turned_off = &self.muted.lock().expect("the muted set").turned_off;
         let labels: Vec<(&str, String)> = model
             .clusters
             .iter()
@@ -1890,20 +1640,17 @@ impl AlertCenter {
                 (id, names.with_real(id))
             })
             .collect();
-        let labels = distinct_labels(&labels);
-        let inputs: Vec<TrackerInput<'_>> = model
+        let (clusters, held) = model
             .clusters
             .iter()
-            .zip(&feeds)
-            .zip(labels)
-            .map(|((summary, feed), label)| {
+            .zip(distinct_labels(&labels))
+            .map(|(summary, label)| {
                 let id = summary.info.name.as_str();
-                let slot = verified_discovery(model.discovery.get(id), summary.generation);
-                let on = model.settings.alerts_on_while(
-                    id,
-                    summary.info.server.as_deref(),
-                    model.any_kept_watching(),
-                );
+                let server = summary.info.server.as_deref();
+                let feed = core.telemetry(id);
+                let found = model.discovery.get(id);
+                let slot = verified_discovery(found, summary.generation);
+                let on = model.settings.alerts_on_while(id, server, any_watching);
                 let view = model.keep_watching(id);
                 let watching = !summary.paused && kept_watching(view);
                 let reading = kept_reading(
@@ -1911,29 +1658,100 @@ impl AlertCenter {
                     watching,
                     feed_reading(summary, feed.as_ref(), slot),
                 );
-                TrackerInput {
+                let held = Held::of(
+                    reading,
+                    feed.as_ref().map(|feed| &feed.snapshot),
+                    found.and_then(|found| found.discovery.as_ref()),
+                );
+                let standing = Standing {
                     cluster: Arc::from(id),
                     origin: AlertOrigin::of(summary),
                     label,
-                    reading,
+                    followed: watching || !matches!(reading, Reading::NotWatched),
                     watching,
                     deliver: on && self.enabled,
-                }
+                    turned_off: turned_off.get(id).copied().unwrap_or_default(),
+                    rules: (rules.iter())
+                        .filter(|rule| rule.cluster == id)
+                        .cloned()
+                        .collect(),
+                    thresholds: model.settings.thresholds_for(id, server),
+                };
+                (standing, held)
             })
-            .collect();
-        let before = self.tracker.inbox_version();
+            .unzip();
+        let grace = self.grace;
+        (View { grace, clusters }, held)
+    }
+
+    /// Starts a pass over every cluster, judged in the background ([`pass`]). While one is under
+    /// way, another follows it instead.
+    pub fn pass(&mut self, cx: &mut Context<Self>) {
         let now = Timestamp::now();
-        let next_expiry = core
-            .problem_suppressions()
-            .iter()
+        let next_expiry = (self.model.read(cx).core().problem_suppressions().iter())
             .map(|rule| rule.expires_at)
             .min();
         let rules_changed = self.next_suppression_expiry != next_expiry;
         self.next_suppression_expiry = next_expiry;
-        let expired = self.tracker.expire_snoozes(now);
-        let notifications = self.tracker.observe(&inputs, now);
-        drop(inputs);
-        if self.tracker.next != before.0 {
+        if self.tracker.expire_snoozes(now) || rules_changed {
+            cx.notify();
+        }
+        let Some(mut judge) = self.judge.take() else {
+            self.pass_again = true;
+            return;
+        };
+        let (view, held) = self.view(cx);
+        let before = self.tracker.inbox_version();
+        let suppressing = held.iter().any(Held::suppresses);
+        let unacknowledged = self.tracker.begin(&view, suppressing, now);
+        self.inbox_changed(before, cx);
+        let input = PassInput {
+            view,
+            held,
+            unacknowledged,
+            now,
+        };
+        let (done, answer) = async_channel::bounded(1);
+        cx.background_spawn(async move {
+            let judged = input.judge(&mut judge);
+            // No one is left to take it once the center is gone.
+            let _ = done.try_send((judge, judged));
+        })
+        .detach();
+        let taken = answer.clone();
+        let taking = cx.spawn(async move |this, cx| {
+            if let Ok((judge, judged)) = taken.recv().await {
+                let _ = this.update(cx, |this, cx| this.judged(judge, judged, cx));
+            }
+        });
+        self.running = Some(Running { answer, taking });
+    }
+
+    /// Takes the answer of the pass under way, and starts the next if one was asked for.
+    fn judged(&mut self, mut judge: AlertJudge, judged: Judged, cx: &mut Context<Self>) {
+        // This runs in that task, so it is let finish rather than dropped.
+        if let Some(running) = self.running.take() {
+            running.taking.detach();
+        }
+        let (view, _) = self.view(cx);
+        let now = judged.now;
+        let before = self.tracker.inbox_version();
+        let notifications = self.tracker.apply(judged, &view, &mut judge);
+        self.judge = Some(judge);
+        // What is posted as a notification also goes to the webhooks with consent (#1303).
+        super::alert_webhook::forward(&self.tracker.take_outbox(), now, cx);
+        self.inbox_changed(before, cx);
+        self.send(notifications, cx);
+        if std::mem::take(&mut self.pass_again) {
+            self.pass(cx);
+        }
+    }
+
+    /// Follows up on a step of a pass that found the inbox at `before`. The badge and the list
+    /// follow the inbox, which changes even when nothing is sent.
+    fn inbox_changed(&mut self, before: InboxVersion, cx: &mut Context<Self>) {
+        let after = self.tracker.inbox_version();
+        if after.0 != before.0 {
             self.link_recordings(cx);
         }
         self.held.retain(|n| {
@@ -1942,12 +1760,13 @@ impl AlertCenter {
                 .find(&n.tag)
                 .is_some_and(|entry| matches!(entry.delivery, Delivery::Cancelled))
         });
-        // What is posted as a notification also goes to the webhooks with consent (#1303).
-        super::alert_webhook::forward(&self.tracker.take_outbox(), now, cx);
-        // The badge and the list follow the inbox, which changes even when nothing is sent.
-        if rules_changed || expired || self.tracker.inbox_version() != before {
+        if after != before {
             cx.notify();
         }
+    }
+
+    /// Sends `notifications`, or holds them until the OS answers the permission prompt.
+    fn send(&mut self, notifications: Vec<Notification>, cx: &mut Context<Self>) {
         if notifications.is_empty() {
             return;
         }
@@ -2295,15 +2114,9 @@ impl AlertCenter {
             untracked: 0,
             highest: None,
         });
-        let input = TrackerInput {
-            cluster: Arc::from(context),
-            origin: AlertOrigin::of(&summary),
-            label: context.to_owned(),
-            reading: Reading::NotWatched,
-            watching: false,
-            deliver: false,
-        };
-        self.tracker.record(event, &input, Timestamp::now()).tag
+        let origin = AlertOrigin::of(&summary);
+        let now = Timestamp::now();
+        self.tracker.enter(event, &origin, context, false, now).tag
     }
 
     #[cfg(test)]
@@ -3013,6 +2826,10 @@ pub(super) fn register_leaf_submenu(
 
 #[path = "alert_inbox.rs"]
 pub(super) mod inbox;
+
+#[path = "alert_pass.rs"]
+mod pass;
+use pass::{AlertJudge, Held, Judged, PassInput, Running, Standing, View};
 
 #[cfg(test)]
 #[path = "alert_center_tests.rs"]

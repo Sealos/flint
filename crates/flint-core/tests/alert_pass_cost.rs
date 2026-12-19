@@ -107,8 +107,11 @@ fn problems(cluster: &Arc<str>) -> Vec<Problem> {
     problems
 }
 
+// Each problem unchanged since the last pass must cost no allocation: only the tables of the pass
+// are allocated, a few times each as they grow.
 #[test]
-fn measure_passes_over_unchanged_problems() {
+fn a_pass_over_unchanged_problems_allocates_nothing_per_problem() {
+    const MOST: usize = 200;
     const PASSES: i64 = 20;
     let cluster: Arc<str> = "prod".into();
     let unverified: Vec<AlertKey> = (0..TARGETS)
@@ -152,4 +155,5 @@ fn measure_passes_over_unchanged_problems() {
         problems.len(),
         took / u32::try_from(PASSES).unwrap(),
     );
+    assert!(allocations < MOST, "{allocations} allocations");
 }

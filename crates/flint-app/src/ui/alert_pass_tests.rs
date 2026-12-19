@@ -1,0 +1,590 @@
+//! What happens on the UI thread while a pass runs, with each step run by hand: no test waits.
+
+use std::sync::Arc;
+
+use flint_core::alerts::{AlertEvent, AlertKey};
+use flint_core::discovery::ClusterDiscovery;
+use flint_core::handle::ClusterSummary;
+use flint_core::incident_history::{self, IncidentDelivery, IncidentStore};
+use flint_core::problems::{Problem, ProblemSubject};
+use flint_core::suppressions::{Scope, Suppression};
+use flint_core::telemetry::{Availability, TelemetrySnapshot};
+use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use jiff::{SignedDuration, Timestamp};
+
+use super::super::tests::{
+    AlertTracker, PROD, TrackerInput, at, bad_node, complete, connected, feed, feed_of, input,
+    kept, large_snapshot, raised, short_outage, snapshot, tracker,
+};
+use super::super::{AlertCenter, AlertJudge, Delivery, Reading};
+use super::{AlertConfig, Found, Judged, PassInput, Running};
+use crate::notifications::{FreedesktopSender, Notification};
+use crate::ui::support_tests::open_workspace;
+
+/// A tracker that raised `n1`, with a pass over `n1` and the new `n2` on its way.
+struct Late {
+    tracker: AlertTracker,
+    prod: ClusterSummary,
+    discovery: ClusterDiscovery,
+    both: TelemetrySnapshot,
+    first: Notification,
+    judged: Judged,
+}
+
+impl Late {
+    /// Two bad nodes, as `alter` changes the cluster's part in the pass.
+    fn with(alter: impl FnOnce(&mut TrackerInput<'_>)) -> Self {
+        let prod = connected(PROD);
+        let discovery = complete();
+        let mut tracker = tracker();
+        let first = raised(&mut tracker, &prod, "n1");
+        let nodes = vec![bad_node(PROD, "n1"), bad_node(PROD, "n2")];
+        let both = snapshot(PROD, nodes, at(620));
+        let mut pass = input(&prod, feed_of(&both, &discovery));
+        alter(&mut pass);
+        let judged = tracker.start(&[pass], at(620));
+        assert_eq!(tracker.recent().count(), 1, "nothing is told yet");
+        Self {
+            tracker,
+            prod,
+            discovery,
+            both,
+            first,
+            judged,
+        }
+    }
+
+    fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    /// The answer arrives with the cluster as `change` makes it. Returns what is sent, what a later
+    /// pass over the same two nodes sends with nothing changed, and the tracker.
+    fn arrive(
+        self,
+        change: impl FnOnce(&mut TrackerInput<'_>),
+    ) -> (Vec<Notification>, Vec<Notification>, AlertTracker) {
+        let Self {
+            mut tracker,
+            prod,
+            discovery,
+            both,
+            judged,
+            ..
+        } = self;
+        let usual = || input(&prod, feed_of(&both, &discovery));
+        let mut now = usual();
+        change(&mut now);
+        let sent = tracker.finish(judged, &[now]);
+        let later = tracker.observe(&[usual()], at(640));
+        (sent, later, tracker)
+    }
+}
+
+/// How many entries of the inbox raise a problem.
+fn raises(tracker: &AlertTracker) -> usize {
+    tracker
+        .recent()
+        .filter(|r| matches!(r.event, AlertEvent::Raised(_)))
+        .count()
+}
+
+#[test]
+fn a_late_answer_is_told_once_and_timed_by_the_start_of_its_pass() {
+    let (sent, later, tracker) = Late::new().arrive(|_| {});
+    assert_eq!(sent.len(), 1);
+    assert!(later.is_empty(), "{later:?}");
+    assert_eq!(raises(&tracker), 2);
+    assert_eq!(tracker.recent().next().unwrap().at, at(620));
+}
+
+#[test]
+fn acknowledging_and_snoozing_while_a_pass_runs_stand() {
+    let mut late = Late::new();
+    assert!(late.tracker.acknowledge(&late.first.tag));
+    let tag = late.first.tag.clone();
+    let (sent, _, tracker) = late.arrive(|_| {});
+    assert!(tracker.find(&tag).unwrap().acknowledged);
+    assert!(!tracker.find(&sent[0].tag).unwrap().acknowledged);
+
+    let mut late = Late::new();
+    let tag = late.first.tag.clone();
+    assert!(late.tracker.snooze(&tag, at(621), 4));
+    let until = late.tracker.find(&tag).unwrap().snoozed_until;
+    let (_, _, tracker) = late.arrive(|_| {});
+    assert_eq!(tracker.find(&tag).unwrap().snoozed_until, until);
+    assert_eq!(tracker.unacknowledged_count(), 1, "only the new one");
+}
+
+#[test]
+fn a_cluster_muted_while_a_pass_runs_is_recorded_once_and_not_sent() {
+    let (sent, later, mut tracker) = Late::new().arrive(|now| {
+        now.deliver = false;
+        now.turned_off = 1;
+    });
+    assert!(sent.is_empty() && later.is_empty(), "{sent:?} {later:?}");
+    assert_eq!(raises(&tracker), 2);
+    let newest = tracker.recent().next().unwrap();
+    assert_eq!(newest.delivery, Delivery::Off);
+    assert_eq!(tracker.take_outbox().len(), 1, "only n1 for the webhooks");
+
+    // Off and on again meanwhile: what was on its way stays unsent.
+    let (sent, later, tracker) = Late::new().arrive(|now| now.turned_off = 1);
+    assert!(sent.is_empty() && later.is_empty(), "{sent:?} {later:?}");
+    assert_eq!(raises(&tracker), 2);
+}
+
+#[test]
+fn a_cluster_unmuted_while_a_pass_runs_is_told_of_its_new_problem_once() {
+    let late = Late::with(|input| input.deliver = false);
+    let (sent, later, tracker) = late.arrive(|_| {});
+    assert_eq!(sent.len(), 1);
+    assert!(later.is_empty(), "{later:?}");
+    assert_eq!(raises(&tracker), 2);
+}
+
+#[test]
+fn an_answer_for_a_cluster_no_longer_watched_waits_for_the_next_pass() {
+    // Paused and disconnected clusters both read as not watched.
+    let (sent, later, tracker) = Late::new().arrive(|now| now.reading = Reading::NotWatched);
+    assert!(sent.is_empty(), "{sent:?}");
+    assert_eq!(later.len(), 1, "back at once: still there, so told now");
+    assert_eq!(raises(&tracker), 2);
+
+    let late = Late::new();
+    let Late {
+        mut tracker,
+        prod,
+        judged,
+        ..
+    } = late;
+    let paused = [input(&prod, Reading::NotWatched)];
+    assert!(tracker.finish(judged, &paused).is_empty());
+    assert!(!tracker.checked.contains(PROD));
+    assert_eq!(tracker.recent().count(), 1, "nothing is recorded");
+    assert!(tracker.observe(&paused, at(640)).is_empty());
+    assert!(tracker.observe(&paused, at(700)).is_empty());
+    assert_eq!(tracker.recent().count(), 1);
+}
+
+#[test]
+fn an_answer_for_a_removed_or_replaced_cluster_does_nothing() {
+    let late = Late::new();
+    let Late {
+        mut tracker,
+        judged,
+        ..
+    } = late;
+    assert!(tracker.finish(judged, &[]).is_empty());
+    assert!(tracker.checked.is_empty());
+    tracker.observe(&[], at(640));
+    assert_eq!(tracker.recent().count(), 0);
+    assert!(tracker.judge.origins.is_empty());
+
+    let late = Late::new();
+    let Late {
+        mut tracker,
+        mut prod,
+        discovery,
+        both,
+        judged,
+        ..
+    } = late;
+    prod.generation += 1;
+    let other = [input(&prod, feed_of(&both, &discovery))];
+    assert!(tracker.finish(judged, &other).is_empty());
+    assert!(!tracker.checked.contains(PROD), "its check was another's");
+    assert_eq!(tracker.recent().count(), 1);
+    // What it shows first is its baseline, as for any other cluster.
+    assert!(tracker.observe(&other, at(640)).is_empty());
+}
+
+fn key(problem: &Problem) -> AlertKey {
+    AlertKey::of(problem.kind(), &problem.id.subject, problem.owner.as_ref())
+}
+
+fn rule(problem: &Problem) -> Suppression {
+    let ProblemSubject::Node { .. } = &problem.id.subject else {
+        panic!("a node")
+    };
+    Suppression {
+        cluster: PROD.into(),
+        server: "https://prod.example:6443".into(),
+        kind: problem.kind(),
+        scope: Scope::Object(problem.id.subject.clone()),
+        reason: "planned".into(),
+        who: "operator".into(),
+        expires_at: at(100_000),
+    }
+}
+
+#[test]
+fn a_problem_suppressed_while_a_pass_runs_is_not_told_until_the_rule_goes() {
+    let late = Late::new();
+    let Late {
+        mut tracker,
+        prod,
+        discovery,
+        both,
+        judged,
+        ..
+    } = late;
+    let n2 = bad_node(PROD, "n2");
+    let with_rule = |reading| TrackerInput {
+        rules: vec![rule(&n2)],
+        ..input(&prod, reading)
+    };
+    let now = [with_rule(feed_of(&both, &discovery))];
+    assert!(tracker.finish(judged, &now).is_empty());
+    assert_eq!(raises(&tracker), 1);
+
+    // The feed follows the rule, then the rule goes.
+    let mut hidden = snapshot(PROD, vec![bad_node(PROD, "n1")], at(640));
+    hidden.suppressed.push(key(&n2));
+    let pass = [with_rule(feed_of(&hidden, &discovery))];
+    assert!(tracker.observe(&pass, at(640)).is_empty());
+    assert_eq!(raises(&tracker), 1);
+    let pass = [input(&prod, feed_of(&both, &discovery))];
+    assert_eq!(tracker.observe(&pass, at(660)).len(), 1);
+    assert_eq!(raises(&tracker), 2);
+}
+
+#[test]
+fn a_rule_gone_while_a_pass_runs_closes_no_alert() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let mut tracker = tracker();
+    let first = raised(&mut tracker, &prod, "n1");
+    let n1 = bad_node(PROD, "n1");
+    let mut hidden = snapshot(PROD, vec![], at(620));
+    hidden.suppressed.push(key(&n1));
+    let with_rule = || TrackerInput {
+        rules: vec![rule(&n1)],
+        ..input(&prod, feed_of(&hidden, &discovery))
+    };
+    let judged = tracker.start(&[with_rule()], at(620));
+    tracker.finish(judged, &[input(&prod, feed_of(&hidden, &discovery))]);
+    assert!(!tracker.find(&first.tag).unwrap().acknowledged);
+    tracker.observe(&[with_rule()], at(640));
+    assert!(tracker.find(&first.tag).unwrap().acknowledged);
+}
+
+#[test]
+fn a_recovery_found_for_a_cluster_left_meanwhile_is_told_after_a_full_cooldown() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let mut tracker = tracker();
+    raised(&mut tracker, &prod, "n1");
+    let calm = snapshot(PROD, Vec::new(), at(620));
+    let usual = [input(&prod, feed_of(&calm, &discovery))];
+    assert!(tracker.observe(&usual, at(620)).is_empty());
+    let judged = tracker.start(&usual, at(1220));
+    let paused = [input(&prod, Reading::NotWatched)];
+    assert!(tracker.finish(judged, &paused).is_empty());
+    assert!(tracker.observe(&usual, at(1230)).is_empty());
+    assert!(tracker.observe(&usual, at(1820)).is_empty());
+    let sent = tracker.observe(&usual, at(1830));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let newest = tracker.recent().next().unwrap();
+    assert!(matches!(newest.event, AlertEvent::Resolved(_)));
+}
+
+#[test]
+fn data_that_cannot_be_read_resolves_nothing_however_late() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let mut tracker = tracker();
+    raised(&mut tracker, &prod, "n1");
+    let mut unread = snapshot(PROD, Vec::new(), at(620));
+    unread.availability = Availability::CannotBeChecked(None);
+    let mut denied = snapshot(PROD, Vec::new(), at(620));
+    denied.unchecked = super::ALL_KINDS.to_vec();
+    let calm = snapshot(PROD, Vec::new(), at(620));
+    let readings = [
+        feed_of(&unread, &discovery),
+        feed_of(&denied, &discovery),
+        Reading::Lost,
+        Reading::NotWatched,
+    ];
+    for (n, reading) in (0..).zip(readings) {
+        let judged = tracker.start(&[input(&prod, reading)], at(620 + 1500 * n));
+        // Readable by the time the answer arrives, which says nothing about the pass.
+        let now = [input(&prod, feed_of(&calm, &discovery))];
+        tracker.finish(judged, &now);
+        assert!(!tracker.checked.contains(PROD), "{n}");
+        let resolved = |r: &super::super::RecentAlert| matches!(r.event, AlertEvent::Resolved(_));
+        assert!(!tracker.recent().any(resolved), "{n}");
+    }
+}
+
+#[test]
+fn a_changed_grace_or_keep_watching_turned_off_withholds_an_outage() {
+    let prod = connected(PROD);
+    let start = || {
+        let mut tracker = AlertTracker::with_config("test".into(), short_outage());
+        let lost = [kept(&prod, Reading::Lost)];
+        assert!(tracker.observe(&lost, at(0)).is_empty());
+        let judged = tracker.start(&lost, at(10));
+        (tracker, judged)
+    };
+    let (mut tracker, judged) = start();
+    assert_eq!(
+        tracker.finish(judged, &[kept(&prod, Reading::Lost)]).len(),
+        1
+    );
+
+    let (mut tracker, judged) = start();
+    tracker.grace = SignedDuration::from_secs(60);
+    let lost = [kept(&prod, Reading::Lost)];
+    assert!(tracker.finish(judged, &lost).is_empty());
+    assert!(tracker.observe(&lost, at(59)).is_empty());
+    assert_eq!(tracker.observe(&lost, at(60)).len(), 1, "from the start");
+
+    let (mut tracker, judged) = start();
+    let off = [input(&prod, Reading::NotWatched)];
+    assert!(tracker.finish(judged, &off).is_empty());
+    assert!(tracker.observe(&off, at(20)).is_empty());
+    assert_eq!(tracker.recent().count(), 0);
+}
+
+#[test]
+fn a_message_about_several_clusters_leaves_out_those_changed_meanwhile() {
+    let clusters: Vec<ClusterSummary> = (0..8).map(|n| connected(&format!("c{n}"))).collect();
+    let discovery = complete();
+    let snapshots = |nodes: usize, now: Timestamp| -> Vec<TelemetrySnapshot> {
+        clusters
+            .iter()
+            .map(|cluster| {
+                let id = &cluster.info.name;
+                let nodes = (0..nodes).map(|n| bad_node(id, &format!("n{n}")));
+                snapshot(id, nodes.collect(), now)
+            })
+            .collect()
+    };
+    let (calm, bad) = (snapshots(0, at(0)), snapshots(8, at(600)));
+    let inputs = |snapshots| -> Vec<TrackerInput<'_>> {
+        let snapshots: &Vec<TelemetrySnapshot> = snapshots;
+        clusters
+            .iter()
+            .zip(snapshots)
+            .map(|(cluster, snapshot)| input(cluster, feed_of(snapshot, &discovery)))
+            .collect()
+    };
+    let combined = |tracker: &AlertTracker, delivery: &Delivery| {
+        tracker.recent().find_map(|r| match &r.event {
+            AlertEvent::FleetSummary(fleet) if r.delivery == *delivery => {
+                Some((fleet.first.to_string(), fleet.clusters, fleet.new))
+            }
+            _ => None,
+        })
+    };
+    let run = |change: &dyn Fn(&mut Vec<TrackerInput<'_>>)| {
+        let mut tracker = tracker();
+        tracker.observe(&inputs(&calm), at(0));
+        let judged = tracker.start(&inputs(&bad), at(600));
+        let mut now = inputs(&bad);
+        change(&mut now);
+        let sent = tracker.finish(judged, &now);
+        (tracker, sent)
+    };
+    let (tracker, _) = run(&|_| {});
+    let (first, all, new) = combined(&tracker, &Delivery::Sending).expect("one message");
+
+    let gone = |now: &mut Vec<TrackerInput<'_>>| now.retain(|input| *input.cluster != *first);
+    let (tracker, _) = run(&gone);
+    let (next, left, fewer) = combined(&tracker, &Delivery::Sending).expect("still one");
+    assert_ne!(next, first);
+    assert_eq!(left, all - 1);
+    assert!(fewer < new);
+
+    let mute = |now: &mut Vec<TrackerInput<'_>>| {
+        for input in now.iter_mut().filter(|input| *input.cluster == *first) {
+            input.deliver = false;
+            input.turned_off = 1;
+        }
+    };
+    let (tracker, sent) = run(&mute);
+    assert_eq!(
+        combined(&tracker, &Delivery::Sending),
+        Some((next, left, fewer))
+    );
+    assert!(sent.iter().all(|n| *n.cluster != *first), "{sent:?}");
+    let recorded = tracker
+        .recent()
+        .any(|r| *r.notification.cluster == *first && r.delivery == Delivery::Off);
+    assert!(recorded, "its own counts are in the inbox");
+}
+
+#[test]
+fn a_hold_down_counts_from_pass_starts_not_from_late_answers() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let mut tracker = tracker();
+    feed(&mut tracker, &prod, Vec::new(), at(0));
+    let mut waiting = bad_node(PROD, "n1");
+    waiting.configured_hold_down = Some(SignedDuration::from_secs(120));
+    let held = snapshot(PROD, vec![waiting], at(10));
+    let usual = [input(&prod, feed_of(&held, &discovery))];
+    // However late the first answer is taken, the wait runs from its pass.
+    let judged = tracker.start(&usual, at(10));
+    assert!(tracker.finish(judged, &usual).is_empty());
+    assert!(tracker.observe(&usual, at(129)).is_empty());
+    assert_eq!(tracker.observe(&usual, at(130)).len(), 1);
+}
+
+async fn center(
+    cx: &mut TestAppContext,
+    history: Option<IncidentStore>,
+) -> (tempfile::TempDir, Entity<AlertCenter>) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let model = t.model.clone();
+    let center = cx.update(|cx| {
+        cx.new(|cx| AlertCenter::with_history(model, Arc::new(FreedesktopSender), history, cx))
+    });
+    cx.run_until_parked();
+    (dir, center)
+}
+
+#[gpui_kit::test]
+async fn passes_run_one_at_a_time_and_one_asked_for_meanwhile_follows(cx: &mut TestAppContext) {
+    let (_dir, center) = center(cx, None).await;
+    let mut started = None;
+    center.update(cx, |center, cx| {
+        center.pass(cx);
+        assert!(center.judge.is_none(), "the pass has it");
+        assert!(center.running.is_some() && !center.pass_again);
+        // Only this test takes the answer.
+        let running = center.running.as_mut().unwrap();
+        running.taking = gpui_kit::Task::ready(());
+        started = Some(running.answer.clone());
+        // Neither starts a second pass beside it.
+        center.pass(cx);
+        center.pass(cx);
+        assert!(center.pass_again);
+        let running = center.running.as_ref().map(|r| r.answer.clone());
+        assert!(running.unwrap().same_channel(started.as_ref().unwrap()));
+    });
+    // The first answer starts the one pass that was asked for twice.
+    let (judge, judged) = started.unwrap().recv().await.unwrap();
+    center.update(cx, |center, cx| {
+        center.judged(judge, judged, cx);
+        assert!(center.running.is_some() && center.judge.is_none());
+        assert!(!center.pass_again);
+    });
+    cx.run_until_parked();
+    center.read_with(cx, |center, _| {
+        assert!(center.running.is_none() && center.judge.is_some());
+    });
+}
+
+/// Puts a pass under way that found a problem on the first cluster, and returns how to answer it.
+fn under_way(center: &mut AlertCenter, cx: &gpui_kit::App) -> impl FnOnce() + use<> {
+    let (mut view, _) = center.view(cx);
+    // As the cluster will be found when the answer is taken.
+    view.clusters[0].followed = true;
+    let cluster = Arc::clone(&view.clusters[0].cluster);
+    let problem = bad_node(&cluster, "n1");
+    let event = AlertEvent::Raised(flint_core::alerts::Alert {
+        cluster: Arc::clone(&cluster),
+        key: key(&problem),
+        affected: 1,
+        summary: problem.summary(),
+    });
+    let judged = Judged {
+        view,
+        now: Timestamp::now(),
+        found: Found {
+            events: vec![(cluster, event)],
+            ..Found::default()
+        },
+    };
+    let judge = center.judge.take().expect("no pass is running");
+    let (done, answer) = async_channel::bounded(1);
+    center.running = Some(Running {
+        answer,
+        taking: gpui_kit::Task::ready(()),
+    });
+    move || {
+        assert!(done.try_send((judge, judged)).is_ok());
+    }
+}
+
+#[gpui_kit::test]
+async fn quitting_records_what_the_pass_under_way_finds(cx: &mut TestAppContext) {
+    let history = tempfile::tempdir().unwrap();
+    let store = IncidentStore::new(history.path());
+    let (_dir, center) = center(cx, Some(store)).await;
+    let followed = center.read_with(cx, |center, cx| center.view(cx).0.clusters[0].followed);
+    assert!(followed, "the open cluster has a feed");
+    let (answer, saving) = center.update(cx, |center, cx| {
+        let context = center.model.read(cx).clusters[0].info.name.clone();
+        center.summary_alert_for_test(&context, cx);
+        let answer = under_way(center, cx);
+        (answer, center.save_on_quit(cx))
+    });
+    cx.run_until_parked();
+    let saved = incident_history::load(history.path());
+    assert_eq!(saved.len(), 1, "what was known is saved without waiting");
+
+    answer();
+    saving.await;
+    let saved = incident_history::load(history.path());
+    assert_eq!(saved.len(), 2);
+    let found = saved
+        .iter()
+        .find(|i| matches!(i.event, AlertEvent::Raised(_)));
+    assert_eq!(found.unwrap().delivery, IncidentDelivery::Unanswered);
+    assert!(!found.unwrap().acknowledged);
+}
+
+#[test]
+#[ignore = "prints how long a pass takes on the UI thread and off it"]
+fn measure_a_pass_over_12500_problems_on_and_off_the_ui_thread() {
+    use std::time::{Duration, Instant};
+    const PASSES: u32 = 20;
+    let prod = connected(PROD);
+    let discovery = Arc::new(complete());
+    let large = Arc::new(large_snapshot(PROD, at(1)));
+    let mut inbox = super::AlertTracker::new("test".into());
+    let mut judge = AlertJudge::new(AlertConfig::default());
+    let calm = Arc::new(snapshot(PROD, Vec::new(), at(0)));
+    let (mut on, mut off) = (Duration::ZERO, Duration::ZERO);
+    for pass in 0..PASSES + 3 {
+        if pass == 3 {
+            (on, off) = (Duration::ZERO, Duration::ZERO);
+        }
+        let source = if pass == 0 { &calm } else { &large };
+        let started = Instant::now();
+        let held = super::Held::Feed {
+            snapshot: Arc::clone(source),
+            discovery: Some(Arc::clone(&discovery)),
+        };
+        let view = super::View {
+            grace: AlertConfig::default().coverage_loss_after,
+            clusters: vec![input(&prod, held.reading()).standing()],
+        };
+        let now = at(i64::from(pass));
+        let unacknowledged = inbox.begin(&view, held.suppresses(), now);
+        let later = view.clone();
+        let input = PassInput {
+            view,
+            held: vec![held],
+            unacknowledged,
+            now,
+        };
+        on += started.elapsed();
+        let started = Instant::now();
+        let judged = input.judge(&mut judge);
+        off += started.elapsed();
+        let started = Instant::now();
+        inbox.apply(judged, &later, &mut judge);
+        on += started.elapsed();
+    }
+    eprintln!(
+        "a pass: {:?} on the UI thread, {:?} off it",
+        on / PASSES,
+        off / PASSES
+    );
+    assert!(inbox.recent().count() > 0);
+}

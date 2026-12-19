@@ -74,6 +74,7 @@
 
 // module-tests: alerts_tests.rs
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -85,7 +86,7 @@ use serde::{Deserialize, Serialize};
 use crate::external_secrets::EsKind;
 use crate::problems::{
     ExternalSecretsIssue, HelmIssue, Problem, ProblemId, ProblemKind, ProblemOwner,
-    ProblemSeverity, ProblemSubject, Scaler, ScalingIssue,
+    ProblemSeverity, ProblemSubject, Scaler, ScalingIssue, WorkloadKind,
 };
 
 /// How long a group must stay absent before it resolves and can raise again.
@@ -185,13 +186,198 @@ pub enum AlertSubject {
 
 impl AlertSubject {
     pub(crate) fn is_bounded(&self) -> bool {
+        self.borrowed().is_bounded()
+    }
+
+    fn borrowed(&self) -> SubjectRef<'_> {
         match self {
-            Self::Workload { namespace, owner } => {
-                namespace.len() <= MAX_NAME_BYTES
-                    && [&owner.group, &owner.kind, &owner.name]
-                        .iter()
-                        .all(|part| part.len() <= MAX_NAME_BYTES)
+            Self::Workload { namespace, owner } => SubjectRef::owned_by(namespace, owner),
+            Self::Pod { namespace, name } => SubjectRef::Pod { namespace, name },
+            Self::Job { namespace, name } => SubjectRef::Job { namespace, name },
+            Self::Node { name } => SubjectRef::Node { name },
+            Self::Scaler {
+                scaler,
+                namespace,
+                name,
+            } => SubjectRef::Scaler {
+                scaler: *scaler,
+                namespace,
+                name,
+            },
+            Self::ExternalSecrets {
+                kind,
+                namespace,
+                name,
+            } => SubjectRef::ExternalSecrets {
+                kind: *kind,
+                namespace: namespace.as_deref(),
+                name,
+            },
+            Self::GitOps {
+                kind,
+                namespace,
+                name,
+            } => SubjectRef::GitOps {
+                kind: *kind,
+                namespace,
+                name,
+            },
+            Self::HelmRelease { namespace, name } => SubjectRef::HelmRelease { namespace, name },
+        }
+    }
+}
+
+/// An [`AlertSubject`] that borrows its names, so a pass can group thousands of problems without
+/// copying one. It has the variants and fields of [`AlertSubject`] in the same order, so both
+/// sort alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum SubjectRef<'a> {
+    Workload {
+        namespace: &'a str,
+        group: &'a str,
+        kind: &'a str,
+        name: &'a str,
+    },
+    Pod {
+        namespace: &'a str,
+        name: &'a str,
+    },
+    Job {
+        namespace: &'a str,
+        name: &'a str,
+    },
+    Node {
+        name: &'a str,
+    },
+    Scaler {
+        scaler: Scaler,
+        namespace: &'a str,
+        name: &'a str,
+    },
+    ExternalSecrets {
+        kind: EsKind,
+        namespace: Option<&'a str>,
+        name: &'a str,
+    },
+    GitOps {
+        kind: crate::problems::GitOpsKind,
+        namespace: &'a str,
+        name: &'a str,
+    },
+    HelmRelease {
+        namespace: &'a str,
+        name: &'a str,
+    },
+}
+
+impl<'a> SubjectRef<'a> {
+    fn owned_by(namespace: &'a str, owner: &'a ProblemOwner) -> Self {
+        Self::Workload {
+            namespace,
+            group: &owner.group,
+            kind: &owner.kind,
+            name: &owner.name,
+        }
+    }
+
+    /// What an alert about `subject`, under `owner` when it has one, is about.
+    fn of(subject: &'a ProblemSubject, owner: Option<&'a ProblemOwner>) -> Self {
+        match (subject, owner) {
+            (ProblemSubject::Node { name, .. }, _) => Self::Node { name },
+            (ProblemSubject::ExternalSecrets(subject), _) => Self::ExternalSecrets {
+                kind: subject.kind,
+                namespace: subject.namespace.as_deref(),
+                name: &subject.name,
+            },
+            (
+                ProblemSubject::GitOps {
+                    kind,
+                    namespace,
+                    name,
+                    ..
+                },
+                _,
+            ) => Self::GitOps {
+                kind: *kind,
+                namespace,
+                name,
+            },
+            (ProblemSubject::HelmRelease { namespace, name }, _) => {
+                Self::HelmRelease { namespace, name }
             }
+            // Each NodeClaim is one node: many stuck at once are one NodePool's trouble.
+            (
+                ProblemSubject::Scaler {
+                    scaler: Scaler::NodeClaim,
+                    ..
+                },
+                Some(pool),
+            ) => Self::Scaler {
+                scaler: Scaler::NodePool,
+                namespace: "",
+                name: &pool.name,
+            },
+            (
+                ProblemSubject::Scaler {
+                    scaler,
+                    namespace,
+                    name,
+                    ..
+                },
+                _,
+            ) => Self::Scaler {
+                scaler: *scaler,
+                namespace,
+                name,
+            },
+            (
+                ProblemSubject::Container { namespace, .. }
+                | ProblemSubject::Pod { namespace, .. }
+                | ProblemSubject::Job { namespace, .. },
+                Some(owner),
+            ) => Self::owned_by(namespace, owner),
+            (
+                ProblemSubject::Workload {
+                    kind,
+                    namespace,
+                    name,
+                    ..
+                },
+                _,
+            ) => Self::Workload {
+                namespace,
+                group: WorkloadKind::GROUP,
+                kind: kind.name(),
+                name,
+            },
+            (ProblemSubject::Container { namespace, pod, .. }, None) => Self::Pod {
+                namespace,
+                name: pod,
+            },
+            (
+                ProblemSubject::Pod {
+                    namespace, name, ..
+                },
+                None,
+            ) => Self::Pod { namespace, name },
+            (
+                ProblemSubject::Job {
+                    namespace, name, ..
+                },
+                None,
+            ) => Self::Job { namespace, name },
+        }
+    }
+
+    fn is_bounded(self) -> bool {
+        let fits = |part: &str| part.len() <= MAX_NAME_BYTES;
+        match self {
+            Self::Workload {
+                namespace,
+                group,
+                kind,
+                name,
+            } => [namespace, group, kind, name].into_iter().all(fits),
             Self::Pod { namespace, name }
             | Self::Job { namespace, name }
             | Self::GitOps {
@@ -200,16 +386,71 @@ impl AlertSubject {
             | Self::HelmRelease { namespace, name }
             | Self::Scaler {
                 namespace, name, ..
-            } => namespace.len() <= MAX_NAME_BYTES && name.len() <= MAX_NAME_BYTES,
-            Self::Node { name } => name.len() <= MAX_NAME_BYTES,
+            } => fits(namespace) && fits(name),
+            Self::Node { name } => fits(name),
             Self::ExternalSecrets {
                 namespace, name, ..
-            } => {
-                name.len() <= MAX_NAME_BYTES
-                    && namespace
-                        .as_ref()
-                        .is_none_or(|ns| ns.len() <= MAX_NAME_BYTES)
-            }
+            } => fits(name) && namespace.is_none_or(fits),
+        }
+    }
+
+    fn to_subject(self) -> AlertSubject {
+        match self {
+            Self::Workload {
+                namespace,
+                group,
+                kind,
+                name,
+            } => AlertSubject::Workload {
+                namespace: namespace.to_owned(),
+                owner: ProblemOwner {
+                    group: group.to_owned(),
+                    kind: kind.to_owned(),
+                    name: name.to_owned(),
+                },
+            },
+            Self::Pod { namespace, name } => AlertSubject::Pod {
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+            },
+            Self::Job { namespace, name } => AlertSubject::Job {
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+            },
+            Self::Node { name } => AlertSubject::Node {
+                name: name.to_owned(),
+            },
+            Self::Scaler {
+                scaler,
+                namespace,
+                name,
+            } => AlertSubject::Scaler {
+                scaler,
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+            },
+            Self::ExternalSecrets {
+                kind,
+                namespace,
+                name,
+            } => AlertSubject::ExternalSecrets {
+                kind,
+                namespace: namespace.map(str::to_owned),
+                name: name.to_owned(),
+            },
+            Self::GitOps {
+                kind,
+                namespace,
+                name,
+            } => AlertSubject::GitOps {
+                kind,
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+            },
+            Self::HelmRelease { namespace, name } => AlertSubject::HelmRelease {
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+            },
         }
     }
 }
@@ -221,105 +462,37 @@ pub struct AlertKey {
     pub subject: AlertSubject,
 }
 
-/// The alert group of a problem. A workload's own problem is keyed by the workload itself.
-pub(crate) fn key_of(problem: &Problem) -> AlertKey {
-    AlertKey::of(problem.kind(), &problem.id.subject, problem.owner.as_ref())
+/// An [`AlertKey`] that borrows its names: what a pass groups problems by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct KeyRef<'a> {
+    kind: ProblemKind,
+    subject: SubjectRef<'a>,
 }
 
-/// [`AlertKey::of`], once the problem's parts are known.
-fn subject_of(subject: &ProblemSubject, owner: Option<&ProblemOwner>) -> AlertSubject {
-    match (subject, owner) {
-        (ProblemSubject::Node { name, .. }, _) => AlertSubject::Node { name: name.clone() },
-        (ProblemSubject::ExternalSecrets(subject), _) => AlertSubject::ExternalSecrets {
-            kind: subject.kind,
-            namespace: subject.namespace.clone(),
-            name: subject.name.clone(),
-        },
-        (
-            ProblemSubject::GitOps {
-                kind,
-                namespace,
-                name,
-                ..
-            },
-            _,
-        ) => AlertSubject::GitOps {
-            kind: *kind,
-            namespace: namespace.clone(),
-            name: name.clone(),
-        },
-        (ProblemSubject::HelmRelease { namespace, name }, _) => AlertSubject::HelmRelease {
-            namespace: namespace.clone(),
-            name: name.clone(),
-        },
-        // Each NodeClaim is one node: many stuck at once are one NodePool's trouble.
-        (
-            ProblemSubject::Scaler {
-                scaler: Scaler::NodeClaim,
-                ..
-            },
-            Some(pool),
-        ) => AlertSubject::Scaler {
-            scaler: Scaler::NodePool,
-            namespace: String::new(),
-            name: pool.name.clone(),
-        },
-        (
-            ProblemSubject::Scaler {
-                scaler,
-                namespace,
-                name,
-                ..
-            },
-            _,
-        ) => AlertSubject::Scaler {
-            scaler: *scaler,
-            namespace: namespace.clone(),
-            name: name.clone(),
-        },
-        (
-            ProblemSubject::Container { namespace, .. }
-            | ProblemSubject::Pod { namespace, .. }
-            | ProblemSubject::Job { namespace, .. },
-            Some(owner),
-        ) => AlertSubject::Workload {
-            namespace: namespace.clone(),
-            owner: owner.clone(),
-        },
-        (
-            ProblemSubject::Workload {
-                kind,
-                namespace,
-                name,
-                ..
-            },
-            _,
-        ) => AlertSubject::Workload {
-            namespace: namespace.clone(),
-            owner: ProblemOwner::workload(*kind, name),
-        },
-        (ProblemSubject::Container { namespace, pod, .. }, None)
-        | (
-            ProblemSubject::Pod {
-                namespace,
-                name: pod,
-                ..
-            },
-            None,
-        ) => AlertSubject::Pod {
-            namespace: namespace.clone(),
-            name: pod.clone(),
-        },
-        (
-            ProblemSubject::Job {
-                namespace, name, ..
-            },
-            None,
-        ) => AlertSubject::Job {
-            namespace: namespace.clone(),
-            name: name.clone(),
-        },
+impl<'a> KeyRef<'a> {
+    fn of(kind: ProblemKind, subject: &'a ProblemSubject, owner: Option<&'a ProblemOwner>) -> Self {
+        Self {
+            kind: alert_kind(kind),
+            subject: SubjectRef::of(subject, owner),
+        }
     }
+
+    /// The alert group of a problem. A workload's own problem is keyed by the workload itself.
+    fn of_problem(problem: &'a Problem) -> Self {
+        Self::of(problem.kind(), &problem.id.subject, problem.owner.as_ref())
+    }
+
+    fn to_key(self) -> AlertKey {
+        AlertKey {
+            kind: self.kind,
+            subject: self.subject.to_subject(),
+        }
+    }
+}
+
+/// The alert group of a problem, as an owned key.
+pub(crate) fn key_of(problem: &Problem) -> AlertKey {
+    KeyRef::of_problem(problem).to_key()
 }
 
 /// The kind an alert is keyed by. A ScaledObject's two issues are one alert: its own failure and
@@ -347,9 +520,13 @@ impl AlertKey {
     /// The alert a problem of `kind` about `subject`, under `owner` when its owner is known,
     /// raises: what a problem list row names, so its row can find its alert.
     pub fn of(kind: ProblemKind, subject: &ProblemSubject, owner: Option<&ProblemOwner>) -> Self {
-        Self {
-            kind: alert_kind(kind),
-            subject: subject_of(subject, owner),
+        KeyRef::of(kind, subject, owner).to_key()
+    }
+
+    fn borrowed(&self) -> KeyRef<'_> {
+        KeyRef {
+            kind: self.kind,
+            subject: self.subject.borrowed(),
         }
     }
 
@@ -836,42 +1013,46 @@ impl FleetBudget {
         Some(event)
     }
 
-    /// Everything held, at most once per window: a single cluster's as its own summary.
-    fn take_combined(&mut self) -> Option<AlertEvent> {
+    /// Everything held, by cluster name and at most once per window.
+    fn take_held(&mut self) -> Vec<AlertSummary> {
         if self.combined_sent || self.held.is_empty() {
-            return None;
+            return Vec::new();
         }
         self.combined_sent = true;
-        let held = std::mem::take(&mut self.held);
-        let clusters = saturating_u32(held.len());
-        let first = held.keys().next().map(Arc::clone)?;
-        let total = held
-            .values()
-            .fold(HeldCounts::default(), |sum, one| HeldCounts {
-                new: sum.new.saturating_add(one.new),
-                resolved: sum.resolved.saturating_add(one.resolved),
-                untracked: sum.untracked.saturating_add(one.untracked),
-                highest: sum.highest.max(one.highest),
-            });
-        Some(if clusters == 1 {
-            AlertEvent::Summary(AlertSummary {
-                cluster: first,
-                new: total.new,
-                resolved: total.resolved,
-                untracked: total.untracked,
-                highest: total.highest,
+        std::mem::take(&mut self.held)
+            .into_iter()
+            .map(|(cluster, held)| AlertSummary {
+                cluster,
+                new: held.new,
+                resolved: held.resolved,
+                untracked: held.untracked,
+                highest: held.highest,
             })
-        } else {
-            AlertEvent::FleetSummary(FleetSummary {
-                first,
-                clusters,
-                new: total.new,
-                resolved: total.resolved,
-                untracked: total.untracked,
-                highest: total.highest,
-            })
-        })
+            .collect()
     }
+}
+
+/// One message for the summaries of several clusters, in their order: a single cluster's is sent
+/// as its own.
+pub fn combine_summaries(mut held: Vec<AlertSummary>) -> Option<AlertEvent> {
+    if held.len() < 2 {
+        return held.pop().map(AlertEvent::Summary);
+    }
+    let mut total = FleetSummary {
+        first: Arc::clone(&held[0].cluster),
+        clusters: saturating_u32(held.len()),
+        new: 0,
+        resolved: 0,
+        untracked: 0,
+        highest: None,
+    };
+    for one in &held {
+        total.new = total.new.saturating_add(one.new);
+        total.resolved = total.resolved.saturating_add(one.resolved);
+        total.untracked = total.untracked.saturating_add(one.untracked);
+        total.highest = total.highest.max(one.highest);
+    }
+    Some(AlertEvent::FleetSummary(total))
 }
 
 impl ClusterState {
@@ -966,6 +1147,8 @@ pub struct ClusterHistory(ClusterState);
 
 /// A group seen in the current pass.
 struct Seen {
+    /// It updated a tracked group, so it is not new.
+    known: Cell<bool>,
     affected: u32,
     summary: &'static str,
 }
@@ -1160,9 +1343,69 @@ impl AlertEngine {
     }
 
     /// What the app-wide budget held back, at most once per window. Call after each full pass.
-    pub fn take_fleet_summary(&mut self, now: Timestamp) -> Option<AlertEvent> {
+    /// [`combine_summaries`] makes them one message.
+    pub fn take_fleet_summaries(&mut self, now: Timestamp) -> Vec<AlertSummary> {
         self.fleet.roll(now, &self.config);
-        self.fleet.take_combined()
+        self.fleet.take_held()
+    }
+
+    /// Takes back an event of the last pass that the caller could not use, because its cluster
+    /// changed while the pass ran. Nothing is lost and nothing is sent twice: a pass that still
+    /// finds the same sends it again. Give several back newest first. A [`FleetSummary`] is taken
+    /// back as the [`AlertSummary`] of each cluster in it.
+    ///
+    /// - A raised group is forgotten, so it raises again where it is still seen.
+    /// - A resolved group is [`OpenAlertState::Unknown`], as after any gap in its data, so it
+    ///   resolves after a full cooldown clear.
+    pub fn retract(&mut self, event: &AlertEvent) {
+        let cluster = match event {
+            AlertEvent::Raised(alert) | AlertEvent::Resolved(alert) => &alert.cluster,
+            AlertEvent::Summary(summary) => &summary.cluster,
+            AlertEvent::ClusterUnavailable { cluster, .. }
+            | AlertEvent::ClusterAvailable { cluster } => cluster,
+            AlertEvent::FleetSummary(_) => return,
+        };
+        let Some(state) = self.clusters.get_mut(cluster) else {
+            return;
+        };
+        match event {
+            AlertEvent::Raised(alert) => {
+                state.tracked.remove(&alert.key);
+                state.window.raised = state.window.raised.saturating_sub(1);
+                self.fleet.raised = self.fleet.raised.saturating_sub(1);
+            }
+            AlertEvent::Resolved(alert) => {
+                state.tracked.insert(
+                    alert.key.clone(),
+                    Tracked {
+                        status: Status::Unknown,
+                        raised: true,
+                        affected: alert.affected,
+                        summary: alert.summary,
+                    },
+                );
+                state.window.resolved = state.window.resolved.saturating_sub(1);
+                self.fleet.resolved = self.fleet.resolved.saturating_sub(1);
+            }
+            AlertEvent::Summary(summary) => {
+                let window = &mut state.window;
+                window.pending_new += summary.new;
+                window.pending_resolved += summary.resolved;
+                window.pending_untracked += summary.untracked;
+                window.pending_highest = window.pending_highest.max(summary.highest);
+                window.summary_sent = false;
+            }
+            AlertEvent::ClusterUnavailable { .. } => {
+                state.unavailable_reported = false;
+                state.unavailable_announced = None;
+                self.availability.sent = self.availability.sent.saturating_sub(1);
+            }
+            AlertEvent::ClusterAvailable { .. } => {
+                state.unavailable_reported = true;
+                self.availability.sent = self.availability.sent.saturating_sub(1);
+            }
+            AlertEvent::FleetSummary(_) => {}
+        }
     }
 
     /// The groups tracked for a cluster, most urgent first.
@@ -1183,7 +1426,7 @@ impl AlertEngine {
                 affected: entry.affected,
             })
             .collect();
-        open.sort_by(|a, b| alert_order(&a.key).cmp(&alert_order(&b.key)));
+        open.sort_by(|a, b| alert_order(a.key.borrowed()).cmp(&alert_order(b.key.borrowed())));
         open
     }
 
@@ -1269,15 +1512,8 @@ impl AlertEngine {
         }
 
         let waiting = update_hold_downs(state, cluster, problems, &coverage, now, &config);
-        let (mut seen, mut untracked) = group(cluster, problems, unchecked, &waiting);
-        let resolved = update_tracked(
-            state,
-            &mut seen,
-            &coverage,
-            &unverified,
-            now,
-            config.cooldown,
-        );
+        let (seen, mut untracked) = group(cluster, problems, unchecked, &waiting);
+        let resolved = update_tracked(state, &seen, &coverage, &unverified, now, config.cooldown);
         for (key, entry) in resolved {
             if !entry.raised {
                 continue;
@@ -1290,8 +1526,12 @@ impl AlertEngine {
             }
         }
 
-        let mut new: Vec<(AlertKey, Seen)> = seen.into_iter().collect();
-        new.sort_by(|(a, _), (b, _)| alert_order(a).cmp(&alert_order(b)));
+        // A group is copied to its own key only once it is tracked.
+        let mut new: Vec<(KeyRef<'_>, Seen)> = seen
+            .into_iter()
+            .filter(|(_, group)| !group.known.get())
+            .collect();
+        new.sort_by(|(a, _), (b, _)| alert_order(*a).cmp(&alert_order(*b)));
         let mut over_capacity = HashSet::new();
         let first_checked: Vec<ProblemKind> = ALL_KINDS
             .into_iter()
@@ -1303,6 +1543,7 @@ impl AlertEngine {
                 over_capacity.insert(key.kind);
                 continue;
             }
+            let key = key.to_key();
             let baseline = !config.alert_on_existing
                 && (!state.baselined.contains(&key.kind)
                     || state.baseline_pending.contains(&key)
@@ -1380,7 +1621,7 @@ impl AlertEngine {
 }
 
 /// Most urgent first, then by key, so results do not depend on snapshot or hash order.
-fn alert_order(key: &AlertKey) -> (Reverse<ProblemSeverity>, &AlertKey) {
+fn alert_order(key: KeyRef<'_>) -> (Reverse<ProblemSeverity>, KeyRef<'_>) {
     (Reverse(key.kind.severity()), key)
 }
 
@@ -1495,6 +1736,12 @@ fn update_hold_downs<'a>(
     let unchecked = coverage.unchecked.as_slice();
     let mut present = HashSet::new();
     let mut waiting = HashSet::new();
+    let open: HashSet<KeyRef<'_>> = state
+        .tracked
+        .iter()
+        .filter(|(_, entry)| !entry.cooldown_over(now, config.cooldown))
+        .map(|(key, _)| key.borrowed())
+        .collect();
     for problem in problems {
         if *problem.id.cluster != **cluster || unchecked.contains(&problem.kind()) {
             continue;
@@ -1515,11 +1762,7 @@ fn update_hold_downs<'a>(
             continue;
         }
         let baseline = !config.alert_on_existing && !state.baselined.contains(&problem.kind());
-        let open = state
-            .tracked
-            .get(&key_of(problem))
-            .is_some_and(|entry| !entry.cooldown_over(now, config.cooldown));
-        if !baseline && !open {
+        if !baseline && !open.contains(&KeyRef::of_problem(problem)) {
             waiting.insert(&problem.id);
         }
     }
@@ -1530,14 +1773,15 @@ fn update_hold_downs<'a>(
 }
 
 /// Groups a pass by key, returning the groups and how many problems of each kind cannot be kept.
-/// Problems in `waiting`, and those of unknown owner, are left out, as if not yet seen.
-fn group(
+/// Problems in `waiting`, and those of unknown owner, are left out, as if not yet seen. Copies no
+/// name, so a problem already known costs no allocation.
+fn group<'a>(
     cluster: &Arc<str>,
-    problems: &[Problem],
+    problems: &'a [Problem],
     unchecked: &[ProblemKind],
     waiting: &HashSet<&ProblemId>,
-) -> (HashMap<AlertKey, Seen>, HashMap<ProblemKind, u32>) {
-    let mut seen: HashMap<AlertKey, Seen> = HashMap::new();
+) -> (HashMap<KeyRef<'a>, Seen>, HashMap<ProblemKind, u32>) {
+    let mut seen: HashMap<KeyRef<'a>, Seen> = HashMap::new();
     let mut oversized: HashMap<ProblemKind, u32> = HashMap::new();
     for problem in problems {
         if *problem.id.cluster != **cluster
@@ -1547,7 +1791,7 @@ fn group(
         {
             continue;
         }
-        let key = key_of(problem);
+        let key = KeyRef::of_problem(problem);
         if !key.subject.is_bounded() {
             *oversized.entry(key.kind).or_default() += 1;
             continue;
@@ -1563,21 +1807,31 @@ fn group(
                 group.affected = group.affected.saturating_add(affected);
                 group.summary = group.summary.min(summary);
             })
-            .or_insert(Seen { affected, summary });
+            .or_insert(Seen {
+                known: Cell::new(false),
+                affected,
+                summary,
+            });
     }
     (seen, oversized)
 }
 
-/// Updates known groups from a pass, removing them from `seen` and returning those that resolved.
+/// Updates known groups from a pass, marking them known in `seen`, and returns those that
+/// resolved.
 fn update_tracked(
     state: &mut ClusterState,
-    seen: &mut HashMap<AlertKey, Seen>,
+    seen: &HashMap<KeyRef<'_>, Seen>,
     coverage: &Coverage<'_>,
     unverified: &HashSet<&AlertKey>,
     now: Timestamp,
     cooldown: SignedDuration,
 ) -> Vec<(AlertKey, Tracked)> {
     let mut resolved = Vec::new();
+    let take = |key: &AlertKey| {
+        let group = seen.get(&key.borrowed())?;
+        group.known.set(true);
+        Some((group.affected, group.summary))
+    };
     state.tracked.retain(|key, entry| {
         if coverage.unchecked.contains(&key.kind) {
             entry.status = Status::Unknown;
@@ -1586,11 +1840,11 @@ fn update_tracked(
         if unverified.contains(key) || coverage.may_hide(key) {
             // A problem found is established even if the rest could not be verified, such as
             // one the operator itself reports: it updates the alert instead of raising it again.
-            match seen.remove(key) {
-                Some(group) => {
+            match take(key) {
+                Some((affected, summary)) => {
                     entry.status = Status::Open;
-                    entry.affected = group.affected;
-                    entry.summary = group.summary;
+                    entry.affected = affected;
+                    entry.summary = summary;
                 }
                 None => entry.status = Status::Unknown,
             }
@@ -1602,10 +1856,10 @@ fn update_tracked(
         };
         // A group back after its deadline stays in `seen`, to raise as a new occurrence.
         let expired = entry.cooldown_over(now, cooldown);
-        if let Some(group) = (!expired).then(|| seen.remove(key)).flatten() {
+        if let Some((affected, summary)) = (!expired).then(|| take(key)).flatten() {
             entry.status = Status::Open;
-            entry.affected = group.affected;
-            entry.summary = group.summary;
+            entry.affected = affected;
+            entry.summary = summary;
             return true;
         }
         let since = clearing_since.unwrap_or(now);
@@ -1616,7 +1870,7 @@ fn update_tracked(
         entry.status = Status::Clearing { since };
         true
     });
-    resolved.sort_by(|(a, _), (b, _)| alert_order(a).cmp(&alert_order(b)));
+    resolved.sort_by(|(a, _), (b, _)| alert_order(a.borrowed()).cmp(&alert_order(b.borrowed())));
     resolved
 }
 
