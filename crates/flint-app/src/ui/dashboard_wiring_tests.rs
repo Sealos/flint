@@ -1565,3 +1565,41 @@ fn a_short_deployment_shows_while_daemonsets_cannot_be_read() {
         sets[0].line
     );
 }
+
+// #1166: a view of one cluster follows that cluster's telemetry, so the others' changes don't
+// wake it. Only what shows every cluster (Home and the sidebar, the alerts) follows them all.
+#[gpui_kit::test]
+async fn views_of_one_cluster_follow_only_its_telemetry(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
+    let followers = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        let (alpha, all) = core.telemetry_followers_for_tests("kind-alpha");
+        (
+            alpha,
+            core.telemetry_followers_for_tests("kind-beta").0,
+            all,
+        )
+    };
+    t.connect_alpha(cx, standard_sections()).await;
+    let (before, beta, all) = followers(cx);
+    assert_eq!(beta, 0);
+
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    assert!(dashboard(cx, &t).is_some());
+    assert_eq!(followers(cx), (before + 1, 0, all), "the overview");
+
+    t.open_pods(cx, &[("default", "web-0", 0)]).await;
+    let (with_list, beta, now_all) = followers(cx);
+    assert!(with_list > 0, "the pod list");
+    assert_eq!((beta, now_all), (0, all));
+
+    t.dispatch(
+        cx,
+        "workspace::ShowHelmReleases",
+        json!({"cluster": "kind-alpha"}),
+    )
+    .unwrap();
+    assert_eq!(followers(cx), (with_list + 1, 0, all), "the Helm tab");
+}
