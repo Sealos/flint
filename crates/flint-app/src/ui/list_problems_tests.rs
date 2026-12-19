@@ -1418,3 +1418,27 @@ fn an_unverified_target_leaves_the_count_unknown_and_the_filter_working() {
     assert!(filter.hides(&kind, "c", &row("healthy", "uid-healthy")));
     assert!(!filter.hides(&kind, "c", &row("pending", "uid-pending")));
 }
+
+#[test]
+fn an_unknown_toolbar_width_is_wide_and_not_compact() {
+    // Before the first layout nothing is measured: a wide list must not flash the compact toolbar.
+    assert!(!super::compact_toolbar(None));
+    assert!(!super::problems::icon_only(None));
+    assert!(super::compact_toolbar(Some(499.)));
+    assert!(!super::compact_toolbar(Some(500.)));
+    assert!(super::problems::icon_only(Some(359.)));
+    assert!(!super::problems::icon_only(Some(360.)));
+}
+
+#[test]
+fn the_icon_only_problems_toggle_shows_its_state_by_shape() {
+    use gpui_kit::component::IconName;
+    assert!(matches!(
+        super::problems::icon_only_icon(true),
+        IconName::Check
+    ));
+    assert!(matches!(
+        super::problems::icon_only_icon(false),
+        IconName::TriangleAlert
+    ));
+}

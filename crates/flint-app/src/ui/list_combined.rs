@@ -25,7 +25,7 @@ use flint_core::settings::SavedColumnWidths;
 use flint_core::table::unix_now;
 use gpui_kit::base::{TestSupportExt as _, TestTextExt as _};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -58,7 +58,7 @@ use super::{
     tabular_figures, unlisted_text,
 };
 
-const FILTER_PLACEHOLDER: &str = "(/) Filter by name, cluster…";
+const FILTER_TOOLTIP: &str = "Filter by name, cluster, label, managed";
 
 /// Selects a row by its cluster and uid, as clicking it does.
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, Action)]
@@ -230,6 +230,8 @@ pub struct CombinedResourceList {
     dirty: bool,
     remeasure: bool,
     pub(in super::super) drawn: Vec<(usize, f32)>,
+    width_probe: super::WidthProbe,
+    /// The pane width this frame was laid out for, at the default text size.
     laid_out_width: Option<f32>,
     /// How much bigger than the default the text was last drawn ([`text_size::zoom`]).
     zoom: f32,
@@ -254,7 +256,8 @@ impl CombinedResourceList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(FILTER_PLACEHOLDER));
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder(super::FILTER_PLACEHOLDER));
         let on_filter = cx.subscribe_in(&filter, window, |this, input, event, _, cx| {
             if let InputEvent::Change = event {
                 this.suspended_text = None;
@@ -320,6 +323,7 @@ impl CombinedResourceList {
             dirty: false,
             remeasure: false,
             drawn: Vec::new(),
+            width_probe: super::WidthProbe::default(),
             laid_out_width: None,
             zoom: 1.,
             scroll: UniformListScrollHandle::new(),
@@ -1716,25 +1720,8 @@ impl CombinedResourceList {
 
     fn render_toolbar(&self, theme: &Theme) -> impl IntoElement {
         let wide = list_model::has_wide_columns(&self.shown.columns);
-        h_flex()
-            .h(px(super::super::workspace::HEADER_HEIGHT))
-            .px_3()
-            .gap_2()
-            .flex_none()
-            .min_w_0()
-            .overflow_hidden()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .flex_shrink(1.)
-                    .min_w(px(40.))
-                    .max_w(px(200.))
-                    .truncate()
-                    .child(self.label.clone()),
-            )
+        let compact = super::compact_toolbar(self.laid_out_width);
+        super::toolbar(theme, self.label.clone(), compact)
             .child(
                 div()
                     .id("row-count")
@@ -1753,7 +1740,9 @@ impl CombinedResourceList {
                 Button::new("toggle-group-by-cluster")
                     .xsmall()
                     .ghost()
-                    .label("Group by Cluster")
+                    .label(if compact { "Group" } else { "Group by Cluster" })
+                    .accessibility_label("Group by Cluster")
+                    .tooltip("Group by Cluster")
                     .selected(self.query.group_by_cluster)
                     .on_click(registry::on_click_in(
                         self.focus.clone(),
@@ -1761,9 +1750,11 @@ impl CombinedResourceList {
                     )),
             )
             .when(self.has_problem_filter(), |el| {
-                el.child(problems::toggle_button(self.problems.is_on()).on_click(
-                    registry::on_click_in(self.focus.clone(), ToggleCombinedProblems),
-                ))
+                el.child(
+                    problems::toggle_button(self.problems.is_on(), self.laid_out_width).on_click(
+                        registry::on_click_in(self.focus.clone(), ToggleCombinedProblems),
+                    ),
+                )
             })
             .when(wide, |el| {
                 el.child(
@@ -1786,20 +1777,12 @@ impl CombinedResourceList {
             .when(self.namespaced(), |el| {
                 el.child(super::namespace_button(self.namespaces()))
             })
-            .child(
-                div()
-                    .w(px(240.))
-                    .min_w(px(72.))
-                    .flex_shrink(1000.)
-                    .overflow_hidden()
-                    .child(
-                        Input::new(&self.filter)
-                            .id("list-filter")
-                            .small()
-                            .cleanable(true)
-                            .prefix(Icon::new(IconName::Search).small()),
-                    ),
-            )
+            .child(super::filter_box(
+                &self.filter,
+                FILTER_TOOLTIP,
+                None,
+                self.zoom,
+            ))
     }
 
     /// Whether the toolbar offers to show or hide old revisions: on a ReplicaSets list, with some
@@ -2259,15 +2242,8 @@ impl Render for CombinedResourceList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Column widths are laid out at the default text size and drawn scaled with the text.
         self.zoom = text_size::zoom(window);
-        let width = self.hscroll.bounds().size.width;
-        let available = (width > px(0.)).then(|| f32::from(width) / self.zoom);
-        if available != self.laid_out_width {
-            self.laid_out_width = available;
-            let this = cx.weak_entity();
-            window.on_next_frame(move |_, cx| {
-                let _ = this.update(cx, |_, cx| cx.notify());
-            });
-        }
+        let available = self.width_probe.available(self.zoom);
+        self.laid_out_width = available;
         self.drawn = self.layout(available);
         let open_menu = row_menu::drawn_row_menu(self, window, cx);
         let total_width: f32 = self.drawn.iter().map(|(_, w)| w).sum();
@@ -2335,6 +2311,7 @@ impl Render for CombinedResourceList {
             .size_full()
             .min_w_0()
             .relative()
+            .child(self.width_probe.element())
             .child(self.render_toolbar(theme))
             .child(self.render_members(theme))
             .children(self.render_kind_note(theme))

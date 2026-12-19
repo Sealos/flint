@@ -2830,36 +2830,124 @@ async fn columns_stretch_to_the_list_width_when_the_detail_pane_is_open(cx: &mut
     );
 }
 
-// Part of #1232: the filter placeholder fits at default width and its tooltip holds the full hint.
+pub(super) fn check_placeholder_toolbar(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    laid_out_width: impl Fn(&gpui_kit::App) -> Option<f32>,
+) {
+    for (width, compact) in [(1000., false), (400., true), (900., false)] {
+        if width != 1000. {
+            cx.simulate_window_resize(window, size(px(width), px(600.)));
+        }
+        cx.update_window(window, |_, window, cx| {
+            // The first frame lays out the probe, the next draws the toolbar at that width.
+            window.render_frame(cx);
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("list-placeholder").is_some());
+            let measured = laid_out_width(cx);
+            assert_eq!(measured, Some(width / crate::ui::text_size::zoom(window)));
+            assert_eq!(super::compact_toolbar(measured), compact);
+        })
+        .unwrap();
+    }
+}
+
 #[gpui_kit::test]
-async fn the_filter_placeholder_fits_and_its_tooltip_holds_the_full_hint(cx: &mut TestAppContext) {
+async fn empty_list_toolbar_tracks_pane_width(cx: &mut TestAppContext) {
     let (core, _dir) = core();
-    let (window, list) = open_sized(cx, core, "Pods", 900.);
+    let (window, list) = open_sized(cx, core, "Pods", 1000.);
     list.update(cx, |list, cx| {
-        list.set_snapshot(pods(&[("default", "api", 0)], SyncState::Synced, 1), cx)
+        list.set_snapshot(pods(&[], SyncState::Synced, 1), cx)
+    });
+    cx.run_until_parked();
+    check_placeholder_toolbar(cx, window, |cx| list.read(cx).laid_out_width);
+}
+
+// #1232: measure the editor inside the input, excluding borders, padding and any prefix.
+pub(super) fn check_narrow_filter(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    filter: Entity<super::InputState>,
+    hint: &str,
+    extra_control: &'static str,
+) {
+    use gpui_kit::component::ActiveTheme as _;
+
+    for size in [
+        flint_core::settings::DEFAULT_TEXT_SIZE,
+        *flint_core::settings::TEXT_SIZE_RANGE.end(),
+    ] {
+        cx.update(|cx| crate::ui::text_size::show(size, cx));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.rem_size(), px(size as f32));
+            let input = filter.read(cx);
+            let placeholder = input.presentation().placeholder().clone();
+            assert!(placeholder.contains('/'));
+            // Input::small uses text_sm in the root theme font.
+            let mut style = window.text_style();
+            style.font_family = cx.theme().font_family.clone();
+            let run = style.to_run(placeholder.len());
+            let line = window.text_system().shape_line(
+                placeholder.clone(),
+                window.rem_size() * 0.875,
+                &[run],
+                None,
+            );
+            let editor = input.text_bounds().expect("filter was drawn");
+            assert!(
+                line.width <= editor.size.width,
+                "{placeholder:?} needs {:?}, editor has {:?} at size {size}",
+                line.width,
+                editor.size.width
+            );
+            let bounds = window.find("list-filter").bounds();
+            assert!(
+                bounds.right() <= px(400.),
+                "filter extends beyond the list: {bounds:?}"
+            );
+            for id in ["list-kind", "row-count", extra_control, "toggle-problems"] {
+                let control = window.find(id).bounds();
+                assert!(
+                    control.size.width > px(0.) && control.right() <= bounds.left(),
+                    "{id} must be visible before the filter: {control:?}"
+                );
+            }
+        })
+        .unwrap();
+    }
+    let tips = hover_tooltip(cx, window, |window| {
+        window.find("list-filter").bounds().center()
+    });
+    assert!(
+        tips.iter().any(|tip| tip == hint),
+        "expected {hint:?} in {tips:?}"
+    );
+}
+
+#[gpui_kit::test]
+async fn the_filter_placeholder_fits_beside_detail(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open_kind(
+        cx,
+        core,
+        ("apps", "deployments", "Deployment"),
+        "Deployments",
+        400.,
+    );
+    list.update(cx, |list, cx| {
+        let mut snapshot = pods(&[("default", "api", 0)], SyncState::Synced, 1);
+        Arc::make_mut(&mut snapshot).kind = KindId::new("apps", "deployments");
+        list.set_snapshot(snapshot, cx)
     });
     cx.wait_for(window, WAIT, |window, _| {
         window.try_find("list-filter-box").is_some()
     })
     .await;
-    assert!(list.read_with(cx, |list, cx| {
-        list.filter
-            .read(cx)
-            .presentation()
-            .placeholder()
-            .contains('/')
-    }));
-    assert!(
-        super::FILTER_PLACEHOLDER.len() < super::FILTER_TOOLTIP.len(),
-        "placeholder should be shorter than the full tooltip"
-    );
-    let tips = hover_tooltip(cx, window, |window| {
-        window.find("list-filter-box").bounds().center()
-    });
-    assert!(
-        tips.iter().any(|tip| tip == super::FILTER_TOOLTIP),
-        "expected full filter hint in tooltip, got {tips:?}"
-    );
+    let filter = list.read_with(cx, |list, _| list.filter.clone());
+    check_narrow_filter(cx, window, filter, super::FILTER_TOOLTIP, "sync-state");
 }
 
 // covers #1210: Status header tooltip explains the health-based sort order and tie-breaker,
