@@ -5091,7 +5091,7 @@ async fn continue_reviews_the_one_cluster_that_remains(cx: &mut TestAppContext) 
         plan.text
     );
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done.")
+    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
         .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2);
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 0);
@@ -5153,7 +5153,7 @@ async fn a_cluster_left_out_of_the_step_never_signs_in(cx: &mut TestAppContext) 
     assert_eq!(plan.title, "Restart web on 1 of 2 clusters?");
     t.wait_for_state(cx, "kind-beta", is_disconnected).await;
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done.")
+    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
         .await;
     t.model.read_with(cx, |model, _| {
         let beta = model.clusters.iter().find(|c| c.info.name == "kind-beta");
