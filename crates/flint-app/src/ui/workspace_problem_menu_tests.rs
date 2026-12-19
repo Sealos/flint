@@ -601,6 +601,17 @@ async fn replay_is_only_on_the_matching_problem_and_carries_its_start(cx: &mut T
     });
     assert_eq!(replay(cx), None);
     recording.context = "kind-beta".into();
+    // Ended, on a server that can't be told, then on another one: the context was re-pointed.
+    for server in [None, Some("https://elsewhere.example".to_owned())] {
+        recording.server = server;
+        t.workspace.update(cx, |ws, cx| {
+            ws.set_home_recordings_for_test(vec![recording.clone()], cx)
+        });
+        assert_eq!(replay(cx), None);
+    }
+    recording.server = t.workspace.read_with(cx, |ws, cx| {
+        (ws.cluster_summary("kind-beta", cx).unwrap().info.server).clone()
+    });
     t.workspace.update(cx, |ws, cx| {
         ws.set_home_recordings_for_test(vec![recording], cx)
     });
@@ -611,6 +622,25 @@ async fn replay_is_only_on_the_matching_problem_and_carries_its_start(cx: &mut T
             at_ms: Some(60_000)
         })
     );
+
+    // The core can tell an earlier run's server only once its cluster is connected: they are
+    // listed again then. This core holds none.
+    cx.run_until_parked();
+    let listed = |ws: &crate::ui::workspace::Workspace| ws.incident_recordings().len();
+    assert_eq!(t.workspace.read_with(cx, |ws, _| listed(ws)), 1);
+    t.model.update(cx, |model, cx| {
+        let up = KeepWatchView {
+            feed_up: true,
+            ..watching()
+        };
+        model.set_keep_watching_for_test([("kind-beta".to_owned(), up)].into());
+        cx.notify();
+    });
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, crate::ui::support_tests::WAIT, move |_, cx| {
+        listed(workspace.read(cx)) == 0
+    })
+    .await;
 }
 
 // covers #1309: a GitOps resource is no apps workload and nothing records it.

@@ -193,6 +193,71 @@ mod tests {
         assert!(snapshot.healthy_workload(WorkloadKind::Deployment, "demo", "web"));
     }
 
+    // Review of #1309: a pod whose ReplicaSet is not read yet may be any Deployment's there, so
+    // nothing in its namespace is offered as healthy, whether its problem shows or is hidden.
+    #[test]
+    fn a_pod_problem_of_unknown_owner_leaves_its_namespace_unproven() {
+        use crate::alerts::{AlertKey, key_of};
+        use crate::problems::{Problem, ProblemId, ProblemKind, ProblemSubject};
+        use k8s_openapi::api::apps::v1::Deployment;
+
+        let mut checked = CheckedObjects::default();
+        let deployments = ["demo", "other"].map(|namespace| Deployment {
+            metadata: pod(namespace, "web", None).metadata,
+            ..Default::default()
+        });
+        checked.record(WatchedKind::Deployments, Some(&deployments));
+        let mut snapshot = TelemetrySnapshot::starting("east".into(), jiff::Timestamp::now());
+        snapshot.availability = Availability::Checked;
+        snapshot.checked = checked.into();
+        for (_, check) in &mut snapshot.kinds {
+            *check = KindCheck::Current;
+        }
+        let healthy = |snapshot: &TelemetrySnapshot, namespace: &str| {
+            snapshot.healthy_workload(WorkloadKind::Deployment, namespace, "web")
+        };
+        assert!(healthy(&snapshot, "demo"));
+
+        let replica_set = |name: &str| ProblemOwner {
+            group: "apps".into(),
+            kind: "ReplicaSet".into(),
+            name: name.into(),
+        };
+        let mut problem = Problem {
+            id: ProblemId {
+                cluster: "east".into(),
+                kind: ProblemKind::CrashLoop,
+                subject: ProblemSubject::Container {
+                    namespace: "demo".into(),
+                    pod: "web-5c9-x".into(),
+                    pod_uid: None,
+                    container: "app".into(),
+                },
+            },
+            owner: Some(replica_set("web-5c9")),
+            owner_known: false,
+            configured_hold_down: None,
+            affected: 1,
+            reason: None,
+            detail: None,
+            since: None,
+        };
+        let key: AlertKey = key_of(&problem);
+        snapshot.problems = vec![problem.clone()].into();
+        assert!(!healthy(&snapshot, "demo"));
+        assert!(healthy(&snapshot, "other"), "only its own namespace");
+        // Known to be another workload's: this one is healthy.
+        problem.owner = Some(ProblemOwner::workload(WorkloadKind::Deployment, "api"));
+        problem.owner_known = true;
+        snapshot.problems = vec![problem].into();
+        assert!(healthy(&snapshot, "demo"));
+
+        snapshot.problems = Vec::new().into();
+        snapshot.suppressed = vec![key];
+        assert!(!healthy(&snapshot, "demo"), "hidden is not healthy");
+        assert!(healthy(&snapshot, "other"));
+    }
+
     #[test]
     fn an_object_is_known_by_the_identity_its_row_carries() {
         let mut checked = CheckedObjects::default();

@@ -774,7 +774,7 @@ mod tests {
             starred: false,
             paused: false,
             bytes: 1024,
-            server: None,
+            server: Some(format!("https://{context}.example")),
             object: None,
             abandoned: false,
         }
@@ -895,6 +895,12 @@ mod tests {
         assert_eq!(matching_recording(&earlier_prod, &[unrelated_rec]), None);
         let mut repointed = rec.clone();
         repointed.server = Some("https://elsewhere.example".into());
+        assert_eq!(
+            matching_recording(&earlier_prod, &[repointed.clone()]),
+            None
+        );
+        // Ended on a connection that can't be told: it may be another server's.
+        repointed.server = None;
         assert_eq!(matching_recording(&earlier_prod, &[repointed]), None);
 
         let summary = build(
@@ -1110,7 +1116,7 @@ mod tests {
             super::problem_recording(
                 subject,
                 "prod",
-                None,
+                Some("https://prod.example"),
                 Some(start),
                 std::slice::from_ref(rec),
             )
@@ -1133,6 +1139,39 @@ mod tests {
         rec.started_ms = start - 2000;
         rec.ended_ms = Some(start - 1000);
         assert!(replay(&rec).is_none());
+    }
+
+    // Review of #1309: image pulls and StatefulSet shortfalls have no start, so nothing says an
+    // ended recording covers them.
+    #[test]
+    fn a_problem_without_a_start_replays_only_a_running_recording() {
+        let alert = workload_alert("prod", "payments", "Deployment", "checkout", false);
+        let subject = super::alert_subject(&alert).unwrap();
+        let replay = |rec: &RecordingSummary, server| {
+            super::problem_recording(subject, "prod", server, None, std::slice::from_ref(rec))
+        };
+        let here = Some("https://prod.example");
+        let mut rec = recording(
+            20,
+            "prod",
+            "payments",
+            RecordingTarget::Workload {
+                kind: "Deployment".into(),
+                name: "checkout".into(),
+            },
+            "2026-12-18T15:30:00Z",
+            None,
+        );
+        let open = replay(&rec, here).expect("it records the problem now");
+        assert_eq!((open.id, open.at_ms), (20, None));
+        assert!(replay(&rec, Some("https://elsewhere.example")).is_none());
+        assert!(replay(&rec, None).is_none());
+        rec.server = None;
+        assert!(replay(&rec, here).is_none());
+        assert!(replay(&rec, None).is_none(), "two unknowns are no match");
+        rec.server = here.map(str::to_owned);
+        rec.ended_ms = Some(rec.started_ms + 1000);
+        assert!(replay(&rec, here).is_none());
     }
 
     #[test]
