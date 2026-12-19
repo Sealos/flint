@@ -152,28 +152,29 @@ impl Classifier {
     /// An HPA's problem moves only to a ScaledObject in `scaled_objects`: one deleted since,
     /// or any while `scaled_objects` is `None` because they cannot be read, leaves it under the
     /// HPA, whose pause is then not known.
-    pub fn keda(
+    pub fn keda<'a>(
         &self,
-        scaled_objects: Option<&[ScaledObject]>,
-        hpas: &[HorizontalPodAutoscaler],
+        scaled_objects: Option<impl IntoIterator<Item = &'a ScaledObject>>,
+        hpas: impl IntoIterator<Item = &'a HorizontalPodAutoscaler>,
         hpa_problems: Vec<Problem>,
         history: &mut ScalerHistory,
     ) -> Vec<Problem> {
         let mut own: Vec<Problem> = Vec::new();
         // Whether each listed ScaledObject is paused, by uid.
         let mut listed: HashMap<&str, bool> = HashMap::new();
+        let readable = scaled_objects.is_some();
         for scaled in scaled_objects.into_iter().flatten() {
             if let Some(uid) = scaled.metadata.uid.as_deref() {
                 listed.insert(uid, scaled.is_paused());
             }
             own.extend(self.scaled_object_seen(scaled, history));
         }
-        if scaled_objects.is_some() {
+        if readable {
             history.forget_unseen(self.now);
         }
 
         let owners: HashMap<(&str, &str), &OwnerReference> = hpas
-            .iter()
+            .into_iter()
             .filter_map(|hpa| {
                 let meta = &hpa.metadata;
                 let key = (meta.namespace.as_deref()?, meta.name.as_deref()?);

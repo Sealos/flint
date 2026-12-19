@@ -2,7 +2,7 @@
 //! pod, node and workload lists can compare usage with them without a request of their own.
 //!
 //! A pod's [`PodBudgetCheck`] and node are read before the pod is trimmed. Its record is kept in
-//! the store's index next to the capacity tally, shared behind an `Arc`, and the [`PodIndex`] a
+//! the store next to the pod and its capacity tally, shared behind an `Arc`, and the [`PodIndex`] a
 //! snapshot carries is rebuilt from those records only after a pod came, changed or left. Node
 //! names, namespaces and owners are interned, so pods on one node or of one ReplicaSet share them.
 //!
@@ -17,7 +17,7 @@ use kube::Resource;
 
 use super::capacity::{PodClaim, PodTally, PodTallySlot};
 use super::checked::identity;
-use super::objects::{KindStore, Tracked};
+use super::objects::{KindStore, Totals, Tracked};
 use crate::metrics::PodBudgetCheck;
 
 /// The object that controls another, from its controller owner reference.
@@ -187,7 +187,7 @@ impl PodRead {
     }
 }
 
-/// What a pod's index entry keeps to take it back out of the totals, and its record.
+/// What the store keeps of a pod to take it back out of the totals, and its record.
 #[derive(Debug, Default)]
 pub(super) struct PodSlot {
     tally: Option<PodTallySlot>,
@@ -227,19 +227,61 @@ impl Names {
     }
 }
 
+/// What was built from a store's slots, until one changes. A snapshot of the store shares it, so
+/// what a pass builds without the stores' lock serves the next passes too, as long as the store
+/// has not changed since the snapshot.
+#[derive(Debug)]
+struct Built<T>(Arc<OnceLock<Arc<T>>>);
+
+impl<T> Default for Built<T> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl<T> Clone for Built<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Built<T> {
+    /// The slots changed: what snapshots share stays theirs, and the store builds its own anew.
+    fn changed(&mut self) {
+        match Arc::get_mut(&mut self.0) {
+            Some(built) => drop(built.take()),
+            None => self.0 = Arc::default(),
+        }
+    }
+
+    fn get_or_init(&self, build: impl FnOnce() -> T) -> Arc<T> {
+        Arc::clone(self.0.get_or_init(|| Arc::new(build())))
+    }
+}
+
 /// What a pod store adds up: per-node totals, and the records the index is built from.
 #[derive(Debug, Default)]
 pub(crate) struct PodTotals {
     pub(super) tally: PodTally,
     names: Names,
     /// The records as last built, until a pod comes, changes or leaves.
-    built: OnceLock<Arc<HashMap<Arc<str>, Arc<PodRecord>>>>,
+    built: Built<HashMap<Arc<str>, Arc<PodRecord>>>,
+}
+
+impl Totals for PodTotals {
+    fn snapshot(&self) -> Self {
+        Self {
+            tally: self.tally.snapshot(),
+            names: Names::default(),
+            built: self.built.clone(),
+        }
+    }
 }
 
 impl PodTotals {
     /// A pod came or left, or its record changed.
     pub(super) fn changed(&mut self) {
-        self.built.take();
+        self.built.changed();
     }
 
     /// Counts `pod`, trimmed, with what was read before trimming.
@@ -264,7 +306,7 @@ impl PodTotals {
         PodSlot { tally, record }
     }
 
-    pub(super) fn uncount(&mut self, slot: PodSlot) {
+    pub(super) fn uncount(&mut self, slot: &PodSlot) {
         if let Some(tally) = slot.tally {
             self.tally.remove(tally);
         }
@@ -276,13 +318,11 @@ impl KindStore<Pod> {
     fn records(&self) -> Option<Arc<HashMap<Arc<str>, Arc<PodRecord>>>> {
         let totals = self.current_totals()?;
         let built = totals.built.get_or_init(|| {
-            Arc::new(
-                self.slots()
-                    .filter_map(|slot| slot.record.clone())
-                    .collect(),
-            )
+            self.slots()
+                .filter_map(|slot| slot.record.clone())
+                .collect()
         });
-        Some(Arc::clone(built))
+        Some(built)
     }
 }
 
@@ -290,16 +330,25 @@ impl KindStore<Pod> {
 #[derive(Debug, Default)]
 pub(crate) struct ControllerCache {
     names: Names,
-    built: OnceLock<Arc<Controllers>>,
+    built: Built<Controllers>,
+}
+
+impl Totals for ControllerCache {
+    fn snapshot(&self) -> Self {
+        Self {
+            names: Names::default(),
+            built: self.built.clone(),
+        }
+    }
 }
 
 impl ControllerCache {
     pub(super) fn changed(&mut self) {
-        self.built.take();
+        self.built.changed();
     }
 }
 
-/// A ReplicaSet's or Job's uid and controller, kept in its index entry.
+/// A ReplicaSet's or Job's uid and controller, kept next to it in its store.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ControllerSlot(Option<(Arc<str>, PodOwner)>);
 
@@ -319,8 +368,8 @@ impl<K: Tracked<Totals = ControllerCache, TallySlot = ControllerSlot>> KindStore
         let totals = self.current_totals()?;
         let built = totals
             .built
-            .get_or_init(|| Arc::new(self.slots().filter_map(|slot| slot.0.clone()).collect()));
-        Some(Arc::clone(built))
+            .get_or_init(|| self.slots().filter_map(|slot| slot.0.clone()).collect());
+        Some(built)
     }
 }
 

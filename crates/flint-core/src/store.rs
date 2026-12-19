@@ -4,10 +4,10 @@
 //! [`KindSnapshot`]s: shared, read-only values swapped through a `tokio::sync::watch` channel at
 //! most about every 100 ms.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use crate::cluster::ClusterId;
 use crate::read::{KindId, KindInfo};
@@ -224,34 +224,6 @@ impl KindSnapshot {
     }
 }
 
-/// A second reference, ordered for publication. The UID keeps a replacement and
-/// its predecessor distinct until the old deletion arrives.
-#[derive(Debug, Clone)]
-struct OrderedRow(Arc<Row>);
-
-impl OrderedRow {
-    fn key(&self) -> (Option<&str>, &str, &str) {
-        (self.0.namespace.as_deref(), &self.0.name, &self.0.uid)
-    }
-}
-
-impl PartialEq for OrderedRow {
-    fn eq(&self, other: &Self) -> bool {
-        self.key() == other.key()
-    }
-}
-impl Eq for OrderedRow {}
-impl PartialOrd for OrderedRow {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for OrderedRow {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.key().cmp(&other.key())
-    }
-}
-
 /// The rows of one kind, keyed by uid.
 #[derive(Debug)]
 pub(crate) struct Store {
@@ -265,8 +237,9 @@ pub(crate) struct Store {
     nodes: bool,
     layout: Option<Layout>,
     rows: HashMap<Box<str>, Arc<Row>>,
-    /// Only a published list needs an index. Unread watches pay no sorting cost.
-    ordered: OnceLock<BTreeSet<OrderedRow>>,
+    /// The same rows in [`row_order`], kept sorted as each one changes, so a snapshot copies
+    /// them without sorting.
+    sorted: Vec<Arc<Row>>,
     /// Rows of a list in progress; swapped in when it completes, so a relist never shows a
     /// half-loaded list.
     pending: Option<HashMap<Box<str>, Arc<Row>>>,
@@ -279,6 +252,33 @@ pub(crate) struct Store {
     superseded: bool,
     /// The visible rows' revision ([`KindSnapshot::revision`]).
     revision: u64,
+}
+
+/// The order of a snapshot's rows: by namespace, then name. Two objects can share both for a
+/// moment (one deleted and created again), so the uid settles the rest.
+fn row_order(a: &Row, b: &Row) -> std::cmp::Ordering {
+    (a.namespace.as_deref(), &*a.name, &*a.uid).cmp(&(b.namespace.as_deref(), &*b.name, &*b.uid))
+}
+
+/// Puts `new` in the place of `old` in rows sorted by [`row_order`]. Costs a binary search, and
+/// a shift of the rows after it when a row comes, goes or moves.
+fn replace_sorted(sorted: &mut Vec<Arc<Row>>, old: Option<&Row>, new: Option<Arc<Row>>) {
+    let find = |sorted: &[Arc<Row>], row: &Row| sorted.binary_search_by(|r| row_order(r, row));
+    if let Some(at) = old.and_then(|old| find(sorted, old).ok()) {
+        match new {
+            Some(new) if row_order(&sorted[at], &new).is_eq() => {
+                sorted[at] = new;
+                return;
+            }
+            _ => {
+                sorted.remove(at);
+            }
+        }
+    }
+    if let Some(new) = new {
+        let at = find(sorted, &new).unwrap_or_else(|at| at);
+        sorted.insert(at, new);
+    }
 }
 
 /// The interned strings a row uses, including the controller owner and text cells.
@@ -318,7 +318,7 @@ impl Store {
             nodes: false,
             layout: None,
             rows: HashMap::new(),
-            ordered: OnceLock::new(),
+            sorted: Vec::new(),
             pending: None,
             pending_layout: None,
             interner: Interner::default(),
@@ -361,7 +361,8 @@ impl Store {
     pub fn finish_resync(&mut self) {
         if let Some(pending) = self.pending.take() {
             self.rows = pending;
-            self.ordered.take();
+            self.sorted = self.rows.values().cloned().collect();
+            self.sorted.sort_unstable_by(|a, b| row_order(a, b));
             if self.pending_layout.is_some() {
                 self.layout = self.pending_layout.take();
             }
@@ -437,8 +438,8 @@ impl Store {
         for row in rows {
             if delete {
                 if let Some(old) = target.remove(&row.uid) {
-                    if visible && let Some(ordered) = self.ordered.get_mut() {
-                        ordered.remove(&OrderedRow(old));
+                    if visible {
+                        replace_sorted(&mut self.sorted, Some(&old), None);
                     }
                     changed = true;
                     superseded = true;
@@ -446,16 +447,13 @@ impl Store {
             } else {
                 match target.get(&row.uid) {
                     Some(old) if **old == row => {}
-                    old => {
-                        superseded |= old.is_some();
+                    _ => {
                         let row = Arc::new(row);
                         let old = target.insert(row.uid.clone(), row.clone());
-                        if visible && let Some(ordered) = self.ordered.get_mut() {
-                            if let Some(old) = old {
-                                ordered.remove(&OrderedRow(old));
-                            }
-                            ordered.insert(OrderedRow(row));
+                        if visible {
+                            replace_sorted(&mut self.sorted, old.as_deref(), Some(row));
                         }
+                        superseded |= old.is_some();
                         changed = true;
                     }
                 }
@@ -531,12 +529,6 @@ impl Store {
     }
 
     pub fn snapshot(&self, base: KindSnapshot) -> KindSnapshot {
-        let rows = self
-            .ordered
-            .get_or_init(|| self.rows.values().cloned().map(OrderedRow).collect())
-            .iter()
-            .map(|row| row.0.clone())
-            .collect();
         let columns = match &self.layout {
             Some(l) => l.columns.clone(),
             None => Layout::fallback(self.namespaced, self.namespace_totals).columns,
@@ -544,7 +536,7 @@ impl Store {
         KindSnapshot {
             namespaced: self.namespaced,
             columns,
-            rows,
+            rows: self.sorted.clone(),
             format: self.format(),
             revision: self.revision,
             ..base
@@ -686,7 +678,6 @@ mod tests {
             0,
         );
         store.finish_resync();
-        assert!(store.ordered.get().is_none());
         let snapshot = |s: &Store| s.snapshot(KindSnapshot::default());
         assert_eq!(snapshot(&store).rows.len(), 2);
         store.apply_changed(obj(&[("b", "ns", "web", "Running")], "2"), false, 0);
@@ -721,6 +712,149 @@ mod tests {
         assert!(store.apply_changed(obj(&[("u1", "b", "x", "Running")], "4"), true, 0));
         assert!(!store.apply_changed(obj(&[("u1", "b", "x", "Running")], "4"), true, 0));
         assert_eq!(store.len(), 1);
+    }
+
+    /// A row as the tests compare it: namespace, name, uid, status. Its own order is the order
+    /// a snapshot must have.
+    type Seen = (String, String, String, String);
+
+    fn seen(snapshot: &KindSnapshot) -> Vec<Seen> {
+        snapshot
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    r.namespace.as_deref().unwrap_or_default().to_owned(),
+                    r.name.to_string(),
+                    r.uid.to_string(),
+                    r.cell_text(3, 0).into_owned(),
+                )
+            })
+            .collect()
+    }
+
+    // covers UP-20, UP-27: whatever adds, changes, renames, deletes and relists came before, a
+    // snapshot is what sorting all the rows would give. The few names and namespaces make many
+    // objects share both.
+    #[test]
+    fn snapshots_match_a_full_sort_after_random_changes() {
+        let mut state = 0x1166_u64;
+        let mut random = move |below: u64| {
+            // A linear congruential generator, read from its better high bits.
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % below
+        };
+        let mut store = Store::new(true);
+        let mut live: HashMap<String, Seen> = HashMap::new();
+        let mut listing: Option<HashMap<String, Seen>> = None;
+        let (mut duplicates, mut relists, mut largest) = (0, 0, 0);
+        for step in 0..6_000 {
+            match random(100) {
+                0 => {
+                    store.begin_resync();
+                    listing = Some(HashMap::new());
+                }
+                1 | 2 if listing.is_some() => {
+                    store.finish_resync();
+                    live = listing.take().unwrap();
+                    relists += 1;
+                }
+                3 if listing.is_some() => {
+                    store.abandon_resync();
+                    listing = None;
+                }
+                roll => {
+                    let delete = roll >= 70;
+                    let uid = format!("u{}", random(60));
+                    let row: Seen = (
+                        format!("ns-{}", random(4)),
+                        format!("pod-{}", random(12)),
+                        uid.clone(),
+                        format!("status-{}", random(3)),
+                    );
+                    let object = obj(&[(&row.2, &row.0, &row.1, &row.3)], "1");
+                    store.apply(object, delete, 0);
+                    let target = listing.as_mut().unwrap_or(&mut live);
+                    if delete {
+                        target.remove(&uid);
+                    } else {
+                        target.insert(uid, row);
+                    }
+                }
+            }
+            let mut expected: Vec<Seen> = live.values().cloned().collect();
+            expected.sort();
+            let got = seen(&store.snapshot(KindSnapshot::default()));
+            assert_eq!(got, expected, "after step {step}");
+            largest = largest.max(got.len());
+            duplicates += usize::from(
+                got.windows(2)
+                    .any(|w| (&w[0].0, &w[0].1) == (&w[1].0, &w[1].1)),
+            );
+        }
+        // The sequence reached the cases it is for.
+        assert!(
+            duplicates > 100 && relists > 10 && largest > 30,
+            "{duplicates} {relists} {largest}"
+        );
+    }
+
+    // covers UP-26
+    #[test]
+    #[ignore = "measurement: run in release mode with --nocapture"]
+    fn measure_a_snapshot_after_one_changed_row() {
+        const ROWS: usize = 10_000;
+        const ROUNDS: usize = 500;
+        let pod = |i: usize, status: &str| {
+            let (uid, ns, name) = (
+                format!("u{i}"),
+                format!("ns-{}", i % 50),
+                format!("web-{:05}", i * 7_919 % ROWS),
+            );
+            obj(&[(&uid, &ns, &name, status)], "1")
+        };
+        let mut store = Store::new(true);
+        store.begin_resync();
+        for i in 0..ROWS {
+            store.apply(pod(i, "Running"), false, 0);
+        }
+        store.finish_resync();
+        let mut times: [Vec<std::time::Duration>; 4] = Default::default();
+        for round in 0..ROUNDS {
+            let object = pod(round * 13 % ROWS, &format!("status-{round}"));
+            let start = std::time::Instant::now();
+            store.apply(object, false, 0);
+            times[0].push(start.elapsed());
+
+            let start = std::time::Instant::now();
+            let mut sorted: Vec<Arc<Row>> = store.rows.values().cloned().collect();
+            sorted.sort_unstable_by(|a, b| {
+                (a.namespace.as_deref(), &*a.name).cmp(&(b.namespace.as_deref(), &*b.name))
+            });
+            times[1].push(start.elapsed());
+
+            let start = std::time::Instant::now();
+            let snapshot = store.snapshot(KindSnapshot::default());
+            times[2].push(start.elapsed());
+            assert!(sorted == snapshot.rows);
+
+            // A row that goes and comes back shifts the rows after it.
+            let (gone, back) = (pod(round, "x"), pod(round, "Running"));
+            let start = std::time::Instant::now();
+            store.apply(gone, true, 0);
+            store.apply(back, false, 0);
+            times[3].push(start.elapsed());
+        }
+        let [apply, full, kept, churn] = times.map(|mut t| {
+            t.sort();
+            t[ROUNDS / 2]
+        });
+        eprintln!(
+            "{ROWS} rows, medians of {ROUNDS}: apply one change {apply:?}; snapshot by full sort \
+             {full:?}, from the kept order {kept:?}; delete and add one row {churn:?}"
+        );
     }
 
     // covers UP-20: hours of pod churn on a watch that never relists keep the interner bounded

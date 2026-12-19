@@ -919,18 +919,11 @@ fn missing_count(snapshot: &TelemetrySnapshot, category: ProblemCategory) -> Mis
 }
 
 /// The cluster total of the newest poll that produced a sample, or `None` if that poll could not
-/// total every node. A time before that poll makes the series end exactly at its step.
+/// total every node.
 fn latest_poll_total(input: &DashboardInput<'_>, resource: TrendResource) -> Option<u64> {
     input
         .trends
-        .series(
-            &input.snapshot.cluster,
-            TrendScope::Total,
-            resource,
-            Timestamp::MIN,
-        )?
-        .last()
-        .flatten()
+        .newest_sample(&input.snapshot.cluster, TrendScope::Total, resource)
 }
 
 /// The whole percent of allocatable used by the same sample the tile displays.
@@ -1047,16 +1040,11 @@ fn sample_capacity(
         return (whole, false);
     };
     let polled = capacity.nodes.iter().try_fold(0u64, |sum, node| {
-        let used = input
-            .trends
-            .series(
-                &input.snapshot.cluster,
-                TrendScope::Node(&node.name),
-                resource,
-                Timestamp::MIN,
-            )?
-            .last()
-            .flatten()?;
+        let used = input.trends.newest_sample(
+            &input.snapshot.cluster,
+            TrendScope::Node(&node.name),
+            resource,
+        )?;
         sum.checked_add(used)
     });
     if polled == Some(total) {

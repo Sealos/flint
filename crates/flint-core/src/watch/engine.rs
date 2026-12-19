@@ -33,7 +33,7 @@ use crate::cluster::ClusterId;
 use crate::read::{KindId, KindInfo};
 use crate::redact;
 use crate::store::{Feed, KindSnapshot, NamespaceLimit, RefusalCause, Store, SyncState};
-use crate::table::{Column, EventType, FetchError, ListFormat, Row, unix_now};
+use crate::table::{Column, EventType, FetchError, ListFormat, unix_now};
 
 use super::hub::Hub;
 use super::source::{EventStream, Source, WatchRequest};
@@ -1219,26 +1219,15 @@ impl HeldLanes {
         } else if merged.columns != self.snapshot.columns {
             return merged;
         }
-        let listed: HashSet<&str> = merged
-            .rows
-            .iter()
-            .filter_map(|row| row.namespace.as_deref())
-            .collect();
-        let kept: Vec<Arc<Row>> = self
-            .snapshot
-            .rows
-            .iter()
-            .filter(|row| {
-                row.namespace
-                    .as_deref()
-                    .is_some_and(|ns| self.waiting.contains(ns) && !listed.contains(ns))
-            })
-            .cloned()
-            .collect();
-        merged.rows.extend(kept);
-        merged.rows.sort_by(|a, b| {
-            (a.namespace.as_deref(), &*a.name).cmp(&(b.namespace.as_deref(), &*b.name))
-        });
+        // Both lists are sorted by namespace, so each namespace kept goes in as one block and
+        // nothing is sorted again.
+        for ns in &self.waiting {
+            let at = merged.namespace_range(ns);
+            if at.is_empty() {
+                let kept = &self.snapshot.rows[self.snapshot.namespace_range(ns)];
+                merged.rows.splice(at, kept.iter().cloned());
+            }
+        }
         merged
     }
 }
@@ -1522,7 +1511,7 @@ fn is_streaming_rejection(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table::{ColumnRole, ColumnType};
+    use crate::table::{ColumnRole, ColumnType, Row};
 
     #[test]
     fn sync_error_text_is_one_clean_line() {
@@ -1786,6 +1775,75 @@ mod tests {
         lanes.remove("c");
         held.settle(&lanes);
         assert!(held.is_settled());
+    }
+
+    /// Namespace, name and uid of each row, which sort as a snapshot's rows do.
+    fn keys(rows: &[Arc<Row>]) -> Vec<(String, String, String)> {
+        rows.iter()
+            .map(|r| {
+                (
+                    r.namespace.as_deref().unwrap_or_default().to_owned(),
+                    r.name.to_string(),
+                    r.uid.to_string(),
+                )
+            })
+            .collect()
+    }
+
+    // covers UP-21, UP-27: for every mix of lanes that have listed, hold no rows or still wait,
+    // the merged list is what sorting the rows of the lanes and the held ones would give.
+    #[tokio::test]
+    async fn lanes_and_held_rows_merge_as_a_full_sort_would() {
+        let cols = columns();
+        let spaces = ["a", "b", "b-1", "c", "d"];
+        let old: Vec<Lane> = spaces
+            .iter()
+            .map(|ns| lane(SyncState::Synced, &["new-2", "old-1", "old-2"], &cols, ns))
+            .collect();
+        let rows_of = |lane: &Lane| lane.rx.borrow().rows.clone();
+        let lane_waits = |lane: &Lane| lane.hub.state() == SyncState::Loading;
+        let snapshot = Arc::new(KindSnapshot {
+            columns: cols.clone(),
+            rows: old.iter().flat_map(rows_of).collect(),
+            state: SyncState::Reconnecting {
+                error: Some("dropped".into()),
+            },
+            ..Default::default()
+        });
+        for mix in 0..4_usize.pow(spaces.len() as u32) {
+            let mut lanes = BTreeMap::new();
+            let mut expected = Vec::new();
+            for (i, ns) in spaces.into_iter().enumerate() {
+                let next = match mix / 4_usize.pow(i as u32) % 4 {
+                    // Listed: its own rows, and none of the held ones.
+                    0 => lane(SyncState::Synced, &["new-1", "new-2"], &cols, ns),
+                    // Reads rows already, though not current: its own rows win too.
+                    1 => lane(
+                        SyncState::Reconnecting { error: None },
+                        &["new-3"],
+                        &cols,
+                        ns,
+                    ),
+                    // Listed, with nothing in it: the held rows are gone for good.
+                    2 => lane(SyncState::Synced, &[], &cols, ns),
+                    // Waits: the held rows stay.
+                    _ => lane(SyncState::Loading, &[], &cols, ns),
+                };
+                let own = rows_of(&next);
+                expected.extend(keys(if lane_waits(&next) {
+                    &snapshot.rows[snapshot.namespace_range(ns)]
+                } else {
+                    &own
+                }));
+                lanes.insert(ns.to_owned(), next);
+            }
+            expected.sort();
+            let mut held = HeldLanes::new(snapshot.clone());
+            held.settle(&lanes);
+            let merged = merge_lanes(&lanes, "forbidden", RefusalCause::Denied, true, true, None);
+            let shown = held.over(merged, true);
+            assert_eq!(keys(&shown.rows), expected, "mix {mix}");
+        }
     }
 
     // covers UP-21

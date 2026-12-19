@@ -31,15 +31,39 @@ use super::CountedObjects;
 /// The element id of the banner saying a kind could not be checked.
 pub const UNCHECKED_BANNER: &str = "list-problems-unchecked";
 
+/// Whether the toggle shows its icon alone. An unknown width (before the first layout) counts
+/// as wide, so a wide list does not flash the compact toolbar.
+pub(super) fn icon_only(pane_width: Option<f32>) -> bool {
+    // At large text sizes even a 400 px pane has less than 360 px of unscaled
+    // space. Keep the toggle at icon width in both states to leave room for the filter.
+    pane_width.is_some_and(|width| width < 360.)
+}
+
+/// The icon of the icon-only toggle. The state shows in its shape, not by colour alone.
+pub(super) fn icon_only_icon(on: bool) -> IconName {
+    if on {
+        IconName::Check
+    } else {
+        IconName::TriangleAlert
+    }
+}
+
 /// The toolbar's toggle. The caller adds what a click does.
-pub fn toggle_button(on: bool) -> Button {
+pub fn toggle_button(on: bool, pane_width: Option<f32>) -> Button {
+    let icon_only = icon_only(pane_width);
     Button::new("toggle-problems")
         .xsmall()
         .outline()
-        .label("Problems")
+        .when(icon_only, |button| {
+            button
+                .icon(icon_only_icon(on))
+                .accessibility_label("Problems")
+        })
+        .when(!icon_only, |button| button.label("Problems"))
         .selected(on)
         .toggled(on)
-        .when(on, |button| button.primary().icon(IconName::Check))
+        .when(on, |button| button.primary())
+        .when(on && !icon_only, |button| button.icon(IconName::Check))
         .tooltip("Show only rows with problems")
 }
 
