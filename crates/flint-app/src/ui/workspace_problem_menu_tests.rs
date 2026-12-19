@@ -8,6 +8,7 @@ use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemReason, ProblemSubject};
 use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
 use flint_core::{ConnectionState, Event, LogSubject, LogTarget, ServerVersion};
+use gpui_kit::test::TestAppContextExt as _;
 use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext, px, size};
 use serde_json::json;
 
