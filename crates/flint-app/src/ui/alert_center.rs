@@ -1484,7 +1484,8 @@ impl AlertCenter {
         let (Some(running), Some(store)) = (self.running.take(), self.history.clone()) else {
             return saving;
         };
-        // Only this future takes the answer now.
+        // Only this future takes the answer now. The model still says which clusters are watched:
+        // quitting ends their feeds without updating it.
         drop(running.taking);
         let (view, _) = self.view(cx);
         let mut tracker = self.tracker.clone();
@@ -1720,9 +1721,11 @@ impl AlertCenter {
         .detach();
         let taken = answer.clone();
         let taking = cx.spawn(async move |this, cx| {
-            if let Ok((judge, judged)) = taken.recv().await {
-                let _ = this.update(cx, |this, cx| this.judged(judge, judged, cx));
-            }
+            let answer = taken.recv().await;
+            let _ = this.update(cx, |this, cx| match answer {
+                Ok((judge, judged)) => this.judged(judge, judged, cx),
+                Err(_) => this.pass_failed(),
+            });
         });
         self.running = Some(Running { answer, taking });
     }
@@ -1745,6 +1748,17 @@ impl AlertCenter {
         if std::mem::take(&mut self.pass_again) {
             self.pass(cx);
         }
+    }
+
+    /// The pass under way panicked and took the judge with it. Alerts go on with a new one, whose
+    /// first pass is a baseline.
+    fn pass_failed(&mut self) {
+        tracing::error!("an alert pass failed; alerts start over from what is wrong now");
+        if let Some(running) = self.running.take() {
+            running.taking.detach();
+        }
+        self.judge = Some(AlertJudge::new(AlertConfig::default()));
+        self.pass_again = false;
     }
 
     /// Follows up on a step of a pass that found the inbox at `before`. The badge and the list

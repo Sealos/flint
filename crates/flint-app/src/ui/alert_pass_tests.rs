@@ -478,6 +478,22 @@ async fn passes_run_one_at_a_time_and_one_asked_for_meanwhile_follows(cx: &mut T
     });
 }
 
+#[gpui_kit::test]
+async fn alerts_go_on_after_a_pass_that_failed(cx: &mut TestAppContext) {
+    let (_dir, center) = center(cx, None).await;
+    center.update(cx, |center, cx| {
+        drop(under_way(center, cx));
+        center.pass(cx);
+        assert!(center.pass_again, "it waits for the one under way");
+        center.pass_failed();
+        assert!(center.running.is_none() && center.judge.is_some());
+        center.pass(cx);
+        assert!(center.running.is_some());
+    });
+    cx.run_until_parked();
+    center.read_with(cx, |center, _| assert!(center.judge.is_some()));
+}
+
 /// Puts a pass under way that found a problem on the first cluster, and returns how to answer it.
 fn under_way(center: &mut AlertCenter, cx: &gpui_kit::App) -> impl FnOnce() + use<> {
     let (mut view, _) = center.view(cx);
