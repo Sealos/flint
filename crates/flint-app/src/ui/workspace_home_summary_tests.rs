@@ -641,6 +641,13 @@ async fn a_large_sets_unwatched_members_never_read_as_zero(cx: &mut TestAppConte
     let note = t.label(cx, "home-set-not-watched").expect("says so");
     assert!(note.contains("None of this set's 6 clusters"), "{note}");
 
+    // Read in full, with no problem.
+    t.workspace.update(cx, |ws, cx| {
+        let mut cards = ws.home.cards.clone();
+        let new = cards.iter_mut().find(|c| c.cluster() == "new").unwrap();
+        new.card.problems = Some(Vec::new().into());
+        ws.show_home_cards_for_test(cards, cx);
+    });
     open_set_of(cx, &t, &["new"]);
     assert_eq!(t.label(cx, "home-set-not-watched"), None);
     assert_eq!(

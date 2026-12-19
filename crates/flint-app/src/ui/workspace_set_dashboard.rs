@@ -513,8 +513,12 @@ impl Workspace {
         cx: &App,
     ) -> Result<(ReadPin, SlotBinding), ActionError> {
         let cluster = action.cluster.as_str();
+        // Starts with a word of ours: a cluster's name is not capitalised.
+        let refused = |why: String| {
+            ActionError::rejected::<OpenSetMember>(format!("this card can't open: {why}"))
+        };
         if let Some(why) = self.dashboard_refusal(cluster, cx) {
-            return Err(ActionError::rejected::<OpenSetMember>(why));
+            return Err(refused(why));
         }
         let checked = self.home.dashboard.as_ref().and_then(|dashboard| {
             let card = dashboard.view.read(cx).model.card(cluster)?;
@@ -530,8 +534,8 @@ impl Workspace {
             .map(|summary| (summary.read_pin(), summary.slot_binding()))
             .ok_or_else(|| {
                 let shown = self.cluster_names(cx).exact(cluster);
-                ActionError::rejected::<OpenSetMember>(format!(
-                    "{shown} changed on the dashboard. Open it from its card again."
+                refused(format!(
+                    "{shown} changed on the dashboard. Try its card again."
                 ))
             })
     }
