@@ -326,10 +326,7 @@ pub fn open_fake_shell_in(
     t: &TestWorkspace,
     pod: &str,
 ) -> (u64, flint_core::exec::fake::FakeExec) {
-    use crate::ui::dock_model::TabCluster;
-    use crate::ui::terminal_model::ShellRequest;
-    use crate::ui::terminal_view::TerminalView;
-    let request = ShellRequest {
+    let request = crate::ui::terminal_model::ShellRequest {
         cluster: "kind-alpha".into(),
         namespace: "demo".into(),
         pod: pod.into(),
@@ -337,6 +334,17 @@ pub fn open_fake_shell_in(
         command: Default::default(),
         uid: None,
     };
+    open_fake_shell_for(cx, t, request)
+}
+
+/// [`open_fake_shell`] for `request`, on `kind-alpha`.
+pub fn open_fake_shell_for(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    request: crate::ui::terminal_model::ShellRequest,
+) -> (u64, flint_core::exec::fake::FakeExec) {
+    use crate::ui::dock_model::TabCluster;
+    use crate::ui::terminal_view::TerminalView;
     let (session, mut fake) = flint_core::exec::fake::FakeExec::open(
         request.exec_request(flint_core::TerminalSize::default()),
     );

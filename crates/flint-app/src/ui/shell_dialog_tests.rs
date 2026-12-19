@@ -15,10 +15,11 @@ use super::row_actions_tests::{
     FakePods, click_entry, click_submenu, deployments, deployments_entry, feed, let_pods_list,
     open_list, right_click, select_row, show_loading, submenu, workload_pod,
 };
+use crate::ui::dock_model::TabStatus;
 use crate::ui::registry::{self, ActionError};
 use crate::ui::shell_command::ShellCommand;
 use crate::ui::support_tests::{
-    TestWorkspace, WAIT, alpha_and_beta, open_workspace, open_workspace_with,
+    TestWorkspace, WAIT, alpha_and_beta, open_fake_shell_for, open_workspace, open_workspace_with,
 };
 use crate::ui::terminal_model::{BoundPod, ShellRequest};
 use crate::ui::view_state::Focus;
@@ -194,6 +195,15 @@ async fn a_typed_command_runs_as_separate_arguments(cx: &mut TestAppContext) {
     assert_eq!(focus, Focus::Shell);
 }
 
+/// Opens the dialog and runs `sh` from it.
+async fn run_sh(cx: &mut TestAppContext, t: &TestWorkspace) {
+    open_dialog(cx, t).await;
+    t.click(cx, "shell-command-sh");
+    draw(cx, t);
+    t.click(cx, "ok");
+    wait_for_no_dialog(cx, t).await;
+}
+
 // covers UP-41: the same command in a pod that took the name since opens its own tab, and never
 // shows the live one of the pod that is gone.
 #[gpui_kit::test]
@@ -201,23 +211,49 @@ async fn a_replacement_pod_gets_its_own_tab(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     show_web(cx, &t, &[("app", true)]).await;
-    let run = |cx: &mut TestAppContext| {
-        t.click(cx, "shell-command-sh");
-        draw(cx, &t);
-        t.click(cx, "ok");
+    // Driven by the test: the test servers connect nothing, so a session of the core fails.
+    let live = ShellRequest {
+        cluster: "kind-alpha".into(),
+        namespace: "demo".into(),
+        pod: "web".into(),
+        uid: Some("uid-web".into()),
+        container: Some("app".into()),
+        command: ShellCommand::program("sh"),
     };
-    for tabs in [1, 1] {
-        open_dialog(cx, &t).await;
-        run(cx);
-        wait_for_no_dialog(cx, &t).await;
-        assert_eq!(commands(cx, &t).len(), tabs, "the same pod's tab is shown");
-    }
+    let (_, _fake) = open_fake_shell_for(cx, &t, live.clone());
+    run_sh(cx, &t).await;
+    assert_eq!(
+        shells(cx, &t),
+        std::slice::from_ref(&live),
+        "the same pod's tab is shown"
+    );
+
     show(cx, &t, pod("uid-other", &[("app", true)]));
-    open_dialog(cx, &t).await;
-    run(cx);
-    wait_for_no_dialog(cx, &t).await;
-    let sh = || ("app".to_owned(), words(&["sh"]));
-    assert_eq!(commands(cx, &t), [sh(), sh()]);
+    run_sh(cx, &t).await;
+    let other = ShellRequest {
+        uid: Some("uid-other".into()),
+        ..live.clone()
+    };
+    assert_eq!(shells(cx, &t), [live, other]);
+}
+
+// covers UP-41: a command whose session failed runs again in a new tab, beside the failed one.
+#[gpui_kit::test]
+async fn a_failed_commands_tab_is_not_shown_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t, &[("app", true)]).await;
+    run_sh(cx, &t).await;
+    // The core has no connection to the test server, so it refuses the session.
+    let dock = t.workspace.read_with(cx, |ws, _| ws.dock.clone());
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let dock = dock.read(cx);
+        let tab = dock.tab_ids().first().and_then(|id| dock.tab(*id));
+        tab.is_some_and(|tab| tab.item(cx).tab_status() == TabStatus::Failed)
+    })
+    .await;
+    run_sh(cx, &t).await;
+    assert_eq!(commands(cx, &t).len(), 2);
 }
 
 // covers UP-41: bash and sh run alone, with no other shell behind them.
