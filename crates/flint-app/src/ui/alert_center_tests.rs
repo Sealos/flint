@@ -3169,3 +3169,93 @@ async fn a_recovery_links_to_its_clusters_incident_history(cx: &mut TestAppConte
     t.click(cx, "alerts-back");
     assert!(t.find(cx, format!("alert-actions-{beta}")).is_some());
 }
+
+/// 10,000 ExternalSecret targets that cannot be verified and 12,500 problems: 10,000 crash loops
+/// over 2,000 Deployments, 2,000 StatefulSets in their hold-down and 500 pods of unknown owner.
+fn large_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
+    use flint_core::external_secrets::{EsKind, Subject};
+    use flint_core::problems::{ProblemId, ProblemOwner, ProblemSubject, WorkloadKind};
+    let problem = |kind, subject, owner| Problem {
+        id: ProblemId {
+            cluster: Arc::from(cluster),
+            kind,
+            subject,
+        },
+        owner: Some(owner),
+        owner_known: true,
+        configured_hold_down: None,
+        affected: 0,
+        reason: None,
+        since: None,
+        detail: None,
+    };
+    let crash = |namespace: String, owner: String, pod: String| {
+        let subject = ProblemSubject::Container {
+            namespace,
+            pod_uid: Some(format!("uid-{pod}")),
+            pod,
+            container: "app".into(),
+        };
+        let owner = ProblemOwner::workload(WorkloadKind::Deployment, &owner);
+        problem(ProblemKind::CrashLoop, subject, owner)
+    };
+    let mut problems: Vec<Problem> = (0..10_000)
+        .map(|i| {
+            crash(
+                "apps".into(),
+                format!("web-{}", i % 2_000),
+                format!("p-{i}"),
+            )
+        })
+        .collect();
+    problems.extend((0..2_000).map(|i| {
+        let name = format!("db-{i}");
+        let owner = ProblemOwner::workload(WorkloadKind::StatefulSet, &name);
+        let subject = ProblemSubject::Workload {
+            kind: WorkloadKind::StatefulSet,
+            namespace: "apps".into(),
+            uid: Some(format!("uid-{name}")),
+            name,
+        };
+        problem(ProblemKind::WorkloadShort, subject, owner)
+    }));
+    problems.extend((0..500).map(|i| {
+        let mut orphan = crash(format!("ns-{i}"), "unknown".into(), format!("orphan-{i}"));
+        orphan.owner_known = false;
+        orphan
+    }));
+    let mut snapshot = snapshot(cluster, problems, now);
+    snapshot.unverified = (0..10_000)
+        .map(|i| {
+            flint_core::alerts::AlertKey::external_secret_target(&Subject {
+                kind: EsKind::ExternalSecret,
+                namespace: Some("apps".into()),
+                name: format!("es-{i}"),
+                uid: None,
+            })
+        })
+        .collect();
+    snapshot
+}
+
+#[test]
+#[ignore = "prints how long a pass takes"]
+fn measure_a_pass_over_12500_problems() {
+    const PASSES: u32 = 20;
+    let prod = connected(PROD);
+    let discovery = complete();
+    let mut tracker = tracker();
+    feed(&mut tracker, &prod, Vec::new(), at(0));
+    let large = large_snapshot(PROD, at(1));
+    let reading = feed_of(&large, &discovery);
+    tracker.observe(&[input(&prod, reading)], at(1));
+    tracker.observe(&[input(&prod, reading)], at(2));
+    let started = std::time::Instant::now();
+    for pass in 0..PASSES {
+        tracker.observe(&[input(&prod, reading)], at(3 + i64::from(pass)));
+    }
+    eprintln!(
+        "a pass, all on the UI thread: {:?}",
+        started.elapsed() / PASSES
+    );
+}
