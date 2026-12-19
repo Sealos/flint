@@ -75,10 +75,8 @@ fn watches_keep_flint_running_and_none_quits() {
     assert_eq!(after_last_window(3, false), LastWindow::Quit);
 }
 
-// The selected cluster is let go on close only with no keep-watching choice: disconnecting would
-// end a choice for the session.
 #[test]
-fn only_a_selection_with_no_watch_choice_is_let_go() {
+fn an_off_selection_is_released_even_with_a_saved_watch() {
     use super::background::released_on_close;
     let off = view(KeepWatching::Off);
     let unsaved = KeepWatchView {
@@ -88,15 +86,22 @@ fn only_a_selection_with_no_watch_choice_is_let_go() {
     assert!(released_on_close(None));
     assert!(released_on_close(Some(&unsaved)));
     assert!(
-        !released_on_close(Some(&off)),
+        released_on_close(Some(&off)),
         "saved on, off for the session"
     );
     let session = KeepWatchView {
         session: Some(false),
         ..unsaved.clone()
     };
-    assert!(!released_on_close(Some(&session)));
-    assert!(!released_on_close(Some(&view(KeepWatching::Watching))));
+    assert!(released_on_close(Some(&session)));
+    for status in [
+        KeepWatching::Watching,
+        KeepWatching::Paused,
+        KeepWatching::NeedsConfirming,
+        KeepWatching::SignInNeeded,
+    ] {
+        assert!(!released_on_close(Some(&view(status))));
+    }
 }
 
 #[test]
@@ -205,6 +210,40 @@ async fn closing_the_last_window_while_watching_runs_on(cx: &mut TestAppContext)
     close_all(cx);
     assert_eq!(quits(cx), 0);
     assert_eq!(sender.0.lock().unwrap().len(), 1, "once per run");
+}
+
+// The core's a_disconnect_keeps_off_for_the_session_and_the_saved_choice covers
+// preservation of the session override. Check the last-window path sends that disconnect.
+#[gpui_kit::test]
+async fn closing_releases_a_selection_with_a_session_off(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestAppContextExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = installed(cx, dir.path(), &[("kind-beta", KeepWatching::Watching)]).await;
+    t.activate(cx, "kind-alpha").await;
+    t.wait_for_state(cx, "kind-alpha", |s| {
+        matches!(s, flint_core::ConnectionState::Connecting)
+    })
+    .await;
+    let mut choices = views(&[
+        ("kind-alpha", KeepWatching::Off),
+        ("kind-beta", KeepWatching::Watching),
+    ]);
+    choices.get_mut("kind-alpha").unwrap().session = Some(false);
+    t.model
+        .update(cx, |model, _| model.set_keep_watching_for_test(choices));
+    close_all(cx);
+    assert_eq!(quits(cx), 0);
+    cx.update(background::show_window);
+    let window = cx.windows()[0];
+    cx.wait_for(window, std::time::Duration::from_secs(5), move |_, cx| {
+        let model = t.model.read(cx);
+        model.active.is_none()
+            && model.clusters.iter().any(|c| {
+                c.info.name == "kind-alpha"
+                    && matches!(c.state, flint_core::ConnectionState::Disconnected)
+            })
+    })
+    .await;
 }
 
 // With nothing kept watching, closing the last window quits, as before, and posts nothing.

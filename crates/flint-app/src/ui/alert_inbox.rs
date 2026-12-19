@@ -740,13 +740,14 @@ pub(in crate::ui) fn render(
                     .on_click(registry::on_click(ClearAlertFilters)),
             );
         if center.view_count() > 0 {
+            let acknowledge = center.tracker.bulk_action();
             bar = bar.child(
                 Button::new("alerts-ack-all")
                     .xsmall()
                     .tab_stop(true)
                     .label("Acknowledge all")
                     .tooltip("Acknowledge every alert, including those hidden by filters")
-                    .on_click(registry::on_click(super::AcknowledgeAllAlerts)),
+                    .on_click(registry::on_click(acknowledge)),
             );
         }
     }

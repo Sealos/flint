@@ -17,7 +17,7 @@ use flint_core::telemetry::{
     Availability, KindCheck, MetricsCheck, TelemetrySnapshot, WatchedKind,
 };
 use flint_e2e::fake_api::{FakeApiServer, Fault, Gvr, Options, WatchStep, write_kubeconfigs};
-use gpui_kit::test::TestAppContextExt as _;
+use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, ClipboardItem, TestAppContext};
 use jiff::{SignedDuration, Timestamp};
 use k8s_openapi::api::core::v1::{Node, NodeCondition, NodeStatus};
@@ -437,7 +437,7 @@ fn a_resolved_problem_can_raise_a_fresh_unacknowledged_alert() {
     ));
     assert_eq!(tracker.unacknowledged_count(), 0);
 
-    tracker.acknowledge_all();
+    tracker.acknowledge_all(&tracker.bulk_action());
     assert!(tracker.recent().all(|r| r.acknowledged));
     let sent = feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(1225));
     assert_eq!(sent.len(), 1);
@@ -1637,6 +1637,69 @@ async fn acknowledging_in_the_inbox_updates_the_rows_and_count(cx: &mut TestAppC
     assert_eq!(after.recent[0].tag, tag);
     assert!(after.recent[0].acknowledged);
     assert!(!after.recent[1].acknowledged);
+    // Keep the frame's actual button handler while a new incident arrives.
+    let new_tag = cx
+        .update_window(t.window, |_, window, cx| {
+            use gpui_kit::{
+                InputEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+            };
+            window.render_frame(cx);
+            let position = window.find("alerts-ack-all").bounds().center();
+            let modifiers = Modifiers::default();
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            let tag = center.update(cx, |center, cx| {
+                let cluster = center.model.read(cx).active_cluster().unwrap();
+                let input = input(cluster, Reading::Lost);
+                let event = AlertEvent::Summary(AlertSummary {
+                    cluster: input.cluster.clone(),
+                    new: 1,
+                    resolved: 0,
+                    untracked: 0,
+                    highest: None,
+                });
+                center.tracker.record(event, &input, at(601)).tag
+            });
+            // Dispatch against the existing frame, without a test helper redrawing first.
+            window.dispatch_event(
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            tag
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let after = state(cx);
+    assert_eq!(after.unacknowledged, 1);
+    assert_eq!(after.recent[0].tag, new_tag);
+    assert!(!after.recent[0].acknowledged);
+    assert!(after.recent[1..].iter().all(|r| r.acknowledged));
+
     t.dispatch(
         cx,
         "workspace::AcknowledgeAllAlerts",
@@ -2897,7 +2960,7 @@ fn a_restored_alert_whose_context_loses_its_server_leaves_the_inbox_untouched() 
     tracker.observe(&[input(&serverless, Reading::NotWatched)], at(800));
     assert_eq!(tracker.recent().count(), 0);
     assert_eq!(tracker.unacknowledged_count(), 0, "not on the badge");
-    tracker.acknowledge_all();
+    tracker.acknowledge_all(&tracker.bulk_action());
     assert_eq!(tracker.incidents(), before.incidents(), "kept as it was");
 
     // The context then goes: what went was not its definition, so it stays on disk.
@@ -3168,4 +3231,60 @@ async fn a_recovery_links_to_its_clusters_incident_history(cx: &mut TestAppConte
     assert!(!copied.contains("kind-beta"));
     t.click(cx, "alerts-back");
     assert!(t.find(cx, format!("alert-actions-{beta}")).is_some());
+}
+
+#[test]
+fn bulk_acknowledgement_skips_new_and_changed_alerts() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let first = raised(&mut tracker, &prod, "n1");
+    let action = tracker.bulk_action();
+    tracker.snooze(&first.tag, at(601), 1);
+    let sent = feed(
+        &mut tracker,
+        &prod,
+        vec![bad_node(PROD, "n1"), bad_node(PROD, "n2")],
+        at(615),
+    );
+    assert_eq!(sent.len(), 1);
+    tracker.acknowledge_all(&action);
+    assert!(tracker.find(&first.tag).unwrap().snoozed_until.is_some());
+    assert!(!tracker.find(&sent[0].tag).unwrap().acknowledged);
+    tracker.acknowledge_all(&tracker.bulk_action());
+    assert!(
+        tracker
+            .recent()
+            .all(|r| r.acknowledged && r.snoozed_until.is_none())
+    );
+}
+
+#[gpui_kit::test]
+async fn header_distinguishes_overrides_from_global_default(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    cx.update(|cx| super::install_with(&t.model, Arc::new(CountingSender::default()), cx));
+    for (global, choice, readable, want) in [
+        (false, Some(true), true, "Alerts: default off · 1 on"),
+        (false, Some(true), false, "Alerts: off"),
+        (true, Some(false), true, "Alerts: default on · 1 off"),
+        (true, None, true, "Alerts: on"),
+        (false, None, true, "Alerts: off"),
+    ] {
+        t.model.update(cx, |model, cx| {
+            let settings = Arc::make_mut(&mut model.settings);
+            settings.desktop_notifications = Some(global);
+            settings.cluster_alerts = choice
+                .into_iter()
+                .map(|enabled| flint_core::settings::ClusterAlerts {
+                    context: "kind-alpha".into(),
+                    server: t.server.clone(),
+                    enabled,
+                })
+                .collect();
+            model.settings_error = (!readable).then(|| "Unreadable".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(t.label(cx, "alerts-menu").as_deref(), Some(want));
+    }
 }

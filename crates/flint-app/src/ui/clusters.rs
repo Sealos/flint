@@ -122,6 +122,7 @@ pub struct ClustersModel {
     first_reads: std::cell::RefCell<FirstReads>,
     core: CoreHandle,
     pub clusters: Vec<ClusterSummary>,
+    pub shadowed: Vec<flint_core::kubeconfig::ShadowedEntry>,
     pub kubeconfig_errors: Vec<(PathBuf, String)>,
     /// Every kubeconfig path the core looked at, and whether it existed, for the empty state.
     pub kubeconfig_paths: Vec<(PathBuf, bool)>,
@@ -238,6 +239,7 @@ impl ClustersModel {
         Self {
             core,
             clusters: Vec::new(),
+            shadowed: Vec::new(),
             kubeconfig_errors: Vec::new(),
             kubeconfig_paths: Vec::new(),
             kubeconfig_env: std::env::var_os("KUBECONFIG"),
@@ -291,6 +293,7 @@ impl ClustersModel {
                         .iter()
                         .any(|c| c.info.name == *name && c.generation == pending.generation)
                 });
+                self.shadowed.clone_from(&snapshot.shadowed);
                 self.kubeconfig_errors = snapshot.errors.clone();
                 self.kubeconfig_paths = snapshot.paths.clone();
                 self.loaded = true;

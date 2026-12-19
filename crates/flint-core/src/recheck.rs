@@ -1431,6 +1431,7 @@ mod tests {
                 .map(|f| (PathBuf::from(f), "did not parse".to_owned()))
                 .collect(),
             defines,
+            shadowed: Vec::new(),
             cluster_sources: HashMap::new(),
             user_sources: HashMap::new(),
             blank: Vec::new(),

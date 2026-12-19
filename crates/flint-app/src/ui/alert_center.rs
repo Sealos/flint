@@ -166,7 +166,11 @@ pub struct SendTestNotification;
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
-pub struct AcknowledgeAllAlerts;
+pub struct AcknowledgeAllAlerts {
+    // The inbox button pins what was drawn. Direct automation acts on the current inbox.
+    #[serde(skip)]
+    snapshot: Option<HashMap<String, u32>>,
+}
 
 /// Open the exact cluster that raised an alert.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
@@ -1270,11 +1274,29 @@ impl AlertTracker {
         changed
     }
 
-    pub fn acknowledge_all(&mut self) {
+    fn bulk_action(&self) -> AcknowledgeAllAlerts {
+        AcknowledgeAllAlerts {
+            snapshot: Some(
+                self.recent
+                    .iter()
+                    .filter(|r| !r.acknowledged)
+                    .map(|r| (r.id.clone(), r.revision))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn acknowledge_all(&mut self, action: &AcknowledgeAllAlerts) {
         for alert in &mut self.recent {
-            if !alert.acknowledged {
-                alert.changed();
+            if alert.acknowledged
+                || action
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.get(&alert.id) != Some(&alert.revision))
+            {
+                continue;
             }
+            alert.changed();
             alert.acknowledged = true;
             alert.snoozed_until = None;
         }
@@ -1411,6 +1433,7 @@ pub struct AlertCenter {
     enabled: bool,
     /// The global setting, which a cluster's own choice overrides.
     global: bool,
+    exceptions: usize,
     /// Clusters with alerts off, shared with a batch being sent.
     muted: Arc<Mutex<MutedClusters>>,
     /// An overview to show once the workspace is on this cluster.
@@ -1681,6 +1704,7 @@ impl AlertCenter {
             tracker,
             enabled: false,
             global: false,
+            exceptions: 0,
             muted: Arc::default(),
             overview: None,
             following: None,
@@ -1792,7 +1816,15 @@ impl AlertCenter {
             .map(|c| c.info.name.clone())
             .collect();
         let enabled = global || (readable && muted.len() < model.clusters.len());
-        if global != self.global {
+        let exceptions = if !readable {
+            0
+        } else if global {
+            muted.len()
+        } else {
+            model.clusters.len() - muted.len()
+        };
+        if global != self.global || exceptions != self.exceptions {
+            self.exceptions = exceptions;
             self.global = global;
             cx.notify();
         }
@@ -2802,9 +2834,9 @@ pub(in crate::ui) fn install_full(
         });
     });
     let c = center.clone();
-    cx.on_action(move |_: &AcknowledgeAllAlerts, cx| {
+    cx.on_action(move |action: &AcknowledgeAllAlerts, cx| {
         c.update(cx, |center, cx| {
-            center.tracker.acknowledge_all();
+            center.tracker.acknowledge_all(action);
             cx.notify();
         });
     });
@@ -2927,16 +2959,21 @@ fn menu_row(notification: &Notification) -> String {
     format!("{}: {}", notification.title, clean(&notification.body))
 }
 
+fn alerts_label(global: bool, exceptions: usize) -> String {
+    let (default, other) = if global { ("on", "off") } else { ("off", "on") };
+    if exceptions == 0 {
+        format!("Alerts: {default}")
+    } else {
+        format!("Alerts: default {default} · {exceptions} {other}")
+    }
+}
+
 /// The header's notifications menu: the setting, what it covers, what the OS last answered, and
 /// a link to Alerts. `None` in a window without a running center.
 pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
     let center = cx.try_global::<Alerts>()?.0.clone();
     let state = center.read(cx);
-    let setting = if state.enabled {
-        "Alerts: on"
-    } else {
-        "Alerts: off"
-    };
+    let setting = alerts_label(state.global, state.exceptions);
     let label: SharedString = match (state.note, state.tracker.unacknowledged_count()) {
         (Some(note), 0) => note.into(),
         (Some(note), count) => format!("{note} ({count})").into(),
