@@ -71,7 +71,7 @@ impl<T> Chunks<T> {
 
     /// Takes out the item at `at`, which must be in the list. The last one takes its place.
     pub(super) fn swap_remove(&mut self, at: usize) -> Arc<T> {
-        assert!(at < self.len, "{at} is past the end of {}", self.len);
+        assert!(at < self.len, "no item at that index");
         let chunk = self.chunks.last_mut().expect("the list is not empty");
         let last = Arc::make_mut(chunk).pop().expect("no chunk is empty");
         if chunk.is_empty() {
