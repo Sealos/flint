@@ -295,7 +295,8 @@ pub(super) fn matching_recording(
     .map(|rec| rec.id)
 }
 
-/// A live problem can be recorded at any point after it began.
+/// A live problem can be recorded at any point after it began. With no start known, nothing says
+/// an ended recording covers it: only one still running does.
 pub(super) fn problem_recording(
     subject: &AlertSubject,
     cluster: &str,
@@ -305,8 +306,7 @@ pub(super) fn problem_recording(
 ) -> Option<OpenRecording> {
     let rec = matching_subject(subject, cluster, server, recordings, |rec| {
         rec.ended_ms
-            .zip(since_ms)
-            .is_none_or(|(end, start)| end >= start)
+            .is_none_or(|end| since_ms.is_some_and(|start| end >= start))
     })?;
     Some(OpenRecording {
         id: rec.id.0,
@@ -314,6 +314,8 @@ pub(super) fn problem_recording(
     })
 }
 
+/// The newest recording of `subject` on `cluster` at `server` in the time `matches_time` allows.
+/// A context can be re-pointed, so a recording or a subject whose server is unknown never matches.
 fn matching_subject<'a>(
     subject: &AlertSubject,
     cluster: &str,
@@ -322,13 +324,11 @@ fn matching_subject<'a>(
     matches_time: impl Fn(&RecordingSummary) -> bool,
 ) -> Option<&'a RecordingSummary> {
     let (namespace, target) = subject_target(subject)?;
+    let server = server?;
 
     recordings.iter().find(|rec| {
         rec.context == cluster
-            && rec
-                .server
-                .as_deref()
-                .is_none_or(|actual| server == Some(actual))
+            && rec.server.as_deref() == Some(server)
             && rec.namespace == namespace
             && rec.target == target
             && (rec.ended_ms.is_some() || !rec.abandoned)

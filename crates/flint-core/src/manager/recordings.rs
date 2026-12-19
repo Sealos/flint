@@ -26,7 +26,7 @@ use tokio::task::JoinHandle;
 use super::{ClusterManager, Internal};
 use crate::handle::RecordingRead;
 use crate::keep_watching::KeepWatching;
-use crate::keyfile::{DigestKey, load_or_make_key};
+use crate::keyfile::{DigestKey, load_or_make_key, read_key};
 use crate::logs::{
     self, KubeLogSource, KubePodSource, LineSource, LogError, LogOptions, LogSince, LogSubject,
     LogTarget, PodPin, PodSet, SessionConfig, SessionRead, WorkloadKind, WorkloadTarget,
@@ -37,8 +37,8 @@ use crate::recordings::trigger::{
     self, AutoRecorder, Culprit, Decision, Eligibility, MAX_AUTO_PODS, Trouble, troubles_of,
 };
 use crate::recordings::{
-    Answer, ConnectionIdentity, Contents, IdentityMaterial, Query, Reader, Recorder, RecordingId,
-    RecordingTarget, Retention, RunningRecording,
+    Answer, ConnectionIdentity, Contents, IdentityMaterial, Query, Reader, Recorder,
+    RecordingError, RecordingId, RecordingTarget, Retention, RunningRecording, Store,
 };
 
 /// The key a recording's connection identity is made with.
@@ -261,17 +261,32 @@ impl RecordingsShared {
 
     /// Answers `query`: through this process's store when it has opened one, else through a
     /// read-only connection, which never ends or changes what another Flint process records
-    /// in the same file. A store never made stays unmade.
-    pub(super) async fn query(&self, config_dir: PathBuf, query: Query) -> Result<Answer, String> {
+    /// in the same file. A store never made stays unmade. A list names the server of every
+    /// recording made on one of `connections`.
+    pub(super) async fn query(
+        &self,
+        config_dir: PathBuf,
+        query: Query,
+        connections: Vec<(IdentityMaterial, String)>,
+    ) -> Result<Answer, String> {
         if let Some(recorder) = self.recorder.get() {
-            let answer = match recorder.call(move |s| s.query(query)).await {
+            let ask = move |s: &mut Store| {
+                let mut answer = s.query(query)?;
+                s.name_servers(&mut answer, &identities(&config_dir, &connections))?;
+                Ok::<_, RecordingError>(answer)
+            };
+            let answer = match recorder.call(ask).await {
                 Ok(answer) => answer.map_err(|e| e.to_string()),
                 Err(error) => Err(error.to_string()),
             };
             return answer.map(|answer| self.with_servers(answer));
         }
         tokio::task::spawn_blocking(move || match Reader::open(&config_dir)? {
-            Some(reader) => reader.query(query),
+            Some(reader) => {
+                let mut answer = reader.query(query)?;
+                reader.name_servers(&mut answer, &identities(&config_dir, &connections))?;
+                Ok(answer)
+            }
             None => Answer::without_store(&query),
         })
         .await
@@ -290,7 +305,9 @@ impl RecordingsShared {
                     summary.abandoned = true;
                 }
                 let entry = running.get(&summary.id);
-                summary.server = entry.map(|e| e.recording.server.clone());
+                if let Some(entry) = entry {
+                    summary.server = Some(entry.recording.server.clone());
+                }
                 summary.object = entry.and_then(|e| e.object.get().cloned().flatten());
             }
         }
@@ -719,9 +736,30 @@ impl ClusterManager {
     ) {
         let shared = self.recordings.shared.clone();
         let config_dir = self.config.config_dir.clone();
+        let connections = match query {
+            Query::List => self.recordable_connections(),
+            _ => Vec::new(),
+        };
         tokio::spawn(async move {
-            let _ = reply.send(shared.query(config_dir, query).await);
+            let _ = reply.send(shared.query(config_dir, query, connections).await);
         });
+    }
+
+    /// What each cluster a recording could start on now is connected with, and its server.
+    /// Connects nothing.
+    fn recordable_connections(&self) -> Vec<(IdentityMaterial, String)> {
+        self.clusters
+            .iter()
+            .filter_map(|slot| {
+                let (cluster, server) = (&slot.info.name, slot.info.server.as_deref()?);
+                if !self.contexts.shown(cluster, Some(server)).confirmed {
+                    return None;
+                }
+                let pin = self.session_pin(cluster);
+                let (_, material) = self.recording_client(cluster, &pin).ok()?;
+                Some((material, server.to_owned()))
+            })
+            .collect()
     }
 
     /// Starts the ticker that asks for [`Self::sync_auto_recordings`] every
@@ -1479,6 +1517,28 @@ impl Opening {
         }
         Err("the recording is still ending; try again".into())
     }
+}
+
+/// The identities of `connections`, each with its server. None without a key: then nothing was
+/// recorded, and none is made to look.
+fn identities(
+    config_dir: &Path,
+    connections: &[(IdentityMaterial, String)],
+) -> Vec<(ConnectionIdentity, String)> {
+    if connections.is_empty() {
+        return Vec::new();
+    }
+    let Ok(secret) = read_key(&config_dir.join(IDENTITY_KEY_FILE)) else {
+        return Vec::new();
+    };
+    let keys = DigestKey::with_secret(&secret);
+    connections
+        .iter()
+        .filter_map(|(material, server)| {
+            let identity = ConnectionIdentity::from_material(&keys, material)?;
+            Some((identity, server.clone()))
+        })
+        .collect()
 }
 
 fn digest_key(config_dir: &Path) -> Option<DigestKey> {

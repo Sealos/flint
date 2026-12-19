@@ -3,8 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
 
+use super::identity::ConnectionIdentity;
 use super::schema;
 use super::store::{
     DATABASE_FILE, EventKind, GapReason, OWNERS_DIR, Probe, RecordingError, RecordingId,
@@ -73,11 +74,12 @@ pub struct RecordingSummary {
     /// Waiting on a sign-in or a connection: it has an open gap.
     pub paused: bool,
     pub bytes: u64,
-    /// While it runs in this app, the server its capture reads from. Never stored: a recording
-    /// listed from the file alone, or one that has ended, has none.
+    /// The server it was made on, when that is certain: it runs in this app, or its context is
+    /// connected now with exactly what it was recorded with. Never stored, so a recording listed
+    /// from the file alone has none.
     pub server: Option<String>,
     /// While it runs in this app, the uid of the object it is bound to, once known. Never
-    /// stored, like `server`. `None` for a recording that follows a name rather than one object.
+    /// stored. `None` for a recording that follows a name rather than one object.
     pub object: Option<String>,
     /// Interrupted: the Flint that recorded it went (it crashed or was force-quit) without
     /// ending it. Still open in the file until a writer opens, which ends it at the last it
@@ -114,6 +116,15 @@ impl Store {
     /// Answers a [`Query`]. Reads only.
     pub fn query(&self, query: Query) -> Result<Answer, RecordingError> {
         answer(&self.conn, query, Some(&self.owners_dir), true)
+    }
+
+    /// Names, in `answer`'s list, the server of every recording made on one of `connections`.
+    pub(crate) fn name_servers(
+        &self,
+        answer: &mut Answer,
+        connections: &[(ConnectionIdentity, String)],
+    ) -> Result<(), RecordingError> {
+        name_servers(&self.conn, answer, connections)
     }
 }
 
@@ -168,6 +179,15 @@ impl Reader {
     /// Answers a [`Query`].
     pub fn query(&self, query: Query) -> Result<Answer, RecordingError> {
         answer(&self.conn, query, self.owners.as_deref(), self.interrupted)
+    }
+
+    /// [`Store::name_servers`].
+    pub(crate) fn name_servers(
+        &self,
+        answer: &mut Answer,
+        connections: &[(ConnectionIdentity, String)],
+    ) -> Result<(), RecordingError> {
+        name_servers(&self.conn, answer, connections)
     }
 }
 
@@ -360,6 +380,28 @@ fn bounds(conn: &Connection, id: RecordingId) -> Result<Option<(i64, i64)>, Reco
         (Some(first), Some(last)) => Some((first, last)),
         _ => None,
     })
+}
+
+/// Names, in `answer`'s list, the server of every recording made on one of `connections`: an
+/// identity covers the whole definition, its server included. Any other is left unnamed.
+fn name_servers(
+    conn: &Connection,
+    answer: &mut Answer,
+    connections: &[(ConnectionIdentity, String)],
+) -> Result<(), RecordingError> {
+    let Answer::List(listed) = answer else {
+        return Ok(());
+    };
+    for (identity, server) in connections {
+        let cluster: Option<i64> = conn
+            .prepare_cached("SELECT id FROM clusters WHERE identity = ?1")?
+            .query_row([identity.as_bytes()], |row| row.get(0))
+            .optional()?;
+        for summary in listed.iter_mut().filter(|s| Some(s.cluster) == cluster) {
+            summary.server = Some(server.clone());
+        }
+    }
+    Ok(())
 }
 
 /// Every recording, newest first, at most [`MAX_LISTED`]. Reads only.

@@ -8,8 +8,10 @@
 
 // module-tests: workspace_home_tests.rs
 
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::rc::Rc;
 
+use flint_core::ConnectionState;
 use flint_core::keep_watching::KeepWatching;
 use flint_core::settings::HomeLayout;
 use flint_core::telemetry::SideNeed;
@@ -130,6 +132,9 @@ pub(in crate::ui) struct HomePage {
     recordings: Vec<flint_core::recordings::RecordingSummary>,
     /// Refresh the local list when a problem dashboard or Alerts is visible.
     pub(in crate::ui) recordings_dirty: bool,
+    /// The connections up when [`Self::recordings`] was last asked for
+    /// ([`Workspace::connections_up`]).
+    recordings_read_on: u64,
     loading_recordings: bool,
     _recordings: Option<Task<()>>,
     /// The cards were given by a test, and are not read again.
@@ -370,7 +375,28 @@ impl Workspace {
         &self.home.recordings
     }
 
+    /// Changes whenever a cluster's connection comes up or goes, or becomes another one. The core
+    /// names an earlier recording's server only while it is connected as it was recorded.
+    fn connections_up(&self, cx: &App) -> u64 {
+        let model = self.model.read(cx);
+        let mut hash = DefaultHasher::new();
+        for cluster in &model.clusters {
+            let name = &cluster.info.name;
+            let connected = matches!(cluster.state, ConnectionState::Connected(_));
+            let kept = model.keep_watching(name).is_some_and(|view| view.feed_up);
+            if (connected || kept) && !cluster.paused {
+                (name, cluster.generation, cluster.fingerprint).hash(&mut hash);
+            }
+        }
+        hash.finish()
+    }
+
     fn refresh_home_recordings(&mut self, cx: &mut Context<Self>) {
+        let up = self.connections_up(cx);
+        if self.home.recordings_read_on != up {
+            self.home.recordings_read_on = up;
+            self.home.recordings_dirty = true;
+        }
         if self.home.loading_recordings || !self.home.recordings_dirty {
             return;
         }
@@ -969,6 +995,7 @@ impl Workspace {
         self.home.loading_recordings = false;
         self.home.recordings = recordings;
         self.home.recordings_dirty = false;
+        self.home.recordings_read_on = self.connections_up(cx);
         cx.notify();
     }
 

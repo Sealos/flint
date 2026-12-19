@@ -8,13 +8,15 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::Resource;
 
 use super::{Availability, KindCheck, TelemetrySnapshot, WatchedKind};
-use crate::alerts::AlertSubject;
+use crate::alerts::{AlertSubject, problem_namespace};
 use crate::problems::{ProblemOwner, WorkloadKind};
 
 impl TelemetrySnapshot {
     /// A comparison needs positive evidence of the workload and current checks of its pods.
     /// Include settling problems, even when they have yet to appear on the dashboard, and
-    /// suppressed ones: hiding a problem does not make its workload healthy.
+    /// suppressed ones: hiding a problem does not make its workload healthy. A pod whose
+    /// ReplicaSet was not read may be any workload's in its namespace, as it is for
+    /// [alerts](crate::alerts#unknown-owners), so its problem leaves all of them unproven.
     pub fn healthy_workload(&self, kind: WorkloadKind, namespace: &str, name: &str) -> bool {
         let watched = match kind {
             WorkloadKind::Deployment => WatchedKind::Deployments,
@@ -24,6 +26,10 @@ impl TelemetrySnapshot {
         let is_it = |ns: &str, owner: &ProblemOwner| {
             ns == namespace && owner.workload_kind() == Some(kind) && owner.name == name
         };
+        // A suppressed key doesn't say whether its owner was known. One that names a ReplicaSet
+        // may be a Deployment's.
+        let is_replica_set =
+            |owner: &ProblemOwner| owner.group == "apps" && owner.kind == "ReplicaSet";
         matches!(
             self.availability,
             Availability::Checked | Availability::Partial
@@ -34,13 +40,14 @@ impl TelemetrySnapshot {
                 || *self.kind(WatchedKind::ReplicaSets) == KindCheck::Current)
             && self.checked.saw_workload(watched, namespace, name)
             && !self.problems.iter().any(|problem| {
-                problem
-                    .workload()
-                    .is_some_and(|(ns, owner)| is_it(ns, &owner))
+                (!problem.owner_known && problem_namespace(problem) == Some(namespace))
+                    || problem
+                        .workload()
+                        .is_some_and(|(ns, owner)| is_it(ns, &owner))
             })
             && !self.suppressed.iter().any(|key| {
-                matches!(&key.subject, AlertSubject::Workload { namespace, owner }
-                    if is_it(namespace, owner))
+                matches!(&key.subject, AlertSubject::Workload { namespace: ns, owner }
+                    if is_it(ns, owner) || (ns == namespace && is_replica_set(owner)))
             })
     }
 }
