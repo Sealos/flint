@@ -19,7 +19,7 @@ use crate::credential::{CredentialSource, WriteCredential};
 use crate::discovery::ClusterDiscovery;
 use crate::handle::{
     ActivationRefused, ClusterSummary, ClustersSnapshot, Command, ConnectionState, CoreConfig,
-    Event, PinnedReadError, ReadPin, Request, SlotBinding,
+    Event, PinnedReadError, ReadPin, Request, ServerExpectation, SlotBinding,
 };
 use crate::kubeconfig::{
     self, BlankFile, ContextInfo, FileRead, KubeconfigReader, LoadedKubeconfig, ReadBusy,
@@ -1098,13 +1098,13 @@ impl ClusterManager {
                 // context moved (its fallback gone, say) is not pinned to where it is now.
                 let pin = match (&member, &server) {
                     (Some(member), _) => member.log_pin(&cluster),
-                    (None, Some(server)) => self.contexts.pin_through(
+                    (None, ServerExpectation::Shown(server)) => self.contexts.pin_through(
                         &cluster,
                         server.as_deref(),
                         self.cluster(&cluster)
                             .and_then(|slot| slot.info.proxy_url.as_deref()),
                     ),
-                    (None, None) => self.session_pin(&cluster),
+                    (None, ServerExpectation::Current) => self.session_pin(&cluster),
                 };
                 let lookup: logs::ClientLookup = Arc::new(move || {
                     let (reply, rx) = oneshot::channel();
@@ -2514,15 +2514,18 @@ impl ClusterManager {
     fn shell_client(
         &self,
         cluster: &str,
-        server: Option<Option<String>>,
+        server: ServerExpectation,
     ) -> Result<(GatedClient, ContextPin), WriteRefusal> {
         // Asked for a server, on a context a load confirmed is gone: say so, not "not connected".
-        if server.is_some() && self.cluster(cluster).is_none() && self.contexts.removed(cluster) {
+        if matches!(server, ServerExpectation::Shown(_))
+            && self.cluster(cluster).is_none()
+            && self.contexts.removed(cluster)
+        {
             return Err(WriteRefusal::Removed {
                 cluster: cluster.to_owned(),
             });
         }
-        if let Some(expected) = &server
+        if let ServerExpectation::Shown(expected) = &server
             && self
                 .cluster(cluster)
                 .is_some_and(|slot| slot.info.server != *expected)
@@ -2556,7 +2559,7 @@ impl ClusterManager {
     fn bound_write_client(
         &self,
         cluster: &str,
-        server: Option<Option<String>>,
+        server: ServerExpectation,
         on: Option<SlotBinding>,
     ) -> Result<crate::handle::BoundWriteClient, WriteError> {
         if self.held(cluster) {
@@ -4044,10 +4047,27 @@ mod tests {
                            server: https://other\nusers:\n- name: u\n  user: {}\ncontexts:\n- \
                            name: other\n  context:\n    cluster: o\n    user: u\n";
         let pin = manager.contexts.pin_confirmed("dev");
-        rewrite(&mut manager, dir.path(), without_dev).await;
+        assert!(matches!(
+            manager.shell_client("dev", Some(None).into()),
+            Err(WriteRefusal::Moved { .. })
+        ));
         assert_eq!(
             manager
-                .shell_client("dev", Some(Some("https://remote-a".into())))
+                .shell_client("dev", Some(Some("https://remote-a".into())).into())
+                .err(),
+            manager.shell_client("dev", None.into()).err()
+        );
+        rewrite(&mut manager, dir.path(), without_dev).await;
+        assert!(matches!(
+            manager.shell_client("dev", Some(None).into()),
+            Err(WriteRefusal::Removed { .. })
+        ));
+        assert_eq!(
+            manager
+                .shell_client(
+                    "dev",
+                    ServerExpectation::Shown(Some("https://remote-a".into()))
+                )
                 .err(),
             Some(WriteRefusal::Removed {
                 cluster: "dev".into()
@@ -4061,7 +4081,9 @@ mod tests {
             "a launch check says it is gone, not moved"
         );
         assert_eq!(
-            manager.shell_client("dev", None).err(),
+            manager
+                .shell_client("dev", ServerExpectation::Current)
+                .err(),
             Some(WriteRefusal::NotConnected {
                 cluster: "dev".into()
             }),
@@ -5931,9 +5953,16 @@ mod tests {
             });
         };
         connect(&mut manager);
-        assert_eq!(manager.shell_client("dev", None).err(), Some(unsettled));
         assert_eq!(
-            manager.bound_write_client("dev", None, None).err(),
+            manager
+                .shell_client("dev", ServerExpectation::Current)
+                .err(),
+            Some(unsettled)
+        );
+        assert_eq!(
+            manager
+                .bound_write_client("dev", ServerExpectation::Current, None)
+                .err(),
             Some(WriteError::KubeconfigUnreadable)
         );
 
@@ -5942,7 +5971,11 @@ mod tests {
         manager.unlocks.unlock("dev", "https://dev");
         assert_eq!(manager.launch_gate("dev", &pin), Ok(()));
         connect(&mut manager);
-        assert!(manager.shell_client("dev", None).is_ok());
+        assert!(
+            manager
+                .shell_client("dev", ServerExpectation::Current)
+                .is_ok()
+        );
     }
 
     // covers UP-54: a session's launch check goes through the request channel and answers for
@@ -6167,12 +6200,16 @@ mod tests {
             cluster: "dev".to_owned(),
         };
         assert_eq!(
-            manager.shell_client("dev", None).err(),
+            manager
+                .shell_client("dev", ServerExpectation::Current)
+                .err(),
             Some(not_connected.clone())
         );
         assert_eq!(manager.launch_gate("dev", pin).err(), Some(not_connected));
         assert_eq!(
-            manager.bound_write_client("dev", None, None).err(),
+            manager
+                .bound_write_client("dev", ServerExpectation::Current, None)
+                .err(),
             Some(WriteError::KubeconfigUnreadable)
         );
         assert_eq!(
@@ -8840,7 +8877,9 @@ users:
         assert!(manager.cluster("dev").unwrap().client.is_some());
         manager.unlocks.unlock("dev", "https://127.0.0.1:1");
         assert_eq!(
-            manager.shell_client("dev", None).err(),
+            manager
+                .shell_client("dev", ServerExpectation::Current)
+                .err(),
             Some(WriteRefusal::Unsettled {
                 cluster: "dev".to_owned(),
             })
@@ -8861,11 +8900,15 @@ users:
             cluster: "dev".to_owned(),
         };
         assert_eq!(
-            manager.shell_client("dev", None).err(),
+            manager
+                .shell_client("dev", ServerExpectation::Current)
+                .err(),
             Some(not_connected.clone())
         );
         assert!(matches!(
-            manager.bound_write_client("dev", None, None).err(),
+            manager
+                .bound_write_client("dev", ServerExpectation::Current, None)
+                .err(),
             Some(WriteError::Refused(WriteRefusal::NotConnected { .. }))
         ));
 
@@ -8876,13 +8919,17 @@ users:
         assert!(manager.contexts.provisional("dev") && manager.paused("dev"));
         manager.unlocks.unlock("dev", "https://127.0.0.1:3");
         assert_eq!(
-            manager.shell_client("dev", None).err(),
+            manager
+                .shell_client("dev", ServerExpectation::Current)
+                .err(),
             Some(WriteRefusal::Unsettled {
                 cluster: "dev".to_owned(),
             })
         );
         assert!(matches!(
-            manager.bound_write_client("dev", None, None).err(),
+            manager
+                .bound_write_client("dev", ServerExpectation::Current, None)
+                .err(),
             Some(WriteError::KubeconfigUnreadable)
         ));
     }
@@ -8936,7 +8983,9 @@ users:
         assert!(manager.cluster("dev").unwrap().client.is_some());
         manager.unlocks.unlock("dev", "https://127.0.0.1:1");
         assert_eq!(
-            manager.shell_client("dev", None).err(),
+            manager
+                .shell_client("dev", ServerExpectation::Current)
+                .err(),
             Some(WriteRefusal::Unsettled {
                 cluster: "dev".to_owned(),
             })
@@ -8963,13 +9012,17 @@ users:
         assert!(manager.cluster("dev").unwrap().client.is_some());
         manager.unlocks.unlock("dev", "https://127.0.0.1:1");
         assert_eq!(
-            manager.shell_client("dev", None).err(),
+            manager
+                .shell_client("dev", ServerExpectation::Current)
+                .err(),
             Some(WriteRefusal::Unsettled {
                 cluster: "dev".to_owned(),
             })
         );
         assert!(matches!(
-            manager.bound_write_client("dev", None, None).err(),
+            manager
+                .bound_write_client("dev", ServerExpectation::Current, None)
+                .err(),
             Some(WriteError::KubeconfigUnreadable)
         ));
 
@@ -8986,7 +9039,9 @@ users:
         assert_eq!(slot.state, ConnectionState::AwaitingConfirmation);
         manager.unlocks.unlock("dev", "https://127.0.0.1:1");
         assert_eq!(
-            manager.shell_client("dev", None).err(),
+            manager
+                .shell_client("dev", ServerExpectation::Current)
+                .err(),
             Some(WriteRefusal::Unsettled {
                 cluster: "dev".to_owned(),
             })
@@ -9474,7 +9529,7 @@ users:
         let request = Request::OpenLogs {
             id: 1,
             cluster: "dev".into(),
-            server: taken_late.then_some(shown),
+            server: taken_late.then_some(shown).into(),
             member: None,
             read_on: None,
             disconnects: 0,
@@ -9539,7 +9594,7 @@ users:
         manager.handle_request(Request::OpenLogs {
             id: 1,
             cluster: "dev".into(),
-            server: Some(Some(server.clone())),
+            server: ServerExpectation::Shown(Some(server.clone())),
             member: None,
             read_on: Some(ReadOn {
                 server,
@@ -9713,12 +9768,17 @@ users:
         let shown = manager.cluster("dev").unwrap().info.server.clone();
         assert_eq!(
             manager
-                .shell_client("dev", Some(Some("https://other".into())))
+                .shell_client(
+                    "dev",
+                    ServerExpectation::Shown(Some("https://other".into()))
+                )
                 .err(),
             Some(moved)
         );
         assert_eq!(
-            manager.shell_client("dev", Some(shown)).err(),
+            manager
+                .shell_client("dev", ServerExpectation::Shown(shown))
+                .err(),
             Some(protected("dev"))
         );
         // A context Flint does not know is never handed a client.

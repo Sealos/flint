@@ -610,7 +610,7 @@ impl RequestGate {
             .core
             .bound_write_client(
                 &self.cluster,
-                Some(self.server.clone()),
+                crate::handle::ServerExpectation::Shown(self.server.clone()),
                 self.read.as_ref().map(|read| read.slot),
             )
             .await?;
@@ -889,7 +889,14 @@ async fn kind_of(core: &CoreHandle, target: &WriteTarget) -> Result<KindInfo, Wr
         return Err(moved.into());
     }
     // Refused either way: a paused context has no discovery, so this only picks the words.
-    let refusal = match core.bound_write_client(&target.cluster, None, None).await {
+    let refusal = match core
+        .bound_write_client(
+            &target.cluster,
+            crate::handle::ServerExpectation::Current,
+            None,
+        )
+        .await
+    {
         Err(unreadable @ WriteError::KubeconfigUnreadable) => unreadable,
         Err(protected @ WriteError::Refused(WriteRefusal::Protected { .. }))
             if discovery.is_none() =>

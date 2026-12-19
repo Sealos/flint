@@ -15,19 +15,15 @@ use futures::io::{AsyncRead, AsyncReadExt as _};
 use kube::Client;
 use kube::api::ListParams;
 use kube::core::Request;
-use serde::Deserialize;
 use serde::de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess};
 
 use super::RequestGate;
 use super::objects::MAX_OBJECTS_PER_KIND;
-use crate::api_error::{ApiError, ApiErrorKind};
 use crate::api_path;
-use crate::cluster::{ClusterError, SafeErrorText};
 use crate::metrics::{
-    ContainerMetrics, MetricsError, MetricsList, MetricsResult, NodeMetrics, PodMetrics, Usage,
+    API_PATH, MetricsError, MetricsList, MetricsResult, NodeMetrics, PodMetrics, WireNode, WirePod,
+    classify_kube, failed,
 };
-
-const API_PATH: &str = "/apis/metrics.k8s.io/v1beta1";
 
 /// The longest one read may take, waiting for its turn included.
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,91 +39,14 @@ pub(super) enum Bounded<T> {
     TooLarge,
 }
 
-#[derive(Deserialize)]
-struct WireMeta {
-    name: Option<String>,
-    namespace: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct WireUsage {
-    cpu: Option<String>,
-    memory: Option<String>,
-}
-
-impl WireUsage {
-    fn parse(&self) -> Option<Usage> {
-        Some(Usage {
-            cpu: self.cpu.as_deref()?.parse().ok()?,
-            memory: self.memory.as_deref()?.parse().ok()?,
-        })
-    }
-}
-
-#[derive(Deserialize)]
-struct WireContainer {
-    name: String,
-    usage: WireUsage,
-}
-
-#[derive(Deserialize)]
-struct WirePod {
-    metadata: WireMeta,
-    timestamp: Option<String>,
-    window: Option<String>,
-    #[serde(default)]
-    containers: Vec<WireContainer>,
-}
-
-#[derive(Deserialize)]
-struct WireNode {
-    metadata: WireMeta,
-    timestamp: Option<String>,
-    window: Option<String>,
-    usage: WireUsage,
-}
-
-/// `None` also for an empty `containers`: a missing sample, not a measured zero.
-fn parse_pod(pod: WirePod) -> Option<PodMetrics> {
-    if pod.containers.is_empty() {
-        return None;
-    }
-    let containers = pod
-        .containers
-        .into_iter()
-        .map(|container| {
-            Some(ContainerMetrics {
-                usage: container.usage.parse()?,
-                name: container.name,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(PodMetrics {
-        namespace: pod.metadata.namespace.filter(|n| !n.is_empty())?,
-        name: pod.metadata.name.filter(|n| !n.is_empty())?,
-        timestamp: pod.timestamp.and_then(|t| t.parse().ok()),
-        window: pod.window.and_then(|w| w.parse().ok()),
-        containers,
-    })
-}
-
-fn parse_node(node: WireNode) -> Option<NodeMetrics> {
-    Some(NodeMetrics {
-        usage: node.usage.parse()?,
-        name: node.metadata.name.filter(|n| !n.is_empty())?,
-        timestamp: node.timestamp.and_then(|t| t.parse().ok()),
-        window: node.window.and_then(|w| w.parse().ok()),
-    })
-}
-
 /// Every pod's metrics, across all namespaces.
 pub(super) async fn read_pods(client: &Client, requests: &RequestGate) -> Bounded<PodMetrics> {
-    read(client, requests, "pods", parse_pod).await
+    read(client, requests, "pods", WirePod::parse).await
 }
 
 /// Every node's metrics.
 pub(super) async fn read_nodes(client: &Client, requests: &RequestGate) -> Bounded<NodeMetrics> {
-    read(client, requests, "nodes", parse_node).await
+    read(client, requests, "nodes", WireNode::parse).await
 }
 
 async fn read<W, T>(
@@ -172,7 +91,7 @@ async fn fetch_body(client: &Client, resource: &str) -> Result<Option<Vec<u8>>, 
     let body = client
         .request_stream(request)
         .await
-        .map_err(|err| classify(&err))?;
+        .map_err(|err| classify_kube(&err))?;
     read_capped(body, MAX_BODY_BYTES)
         .await
         .map_err(|_| failed("the connection dropped while reading metrics"))
@@ -184,20 +103,6 @@ async fn read_capped(reader: impl AsyncRead, cap: usize) -> std::io::Result<Opti
     let mut bytes = Vec::new();
     limited.read_to_end(&mut bytes).await?;
     Ok((bytes.len() <= cap).then_some(bytes))
-}
-
-fn classify(err: &kube::Error) -> MetricsError {
-    match ApiError::from_kube(err).map(|api| api.kind()) {
-        Some(ApiErrorKind::NotFound) => MetricsError::NotInstalled,
-        Some(ApiErrorKind::Forbidden) => {
-            MetricsError::Forbidden(ClusterError::kube_ref(err).summary())
-        }
-        _ => MetricsError::Failed(ClusterError::kube_ref(err).summary()),
-    }
-}
-
-fn failed(text: &str) -> MetricsError {
-    MetricsError::Failed(SafeErrorText::reduced(text))
 }
 
 /// Decodes a list one item at a time, so that an unreadable item loses only itself.
@@ -297,8 +202,25 @@ mod tests {
         r#"{"metadata":{"name":"a"},"usage":{"cpu":"100m","memory":"1Mi"},"window":"15s"}"#;
     const UNREADABLE: &str = r#"{"metadata":{"name":"b"},"usage":{"cpu":"nope"}}"#;
 
+    #[test]
+    fn bounded_and_regular_lists_agree_on_missing_or_malformed_samples() {
+        let items = serde_json::json!([
+            {"metadata":{"name":"p","namespace":"n"},"containers":[{"name":"a","usage":{"cpu":"1","memory":"1Mi"}}]},
+            {"metadata":{"name":"p","namespace":"n"},"containers":[]},
+            {"metadata":{"name":"p","namespace":"n"},"containers":[{"name":"a","usage":{"cpu":"bad","memory":"1Mi"}}]},
+            {"containers":[{"name":"a","usage":{"cpu":"1","memory":"1Mi"}}]}
+        ]);
+        let expected = crate::metrics::collect(items.as_array().unwrap().clone(), WirePod::parse);
+        assert_eq!((expected.items.len(), expected.skipped), (1, 3));
+        let body = serde_json::to_vec(&serde_json::json!({"items":items})).unwrap();
+        assert_eq!(
+            decode(&body, 4, WirePod::parse),
+            Bounded::Listed(Ok(expected))
+        );
+    }
+
     fn nodes(body: &str, cap: usize) -> Bounded<NodeMetrics> {
-        decode(body.as_bytes(), cap, parse_node)
+        decode(body.as_bytes(), cap, WireNode::parse)
     }
 
     #[test]
@@ -334,7 +256,7 @@ mod tests {
     #[test]
     fn a_pod_with_no_container_sample_is_skipped() {
         let body = r#"{"items":[{"metadata":{"name":"p","namespace":"n"},"containers":[]}]}"#;
-        let Bounded::Listed(Ok(list)) = decode(body.as_bytes(), 2, parse_pod) else {
+        let Bounded::Listed(Ok(list)) = decode(body.as_bytes(), 2, WirePod::parse) else {
             panic!("the list should be read");
         };
         assert_eq!((list.items.len(), list.skipped), (0, 1));

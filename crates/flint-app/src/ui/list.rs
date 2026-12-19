@@ -1946,43 +1946,17 @@ impl ResourceList {
                 key: Some(column.key()),
             };
             header = header.child(
-                h_flex()
-                    .id(SharedString::from(header_id(&self.shown_columns, col)))
-                    .aria_label(name.clone())
-                    .h_full()
-                    .px_2()
-                    .gap_1()
-                    .min_w_0()
-                    .when(sortable, |el| {
-                        el.cursor_pointer()
-                            .hover(|el| el.bg(theme.table_hover))
-                            .on_click(registry::on_click(click))
-                    })
-                    .w(at_base(width))
-                    .flex_none()
-                    .map(|el| {
-                        if list_usage::is_usage(column.role) {
-                            el.justify_center()
-                        } else if numeric {
-                            el.justify_end()
-                        } else {
-                            el
-                        }
-                    })
-                    .child(div().truncate().child(name))
-                    .when_some(sorted, |el, descending| {
-                        el.child(
-                            Icon::new(if descending {
-                                IconName::SortDescending
-                            } else {
-                                IconName::SortAscending
-                            })
-                            .xsmall()
-                            .text_color(theme.foreground),
-                        )
-                    })
-                    .tooltip(list_tooltip(tip.into()))
-                    .test_support(),
+                HeaderCell {
+                    id: header_id(&self.shown_columns, col),
+                    name,
+                    tip,
+                    width,
+                    sorted,
+                    sortable,
+                    numeric,
+                    centered: list_usage::is_usage(column.role),
+                }
+                .render(theme, None, click),
             );
         }
         header.child(div().flex_1())
@@ -2688,6 +2662,76 @@ fn header_tooltip(
         tip.push_str(&legend);
     }
     tip
+}
+
+struct HeaderCell {
+    id: String,
+    name: String,
+    tip: String,
+    width: f32,
+    sorted: Option<bool>,
+    sortable: bool,
+    numeric: bool,
+    centered: bool,
+}
+
+impl HeaderCell {
+    fn render<A: Action>(
+        self,
+        theme: &Theme,
+        focus: Option<FocusHandle>,
+        click: A,
+    ) -> impl IntoElement {
+        let Self {
+            id,
+            name,
+            tip,
+            width,
+            sorted,
+            sortable,
+            numeric,
+            centered,
+        } = self;
+        h_flex()
+            .id(SharedString::from(id))
+            .aria_label(name.clone())
+            .h_full()
+            .px_2()
+            .gap_1()
+            .min_w_0()
+            .when(sortable, |el| {
+                let el = el.cursor_pointer().hover(|el| el.bg(theme.table_hover));
+                match focus {
+                    Some(focus) => el.on_click(registry::on_click_in(focus, click)),
+                    None => el.on_click(registry::on_click(click)),
+                }
+            })
+            .w(at_base(width))
+            .flex_none()
+            .map(|el| {
+                if centered {
+                    el.justify_center()
+                } else if numeric {
+                    el.justify_end()
+                } else {
+                    el
+                }
+            })
+            .child(div().truncate().child(name))
+            .when_some(sorted, |el, descending| {
+                el.child(
+                    Icon::new(if descending {
+                        IconName::SortDescending
+                    } else {
+                        IconName::SortAscending
+                    })
+                    .xsmall()
+                    .text_color(theme.foreground),
+                )
+            })
+            .tooltip(list_tooltip(tip.into()))
+            .test_support()
+    }
 }
 
 fn list_tooltip(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {

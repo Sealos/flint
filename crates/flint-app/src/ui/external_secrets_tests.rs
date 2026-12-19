@@ -312,7 +312,14 @@ fn stores_name_their_provider_and_how_many_resources_read_through_them() {
     let rows: Vec<(&str, &str, Option<usize>, &str)> = model
         .stores
         .iter()
-        .map(|s| (s.name.as_str(), s.provider.as_str(), s.readers, s.ready))
+        .map(|s| {
+            (
+                s.name.as_str(),
+                s.provider.as_str(),
+                s.readers,
+                s.ready.label(),
+            )
+        })
         .collect();
     assert_eq!(
         rows,
@@ -325,6 +332,15 @@ fn stores_name_their_provider_and_how_many_resources_read_through_them() {
 }
 
 // covers UP-129
+#[test]
+fn stores_with_no_ready_condition_remain_unknown() {
+    let mut unknown = store("unknown", None, false, None);
+    unknown.ready = external_secrets::Readiness::Unknown;
+    let model = build(Some(&read(inventory(vec![], vec![unknown]))), None, true);
+    assert_eq!(model.stores[0].ready, StoreStatus::Unknown);
+    assert_eq!(model.view_state().stores[0].ready, "Unknown");
+}
+
 #[test]
 fn a_missing_target_secret_is_listed() {
     let mut inv = inventory(
