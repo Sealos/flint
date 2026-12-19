@@ -1079,6 +1079,14 @@ fn serve_watch(
 }
 
 fn answer(method: &str, path: &str, query: &str, body: &[u8], control: &Control) -> (u16, Value) {
+    // Who a sign-in command's credential is, asked before a write with it.
+    if path == "/apis/authentication.k8s.io/v1/selfsubjectreviews" {
+        let review = json!({
+            "apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview",
+            "metadata": {}, "status": {"userInfo": {"username": "casey"}},
+        });
+        return (201, review);
+    }
     let resource = |name: &str, kind: &str, namespaced: bool| {
         json!({"name": name, "singularName": kind.to_lowercase(), "namespaced": namespaced,
                "kind": kind, "verbs": ["get", "list", "watch", "patch", "delete"]})

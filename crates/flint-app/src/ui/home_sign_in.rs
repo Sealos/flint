@@ -23,7 +23,7 @@ use super::dashboard::cluster_card::CardState;
 use super::home::{CardSignIn, OnSignIn, Standing, WatchedCard};
 use super::registry::{self, StopHomeSignIns};
 
-/// What a click on one of this file's buttons agrees to.
+/// What a click on one of this file's buttons, or of a fleet action's connect step, agrees to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SignInsClick {
     /// Start a queue over these clusters: one run for each whose run is the first one's.
@@ -206,7 +206,7 @@ fn target(sign_in: &CardSignIn) -> SignInTarget {
 }
 
 /// "a", "a and b", "a, b and c": every name, as the click beside it is consent for each.
-fn names(names: &[String]) -> String {
+pub(super) fn names(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [only] => only.clone(),
@@ -373,7 +373,7 @@ fn result_lines(
 
 /// A button that is consent to run sign-in commands. Deliberately not a registered action, as a
 /// card's Sign in once is not (`home::sign_in_button`).
-fn consent_button(
+pub(super) fn consent_button(
     id: impl Into<SharedString>,
     label: String,
     tip: &str,
@@ -395,7 +395,7 @@ fn consent_button(
         })
 }
 
-fn row(
+pub(super) fn row(
     id: impl Into<SharedString>,
     texts: Vec<String>,
     buttons: Vec<Button>,

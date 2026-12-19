@@ -44,7 +44,7 @@ async fn driven_hearing(
     let report = drive(
         steps,
         cancel.clone(),
-        || std::future::ready(None),
+        |_| std::future::ready(None),
         |result| heard.borrow_mut().push(result.clone()),
         |(cluster, outcome)| {
             started.borrow_mut().push(cluster.clone());
@@ -122,6 +122,7 @@ async fn a_failed_rollout_stops_the_run() {
 async fn a_changed_connection_stops_the_run_before_the_next_turn() {
     let started = RefCell::new(Vec::new());
     let checks = RefCell::new(0);
+    let asked = RefCell::new(Vec::new());
     let heard = RefCell::new(Vec::new());
     let report = drive(
         vec![
@@ -130,11 +131,12 @@ async fn a_changed_connection_stops_the_run_before_the_next_turn() {
             step("c", false, Ok(())),
         ],
         FleetCancel::new(),
-        || {
+        |to_come| {
             *checks.borrow_mut() += 1;
+            asked.borrow_mut().push(to_come);
             // Once a's work has started, c's connection is another one.
             let moved = started.borrow().contains(&"a".to_owned());
-            std::future::ready(moved.then(|| "c".to_owned()))
+            std::future::ready(moved.then(|| FleetSkip::ConnectionChanged("c".to_owned())))
         },
         |result| heard.borrow_mut().push(result.clone()),
         |(cluster, outcome): Work| {
@@ -153,6 +155,8 @@ async fn a_changed_connection_stops_the_run_before_the_next_turn() {
     );
     // Asked before a and before b; once changed, it stays changed.
     assert_eq!(checks.into_inner(), 2);
+    let to_come = [vec!["a", "b", "c"], vec!["b", "c"]];
+    assert_eq!(asked.into_inner(), to_come, "only those not written yet");
 }
 
 #[test]
@@ -382,6 +386,7 @@ fn refused_clusters_are_dropped_and_never_run() {
             refused_entry("b", WriteError::Gone),
         ],
         rollout_timeout: ROLLOUT_TIMEOUT,
+        hold: None,
     };
     assert!(preview.entries().iter().all(|e| !e.will_run()));
     assert_eq!(preview.unresolved(), ["a", "b"]);

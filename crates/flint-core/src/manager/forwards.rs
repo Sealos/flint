@@ -207,7 +207,8 @@ impl ClusterManager {
     }
 
     /// Admits a forward on `cluster`'s current connection, in one step with the gate. One bound
-    /// to a set's member needs that member to still be in the set.
+    /// to a set's member needs that member to still be in the set. Refused on a connection a
+    /// sign-in made for a fleet action alone, which ends with that action.
     pub(super) fn admit_forward(
         &mut self,
         cluster: ClusterId,
@@ -225,6 +226,9 @@ impl ClusterManager {
             return Err(WriteRefusal::Stale { cluster }.into());
         }
         self.forward_gate(&cluster, &pin)?;
+        if self.signed_in_for_fleet(&cluster) {
+            return Err(WriteRefusal::FleetActionOnly { cluster }.into());
+        }
         self.add_forward(cluster, pin, credential.id(), target, admitted.is_some())
             .ok_or_else(|| WriteRefusal::Stopped.into())
     }
@@ -612,7 +616,7 @@ impl ClusterManager {
                 .is_some_and(|slot| slot.attempt == attempt);
             if !ours || !self.reconnects_in_background(&cluster) {
                 self.forwards.background.remove(&cluster);
-            } else if !self.forward_needs(&cluster) {
+            } else if !self.forward_needs(&cluster) && !self.fleet_holds(&cluster) {
                 self.forwards.background.remove(&cluster);
                 self.drop_background_attempt(&cluster);
             }
@@ -620,7 +624,7 @@ impl ClusterManager {
     }
 
     /// Whether a forward that has not ended is on `cluster`: waiting for its slot, or bound to it.
-    fn forward_needs(&self, cluster: &str) -> bool {
+    pub(super) fn forward_needs(&self, cluster: &str) -> bool {
         self.forwards
             .live
             .values()
@@ -648,6 +652,7 @@ impl ClusterManager {
         if self.forwards.background.get(cluster) != Some(&attempt)
             || !self.background_slot(cluster)
             || self.forward_needs(cluster)
+            || self.fleet_holds(cluster)
         {
             return false;
         }
@@ -656,13 +661,22 @@ impl ClusterManager {
         true
     }
 
-    /// Ends `cluster`'s background connection for held forwards, in flight or connected, and
-    /// puts its slot back with no connection.
-    fn drop_background_attempt(&mut self, cluster: &str) {
+    /// Takes over `cluster`'s background connection `attempt`, which a forward uses: it goes when
+    /// that forward does.
+    pub(super) fn hand_slot_to_forwards(&mut self, cluster: &str, attempt: u64) {
+        self.forwards.background.insert(cluster.to_owned(), attempt);
+    }
+
+    /// Ends `cluster`'s background connection, made for held forwards or a fleet run, in flight
+    /// or connected, and puts its slot back with no connection.
+    pub(super) fn drop_background_attempt(&mut self, cluster: &str) {
         let Some(slot) = self.cluster_mut(cluster) else {
             return;
         };
-        if let Some(task) = slot.connect_task.take() {
+        for task in [slot.connect_task.take(), slot.discovery_task.take()]
+            .into_iter()
+            .flatten()
+        {
             task.abort();
         }
         slot.clear_connection();
@@ -670,10 +684,16 @@ impl ClusterManager {
         // A late result of the attempt matches no attempt.
         slot.attempt = 0;
         slot.discovering = false;
+        slot.rediscover = false;
+        slot.reconnect = false;
         slot.state = ConnectionState::Disconnected;
+        self.show_pause_state(cluster);
+        let state = self
+            .cluster(cluster)
+            .map_or(ConnectionState::Disconnected, |slot| slot.state.clone());
         self.emit(Event::ConnectionChanged {
             cluster: cluster.to_owned(),
-            state: ConnectionState::Disconnected,
+            state,
         });
     }
 

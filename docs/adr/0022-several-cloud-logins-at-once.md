@@ -21,7 +21,11 @@ share the machine.
   - A member or home card signed in once runs it once (`SignedInOnce`). The click is good for 60 s
     (`SIGN_IN_WINDOW`), and the person who clicked is there, so that run may open a browser. It still gets no stdin.
 
-  Fleet actions run no plugin of their own: each member's writes go through that member's slot and gate.
+  - A cluster only kept watching, connected for a fleet action from Home, runs it once for that connection
+    (`SignedInOnce`), after a click naming it in the action's connect step
+    ([ADR-0026](./0026-connect-watched-clusters-for-a-fleet-action.md)).
+
+  A set's fleet actions run no plugin of their own: each member's writes go through that member's slot and gate.
 - **Unattended runs** get a session of their own with no terminal, a null stdin and `interactive: false`. A
   failure, an unusable token or a 401 ends the access and shows **sign-in needed**, and nothing is retried. The run
   happens again only when the person selects the cluster or clicks Sign in.
@@ -138,11 +142,12 @@ So Flint never runs a prompting run together with any other run that could open 
 - **Consent stays per cluster.** Clusters that share a program, an SSO session or a cache do not share consent. A
   Home view may list every cluster that needs a sign-in, but each Sign in is its own click, bound to that cluster's
   definition and program, and it runs through the slot above. No action signs in several clusters with one click,
-  with one exception, Home's sign-in queue (#1306), within all of these limits:
+  with one exception, the sign-in queue of Home (#1306) and of a fleet action's connect step (#1176), within all of
+  these limits:
   - The plugin runs are identical in every part: command, arguments, environment (the cluster's own proxy included),
     identity, and the cluster entry when the plugin is told of it. A cluster whose run differs is not
     covered, also when it shares the cloud account: the queue asks again before it, and that click covers every cluster
-    left whose run is the same as its own.
+    left whose run is the same as its own. The connect step has a button of its own for each run that differs.
   - Every cluster a click covers is named beside its button, with the command.
   - Each cluster has its own seal over its whole definition and its program, made when the queue starts.
   - The click starts the plugin once for each cluster, one at a time, through the slot above. Nothing is saved, and no

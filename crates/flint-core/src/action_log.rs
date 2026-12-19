@@ -471,6 +471,7 @@ fn skipped(skip: &FleetSkip) -> Outcome {
         FleetSkip::Cancelled => "the run was stopped before it".to_owned(),
         FleetSkip::NotStarted => "the run did not start".to_owned(),
         FleetSkip::ConnectionChanged(cluster) => format!("the connection of {cluster} changed"),
+        FleetSkip::ConnectionEnded(cluster) => format!("the connection of {cluster} ended"),
     };
     Outcome::Skipped { why }
 }
