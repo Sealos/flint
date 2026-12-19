@@ -1284,6 +1284,41 @@ async fn new_columns_in_a_bookmark_relist_instead_of_relabelling_old_cells() {
 
 // covers UP-20, UP-21
 #[tokio::test(start_paused = true)]
+async fn a_refused_cluster_watch_can_still_watch_a_namespace() {
+    let fake = Fake::new();
+    for _ in 0..4 {
+        fake.script("pods", WatchScript::Fail(forbidden()));
+    }
+    let (_tx, scope) = watch::channel::<Arc<[String]>>(Arc::from(vec!["demo".into()]));
+    let (task, mut rx, _) = start_engine_with(&fake, pods(), Feed::Watch, Some(scope));
+    until(&mut rx, |s| s.feed == Feed::Poll && s.state.is_current()).await;
+    assert_eq!(fake.watch_requests("pods").len(), 4);
+    for _ in 0..10 {
+        fake.list_error("pods", forbidden());
+    }
+    until(&mut rx, |s| s.state.is_current() && s.limited_to.is_some()).await;
+    assert_eq!(fake.watch_requests("pods/demo").len(), 1);
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn polling_falls_back_to_the_permitted_namespace_without_watching() {
+    let fake = Fake::new();
+    for _ in 0..10 {
+        fake.list_error("pods", forbidden());
+    }
+    fake.list("pods/demo", pod("u", "first", "Running", "2", true));
+    fake.list("pods/demo", pod("v", "second", "Running", "3", true));
+    let (_tx, scope) = watch::channel::<Arc<[String]>>(Arc::from(vec!["demo".into()]));
+    let (task, mut rx, _) = start_engine_with(&fake, pods(), Feed::Poll, Some(scope));
+    let snap = until(&mut rx, |s| s.state.is_current() && names(s) == ["second"]).await;
+    assert_eq!(snap.feed, Feed::Poll);
+    assert!(snap.limited_to.as_ref().unwrap().is_current("demo"));
+    assert!(fake.watch_requests("pods/demo").is_empty());
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_namespace_limited_user_gets_the_namespaces_they_may_list_merged() {
     let fake = Fake::new();
     for _ in 0..10 {

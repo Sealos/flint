@@ -300,7 +300,8 @@ impl DetailView {
         let subject = Subject::of(&object.kind);
         let mut subscription = core.subscribe(&object.cluster, &object.kind);
         let first = subscription.latest();
-        let freshness = sync::Freshness::new(first.state.clone());
+        let namespace = object.namespace.clone();
+        let freshness = sync::Freshness::new(sync::object_state(&first, namespace.as_deref()));
         // What identifies the rows: a namespace-limited list has a revision per namespace instead
         // of its own, and a snapshot no watch built has neither.
         let mut rows = (first.revision, first.limited_to.clone());
@@ -310,7 +311,7 @@ impl DetailView {
                 let next = (snapshot.revision, snapshot.limited_to.clone());
                 let republished = (next.0 != 0 || next.1.is_some()) && next == rows;
                 rows = next;
-                let state = snapshot.state.clone();
+                let state = sync::object_state(&snapshot, namespace.as_deref());
                 let followed = this.update_in(cx, |view, window, cx| {
                     view.sync_changed(state, republished, window, cx);
                 });
