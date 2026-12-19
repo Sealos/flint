@@ -3,6 +3,7 @@
 //! over its log lines. Everything here comes from the local store; nothing reaches a cluster.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use flint_core::display::ClusterNames;
 use flint_core::recordings::{
@@ -431,7 +432,7 @@ fn one_line(text: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Timeline {
     pub axis: TimeAxis,
-    pub events: Vec<StoredEvent>,
+    pub events: Arc<Vec<StoredEvent>>,
     pub gaps: Vec<Gap>,
     pub cpu: Vec<Option<u64>>,
     pub memory: Vec<Option<u64>>,
@@ -445,7 +446,7 @@ impl Timeline {
         Timeline {
             axis,
             events_cut: is_full(contents.events.len()),
-            events: contents.events,
+            events: Arc::new(contents.events),
             gaps: contents.gaps,
             cpu,
             memory,
