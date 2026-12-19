@@ -813,7 +813,9 @@ async fn a_port_forward_is_refused_on_a_connection_signed_in_for_the_action() {
     assert_eq!(refused.snapshot().local_port, None, "it never listened");
     assert!(kept.writable("b").await, "the action goes on");
 
+    // Selecting it connects it again, as its own connection.
     kept.core.activate("b").await;
+    eventually(async || kept.writable("b").await).await;
     let forward = forward(&kept, "b");
     assert_eq!(until_started(&forward).await, ForwardState::Listening);
 }
