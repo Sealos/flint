@@ -371,7 +371,12 @@ fn registration_failures_count_only_while_the_pool_launches() {
         Some(ProblemReason::NodeRegistrationUnhealthy)
     );
     // Still counted while the NodeClaims cannot be read, and for a while after the last launch.
-    assert_eq!(at(2).node_pools(&unhealthy, None, &mut history).len(), 1);
+    assert_eq!(
+        at(2)
+            .node_pools(&unhealthy, None::<&[NodeClaim]>, &mut history)
+            .len(),
+        1
+    );
     assert_eq!(
         at(20)
             .node_pools(&unhealthy, Some(&[][..]), &mut history)
@@ -537,10 +542,15 @@ fn deleted_node_pools_and_claims_are_forgotten() {
     )];
     let mut pools = ScalerHistory::default();
     let mut claims = ScalerHistory::default();
-    assert_eq!(at(0).node_pools(&broken, None, &mut pools).len(), 1);
+    assert_eq!(
+        at(0)
+            .node_pools(&broken, None::<&[NodeClaim]>, &mut pools)
+            .len(),
+        1
+    );
     assert_eq!(at(0).node_claims(&stuck, &mut claims).len(), 1);
     assert_eq!((pools.len(), claims.len()), (1, 1));
-    at(1).node_pools(&[], None, &mut pools);
+    at(1).node_pools(&[], None::<&[NodeClaim]>, &mut pools);
     at(1).node_claims(&[], &mut claims);
     assert!(pools.is_empty() && claims.is_empty());
 }

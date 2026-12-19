@@ -1,14 +1,17 @@
 //! Turns what a feed holds into a [`TelemetrySnapshot`], using the shared classifier and
 //! summariser, on every change and on a timer as grace periods pass.
+//!
+//! A pass judges a snapshot of the stores, so the watches go on changing them meanwhile.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use jiff::Timestamp;
 use tokio::sync::watch;
 
 use super::capacity::{Inventory, capacity_of};
 use super::checked::CheckedObjects;
-use super::objects::Stores;
+use super::objects::{Stores, Tracked};
 use super::pods::PodIndex;
 use super::{
     Availability, CheckFailure, KindCheck, MetricsCheck, Shared, TelemetrySnapshot,
@@ -49,8 +52,12 @@ pub(super) async fn run(
         }
         let metrics = shared.metrics();
         let version = shared.version();
+        // Taken after `dirty` was cleared: a change it misses marks the feed again, so the next
+        // pass sees it.
         let next = {
-            let stores = shared.stores();
+            let stores = shared.snapshot();
+            #[cfg(test)]
+            shared.during_pass.call();
             evaluate(
                 &cluster,
                 &stores,
@@ -61,15 +68,54 @@ pub(super) async fn run(
                 shared.waits(),
             )
         };
-        // An unchanged pass keeps the published snapshot: no new `Arc`, and nothing to wake.
-        sender.send_if_modified(|current| {
-            let changed = !current.same_as(&next);
-            if changed {
-                *current = Arc::new(next);
-            }
-            changed
-        });
+        publish(&shared, &sender, next);
         tokio::time::sleep(timing.evaluate_gap).await;
+    }
+}
+
+/// Publishes `next`, unless it says what is already published or the feed was stopped meanwhile.
+/// Only the feed's one pass at a time publishes, so `next` is never older than what it replaces.
+fn publish(
+    shared: &Shared,
+    sender: &watch::Sender<Arc<TelemetrySnapshot>>,
+    next: TelemetrySnapshot,
+) {
+    // An unchanged pass keeps the published snapshot: no new `Arc`, and nothing to wake. Compared
+    // without the channel's write lock, for which readers would have to wait.
+    let unchanged = sender.borrow().same_as(&next);
+    if unchanged {
+        return;
+    }
+    let next = Arc::new(next);
+    sender.send_if_modified(|current| {
+        // Under the write lock, as `Telemetry::stop_publishing` relies on.
+        if shared.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        *current = next;
+        true
+    });
+}
+
+/// Called in a pass after it took its snapshot and before it judges it, so that a test can act
+/// while a pass is under way.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct PassHook(std::sync::Mutex<Option<Box<dyn FnMut() + Send>>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for PassHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PassHook")
+    }
+}
+
+#[cfg(test)]
+impl PassHook {
+    fn call(&self) {
+        if let Some(hook) = self.0.lock().unwrap().as_mut() {
+            hook();
+        }
     }
 }
 
@@ -124,7 +170,7 @@ fn evaluate(
     let scaled_objects = stores.scaled_objects.current();
     let found = classifier.keda(
         scaled_objects,
-        hpas.unwrap_or_default(),
+        hpas.into_iter().flatten(),
         found,
         keda_history,
     );
@@ -300,9 +346,9 @@ fn evaluate(
     }
 }
 
-fn extend<K>(
+fn extend<'a, K: Tracked>(
     problems: &mut Vec<Problem>,
-    items: Option<&[K]>,
+    items: Option<impl IntoIterator<Item = &'a K>>,
     classify: impl Fn(&K) -> Option<Problem>,
 ) {
     problems.extend(items.into_iter().flatten().filter_map(classify));
@@ -440,7 +486,7 @@ mod tests {
     use super::*;
     use crate::alerts::ClusterSnapshot;
     use crate::cluster::SafeErrorText;
-    use crate::telemetry::FailureCause;
+    use crate::telemetry::{FailureCause, Telemetry};
     use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 
     fn now() -> Timestamp {
@@ -1440,5 +1486,279 @@ mod tests {
             EsKind::ClusterSecretStore,
             ExternalSecretsIssue::StoreNotReady,
         )));
+    }
+
+    /// Stops every pass of a feed after its snapshot, until let go.
+    struct Gate {
+        entered: std::sync::mpsc::Receiver<()>,
+        go: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Gate {
+        fn new(shared: &Shared) -> Self {
+            let (enter, entered) = std::sync::mpsc::channel();
+            let (go, going) = std::sync::mpsc::channel();
+            let hook = move || {
+                // Either fails once the test is done with the gate, which then stays open.
+                if enter.send(()).is_ok() {
+                    let _ = going.recv();
+                }
+            };
+            *shared.during_pass.0.lock().unwrap() = Some(Box::new(hook));
+            Self { entered, go }
+        }
+
+        /// Returns once a pass has its snapshot and waits to judge it.
+        fn wait_for_pass(&self) {
+            self.entered
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("a pass to begin");
+        }
+
+        fn let_go(&self) {
+            self.go.send(()).unwrap();
+        }
+    }
+
+    /// A feed of only the passes over `shared`, the first at once and the others only on a change.
+    fn passes_of(shared: &Arc<Shared>) -> Telemetry {
+        let first = Arc::new(TelemetrySnapshot::starting("one".into(), Timestamp::now()));
+        let (sender, latest) = watch::channel(first);
+        let timing = TelemetryTiming {
+            evaluate_every: std::time::Duration::from_secs(3600),
+            evaluate_gap: std::time::Duration::from_millis(1),
+            ..TelemetryTiming::default()
+        };
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(run(
+            "one".into(),
+            Arc::clone(shared),
+            sender,
+            timing,
+            Default::default(),
+        ));
+        Telemetry {
+            latest,
+            side: watch::channel(Default::default()).1,
+            shared: Arc::clone(shared),
+            tasks,
+        }
+    }
+
+    /// What a watch event for `pod` does. Fails rather than waits if the stores are locked.
+    fn watch_event(shared: &Shared, pod: k8s_openapi::api::core::v1::Pod) {
+        let (pod, read) = untrimmed(pod);
+        let mut stores = shared
+            .stores
+            .try_lock()
+            .expect("the stores are free while a pass judges");
+        assert!(stores.pods.upsert(pod, read));
+        drop(stores);
+        shared.dirty.notify_one();
+    }
+
+    fn long_pending() -> k8s_openapi::api::core::v1::Pod {
+        pending_pod(Timestamp::now() - jiff::SignedDuration::from_secs(600))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_watch_update_does_not_wait_for_a_pass_and_another_pass_shows_it() {
+        let shared = shared_with(all_current(), 60);
+        let gate = Gate::new(&shared);
+        let feed = passes_of(&shared);
+        let mut latest = feed.latest.clone();
+
+        gate.wait_for_pass();
+        watch_event(&shared, long_pending());
+        assert_eq!(latest.borrow().availability, Availability::Starting);
+        gate.let_go();
+
+        // Nothing but the change during the first pass can have started this one.
+        gate.wait_for_pass();
+        let first = latest.borrow_and_update().clone();
+        assert_eq!(first.availability, Availability::Checked);
+        assert!(first.problems.is_empty(), "the moment its pass began");
+        assert_eq!(first.inventory.pods, Some(0));
+        gate.let_go();
+        wait_for_pending(&mut latest, true).await;
+        assert_eq!(latest.borrow().inventory.pods, Some(1));
+        feed.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_feed_dropped_during_a_pass_publishes_nothing() {
+        let shared = shared_with(all_current(), 60);
+        let gate = Gate::new(&shared);
+        let feed = passes_of(&shared);
+        let mut latest = feed.latest.clone();
+        gate.wait_for_pass();
+        drop(feed);
+        gate.let_go();
+        let end = tokio::time::timeout(std::time::Duration::from_secs(10), latest.changed());
+        assert!(end.await.expect("the task to end").is_err(), "no change");
+        assert_eq!(latest.borrow().availability, Availability::Starting);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_feed_stopped_during_a_pass_publishes_nothing() {
+        let shared = shared_with(all_current(), 60);
+        let gate = Gate::new(&shared);
+        let feed = passes_of(&shared);
+        let latest = feed.latest.clone();
+        gate.wait_for_pass();
+        let mut stop = Box::pin(feed.stop());
+        assert!(futures::poll!(stop.as_mut()).is_pending(), "the pass runs");
+        gate.let_go();
+        tokio::time::timeout(std::time::Duration::from_secs(10), stop)
+            .await
+            .expect("the task to end");
+        assert_eq!(latest.borrow().availability, Availability::Starting);
+    }
+
+    /// `count` pods over 50 nodes, every tenth one Pending for long.
+    fn large_stores(count: usize) -> Stores {
+        let mut stores = all_current();
+        let nodes = (0..50).map(|i| {
+            let mut node = not_ready_node();
+            node.metadata.name = Some(format!("node-{i}"));
+            node.metadata.uid = Some(format!("node-{i}"));
+            (node, ())
+        });
+        stores.nodes.replace(nodes.collect());
+        stores
+            .pods
+            .replace((0..count).map(|i| untrimmed(spread_pod(i))).collect());
+        stores
+    }
+
+    fn spread_pod(i: usize) -> k8s_openapi::api::core::v1::Pod {
+        let phase = if i.is_multiple_of(10) {
+            "Pending"
+        } else {
+            "Running"
+        };
+        serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "name": format!("pod-{i}"), "namespace": "ns", "uid": format!("uid-{i}"),
+                "creationTimestamp": (now() - jiff::SignedDuration::from_secs(600)).to_string(),
+                "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet",
+                    "name": "web", "uid": "rs", "controller": true}],
+            },
+            "spec": {"nodeName": format!("node-{}", i % 50), "containers": [{
+                "name": "app", "resources": {"requests": {"cpu": "1"}}}]},
+            "status": {"phase": phase},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_snapshot_stays_at_one_moment_of_every_kind_while_the_stores_change() {
+        let replica_set = |deployment: &str| {
+            let set = serde_json::from_value(serde_json::json!({
+                "metadata": {"namespace": "ns", "name": "web", "uid": "rs",
+                    "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment",
+                        "name": deployment, "uid": "d", "controller": true}]},
+            }));
+            vec![(set.unwrap(), ())]
+        };
+        let mut stores = large_stores(300);
+        stores.replica_sets.replace(replica_set("web"));
+        let snapshot = stores.snapshot();
+        let before = pass(&snapshot);
+        assert!(before.same_as(&pass(&stores)), "it says what the stores do");
+        assert_eq!(before.problems.len(), 30 + 50);
+        assert_eq!(before.inventory.pods, Some(300));
+
+        // One pod leaves, one recovers on another node, a workload changes hands, nodes are lost.
+        stores.pods.remove(&spread_pod(0));
+        let mut recovered = spread_pod(11);
+        recovered.metadata.name = Some("pod-10".into());
+        recovered.metadata.uid = Some("uid-10".into());
+        let (recovered, read) = untrimmed(recovered);
+        assert!(stores.pods.upsert(recovered, read));
+        stores.replica_sets.replace(replica_set("other"));
+        let changed = pass(&stores);
+        stores.nodes.invalidate(failure(FailureCause::Forbidden));
+        let lost = pass(&stores);
+
+        assert!(before.same_as(&pass(&snapshot)), "unchanged by any of it");
+        assert_eq!(changed.problems.len(), 28 + 50);
+        assert_eq!(changed.inventory.pods, Some(299));
+        let pods_on = |snapshot: &TelemetrySnapshot, node: &str| {
+            snapshot.capacity.as_ref().unwrap().node(node).unwrap().pods
+        };
+        assert_eq!(
+            [pods_on(&before, "node-10"), pods_on(&before, "node-11")],
+            [Some(6), Some(6)]
+        );
+        assert_eq!(
+            [pods_on(&changed, "node-10"), pods_on(&changed, "node-11")],
+            [Some(5), Some(7)]
+        );
+        let workload = |snapshot: &TelemetrySnapshot| {
+            let pods = snapshot.pods.as_ref().unwrap();
+            let pod = pods.get("uid-20").unwrap();
+            pods.workload_of(pod).unwrap().name.to_string()
+        };
+        assert_eq!(
+            [workload(&before), workload(&changed)],
+            ["web", "other"].map(String::from)
+        );
+        assert_eq!(lost.capacity, None);
+        assert_eq!(lost.counts.get(ProblemCategory::NotReadyNodes), None);
+        assert_eq!(
+            lost.kind(WatchedKind::Nodes),
+            &failure(FailureCause::Forbidden)
+        );
+        // A kind that cannot be read is as unknown in a snapshot as in the stores.
+        assert!(lost.same_as(&pass(&stores.snapshot())));
+    }
+
+    // Passes with the stores unchanged between them share one index, so the next pass is not
+    // taken as a change and the index is not built again.
+    #[test]
+    fn passes_over_unchanged_stores_share_the_pod_index() {
+        let mut stores = large_stores(300);
+        let first = pass(&stores.snapshot());
+        let second = pass(&stores.snapshot());
+        assert!(first.same_as(&second));
+        stores.pods.remove(&spread_pod(1));
+        assert_ne!(pass(&stores.snapshot()).pods, first.pods);
+    }
+
+    /// How long a pass holds the stores' lock, how long it takes, and what a watch update costs.
+    #[test]
+    #[ignore = "measurement: run with --release --ignored --nocapture"]
+    fn measure_a_pass_and_an_update_over_10k_pods() {
+        let mut stores = large_stores(10_000);
+        let rounds = 20;
+        let (mut locked, mut judged) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        let (mut first, mut again) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        let mut update = |stores: &mut Stores, i: usize| {
+            let (pod, read) = untrimmed(spread_pod(i));
+            let started = std::time::Instant::now();
+            assert!(stores.pods.upsert(pod, read));
+            started.elapsed()
+        };
+        for round in 0..rounds {
+            let started = std::time::Instant::now();
+            let snapshot = stores.snapshot();
+            locked += started.elapsed();
+            let started = std::time::Instant::now();
+            let _ = pass(&snapshot);
+            judged += started.elapsed();
+            let at = round * 400;
+            first += update(&mut stores, at);
+            again += update(&mut stores, at + 1);
+        }
+        let rounds = rounds as u32;
+        eprintln!(
+            "10,000 pods: lock held {:?}, pass {:?}, first update of a chunk during a pass {:?}, \
+             next one {:?}",
+            locked / rounds,
+            judged / rounds,
+            first / rounds,
+            again / rounds,
+        );
     }
 }

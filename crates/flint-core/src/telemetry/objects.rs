@@ -1,9 +1,13 @@
 //! The objects a feed holds: each kind cut down to what classification reads, in a store with a
 //! hard limit. Server-supplied text and pod templates, which can hold credentials in environment
 //! variables, are not kept.
+//!
+//! Watches change the stores under a lock. A pass takes a [`StoresSnapshot`] under that lock and
+//! judges it without: the objects are shared, not copied.
 
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::ops::Deref;
 
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use k8s_openapi::api::autoscaling::v2::{
@@ -20,6 +24,7 @@ use kube::{Client, Resource, api::Api};
 use serde::de::DeserializeOwned;
 
 use super::capacity::ALLOCATABLE_KEYS;
+use super::chunks::{self, Chunks};
 use super::external_secrets::{
     TargetChecks, WatchedClusterExternalSecret, WatchedClusterSecretStore, WatchedExternalSecret,
     WatchedSecretStore,
@@ -44,27 +49,71 @@ fn key_of(meta: &ObjectMeta) -> Option<Key> {
     ))
 }
 
+/// An object held, and what takes it back out of the totals.
 #[derive(Debug)]
-struct StoreEntry<S> {
-    at: usize,
-    tally_slot: S,
+struct Held<K: Tracked> {
+    item: K,
+    tally_slot: K::TallySlot,
 }
 
-/// The objects of one kind, in a slice as the classifier takes them.
+/// The objects of one kind.
 #[derive(Debug)]
 pub(super) struct KindStore<K: Tracked> {
     pub(super) check: KindCheck,
-    items: Vec<K>,
+    items: Chunks<Held<K>>,
     /// What the items add up to.
     totals: K::Totals,
-    index: HashMap<Key, StoreEntry<K::TallySlot>>,
+    /// Where each object is in `items`. Empty in a [`StoresSnapshot`], which never changes.
+    index: HashMap<Key, usize>,
+}
+
+/// The objects of one kind that can be relied on, as the classifier takes them.
+#[derive(Debug)]
+pub(super) struct Items<'a, K: Tracked>(&'a Chunks<Held<K>>);
+
+impl<K: Tracked> Clone for Items<'_, K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K: Tracked> Copy for Items<'_, K> {}
+
+impl<'a, K: Tracked> Items<'a, K> {
+    pub(super) fn len(self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn iter(self) -> <Self as IntoIterator>::IntoIter {
+        self.into_iter()
+    }
+}
+
+impl<'a, K: Tracked> IntoIterator for Items<'a, K> {
+    type Item = &'a K;
+    type IntoIter = std::iter::Map<chunks::Iter<'a, Held<K>>, fn(&'a Held<K>) -> &'a K>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().map(|held| &held.item)
+    }
+}
+
+/// What a store adds up over its objects.
+pub(super) trait Totals: Default + Debug + Send + Sync + 'static {
+    /// What a pass reads of the totals as they are now, for a [`StoresSnapshot`]. Taken under
+    /// the stores' lock, so it must not walk the objects.
+    fn snapshot(&self) -> Self;
+}
+
+impl Totals for () {
+    fn snapshot(&self) {}
 }
 
 impl<K: Tracked> Default for KindStore<K> {
     fn default() -> Self {
         Self {
             check: KindCheck::Starting,
-            items: Vec::new(),
+            items: Chunks::default(),
             totals: K::Totals::default(),
             index: HashMap::new(),
         }
@@ -73,13 +122,23 @@ impl<K: Tracked> Default for KindStore<K> {
 
 impl<K: Tracked> KindStore<K> {
     /// The objects, if they can be relied on.
-    pub(super) fn current(&self) -> Option<&[K]> {
-        (self.check == KindCheck::Current).then_some(self.items.as_slice())
+    pub(super) fn current(&self) -> Option<Items<'_, K>> {
+        (self.check == KindCheck::Current).then_some(Items(&self.items))
     }
 
-    /// The index entries' tally slots, in no particular order.
+    /// The objects' tally slots, in no particular order.
     pub(super) fn slots(&self) -> impl Iterator<Item = &K::TallySlot> {
-        self.index.values().map(|entry| &entry.tally_slot)
+        self.items.iter().map(|held| &held.tally_slot)
+    }
+
+    /// This kind as it is now, sharing its objects.
+    fn snapshot(&self) -> Self {
+        Self {
+            check: self.check.clone(),
+            items: self.items.clone(),
+            totals: self.totals.snapshot(),
+            index: HashMap::new(),
+        }
     }
 
     /// What the objects add up to, if they can be relied on.
@@ -90,7 +149,7 @@ impl<K: Tracked> KindStore<K> {
     /// Replaces the objects with a fresh list. The check is unchanged: a kind becomes current
     /// only when its watch opens.
     pub(super) fn replace(&mut self, items: Vec<(K, K::Extra)>) {
-        self.items.clear();
+        self.items = Chunks::default();
         self.totals = K::Totals::default();
         self.index.clear();
         for (item, extra) in items {
@@ -104,14 +163,13 @@ impl<K: Tracked> KindStore<K> {
         let Some(key) = key_of(item.meta()) else {
             return true;
         };
-        if let Some(entry) = self.index.get_mut(&key) {
+        if let Some(&at) = self.index.get(&key) {
             let tally_slot = item.count(extra, &mut self.totals);
-            if !K::same_entry(&entry.tally_slot, &tally_slot) {
+            let old = self.items.replace(at, Held { item, tally_slot });
+            if !K::same_entry(&old.tally_slot, &self.items.get(at).tally_slot) {
                 K::entries_changed(&mut self.totals);
             }
-            let old_slot = std::mem::replace(&mut entry.tally_slot, tally_slot);
-            self.items[entry.at] = item;
-            K::uncount(old_slot, &mut self.totals);
+            K::uncount(&old.tally_slot, &mut self.totals);
             return true;
         }
         if self.items.len() >= MAX_OBJECTS_PER_KIND {
@@ -119,38 +177,29 @@ impl<K: Tracked> KindStore<K> {
         }
         let tally_slot = item.count(extra, &mut self.totals);
         K::entries_changed(&mut self.totals);
-        self.index.insert(
-            key,
-            StoreEntry {
-                at: self.items.len(),
-                tally_slot,
-            },
-        );
-        self.items.push(item);
+        self.index.insert(key, self.items.len());
+        self.items.push(Held { item, tally_slot });
         true
     }
 
     pub(super) fn remove(&mut self, item: &K) {
-        let Some(StoreEntry { at, tally_slot }) =
-            key_of(item.meta()).and_then(|key| self.index.remove(&key))
-        else {
+        let Some(at) = key_of(item.meta()).and_then(|key| self.index.remove(&key)) else {
             return;
         };
-        self.items.swap_remove(at);
-        K::uncount(tally_slot, &mut self.totals);
+        let removed = self.items.swap_remove(at);
+        K::uncount(&removed.tally_slot, &mut self.totals);
         K::entries_changed(&mut self.totals);
-        if let Some(moved) = self.items.get(at).and_then(|m| key_of(m.meta())) {
-            self.index
-                .get_mut(&moved)
-                .expect("moved item is indexed")
-                .at = at;
+        if at < self.items.len()
+            && let Some(moved) = key_of(self.items.get(at).item.meta())
+        {
+            *self.index.get_mut(&moved).expect("moved item is indexed") = at;
         }
     }
 
     /// Records that the objects cannot be relied on, and lets them go.
     pub(super) fn invalidate(&mut self, check: KindCheck) {
         self.check = check;
-        self.items = Vec::new();
+        self.items = Chunks::default();
         self.totals = K::Totals::default();
         self.index = HashMap::new();
     }
@@ -182,7 +231,48 @@ pub(super) struct Stores {
     pub(super) helm_config_maps: KindStore<HelmConfigMap>,
 }
 
+/// Every kind's objects and state at one moment, sharing the objects with the [`Stores`] it was
+/// taken from. Later changes of those do not reach it, and nothing can change it.
+#[derive(Debug)]
+pub(super) struct StoresSnapshot(Stores);
+
+impl Deref for StoresSnapshot {
+    type Target = Stores;
+
+    fn deref(&self) -> &Stores {
+        &self.0
+    }
+}
+
 impl Stores {
+    /// The stores as they are now. Cheap enough to take under their lock: it copies no object
+    /// and walks none, only references to chunks of them and one sum per node.
+    pub(super) fn snapshot(&self) -> StoresSnapshot {
+        StoresSnapshot(Self {
+            pods: self.pods.snapshot(),
+            nodes: self.nodes.snapshot(),
+            jobs: self.jobs.snapshot(),
+            deployments: self.deployments.snapshot(),
+            stateful_sets: self.stateful_sets.snapshot(),
+            daemon_sets: self.daemon_sets.snapshot(),
+            replica_sets: self.replica_sets.snapshot(),
+            hpas: self.hpas.snapshot(),
+            scaled_objects: self.scaled_objects.snapshot(),
+            argo_applications: self.argo_applications.snapshot(),
+            flux_kustomizations: self.flux_kustomizations.snapshot(),
+            flux_helm_releases: self.flux_helm_releases.snapshot(),
+            node_pools: self.node_pools.snapshot(),
+            node_claims: self.node_claims.snapshot(),
+            external_secrets: self.external_secrets.snapshot(),
+            cluster_external_secrets: self.cluster_external_secrets.snapshot(),
+            secret_stores: self.secret_stores.snapshot(),
+            cluster_secret_stores: self.cluster_secret_stores.snapshot(),
+            secret_targets: self.secret_targets.snapshot(),
+            helm_secrets: self.helm_secrets.snapshot(),
+            helm_config_maps: self.helm_config_maps.snapshot(),
+        })
+    }
+
     /// Each kind's state, in the order of [`WatchedKind::ALL`].
     pub(super) fn checks(&self) -> [(WatchedKind, KindCheck); WatchedKind::ALL.len()] {
         WatchedKind::ALL.map(|kind| {
@@ -222,13 +312,14 @@ impl Stores {
     /// stored only in ConfigMaps are then left out, and the count stays unknown.
     pub(super) fn helm_records(&self) -> Option<Vec<HelmRecord>> {
         let secrets = self.helm_secrets.current()?;
-        let config_maps = self.helm_config_maps.current().unwrap_or_default();
+        let config_maps = self.helm_config_maps.current();
         let records = secrets
             .iter()
             .map(|object| (Driver::Secrets, &object.metadata))
             .chain(
                 config_maps
-                    .iter()
+                    .into_iter()
+                    .flatten()
                     .map(|object| (Driver::ConfigMaps, &object.metadata)),
             )
             .filter_map(|(driver, meta)| HelmRecord::of(driver, meta))
@@ -311,9 +402,9 @@ pub(super) trait Tracked:
     type Extra: Clone + Debug + Send + Sync + 'static;
 
     /// What a store adds up over its objects.
-    type Totals: Default + Debug + Send + Sync + 'static;
+    type Totals: Totals;
 
-    /// What the index keeps to take this object back out of the totals.
+    /// What the store keeps to take this object back out of the totals.
     type TallySlot: Default + Debug + Send + Sync + 'static;
 
     /// Set for a kind an add-on serves, which the feed lists only where discovery says it is
@@ -350,7 +441,7 @@ pub(super) trait Tracked:
     }
 
     /// Takes this object out of `totals` using the slot returned by [`Self::count`].
-    fn uncount(_slot: Self::TallySlot, _totals: &mut Self::Totals) {}
+    fn uncount(_slot: &Self::TallySlot, _totals: &mut Self::Totals) {}
 
     /// Whether an update left what the slots publish as it was. `false` makes the store call
     /// [`Self::entries_changed`].
@@ -456,7 +547,7 @@ impl Tracked for Pod {
         totals.count(self, read)
     }
 
-    fn uncount(slot: PodSlot, totals: &mut PodTotals) {
+    fn uncount(slot: &PodSlot, totals: &mut PodTotals) {
         totals.uncount(slot);
     }
 
@@ -993,7 +1084,7 @@ mod tests {
         store.replace(vec![read("a")]);
         assert!(store.current().is_none());
         store.check = KindCheck::Current;
-        assert_eq!(store.current().map(<[Pod]>::len), Some(1));
+        assert_eq!(store.current().map(Items::len), Some(1));
         store.invalidate(KindCheck::TooLarge);
         assert!(store.current().is_none());
     }

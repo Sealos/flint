@@ -1,7 +1,7 @@
 //! How full a cluster is, and how much is in it, from the objects a feed already watches.
 //!
-//! A pod's requests and limits are added to its node's totals when it enters the store. Its index
-//! entry keeps a [`PodTallySlot`] so the store can subtract them later. Pods asking for
+//! A pod's requests and limits are added to its node's totals when it enters the store. The store
+//! keeps a [`PodTallySlot`] next to it so that it can subtract them later. Pods asking for
 //! the same amounts share one table entry, so a large cluster adds no resource lists, loads or node
 //! names per pod. Amounts follow what the scheduler reserves: containers and sidecars add up, an
 //! init container counts when it needs more than that, pod-level resources replace the container
@@ -20,7 +20,7 @@ use k8s_openapi::api::core::v1::{
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 
-use super::objects::Stores;
+use super::objects::{Items, Stores};
 use crate::metrics::{Cpu, Memory};
 
 /// The allocatable entries a trimmed node keeps.
@@ -61,7 +61,7 @@ impl PodLoad {
 /// A pod's share of a node, read before trimming and not kept.
 #[derive(Clone, Debug)]
 pub(super) struct PodClaim {
-    node: String,
+    node: Arc<str>,
     load: PodLoad,
 }
 
@@ -74,7 +74,7 @@ impl PodClaim {
         }
         let spec = pod.spec.as_ref()?;
         Some(Self {
-            node: spec.node_name.clone()?,
+            node: spec.node_name.as_deref()?.into(),
             load: PodLoad::of(spec, pod.status.as_ref()),
         })
     }
@@ -199,7 +199,7 @@ struct NodeTotals {
 }
 
 /// The interned node and load for one counted pod.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct PodTallySlot {
     node: u32,
     load: u32,
@@ -208,7 +208,7 @@ pub(super) struct PodTallySlot {
 /// Per-node totals of the pods held, kept up to date as pods come, change and go.
 #[derive(Debug, Default)]
 pub(super) struct PodTally {
-    nodes: Interned<String>,
+    nodes: Interned<Arc<str>>,
     /// At the ids of `nodes`. A released id's totals are back at zero.
     totals: Vec<NodeTotals>,
     loads: Interned<PodLoad>,
@@ -238,6 +238,19 @@ impl PodTally {
         totals.limits.subtract(amounts.limits);
         self.loads.release(load);
         self.nodes.release(node);
+    }
+
+    /// The per-node totals as they are now, to read with [`Self::on`]. The rest, which only
+    /// counting needs, is left out.
+    pub(super) fn snapshot(&self) -> Self {
+        Self {
+            nodes: Interned {
+                ids: self.nodes.ids.clone(),
+                ..Interned::default()
+            },
+            totals: self.totals.clone(),
+            loads: Interned::default(),
+        }
     }
 
     fn on(&self, node: &str) -> NodeTotals {
@@ -494,12 +507,12 @@ pub struct Inventory {
 impl Inventory {
     pub(super) fn of(stores: &Stores) -> Self {
         Self {
-            nodes: stores.nodes.current().map(<[_]>::len),
-            pods: stores.pods.current().map(<[_]>::len),
-            deployments: stores.deployments.current().map(<[_]>::len),
-            stateful_sets: stores.stateful_sets.current().map(<[_]>::len),
-            daemon_sets: stores.daemon_sets.current().map(<[_]>::len),
-            jobs: stores.jobs.current().map(<[_]>::len),
+            nodes: stores.nodes.current().map(Items::len),
+            pods: stores.pods.current().map(Items::len),
+            deployments: stores.deployments.current().map(Items::len),
+            stateful_sets: stores.stateful_sets.current().map(Items::len),
+            daemon_sets: stores.daemon_sets.current().map(Items::len),
+            jobs: stores.jobs.current().map(Items::len),
         }
     }
 }
