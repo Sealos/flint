@@ -2755,6 +2755,10 @@ mod view_tests;
 mod header_tests;
 
 #[cfg(test)]
+#[path = "shell_dialog_tests.rs"]
+mod shell_dialog_tests;
+
+#[cfg(test)]
 #[path = "protect_tests.rs"]
 mod protect_tests;
 

@@ -1058,18 +1058,24 @@ mod tests {
             "The connection to the shell broke."
         );
         assert_eq!(
-            failure_words(&ExecFailure::new(
-                ExecFailureKind::Connection,
-                "the exec connection broke: reset"
-            ))
+            failure_words(
+                &ExecFailure::new(
+                    ExecFailureKind::Connection,
+                    "the exec connection broke: reset"
+                ),
+                &ShellCommand::default()
+            )
             .1,
             "reset"
         );
         assert_eq!(
-            failure_words(&ExecFailure::new(
-                ExecFailureKind::Upgrade,
-                "failed to switch protocol: 200 OK"
-            ))
+            failure_words(
+                &ExecFailure::new(
+                    ExecFailureKind::Upgrade,
+                    "failed to switch protocol: 200 OK"
+                ),
+                &ShellCommand::default()
+            )
             .1,
             "failed to switch protocol: 200 OK",
             "other kinds keep what was said"

@@ -4,16 +4,16 @@
 
 use flint_core::ObjectDetail;
 use flint_core::exec::TerminalSize;
-use gpui_kit::TestAppContext;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
+use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::{Value, json};
 
-use super::registry::{self, ActionError};
-use super::support_tests::{
+use crate::ui::registry::{self, ActionError};
+use crate::ui::support_tests::{
     TestWorkspace, WAIT, alpha_and_beta, open_workspace, open_workspace_with,
 };
-use super::terminal_model::ShellRequest;
+use crate::ui::terminal_model::ShellRequest;
 
 const DIALOG: &str = "workspace::OpenShellWithCommand";
 
@@ -91,7 +91,7 @@ fn shells(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<ShellRequest> {
         dock.tab_ids()
             .iter()
             .filter_map(|id| match dock.tab(*id)?.item(cx).tab_key() {
-                super::dock::TabKey::Shell(request) => Some(request),
+                crate::ui::dock::TabKey::Shell(request) => Some(request),
                 _ => None,
             })
             .collect()
