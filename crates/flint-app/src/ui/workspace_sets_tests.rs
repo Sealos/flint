@@ -5128,7 +5128,11 @@ async fn continue_connects_the_watched_clusters_left_again(cx: &mut TestAppConte
     t.wait_for_label(cx, "fleet-summary", "Finished: 1 done.")
         .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2, "not again");
-    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        home.beta_writes.load(Ordering::SeqCst),
+        3,
+        "a dry run in each review, then its one write"
+    );
     t.wait_for_state(cx, "kind-beta", is_disconnected).await;
 }
 
