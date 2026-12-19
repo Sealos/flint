@@ -3,7 +3,7 @@
 //! asked for.
 
 use flint_core::ObjectDetail;
-use flint_core::exec::TerminalSize;
+use flint_core::terminal::TerminalSize;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -14,6 +14,7 @@ use crate::ui::support_tests::{
     TestWorkspace, WAIT, alpha_and_beta, open_workspace, open_workspace_with,
 };
 use crate::ui::terminal_model::ShellRequest;
+use crate::ui::view_state::Focus;
 
 const DIALOG: &str = "workspace::OpenShellWithCommand";
 
@@ -153,17 +154,13 @@ async fn a_typed_command_runs_as_separate_arguments(cx: &mut TestAppContext) {
     let titles: Vec<String> = shells(cx, &t).iter().map(ShellRequest::title).collect();
     assert_ne!(titles[0], titles[1]);
     // The terminal has the focus, not what had it before the dialog.
-    let focused = t.workspace.read_with(cx, |ws, cx| {
-        ws.dock
-            .read(cx)
-            .active_terminal()
-            .expect("a shell is shown")
-    });
-    cx.update_window(t.window, |_, window, cx| {
-        use gpui_kit::Focusable as _;
-        assert!(focused.focus_handle(cx).contains_focused(window, cx));
-    })
-    .unwrap();
+    let workspace = t.workspace.clone();
+    let focus = cx
+        .update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.view_state(window, cx).focus)
+        })
+        .unwrap();
+    assert_eq!(focus, Focus::Shell);
 
     // The same command again shows its tab.
     open_dialog(cx, &t).await;
