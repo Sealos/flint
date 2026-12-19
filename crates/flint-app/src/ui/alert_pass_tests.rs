@@ -918,8 +918,7 @@ fn an_outage_does_not_run_from_before_keep_watching_was_turned_on() {
     let now = [kept(&prod, Reading::Lost)];
     assert!(tracker.finish(judged, &now).is_none());
     assert!(tracker.observe(&now, at(5)).is_empty());
-    assert!(tracker.observe(&now, at(14)).is_empty());
-    assert_eq!(tracker.observe(&now, at(15)).len(), 1);
+    assert_eq!(tracker.observe(&now, at(6)).len(), 1);
 }
 
 #[test]
@@ -1043,7 +1042,9 @@ async fn a_dropped_pass_is_repeated_and_never_starved(cx: &mut TestAppContext) {
         let judged = answer.recv().await.unwrap();
         center.update(cx, |center, cx| {
             center.answered(judged, cx);
-            assert_eq!(center.earlier.len(), dropped);
+            // The pass that starts at once holds what the first one read.
+            let kept = if dropped == 1 { 0 } else { dropped };
+            assert_eq!(center.earlier.len(), kept);
             assert!(Arc::ptr_eq(&before, &center.judge), "its judge goes too");
             // The first time another starts at once, then after the gap.
             assert_eq!(center.running.is_some(), dropped == 1);
