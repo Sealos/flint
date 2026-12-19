@@ -803,13 +803,18 @@ fn site_fleet_confirm() -> Result<()> {
     app.wait_for("/detail/fetch", Equals("loaded".into()))?;
     wait_offered(&app, "cluster_sets::RestartAcrossSet")?;
     app.dispatch("cluster_sets::RestartAcrossSet", Value::Null)?;
+    app.wait_for(
+        "/dialog/title",
+        Equals("Restart checkout: choose the clusters".into()),
+    )?;
+    app.dispatch("ui::Confirm", Value::Null)?;
     until(
         "the plan for every member",
         || app.state().unwrap_or(Value::Null),
         |state| {
             let title = state["dialog"]["title"].as_str().unwrap_or_default();
             let text = state["dialog"]["text"].as_str().unwrap_or_default();
-            title.starts_with("Restart")
+            title.starts_with("Restart checkout on ")
                 && CLUSTERS
                     .iter()
                     .filter(|c| watched(c.name))

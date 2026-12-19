@@ -7,7 +7,8 @@
 //! server its row was read from and on exactly the connection Home drew it on, under the checks
 //! that admit a cluster set's member, without opening a set or connecting anything; it is held
 //! to that again once the core has answered. From there it is a cluster set's fleet action: the
-//! same preview, plan, confirmation and run, with each cluster's review bound to the workload's
+//! same preview, target list (unless its clusters were chosen from Home's own list, which asks
+//! when there are more than a run takes), plan, confirmation and run, with each cluster's review bound to the workload's
 //! uid its row showed and, in the core, to the connection Home drew. A cluster that is not
 //! connected, paused or protected is left out with why, by its own checks and not any cluster
 //! set's row, and the run stops once any acting cluster's connection is no longer the one it was
@@ -358,6 +359,18 @@ pub(in crate::ui) fn request(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    start(ws, action, false, window, cx);
+}
+
+/// [`request`], with whether its clusters were `chosen` from Home's list already: they are then
+/// not asked about again after their dry runs.
+fn start(
+    ws: &mut Workspace,
+    action: &FleetFromHomeProblem,
+    chosen: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let checked = match check(ws, action, cx) {
         Ok(checked) => checked,
         Err(why) => {
@@ -385,7 +398,9 @@ pub(in crate::ui) fn request(
     let task = cx.spawn(async move |this, cx| {
         let admitted = admit.await;
         let _ = cx.update_window(handle, |_, window, cx| {
-            let _ = this.update(cx, |ws, cx| admitted_then(ws, &held, admitted, window, cx));
+            let _ = this.update(cx, |ws, cx| {
+                admitted_then(ws, &held, chosen, admitted, window, cx)
+            });
         });
     });
     ws.set_write_review(task);
@@ -464,7 +479,7 @@ fn choose_clusters(
         let this = this.clone();
         // Once this list has closed: the next step is a dialog of its own.
         window.defer(cx, move |window, cx| {
-            let _ = this.update(cx, |ws, cx| request(ws, &only, window, cx));
+            let _ = this.update(cx, |ws, cx| start(ws, &only, true, window, cx));
         });
         true
     };
@@ -515,9 +530,11 @@ fn chosen_state(rows: &[TargetRow]) -> (String, bool) {
 }
 
 /// Plans `action` on the clusters the core admitted, once Home still shows what it showed.
+/// `chosen` as [`start`] takes it.
 fn admitted_then(
     ws: &mut Workspace,
     action: &FleetFromHomeProblem,
+    chosen: bool,
     admitted: Result<OpenedSet, String>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -564,6 +581,7 @@ fn admitted_then(
         }
     }
     let mut planned = plan_admitted(ws, members, &action.clusters, cx);
+    planned.chosen = chosen;
     planned.refused.extend(refused);
     for left in &opened.left_out {
         let why = left_out_why(left, &names);

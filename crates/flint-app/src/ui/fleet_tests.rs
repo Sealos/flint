@@ -281,9 +281,8 @@ fn a_refused_turn_and_a_stopped_run_say_so() {
     assert_eq!(lines, before);
 }
 
-// covers UP-101: an apply's or a delete's target list shows each member's dry run; a member
+// covers UP-100, UP-101: a fleet action's target list shows each member's dry run; a member
 // whose dry run failed cannot be chosen, and every other starts chosen and can be left out.
-// Restart and scale leave failed members out on their own.
 #[test]
 fn the_target_list_offers_only_members_whose_dry_run_passed() {
     let lines = [
@@ -313,15 +312,31 @@ fn the_target_list_offers_only_members_whose_dry_run_passed() {
         targets_state(&rows),
         ("Choose a cluster to run on.".to_owned(), true)
     );
-    let dialog = targets_dialog(&FleetAction::Delete, &object());
-    assert_eq!(dialog.title, "Delete web: choose the clusters");
-    assert!(FleetChoice::ApplyYaml.chooses_targets());
-    assert!(FleetChoice::Delete.chooses_targets());
-    assert!(!FleetChoice::RolloutRestart.chooses_targets());
-    assert!(!FleetChoice::Scale.chooses_targets());
 }
 
-// #1072: in an apply's or a delete's target list, each member's colour tag and protection is
+// covers #1153: the target list is worded for the action asked for.
+#[test]
+fn the_target_list_names_its_action() {
+    let apply = FleetAction::ApplyYaml {
+        manifest: flint_core::fleet::FleetManifest::new("kind: Deployment".to_owned()),
+    };
+    for (action, title) in [
+        (
+            FleetAction::RolloutRestart,
+            "Restart web: choose the clusters",
+        ),
+        (
+            FleetAction::Scale { to: 5 },
+            "Scale web to 5: choose the clusters",
+        ),
+        (apply, "Apply YAML to web: choose the clusters"),
+        (FleetAction::Delete, "Delete web: choose the clusters"),
+    ] {
+        assert_eq!(targets_dialog(&action, &object()).title, title);
+    }
+}
+
+// #1072: in a fleet action's target list, each member's colour tag and protection is
 // beside its own row, not in a list of its own above them; a member with no mark shows none.
 #[gpui_kit::test]
 async fn each_target_row_shows_its_members_mark(cx: &mut TestAppContext) {
