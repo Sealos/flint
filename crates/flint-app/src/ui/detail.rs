@@ -38,11 +38,12 @@ use super::object::{
 };
 use super::registry::{
     self, ApplyYamlEdit, BackToYamlEdit, CancelYamlEdit, Close, EditYaml, OpenContainerLogs,
-    OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, RecordSelected, Refresh,
-    ReloadYamlEdit, ReviewYamlEdit, ShowHelmReleases, ShowOverview, ShowYaml,
-    StopSelectedRecording, ToggleAnnotations, ToggleLabels, ToggleManagedFields, ToggleSecretValue,
-    UnlockCluster,
+    OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, OpenShellWithCommand,
+    RecordSelected, Refresh, ReloadYamlEdit, ReviewYamlEdit, ShowHelmReleases, ShowOverview,
+    ShowYaml, StopSelectedRecording, ToggleAnnotations, ToggleLabels, ToggleManagedFields,
+    ToggleSecretValue, UnlockCluster,
 };
+use super::shell_command::ShellCommand;
 use super::terminal_model::ShellRequest;
 use super::workspace::recording::RecordButton;
 
@@ -156,10 +157,11 @@ pub(in crate::ui) enum Pending {
         previous: bool,
     },
     /// In the named container, or the default one, of the named pod of a workload, or of the
-    /// first ready one.
+    /// first ready one, running `command`.
     Shell {
         container: Option<String>,
         pod: Option<String>,
+        command: ShellCommand,
     },
 }
 
@@ -958,6 +960,7 @@ impl DetailView {
                     .when(self.fetching, |el| el.child(Spinner::new().xsmall()))
                     .children(self.render_logs_button())
                     .children(self.render_shell_button())
+                    .children(self.render_shell_command_button())
                     .children(self.render_record_button())
                     .children(self.render_unlock_button(theme))
                     .child(
@@ -1363,6 +1366,29 @@ impl DetailView {
                     }
                     menu
                 })
+                .into_any_element(),
+        )
+    }
+
+    /// The button beside Shell that opens the Open Shell with Command dialog, while a shell can
+    /// open: when it cannot, Shell says why.
+    fn render_shell_command_button(&self) -> Option<AnyElement> {
+        let blocked =
+            self.sessions_blocked.is_some() || self.row_writes_paused.is_some() || self.protected;
+        if self.subject == Subject::Other
+            || blocked
+            || (self.shell_check::<OpenShell>(None, None).is_err() && self.shell_picker().is_none())
+        {
+            return None;
+        }
+        Some(
+            Button::new("detail-shell-command")
+                .accessibility_label(SHELL_WITH_COMMAND)
+                .icon(IconName::SquareTerminal)
+                .xsmall()
+                .ghost()
+                .tooltip(SHELL_WITH_COMMAND)
+                .on_click(registry::on_click(OpenShellWithCommand::default()))
                 .into_any_element(),
         )
     }
@@ -2246,6 +2272,9 @@ pub(in crate::ui) fn container_label(name: &str, init: bool, default: bool) -> S
         (false, false) => name.to_owned(),
     }
 }
+
+/// What a row's menu and the pane call the Open Shell with Command dialog.
+pub(in crate::ui) const SHELL_WITH_COMMAND: &str = "Shell with Command…";
 
 /// A Shell picker's entry: a container that is not running (waiting, crash-looping,
 /// terminated) is listed disabled, saying so.

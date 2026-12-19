@@ -8,14 +8,16 @@ use flint_core::terminal::{Cell, CellFlags, CursorShape, SelectionKind, Side, Te
 use flint_core::{ClusterId, ExecFailure, ExecFailureKind, ExecRequest, ExecState};
 
 use super::log_model::Tone;
+use super::shell_command::{self, ShellCommand};
 
 /// A row is this many times the font size tall.
 pub const LINE_HEIGHT_RATIO: f32 = 1.3;
 /// Space between the grid and the tab's edges, in pixels.
 pub const PADDING: f32 = 4.;
 
-/// What a shell tab runs: a shell in one container of a pod. Opening the same request again
-/// shows the open tab while its command runs.
+/// What a shell tab runs: a shell, or a command chosen for it, in one container of a pod. Opening
+/// the same request again shows the open tab while its command runs; another command for the same
+/// container is another tab.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ShellRequest {
     pub cluster: ClusterId,
@@ -23,25 +25,50 @@ pub struct ShellRequest {
     pub pod: String,
     /// `None` lets the API server pick, which works when the pod has one container.
     pub container: Option<String>,
+    pub command: ShellCommand,
 }
 
 impl ShellRequest {
-    /// The core request: `bash`, else `/bin/sh` (the core's default), at `size`.
+    /// This request, running `command`.
+    pub fn running(self, command: ShellCommand) -> Self {
+        Self { command, ..self }
+    }
+
+    /// The core request, at `size`: the chosen command and no other, or `bash`, else `/bin/sh`
+    /// (the core's default).
     pub fn exec_request(&self, size: TerminalSize) -> ExecRequest {
         let mut request =
             ExecRequest::shell(self.cluster.clone(), &self.namespace, &self.pod).size(size);
         if let Some(container) = &self.container {
             request = request.container(container.clone());
         }
+        if let Some(args) = self.command.args() {
+            request = request.command(args.to_vec());
+        }
         request
     }
 
     /// The tab's title, such as `demo/web-1 · app`, names the namespace, pod and container:
-    /// two pods of the same name in different namespaces never read alike.
+    /// two pods of the same name in different namespaces never read alike. A chosen command
+    /// follows, cut when it is long: `demo/web-1 · app · python3 -i`.
     pub fn title(&self) -> String {
-        match &self.container {
+        let mut title = match &self.container {
             Some(container) => format!("{}/{} · {container}", self.namespace, self.pod),
             None => format!("{}/{}", self.namespace, self.pod),
+        };
+        if let Some(command) = self.command.in_title() {
+            title.push_str(" · ");
+            title.push_str(&command);
+        }
+        title
+    }
+
+    /// What runs and where, for a sentence: `python3 -i in pod web-1, …`; `default` stands for
+    /// the default shell.
+    fn runs(&self, default: &str) -> String {
+        match self.command.in_sentence() {
+            Some(command) => format!("{command} in {}", self.target()),
+            None => format!("{default}{}", self.target()),
         }
     }
 
@@ -65,6 +92,9 @@ impl ShellRequest {
         let mut text = format!("Shell in {}/{}", self.namespace, self.pod);
         if let Some(container) = &self.container {
             text.push_str(&format!(", container {container}"));
+        }
+        if let Some(command) = self.command.in_tooltip() {
+            text.push_str(&format!("\nrunning {command}"));
         }
         text.push_str(&format!("\non {}", self.cluster));
         text
@@ -239,7 +269,7 @@ pub fn paste_preview(text: &str) -> String {
 
 /// Pushes `c` as it reads: a C0 control or DEL as its symbol (Unicode's Control Pictures), any
 /// other control, invisible, reordering or line-breaking character as a `\u{...}` escape.
-fn push_visible(out: &mut String, c: char) {
+pub(super) fn push_visible(out: &mut String, c: char) {
     match u32::from(c) {
         code @ 0..=0x1f => out.push(char::from_u32(0x2400 + code).unwrap_or('?')),
         0x7f => out.push('\u{2421}'),
@@ -263,7 +293,7 @@ pub fn paste_question(text: &str, lines: usize, request: &ShellRequest) -> (Stri
     let question = format!(
         "Into {}:\n\n{}\n\nEach line runs as it is pasted, at its line break: this shell did \
          not ask for bracketed paste, so it cannot tell a paste from typing.",
-        request.target(),
+        request.runs(""),
         paste_preview(text)
     );
     (title, question)
@@ -274,9 +304,8 @@ pub fn close_question(request: &ShellRequest) -> (String, String) {
     (
         "End the shell?".to_owned(),
         format!(
-            "Closing this tab ends the shell in {}, and anything still running in it. Its \
-             output is not kept.",
-            request.target()
+            "Closing this tab ends {}, and anything still running in it. Its output is not kept.",
+            request.runs("the shell in ")
         ),
     )
 }
@@ -357,7 +386,10 @@ pub fn cursor_look(shape: CursorShape, focused: bool, live: bool) -> Option<Curs
 pub fn state_text(state: &ExecState) -> (Tone, String) {
     match state {
         ExecState::Connecting => (Tone::Muted, "Connecting…".to_owned()),
-        ExecState::Running { command } => (Tone::Live, format!("Running {}", command.join(" "))),
+        ExecState::Running { command } => (
+            Tone::Live,
+            format!("Running {}", shell_command::running_words(command)),
+        ),
         ExecState::Exited { code: Some(0) } => (Tone::Muted, "Exited (code 0)".to_owned()),
         ExecState::Exited { code: Some(code) } => (Tone::Warning, format!("Exited (code {code})")),
         ExecState::Exited { code: None } => (Tone::Muted, "Exited".to_owned()),
@@ -407,9 +439,30 @@ fn context_changed() -> (Tone, String) {
 /// connection or Flint's client), as the detail behind the banner's disclosure. Where the
 /// failure came from is typed ([`ExecFailureKind`]), so a local error (a missing auth plugin,
 /// an unreadable client certificate) is never worded as the pod's; only the server's own
-/// refusals are told apart by their words.
-pub fn failure_words(failure: &ExecFailure) -> (&'static str, String) {
-    let headline = match failure.kind {
+/// refusals are told apart by their words. A missing program is named when `command` chose it: no
+/// other was tried.
+pub fn failure_words(failure: &ExecFailure, command: &ShellCommand) -> (String, String) {
+    (headline(failure, command), failure_detail(failure))
+}
+
+fn headline(failure: &ExecFailure, command: &ShellCommand) -> String {
+    let words = match failure.kind {
+        ExecFailureKind::Server => server_words(&failure.message),
+        kind => kind_words(kind),
+    };
+    match command.program_name() {
+        Some(program) if failure.kind == ExecFailureKind::MissingShell || words == MISSING => {
+            format!("{program} is not in this container.")
+        }
+        _ => words.to_owned(),
+    }
+}
+
+/// What [`server_words`] says when the container has no such program.
+const MISSING: &str = "The command is not in this container.";
+
+fn kind_words(kind: ExecFailureKind) -> &'static str {
+    match kind {
         ExecFailureKind::SignIn => "Flint couldn't sign in to the cluster.",
         ExecFailureKind::Unreachable => "Flint couldn't reach the cluster.",
         ExecFailureKind::Connection => "The connection to the shell broke.",
@@ -436,10 +489,8 @@ pub fn failure_words(failure: &ExecFailure) -> (&'static str, String) {
         ExecFailureKind::EndedStale => {
             "The shell ended: its context changed since this tab was opened."
         }
-        ExecFailureKind::Other => "The shell could not start.",
-        ExecFailureKind::Server => server_words(&failure.message),
-    };
-    (headline, failure_detail(failure))
+        ExecFailureKind::Other | ExecFailureKind::Server => "The shell could not start.",
+    }
 }
 
 /// Whether starting the shell again would fail the same way: the server refused it for want of
@@ -483,7 +534,7 @@ fn server_words(said: &str) -> &'static str {
     {
         "The container is not running, so a shell can't start in it."
     } else if has("executable file not found") || has("no such file or directory") {
-        "The command is not in this container."
+        MISSING
     } else if lower.starts_with("notfound") || has("not found") {
         "The pod was not found, or the server can't open a shell in it."
     } else {
@@ -610,6 +661,7 @@ mod tests {
             namespace: "demo".into(),
             pod: "web-1".into(),
             container: Some("app".into()),
+            command: ShellCommand::default(),
         };
         // The namespace is in the title: two `web-1` pods never read alike.
         assert_eq!(request.title(), "demo/web-1 · app");
@@ -709,6 +761,7 @@ mod tests {
             namespace: "payments".into(),
             pod: "api-1".into(),
             container: Some("app".into()),
+            command: ShellCommand::default(),
         };
         let (title, text) = paste_question("rm -rf /data\n", 1, &request);
         assert_eq!(title, "Paste and run 1 line?");
@@ -799,6 +852,63 @@ mod tests {
         assert_eq!(wheel.lines(15., 16.), 0);
     }
 
+    fn shell(command: &str) -> ShellRequest {
+        ShellRequest {
+            cluster: "main".into(),
+            namespace: "demo".into(),
+            pod: "web-1".into(),
+            container: Some("app".into()),
+            command: ShellCommand::parse(command).unwrap(),
+        }
+    }
+
+    // covers UP-41: a chosen command is the request's, as separate arguments, and is named
+    // wherever the tab is; the default shell sends none and names none.
+    #[test]
+    fn a_chosen_command_is_sent_and_named() {
+        let request = shell("sh -c 'a b'");
+        let sent = request.exec_request(Default::default()).command;
+        assert_eq!(sent.unwrap(), ["sh", "-c", "a b"]);
+        assert_eq!(request.title(), "demo/web-1 · app · sh -c 'a b'");
+        assert!(request.tooltip().contains("\nrunning sh -c 'a b'\n"));
+        assert!(
+            close_question(&request)
+                .1
+                .starts_with("Closing this tab ends sh -c 'a b' in pod web-1")
+        );
+        assert_ne!(request, shell("sh -c a b"));
+
+        let default = request.running(ShellCommand::default());
+        assert_eq!(default.exec_request(Default::default()).command, None);
+        assert_eq!(default.title(), "demo/web-1 · app");
+        assert!(
+            close_question(&default)
+                .1
+                .starts_with("Closing this tab ends the shell in pod web-1")
+        );
+    }
+
+    // covers UP-41: a program the container lacks is named, however the runtime reports it.
+    #[test]
+    fn a_missing_chosen_program_is_named() {
+        let nu = ShellCommand::parse("nu --login").unwrap();
+        for (kind, said) in [
+            (ExecFailureKind::MissingShell, "missing"),
+            (
+                ExecFailureKind::Server,
+                "exec: \"nu\": executable file not found in $PATH",
+            ),
+        ] {
+            let failure = ExecFailure::new(kind, said);
+            assert_eq!(
+                failure_words(&failure, &nu).0,
+                "nu is not in this container."
+            );
+        }
+        let denied = ExecFailure::new(ExecFailureKind::Server, "InternalError: boom");
+        assert_eq!(failure_words(&denied, &nu).0, "The shell could not start.");
+    }
+
     // covers UP-41: the tab says whether the shell connects, runs, exited (with its code) or
     // failed (and why).
     #[test]
@@ -844,7 +954,9 @@ mod tests {
     // detail.
     #[test]
     fn exec_failures_read_in_plain_words() {
-        let words = |kind, said: &str| failure_words(&ExecFailure::new(kind, said)).0;
+        let words = |kind, said: &str| {
+            failure_words(&ExecFailure::new(kind, said), &ShellCommand::default()).0
+        };
         let server = |said: &str| words(ExecFailureKind::Server, said);
         assert_eq!(
             server("Forbidden: pods \"web\" is forbidden: User \"jane\" cannot create pods/exec"),
@@ -971,7 +1083,11 @@ mod tests {
             "The shell ended: its context now points to another cluster, or is gone."
         );
         assert_eq!(
-            failure_words(&ExecFailure::new(ExecFailureKind::Server, " boom ")).1,
+            failure_words(
+                &ExecFailure::new(ExecFailureKind::Server, " boom "),
+                &ShellCommand::default()
+            )
+            .1,
             "boom"
         );
     }
@@ -988,7 +1104,10 @@ mod tests {
             ExecFailureKind::Upgrade,
         ] {
             let failure = ExecFailure::new(kind, said);
-            for shown in [failure_said(&failure), failure_words(&failure).1] {
+            for shown in [
+                failure_said(&failure),
+                failure_words(&failure, &ShellCommand::default()).1,
+            ] {
                 assert!(!shown.contains("abcdefghijklmnop0123"), "{shown}");
                 assert!(!shown.contains("s3cr3tvalue99"), "{shown}");
                 assert!(shown.contains("User \"viewer\" cannot create"), "{shown}");

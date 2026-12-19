@@ -1344,6 +1344,37 @@ pub struct OpenContainerShell {
     pub pod: Option<String>,
 }
 
+/// Open the dialog that picks what a shell runs (the default shell, bash, sh or a command typed
+/// there), and in which container.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenShellWithCommand {
+    /// The container, when it was picked already; the dialog asks when there are several.
+    #[serde(default)]
+    pub container: Option<String>,
+    /// The pod of a workload to open in, instead of its first ready one.
+    #[serde(default)]
+    pub pod: Option<String>,
+}
+
+/// Open a shell that runs what the dialog of [`OpenShellWithCommand`] picked. Only that dialog
+/// gives it a command: none is read from a key binding, a file or the automation channel, so no
+/// command (which may hold a secret) is ever kept there.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = detail, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RunShellCommand {
+    /// `None`: the default container.
+    #[serde(default)]
+    pub container: Option<String>,
+    /// The pod of a workload to open in, instead of its first ready one.
+    #[serde(default)]
+    pub pod: Option<String>,
+    #[serde(skip)]
+    pub command: super::shell_command::ShellCommand,
+}
+
 /// Open the merged logs of the pods matching a label selector, on the active cluster.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = logs, no_json)]
@@ -3436,6 +3467,20 @@ const SHELL_CONTAINER: &[Arg] = &[
         kind: ArgKind::Text,
     },
 ];
+const SHELL_TARGET: &[Arg] = &[
+    Arg {
+        name: "container",
+        description: "container name, instead of the default one",
+        required: false,
+        kind: ArgKind::Container,
+    },
+    Arg {
+        name: "pod",
+        description: "a workload's pod to open in, instead of its first ready one",
+        required: false,
+        kind: ArgKind::Text,
+    },
+];
 const FORWARD_ID: &[Arg] = &[arg("id", "the port-forward's id", ArgKind::Number)];
 const CELLS: &[Arg] = &[
     arg(
@@ -5105,6 +5150,19 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             SHELL_CONTAINER,
         )
         .of(C::Terminal, S::Detail),
+        Spec::with_args::<OpenShellWithCommand>(
+            "Open Shell with Command…",
+            "Choose what a shell runs (bash, sh or your own command) in the selected pod, or the selected workload's first ready pod.",
+            SHELL_TARGET,
+        )
+        .of(C::Terminal, S::Workspace),
+        Spec::with_args::<RunShellCommand>(
+            "Run Shell Command",
+            "Open a shell that runs the command the Open Shell with Command dialog picked.",
+            SHELL_TARGET,
+        )
+        .of(C::Terminal, S::Detail)
+        .hidden(),
         Spec::unit::<ForwardPort>(
             "Forward Port",
             "Forward a local port to the selected pod or service. It listens on 127.0.0.1 only.",

@@ -39,8 +39,8 @@ use gpui_kit::*;
 
 use super::compare;
 use super::detail::{
-    DetailView, ObjectRef, Opening, PROTECTED_NOTE, ShellPod, Subject, log_item, reason, refused,
-    shell_item, shell_label,
+    DetailView, ObjectRef, Opening, PROTECTED_NOTE, SHELL_WITH_COMMAND, ShellPod, Subject,
+    log_item, reason, refused, shell_item, shell_label,
 };
 use super::fleet_plan::FleetChoice;
 use super::fleet_view;
@@ -52,8 +52,8 @@ use super::menu_fit::{
 use super::object::PodContainer;
 use super::registry::{
     self, CompareObject, CopyRowName, ForwardPort, OpenCompare, OpenContainerLogs,
-    OpenContainerShell, OpenJobLogs, OpenLogs, OpenPreviousLogs, OpenShell, RecordObject, ShowPods,
-    StopRecordingById, UnlockCluster,
+    OpenContainerShell, OpenJobLogs, OpenLogs, OpenPreviousLogs, OpenShell, OpenShellWithCommand,
+    RecordObject, ShowPods, StopRecordingById, UnlockCluster,
 };
 use super::resource_actions::{self, ResourceAction, has_sessions};
 use super::row_menu_cursor::{CursorEntry, MenuCursor};
@@ -1201,7 +1201,7 @@ fn session_entries(
     let label = shell_entry_label_within(a, pod_name_chars(SHELL_POD_NAME, window));
     let shell_shown = shell_in_menu(a);
     let says_shell = a.says_reason(&shell_shown, once);
-    match a.shell_pod.clone() {
+    let menu = match a.shell_pod.clone() {
         // The pod picker, then the containers of a pod that has several.
         Some(_) if pod_picker(a).is_some() => {
             let pods = a.shell_pods.clone();
@@ -1242,7 +1242,56 @@ fn session_entries(
             &shell_shown,
             says_shell,
         ),
+    };
+    shell_command_entry(menu, a, workspace, window, cx)
+}
+
+/// Whether the menu offers the Open Shell with Command dialog: while a shell can open. When it
+/// cannot, the Shell entry above says why.
+fn offers_shell_command(a: &RowActions) -> bool {
+    has_sessions(a.subject) && a.blocked.is_none() && (shell_in_menu(a).is_ok() || a.shell_picker)
+}
+
+/// Shell with Command…, after Shell: a workload with several ready pods picks one first, as for
+/// Shell; the dialog asks for anything else.
+fn shell_command_entry(
+    menu: PopupMenu,
+    a: &RowActions,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    if !offers_shell_command(a) {
+        return menu;
     }
+    if pod_picker(a).is_none() {
+        return entry(
+            menu,
+            SHELL_WITH_COMMAND.into(),
+            Box::new(OpenShellWithCommand::default()),
+            &Ok(()),
+            false,
+            workspace,
+        );
+    }
+    let pods = a.shell_pods.clone();
+    let workspace = workspace.clone();
+    menu.submenu(SHELL_WITH_COMMAND, window, cx, move |sub, window, cx| {
+        let sub = fit_picker(sub, window, cx).label("Pod");
+        pod_choices(&pods).into_iter().fold(sub, |sub, choice| {
+            let OpenContainerShell { container, pod } = choice.action;
+            let action = OpenShellWithCommand {
+                container: Some(container),
+                pod,
+            };
+            sub.item(
+                picker_item(choice.label, None).on_click(registry::on_click_or(
+                    Box::new(action),
+                    refuse_in(&workspace),
+                )),
+            )
+        })
+    })
 }
 
 /// The pods Shell picks from, when it is a pod picker: a workload with several ready pods, and
@@ -1583,7 +1632,15 @@ fn listed(a: &RowActions) -> Vec<Listed> {
             _ => entry(label, &shell_in_menu(a)),
         };
         shell.key = Some("Shell");
+        let pods = shell.submenu.clone();
         entries.push(shell);
+        if offers_shell_command(a) {
+            let label = SHELL_WITH_COMMAND.to_owned();
+            entries.push(match pod_picker(a) {
+                Some(_) => picker(label, pods),
+                None => entry(label, &Ok(())),
+            });
+        }
     }
     if let Some(cron) = &a.cron_logs {
         entries.push(entry("Logs".to_owned(), &cron.can));
@@ -1879,6 +1936,7 @@ pub(in crate::ui) mod tests {
                 {"label": "Previous Logs", "enabled": false,
                  "reason": "No container has restarted.", "checked": null, "submenu": []},
                 {"label": "Shell", "enabled": true, "reason": null, "checked": null, "submenu": []},
+                {"label": "Shell with Command…", "enabled": true, "reason": null, "checked": null, "submenu": []},
                 {"label": "Copy Name", "enabled": true, "reason": null, "checked": null,
                  "submenu": []},
             ]})
@@ -1913,6 +1971,8 @@ pub(in crate::ui) mod tests {
                     {"label": "app (default)", "enabled": true},
                     {"label": "sidecar (not running)", "enabled": false},
                 ]},
+                {"label": "Shell with Command…", "enabled": true, "reason": null, "checked": null,
+                 "submenu": []},
                 {"label": "Copy Name", "enabled": true, "reason": null, "checked": null,
                  "submenu": []},
             ])
@@ -2014,7 +2074,7 @@ pub(in crate::ui) mod tests {
             ..pod_actions()
         };
         assert_eq!(
-            state(&blocked)["entries"][3],
+            state(&blocked)["entries"][4],
             json!({"label": label, "enabled": false, "reason": why, "checked": null, "submenu": []})
         );
     }

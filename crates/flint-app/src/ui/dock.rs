@@ -120,6 +120,17 @@ impl TabKey {
             TabKey::SetLogs(request) => &request.origin,
         }
     }
+
+    /// Whether the two would show one title on one cluster: the same session, or two shells
+    /// whose long commands read the same once they are cut.
+    fn reads_like(&self, other: &Self) -> bool {
+        match (self, other) {
+            (TabKey::Shell(a), TabKey::Shell(b)) => {
+                a.cluster == b.cluster && a.title() == b.title()
+            }
+            _ => self == other,
+        }
+    }
 }
 
 /// What the dock needs from a tab's view.
@@ -604,13 +615,13 @@ impl Dock {
     }
 
     /// The copy number of a new tab for `key`: one more than the highest copy of the same
-    /// session open now, so two tabs never show the same title. Closing the highest copy frees
+    /// session (or of one that reads the same, [`TabKey::reads_like`]) open now, so two tabs never show the same title. Closing the highest copy frees
     /// its number: the next one reuses it.
     fn next_copy(&self, key: &TabKey, cx: &App) -> u32 {
         1 + self
             .tabs
             .iter()
-            .filter(|t| &t.tab.item(cx).tab_key() == key)
+            .filter(|t| t.tab.item(cx).tab_key().reads_like(key))
             .map(|t| t.copy)
             .max()
             .unwrap_or(0)

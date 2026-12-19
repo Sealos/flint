@@ -51,11 +51,11 @@ use super::super::registry::{
     ForwardCurrent, GoBack, GoForward, Guards, Hide, HideOthers, JumpToEnd, JumpToStart,
     LeaveSearch, MaximizeDock, NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell,
     OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs,
-    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenView, PaneName, PasteText,
-    PrevMatch, PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret,
+    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellWithCommand, OpenView,
+    PaneName, PasteText, PrevMatch, PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret,
     RefreshExternalSecretsBehindStore, ReloadYamlEdit, RestartShell, RetryConnection,
-    RetryPodStream, ReviewYamlEdit, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
-    SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollTabsLeft, ScrollTabsRight,
+    RetryPodStream, ReviewYamlEdit, RunShellCommand, SaveLines, SaveLogs, SaveMatchingLines,
+    SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollTabsLeft, ScrollTabsRight,
     ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst, SelectLast,
     SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow, SelectText,
     SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
@@ -101,6 +101,7 @@ use super::super::registry::{
 };
 use super::super::registry::{NextProblem, PreviousProblem, SelectProblem, ToggleProblemSwitcher};
 use super::super::resource_actions::{self, ResourceAction};
+use super::super::shell_dialog;
 use super::super::terminal_view::TerminalView;
 use super::super::ui_state;
 use super::forwards::{Confirmed, STOP_WATCHING_QUESTION, SWITCH_QUESTION};
@@ -383,6 +384,9 @@ impl Workspace {
         .bind::<MaximizeDock>(Self::toggle_dock_maximized)
         .bind::<SetPaneWidth>(Self::set_pane_width)
         .bind::<OpenSelectorLogs>(Self::open_selector_logs)
+        .bind::<OpenShellWithCommand>(|ws, action, window, cx| {
+            shell_dialog::open(ws, action, window, cx)
+        })
         .bind::<OpenPodLogs>(Self::open_pod_logs)
         .bind::<RetryPodStream>(Self::retry_pod_stream)
         .bind::<SetDockHeight>(|this, action, window, cx| match check_dock_height(action) {
@@ -668,6 +672,30 @@ impl Workspace {
                         d.shell_check::<OpenContainerShell>(Some(&a.container), a.pod.as_deref())
                     }
                     None => Err(ActionError::unavailable::<OpenContainerShell>()),
+                },
+            )
+            .add::<OpenShellWithCommand>(
+                |ws, cx| shell_opens::<OpenShellWithCommand>(ws, cx),
+                |ws, a, cx| match (&a.container, &a.pod) {
+                    // The dialog asks for the container, so the default one may be down.
+                    (None, None) => Ok(()),
+                    (container, pod) => shell_allowed::<OpenShellWithCommand>(
+                        ws,
+                        container.as_deref(),
+                        pod.as_deref(),
+                        cx,
+                    ),
+                },
+            )
+            .add::<RunShellCommand>(
+                |ws, cx| shell_opens::<RunShellCommand>(ws, cx),
+                |ws, a, cx| {
+                    shell_allowed::<RunShellCommand>(
+                        ws,
+                        a.container.as_deref(),
+                        a.pod.as_deref(),
+                        cx,
+                    )
                 },
             )
             .when::<ForwardPort>(|ws, cx| {
@@ -2522,6 +2550,26 @@ impl Workspace {
 /// The detail pane, if one is open.
 fn detail<'a>(ws: &Workspace, cx: &'a App) -> Option<&'a DetailView> {
     ws.detail.as_ref().map(|d| d.read(cx))
+}
+
+/// Whether a shell can open on the object shown, in some container, as for Open Container Shell.
+fn shell_opens<A: Action>(ws: &Workspace, cx: &App) -> bool {
+    ws.sessions_open_here(cx)
+        && detail(ws, cx)
+            .is_some_and(|d| d.shell_check::<A>(None, None).is_ok() || d.shell_picker().is_some())
+}
+
+/// Whether a shell can open in that container and pod, as for Open Container Shell.
+fn shell_allowed<A: Action>(
+    ws: &Workspace,
+    container: Option<&str>,
+    pod: Option<&str>,
+    cx: &App,
+) -> Result<(), ActionError> {
+    match detail(ws, cx) {
+        Some(d) => d.shell_check::<A>(container, pod),
+        None => Err(ActionError::unavailable::<A>()),
+    }
 }
 
 /// Whether the dock's shown tab can start its log (`logs`) or shell session again. Not while its

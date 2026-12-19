@@ -1801,6 +1801,56 @@ async fn a_protected_cluster_refuses_shells_until_unlocked_or_trusted() {
     assert_eq!(server.exec_requests().len(), 2);
 }
 
+// covers UP-41: a chosen command reaches the cluster as the arguments it has, one parameter each
+// and nothing added; one the container lacks fails, naming it, and no other command is tried; on
+// a protected cluster nothing is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chosen_command_is_sent_as_it_is_and_never_replaced() {
+    let server = FakeApiServer::start().await.unwrap();
+    let settings = Settings {
+        protect_local_clusters: true,
+        ..Settings::default()
+    };
+    let core = Core::start_with(&server, Some("demo"), settings).await;
+    let chosen = |args: &[&str]| {
+        ExecRequest::shell(CONTEXT, "demo", WEB)
+            .command(args.iter().map(|a| (*a).to_owned()).collect())
+    };
+    let script = [
+        "sh",
+        "-c",
+        "echo \"a  b\" & echo 100% +1",
+        "",
+        "--x=$HOME;é",
+    ];
+
+    let mut refused = core.handle.exec(chosen(&script));
+    let snap = until_exec(&mut refused, "the refusal", |s| s.state.is_finished()).await;
+    assert!(
+        matches!(&snap.state, ExecState::Failed(f) if f.kind == ExecFailureKind::Protected),
+        "{:?}",
+        snap.state
+    );
+    assert!(server.exec_requests().is_empty(), "nothing was sent");
+
+    core.handle.unlock(CONTEXT, &server.url());
+    let mut shell = core.handle.exec(chosen(&script));
+    until_exec(&mut shell, "the end", |s| s.state.is_finished()).await;
+    let mut missing = core.handle.exec(chosen(&["nu", "--login"]));
+    let snap = until_exec(&mut missing, "the failure", |s| s.state.is_finished()).await;
+    assert!(
+        matches!(&snap.state, ExecState::Failed(f) if f.contains("\"nu\"")),
+        "{:?}",
+        snap.state
+    );
+    let sent: Vec<Vec<String>> = server
+        .exec_requests()
+        .iter()
+        .map(|r| r.parsed_query().command)
+        .collect();
+    assert_eq!(sent, [script.to_vec(), vec!["nu", "--login"]]);
+}
+
 // covers UP-41
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shell_gets_a_bash_prompt_echoes_typing_and_resizes() {

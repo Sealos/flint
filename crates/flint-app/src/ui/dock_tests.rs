@@ -76,6 +76,7 @@ fn shell_request_on(context: &str, pod: &str) -> ShellRequest {
         namespace: "demo".into(),
         pod: pod.into(),
         container: Some("app".into()),
+        command: Default::default(),
     }
 }
 

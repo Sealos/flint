@@ -805,7 +805,8 @@ impl TerminalView {
                 },
             )),
             flint_core::ExecState::Failed(failure) => {
-                let (headline, detail) = terminal_model::failure_words(failure);
+                let (headline, detail) =
+                    terminal_model::failure_words(failure, &self.request.command);
                 let detail = self.show_error_details.then(|| {
                     error_detail(
                         "terminal-ended-detail",

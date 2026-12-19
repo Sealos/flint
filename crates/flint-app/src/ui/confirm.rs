@@ -222,6 +222,25 @@ pub(in crate::ui) fn open_pinned_watched(
     open_dialog(window, cx, dialog, pinned, None, None, guards, on_ok);
 }
 
+/// [`open_with`] for a question about one object on one connection: it can be answered only while
+/// `guard` holds, and it is closed, unanswered, once `object` says that object changed.
+pub(in crate::ui) fn open_watched(
+    window: &mut Window,
+    cx: &mut App,
+    dialog: DialogText,
+    content: Option<AnyView>,
+    guard: ConnectionGuard,
+    object: ObjectGuard,
+    on_ok: impl Fn(&mut Window, &mut App) -> bool + 'static,
+) {
+    let guards = Guards {
+        connection: Some(guard),
+        object: Some(object),
+        ..Guards::default()
+    };
+    open_dialog(window, cx, dialog, 0, content, None, guards, on_ok);
+}
+
 /// [`open`], with `content` (a view of its own, such as pickers) drawn under the text, and an
 /// `on_ok` that may keep the dialog open (`false`), when the content says why it cannot be
 /// confirmed yet.

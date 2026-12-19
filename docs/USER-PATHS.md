@@ -304,7 +304,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   workload (in its first ready pod; UP-47). When the pod has several containers, the button and the menu let me pick
   one, the default marked with Shift-Cmd-E beside it; a container that is not running is listed but disabled (and
   Shift-Cmd-E says so when it is the default), and a native sidecar is offered like any app container. Shift-Cmd-E
-  opens the default container at once.
+  opens the default container at once. Shell with Command… (beside Shell in the pane, after it in the menu, Open
+  Shell with Command… in the palette) asks first what to run: the default shell, `bash`, `sh` or a command I type,
+  and in which container when there are several.
 - **Then** a tab opens in the bottom dock with an interactive terminal that resizes with the dock and the window.
   Colors, bold, italic, underline, inverse and wide characters show as in other terminals, in both themes, and
   full-screen programs (`top`, `vi`, `less`) work. Tab, Esc, the arrows and Ctrl keys go to the shell; Cmd-C and
@@ -318,7 +320,12 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   list and the toolbar name the cluster and the namespace the shell runs in, and two clusters never read the same.
   Pasting anything with a line break (one line ending in Return too) into a shell that would run it as it arrives
   asks first, naming the pod, namespace and cluster and showing what runs; Enter cancels. A huge clipboard is
-  refused. If the context is re-pointed at another API server, the shell ends and says why.
+  refused. If the context is re-pointed at another API server, the shell ends and says why. A command I choose runs as
+  typed, with no shell around it: spaces separate its arguments, quotes keep words together, and `$`, `*`, `|` and the
+  like mean nothing. An empty command or an unclosed quote is refused in the dialog. The tab names the command, Restart
+  shell runs it again, and one that is not in the container fails naming it, with nothing else tried. The dialog
+  closes, opening nothing, if the pod is replaced or the connection changes. Flint does not save the command; the
+  cluster's audit log may.
 - Tests: unit (terminal model, session logic, key encoding, colors, grid size), cluster, ui.
 
 ### UP-42 Sessions outlive navigation

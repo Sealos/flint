@@ -21,9 +21,10 @@ use super::super::log_view::LogRequest;
 use super::super::registry::{
     ActionError, ApplyYamlEdit, BackToYamlEdit, Bind, CancelYamlEdit, Close, EditYaml, OnView,
     OpenContainerLogs, OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, Refresh,
-    ReloadYamlEdit, ReviewYamlEdit, ShowOverview, ShowYaml, ToggleAnnotations, ToggleLabels,
-    ToggleManagedFields, ToggleSecretValue,
+    ReloadYamlEdit, ReviewYamlEdit, RunShellCommand, ShowOverview, ShowYaml, ToggleAnnotations,
+    ToggleLabels, ToggleManagedFields, ToggleSecretValue,
 };
+use super::super::shell_command::ShellCommand;
 use super::super::terminal_model::ShellRequest;
 use super::access::Gated;
 use super::{
@@ -211,6 +212,7 @@ impl DetailView {
                     Pending::Shell {
                         container: None,
                         pod: None,
+                        command: ShellCommand::default(),
                     },
                     window,
                     cx,
@@ -219,7 +221,21 @@ impl DetailView {
             .bind::<OpenContainerShell>(|view, action, window, cx| {
                 let container = Some(action.container.clone());
                 let pod = action.pod.clone();
-                view.request(Pending::Shell { container, pod }, window, cx)
+                let command = ShellCommand::default();
+                let shell = Pending::Shell {
+                    container,
+                    pod,
+                    command,
+                };
+                view.request(shell, window, cx)
+            })
+            .bind::<RunShellCommand>(|view, action, window, cx| {
+                let shell = Pending::Shell {
+                    container: action.container.clone(),
+                    pod: action.pod.clone(),
+                    command: action.command.clone(),
+                };
+                view.request(shell, window, cx)
             })
     }
 
@@ -365,12 +381,17 @@ impl DetailView {
             Pending::Shell {
                 container: None,
                 pod: None,
+                command,
             } => self
                 .shell_plan::<OpenShell>(None, None, listed)?
-                .map(Opened::Shell),
-            Pending::Shell { container, pod } => self
+                .map(|request| Opened::Shell(request.running(command.clone()))),
+            Pending::Shell {
+                container,
+                pod,
+                command,
+            } => self
                 .shell_plan::<OpenContainerShell>(container.as_deref(), pod.as_deref(), listed)?
-                .map(Opened::Shell),
+                .map(|request| Opened::Shell(request.running(command.clone()))),
         })
     }
 
@@ -709,6 +730,7 @@ impl DetailView {
             namespace: self.object.namespace.clone().unwrap_or_default(),
             pod: target.pod,
             container: Some(container),
+            command: ShellCommand::default(),
         }))
     }
 

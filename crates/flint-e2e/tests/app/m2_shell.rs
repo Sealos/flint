@@ -708,6 +708,73 @@ fn up_41_sh_fallback_container_picker_and_paste() -> Result<()> {
     Ok(())
 }
 
+/// Opens the Open Shell with Command dialog, types `command` and presses Return.
+fn open_with_command(app: &App, before: &[u64], command: &str) -> Result<(u64, usize)> {
+    new_tab(app, before, || {
+        app.dispatch("workspace::OpenShellWithCommand", Value::Null)?;
+        app.wait_for(
+            "/dialog/title",
+            Equals("Open a shell with a command".into()),
+        )?;
+        app.type_text(command)?;
+        app.press_key("enter")?;
+        app.wait_for("/dialog", Equals(Value::Null))?;
+        Ok(())
+    })
+}
+
+// covers UP-41, UP-47: a command typed in the dialog reaches the pod as its arguments; its tab
+// names it, and Restart shell runs it again; one the container lacks fails, naming it, with
+// nothing else tried.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_41_a_shell_runs_the_command_i_choose() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    connect(&app, &cluster.context)?;
+    open_live(&app, "pods", 17)?;
+    app.select_row(Some("demo"), WEB)?;
+    app.wait_for("/detail/fetch", Equals("loaded".into()))?;
+
+    // What cannot be split keeps the dialog open; Escape opens nothing.
+    app.dispatch("workspace::OpenShellWithCommand", Value::Null)?;
+    app.wait_for(
+        "/dialog/title",
+        Equals("Open a shell with a command".into()),
+    )?;
+    app.screenshot_themes("up41-shell-command-dialog")?;
+    app.type_text("sh 'x")?;
+    app.press_key("enter")?;
+    assert_ne!(app.state()?["dialog"], Value::Null, "it stays open");
+    dismiss(&app, "escape")?;
+    assert_eq!(exec_commands(fake), Vec::<Vec<String>>::new());
+
+    let (first, i) = open_with_command(&app, &[], "sh -c 'echo \"a  b\"' '' $HOME")?;
+    let argv = ["sh", "-c", "echo \"a  b\"", "", "$HOME"];
+    let state = app.wait_for(&at(i, "status/state"), Equals("exited".into()))?;
+    let title = tab_at(&state, i)["title"].as_str().unwrap_or_default();
+    assert!(title.contains("· sh -c"), "{title}");
+    assert_eq!(exec_commands(fake), [argv]);
+
+    let (again, j) = new_tab(&app, &[first], || {
+        app.dispatch("dock::RestartShell", Value::Null)?;
+        Ok(())
+    })?;
+    app.wait_for(&at(j, "status/state"), Equals("exited".into()))?;
+    assert_eq!(exec_commands(fake), [argv, argv], "the same command");
+
+    let (_, k) = open_with_command(&app, &[first, again], "nu --login")?;
+    let state = app.wait_for(&at(k, "status/state"), Equals("failed".into()))?;
+    assert_eq!(
+        tab_at(&state, k)["status"]["reason"],
+        "nu is not in this container."
+    );
+    app.screenshot_themes("up41-shell-command-missing")?;
+    assert_eq!(exec_commands(fake).len(), 3, "nothing else was tried");
+    Ok(())
+}
+
 /// Opens a shell on [`WEB`] (selected) and waits until it runs: its tab id and index.
 fn open_web_shell(app: &App) -> Result<(u64, usize)> {
     let before = tab_ids(&app.state()?);

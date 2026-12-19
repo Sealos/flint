@@ -80,8 +80,9 @@ const STATUS_WAIT: Duration = Duration::from_secs(2);
 /// loop then returns without ending the stream, which would otherwise never reach its end.
 const DRAIN_WAIT: Duration = Duration::from_millis(250);
 
-/// What to run, and where. Its `Debug` shows the server through [`crate::redact::server_url`]: a
-/// kubeconfig URL can carry credentials.
+/// What to run, and where. Its `Debug` shows the server through [`crate::redact::server_url`], as a
+/// kubeconfig URL can carry credentials, and only how many arguments the command has, as a
+/// command typed by hand can too.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExecRequest {
     pub cluster: ClusterId,
@@ -90,6 +91,8 @@ pub struct ExecRequest {
     /// `None` lets the API server pick, which works when the pod has one container.
     pub container: Option<String>,
     /// `None` runs a shell: [`DEFAULT_SHELLS`] in order.
+    /// Otherwise this one command and no other, each element sent as an argument of its own:
+    /// Flint never joins them or hands them to a shell.
     pub command: Option<Vec<String>>,
     /// The terminal's size at the start; later changes go through [`ExecSession::resize`].
     pub size: TerminalSize,
@@ -110,7 +113,7 @@ impl std::fmt::Debug for ExecRequest {
             .field("namespace", &self.namespace)
             .field("pod", &self.pod)
             .field("container", &self.container)
-            .field("command", &self.command)
+            .field("command_args", &self.command.as_ref().map(Vec::len))
             .field("size", &self.size)
             .field("server", &server)
             .finish()
@@ -158,6 +161,16 @@ impl ExecRequest {
     pub fn size(mut self, size: TerminalSize) -> Self {
         self.size = size;
         self
+    }
+
+    /// Refuses a command that names no program, which nothing could run.
+    fn check_command(&self) -> Result<(), String> {
+        match &self.command {
+            Some(command) if command.first().is_none_or(String::is_empty) => {
+                Err("the command names no program to run".to_owned())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The commands to try, in order.
@@ -824,11 +837,12 @@ pub(crate) async fn start(
 ) {
     match client {
         Ok((client, watch)) => {
-            if let Err(error) =
+            let names =
                 crate::api_path::validate_names(Some(&request.namespace), Some(&request.pod))
-            {
+                    .map_err(|error| error.to_string());
+            if let Err(error) = names.and_then(|()| request.check_command()) {
                 let mut session = Session::new(channels);
-                let failure = ExecFailure::new(ExecFailureKind::Other, error.to_string());
+                let failure = ExecFailure::new(ExecFailureKind::Other, error);
                 session.set_state(ExecState::Failed(failure));
                 session.linger().await;
                 return;
@@ -2307,6 +2321,30 @@ mod tests {
             |s| matches!(&s.state, ExecState::Running { command } if command == &["/bin/sh"]),
         )
         .await;
+    }
+
+    // covers UP-41: a command can hold a secret, so a request's debug output only counts it.
+    #[test]
+    fn a_requests_debug_output_hides_its_command() {
+        let request = request().command(vec!["sh".into(), "-c".into(), "hunter2".into()]);
+        let text = format!("{request:?}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(text.contains("command_args: Some(3)"), "{text}");
+    }
+
+    // covers UP-41: a command that names no program is refused, with nothing launched and no
+    // default shell in its place.
+    #[tokio::test]
+    async fn a_command_without_a_program_is_refused() {
+        for command in [vec![], vec![String::new(), "-i".to_owned()]] {
+            let launcher = FakeLauncher::default();
+            assert!(request().command(command.clone()).check_command().is_err());
+            let mut session = open(&launcher, request().command(command));
+            let snap = wait_for(&mut session, "failure", |s| s.state.is_finished()).await;
+            assert!(matches!(snap.state, ExecState::Failed(_)));
+            assert_eq!(launcher.launched(), Vec::<Vec<String>>::new());
+        }
+        assert!(request().check_command().is_ok());
     }
 
     // covers UP-41

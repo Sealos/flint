@@ -334,6 +334,7 @@ pub fn open_fake_shell_in(
         namespace: "demo".into(),
         pod: pod.into(),
         container: Some("app".into()),
+        command: Default::default(),
     };
     let (session, mut fake) = flint_core::exec::fake::FakeExec::open(
         request.exec_request(flint_core::TerminalSize::default()),
