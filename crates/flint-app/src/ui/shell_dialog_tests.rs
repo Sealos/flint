@@ -16,13 +16,38 @@ use super::row_actions_tests::{
     open_list, right_click, select_row, show_loading, submenu, workload_pod,
 };
 use crate::ui::registry::{self, ActionError};
+use crate::ui::shell_command::ShellCommand;
 use crate::ui::support_tests::{
     TestWorkspace, WAIT, alpha_and_beta, open_workspace, open_workspace_with,
 };
-use crate::ui::terminal_model::ShellRequest;
+use crate::ui::terminal_model::{BoundPod, ShellRequest};
 use crate::ui::view_state::Focus;
 
 const DIALOG: &str = "workspace::OpenShellWithCommand";
+const RUN: &str = "detail::RunShellCommand";
+
+/// What the dialog's Open performs for `sh` in pod `web` with `uid`.
+fn run_in(uid: &str) -> registry::RunShellCommand {
+    registry::RunShellCommand {
+        container: Some("app".into()),
+        pod: BoundPod::new("web", Some(uid)),
+        command: ShellCommand::program("sh"),
+    }
+}
+
+fn perform(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    action: &dyn gpui_kit::Action,
+) -> Result<(), ActionError> {
+    let done = cx
+        .update_window(t.window, |_, window, cx| {
+            registry::perform(action, window, cx)
+        })
+        .unwrap();
+    draw(cx, t);
+    done
+}
 
 fn draw(cx: &mut TestAppContext, t: &TestWorkspace) {
     cx.run_until_parked();
@@ -169,6 +194,32 @@ async fn a_typed_command_runs_as_separate_arguments(cx: &mut TestAppContext) {
     assert_eq!(focus, Focus::Shell);
 }
 
+// covers UP-41: the same command in a pod that took the name since opens its own tab, and never
+// shows the live one of the pod that is gone.
+#[gpui_kit::test]
+async fn a_replacement_pod_gets_its_own_tab(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t, &[("app", true)]).await;
+    let run = |cx: &mut TestAppContext| {
+        t.click(cx, "shell-command-sh");
+        draw(cx, &t);
+        t.click(cx, "ok");
+    };
+    for tabs in [1, 1] {
+        open_dialog(cx, &t).await;
+        run(cx);
+        wait_for_no_dialog(cx, &t).await;
+        assert_eq!(commands(cx, &t).len(), tabs, "the same pod's tab is shown");
+    }
+    show(cx, &t, pod("uid-other", &[("app", true)]));
+    open_dialog(cx, &t).await;
+    run(cx);
+    wait_for_no_dialog(cx, &t).await;
+    let sh = || ("app".to_owned(), words(&["sh"]));
+    assert_eq!(commands(cx, &t), [sh(), sh()]);
+}
+
 // covers UP-41: bash and sh run alone, with no other shell behind them.
 #[gpui_kit::test]
 async fn bash_and_sh_are_picked_without_typing(cx: &mut TestAppContext) {
@@ -265,12 +316,15 @@ async fn a_protected_cluster_opens_no_chosen_command(cx: &mut TestAppContext) {
     .unwrap();
     let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
     show_web(cx, &t, &[("app", true)]).await;
-    for action in [DIALOG, "detail::RunShellCommand"] {
-        assert_eq!(
-            t.dispatch(cx, action, json!({})),
-            Err(ActionError::NotAvailable(action.into()))
-        );
-    }
+    assert_eq!(
+        t.dispatch(cx, DIALOG, json!({})),
+        Err(ActionError::NotAvailable(DIALOG.into()))
+    );
+    // With its pod, so that only the protection is left to refuse it.
+    assert_eq!(
+        perform(cx, &t, &run_in("uid-web")),
+        Err(ActionError::NotAvailable(RUN.into()))
+    );
     assert!(t.find(cx, "detail-shell-command").is_none());
 
     t.dispatch(
@@ -356,11 +410,20 @@ async fn only_the_dialog_gives_a_command(cx: &mut TestAppContext) {
     t.wait_for_element(cx, "shell-command-input").await;
     t.press(cx, "escape");
     wait_for_no_dialog(cx, &t).await;
-    assert!(
-        t.dispatch(cx, "detail::RunShellCommand", json!({"command": ["sh"]}))
-            .is_err()
+    match t.dispatch(cx, RUN, json!({"command": ["sh"]})) {
+        Err(ActionError::InvalidArgs { message, .. }) => {
+            assert!(message.contains("unknown field `command`"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // Nor can one come without the pod the dialog named, though nothing else is in the way.
+    assert_eq!(
+        t.dispatch(cx, RUN, json!({})),
+        Err(ActionError::NotAvailable(RUN.into()))
     );
     assert_eq!(commands(cx, &t), []);
+    assert_eq!(perform(cx, &t, &run_in("uid-web")), Ok(()));
+    assert_eq!(commands(cx, &t), [("app".to_owned(), words(&["sh"]))]);
     assert!(registry::find(DIALOG).is_some());
 }
 
@@ -536,14 +599,22 @@ async fn a_picked_pods_dialog_closes_when_it_is_replaced(cx: &mut TestAppContext
         pod: Some("web-1".into()),
         uid: Some("uid-web-1".into()),
     };
-    cx.update_window(t.window, |_, window, cx| {
-        registry::perform(&picked, window, cx)
-    })
-    .unwrap()
-    .unwrap();
-    draw(cx, &t);
+    perform(cx, &t, &picked).unwrap();
     assert!(!t.has_dialog(cx));
     assert_eq!(notice(cx, &t), Some(replaced));
+
+    // A menu that listed the pod without a uid can't tell it from a replacement, though the uid
+    // is known now.
+    let unknown = registry::OpenShellWithCommand {
+        uid: None,
+        ..picked
+    };
+    perform(cx, &t, &unknown).unwrap();
+    assert!(!t.has_dialog(cx));
+    assert_eq!(
+        notice(cx, &t).as_deref(),
+        Some("Can't open a shell: pod web-1 has no uid to tell it from a replacement.")
+    );
     assert_eq!(commands(cx, &t), []);
 }
 

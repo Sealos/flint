@@ -88,6 +88,8 @@ pub struct ExecRequest {
     pub cluster: ClusterId,
     pub namespace: String,
     pub pod: String,
+    /// The uid the pod must have.
+    pub uid: Option<String>,
     /// `None` lets the API server pick, which works when the pod has one container.
     pub container: Option<String>,
     /// `None` runs a shell: [`DEFAULT_SHELLS`] in order.
@@ -112,6 +114,7 @@ impl std::fmt::Debug for ExecRequest {
             .field("cluster", &self.cluster)
             .field("namespace", &self.namespace)
             .field("pod", &self.pod)
+            .field("uid", &self.uid)
             .field("container", &self.container)
             .field("command_args", &self.command.as_ref().map(Vec::len))
             .field("size", &self.size)
@@ -131,6 +134,7 @@ impl ExecRequest {
             cluster: cluster.into(),
             namespace: namespace.into(),
             pod: pod.into(),
+            uid: None,
             container: None,
             command: None,
             size: TerminalSize::default(),
@@ -142,6 +146,13 @@ impl ExecRequest {
     #[must_use]
     pub fn at(mut self, server: Option<String>) -> Self {
         self.server = Some(server);
+        self
+    }
+
+    /// Only for the pod with this uid, never for another that has its name since.
+    #[must_use]
+    pub fn in_pod(mut self, uid: impl Into<String>) -> Self {
+        self.uid = Some(uid.into());
         self
     }
 
@@ -244,6 +255,12 @@ pub enum ExecFailureKind {
     NotStartedRemoved,
     /// Refused before the shell started: its pin is out of date, on the same server. Nothing ran.
     NotStartedStale,
+    /// Refused before the shell started: the pod it was for ([`ExecRequest::in_pod`]) was replaced
+    /// or is gone. Nothing ran.
+    NotStartedReplaced,
+    /// Refused before the shell started: Flint could not tell whether the pod is still the one it
+    /// was for. Nothing ran.
+    NotStartedUnconfirmed,
     /// Refused with its connection already open: its pin is out of date, on the same server.
     EndedStale,
     /// Anything else: no cause Flint can name (the full text says what happened).

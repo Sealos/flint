@@ -526,6 +526,13 @@ fn kind_words(kind: ExecFailureKind) -> &'static str {
         ExecFailureKind::NotStartedStale => {
             "The shell did not start: its context changed since this tab was opened."
         }
+        ExecFailureKind::NotStartedReplaced => {
+            "The shell did not start: the pod it was opened for was replaced or is gone. Open it \
+             again from the new pod."
+        }
+        ExecFailureKind::NotStartedUnconfirmed => {
+            "The shell did not start: Flint couldn't check that this is still the same pod."
+        }
         ExecFailureKind::EndedStale => {
             "The shell ended: its context changed since this tab was opened."
         }

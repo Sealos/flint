@@ -1801,6 +1801,124 @@ async fn a_protected_cluster_refuses_shells_until_unlocked_or_trusted() {
     assert_eq!(server.exec_requests().len(), 2);
 }
 
+/// The uid [`WEB`] has now.
+fn web_uid(server: &FakeApiServer) -> String {
+    let pod = server.object(&Gvr::core("pods"), Some("demo"), WEB);
+    let pod = pod.expect("the web pod");
+    pod["metadata"]["uid"].as_str().expect("a uid").to_owned()
+}
+
+/// [`WEB`] deleted and created again under its name, with another uid.
+fn replace_web(server: &FakeApiServer) {
+    let before = web_uid(server);
+    let again = server.pod("demo", WEB).unwrap().sibling(WEB);
+    server.replace_pod("demo", WEB, again);
+    assert_ne!(web_uid(server), before);
+}
+
+/// How many times [`WEB`] itself was read.
+fn web_reads(server: &FakeApiServer) -> usize {
+    let path = format!("/api/v1/namespaces/demo/pods/{WEB}");
+    let requests = server.requests();
+    requests.iter().filter(|r| r.path == path).count()
+}
+
+/// `env`, for [`WEB`] as it is now.
+fn env_in_web(server: &FakeApiServer) -> ExecRequest {
+    ExecRequest::shell(CONTEXT, "demo", WEB)
+        .in_pod(web_uid(server))
+        .command(vec!["env".into()])
+}
+
+/// Runs `request` until it ends, and returns its failure's kind, if it failed.
+async fn exec_ends(core: &Core, request: ExecRequest) -> Option<ExecFailureKind> {
+    let mut shell = core.handle.exec(request);
+    let snap = until_exec(&mut shell, "the end", |s| s.state.is_finished()).await;
+    match &snap.state {
+        ExecState::Failed(failure) => Some(failure.kind),
+        _ => None,
+    }
+}
+
+// covers UP-41: a command is for the pod with the uid it was chosen for. Once another has its name,
+// no exec is sent: not the first time, not when the tab's shell is restarted, which sends the same
+// request, and not when the pod is replaced while the client's first request waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_pod_gets_no_chosen_command() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start(&server, Some("demo")).await;
+    let first = env_in_web(&server);
+    let kind = exec_ends(&core, first.clone()).await;
+    assert_ne!(kind, Some(ExecFailureKind::NotStartedReplaced));
+    assert_eq!(server.exec_requests().len(), 1, "the same pod");
+    assert_eq!(web_reads(&server), 1);
+
+    replace_web(&server);
+    let replaced = Some(ExecFailureKind::NotStartedReplaced);
+    assert_eq!(exec_ends(&core, first).await, replaced);
+    assert_eq!(server.exec_requests().len(), 1, "no exec in the new pod");
+
+    // Replaced while the read, the client's first request, is held.
+    let pods = Gvr::core("pods");
+    let (fault, hold) = Fault::hold();
+    server.inject(fault.on(&pods).verb(Verb::Get).named(WEB).times(1));
+    let request = env_in_web(&server);
+    let (kind, ()) = tokio::join!(exec_ends(&core, request), async {
+        tokio::time::timeout(WAIT, hold.reached())
+            .await
+            .expect("the pod is read first");
+        replace_web(&server);
+        hold.release();
+    });
+    assert_eq!(kind, replaced);
+
+    let gone = env_in_web(&server);
+    assert!(server.remove_object(&pods, Some("demo"), WEB));
+    assert_eq!(exec_ends(&core, gone).await, replaced);
+    assert_eq!(server.exec_requests().len(), 1);
+}
+
+// covers UP-41: a pod that cannot be read cannot be told from a replacement, so nothing is sent;
+// nor is a command that names no exact pod, whatever the front end asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unconfirmed_pod_gets_no_chosen_command() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start(&server, Some("demo")).await;
+    for fault in [Fault::forbidden(), Fault::status(500)] {
+        let fault = fault.on(&Gvr::core("pods")).verb(Verb::Get).named(WEB);
+        server.inject(fault);
+        let mut shell = core.handle.exec(env_in_web(&server));
+        let snap = until_exec(&mut shell, "the refusal", |s| s.state.is_finished()).await;
+        assert!(
+            matches!(&snap.state, ExecState::Failed(f)
+                if f.kind == ExecFailureKind::NotStartedUnconfirmed && f.contains(WEB)),
+            "{:?}",
+            snap.state
+        );
+        server.clear_faults();
+    }
+    let reads = web_reads(&server);
+    let unbound = ExecRequest::shell(CONTEXT, "demo", WEB).command(vec!["env".into()]);
+    let empty = unbound.clone().in_pod("");
+    for request in [unbound, empty] {
+        assert!(exec_ends(&core, request).await.is_some());
+    }
+    assert_eq!(web_reads(&server), reads, "refused before any request");
+    assert!(server.exec_requests().is_empty());
+}
+
+// covers UP-41: a plain Shell goes by the pod's name, with no read of the pod before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_shell_reads_no_pod() {
+    let server = FakeApiServer::start().await.unwrap();
+    let core = Core::start(&server, Some("demo")).await;
+    shell_runs(&core).await;
+    replace_web(&server);
+    shell_runs(&core).await;
+    assert_eq!(web_reads(&server), 0);
+    assert_eq!(server.exec_requests().len(), 2);
+}
+
 // covers UP-41: a chosen command reaches the cluster as the arguments it has, one parameter each
 // and nothing added; one the container lacks fails, naming it, and no other command is tried; on
 // a protected cluster nothing is sent.
@@ -1814,6 +1932,7 @@ async fn a_chosen_command_is_sent_as_it_is_and_never_replaced() {
     let core = Core::start_with(&server, Some("demo"), settings).await;
     let chosen = |args: &[&str]| {
         ExecRequest::shell(CONTEXT, "demo", WEB)
+            .in_pod(web_uid(&server))
             .command(args.iter().map(|a| (*a).to_owned()).collect())
     };
     let script = [
