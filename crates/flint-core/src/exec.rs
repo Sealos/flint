@@ -1970,6 +1970,7 @@ mod tests {
                 paths: vec![file],
                 errors: Vec::new(),
                 defines: Vec::new(),
+                shadowed: Vec::new(),
                 cluster_sources: Default::default(),
                 user_sources: Default::default(),
                 blank: Vec::new(),

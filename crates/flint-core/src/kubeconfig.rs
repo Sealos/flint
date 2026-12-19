@@ -59,11 +59,23 @@ impl ContextInfo {
     }
 }
 
+/// A name defined by two kubeconfig files. Only the first definition is effective.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowedEntry {
+    pub kind: &'static str,
+    pub name: String,
+    pub winner: PathBuf,
+    pub ignored: PathBuf,
+    /// Sanitized origin when the winning entry resolves to an API server.
+    pub origin: Option<String>,
+}
+
 /// The result of loading every kubeconfig source.
 #[derive(Debug, Clone, Default)]
 pub struct LoadedKubeconfig {
     /// The merged config used to build clients.
     pub merged: Kubeconfig,
+    pub shadowed: Vec<ShadowedEntry>,
     /// Contexts in merge order.
     pub contexts: Vec<ContextInfo>,
     /// Every path Flint looked at, existing or not. These are the files to watch, and the list
@@ -237,6 +249,8 @@ pub fn load(paths: &[PathBuf]) -> LoadedKubeconfig {
     let mut contexts = Vec::new();
     let mut errors = Vec::new();
     let mut defines = Vec::new();
+    let mut shadowed = Vec::new();
+    let mut context_sources = HashMap::new();
     let mut cluster_sources = HashMap::new();
     let mut user_sources = HashMap::new();
     let mut blank = Vec::new();
@@ -271,21 +285,31 @@ pub fn load(paths: &[PathBuf]) -> LoadedKubeconfig {
             path.clone(),
             config.contexts.iter().map(|c| c.name.clone()).collect(),
         ));
+        let mut record = |kind, name: &str, sources: &mut HashMap<String, PathBuf>| {
+            if let Some(winner) = sources.get(name) {
+                shadowed.push(ShadowedEntry {
+                    kind,
+                    name: name.to_owned(),
+                    winner: winner.clone(),
+                    ignored: path.clone(),
+                    origin: None,
+                });
+                false
+            } else {
+                sources.insert(name.to_owned(), path.clone());
+                true
+            }
+        };
         for cluster in &config.clusters {
-            cluster_sources
-                .entry(cluster.name.clone())
-                .or_insert_with(|| path.clone());
+            record("cluster", &cluster.name, &mut cluster_sources);
         }
         for user in &config.auth_infos {
-            user_sources
-                .entry(user.name.clone())
-                .or_insert_with(|| path.clone());
+            record("user", &user.name, &mut user_sources);
         }
-        let known: HashSet<String> = merged.contexts.iter().map(|c| c.name.clone()).collect();
         let new_contexts: Vec<NamedContext> = config
             .contexts
             .iter()
-            .filter(|c| !known.contains(&c.name))
+            .filter(|c| record("context", &c.name, &mut context_sources))
             .cloned()
             .collect();
         merged = match merged.merge(config) {
@@ -335,7 +359,23 @@ pub fn load(paths: &[PathBuf]) -> LoadedKubeconfig {
                 .clone()
         });
     }
+    for entry in &mut shadowed {
+        let server = match entry.kind {
+            "cluster" => merged
+                .clusters
+                .iter()
+                .find(|c| c.name == entry.name)
+                .and_then(|c| c.cluster.as_ref()?.server.as_deref()),
+            "context" => contexts
+                .iter()
+                .find(|c| c.name == entry.name)
+                .and_then(|c| c.server.as_deref()),
+            _ => None,
+        };
+        entry.origin = server.map(crate::redact::server_origin);
+    }
     LoadedKubeconfig {
+        shadowed,
         merged,
         contexts,
         paths: paths.to_vec(),
@@ -1559,6 +1599,16 @@ mod tests {
         assert_eq!(prod.user.as_deref(), Some("u2"));
         assert_eq!(prod.server.as_deref(), Some("https://first.example"));
         assert_eq!(loaded.cluster_sources["c1"], first, "the entry that won");
+        for (kind, name) in [("cluster", "c1"), ("context", "shared")] {
+            let item = loaded
+                .shadowed
+                .iter()
+                .find(|e| e.kind == kind && e.name == name)
+                .unwrap();
+            assert_eq!(item.winner, first);
+            assert_eq!(item.ignored, second);
+            assert_eq!(item.origin.as_deref(), Some("https://first.example"));
+        }
 
         let dev = loaded.context("dev").unwrap();
         assert_eq!(dev.server_host(), Some("dev.example:6443"));

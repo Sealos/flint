@@ -437,7 +437,7 @@ fn a_resolved_problem_can_raise_a_fresh_unacknowledged_alert() {
     ));
     assert_eq!(tracker.unacknowledged_count(), 0);
 
-    tracker.acknowledge_all();
+    tracker.acknowledge_all(&tracker.bulk_action());
     assert!(tracker.recent().all(|r| r.acknowledged));
     let sent = feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(1225));
     assert_eq!(sent.len(), 1);
@@ -2897,7 +2897,7 @@ fn a_restored_alert_whose_context_loses_its_server_leaves_the_inbox_untouched() 
     tracker.observe(&[input(&serverless, Reading::NotWatched)], at(800));
     assert_eq!(tracker.recent().count(), 0);
     assert_eq!(tracker.unacknowledged_count(), 0, "not on the badge");
-    tracker.acknowledge_all();
+    tracker.acknowledge_all(&tracker.bulk_action());
     assert_eq!(tracker.incidents(), before.incidents(), "kept as it was");
 
     // The context then goes: what went was not its definition, so it stays on disk.
@@ -3168,4 +3168,36 @@ async fn a_recovery_links_to_its_clusters_incident_history(cx: &mut TestAppConte
     assert!(!copied.contains("kind-beta"));
     t.click(cx, "alerts-back");
     assert!(t.find(cx, format!("alert-actions-{beta}")).is_some());
+}
+
+#[test]
+fn bulk_acknowledgement_skips_new_and_changed_alerts() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let first = raised(&mut tracker, &prod, "n1");
+    let action = tracker.bulk_action();
+    tracker.snooze(&first.tag, at(601), 1);
+    let sent = feed(
+        &mut tracker,
+        &prod,
+        vec![bad_node(PROD, "n1"), bad_node(PROD, "n2")],
+        at(615),
+    );
+    assert_eq!(sent.len(), 1);
+    tracker.acknowledge_all(&action);
+    assert!(tracker.find(&first.tag).unwrap().snoozed_until.is_some());
+    assert!(!tracker.find(&sent[0].tag).unwrap().acknowledged);
+    tracker.acknowledge_all(&tracker.bulk_action());
+    assert!(
+        tracker
+            .recent()
+            .all(|r| r.acknowledged && r.snoozed_until.is_none())
+    );
+}
+
+#[test]
+fn header_distinguishes_overrides_from_global_default() {
+    assert_eq!(super::alerts_label(false, 1), "Alerts: default off · 1 on");
+    assert_eq!(super::alerts_label(true, 2), "Alerts: default on · 2 off");
+    assert_eq!(super::alerts_label(true, 0), "Alerts: on");
 }

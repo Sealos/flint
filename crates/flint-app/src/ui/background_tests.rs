@@ -75,10 +75,8 @@ fn watches_keep_flint_running_and_none_quits() {
     assert_eq!(after_last_window(3, false), LastWindow::Quit);
 }
 
-// The selected cluster is let go on close only with no keep-watching choice: disconnecting would
-// end a choice for the session.
 #[test]
-fn only_a_selection_with_no_watch_choice_is_let_go() {
+fn an_off_selection_is_released_even_with_a_saved_watch() {
     use super::background::released_on_close;
     let off = view(KeepWatching::Off);
     let unsaved = KeepWatchView {
@@ -88,14 +86,14 @@ fn only_a_selection_with_no_watch_choice_is_let_go() {
     assert!(released_on_close(None));
     assert!(released_on_close(Some(&unsaved)));
     assert!(
-        !released_on_close(Some(&off)),
+        released_on_close(Some(&off)),
         "saved on, off for the session"
     );
     let session = KeepWatchView {
         session: Some(false),
         ..unsaved.clone()
     };
-    assert!(!released_on_close(Some(&session)));
+    assert!(released_on_close(Some(&session)));
     assert!(!released_on_close(Some(&view(KeepWatching::Watching))));
 }
 

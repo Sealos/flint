@@ -2481,6 +2481,37 @@ impl Workspace {
                 );
             }
         }
+        for (i, entry) in model.shadowed.iter().enumerate() {
+            let server = entry
+                .origin
+                .as_ref()
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            let text = display::single_line(&format!(
+                "Duplicate {} “{}” — using {}{server}",
+                entry.kind,
+                entry.name,
+                display::file_name(&entry.winner)
+            ));
+            let detail = format!(
+                "{text}\nUsing {}\nIgnoring {}\nRename the duplicate to use both definitions.",
+                display::single_line(&entry.winner.display().to_string()),
+                display::single_line(&entry.ignored.display().to_string())
+            );
+            list = list.child(
+                div()
+                    .id(("kubeconfig-duplicate", i))
+                    .aria_label(text.clone())
+                    .aria_description(detail.clone())
+                    .px_2()
+                    .pt_2()
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child(text)
+                    .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+                    .test_support(),
+            );
+        }
         for (i, (path, error)) in model.kubeconfig_errors.iter().enumerate() {
             // Only a sanitized summary, here and in the tooltip: the full parse error can quote
             // lines of the file, credentials included.
@@ -3884,6 +3915,13 @@ impl Workspace {
                             .text_color(theme.muted_foreground)
                             .child(line)
                     }))
+                    .child(
+                        Button::new("main-kubeconfig-paths")
+                            .label("Add kubeconfig in Settings…")
+                            .on_click(registry::on_click(ShowSettingsSection {
+                                section: super::settings_view::Section::Paths,
+                            })),
+                    )
                     .test_support(),
             );
         }
@@ -4766,11 +4804,10 @@ fn no_contexts_text(kubeconfig_env: Option<&std::ffi::OsStr>, unreadable: bool) 
     }
     lines.extend([
         format!(
-            "Flint looked in {searched}, and in any kubeconfig_paths in settings.toml. None \
-                 of them has a context."
+            "Flint looked in {searched}, and in any kubeconfig_paths in settings.toml. No contexts could be loaded."
         ),
         "Create a context (for example with kind create cluster or aws eks \
-             update-kubeconfig), or add your kubeconfig files to kubeconfig_paths. Flint reloads \
+             update-kubeconfig), or add files in Settings → Paths and click Save. Flint reloads \
              these files when they change; a new KUBECONFIG value takes effect when Flint \
              restarts."
             .to_owned(),
@@ -5907,6 +5944,7 @@ mod tests {
             broken.lines
         );
         assert_eq!(broken.lines[1..], unset.lines[..]);
+        assert!(broken.lines[1].contains("No contexts could be loaded"));
     }
 
     #[test]
