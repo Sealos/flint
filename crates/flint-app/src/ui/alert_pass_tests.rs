@@ -548,7 +548,7 @@ async fn quit_with_a_pass_under_way(cx: &mut TestAppContext, alerts: bool) -> In
         // A connection on its way counts as followed, and needs no server to answer.
         center.model.update(cx, |model, _| {
             model.clusters[0].state = ConnectionState::Connecting;
-            model.settings.desktop_notifications = Some(alerts);
+            Arc::make_mut(&mut model.settings).desktop_notifications = Some(alerts);
         });
         center.enabled = alerts;
         let answer = under_way(center, cx);
