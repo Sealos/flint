@@ -691,9 +691,8 @@ impl Workspace {
                     None => Err(ActionError::unavailable::<OpenContainerShell>()),
                 },
             )
-            .add::<OpenShellWithCommand>(
-                |ws, cx| shell_opens::<OpenShellWithCommand>(ws, cx),
-                |ws, a, cx| match (&a.container, &a.pod) {
+            .add::<OpenShellWithCommand>(shell_opens::<OpenShellWithCommand>, |ws, a, cx| {
+                match (&a.container, &a.pod) {
                     // The dialog asks for the container, so the default one may be down.
                     (None, None) => Ok(()),
                     (container, pod) => shell_allowed::<OpenShellWithCommand>(
@@ -702,19 +701,11 @@ impl Workspace {
                         pod.as_deref(),
                         cx,
                     ),
-                },
-            )
-            .add::<RunShellCommand>(
-                |ws, cx| shell_opens::<RunShellCommand>(ws, cx),
-                |ws, a, cx| {
-                    shell_allowed::<RunShellCommand>(
-                        ws,
-                        a.container.as_deref(),
-                        a.pod.as_deref(),
-                        cx,
-                    )
-                },
-            )
+                }
+            })
+            .add::<RunShellCommand>(shell_opens::<RunShellCommand>, |ws, a, cx| {
+                shell_allowed::<RunShellCommand>(ws, a.container.as_deref(), a.pod.as_deref(), cx)
+            })
             .when::<ForwardPort>(|ws, cx| {
                 ws.sessions_open_here(cx)
                     && detail(ws, cx).is_some_and(|d| d.forward_check::<ForwardPort>().is_ok())
