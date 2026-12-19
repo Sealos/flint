@@ -346,34 +346,42 @@ fn tail(
     after: Option<i64>,
 ) -> Result<Answer, RecordingError> {
     known(conn, id)?;
-    // Open on the time index. For deltas seek by INTEGER PRIMARY KEY, avoiding
-    // a scan of the entire time window when no new lines have arrived.
-    let mut statement = conn.prepare_cached(if after.is_some() {
+    let Some(after) = after else {
+        // The first read: the newest lines of the window.
+        let mut statement = conn.prepare_cached(
+            "SELECT at_ms, pod, container, text, truncated, id FROM log_lines
+             WHERE recording_id = ?1 AND at_ms >= ?2 AND at_ms < ?3
+             ORDER BY at_ms DESC, id DESC LIMIT ?4",
+        )?;
+        let mut rows = statement.query(params![id.0, from_ms, to_ms, MAX_READ_ROWS as i64])?;
+        let mut lines = Vec::new();
+        let mut last = None;
+        while let Some(row) = rows.next()? {
+            last = last.max(Some(row.get::<_, i64>(5)?));
+            lines.push(stored_line(row)?);
+        }
+        lines.reverse();
+        return Ok(Answer::Tail { lines, last });
+    };
+    // A delta seeks by INTEGER PRIMARY KEY, so it never scans the recording, and walks
+    // insertion order. It stops at the first line at or beyond `to_ms`: `last` then never
+    // passes a line the window has not reached, and a later read returns it exactly once.
+    let mut statement = conn.prepare_cached(
         "SELECT at_ms, pod, container, text, truncated, id FROM log_lines NOT INDEXED
-         WHERE recording_id = ?1 AND at_ms >= ?2 AND at_ms < ?3 AND id > ?4
-         ORDER BY id DESC LIMIT ?5"
-    } else {
-        "SELECT at_ms, pod, container, text, truncated, id FROM log_lines
-         WHERE recording_id = ?1 AND at_ms >= ?2 AND at_ms < ?3 AND id > ?4
-         ORDER BY at_ms DESC, id DESC LIMIT ?5"
-    })?;
-    let mut rows = statement.query(params![
-        id.0,
-        from_ms,
-        to_ms,
-        after.unwrap_or(i64::MIN),
-        MAX_READ_ROWS as i64
-    ])?;
+         WHERE recording_id = ?1 AND at_ms >= ?2 AND id > ?3
+         ORDER BY id ASC LIMIT ?4",
+    )?;
+    let mut rows = statement.query(params![id.0, from_ms, after, MAX_READ_ROWS as i64])?;
     let mut lines = Vec::new();
     let mut last = None;
     while let Some(row) = rows.next()? {
-        last = last.max(Some(row.get::<_, i64>(5)?));
+        if row.get::<_, i64>(0)? >= to_ms {
+            break;
+        }
+        last = Some(row.get::<_, i64>(5)?);
         lines.push(stored_line(row)?);
     }
-    lines.reverse();
-    if after.is_some() {
-        lines.sort_by_key(|line| line.at_ms);
-    }
+    lines.sort_by_key(|line| line.at_ms);
     Ok(Answer::Tail { lines, last })
 }
 
@@ -924,6 +932,43 @@ mod tests {
         };
         assert!(!contents.events.is_empty());
         assert!(contents.lines.is_empty() && contents.samples.is_empty());
+    }
+
+    #[test]
+    fn tail_never_skips_a_line_the_window_has_not_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), Retention::default()).unwrap();
+        let id = running(&mut store);
+        let identity = ConnectionIdentity::for_tests(1);
+        store
+            .append(id, &identity, batch(&[(10, "first")], &[]))
+            .unwrap();
+        let tail = |store: &Store, to_ms, after| {
+            let Answer::Tail { lines, last } = store
+                .query(Query::Tail {
+                    id,
+                    from_ms: 0,
+                    to_ms,
+                    after,
+                })
+                .unwrap()
+            else {
+                panic!("not tail")
+            };
+            (lines.into_iter().map(|l| l.text).collect::<Vec<_>>(), last)
+        };
+        let (lines, last) = tail(&store, 20, None);
+        assert_eq!(lines, ["first"]);
+        // One batch: A is beyond the window, then B is a late line inside it.
+        store
+            .append(id, &identity, batch(&[(30, "A"), (15, "B")], &[]))
+            .unwrap();
+        let (lines, resume) = tail(&store, 20, last);
+        assert!(lines.is_empty(), "B waits behind A: {lines:?}");
+        assert_eq!(resume, None);
+        let (lines, resume) = tail(&store, 31, last);
+        assert_eq!(lines, ["B", "A"]);
+        assert_eq!(tail(&store, 31, resume), (vec![], None));
     }
 
     #[test]

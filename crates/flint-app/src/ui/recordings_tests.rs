@@ -767,6 +767,31 @@ fn live_refresh_reads_around_the_selected_moment_even_as_the_window_slides() {
 }
 
 #[gpui_kit::test]
+async fn a_line_held_back_by_the_window_arrives_once_and_in_time_order(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+    t.dispatch(cx, "recordings::OpenRecording", json!({"id": 3}))
+        .unwrap();
+    let refresh = |cx: &mut TestAppContext, after, last, lines| {
+        let mut read = live_lines(1);
+        read.lines = LineUpdate::Tail { after, last, lines };
+        view.update(cx, |v, cx| v.set_stretch(RecordingId(3), Ok(read), cx));
+        cx.run_until_parked();
+    };
+    refresh(cx, None, Some(1), vec![line(10, "first")]);
+    // Nothing new is inside the window: the cursor stays.
+    refresh(cx, Some(1), None, Vec::new());
+    // The window reaches both lines, which were stored as A then B.
+    refresh(cx, Some(1), Some(3), vec![line(15, "B"), line(30, "A")]);
+    refresh(cx, Some(3), None, Vec::new());
+    view.read_with(cx, |v, _| {
+        let texts: Vec<_> = v.lines().unwrap().iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["first", "B", "A"]);
+    });
+}
+
+#[gpui_kit::test]
 async fn live_deltas_keep_only_the_newest_page_and_follow_same_time_lines(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
