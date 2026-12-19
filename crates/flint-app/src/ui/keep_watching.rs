@@ -353,6 +353,7 @@ mod tests {
             saved,
             route: None,
             grant_route: None,
+            credential: None,
         }
     }
 
@@ -551,6 +552,11 @@ mod tests {
             "sign_in_home_card",
             "sign_in_watched",
             "CardSignIn",
+            // Several watched clusters' sign-ins: Home's group and queue buttons alone (#1306).
+            "start_sign_ins",
+            "allow_sign_ins",
+            "sign_in_home_clusters",
+            "SignInsClick",
             // Settings' Cluster overrides: its background sign-in switch alone.
             "consent_to_settings_sign_in",
             "on_consent",
@@ -562,11 +568,11 @@ mod tests {
                 assert!(!code.contains(grant), "{grant} is reachable");
             }
         }
-        // The one sign-in action withdraws a waiting Sign in and never lets a command run.
-        let withdraws = "workspace::CancelSignIn";
+        // The sign-in actions withdraw waiting Sign ins and never let a command run.
+        let withdraws = ["workspace::CancelSignIn", "workspace::StopHomeSignIns"];
         for spec in super::super::registry::actions() {
             assert!(
-                spec.name == withdraws || !spec.name.contains("SignIn"),
+                withdraws.contains(&spec.name) || !spec.name.contains("SignIn"),
                 "{}",
                 spec.name
             );
@@ -645,6 +651,7 @@ mod tests {
         };
         let route = |view: KeepWatchView| KeepWatchView {
             grant_route: Some("https://now.example".to_owned()),
+            credential: None,
             ..view
         };
         let views = std::collections::BTreeMap::from([

@@ -51,6 +51,7 @@ mod recordings;
 mod recordings_tests;
 mod running_set;
 mod selected_retry;
+mod sign_in_queue;
 mod telemetry;
 
 pub(crate) use disconnect::DisconnectCount;
@@ -607,6 +608,8 @@ pub(crate) struct ClusterManager {
     members: HashMap<ClusterId, Member>,
     /// Sign-ins of members asked for from the set view, until their next attempt starts.
     signing_in: HashMap<ClusterId, member_sign_in::PendingSignIn>,
+    /// The sign-ins of several watched clusters asked for at once.
+    sign_in_queue: sign_in_queue::SignInQueues,
     /// When members' background connection attempts may start.
     schedule: Schedule<ClusterId>,
     /// Automatic retries of the selected cluster.
@@ -716,6 +719,7 @@ impl ClusterManager {
             active: None,
             members: HashMap::new(),
             signing_in: HashMap::new(),
+            sign_in_queue: Default::default(),
             schedule: Schedule::default(),
             retries: Default::default(),
             disconnects: Default::default(),
@@ -823,6 +827,7 @@ impl ClusterManager {
                 generation,
             } => self.cancel_connection(&cluster, generation),
             Command::CancelSignIn(cluster) => self.cancel_sign_in(&cluster),
+            Command::StopSignInQueue(queue) => self.close_sign_in_queue(queue),
             Command::DisconnectCluster(cluster) => self.disconnect_cluster(cluster).await,
             Command::SetRunningSet(ids) => self.set_running_set(ids),
             Command::SetKeepWatching {
@@ -1255,6 +1260,21 @@ impl ClusterManager {
                 let signed =
                     self.sign_in_watched(&cluster, &server, definition, shown, revoked, clicked);
                 let _ = reply.send(signed);
+            }
+            Request::StartSignIns {
+                targets,
+                clicked,
+                reply,
+            } => {
+                let _ = reply.send(self.start_sign_ins(targets, clicked));
+            }
+            Request::AllowSignIns {
+                queue,
+                targets,
+                clicked,
+                reply,
+            } => {
+                let _ = reply.send(self.allow_sign_ins(queue, &targets, clicked));
             }
             Request::HelmPin { cluster, reply } => {
                 let _ = reply.send(self.helm_pin(&cluster));

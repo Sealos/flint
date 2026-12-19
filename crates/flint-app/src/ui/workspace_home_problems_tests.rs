@@ -91,6 +91,7 @@ fn show_alpha_problem(cx: &mut TestAppContext, t: &TestWorkspace, helm: bool) {
             saved: true,
             route: None,
             grant_route: None,
+            credential: None,
         };
         model.set_keep_watching_for_test([("kind-alpha".to_owned(), view)].into());
         cx.notify();

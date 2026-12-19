@@ -16,11 +16,13 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flint_core::Settings;
 use flint_core::handle::{Command, ConnectionState, Event, MemberStatus};
-use flint_core::keep_watching::{BACKGROUND_SIGN_IN_DEADLINE, KeepWatching};
+use flint_core::keep_watching::{
+    BACKGROUND_SIGN_IN_DEADLINE, KeepWatching, SignInQueueView, SignInResult, SignInTarget,
+};
 use flint_core::settings::ClusterPin;
 use flint_e2e::fake_api::{FakeApiServer, Gvr, WatchStep};
 
@@ -576,4 +578,103 @@ async fn until_queue(f: &Fixture, wanted: impl Fn((usize, usize)) -> bool) {
             f.core.handle.plugin_queue_for_tests()
         )
     });
+}
+
+/// What the Sign in of `clusters` sends, for several at once.
+async fn sign_in_targets(f: &Fixture, clusters: &[&str]) -> Vec<SignInTarget> {
+    let views = f.core.handle.keep_watching().await;
+    clusters
+        .iter()
+        .map(|cluster| SignInTarget {
+            cluster: (*cluster).to_owned(),
+            server: f.server(cluster).url(),
+            definition: views[*cluster].definition,
+            shown: views[*cluster].shown_sign_in,
+        })
+        .collect()
+}
+
+/// Waits until the sign-in queue is as `wanted`.
+async fn until_sign_ins(
+    events: &flint_core::events::Events,
+    wanted: impl Fn(&SignInQueueView) -> bool,
+) -> SignInQueueView {
+    let mut last = None;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Event::SignInQueueChanged(Some(queue)) = events.recv().await.expect("running") {
+                if wanted(&queue) {
+                    return (*queue).clone();
+                }
+                last = Some(queue);
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the queue stayed at {last:?}"))
+}
+
+// Several watched clusters signed in from Home as one queue (#1306), with no background consent:
+// each command runs only on a click that named it, and an edit of the files while the queue waits
+// ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_queue_asks_for_each_different_run_and_stops_on_a_change() {
+    let f = fixture().await;
+    for cluster in ["c1", "c2", "c3"] {
+        let definition = f.core.handle.keep_watching().await[cluster].definition;
+        f.core.handle.send(Command::SetKeepWatching {
+            cluster: cluster.to_owned(),
+            definition,
+        });
+        f.until_status(cluster, KeepWatching::NeedsConfirming).await;
+    }
+    let events = f.core.handle.events();
+    let targets = sign_in_targets(&f, &["c1", "c2", "c3"]).await;
+
+    f.core
+        .handle
+        .start_sign_ins(targets.clone(), Instant::now())
+        .await
+        .expect("the queue starts");
+    // Each runs the plugin with its own argument: the click covered c1 alone.
+    let queue = until_sign_ins(&events, |queue| queue.asks.is_some()).await;
+    assert_eq!(queue.finished, [("c1".to_owned(), SignInResult::SignedIn)]);
+    let ask = queue.asks.expect("asked").targets;
+    assert_eq!(ask, targets[1..2]);
+    tokio::time::sleep(QUIET).await;
+    let ran = measure(&f.log);
+    assert_eq!((ran.runs_of("c1"), ran.runs_of("c2")), (1, 0), "{ran:?}");
+
+    f.core
+        .handle
+        .allow_sign_ins(queue.id, ask, Instant::now())
+        .await
+        .expect("c2 is agreed to");
+    let queue = until_sign_ins(&events, |queue| {
+        queue
+            .asks
+            .as_ref()
+            .is_some_and(|ask| ask.targets == targets[2..])
+    })
+    .await;
+    assert_eq!(queue.finished.len(), 2);
+
+    // The files now give c3 another identity. The click on what was shown runs nothing.
+    let file = f.dir.join("kubeconfig");
+    let edited = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace(r#"["c3"]"#, r#"["c3","--as-admin"]"#);
+    std::fs::write(&file, &edited).unwrap();
+    assert!(edited.contains("--as-admin"));
+    let _ = f
+        .core
+        .handle
+        .allow_sign_ins(queue.id, targets[2..].to_vec(), Instant::now())
+        .await;
+    let queue = until_sign_ins(&events, |queue| queue.stopped.is_some() && !queue.live()).await;
+    assert!(queue.stopped.unwrap().contains("c3"));
+    assert_eq!(measure(&f.log).runs_of("c3"), 0);
+    for cluster in ["c1", "c2", "c3"] {
+        assert!(f.server(cluster).writes().is_empty());
+    }
 }

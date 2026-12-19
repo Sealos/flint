@@ -67,7 +67,8 @@ launch**.
   leaving the cluster starts a background feed again. The same holds for a set member whose own connection is up. If
   it is still queued or connecting, its attempt is cancelled and the member waits for a sign-in too. A failure in the
   background still waits for a sign-in: until then no member connection runs the command either, also when a set is
-  opened. A sign-in from the set view that succeeds ends the wait.
+  opened. A sign-in from the set view or from Home that succeeds ends the wait: opening a set with the cluster does
+  not ask for it again. Without background sign-in consent the set still asks.
 - **Members of a cluster set** ([ADR-0014](./0014-cluster-sets-and-combined-views.md)). The consent below also lets a
   set member that is not selected connect its own slot under the same rules: no prompt, a null stdin, bound to the
   whole definition, and no auth providers. That connection stays when the member is selected and when

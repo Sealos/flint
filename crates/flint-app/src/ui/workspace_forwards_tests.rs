@@ -76,6 +76,7 @@ fn keep_alpha_watched(cx: &mut TestAppContext, t: &TestWorkspace) {
         saved: true,
         route: None,
         grant_route: None,
+        credential: None,
     };
     t.model.update(cx, |model, cx| {
         model.set_keep_watching_for_test(BTreeMap::from([("kind-alpha".to_owned(), view)]));
@@ -1434,6 +1435,7 @@ async fn the_saved_toggle_asks_while_the_session_choice_is_off(cx: &mut TestAppC
         saved: true,
         route: None,
         grant_route: None,
+        credential: None,
     };
     t.model.update(cx, |model, cx| {
         model.set_keep_watching_for_test(BTreeMap::from([("kind-alpha".to_owned(), view)]));
@@ -1555,6 +1557,7 @@ fn alpha_signed_in(cx: &mut TestAppContext, t: &TestWorkspace, session: Option<b
         saved: true,
         route: None,
         grant_route: None,
+        credential: None,
     };
     t.model.update(cx, |model, cx| {
         model.set_keep_watching_for_test(BTreeMap::from([("kind-alpha".to_owned(), view)]));

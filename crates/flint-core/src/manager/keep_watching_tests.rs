@@ -23,10 +23,20 @@ pub(in crate::manager) fn manager_on(
     config_dir: PathBuf,
     more: &str,
 ) -> (ClusterManager, PathBuf) {
+    manager_on_users(plugin, config_dir, "", more)
+}
+
+/// [`manager_on`], with `users` (YAML) added to its users.
+pub(in crate::manager) fn manager_on_users(
+    plugin: &FakePlugin,
+    config_dir: PathBuf,
+    users: &str,
+    more: &str,
+) -> (ClusterManager, PathBuf) {
     let path = plugin.dir.path().join("kubeconfig");
     let yaml = format!(
         "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: \
-         http://127.0.0.1:1\nusers:\n- name: u\n  user:\n{}- name: s\n  user: {{}}\n\
+         http://127.0.0.1:1\nusers:\n- name: u\n  user:\n{}{users}- name: s\n  user: {{}}\n\
          contexts:\n- name: dev\n  context:\n    cluster: c\n    user: u\n{more}",
         plugin.user_yaml()
     );
@@ -786,13 +796,23 @@ async fn consent_is_not_restored_with_its_entry() {
 /// Lands `id`'s kept connection in flight, on a client that contacts nothing until used, and
 /// returns the attempt it was made by.
 pub(in crate::manager) async fn land_kept(manager: &mut ClusterManager, id: &str) -> u64 {
+    land_kept_through(manager, id, id).await
+}
+
+/// [`land_kept`] with a client of context `through`, for an `id` whose plugin never answers:
+/// building its own client would run that.
+pub(in crate::manager) async fn land_kept_through(
+    manager: &mut ClusterManager,
+    id: &str,
+    through: &str,
+) -> u64 {
     let kept = manager.keep.feeds.get_mut(id).expect("a kept feed");
     if let Some(task) = kept.connecting.take() {
         task.abort();
     }
     let attempt = kept.attempt;
     let access = CredentialAccess::always();
-    let client = cluster::connect_gated_with_policy(&manager.kubeconfig.merged, id, &access)
+    let client = cluster::connect_gated_with_policy(&manager.kubeconfig.merged, through, &access)
         .await
         .expect("building a client contacts nothing")
         .clients;
