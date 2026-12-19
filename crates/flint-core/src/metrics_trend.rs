@@ -316,6 +316,13 @@ impl ClusterTrend {
         }
     }
 
+    fn series(&self, scope: TrendScope<'_>) -> Option<&Series> {
+        match scope {
+            TrendScope::Total => Some(&self.total),
+            TrendScope::Node(name) => self.nodes.get(name),
+        }
+    }
+
     /// Steps between the newest sample and `now`, not counting the one still expected.
     fn steps_behind(&self, now: Timestamp, window: usize) -> u64 {
         (steps_between(self.last_at, now) - 1).clamp(0, window as i128) as u64
@@ -418,17 +425,26 @@ impl TrendStore {
         now: Timestamp,
     ) -> Option<impl Iterator<Item = Option<u64>> + '_> {
         let trend = self.clusters.get(cluster)?;
-        let series = match scope {
-            TrendScope::Total => &trend.total,
-            TrendScope::Node(name) => trend.nodes.get(name)?,
-        };
-        let ring = series.ring(resource);
+        let ring = trend.series(scope)?.ring(resource);
         let right = trend.step + trend.steps_behind(now, self.window);
         Some(
             (0..self.window as u64)
                 .rev()
                 .map(move |back| right.checked_sub(back).and_then(|step| ring.get(step))),
         )
+    }
+
+    /// The sample of the newest step polled, in constant time: what [`Self::series`] ends with
+    /// when read up to that poll. `None` if that step is a gap for this series, or the store has
+    /// no such cluster or series.
+    pub fn newest_sample(
+        &self,
+        cluster: &str,
+        scope: TrendScope<'_>,
+        resource: TrendResource,
+    ) -> Option<u64> {
+        let trend = self.clusters.get(cluster)?;
+        trend.series(scope)?.ring(resource).get(trend.step)
     }
 
     /// When each step [`Self::series`] reads up to `now` was first polled, oldest first and
@@ -564,6 +580,89 @@ mod tests {
             .unwrap()
             .collect();
         assert_eq!(memory[TREND_SAMPLES - 2..], [Some(2), Some(4)]);
+    }
+
+    // The newest sample is always what the whole series, read up to the newest poll, ends with.
+    #[test]
+    fn the_newest_sample_is_the_end_of_the_series() {
+        let mut store = TrendStore::new();
+        let check = |store: &TrendStore, node: &str, cpu: Option<u64>| {
+            for scope in [TrendScope::Total, TrendScope::Node(node)] {
+                for resource in [TrendResource::Cpu, TrendResource::Memory] {
+                    let walked = store
+                        .series(CLUSTER, scope, resource, Timestamp::MIN)
+                        .and_then(|samples| samples.last().flatten());
+                    assert_eq!(store.newest_sample(CLUSTER, scope, resource), walked);
+                }
+            }
+            let total = store.newest_sample(CLUSTER, TrendScope::Total, TrendResource::Cpu);
+            assert_eq!(total, cpu);
+        };
+        // No cluster, and a failure alone.
+        check(&store, "a", None);
+        store.record(CLUSTER, at(0), &failed());
+        check(&store, "a", None);
+        // A first answer that is partial: a series with no sample yet.
+        let partial = |value| {
+            Ok(MetricsList {
+                items: vec![node("a", value, value * 2)],
+                skipped: 1,
+            })
+        };
+        store.record(CLUSTER, at(0), &partial(4));
+        check(&store, "a", None);
+        assert_eq!(
+            store.newest_sample(CLUSTER, TrendScope::Node("a"), TrendResource::Memory),
+            Some(8)
+        );
+        check(&store, "unknown", None);
+        // A measured zero is a sample.
+        store.record(CLUSTER, at(15), &one(0));
+        check(&store, "a", Some(0));
+        // A poll that could not total every node: the total of the poll before is not its end.
+        store.record(CLUSTER, at(30), &one(7));
+        check(&store, "a", Some(7));
+        store.record(CLUSTER, at(45), &partial(8));
+        check(&store, "a", None);
+        // A failed poll takes no step, so the one before stays the newest; then a gap follows.
+        store.record(CLUSTER, at(60), &one(9));
+        store.record(CLUSTER, at(75), &failed());
+        check(&store, "a", Some(9));
+        store.record(CLUSTER, at(90), &one(10));
+        check(&store, "a", Some(10));
+        // Well past the window, so the ring has wrapped, also once it is made shorter.
+        for i in 0..TREND_SAMPLES as i64 + 50 {
+            store.record(CLUSTER, at(105 + i * 15), &one(100 + i as u64));
+        }
+        let last = 100 + TREND_SAMPLES as u64 + 49;
+        check(&store, "a", Some(last));
+        store.set_window_hours(1);
+        check(&store, "a", Some(last));
+    }
+
+    // covers UP-26
+    #[test]
+    #[ignore = "measurement: run in release mode with --nocapture"]
+    fn measure_reading_the_newest_sample() {
+        use std::hint::black_box;
+        const ROUNDS: u32 = 10_000;
+        let mut store = TrendStore::new();
+        for i in 0..TREND_SAMPLES as i64 {
+            store.record(CLUSTER, at(i * 15), &one(i as u64));
+        }
+        let (scope, resource) = (TrendScope::Total, TrendResource::Cpu);
+        let start = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            let samples = black_box(&store).series(CLUSTER, scope, resource, Timestamp::MIN);
+            black_box(samples.and_then(|samples| samples.last().flatten()));
+        }
+        let walked = start.elapsed() / ROUNDS;
+        let start = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            black_box(black_box(&store).newest_sample(CLUSTER, scope, resource));
+        }
+        let read = start.elapsed() / ROUNDS;
+        eprintln!("{TREND_SAMPLES} steps: walked {walked:?}, newest_sample {read:?}");
     }
 
     #[test]

@@ -62,11 +62,14 @@ fn check_of(result: &MetricsResult<NodeMetrics>) -> MetricsCheck {
 
 /// How many nodes `list` says nothing about, of those the feed watches. Not knowing the nodes
 /// counts as one, since the list cannot then be shown to cover the cluster.
-fn unreported_nodes(list: &MetricsList<NodeMetrics>, watched: Option<&[Node]>) -> usize {
+fn unreported_nodes<'a>(
+    list: &MetricsList<NodeMetrics>,
+    watched: Option<impl IntoIterator<Item = &'a Node>>,
+) -> usize {
     let Some(watched) = watched else { return 1 };
     let reported: HashSet<&str> = list.items.iter().map(|node| node.name.as_str()).collect();
     watched
-        .iter()
+        .into_iter()
         .filter_map(|node| node.metadata.name.as_deref())
         .filter(|name| !reported.contains(name))
         .count()
