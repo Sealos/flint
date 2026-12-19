@@ -5087,6 +5087,51 @@ async fn a_stopped_fleet_run_from_home_continues_with_the_rest(cx: &mut TestAppC
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 3);
 }
 
+// covers #1176, UP-103: a run on clusters Home connected lets go of them when it stops, and
+// Continue connects the one left again, through the same step.
+#[gpui_kit::test]
+async fn continue_connects_the_watched_clusters_left_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_only_watched(cx, dir.path(), None).await;
+    let t = &home.t;
+    perform_home_fleet(cx, t, false);
+    wait_for_dialog(cx, t, "Restart web: connect its clusters").await;
+    t.wait_for_label(cx, "confirm-footer-note", "2 of 2 connected.")
+        .await;
+    press_only_ok(cx, t).await;
+    keep_restart_targets(cx, t).await;
+    home.hold_alpha.store(true, Ordering::SeqCst);
+    t.click(cx, "ok");
+    let alpha = home.alpha_writes.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        alpha.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    close_fleet_results(cx, t).await;
+    t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
+        .unwrap();
+    home.hold_alpha.store(false, Ordering::SeqCst);
+    wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.wait_for_state(cx, cluster, is_disconnected).await;
+    }
+
+    t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
+        .unwrap();
+    wait_for_dialog(cx, t, "Restart web: connect its clusters").await;
+    t.wait_for_label(cx, "confirm-footer-note", "1 of 1 connected.")
+        .await;
+    press_only_ok(cx, t).await;
+    let plan = keep_restart_targets(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 1 of 1 cluster?");
+    t.click(cx, "ok");
+    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done.")
+        .await;
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2, "not again");
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2);
+    t.wait_for_state(cx, "kind-beta", is_disconnected).await;
+}
+
 // covers UP-103: Continue of a run from Home holds the clusters left to the connection Home drew
 // them on, not only to their server: one whose connection the core replaced since (a credential
 // changed and put back at the same URL) is left out with why, and nothing reaches it.
