@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.14.0](https://github.com/Sealos/flint/compare/v0.13.0...v0.14.0) (2026-12-19)
+
+
+### Features
+
+* **fleet:** choose which clusters a Restart or Scale changes ([#1478](https://github.com/Sealos/flint/issues/1478)) ([5e3ef36](https://github.com/Sealos/flint/commit/5e3ef368da11e9b572e98fed220a5155ff51dbb8))
+* **helm:** find and copy in the Helm manifest and values ([#1480](https://github.com/Sealos/flint/issues/1480)) ([6ba000e](https://github.com/Sealos/flint/commit/6ba000e737e880b4bc91e2eb4f57e95078063c5e))
+
+
+### Bug Fixes
+
+* **app:** open scaler problem rows by group and hide old ReplicaSet revisions in set lists ([#1476](https://github.com/Sealos/flint/issues/1476)) ([1601b4e](https://github.com/Sealos/flint/commit/1601b4ee67ae164c6dbff4c548177114186f84bb))
+* **app:** show problems on collapsed cluster dots and state on nav rows ([#1474](https://github.com/Sealos/flint/issues/1474)) ([e90db57](https://github.com/Sealos/flint/commit/e90db57b59bbdf305bd4cee09f0c4d426cb0496c))
+* **core:** stop side polls and pod usage interest when nothing shows the data ([#1477](https://github.com/Sealos/flint/issues/1477)) ([ffa2f21](https://github.com/Sealos/flint/commit/ffa2f2193b6c9e6cf5756be073d3cd3596d132e3))
+
+
+### Performance
+
+* **recordings:** cheaper timeline bounds, event markers and live refresh ([#1475](https://github.com/Sealos/flint/issues/1475)) ([acf159a](https://github.com/Sealos/flint/commit/acf159a200673133c43348a4efba1649f2fa6b9d))
+
 ## [0.13.0](https://github.com/Sealos/flint/compare/v0.12.1...v0.13.0) (2026-12-19)
 
 
