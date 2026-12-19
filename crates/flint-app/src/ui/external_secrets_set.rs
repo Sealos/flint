@@ -27,8 +27,8 @@ use gpui_kit::*;
 use jiff::Timestamp;
 
 use super::external_secrets::{
-    AGE_EVERY, AttentionRow, ExternalSecretsView, MAX_ROWS, NO_VALUE, Reads, ScreenModel, Status,
-    StoreRow, kind_label,
+    AGE_EVERY, AttentionRow, Column, ExternalSecretsView, MAX_ROWS, NO_VALUE, Reads, ScreenModel,
+    Status, StoreRow, cell, column, heading, kind_label,
 };
 use super::focus::{RevealBlocks, Reveals, link_focus_then};
 use super::registry;
@@ -627,46 +627,6 @@ fn note(id: impl Into<ElementId>, text: String, color: Hsla) -> impl IntoElement
         .test_support()
 }
 
-/// A table column, as the single-cluster screen draws them.
-#[derive(Clone, Copy)]
-struct Column {
-    label: &'static str,
-    width: Option<f32>,
-    min: f32,
-}
-
-const fn column(label: &'static str, width: Option<f32>, min: f32) -> Column {
-    Column { label, width, min }
-}
-
-fn sized(el: Div, column: Column) -> Div {
-    el.when_some(column.width, |el, width| el.w(px(width)))
-        .when(column.width.is_none(), |el| el.flex_1())
-        .min_w(px(column.min))
-        .truncate()
-}
-
-fn cell(column: Column, text: impl Into<SharedString>, theme: &Theme) -> Div {
-    sized(div(), column)
-        .text_color(theme.foreground)
-        .child(text.into())
-}
-
-fn heading(columns: &[Column], theme: &Theme) -> Div {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .gap_3()
-        .px_2()
-        .text_xs()
-        .text_color(theme.muted_foreground)
-        .children(
-            columns
-                .iter()
-                .map(|column| sized(div(), *column).child(column.label)),
-        )
-}
-
 /// The Cluster cell: the member's name, and that its rows are out of date.
 fn cluster_text(shown: &str, out_of_date: bool) -> String {
     if out_of_date {
@@ -925,9 +885,10 @@ fn store_row(row: &SetStore, theme: &Theme) -> impl IntoElement {
                 ))
                 .child(cell(provider, inner.provider.clone(), theme))
                 .child(
-                    cell(status, inner.ready, theme)
+                    inner
+                        .ready
+                        .cell(status, theme)
                         .id(SharedString::from(format!("{}/status", row.id)))
-                        .when(inner.ready == "Not ready", |el| el.text_color(theme.danger))
                         .test_support(),
                 )
                 .child(
@@ -1064,7 +1025,7 @@ impl SetModel {
                     name: row.row.name.clone(),
                     namespace: row.row.namespace.clone(),
                     provider: row.row.provider.clone(),
-                    ready: row.row.ready,
+                    ready: row.row.ready.label(),
                     readers: row.row.readers,
                 })
                 .collect(),

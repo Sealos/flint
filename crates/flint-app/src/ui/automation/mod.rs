@@ -24,6 +24,8 @@ mod keys;
 mod predicate;
 mod protocol;
 mod setup;
+#[cfg(test)]
+mod sign_in_tests;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

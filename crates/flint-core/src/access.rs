@@ -217,7 +217,11 @@ impl CoreHandle {
         let Some(on) = on else {
             return futures::future::Either::Left(std::future::ready(Access::Unknown));
         };
-        let client = self.bound_write_client(cluster, Some(server.clone()), Some(on));
+        let client = self.bound_write_client(
+            cluster,
+            crate::handle::ServerExpectation::Shown(server.clone()),
+            Some(on),
+        );
         let cache = self.access_cache();
         let core = self.clone();
         let cluster = cluster.to_owned();
@@ -234,7 +238,11 @@ impl CoreHandle {
             let access = cache.answer(&cluster, &credential, &check, asked).await;
             // The answer speaks only for the connection it was asked on.
             match core
-                .bound_write_client(&cluster, Some(server), Some(on))
+                .bound_write_client(
+                    &cluster,
+                    crate::handle::ServerExpectation::Shown(server),
+                    Some(on),
+                )
                 .await
             {
                 Ok((_, now, current, _))
