@@ -22,7 +22,7 @@ use flint_core::fleet_connect::{FleetConnectTarget, FleetConnection, FleetSignIn
 use flint_core::keep_watching::SignInTarget;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -71,7 +71,7 @@ pub(super) fn first(
         let _ = cx.update_window(handle, |_, window, cx| {
             let _ = this.update(cx, |ws, cx| match opened {
                 Err(why) if needed => ws.refuse(refusal(choice, &why), cx),
-                Ok(connection) if needed || waits_for_sign_in(&connection) => {
+                Ok(connection) if needed || still_waits(&connection) => {
                     open(ws, choice, &object, connection, window, cx, then);
                 }
                 // All connected. What the core would not connect is left out by the plan.
@@ -90,12 +90,17 @@ fn is_up(model: &ClustersModel, cluster: &str) -> bool {
         .any(|c| c.info.name == cluster && matches!(c.state, ConnectionState::Connected(_)))
 }
 
-/// Also one connected by a selection since ended: its command may not run in the background.
-fn waits_for_sign_in(connection: &FleetConnection) -> bool {
-    connection
-        .slots()
-        .iter()
-        .any(|slot| matches!(slot.state, FleetSlotState::NeedsSignIn(_)))
+/// Whether a cluster is not up in the core, though this window may still show it connected: one
+/// whose sign-in does not cover this, or that an earlier action only now let go of.
+fn still_waits(connection: &FleetConnection) -> bool {
+    connection.slots().iter().any(|slot| {
+        matches!(
+            slot.state,
+            FleetSlotState::NeedsSignIn(_)
+                | FleetSlotState::SignInQueued
+                | FleetSlotState::Connecting
+        )
+    })
 }
 
 fn open(
@@ -476,7 +481,10 @@ impl Render for FleetConnects {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ConnectRow, FleetChoice, FleetObject, FleetSignIn, FleetSlotState, SignInTarget,
+        connect_state, dialog, sign_ins,
+    };
 
     fn at(cluster: &str, state: FleetSlotState) -> ConnectRow {
         ConnectRow {
