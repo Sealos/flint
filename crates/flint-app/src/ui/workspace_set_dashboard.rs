@@ -252,6 +252,21 @@ impl Workspace {
         self.set_row_refusal(cluster, cx)
     }
 
+    fn dashboard_block(&self, cluster: &str, cx: &App) -> Option<CardState> {
+        let why = self.dashboard_refusal(cluster, cx)?;
+        let model = self.model.read(cx);
+        let paused = self
+            .cluster_summary(cluster, cx)
+            .is_some_and(|c| model.sessions_paused(c))
+            || (self.home.dashboard.is_none()
+                && self.sets.running.as_ref().is_some_and(|run| {
+                    run.reports
+                        .iter()
+                        .any(|report| report.cluster == cluster && report.paused)
+                }));
+        Some(CardState::blocked(why, paused))
+    }
+
     /// The feed `cluster` runs now and its state, from one read.
     fn feed_state(&self, cluster: &str, cx: &App) -> Option<(FeedId, Availability)> {
         #[cfg(test)]
@@ -308,8 +323,8 @@ impl Workspace {
 
     /// What `card` must say instead of its values, if its feed is no longer the one it shows.
     fn withdrawn_state(&self, card: &SetCard, cx: &App) -> Option<CardState> {
-        if let Some(why) = self.dashboard_refusal(&card.cluster, cx) {
-            return Some(CardState::Blocked(why));
+        if let Some(state) = self.dashboard_block(&card.cluster, cx) {
+            return Some(state);
         }
         let Some((feed, availability)) = self.feed_state(&card.cluster, cx) else {
             return Some(CardState::Waiting);
@@ -351,14 +366,26 @@ impl Workspace {
         };
         let admitted = members.iter().map(|member| {
             let cluster = member.context();
-            let mut blocked = self.dashboard_refusal(cluster, cx);
+            let mut blocked = self.dashboard_block(cluster, cx);
             let telemetry = self.admitted_feed(member, blocked.is_none(), cx);
-            if self.home.dashboard.is_some() && blocked.is_none() && telemetry.is_none() {
-                blocked = Some("No feed available. Keep this cluster watching on Home.".to_owned());
+            let coverage = model.coverage_of(cluster);
+            if self.home.dashboard.is_some()
+                && blocked.is_none()
+                && telemetry.is_none()
+                && !matches!(coverage, crate::ui::clusters::Coverage::Connecting { .. })
+                && !coverage.watching()
+            {
+                blocked = Some(CardState::Blocked(
+                    "No feed available. Keep this cluster watching on Home.".to_owned(),
+                ));
             }
             let on_admitted = self.cluster_summary(cluster, cx).filter(|c| {
                 c.info.server.as_deref() == Some(member.server()) && member.same_endpoint(c)
             });
+            let blocked = match on_admitted {
+                Some(summary) => model.card_block(summary, &coverage, telemetry.as_ref(), blocked),
+                None => blocked,
+            };
             MemberRead {
                 cluster: cluster.to_owned(),
                 shown: names.exact(cluster),
@@ -380,7 +407,10 @@ impl Workspace {
             cluster: member.context.clone(),
             shown: names.exact(&member.context),
             tag: tag(&member.context),
-            blocked: Some(format!("{}, left out of this set.", member.reason.label())),
+            blocked: Some(CardState::Blocked(format!(
+                "{}, left out of this set.",
+                member.reason.label()
+            ))),
             telemetry: None,
             server: String::new(),
             definition: 0,

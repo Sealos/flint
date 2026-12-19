@@ -740,12 +740,12 @@ async fn a_background_watch_agrees_with_its_badge_in_both_sidebar_widths(cx: &mu
     });
     let row = t.description(cx, "cluster-kind-beta").unwrap();
     assert!(
-        row.contains("\nWatching\n") && !row.to_lowercase().contains("not watched"),
+        row.contains("\nStarting\n") && !row.to_lowercase().contains("not watched"),
         "{row}"
     );
     assert_eq!(
         t.label(cx, "cluster-watching-kind-beta").as_deref(),
-        Some("watching")
+        Some("starting")
     );
     t.dispatch(cx, "workspace::ToggleClusterSidebar", json!(null))
         .unwrap();
@@ -754,6 +754,42 @@ async fn a_background_watch_agrees_with_its_badge_in_both_sidebar_widths(cx: &mu
         Some(row)
     );
     assert!(t.find(cx, "cluster-filter").is_none());
+
+    // Backdate the same wait without sleeping or publishing another telemetry update.
+    t.model.update(cx, |m, cx| {
+        let beta = m
+            .clusters
+            .iter()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        let coverage = m.coverage(beta);
+        let mut reads = super::FirstReads::default();
+        reads.observe(
+            beta,
+            &coverage,
+            None,
+            std::time::Instant::now() - super::FEED_START_TIMEOUT,
+        );
+        *m.first_reads.borrow_mut() = reads;
+        assert!(m.first_read_due());
+        assert_eq!(
+            m.card_block(beta, &coverage, None, None),
+            Some(super::CardState::Unavailable(
+                "Flint could not start reading this cluster.".into()
+            ))
+        );
+        cx.notify();
+    });
+    let row = t
+        .description(cx, "collapsed-cluster-dot-kind-beta")
+        .unwrap();
+    assert!(row.contains("\nUnavailable\n"), "{row}");
+    t.dispatch(cx, "workspace::ToggleClusterSidebar", json!(null))
+        .unwrap();
+    assert_eq!(
+        t.label(cx, "cluster-watching-kind-beta").as_deref(),
+        Some("unavailable")
+    );
 }
 
 // The owner saw rows jump as a cluster connected: a connecting row had no chip under its name
@@ -807,7 +843,7 @@ async fn a_sidebar_row_keeps_its_height_as_its_cluster_connects(cx: &mut TestApp
     set(cx, connected(), true);
     assert_eq!(
         t.label(cx, "cluster-watching-kind-beta").as_deref(),
-        Some("watching")
+        Some("starting")
     );
     assert_eq!(height(cx), disconnected, "connected and watching");
 

@@ -68,6 +68,7 @@ fn card_with(cluster: &str, state: CardState, failing: Option<u32>, feed: &str) 
         problems: counting.then(|| Arc::from([])),
         badge: counting.then(Default::default),
         complete: counting,
+        carried: false,
         server: format!("https://{cluster}"),
         state,
     }
@@ -306,7 +307,7 @@ fn a_blocked_member_shows_no_values_even_with_a_feed_on_the_board() {
         cluster: "a".into(),
         shown: "a".into(),
         tag: None,
-        blocked: Some("a now points at another server".into()),
+        blocked: Some(CardState::Blocked("a now points at another server".into())),
         telemetry: None,
         server: "https://a".into(),
         thresholds: Thresholds::default(),
@@ -317,6 +318,31 @@ fn a_blocked_member_shows_no_values_even_with_a_feed_on_the_board() {
     assert!(card.tiles.iter().all(|tile| tile.count.is_none()));
     assert_eq!(card.feed, None);
     assert_eq!(card.level, ThresholdLevel::Unknown);
+}
+
+#[test]
+fn paused_cards_are_muted_and_sign_in_and_timeout_warn() {
+    let theme = gpui_kit::component::Theme::default();
+    for (state, color) in [
+        (
+            CardState::blocked("paused".into(), true),
+            theme.muted_foreground,
+        ),
+        (CardState::blocked("sign in".into(), false), theme.warning),
+        (
+            CardState::Unavailable(crate::ui::dashboard::START_FAILED.into()),
+            theme.warning,
+        ),
+    ] {
+        let mut member = member_with_metrics("prod", MetricsCheck::Waiting, None);
+        member.blocked = Some(state.clone());
+        let card = card_with_read(member);
+        assert_eq!(card.note(), state.note());
+        assert_eq!(card.note_color(&theme), color);
+        assert!(!card.checked_in_full());
+        assert!(card.badge.is_none() && card.problems.is_none());
+        assert!(card.tiles.iter().all(|tile| tile.count.is_none()));
+    }
 }
 
 // In either watch mode a member's feed runs, so one not yet read is waiting for it (#715).

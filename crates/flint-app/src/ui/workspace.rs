@@ -2596,6 +2596,7 @@ impl Workspace {
         picked: Option<bool>,
         theme: &Theme,
     ) -> impl IntoElement {
+        let marker = status.marker(theme);
         let (label, corner) = cluster_dot_problem(label, status.problems, theme);
         let tip = (name.to_owned(), self.model.clone(), self.nav.clone());
         let picking = picked.is_some();
@@ -2638,7 +2639,7 @@ impl Workspace {
                 }
             })
             .relative()
-            .child(status.coverage.marker(theme))
+            .child(marker)
             .children(corner)
             .test_support()
     }
@@ -2667,18 +2668,44 @@ impl Workspace {
         let name = cluster.info.name.clone();
         let server = cluster.info.server.clone();
         let title = names.of(&name);
+        let dot = status
+            .marker(theme)
+            .id(SharedString::from(format!("cluster-dot-{name}")))
+            .flex_none()
+            .test_support();
         let SidebarStatus {
+            phase,
             coverage,
             problems,
             pinned,
             details,
         } = status;
-        let keep_badge = keep_view
-            .as_ref()
-            .and_then(|view| coverage.keep_badge(view));
+        let keep_badge = keep_view.as_ref().and_then(|view| {
+            coverage.keep_badge(view).map(|badge| {
+                phase
+                    .word()
+                    .map_or(badge, |word| keep_watching::for_session(word, view.session))
+            })
+        });
+        let state_chip = phase
+            .word()
+            .map(|word| (word, phase.warning()))
+            .or_else(|| coverage.state_chip());
         let keep_tip = keep_watching::view_tip(keep_view.as_ref(), false);
         // Kept watching while its background connection can't read it: why comes first, not
         // "watching in the background".
+        let keep_tip = match phase {
+            super::dashboard::cluster_card::ReadPhase::Starting => {
+                super::dashboard::CHECKING_CLUSTER.to_owned()
+            }
+            super::dashboard::cluster_card::ReadPhase::TimedOut => {
+                super::dashboard::START_FAILED.to_owned()
+            }
+            super::dashboard::cluster_card::ReadPhase::Unavailable => {
+                "This cluster cannot be checked.".to_owned()
+            }
+            _ => keep_tip,
+        };
         let keep_tip = match super::home::unreachable_text(&coverage, std::time::Instant::now()) {
             Some(why) if keep_badge.is_some() => {
                 let rest = keep_tip
@@ -2694,11 +2721,6 @@ impl Workspace {
         let host = cluster.info.server.as_deref().map(shown_host);
         let subtitle = names.subtitle(&name, host.as_deref());
         let shown_subtitle = names.subtitle_fitted(&name, host.as_deref(), subtitle_chars);
-        let dot = coverage
-            .marker(theme)
-            .id(SharedString::from(format!("cluster-dot-{name}")))
-            .flex_none()
-            .test_support();
 
         let tip = (name.clone(), self.model.clone(), self.nav.clone());
         let rename = name.clone();
@@ -2807,13 +2829,13 @@ impl Workspace {
                     // One chip slot on every row, filled or not, so a row keeps its height as
                     // its cluster connects: the keep-watching badge, else what the connection
                     // is doing.
-                    .child(match (keep_badge, coverage.state_chip()) {
+                    .child(match (keep_badge, state_chip) {
                         (Some(badge), _) => div()
                             .id(SharedString::from(format!("cluster-watching-{name}")))
                             .aria_label(badge.clone())
                             .pt_0p5()
                             .flex()
-                            .child(if coverage.watching() {
+                            .child(if coverage.watching() && !phase.warning() {
                                 Tag::secondary().outline().xsmall().child(badge)
                             } else {
                                 Tag::warning().outline().xsmall().child(badge)

@@ -75,6 +75,7 @@ async fn collapsed_cluster_dots_show_and_name_problems(cx: &mut TestAppContext) 
             (None, None, "demo"),
         ] {
             let status = SidebarStatus {
+                phase: crate::ui::dashboard::cluster_card::ReadPhase::Current,
                 coverage: Coverage::OffThisSession,
                 problems,
                 pinned: false,

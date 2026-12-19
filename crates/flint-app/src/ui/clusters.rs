@@ -1,10 +1,15 @@
 //! The app's view of the cluster list, updated from core events.
 
+use super::dashboard::{
+    FEED_START_TIMEOUT, FeedId,
+    cluster_card::{CardState, ReadPhase, unreadable_state},
+};
+use flint_core::telemetry::ClusterTelemetry;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flint_core::handle::{ActivationRefused, ReadPin};
 use flint_core::keep_watching::{KeepWatchView, KeepWatching, SessionKeepWatching};
@@ -27,7 +32,90 @@ use super::workspace::{WRITES_PAUSED_TIP, protection_text, server_text};
 /// The most automatic recording starts the model keeps for the alert center to announce.
 pub const MAX_AUTO_RECORDINGS_KEPT: usize = 16;
 
+#[derive(Default)]
+struct FirstReads(HashMap<String, PendingRead>);
+
+struct PendingRead {
+    generation: u64,
+    feed: Option<FeedId>,
+    source: Option<flint_core::cluster_status::FeedSource>,
+    deadline: Instant,
+    notified: bool,
+}
+
+impl FirstReads {
+    fn observe(
+        &mut self,
+        cluster: &ClusterSummary,
+        coverage: &Coverage,
+        telemetry: Option<&ClusterTelemetry>,
+        now: Instant,
+    ) -> ReadPhase {
+        let name = cluster.info.name.as_str();
+        let generation = cluster.generation;
+        if !matches!(
+            coverage,
+            Coverage::Watching { .. } | Coverage::Connecting { waiting_for: None }
+                // An admitted set member can be waiting for its slot before a feed is registered.
+                | Coverage::Idle | Coverage::NotWatched | Coverage::OffThisSession
+        ) {
+            self.0.remove(name);
+            return ReadPhase::Current;
+        }
+        let telemetry = telemetry.filter(|t| t.generation == generation);
+        let state = match telemetry {
+            None => CardState::Waiting,
+            Some(t) => unreadable_state(&t.snapshot.availability).unwrap_or(CardState::Live),
+        };
+        let phase = ReadPhase::of(Some(&state), telemetry.is_some_and(|t| t.carried));
+        if phase != ReadPhase::Starting {
+            self.0.remove(name);
+            return phase;
+        }
+        let source = match coverage {
+            Coverage::Watching { source } => Some(*source),
+            _ => None,
+        };
+        let feed = source.and_then(|_| telemetry.map(FeedId::of));
+        if let Some(pending) = self.0.get(name)
+            && pending.generation == generation
+            && pending.source == source
+            && pending.feed == feed
+        {
+            return if now >= pending.deadline {
+                ReadPhase::TimedOut
+            } else {
+                ReadPhase::Starting
+            };
+        }
+        self.0.insert(
+            name.to_owned(),
+            PendingRead {
+                generation,
+                source,
+                feed,
+                deadline: now + FEED_START_TIMEOUT,
+                notified: false,
+            },
+        );
+        ReadPhase::Starting
+    }
+
+    /// Wake even a sidebar on another screen when a silent feed misses its deadline.
+    fn due(&mut self, now: Instant) -> bool {
+        let mut due = false;
+        for pending in self.0.values_mut() {
+            if !pending.notified && now >= pending.deadline {
+                pending.notified = true;
+                due = true;
+            }
+        }
+        due
+    }
+}
+
 pub struct ClustersModel {
+    first_reads: std::cell::RefCell<FirstReads>,
     core: CoreHandle,
     pub clusters: Vec<ClusterSummary>,
     pub kubeconfig_errors: Vec<(PathBuf, String)>,
@@ -156,6 +244,7 @@ impl ClustersModel {
             startup_cluster,
             navigation_epoch: 0,
             picked: None,
+            first_reads: Default::default(),
             problem_counts: Default::default(),
             #[cfg(test)]
             sent: Vec::new(),
@@ -172,6 +261,11 @@ impl ClustersModel {
                     &mut self.clusters,
                     &snapshot.clusters,
                 );
+                self.first_reads.get_mut().0.retain(|name, pending| {
+                    self.clusters
+                        .iter()
+                        .any(|c| c.info.name == *name && c.generation == pending.generation)
+                });
                 self.kubeconfig_errors = snapshot.errors.clone();
                 self.kubeconfig_paths = snapshot.paths.clone();
                 self.loaded = true;
@@ -618,24 +712,66 @@ impl ClustersModel {
         self.presence_for_test.insert(cluster.to_owned(), presence);
     }
 
+    pub(super) fn first_read_due(&self) -> bool {
+        self.first_reads.borrow_mut().due(Instant::now())
+    }
+
+    /// Home, set members and the sidebar share a deadline for the same run of a feed.
+    pub(super) fn card_block(
+        &self,
+        cluster: &ClusterSummary,
+        coverage: &Coverage,
+        telemetry: Option<&ClusterTelemetry>,
+        blocked: Option<CardState>,
+    ) -> Option<CardState> {
+        if let Some(state) = blocked {
+            if matches!(state, CardState::Paused(_)) || !coverage.watching() {
+                self.first_reads.borrow_mut().0.remove(&cluster.info.name);
+            }
+            return Some(state);
+        }
+        self.read_phase(cluster, coverage, telemetry)
+            .timeout_state()
+    }
+
+    fn read_phase(
+        &self,
+        cluster: &ClusterSummary,
+        coverage: &Coverage,
+        telemetry: Option<&ClusterTelemetry>,
+    ) -> ReadPhase {
+        self.first_reads
+            .borrow_mut()
+            .observe(cluster, coverage, telemetry, Instant::now())
+    }
+
     pub fn sidebar_status(&self, cluster: &ClusterSummary) -> SidebarStatus {
         let coverage = self.coverage(cluster);
-        let problems = self.sidebar_problems(cluster, &coverage);
+        let (phase, problems) = self.sidebar_read(cluster, &coverage);
         SidebarStatus {
-            details: cluster_details(self, cluster, &coverage, problems),
+            details: cluster_details(self, cluster, &coverage, phase, problems),
+            phase,
             coverage,
             problems,
             pinned: self.is_pinned(&cluster.info.name),
         }
     }
 
-    fn sidebar_problems(
+    fn sidebar_read(
         &self,
         cluster: &ClusterSummary,
         coverage: &Coverage,
-    ) -> Option<ProblemBadge> {
-        self.problem_counts(cluster, coverage, false)
-            .and_then(ProblemBadge::from_counts)
+    ) -> (ReadPhase, Option<ProblemBadge>) {
+        let feed = self.current_feed(cluster, coverage);
+        let phase = match coverage {
+            Coverage::Idle | Coverage::NotWatched | Coverage::OffThisSession => ReadPhase::Current,
+            _ => coverage.display_phase(self.read_phase(cluster, coverage, feed.as_ref())),
+        };
+        let problems = feed
+            .as_ref()
+            .and_then(|feed| self.counts_for(cluster, feed))
+            .and_then(ProblemBadge::from_counts);
+        (phase, problems)
     }
 
     /// Keep the name separate so status changes never affect matching or recency.
@@ -674,16 +810,31 @@ impl ClustersModel {
         coverage: &Coverage,
         current_only: bool,
     ) -> Option<flint_core::problem_objects::SeverityCounts> {
+        let feed = self
+            .current_feed(cluster, coverage)
+            .filter(|feed| !(current_only && feed.carried))?;
+        self.counts_for(cluster, &feed)
+    }
+
+    fn current_feed(
+        &self,
+        cluster: &ClusterSummary,
+        coverage: &Coverage,
+    ) -> Option<ClusterTelemetry> {
         if !coverage.watching() {
             return None;
         }
-        let status = self
-            .core
+        self.core
             .cluster_status(&cluster.info.name)
-            .filter(|status| status.generation == cluster.generation)?;
-        let feed = status
+            .filter(|status| status.generation == cluster.generation)?
             .telemetry
-            .filter(|feed| !(current_only && feed.carried))?;
+    }
+
+    fn counts_for(
+        &self,
+        cluster: &ClusterSummary,
+        feed: &ClusterTelemetry,
+    ) -> Option<flint_core::problem_objects::SeverityCounts> {
         let mut cache = self.problem_counts.borrow_mut();
         if let Some((seen, counts)) = cache.get(&cluster.info.name)
             && Arc::ptr_eq(seen, &feed.snapshot)
@@ -933,7 +1084,14 @@ pub fn startup_cluster(requested: &str, clusters: &[ClusterSummary]) -> Option<C
 /// sidebar, Home and the cluster's own screens read it and work out none of their own.
 pub type Coverage = flint_core::cluster_status::Presence;
 
+impl SidebarStatus {
+    pub fn marker(&self, theme: &Theme) -> Div {
+        self.coverage.marker(theme, self.phase)
+    }
+}
+
 pub struct SidebarStatus {
+    pub phase: ReadPhase,
     pub coverage: Coverage,
     pub problems: Option<ProblemBadge>,
     pub pinned: bool,
@@ -1080,6 +1238,8 @@ pub enum DotShape {
 /// How a cluster's state is shown: its words, its dot and its name in the automation state. A
 /// table of the store's states, deciding none.
 pub trait CoverageView {
+    /// Keep connection details until a feed is up or its first read times out.
+    fn display_phase(&self, phase: ReadPhase) -> ReadPhase;
     fn label(&self) -> &'static str;
     /// [`Self::label`] in a sentence's case, as Home's cards and rows say it.
     fn word(&self) -> &'static str;
@@ -1090,8 +1250,15 @@ pub trait CoverageView {
     /// same height, so a row never changes height as its cluster connects.
     fn state_chip(&self) -> Option<(&'static str, bool)>;
     fn dot(&self, theme: &Theme) -> (Hsla, DotShape);
+    fn read_dot(&self, theme: &Theme, phase: ReadPhase) -> (Hsla, DotShape) {
+        match phase {
+            ReadPhase::Starting => (theme.muted_foreground, DotShape::Ring),
+            ReadPhase::Unavailable | ReadPhase::TimedOut => (theme.warning, DotShape::Square),
+            ReadPhase::Current => self.dot(theme),
+        }
+    }
     /// The row's marker, in the footprint of a dot, so rows do not shift between states.
-    fn marker(&self, theme: &Theme) -> Div;
+    fn marker(&self, theme: &Theme, phase: ReadPhase) -> Div;
     fn pulses(&self) -> bool;
     /// Its name in the automation state.
     #[cfg(any(test, feature = "automation"))]
@@ -1099,6 +1266,14 @@ pub trait CoverageView {
 }
 
 impl CoverageView for Coverage {
+    fn display_phase(&self, phase: ReadPhase) -> ReadPhase {
+        if self.watching() || (matches!(self, Self::Connecting { .. }) && phase.warning()) {
+            phase
+        } else {
+            ReadPhase::Current
+        }
+    }
+
     fn word(&self) -> &'static str {
         match self {
             Self::Watching { .. } | Self::Reconnecting { .. } => "watching",
@@ -1180,8 +1355,8 @@ impl CoverageView for Coverage {
         }
     }
 
-    fn marker(&self, theme: &Theme) -> Div {
-        let (color, shape) = self.dot(theme);
+    fn marker(&self, theme: &Theme, phase: ReadPhase) -> Div {
+        let (color, shape) = self.read_dot(theme, phase);
         match shape {
             DotShape::Filled if self.pulses() => div().size_2().child(
                 super::theme::status_dot(color, true)
@@ -1251,9 +1426,10 @@ fn cluster_details(
     model: &ClustersModel,
     cluster: &ClusterSummary,
     coverage: &Coverage,
+    phase: ReadPhase,
     problems: Option<ProblemBadge>,
 ) -> String {
-    let details = cluster_details_without_source(model, cluster, coverage, problems);
+    let details = cluster_details_without_source(model, cluster, coverage, phase, problems);
     format!("{details}\nfrom {}", cluster.info.source.display())
 }
 
@@ -1261,6 +1437,7 @@ fn cluster_details_without_source(
     model: &ClustersModel,
     cluster: &ClusterSummary,
     coverage: &Coverage,
+    phase: ReadPhase,
     problems: Option<ProblemBadge>,
 ) -> String {
     let name = &cluster.info.name;
@@ -1286,6 +1463,14 @@ fn cluster_details_without_source(
         ""
     };
     let state = match coverage {
+        _ if phase != ReadPhase::Current => format!(
+            "{state}\n{}{wait}{problems}{pin}",
+            if phase == ReadPhase::Starting {
+                "Starting"
+            } else {
+                "Unavailable"
+            }
+        ),
         Coverage::Connecting { .. } => format!("{}{wait}{problems}{pin}", coverage.label()),
         _ => format!("{state}\n{}{wait}{problems}{pin}", coverage.label()),
     };
@@ -1347,12 +1532,9 @@ fn following_tooltip(
                     // Read again as the watches change: the store says when they lost the server.
                     let _ = nav.read(cx);
                     let coverage = model.coverage(row);
-                    let details = cluster_details_without_source(
-                        model,
-                        row,
-                        &coverage,
-                        model.sidebar_problems(row, &coverage),
-                    );
+                    let (phase, problems) = model.sidebar_read(row, &coverage);
+                    let details =
+                        cluster_details_without_source(model, row, &coverage, phase, problems);
                     let source = &row.info.source;
                     Some((
                         format!("{details}\nfrom {}", source.display()),
@@ -1536,6 +1718,107 @@ mod tests {
 
     fn connecting() -> Coverage {
         Coverage::Connecting { waiting_for: None }
+    }
+
+    #[test]
+    fn a_watching_marker_only_turns_green_after_reading() {
+        use super::{DotShape, ReadPhase};
+        let theme = gpui_kit::component::Theme::default();
+        let marker = |phase| watching().read_dot(&theme, phase);
+        assert_eq!(
+            marker(ReadPhase::Starting),
+            (theme.muted_foreground, DotShape::Ring)
+        );
+        assert_eq!(
+            marker(ReadPhase::TimedOut),
+            (theme.warning, DotShape::Square)
+        );
+        assert_eq!(
+            marker(ReadPhase::Current),
+            (theme.success, DotShape::Filled)
+        );
+    }
+
+    #[test]
+    fn one_first_read_deadline_per_generation_and_feed() {
+        use super::{FEED_START_TIMEOUT, FirstReads, ReadPhase};
+        use flint_core::telemetry::{Availability, ClusterTelemetry};
+        use std::time::{Duration, Instant};
+
+        let mut reads = FirstReads::default();
+        let mut c = cluster("prod");
+        let start = Instant::now();
+        let end = start + FEED_START_TIMEOUT;
+        let kept = Coverage::Watching {
+            source: FeedSource::Kept,
+        };
+        let feed = || {
+            let mut t =
+                ClusterTelemetry::for_tests(Availability::Starting, Default::default(), false);
+            t.generation = 1;
+            t
+        };
+        for t in [None, Some(feed())] {
+            let mut reads = FirstReads::default();
+            assert_eq!(
+                reads.observe(&c, &kept, t.as_ref(), start),
+                ReadPhase::Starting
+            );
+            assert!(!reads.due(end - Duration::from_millis(1)));
+            assert_eq!(
+                reads
+                    .observe(&c, &kept, t.as_ref(), end - Duration::from_millis(1))
+                    .word(),
+                Some("starting")
+            );
+            assert!(reads.due(end));
+            assert!(!reads.due(end));
+            let expired = reads.observe(&c, &kept, t.as_ref(), end);
+            assert_eq!(expired, ReadPhase::TimedOut);
+            assert_eq!(
+                expired.timeout_state(),
+                Some(super::CardState::Unavailable(
+                    "Flint could not start reading this cluster.".into()
+                ))
+            );
+            assert_eq!(
+                reads.observe(&c, &kept, Some(&feed()), end),
+                ReadPhase::Starting
+            );
+        }
+        let mut t = feed();
+        std::sync::Arc::make_mut(&mut t.snapshot).availability = Availability::Checked;
+        t.carried = true;
+        assert_eq!(
+            reads.observe(&c, &kept, Some(&t), start),
+            ReadPhase::Starting
+        );
+        assert_eq!(reads.observe(&c, &kept, Some(&t), end), ReadPhase::TimedOut);
+        t.carried = false;
+        assert_eq!(reads.observe(&c, &kept, Some(&t), end), ReadPhase::Current);
+        assert_eq!(reads.observe(&c, &kept, None, end), ReadPhase::Starting);
+        c.generation += 1;
+        assert_eq!(
+            reads.observe(&c, &kept, Some(&t), end + FEED_START_TIMEOUT),
+            ReadPhase::Starting
+        );
+    }
+
+    #[test]
+    fn a_pause_or_sign_in_cancels_the_deadline() {
+        use super::{FEED_START_TIMEOUT, FirstReads, ReadPhase};
+        let c = cluster("qa");
+        let start = std::time::Instant::now();
+        for blocked in [needs_sign_in(), Coverage::Paused { connected: false }] {
+            let mut reads = FirstReads::default();
+            reads.observe(&c, &watching(), None, start);
+            reads.observe(&c, &blocked, None, start + FEED_START_TIMEOUT);
+            assert!(!reads.due(start + FEED_START_TIMEOUT));
+            assert_eq!(
+                reads.observe(&c, &watching(), None, start + FEED_START_TIMEOUT),
+                ReadPhase::Starting
+            );
+        }
     }
 
     // covers UP-32: connecting, reconnecting and waiting for a turn share a pulse.

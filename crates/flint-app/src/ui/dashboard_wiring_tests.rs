@@ -1553,7 +1553,6 @@ fn a_short_deployment_shows_while_daemonsets_cannot_be_read() {
                 status: KeepWatching::Watching,
                 unreachable: false,
                 card: Some(&card),
-                carried: false,
             }
         } else {
             MemberState::NotWatched
