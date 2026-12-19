@@ -2557,3 +2557,51 @@ fn a_retracted_summary_keeps_its_counts() {
     later.extend(combine_summaries(held));
     assert_eq!(later, [summary]);
 }
+
+fn on(cluster: &Arc<str>, mut problem: Problem) -> Problem {
+    problem.id.cluster = Arc::clone(cluster);
+    problem
+}
+
+#[test]
+fn summaries_held_again_leave_at_the_next_pass_or_after_the_message_told() {
+    let names: Vec<Arc<str>> = ["a", "b", "c"].map(Arc::from).into();
+    let problems: Vec<Vec<Problem>> = names
+        .iter()
+        .map(|name| (0..8).map(|n| on(name, node(&format!("n{n}")))).collect())
+        .collect();
+    let observe = |engine: &mut AlertEngine, minute, problems: &[Vec<Problem>]| {
+        for (name, problems) in names.iter().zip(problems) {
+            engine
+                .observe(name, at(minute), ClusterSnapshot::complete(problems))
+                .unwrap();
+        }
+        engine.take_fleet_summaries(at(minute))
+    };
+    let start = || {
+        let mut engine = AlertEngine::new(config());
+        assert!(observe(&mut engine, 0, &vec![Vec::new(); 3]).is_empty());
+        let held = observe(&mut engine, 10, &problems);
+        assert_eq!(held.len(), 2, "the first cluster's went out as its own");
+        (engine, held)
+    };
+
+    let (mut engine, held) = start();
+    engine.hold_again(held.clone(), false);
+    assert_eq!(observe(&mut engine, 11, &problems), held);
+    assert!(observe(&mut engine, 12, &problems).is_empty(), "once");
+    assert!(observe(&mut engine, 30, &problems).is_empty());
+
+    let (mut engine, held) = start();
+    engine.hold_again(held[1..].to_vec(), true);
+    assert!(observe(&mut engine, 11, &problems).is_empty());
+    assert!(observe(&mut engine, 14, &problems).is_empty());
+    assert_eq!(observe(&mut engine, 15, &problems), held[1..]);
+    assert!(observe(&mut engine, 30, &problems).is_empty());
+
+    // One that left meanwhile takes its counts with it.
+    let (mut engine, held) = start();
+    engine.forget(&held[0].cluster);
+    engine.hold_again(held.clone(), false);
+    assert_eq!(engine.take_fleet_summaries(at(11)), held[1..]);
+}

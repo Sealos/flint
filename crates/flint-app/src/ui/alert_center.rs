@@ -88,7 +88,8 @@ fn snooze_for(hours: u32) -> SignedDuration {
 }
 const TEST_TAG: &str = "flint-test-notification";
 
-/// The shortest time between two passes, so a burst of feed changes is one pass.
+/// The shortest time from the end of a pass to the next, so a burst of feed changes is one pass and
+/// a long pass is never followed by another at once.
 const PASS_GAP: Duration = Duration::from_secs(1);
 
 /// How long a cluster may have no feed before its history is dropped. A feed restarting on a
@@ -1151,8 +1152,12 @@ pub struct AlertCenter {
     /// What decides on alerts. A pass under way has it.
     judge: Option<AlertJudge>,
     running: Option<Running>,
-    /// A pass was asked for while one was under way.
+    /// A pass was asked for while one was under way or [`Self::resting`].
     pass_again: bool,
+    /// The last pass ended less than [`PASS_GAP`] ago, or failed less than [`PASS_EVERY`] ago.
+    resting: bool,
+    /// When the first of the latest passes to fail did, until one works.
+    failing_since: Option<Timestamp>,
     /// Whether any cluster may alert.
     enabled: bool,
     /// The global setting, which a cluster's own choice overrides.
@@ -1431,6 +1436,8 @@ impl AlertCenter {
             judge: Some(AlertJudge::new(AlertConfig::default())),
             running: None,
             pass_again: false,
+            resting: false,
+            failing_since: None,
             enabled: false,
             global: false,
             exceptions: 0,
@@ -1517,7 +1524,7 @@ impl AlertCenter {
         let revision = self.revision;
         cx.background_spawn(async move {
             saving.await;
-            let Ok((mut judge, judged)) = running.answer.recv().await else {
+            let Ok((mut judge, Some(judged))) = running.answer.recv().await else {
                 return;
             };
             let before = tracker.incidents();
@@ -1718,7 +1725,7 @@ impl AlertCenter {
     }
 
     /// Starts a pass over every cluster, judged in the background ([`pass`]). While one is under
-    /// way, another follows it instead.
+    /// way or has just ended, another follows after [`PASS_GAP`] instead.
     pub fn pass(&mut self, cx: &mut Context<Self>) {
         let now = Timestamp::now();
         let next_expiry = (self.model.read(cx).core().problem_suppressions().iter())
@@ -1729,7 +1736,7 @@ impl AlertCenter {
         if self.tracker.expire_snoozes(now) || rules_changed {
             cx.notify();
         }
-        let Some(mut judge) = self.judge.take() else {
+        let Some(judge) = self.judge.take_if(|_| !self.resting) else {
             self.pass_again = true;
             return;
         };
@@ -1746,27 +1753,40 @@ impl AlertCenter {
         };
         let (done, answer) = async_channel::bounded(1);
         cx.background_spawn(async move {
-            let judged = input.judge(&mut judge);
             // No one is left to take it once the center is gone.
-            let _ = done.try_send((judge, judged));
+            let _ = done.try_send(input.judge(judge));
         })
         .detach();
         let taken = answer.clone();
         let taking = cx.spawn(async move |this, cx| {
-            let answer = taken.recv().await;
-            let _ = this.update(cx, |this, cx| match answer {
-                Ok((judge, judged)) => this.judged(judge, judged, cx),
-                Err(_) => this.pass_failed(),
-            });
+            // A pass always answers, unless the app ends first.
+            let Ok(answer) = taken.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| this.answered(answer, cx));
         });
         self.running = Some(Running { answer, taking });
     }
 
-    /// Takes the answer of the pass under way, and starts the next if one was asked for.
-    fn judged(&mut self, mut judge: AlertJudge, judged: Judged, cx: &mut Context<Self>) {
+    /// Takes the answer of the pass under way.
+    fn answered(&mut self, (mut judge, judged): Answer, cx: &mut Context<Self>) {
         // This runs in that task, so it is let finish rather than dropped.
         if let Some(running) = self.running.take() {
             running.taking.detach();
+        }
+        let Some(judged) = judged else {
+            tracing::error!("an alert check failed; trying again in {PASS_EVERY:?}");
+            self.judge = Some(judge);
+            self.failing_since.get_or_insert_with(Timestamp::now);
+            // Nothing was checked, and what the pass was for is still to be judged.
+            self.tracker.checked.clear();
+            self.pass_again = true;
+            cx.notify();
+            self.rest(PASS_EVERY, cx);
+            return;
+        };
+        if self.failing_since.take().is_some() {
+            cx.notify();
         }
         let (view, _) = self.view(cx);
         let now = judged.now;
@@ -1777,20 +1797,32 @@ impl AlertCenter {
         super::alert_webhook::forward(&self.tracker.take_outbox(), now, cx);
         self.inbox_changed(before, cx);
         self.send(notifications, cx);
-        if std::mem::take(&mut self.pass_again) {
-            self.pass(cx);
-        }
+        self.rest(PASS_GAP, cx);
     }
 
-    /// The pass under way panicked and took the judge with it. Alerts go on with a new one, whose
-    /// first pass is a baseline.
-    fn pass_failed(&mut self) {
-        tracing::error!("an alert pass failed; alerts start over from what is wrong now");
-        if let Some(running) = self.running.take() {
-            running.taking.detach();
-        }
-        self.judge = Some(AlertJudge::new(AlertConfig::default()));
-        self.pass_again = false;
+    /// Starts no pass for `time`, then the one asked for meanwhile.
+    fn rest(&mut self, time: Duration, cx: &mut Context<Self>) {
+        self.resting = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(time).await;
+            let _ = this.update(cx, |this, cx| {
+                this.resting = false;
+                if std::mem::take(&mut this.pass_again) {
+                    this.pass(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// What the Alerts view says while checks fail.
+    fn failing_text(&self, now: Timestamp, zone: &jiff::tz::TimeZone) -> Option<String> {
+        let since = inbox::short_time(self.failing_since?, now, zone);
+        Some(format!(
+            "Alert checks have been failing since {since}. New problems and recoveries are not \
+             reported until a check works. Flint tries again every {} seconds.",
+            PASS_EVERY.as_secs()
+        ))
     }
 
     /// Follows up on a step of a pass that found the inbox at `before`. The badge and the list
@@ -2800,7 +2832,10 @@ fn alerts_label(global: bool, exceptions: usize) -> String {
 pub fn render_button(cx: &App) -> Option<impl IntoElement + use<>> {
     let center = cx.try_global::<Alerts>()?.0.clone();
     let state = center.read(cx);
-    let setting = alerts_label(state.global, state.exceptions);
+    let setting = match state.failing_since {
+        Some(_) => "Alerts: checks failing".to_owned(),
+        None => alerts_label(state.global, state.exceptions),
+    };
     let label: SharedString = match (state.note, state.tracker.unacknowledged_count()) {
         (Some(note), 0) => note.into(),
         (Some(note), count) => format!("{note} ({count})").into(),
@@ -2880,7 +2915,7 @@ pub(super) mod inbox;
 
 #[path = "alert_pass.rs"]
 mod pass;
-use pass::{AlertJudge, Held, Judged, PassInput, Running, Standing, View};
+use pass::{AlertJudge, Answer, Held, PassInput, Running, Standing, View};
 
 #[cfg(test)]
 #[path = "alert_center_tests.rs"]

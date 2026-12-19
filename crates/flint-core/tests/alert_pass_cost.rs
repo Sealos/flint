@@ -135,9 +135,13 @@ fn a_pass_over_unchanged_problems_allocates_nothing_per_problem() {
         };
         let before = ALLOCATIONS.load(Ordering::Relaxed);
         let started = std::time::Instant::now();
+        // The copy a caller keeps in case the pass fails.
+        let kept = engine.clone();
         engine.observe(&cluster, at(seconds), snapshot).unwrap();
         let took = started.elapsed();
-        (took, ALLOCATIONS.load(Ordering::Relaxed) - before)
+        let allocations = ALLOCATIONS.load(Ordering::Relaxed) - before;
+        drop(kept);
+        (took, allocations)
     };
     pass(0, &[]);
     // The first two see everything for the first time and fill what can be tracked.

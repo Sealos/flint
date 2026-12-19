@@ -17,6 +17,7 @@ use flint_core::suppressions::Suppression;
 use flint_core::telemetry::{
     Availability, KindCheck, MetricsCheck, TelemetrySnapshot, WatchedKind,
 };
+use flint_core::thresholds::Thresholds;
 use flint_e2e::fake_api::{FakeApiServer, Fault, Gvr, Options, WatchStep, write_kubeconfigs};
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, ClipboardItem, TestAppContext};
@@ -28,8 +29,9 @@ use super::super::support_tests::{WAIT, open_workspace, open_workspace_with, sta
 use flint_core::incident_history::IncidentStore;
 
 use super::inbox::Source;
+use super::pass::Judged;
 use super::{
-    ALL_KINDS, AlertCenter, AlertJudge, AlertOrigin, Delivery, Discovered, Judged, MAX_INCIDENTS,
+    ALL_KINDS, AlertCenter, AlertJudge, AlertOrigin, Delivery, Discovered, MAX_INCIDENTS,
     MutedClusters, Reading, Standing, View, check_origin, kept_reading, kept_watching, menu_row,
     out_of_scope_kinds, reading, send_batch, source_of, verified_discovery,
 };
@@ -137,6 +139,7 @@ pub(super) struct TrackerInput<'a> {
     pub(super) deliver: bool,
     pub(super) turned_off: u64,
     pub(super) rules: Vec<Suppression>,
+    pub(super) thresholds: Thresholds,
 }
 
 impl TrackerInput<'_> {
@@ -150,7 +153,7 @@ impl TrackerInput<'_> {
             deliver: self.deliver,
             turned_off: self.turned_off,
             rules: self.rules.clone(),
-            thresholds: Default::default(),
+            thresholds: self.thresholds,
         }
     }
 }
@@ -250,6 +253,7 @@ pub(super) fn input<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> Track
         deliver: true,
         turned_off: 0,
         rules: Vec::new(),
+        thresholds: Thresholds::default(),
     }
 }
 
@@ -1126,6 +1130,7 @@ fn pass_until(
     let deadline = std::time::Instant::now() + WAIT;
     loop {
         center.update(cx, |center, cx| center.pass(cx));
+        cx.executor().advance_clock(super::PASS_GAP);
         cx.run_until_parked();
         if center.read_with(cx, |center, _| done(center)) {
             return;
@@ -1599,6 +1604,7 @@ fn a_kept_cluster_waiting_its_first_turn_starts_its_outage_when_tried() {
         let input = TrackerInput {
             turned_off: 0,
             rules: Vec::new(),
+            thresholds: Thresholds::default(),
             watching: kept_watching(Some(&queued)),
             deliver: true,
             ..input(&second, Reading::NotWatched)
@@ -1611,6 +1617,7 @@ fn a_kept_cluster_waiting_its_first_turn_starts_its_outage_when_tried() {
         let input = TrackerInput {
             turned_off: 0,
             rules: Vec::new(),
+            thresholds: Thresholds::default(),
             watching: kept_watching(Some(&tried)),
             deliver: true,
             ..input(&second, Reading::NotWatched)
@@ -1855,6 +1862,7 @@ async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppConte
         let input = TrackerInput {
             turned_off: 0,
             rules: Vec::new(),
+            thresholds: Thresholds::default(),
             cluster: Arc::from("kind-alpha"),
             origin: AlertOrigin::of(&summary),
             label: "kind-alpha".to_owned(),
@@ -2167,6 +2175,7 @@ async fn a_stale_alert_click_does_not_override_a_later_navigation(cx: &mut TestA
         let input = TrackerInput {
             turned_off: 0,
             rules: Vec::new(),
+            thresholds: Thresholds::default(),
             cluster: Arc::from("kind-alpha"),
             origin: AlertOrigin::of(&summary),
             label: "kind-alpha".to_owned(),
@@ -2279,6 +2288,7 @@ async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppCon
         let input = TrackerInput {
             turned_off: 0,
             rules: Vec::new(),
+            thresholds: Thresholds::default(),
             cluster: Arc::from("kind-gamma"),
             origin: AlertOrigin::of(&summary),
             label: "kind-gamma".to_owned(),

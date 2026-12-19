@@ -814,7 +814,7 @@ impl Tracked {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct RateWindow {
     start: Timestamp,
     raised: u32,
@@ -874,19 +874,20 @@ impl RateWindow {
     }
 }
 
-#[derive(Debug)]
+/// Its large maps share their keys with a copy, so copying it costs no allocation per entry.
+#[derive(Clone, Debug)]
 struct ClusterState {
-    tracked: HashMap<AlertKey, Tracked>,
+    tracked: HashMap<Arc<AlertKey>, Tracked>,
     /// The kinds of problem that have had their first check.
     baselined: HashSet<ProblemKind>,
     /// Targets that could not be verified when their kind had its first check: a problem found
     /// there later was already present at that check, so it is baseline too.
-    baseline_pending: HashSet<AlertKey>,
+    baseline_pending: HashSet<Arc<AlertKey>>,
     /// The alert kinds whose first check was partial and that have not been fully checked since:
     /// a group the first full check finds was hidden at the first, so it is baseline too.
     baseline_partial: HashSet<ProblemKind>,
     /// When each present problem with a hold-down was first seen.
-    first_seen: HashMap<ProblemId, Timestamp>,
+    first_seen: HashMap<Arc<ProblemId>, Timestamp>,
     window: RateWindow,
     unavailable_since: Option<Timestamp>,
     unavailable_reported: bool,
@@ -953,7 +954,7 @@ struct HeldCounts {
 /// such as a lower threshold, cannot flood the desktop. Individual alerts stop at twice a
 /// cluster's limit, and warnings at half of that, so critical alerts always keep a share. One
 /// cluster's summary goes out as usual; the rest wait here and leave as one message.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct FleetBudget {
     start: Option<Timestamp>,
     raised: u32,
@@ -1003,14 +1004,19 @@ impl FleetBudget {
             return Some(event);
         }
         if let AlertEvent::Summary(summary) = &event {
-            let held = self.held.entry(Arc::clone(&summary.cluster)).or_default();
-            held.new = held.new.saturating_add(summary.new);
-            held.resolved = held.resolved.saturating_add(summary.resolved);
-            held.untracked = held.untracked.saturating_add(summary.untracked);
-            held.highest = held.highest.max(summary.highest);
+            self.hold(summary);
             return None;
         }
         Some(event)
+    }
+
+    /// Adds a cluster's summary to what waits for the combined one.
+    fn hold(&mut self, summary: &AlertSummary) {
+        let held = self.held.entry(Arc::clone(&summary.cluster)).or_default();
+        held.new = held.new.saturating_add(summary.new);
+        held.resolved = held.resolved.saturating_add(summary.resolved);
+        held.untracked = held.untracked.saturating_add(summary.untracked);
+        held.highest = held.highest.max(summary.highest);
     }
 
     /// Everything held, by cluster name and at most once per window.
@@ -1154,7 +1160,9 @@ struct Seen {
 }
 
 /// The alert decisions for a set of clusters; see the [module docs](self).
-#[derive(Debug, Default)]
+///
+/// A copy taken before a pass takes back all of that pass, and shares the names it holds.
+#[derive(Clone, Debug, Default)]
 pub struct AlertEngine {
     config: AlertConfig,
     clusters: HashMap<Arc<str>, ClusterState>,
@@ -1343,7 +1351,8 @@ impl AlertEngine {
     }
 
     /// What the app-wide budget held back, at most once per window. Call after each full pass.
-    /// [`combine_summaries`] makes them one message.
+    /// [`combine_summaries`] makes them one message, and [`Self::hold_again`] takes back those it
+    /// left out.
     pub fn take_fleet_summaries(&mut self, now: Timestamp) -> Vec<AlertSummary> {
         self.fleet.roll(now, &self.config);
         self.fleet.take_held()
@@ -1352,7 +1361,7 @@ impl AlertEngine {
     /// Takes back an event of the last pass that the caller could not use, because its cluster
     /// changed while the pass ran. Nothing is lost and nothing is sent twice: a pass that still
     /// finds the same sends it again. Give several back newest first. A [`FleetSummary`] is taken
-    /// back as the [`AlertSummary`] of each cluster in it.
+    /// back by [`Self::hold_again`].
     ///
     /// - A raised group is forgotten, so it raises again where it is still seen.
     /// - A resolved group is [`OpenAlertState::Unknown`], as after any gap in its data, so it
@@ -1376,7 +1385,7 @@ impl AlertEngine {
             }
             AlertEvent::Resolved(alert) => {
                 state.tracked.insert(
-                    alert.key.clone(),
+                    Arc::new(alert.key.clone()),
                     Tracked {
                         status: Status::Unknown,
                         raised: true,
@@ -1394,6 +1403,7 @@ impl AlertEngine {
                 window.pending_untracked += summary.untracked;
                 window.pending_highest = window.pending_highest.max(summary.highest);
                 window.summary_sent = false;
+                self.fleet.summaries = self.fleet.summaries.saturating_sub(1);
             }
             AlertEvent::ClusterUnavailable { .. } => {
                 state.unavailable_reported = false;
@@ -1408,6 +1418,18 @@ impl AlertEngine {
         }
     }
 
+    /// Takes back `unused` of the last [`Self::take_fleet_summaries`]. Their counts leave with the
+    /// next message about several clusters: at the next pass, or in the next window if this one's
+    /// message was `told` with the other clusters.
+    pub fn hold_again(&mut self, unused: Vec<AlertSummary>, told: bool) {
+        for summary in unused {
+            if self.clusters.contains_key(&summary.cluster) {
+                self.fleet.hold(&summary);
+            }
+        }
+        self.fleet.combined_sent = told;
+    }
+
     /// The groups tracked for a cluster, most urgent first.
     pub fn open(&self, cluster: &str) -> Vec<OpenAlert> {
         let Some(state) = self.clusters.get(cluster) else {
@@ -1417,7 +1439,7 @@ impl AlertEngine {
             .tracked
             .iter()
             .map(|(key, entry)| OpenAlert {
-                key: key.clone(),
+                key: AlertKey::clone(key),
                 state: if entry.status == Status::Unknown {
                     OpenAlertState::Unknown
                 } else {
@@ -1571,18 +1593,18 @@ impl AlertEngine {
             if raised {
                 events.push(AlertEvent::Raised(alert(cluster, key.clone(), &entry)));
             }
-            state.tracked.insert(key, entry);
+            state.tracked.insert(Arc::new(key), entry);
         }
 
         state.baseline_pending.extend(
             pass.unverified
                 .iter()
                 .filter(|key| first_checked.contains(&key.kind))
-                .cloned(),
+                .map(|key| Arc::new(key.clone())),
         );
         state
             .baseline_pending
-            .retain(|key| unverified.contains(key));
+            .retain(|key| unverified.contains(&**key));
         state.baseline_partial.extend(
             first_checked
                 .iter()
@@ -1754,7 +1776,7 @@ fn update_hold_downs<'a>(
         let first = match state.first_seen.get(&problem.id) {
             Some(first) => *first,
             None => {
-                state.first_seen.insert(problem.id.clone(), now);
+                state.first_seen.insert(Arc::new(problem.id.clone()), now);
                 now
             }
         };
@@ -1767,7 +1789,7 @@ fn update_hold_downs<'a>(
         }
     }
     state.first_seen.retain(|id, _| {
-        present.contains(id) || unchecked.contains(&id.kind) || coverage.partly(id.kind)
+        present.contains(&**id) || unchecked.contains(&id.kind) || coverage.partly(id.kind)
     });
     waiting
 }
@@ -1833,6 +1855,7 @@ fn update_tracked(
         Some((group.affected, group.summary))
     };
     state.tracked.retain(|key, entry| {
+        let key: &AlertKey = key;
         if coverage.unchecked.contains(&key.kind) {
             entry.status = Status::Unknown;
             return true;

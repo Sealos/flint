@@ -82,6 +82,8 @@ fn pass_until(
     let deadline = std::time::Instant::now() + WAIT;
     loop {
         center.update(cx, |center, cx| center.pass(cx));
+        // Past the rest after the pass before.
+        cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         if center.read_with(cx, |center, _| done(center)) {
             return;
@@ -138,6 +140,8 @@ async fn failed_job_with(cx: &mut TestAppContext, alerts: bool) -> (Vec<Vec<u8>>
     // More passes: an open alert is never sent again.
     for _ in 0..5 {
         center.update(cx, |center, cx| center.pass(cx));
+        // Past the rest after the pass before.
+        cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
     }
     let mut bodies = Vec::new();

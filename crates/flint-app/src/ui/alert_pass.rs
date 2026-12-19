@@ -14,10 +14,14 @@
 //!   reports it if it still holds. An alert of a cluster muted in between is recorded, not sent.
 //! - **Timed by its start.** Hold-downs, cooldowns and an incident's time count from when the
 //!   pass read the feeds, however late its answer is.
+//! - **All or nothing.** A pass runs on a copy of the judge. If it panics, the judge comes back as
+//!   it was before: open alerts stay open, nothing told is told again, and what the failed pass
+//!   would have found is found by the next one that works.
 
 // module-tests: alert_pass_tests.rs
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use flint_core::alerts::{
@@ -181,13 +185,31 @@ pub(super) struct PassInput {
 impl PassInput {
     /// Runs the pass. The feeds' snapshots are let go of here too: the last holder of one frees
     /// every problem in it.
-    pub(super) fn judge(self, judge: &mut AlertJudge) -> Judged {
-        let readings = self.held.iter().map(Held::reading);
-        Judged::of(judge, self.view, readings, &self.unacknowledged, self.now)
+    pub(super) fn judge(self, judge: AlertJudge) -> Answer {
+        let mut trial = judge.clone();
+        // On macOS a panic that leaves a background task ends the app. What it may leave half
+        // done is the copy, which is dropped.
+        let judged = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let readings = self.held.iter().map(Held::reading);
+            Judged::of(
+                &mut trial,
+                self.view,
+                readings,
+                &self.unacknowledged,
+                self.now,
+            )
+        }));
+        match judged {
+            Ok(judged) => (trial, Some(judged)),
+            Err(_) => (judge, None),
+        }
     }
 }
 
-/// The answer of a pass.
+/// The judge, with what the pass decided. `None` if the pass failed, with the judge as before it.
+pub(super) type Answer = (AlertJudge, Option<Judged>);
+
+/// What a pass decided.
 pub(super) struct Judged {
     /// What the UI thread knew as the pass started.
     view: View,
@@ -227,13 +249,13 @@ pub(super) struct Found {
 /// A pass under way.
 pub(super) struct Running {
     /// Gives the judge back with its answer, once.
-    pub(super) answer: async_channel::Receiver<(AlertJudge, Judged)>,
+    pub(super) answer: async_channel::Receiver<Answer>,
     /// Takes the answer on the UI thread.
     pub(super) taking: Task<()>,
 }
 
 /// Decides what to report from what each cluster's feed holds. It knows nothing of the inbox.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct AlertJudge {
     engine: AlertEngine,
     /// Follows the clusters whose notifications are off, so their incidents are recorded and
@@ -243,6 +265,9 @@ pub struct AlertJudge {
     pub(super) quiet: HashSet<Arc<str>>,
     pub(super) origins: HashMap<Arc<str>, AlertOrigin>,
     unwatched_since: HashMap<Arc<str>, Timestamp>,
+    /// Makes a pass panic once it has judged every cluster.
+    #[cfg(test)]
+    pub(super) panics: bool,
 }
 
 impl AlertJudge {
@@ -253,6 +278,8 @@ impl AlertJudge {
             quiet: HashSet::new(),
             origins: HashMap::new(),
             unwatched_since: HashMap::new(),
+            #[cfg(test)]
+            panics: false,
         }
     }
 
@@ -357,6 +384,8 @@ impl AlertJudge {
                 .events
                 .extend(events.map(|event| (Arc::clone(&input.cluster), event)));
         }
+        #[cfg(test)]
+        assert!(!self.panics, "a pass made to fail");
         found.fleet = [
             self.engine.take_fleet_summaries(now),
             self.quiet_engine.take_fleet_summaries(now),
@@ -607,17 +636,24 @@ impl AlertTracker {
             let notification = self.enter(event, &now.origin, &now.label, send, at);
             sent.extend(send.then_some(notification));
         }
-        for held in found.fleet {
-            let (mut to_send, mut to_record) = (Vec::new(), Vec::new());
+        for (cluster, event) in unused.iter().rev() {
+            judge.engine_of(cluster).retract(event);
+        }
+        let engines = [&mut judge.engine, &mut judge.quiet_engine];
+        for (engine, held) in engines.into_iter().zip(found.fleet) {
+            if held.is_empty() {
+                continue;
+            }
+            let (mut to_send, mut to_record, mut unused) = (Vec::new(), Vec::new(), Vec::new());
             for summary in held {
                 match standing(&summary.cluster) {
                     Some((then, now)) if then.deliver && now.sends(then) => to_send.push(summary),
                     Some(_) => to_record.push(summary),
-                    None => {
-                        unused.push((Arc::clone(&summary.cluster), AlertEvent::Summary(summary)))
-                    }
+                    None => unused.push(summary),
                 }
             }
+            let told = !to_send.is_empty() || !to_record.is_empty();
+            engine.hold_again(unused, told);
             for (summaries, send) in [(to_send, true), (to_record, false)] {
                 let Some(first) = summaries.first().map(|s| Arc::clone(&s.cluster)) else {
                     continue;
@@ -629,9 +665,6 @@ impl AlertTracker {
                     sent.extend(send.then_some(notification));
                 }
             }
-        }
-        for (cluster, event) in unused.iter().rev() {
-            judge.engine_of(cluster).retract(event);
         }
         sent
     }
