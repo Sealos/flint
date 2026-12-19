@@ -337,6 +337,34 @@ impl RecordingsView {
         self.opened.as_ref().map(|o| o.summary.id)
     }
 
+    /// The log rows in the last drawn viewport, for the automation state.
+    #[cfg(any(test, feature = "automation"))]
+    pub fn visible_log_lines(&self) -> Vec<String> {
+        let Some(opened) = &self.opened else {
+            return Vec::new();
+        };
+        let Load::Ready(read) = &opened.lines else {
+            return Vec::new();
+        };
+        let scroll = opened.log_scroll.0.borrow();
+        let Some(size) = scroll.last_item_size else {
+            return Vec::new();
+        };
+        if read.lines.is_empty() || size.contents.height <= px(0.) {
+            return Vec::new();
+        }
+        let height = size.contents.height / read.lines.len() as f32;
+        let top = -scroll.base_handle.offset().y;
+        let first = (top / height).floor() as usize;
+        let end = ((top + size.item.height) / height).ceil() as usize;
+        read.lines
+            .iter()
+            .take(end)
+            .skip(first)
+            .map(line_text)
+            .collect()
+    }
+
     /// The open timeline, once read.
     #[cfg(test)]
     pub fn timeline(&self) -> Option<&Load<Timeline>> {

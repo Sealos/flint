@@ -208,6 +208,7 @@ impl Workspace {
         Some(super::super::view_state::Main::Recordings {
             recording: view.opened_id().map(|id| id.0),
             listed: view.listed_state(),
+            visible_lines: view.visible_log_lines(),
             selected: view.selected().map(|summary| summary.id.0),
         })
     }
