@@ -696,7 +696,7 @@ fn connections_check(
     let held = Arc::new(held);
     move |to_come| {
         let (now, held) = (core.connection_identities(), held.clone());
-        let hold = hold.clone();
+        let (core, hold) = (core.clone(), hold.clone());
         Box::pin(async move {
             let now = now.await;
             let changed = held
@@ -705,10 +705,14 @@ fn connections_check(
                     reviewed.is_none() || now.get(cluster) != reviewed.as_ref()
                 })
                 .map(|(cluster, _)| FleetSkip::ConnectionChanged(cluster.clone()));
-            match (changed, hold) {
-                (None, Some(hold)) => hold.lost(to_come).await.map(FleetSkip::ConnectionEnded),
-                (changed, _) => changed,
-            }
+            let (None, Some(hold), Some(next)) = (&changed, hold, to_come.first().cloned()) else {
+                return changed;
+            };
+            // On the core's runtime: a front end polls a run on an executor of its own.
+            let lost = core
+                .on_runtime(async move { hold.lost(to_come).await })
+                .await;
+            lost.unwrap_or(Some(next)).map(FleetSkip::ConnectionEnded)
         })
     }
 }
