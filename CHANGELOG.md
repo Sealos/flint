@@ -1,5 +1,68 @@
 # Changelog
 
+## [0.13.0](https://github.com/Sealos/flint/compare/v0.12.1...v0.13.0) (2026-12-19)
+
+
+### Features
+
+* **alerts:** incident history with 30-day retention, recurrence, filters, timeline and handover export ([#1387](https://github.com/Sealos/flint/issues/1387)) ([e51b19a](https://github.com/Sealos/flint/commit/e51b19aa85fa87d70e879e8bd84220961d0f4b53))
+* **alerts:** open the alerts inbox from Show Alerts and bind Cmd-Shift-A ([#1363](https://github.com/Sealos/flint/issues/1363)) ([ddb97a7](https://github.com/Sealos/flint/commit/ddb97a71c29af850535e4ea2d65efd01c575da01))
+* **alerts:** raise an alert when a kept-watching cluster loses coverage ([#1379](https://github.com/Sealos/flint/issues/1379)) ([9d0982b](https://github.com/Sealos/flint/commit/9d0982b8fdd5634e9085acd244c9b42c7600b468))
+* **alerts:** send alerts to a webhook, off by default, with Slack and ntfy presets ([#1369](https://github.com/Sealos/flint/issues/1369)) ([7717161](https://github.com/Sealos/flint/commit/7717161c7b6f7e7d9a99ad638479c82d7d7edbc3))
+* **alerts:** show open alerts in a sidebar view with filters and row actions ([#1383](https://github.com/Sealos/flint/issues/1383)) ([6cde1cb](https://github.com/Sealos/flint/commit/6cde1cb2d9045834b306238279a6c0d9e5b2e669))
+* **app:** a warmer, quieter theme with one accent and text-only status ([#1360](https://github.com/Sealos/flint/issues/1360)) ([37959a4](https://github.com/Sealos/flint/commit/37959a49108da4ca338cbacde1c2f7cc67731ad3))
+* **app:** ask for a second press before the quit shortcut quits ([#1386](https://github.com/Sealos/flint/issues/1386)) ([287616d](https://github.com/Sealos/flint/commit/287616db692a7875fd692d767ca4cd25252712fc))
+* **app:** show a menu bar or tray item while clusters are kept watching ([#1366](https://github.com/Sealos/flint/issues/1366)) ([6ecacb9](https://github.com/Sealos/flint/commit/6ecacb9f428005d0608e3c85373f13127f1773f8))
+* **helm:** link resources and problems to their Helm release ([#1361](https://github.com/Sealos/flint/issues/1361)) ([98c6814](https://github.com/Sealos/flint/commit/98c68140303fedbeeffb2af788c36dd10d9af4f0))
+* **history:** keep a local log of every write and fleet run ([#1390](https://github.com/Sealos/flint/issues/1390)) ([539207f](https://github.com/Sealos/flint/commit/539207f8aada1ccbcca2ef0705f8d03f8307ce1a))
+* **home:** compact table mode, folded healthy clusters and Home filters ([#1365](https://github.com/Sealos/flint/issues/1365)) ([a54836d](https://github.com/Sealos/flint/commit/a54836db7bd853de52897d18272f1f9a301f006f))
+* **home:** group a workload failing on several clusters into one expandable problem row ([#1380](https://github.com/Sealos/flint/issues/1380)) ([6da3ea1](https://github.com/Sealos/flint/commit/6da3ea1fbadff2fea98c579ad89228ddc129fb7e))
+* **home:** lead the summary with problem counts, then coverage ([#1324](https://github.com/Sealos/flint/issues/1324)) ([93b5e6a](https://github.com/Sealos/flint/commit/93b5e6a1ff3916263f30102c8459e6b5b5c921dd))
+* **home:** make the summary counts show what they count ([#1391](https://github.com/Sealos/flint/issues/1391)) ([95c6382](https://github.com/Sealos/flint/commit/95c6382f832e0073f4ec72c42c2597aeecc2c370))
+* **home:** open the cluster's filtered list from a card count ([#1323](https://github.com/Sealos/flint/issues/1323)) ([d5832c0](https://github.com/Sealos/flint/commit/d5832c0ad5d5d947bd577826aa776b9d6098b177))
+* **home:** replay, compare and auto-record offer on problems and alerts ([#1471](https://github.com/Sealos/flint/issues/1471)) ([a4c4753](https://github.com/Sealos/flint/commit/a4c4753c6af0a3530f8a45dd78c8dc5911c324ce))
+* **home:** show what happened since you last looked from incident history ([#1377](https://github.com/Sealos/flint/issues/1377)) ([eca07c1](https://github.com/Sealos/flint/commit/eca07c1437accb69fe12a720a132fd1330bb281e))
+* **home:** sign in to clusters that share a credential source as one queue ([#1389](https://github.com/Sealos/flint/issues/1389)) ([e999bfb](https://github.com/Sealos/flint/commit/e999bfb2323e7078c1908014228e29f331e3b69c))
+* **home:** summarize Kubernetes version skew across watched clusters ([#1375](https://github.com/Sealos/flint/issues/1375)) ([35574a1](https://github.com/Sealos/flint/commit/35574a131ae02ac4ada4f596f856c167794a0860))
+* **karpenter:** show protection, limits and conditions ([#1364](https://github.com/Sealos/flint/issues/1364)) ([866455a](https://github.com/Sealos/flint/commit/866455adc839f93f50a5752338eec9ea26df8a43))
+* **logs:** one workload's logs across the clusters of a set ([#1382](https://github.com/Sealos/flint/issues/1382)) ([38bc092](https://github.com/Sealos/flint/commit/38bc0922f31b03013fdd7d4e901513cc961fc953))
+* **palette:** problems-first navigation with Go to Problem and Next/Previous Problem ([#1378](https://github.com/Sealos/flint/issues/1378)) ([a4777bb](https://github.com/Sealos/flint/commit/a4777bb6619b71aabc02e412a78dc64112bf7645))
+* **problems:** report Argo CD and Flux sync and reconciliation failures as problems ([#1388](https://github.com/Sealos/flint/issues/1388)) ([7250bf3](https://github.com/Sealos/flint/commit/7250bf3b705d207827952a9023bc801dbe3e4326))
+* **problems:** suppress problems with a reason and expiry, Helm pending threshold, rank new before old ([#1385](https://github.com/Sealos/flint/issues/1385)) ([f733c6d](https://github.com/Sealos/flint/commit/f733c6de19c242feed736d7ab4941fbbddb8a778))
+* **sets:** let a cluster set hold up to the watch limit, keeping Open Together and fleet runs at five ([#1472](https://github.com/Sealos/flint/issues/1472)) ([8702a3b](https://github.com/Sealos/flint/commit/8702a3b5d876d6c8befcc209a0d5a31e6af4a708))
+* **sets:** show Helm chart and app version drift across set members ([#1376](https://github.com/Sealos/flint/issues/1376)) ([3df9769](https://github.com/Sealos/flint/commit/3df97696f294ca0ad4ab2f85a0d6ab9df73f8879))
+
+
+### Bug Fixes
+
+* **alerts:** list an older Critical alert before newer warnings in a cluster menu ([#1351](https://github.com/Sealos/flint/issues/1351)) ([295d140](https://github.com/Sealos/flint/commit/295d140724f0f1a4c015b522d433dd9c1cf00ae9))
+* **app:** 15 px text again, Cmd +/- text size, and a calmer Since you last looked ([#1384](https://github.com/Sealos/flint/issues/1384)) ([b28d6f4](https://github.com/Sealos/flint/commit/b28d6f4721f09228c3ef044a7e49a41356371001))
+* **app:** keep the "N empty" row in place and open dimmed empty kinds below it ([#1291](https://github.com/Sealos/flint/issues/1291)) ([38d007d](https://github.com/Sealos/flint/commit/38d007d5be6e869ced663f33a9a3335ea022e120))
+* **app:** show Cancel and the target server as soon as a cluster starts connecting ([#1352](https://github.com/Sealos/flint/issues/1352)) ([bac2661](https://github.com/Sealos/flint/commit/bac2661f4db2fe96cb2558bbb8a457f764e7f439))
+* **ci:** name a focused sidebar button and stop leaking in problem object tests ([#1316](https://github.com/Sealos/flint/issues/1316)) ([cf1a6e8](https://github.com/Sealos/flint/commit/cf1a6e82f51db8d2e60d2970718a9659a9659d67))
+* **core:** keep watched clusters watched while a set opens and closes ([#1393](https://github.com/Sealos/flint/issues/1393)) ([a337ce9](https://github.com/Sealos/flint/commit/a337ce938a38547aa33ac1d1cb06dc5412267fe7))
+* **dashboard:** keep a card's recent metrics sample while a new feed waits for its first poll ([#1347](https://github.com/Sealos/flint/issues/1347)) ([3f1d13d](https://github.com/Sealos/flint/commit/3f1d13d2d04bbef84bcbd539ca76fe296f3f730d))
+* **dashboard:** scroll keyboard focus into view in every dashboard section ([#1370](https://github.com/Sealos/flint/issues/1370)) ([961e97e](https://github.com/Sealos/flint/commit/961e97e25acf7dea69def82a229721f79274b8fb))
+* **dock:** make the tab strip chevrons scroll one tab ([#1359](https://github.com/Sealos/flint/issues/1359)) ([0edf591](https://github.com/Sealos/flint/commit/0edf59141021279163663f87e14bc5dfc9e80b3d))
+* **helm:** select the failed release a problem or alert opens ([#1350](https://github.com/Sealos/flint/issues/1350)) ([0f7696b](https://github.com/Sealos/flint/commit/0f7696be10af6760e89a30a6ab0a1576bffc5889))
+* **home:** a keyboard row menu on problem rows with Logs, Record, Investigate and Snooze ([#1372](https://github.com/Sealos/flint/issues/1372)) ([a96d077](https://github.com/Sealos/flint/commit/a96d0779e50954e3e3b30960c531181d812139ad))
+* **home:** card sparklines show Collecting, usage share, a fitted axis and the collected span ([#1381](https://github.com/Sealos/flint/issues/1381)) ([13f8123](https://github.com/Sealos/flint/commit/13f8123b402fb9a1d8e3ec3d00e147808ee91108))
+* **home:** mute the waiting and no-metrics-server card notes ([#1367](https://github.com/Sealos/flint/issues/1367)) ([06390f9](https://github.com/Sealos/flint/commit/06390f938cb61840884974f3420f2ba08c9ebe4f))
+* **home:** name the clusters that need sign-in in the problems status ([#1293](https://github.com/Sealos/flint/issues/1293)) ([b7b1d24](https://github.com/Sealos/flint/commit/b7b1d24bb44a164900c7ddc3e4cc8f4bf6e57626))
+* **home:** raise a card's worry for warning events only above their threshold ([#1318](https://github.com/Sealos/flint/issues/1318)) ([6b3adfe](https://github.com/Sealos/flint/commit/6b3adfed584e81d3bc4d319505b9775c25340787))
+* **home:** restore Home focus after dialogs, record problems and move across cards from the keyboard ([#1325](https://github.com/Sealos/flint/issues/1325)) ([2a3df43](https://github.com/Sealos/flint/commit/2a3df432ebe320ac2cde1b1aedb67ac316f6b053))
+* **home:** show clusters that need sign-in as compact rows under Needs attention ([#1348](https://github.com/Sealos/flint/issues/1348)) ([2f0c366](https://github.com/Sealos/flint/commit/2f0c366f1b8b3a16e77670ae71f330e9f08c0373))
+* **home:** show problems across clusters above the card grid ([#1322](https://github.com/Sealos/flint/issues/1322)) ([d0ead87](https://github.com/Sealos/flint/commit/d0ead877dc2a16415197118cc37007247d15f348))
+* **lists:** show the filter's empty message before 'No problems found' with Problems on ([#1292](https://github.com/Sealos/flint/issues/1292)) ([d619685](https://github.com/Sealos/flint/commit/d6196850066f33368e4cb6b4d1de517d14175375))
+* **logs:** keep Wrap, Errors and Save pinned on a narrow toolbar and chip active filters ([#1358](https://github.com/Sealos/flint/issues/1358)) ([9941de8](https://github.com/Sealos/flint/commit/9941de84a885b3235f01cb2f08fc720eaff2e3b1))
+* **nav:** highlight Overview while the set dashboard is open ([#1362](https://github.com/Sealos/flint/issues/1362)) ([584644c](https://github.com/Sealos/flint/commit/584644ce0778c48b84710f4917e487484e984e0a))
+* **rollout:** stop following only the chosen rollout, in its own window ([#1356](https://github.com/Sealos/flint/issues/1356)) ([eff9ccd](https://github.com/Sealos/flint/commit/eff9ccd3fce2d2bfc7b3e6e08d1f42712ad04897)), closes [#1330](https://github.com/Sealos/flint/issues/1330)
+* **set-dashboard:** add View all to the problem list past 20 rows ([#1368](https://github.com/Sealos/flint/issues/1368)) ([c034a79](https://github.com/Sealos/flint/commit/c034a798aee3a28a0f836afce8df4a641d4d687b))
+* **set-dashboard:** let total tiles grow so labels and counts fit ([#1371](https://github.com/Sealos/flint/issues/1371)) ([16b1386](https://github.com/Sealos/flint/commit/16b138621bac69c5a20fe36b6f87fcf609b3713a))
+* **ui:** draw cluster colour tags as squares and keep tag colours apart from danger and warning ([#1319](https://github.com/Sealos/flint/issues/1319)) ([644e50e](https://github.com/Sealos/flint/commit/644e50e5549100774b0bce4f2bfdd092e17aa6f7))
+* **ui:** draw the destructive confirm button as danger and say Enter cancels ([#1354](https://github.com/Sealos/flint/issues/1354)) ([6cc12c4](https://github.com/Sealos/flint/commit/6cc12c4523866d29b5c83ff85bcfa98701088cfe))
+* **yaml:** ask before Cancel discards a changed draft ([#1355](https://github.com/Sealos/flint/issues/1355)) ([bfaab2e](https://github.com/Sealos/flint/commit/bfaab2e71716af8ff7720f60d1ab87b9b0572b43)), closes [#1328](https://github.com/Sealos/flint/issues/1328)
+
 ## [0.12.1](https://github.com/Sealos/flint/compare/v0.12.0...v0.12.1) (2026-12-17)
 
 
