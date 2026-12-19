@@ -98,12 +98,11 @@ fn up_103_restarts_on_clusters_only_kept_watching() -> Result<()> {
         "/main/coverage",
         Contains("2 watched · 2 fully checked".into()),
     )?;
-    for cluster in [A, B] {
-        app.wait_for(
-            "/main/problems/rows",
-            Any(json!({"cluster": cluster, "object": "StatefulSet demo/db"})),
-        )?;
-    }
+    // One row for both clusters.
+    app.wait_for(
+        "/main/problems/rows",
+        Any(json!({"object": "StatefulSet demo/db", "count": 2})),
+    )?;
 
     restart(&app)?;
     wait_for_state(&app, "connected")?;
