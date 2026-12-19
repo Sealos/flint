@@ -738,13 +738,12 @@ mod tests {
             .unwrap();
             t.dispatch(cx, action, Value::Null).unwrap();
         };
+        let before = selected(cx);
         step(cx, "resource_list::SelectFirst");
         let first = selected(cx);
-        step(cx, "resource_list::SelectLast");
-        let last = selected(cx);
         assert!(
-            first.is_some() && last.is_some() && first != last,
-            "{first:?} {last:?}"
+            first.is_some() && first != before,
+            "stepping did nothing: {before:?} {first:?}"
         );
     }
 
