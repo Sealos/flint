@@ -307,6 +307,47 @@ async fn a_cluster_left_out_before_its_turn_starts_nothing() {
     assert_eq!(plugin.starts().len(), before);
 }
 
+// A disconnect the person asked for outlives a connection of the action that never starts.
+#[tokio::test]
+async fn a_disconnect_is_kept_when_no_connection_starts() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    manager.disconnects.mark("plain");
+    // Up by its state, and yet with nothing to read through: no attempt starts over it.
+    let version = crate::cluster::ServerVersion {
+        git_version: "v1.30.0".into(),
+        platform: "linux/arm64".into(),
+    };
+    manager.cluster_mut("plain").unwrap().state = ConnectionState::Connected(version);
+    let opened = open(&mut manager, &["plain"]).unwrap();
+    assert!(matches!(state(&opened, "plain"), FleetSlotState::Failed(_)));
+    assert!(manager.disconnects.holds("plain"), "at once");
+    drop(opened);
+    sync(&mut manager);
+    assert!(manager.disconnects.holds("plain"));
+}
+
+// A click whose turn comes too late runs nothing, and the cluster's line says why.
+#[tokio::test]
+async fn a_skipped_sign_in_says_why() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    let opened = open(&mut manager, &["dev"]).unwrap();
+    let (asked, before) = (click(&opened, &manager), plugin.starts().len());
+    // A changed file waits to be read: nothing starts meanwhile.
+    manager.reread = true;
+    let clicked = Instant::now()
+        .checked_sub(Duration::from_millis(59_800))
+        .unwrap();
+    manager.sign_in_fleet(opened.id, asked, clicked).unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    manager.reread = false;
+    sync(&mut manager);
+    let failed = sign_in(&opened).failed.expect("says why");
+    assert!(failed.as_str().contains("too long ago"), "{failed}");
+    assert_eq!(plugin.starts().len(), before);
+}
+
 // A second action is refused, and says whether its clusters need nothing of the first.
 #[tokio::test]
 async fn a_second_action_is_told_apart_by_its_clusters() {

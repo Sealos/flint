@@ -5017,6 +5017,46 @@ async fn home_refuses_clusters_another_fleet_action_holds(cx: &mut TestAppContex
     t.click(cx, "cancel");
 }
 
+// covers UP-103: a cluster still connecting when the action was clicked is left out of it, though
+// it is up by the time the replica count is confirmed: nothing asked whose connection that is.
+#[gpui_kit::test]
+async fn a_cluster_still_connecting_at_the_click_is_left_out(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_with_problem(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &home.t;
+    let set_beta = |cx: &mut TestAppContext, state: ConnectionState| {
+        t.model.update(cx, |model, cx| {
+            let beta = model
+                .clusters
+                .iter_mut()
+                .find(|c| c.info.name == "kind-beta");
+            let was = std::mem::replace(&mut beta.unwrap().state, state);
+            cx.notify();
+            was
+        })
+    };
+    let up = set_beta(cx, ConnectionState::Connecting);
+    perform_home_fleet(cx, t, true);
+    let asks = wait_for_dialog(cx, t, "Scale web on these clusters").await;
+    assert!(
+        asks.text.contains("each of the 1 clusters"),
+        "{}",
+        asks.text
+    );
+    set_beta(cx, up);
+    t.type_text(cx, "5");
+    press_only_ok(cx, t).await;
+    wait_for_dialog(cx, t, "Scale web to 5: choose the clusters").await;
+    press_only_ok(cx, t).await;
+    let plan = wait_for_dialog(cx, t, "Scale web to 5 on 1 of 2 clusters?").await;
+    assert!(
+        plan.text.contains("kind-beta is still connecting"),
+        "{}",
+        plan.text
+    );
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 0);
+}
+
 // covers UP-103: clusters the core connected just now, before this window showed them gone, stay
 // connected through the review though no dialog asked for them.
 #[gpui_kit::test]

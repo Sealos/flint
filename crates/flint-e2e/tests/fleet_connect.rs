@@ -8,9 +8,12 @@ use std::time::{Duration, Instant};
 
 use flint_core::cluster_status::{FeedSource, Presence};
 use flint_core::events::Events;
-use flint_core::fleet::{FleetAction, FleetCancel, FleetObject, FleetPlan, FleetPreview};
+use flint_core::fleet::{
+    FleetAction, FleetCancel, FleetObject, FleetPlan, FleetPreview, FleetReport, FleetResult,
+    FleetSkip, FleetStatus,
+};
 use flint_core::fleet_connect::{FleetConnectTarget, FleetConnection, FleetSignIn, FleetSlotState};
-use flint_core::handle::{AdmittedMember, Command, CoreHandle, Event};
+use flint_core::handle::{AdmittedMember, Command, CoreHandle, Event, MemberStatus};
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatching, SignInTarget};
 use flint_core::port_forward::{ForwardRequest, ForwardState, ForwardTarget, PortForward};
 use flint_core::settings::ClusterPin;
@@ -276,6 +279,17 @@ impl Kept {
         Ok(self.handle().preview_fleet(plan).await)
     }
 
+    /// Runs `review` on `connection`.
+    async fn run(
+        &self,
+        review: FleetPreview,
+        _connection: &FleetConnection,
+        heard: impl FnMut(&FleetResult) + Send + 'static,
+    ) -> FleetReport {
+        let run = self.handle().run_fleet(review, FleetCancel::new(), heard);
+        tokio::time::timeout(WAIT, run).await.expect("in time")
+    }
+
     /// Whether a write to `name` can be reviewed now.
     async fn writable(&self, name: &str) -> bool {
         self.review(&[name])
@@ -336,6 +350,10 @@ async fn until_connected(connection: &FleetConnection, names: &[&str]) {
     for name in names {
         until_state(connection, name, |s| *s == FleetSlotState::Connected).await;
     }
+}
+
+fn connection_ended(name: &str) -> FleetStatus {
+    FleetStatus::Skipped(FleetSkip::ConnectionChanged(name.to_owned()))
 }
 
 fn refused(state: &FleetSlotState) -> bool {
@@ -949,6 +967,119 @@ async fn a_second_action_is_refused_on_the_clusters_the_first_holds() {
     let mut elsewhere = a;
     elsewhere.connection = b.connection;
     assert!(!refused(vec![elsewhere]).await.connected_apart);
+}
+
+/// `a` and `b` reviewed for one run, `b` signed in with a click for it.
+async fn reviewed_with_a_sign_in() -> (Kept, FleetConnection, FleetPreview) {
+    let kept = Kept::start(&[("b", Plugin("one")), ("c", Static)]).await;
+    let connection = kept.connect(&["a", "b"]).await.unwrap();
+    click(&connection, &["b"]).await.unwrap();
+    until_connected(&connection, &["a", "b"]).await;
+    let review = kept.review(&["a", "b"]).await.unwrap();
+    assert!(review.is_ready());
+    (kept, connection, review)
+}
+
+// covers UP-103: a connection that ended after the review, though nothing about the cluster
+// changed, stops the run before any write, also to the clusters before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_lost_after_the_review_stops_the_run_before_any_write() {
+    let (kept, connection, review) = reviewed_with_a_sign_in().await;
+    connection.leave_out("b");
+    let report = kept.run(review, &connection, |_| {}).await;
+    assert_eq!(replicas(kept.server("a")), 2, "{report:?}");
+    assert_eq!(replicas(kept.server("b")), 2);
+    let ended = connection_ended("b");
+    assert!(report.results.iter().all(|r| r.status == ended));
+}
+
+// covers UP-103: the same once a cluster was written: that one ends, and no later one is tried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_lost_during_the_run_stops_it_before_the_next_write() {
+    let (kept, connection, review) = reviewed_with_a_sign_in().await;
+    let connection = std::sync::Arc::new(connection);
+    let lost = connection.clone();
+    let heard = move |result: &FleetResult| {
+        if result.status == FleetStatus::RolledOut {
+            lost.leave_out("b");
+        }
+    };
+    let report = kept.run(review, &connection, heard).await;
+    let statuses: Vec<_> = report.results.into_iter().map(|r| r.status).collect();
+    assert_eq!(statuses, [FleetStatus::RolledOut, connection_ended("b")]);
+    assert_eq!(replicas(kept.server("a")), 5);
+    assert_eq!(replicas(kept.server("b")), 2);
+}
+
+// covers UP-103: a cluster set opened meanwhile connects its member under its own saved consent,
+// not on the action's one sign-in, and keeps it when the action ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_set_opened_meanwhile_keeps_its_member_after_the_action() {
+    let kept = Kept::start(&[("b", Plugin("one"))]).await;
+    let shown = kept.handle().keep_watching().await["b"].shown_sign_in;
+    let offer = kept
+        .handle()
+        .offer_keep_watching("b", shown.unwrap())
+        .await
+        .unwrap();
+    kept.handle()
+        .send(Command::ApproveKeepWatching(offer.approve()));
+    eventually(async || kept.handle().keep_watching().await["b"].sign_in == BackgroundSignIn::On)
+        .await;
+    kept.until_watched("b").await;
+    let connection = kept.connect(&["b"]).await.unwrap();
+    click(&connection, &["b"]).await.unwrap();
+    until_connected(&connection, &["b"]).await;
+    let before = kept.runs().len();
+
+    let pins = ["a", "b"].map(|name| ClusterPin::new(name, kept.server(name).url()));
+    let opened = kept.handle().open_running_set(pins.into()).await.unwrap();
+    assert_eq!(opened.members.len(), 2);
+    eventually(async || kept.writable("b").await).await;
+    assert_eq!(kept.runs().len(), before + 1, "a sign-in of its own");
+    drop(connection);
+    tokio::time::sleep(QUIET).await;
+    assert!(kept.writable("b").await);
+}
+
+// The same without saved consent: the member waits for a sign-in of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_set_without_consent_does_not_take_over_the_sign_in() {
+    let kept = Kept::start(&[("b", Plugin("one"))]).await;
+    let connection = kept.connect(&["b"]).await.unwrap();
+    click(&connection, &["b"]).await.unwrap();
+    until_connected(&connection, &["b"]).await;
+    let before = kept.runs().len();
+    let pins = ["a", "b"].map(|name| ClusterPin::new(name, kept.server(name).url()));
+    kept.handle().open_running_set(pins.into()).await.unwrap();
+    eventually(async || {
+        let reports = kept.handle().running_set().await;
+        reports
+            .iter()
+            .any(|r| r.cluster == "b" && matches!(r.status, MemberStatus::SignInNeeded { .. }))
+    })
+    .await;
+    assert!(!kept.writable("b").await);
+    assert_eq!(kept.runs().len(), before);
+}
+
+// covers UP-103: a plugin cluster selected earlier and switched away from signs in anew for the
+// action, as the step says, and is disconnected when that ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_replaces_the_connection_a_selection_left() {
+    let kept = Kept::start(&[("b", Plugin("one"))]).await;
+    kept.core.activate("b").await;
+    eventually(async || kept.writable("b").await).await;
+    kept.core.activate("a").await;
+    let before = kept.runs().len();
+    let connection = kept.connect(&["b"]).await.unwrap();
+    click(&connection, &["b"]).await.unwrap();
+    until_connected(&connection, &["b"]).await;
+    assert_eq!(kept.runs().len(), before + 1);
+    drop(connection);
+    eventually(async || last_state(&kept.events, "b").await == Some(ConnectionState::Disconnected))
+        .await;
+    assert_eq!(kept.status("b").await, KeepWatching::Watching);
 }
 
 // covers UP-103: the one cluster left of an action is admitted under the checks of a set's.
