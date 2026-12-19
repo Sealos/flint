@@ -52,6 +52,8 @@ async fn server() -> FakeApiServer {
     .await
     .unwrap();
     server.set_object(&deployments(), deployment());
+    // A write with a plugin's credential asks who it is first.
+    server.set_identity("casey");
     server
 }
 
@@ -262,7 +264,8 @@ impl Kept {
             namespace: Some("demo".to_owned()),
             name: "web".to_owned(),
         };
-        let mut plan = FleetPlan::new(FleetAction::Scale { to: 5 }, object, members).unwrap();
+        let mut plan = FleetPlan::new(FleetAction::Scale { to: 5 }, object, members)
+            .map_err(|e| e.to_string())?;
         for (pin, connection) in drawn {
             plan = plan
                 .with_drawn_connection(&pin.context, connection.unwrap())
