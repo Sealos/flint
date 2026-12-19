@@ -8,7 +8,7 @@ use kube::client::Body;
 use serde_json::json;
 
 use super::*;
-use crate::namespace_request_watch::IDLE;
+use crate::namespace_request_watch::{IDLE, idle};
 
 #[derive(Default)]
 struct Access {

@@ -268,6 +268,14 @@ fn counts_add_up_across_the_members_read_and_failures_carry_their_cluster() {
     assert_eq!((externals.covered, externals.of), (2, 2));
     let stores = count(&model, EsKind::SecretStore);
     assert_eq!(stores.text, "3, 1 failing");
+    let mut readiness: Vec<_> = model
+        .view_state()
+        .stores
+        .into_iter()
+        .map(|row| row.ready)
+        .collect();
+    readiness.sort_unstable();
+    assert_eq!(readiness, ["Not ready", "Ready", "Ready"]);
     // The same names on two clusters keep their own rows and element ids.
     let ids: Vec<_> = model.stores.iter().map(|s| s.id.clone()).collect();
     assert_eq!(ids.len(), 3);

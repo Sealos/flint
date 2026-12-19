@@ -461,8 +461,9 @@ jobs:
         # The website screenshots (site_shots.rs) run only when the site's images are refreshed.
         run: >
           cargo test -p flint-e2e --test app --locked -- --ignored
-          --skip up_41_shell_on_kind --skip up_70_74_port_forward_panel_on_kind
-          --skip up_71_72_helm_tab_on_kind --skip up_26_large_list_stays_responsive
+          --skip kind:: --skip m2_shell::up_41_shell_on_kind
+          --skip m3::up_51_52_edit_review_apply_and_conflict_on_kind
+          --skip up_26_large_list_stays_responsive
           --skip memory_stays_flat_under_churn_logs_and_a_shell --skip site_shots::
           2>&1 | tee "$RUNNER_TEMP/e2e.log"
       # For the pull request's Artifacts tab; the test-failures job publishes it. Every PR run

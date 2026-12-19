@@ -551,6 +551,12 @@ async fn header_sort_cycles_start_with_the_columns_default(cx: &mut TestAppConte
     ] {
         for (descending, names) in steps {
             click(cx, window, id);
+            assert!(
+                cx.update_window(window, |_, window, cx| {
+                    list.read(cx).focus_handle().is_focused(window)
+                })
+                .unwrap()
+            );
             let shown = state(cx, &list);
             assert_eq!(
                 shown

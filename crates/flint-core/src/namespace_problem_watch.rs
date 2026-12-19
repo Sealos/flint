@@ -14,7 +14,7 @@ use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 use crate::cluster::Target;
 use crate::dashboard::{ProblemCategory, ProblemSnapshot, ProblemSummariser};
-use crate::namespace_request_watch::idle;
+use crate::namespace_request_watch::NamespaceReports;
 use crate::problems::{Classifier, ProblemWaits};
 use crate::telemetry::{NamespaceProblemLane, RequestGate, TelemetryTiming};
 
@@ -99,20 +99,15 @@ impl ProblemWatch {
         let opened = self.opened.clone();
         let current = Arc::new(AtomicBool::new(true));
         let report = Reports {
-            totals: totals.clone(),
+            totals,
             current: current.clone(),
         };
         let task = tokio::spawn(async move {
-            loop {
-                while totals.receiver_count() == 0 {
-                    opened.notified().await;
-                }
-                tokio::select! {
-                    () = idle(&totals, &opened) => {}
-                    () = source.run(scope.clone(), waits.clone(), &report) => break,
-                }
-                report.send(NamespaceProblemCounts::default());
-            }
+            report
+                .while_observed(&opened, || {
+                    source.run(scope.clone(), waits.clone(), &report)
+                })
+                .await;
         });
         self.running = Some((task, current));
     }
@@ -129,7 +124,13 @@ impl ProblemWatch {
         if let Some((task, current)) = self.running.take() {
             current.store(false, Ordering::Release);
             task.abort();
-            publish(&self.totals, NamespaceProblemCounts::default(), || true);
+            self.totals.send_if_modified(|old| {
+                if **old == NamespaceProblemCounts::default() {
+                    return false;
+                }
+                *old = Arc::default();
+                true
+            });
         }
     }
 }
@@ -140,30 +141,7 @@ impl Drop for ProblemWatch {
     }
 }
 
-struct Reports {
-    totals: watch::Sender<Arc<NamespaceProblemCounts>>,
-    current: Arc<AtomicBool>,
-}
-
-impl Reports {
-    fn send(&self, next: NamespaceProblemCounts) {
-        publish(&self.totals, next, || self.current.load(Ordering::Acquire));
-    }
-}
-
-fn publish(
-    totals: &watch::Sender<Arc<NamespaceProblemCounts>>,
-    next: NamespaceProblemCounts,
-    current: impl FnOnce() -> bool,
-) {
-    totals.send_if_modified(|old| {
-        if !current() || **old == next {
-            return false;
-        }
-        *old = Arc::new(next);
-        true
-    });
-}
+type Reports = NamespaceReports<NamespaceProblemCounts>;
 
 struct Source {
     suppressions: crate::suppressions::Feed,

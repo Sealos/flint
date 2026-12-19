@@ -311,6 +311,7 @@ async fn no_contexts_explains_where_flint_looked(cx: &mut TestAppContext) {
         .update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("main-no-contexts").is_some());
+            assert!(window.try_find("main-kubeconfig-paths").is_some());
             assert!(window.try_find("kubeconfig-open-settings").is_some());
             let env = window.find("kubeconfig-env").bounds();
             let side = window.find("kubeconfig-empty").bounds();
