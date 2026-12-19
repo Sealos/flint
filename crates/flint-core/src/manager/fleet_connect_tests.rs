@@ -10,7 +10,7 @@ use crate::auth_plugin::tests::FakePlugin;
 use crate::cluster_sets::MAX_OPEN_TOGETHER_MEMBERS;
 use crate::fleet_connect::{FleetConnectTarget, FleetOpened, FleetSignIn, FleetSlotState};
 use crate::handle::ConnectionState;
-use crate::keep_watching::KeepWatching;
+use crate::keep_watching::{KeepWatching, SignInTarget};
 
 const SERVER: &str = "http://127.0.0.1:1";
 
@@ -81,7 +81,7 @@ fn slot_state(manager: &ClusterManager, id: &str) -> ConnectionState {
 async fn letting_go_puts_the_slot_back_and_leaves_the_watch() {
     let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
     let mut manager = watched(&plugin, &config).await;
-    let feed = manager.keep.feeds["plain"].attempt;
+    let feed = manager.kept_attempt("plain");
     let opened = open(&mut manager, &["plain"]).unwrap();
     land(&mut manager, "plain").await;
     sync(&mut manager);
@@ -93,7 +93,7 @@ async fn letting_go_puts_the_slot_back_and_leaves_the_watch() {
     assert_eq!(slot_state(&manager, "plain"), ConnectionState::Disconnected);
     let slot = manager.cluster("plain").unwrap();
     assert!(slot.client.is_none() && slot.write_credential.is_none());
-    assert_eq!(manager.keep.feeds["plain"].attempt, feed, "the same feed");
+    assert_eq!(manager.kept_attempt("plain"), feed, "the same feed");
     assert_eq!(manager.active.as_deref(), Some("other"));
 }
 
@@ -168,7 +168,7 @@ async fn more_clusters_than_a_run_takes_connect_none() {
 async fn a_cluster_without_a_live_feed_is_refused() {
     let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
     let mut manager = watched(&plugin, &config).await;
-    let attempt = manager.keep.feeds["plain"].attempt;
+    let (attempt, _) = manager.kept_attempt("plain").unwrap();
     manager.kept_failed("plain", attempt);
     let opened = open(&mut manager, &["plain"]).unwrap();
     assert!(matches!(
@@ -189,7 +189,7 @@ async fn a_click_that_no_longer_holds_runs_nothing() {
     let now = Instant::now();
     let late = now.checked_sub(Duration::from_secs(61)).unwrap();
 
-    let mut click = |id, target: &_, revoked, at| {
+    let mut click = |id, target: &SignInTarget, revoked, at| {
         let clicked = manager.sign_in_fleet(id, vec![(target.clone(), revoked)], at);
         sync(&mut manager);
         clicked
