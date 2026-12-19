@@ -55,7 +55,7 @@ pub(in crate::ui) const NO_FEED_HINT: &str = "CPU and memory columns appear whil
      overview is open or the cluster is watched in the background.";
 
 /// Room for the widest usual value, such as `1048576Mi`.
-const USAGE_CHARS: usize = 9;
+pub(in crate::ui) const USAGE_CHARS: usize = 9;
 
 /// Room, in characters, for the bar before the value.
 pub(in crate::ui) const BAR_CHARS: usize = 7;
@@ -139,6 +139,34 @@ impl UsageSubject {
             _ => return None,
         };
         Some(Self::Workloads(chain))
+    }
+}
+
+/// Owned by the visible pane, independently of its long-lived telemetry subscription.
+#[derive(Default)]
+pub(in crate::ui) struct UsageInterest(Option<flint_core::telemetry::SideInterest>);
+
+impl UsageInterest {
+    pub(in crate::ui) fn show(
+        &mut self,
+        core: &flint_core::CoreHandle,
+        cluster: &str,
+        subject: Option<UsageSubject>,
+    ) {
+        if let Some(need) = subject.as_ref().and_then(UsageSubject::need) {
+            self.0
+                .get_or_insert_with(|| core.want_side_reads(cluster, need));
+        } else {
+            self.clear();
+        }
+    }
+
+    pub(in crate::ui) fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    pub(in crate::ui) fn held(&self) -> bool {
+        self.0.is_some()
     }
 }
 
@@ -759,6 +787,10 @@ impl ListUsage {
         if !self.shows_columns() || server.is_empty() {
             return Arc::clone(server);
         }
+        self.with_usage(server)
+    }
+
+    pub(in crate::ui) fn with_usage(&mut self, server: &Arc<[Column]>) -> Arc<[Column]> {
         if let Some((known, with_usage)) = &self.columns
             && Arc::ptr_eq(known, server)
         {

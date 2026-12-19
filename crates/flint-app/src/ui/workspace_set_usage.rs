@@ -24,6 +24,7 @@ pub(super) struct SetUsage {
     follow: Task<()>,
     /// Keeps the members' pod usage polled while the open kind shows it.
     interests: SideInterests,
+    covered: bool,
 }
 
 impl Default for SetUsage {
@@ -34,11 +35,46 @@ impl Default for SetUsage {
             revoked: 0,
             follow: Task::ready(()),
             interests: SideInterests::default(),
+            covered: false,
         }
     }
 }
 
 impl Workspace {
+    /// Home and Alerts keep the underlying panes alive. A single list and detail
+    /// take their interest again when rendered. Set members are held together
+    /// here, so also refresh them on uncover, even without a telemetry update.
+    pub(in crate::ui::workspace) fn sync_usage_visibility(&mut self, cx: &mut Context<Self>) {
+        let hidden = self.usage_panes_covered(cx);
+        let set = self.sets.running.as_ref();
+        let detail_alone = self.set_detail_alone();
+        if (hidden || detail_alone || set.is_some())
+            && let Some(list) = &self.list
+            && list.read(cx).usage_interest.held()
+        {
+            list.update(cx, |list, _| list.usage_interest.clear());
+        }
+        if (hidden || (self.narrow && self.list_in_front) || self.detail_hidden_by_menu(cx))
+            && let Some(detail) = &self.detail
+            && detail.read(cx).usage_interest.held()
+        {
+            detail.update(cx, |detail, _| detail.usage_interest.clear());
+        }
+        if set.is_some_and(|run| run.usage.covered != (hidden || detail_alone)) {
+            self.hold_set_usage(cx);
+        }
+    }
+
+    fn usage_panes_covered(&self, cx: &App) -> bool {
+        self.home_shown(cx)
+            || self.local_screen_open()
+            || self.dock_maximized
+            || self.sets.running.as_ref().map_or_else(
+                || self.dashboard.is_some() || self.external_secrets.is_some(),
+                |run| run.dashboard.is_some() || run.external_secrets.is_some(),
+            )
+    }
+
     /// Replace the subscription when admission or settings change. Its first notification
     /// reads the current feeds, even if the change comes between metrics polls.
     pub(in crate::ui::workspace) fn refresh_set_usage(&mut self, cx: &mut Context<Self>) {
@@ -144,7 +180,7 @@ impl Workspace {
         let Some(run) = &self.sets.running else {
             return;
         };
-        let covered = run.dashboard.is_some() || run.external_secrets.is_some();
+        let covered = self.usage_panes_covered(cx) || self.set_detail_alone();
         let need = UsageSubject::of(&run.kind)
             .as_ref()
             .and_then(UsageSubject::need)
@@ -165,6 +201,7 @@ impl Workspace {
         };
         let core = self.model.read(cx).core().clone();
         let run = self.sets.running.as_mut().expect("open set");
+        run.usage.covered = covered;
         match need {
             Some(need) => {
                 run.usage

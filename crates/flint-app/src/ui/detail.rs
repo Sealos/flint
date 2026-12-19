@@ -273,9 +273,10 @@ pub struct DetailView {
     _yaml: Task<()>,
     /// A pod's, node's or workload's use, from the cluster feed's metrics poll.
     usage: usage::DetailUsage,
-    /// Follows that poll. Makes no request.
     /// What the Usage section reads: a pod's, a node's or a workload's pods' use.
     usage_subject: Option<UsageSubject>,
+    pub(in crate::ui) usage_interest: super::list_usage::UsageInterest,
+    /// Keeps following telemetry while covered, without requesting a poll.
     _usage: Task<()>,
 }
 
@@ -330,12 +331,7 @@ impl DetailView {
             Some(subject) => {
                 let (core, cluster) = (core.clone(), object.cluster.clone());
                 let mut updates = core.telemetry_updates();
-                // The feed polls pod usage only while something shows it.
-                let interest = subject
-                    .need()
-                    .map(|need| core.want_side_reads(&cluster, need));
                 cx.spawn(async move |this, cx| {
-                    let _interest = interest;
                     let mut last: Option<UsageSource> = None;
                     while updates.changed().await {
                         let telemetry = core.telemetry(&cluster);
@@ -418,6 +414,7 @@ impl DetailView {
             _yaml: Task::ready(()),
             usage: usage::DetailUsage::default(),
             usage_subject,
+            usage_interest: Default::default(),
             _usage: follow_usage,
         };
         view.refresh(window, cx);
@@ -2320,6 +2317,8 @@ fn timestamp_age(text: &str, now: i64) -> Option<String> {
 
 impl Render for DetailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.usage_interest
+            .show(&self.core, &self.object.cluster, self.usage_subject);
         self.follow_access(cx);
         self.finish_focus_return(window, cx);
         let theme = cx.theme().clone();

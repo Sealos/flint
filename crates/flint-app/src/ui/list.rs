@@ -385,7 +385,8 @@ pub struct ResourceList {
     _tick: Task<()>,
     /// CPU and memory columns, for pods and nodes.
     usage: ListUsage,
-    /// Follows the cluster feed's metrics poll. Makes no request.
+    pub(in crate::ui) usage_interest: super::list_usage::UsageInterest,
+    /// Keeps following telemetry while covered, without requesting a poll.
     _usage: Task<()>,
     namespace_summary: Arc<NamespaceSummary>,
     shown_namespace_summary: Arc<NamespaceSummary>,
@@ -425,12 +426,7 @@ impl ResourceList {
             Some(subject) => {
                 let (core, cluster) = (core.clone(), cluster.clone());
                 let mut updates = core.telemetry_updates();
-                // The feed polls pod usage only while something shows it.
-                let interest = subject
-                    .need()
-                    .map(|need| core.want_side_reads(&cluster, need));
                 cx.spawn(async move |this, cx| {
-                    let _interest = interest;
                     let mut last: Option<UsageSource> = None;
                     while updates.changed().await {
                         let telemetry = core.telemetry(&cluster);
@@ -568,6 +564,7 @@ impl ResourceList {
             _compute: Task::ready(()),
             _tick: tick,
             usage,
+            usage_interest: Default::default(),
             _usage: follow_usage,
             namespace_summary: Arc::default(),
             shown_namespace_summary: Arc::default(),
@@ -1628,13 +1625,44 @@ impl ResourceList {
     /// spare width goes to the metric columns. With a row selected its detail is open beside the
     /// list: the columns fit the pane ([`fit_beside_detail`]) and stretch to fill its width.
     fn layout(&self, available: Option<f32>) -> Vec<(usize, f32)> {
-        let columns = &self.shown_columns;
+        self.layout_columns(&self.shown_columns, available)
+    }
+
+    // Waiting for the first poll (or resuming after a pause) hides the columns.
+    // Ask whether they would fit, so that waiting neither prevents a read nor
+    // restarts one each time a narrow list's values expire.
+    fn usage_fits(&mut self, available: Option<f32>) -> bool {
+        if self.selected.is_none() || self.shown.columns.is_empty() {
+            return true;
+        }
+        let visible = |columns: &[flint_core::Column], drawn: &[(usize, f32)]| {
+            drawn
+                .iter()
+                .any(|&(i, _)| list_usage::is_usage(columns[i].role))
+        };
+        if self.shown_columns.len() > self.shown.columns.len() {
+            return visible(&self.shown_columns, &self.drawn);
+        }
+        let columns = self.usage.with_usage(&self.shown.columns);
+        visible(&columns, &self.layout_columns(&columns, available))
+    }
+
+    fn layout_columns(
+        &self,
+        columns: &[flint_core::Column],
+        available: Option<f32>,
+    ) -> Vec<(usize, f32)> {
         let width = |chars: usize| chars as f32 * CHAR_WIDTH + CELL_PADDING;
         let mut drawn: Vec<_> = list_model::drawn_columns(columns, self.show_wide, self.node_pools)
             .into_iter()
             .map(|i| {
                 let column = &columns[i];
-                (i, column_width(column, self.widths.chars(i, column)))
+                let chars = if i >= self.shown_columns.len() {
+                    list_usage::USAGE_CHARS + list_usage::BAR_ROOM_CHARS
+                } else {
+                    self.widths.chars(i, column)
+                };
+                (i, column_width(column, chars))
             })
             .collect();
         if let Some(room) = available {
@@ -3140,6 +3168,9 @@ impl Render for ResourceList {
             });
         }
         self.drawn = self.layout(available);
+        let subject = UsageSubject::of(&self.kind)
+            .filter(|subject| subject.need().is_some() && self.usage_fits(available));
+        self.usage_interest.show(&self.core, &self.cluster, subject);
         self.resort_if_drawn_changed(cx);
         let total_width: f32 = self.drawn.iter().map(|(_, w)| w).sum();
         let open_menu = row_menu::drawn_row_menu(self, window, cx);
