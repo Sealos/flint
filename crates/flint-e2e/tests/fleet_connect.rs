@@ -1104,7 +1104,8 @@ async fn a_sign_in_replaces_the_connection_a_selection_left() {
     let kept = Kept::start(&[("b", Plugin("one"))]).await;
     kept.core.activate("b").await;
     eventually(async || kept.writable("b").await).await;
-    kept.core.activate("a").await;
+    // Its discovery is kept, so nothing is heard of it again.
+    kept.handle().send(Command::Activate("a".to_owned()));
     let before = kept.runs().len();
     let connection = kept.connect(&["b"]).await.unwrap();
     click(&connection, &["b"]).await.unwrap();
