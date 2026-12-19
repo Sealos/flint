@@ -101,6 +101,8 @@ pub(super) struct SignInGroup {
     later: Vec<String>,
     /// Those of `now`, then those of `later`.
     targets: Vec<SignInTarget>,
+    /// [`afterwards`] for the clusters of `now`.
+    after: String,
 }
 
 impl SignInGroup {
@@ -141,6 +143,7 @@ pub(super) fn groups<'a>(
         target: SignInTarget,
         command: String,
         credential: SharedCredential,
+        resumes: bool,
     }
     let mut order: Vec<(u64, Reason)> = Vec::new();
     let mut found: HashMap<(u64, Reason), Vec<Member>> = HashMap::new();
@@ -164,6 +167,7 @@ pub(super) fn groups<'a>(
             target: target(sign_in),
             command: command.clone(),
             credential,
+            resumes: sign_in.resumes,
         });
     }
     order
@@ -181,6 +185,11 @@ pub(super) fn groups<'a>(
                 command,
                 now: shown(&now),
                 later: shown(&later),
+                after: afterwards(
+                    &now.iter()
+                        .map(|m| (m.shown.clone(), m.resumes))
+                        .collect::<Vec<_>>(),
+                ),
                 targets: now.into_iter().chain(later).map(|m| m.target).collect(),
             })
         })
@@ -205,6 +214,29 @@ fn names(names: &[String]) -> String {
     }
 }
 
+/// What follows the one run a click agrees to, for each cluster it runs for, as shown, with
+/// whether its background sign-in resumes ([`CardSignIn::resumes`]).
+pub(super) fn afterwards(clusters: &[(String, bool)]) -> String {
+    const NOTHING: &str = "nothing is saved, and nothing runs it again.";
+    let resuming: Vec<String> = clusters
+        .iter()
+        .filter(|(_, resumes)| *resumes)
+        .map(|(shown, _)| shown.clone())
+        .collect();
+    if resuming.is_empty() {
+        return NOTHING.replacen('n', "N", 1);
+    }
+    let mut text = format!(
+        "Background sign-in is already allowed for {}. Signing in resumes it, so Flint can run the \
+         command again by itself.",
+        names(&resuming)
+    );
+    if resuming.len() < clusters.len() {
+        text.push_str(&format!(" For the others, {NOTHING}"));
+    }
+    text
+}
+
 /// How the queue goes, as drawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct QueuePanel {
@@ -212,6 +244,8 @@ pub(super) struct QueuePanel {
     pub now: Option<String>,
     /// The button for the runs it asks for: its label and click.
     pub asks: Option<(String, SignInsClick)>,
+    /// [`afterwards`] for the clusters that button runs for.
+    after: String,
     /// How the clusters done with went, and why it stopped.
     pub lines: Vec<String>,
     live: bool,
@@ -227,6 +261,7 @@ impl QueuePanel {
         let all =
             |clusters: &[String]| names(&clusters.iter().map(|c| shown(c)).collect::<Vec<_>>());
         let mut asks = None;
+        let mut after = String::new();
         let now = if let Some(running) = &queue.running {
             let mut text = format!("Signing in to {}.", shown(running));
             if !queue.waiting.is_empty() {
@@ -246,6 +281,16 @@ impl QueuePanel {
                     targets: ask.targets.clone(),
                 },
             ));
+            let resumes = |cluster: &str| {
+                let card = watched.iter().find(|card| card.cluster == cluster);
+                card.is_some_and(|card| matches!(&card.sign_in, Some(Ok(it)) if it.resumes))
+            };
+            after = afterwards(
+                &clusters
+                    .iter()
+                    .map(|c| (shown(c), resumes(c)))
+                    .collect::<Vec<_>>(),
+            );
             let why = if ask.again {
                 "The last click ran out of time. "
             } else {
@@ -266,6 +311,7 @@ impl QueuePanel {
         (now.is_some() || !lines.is_empty()).then_some(Self {
             now,
             asks,
+            after,
             lines,
             live: queue.live(),
         })
@@ -331,6 +377,7 @@ fn consent_button(
     id: impl Into<SharedString>,
     label: String,
     tip: &str,
+    after: &str,
     click: SignInsClick,
     on_sign_ins: &OnSignIns,
 ) -> Button {
@@ -340,9 +387,7 @@ fn consent_button(
         .primary()
         .label(label.clone())
         .accessibility_label(format!("{label}. {tip}"))
-        .tooltip(format!(
-            "{tip} Nothing is saved, and nothing runs it again."
-        ))
+        .tooltip(format!("{tip} {after}"))
         // not-an-action: the click is the consent for one sign-in run of each cluster named.
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
@@ -396,6 +441,7 @@ pub(super) fn render(
                 "home-sign-ins-allow",
                 label.clone(),
                 panel.now.as_deref().unwrap_or_default(),
+                &panel.after,
                 click.clone(),
                 on_sign_ins,
             )
@@ -425,6 +471,7 @@ pub(super) fn render(
             format!("home-sign-ins-{at}"),
             group.label(),
             &text,
+            &group.after,
             group.click(),
             on_sign_ins,
         );
@@ -445,4 +492,37 @@ pub(super) fn render(
             .test_support()
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::afterwards;
+
+    // A click's tooltip promises that nothing runs the command again only where that holds: a
+    // sign-in that works resumes a background sign-in already allowed.
+    #[test]
+    fn a_click_says_where_background_sign_in_resumes() {
+        let of = |clusters: &[(&str, bool)]| {
+            let named: Vec<_> = clusters
+                .iter()
+                .map(|(c, r)| ((*c).to_owned(), *r))
+                .collect();
+            afterwards(&named)
+        };
+        assert_eq!(
+            of(&[("a", false), ("b", false)]),
+            "Nothing is saved, and nothing runs it again."
+        );
+        assert_eq!(
+            of(&[("a", true), ("b", true)]),
+            "Background sign-in is already allowed for a and b. Signing in resumes it, so Flint \
+             can run the command again by itself."
+        );
+        assert_eq!(
+            of(&[("a", false), ("b", true)]),
+            "Background sign-in is already allowed for b. Signing in resumes it, so Flint can run \
+             the command again by itself. For the others, nothing is saved, and nothing runs it \
+             again."
+        );
+    }
 }

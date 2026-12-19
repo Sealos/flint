@@ -183,6 +183,9 @@ pub(super) struct CardSignIn {
     pub definition: Option<u64>,
     /// [`KeepWatchView::shown_sign_in`].
     pub shown: Option<u64>,
+    /// Background sign-in is allowed for it and only waits for this: a sign-in that works
+    /// resumes it ([`home_sign_in::afterwards`]).
+    pub resumes: bool,
 }
 
 /// The route a card is drawn for: the cluster's server with its proxy as the kubeconfig names
@@ -229,6 +232,8 @@ pub(super) fn card_sign_in(
         server: server.to_owned(),
         definition: view.definition,
         shown: view.shown_sign_in,
+        // Its consent stands: without one, or with a voided one, it is `NeedsConfirming`.
+        resumes: view.status == KeepWatching::SignInNeeded,
     }))
 }
 
@@ -857,7 +862,8 @@ pub(super) fn sign_in_button(target: &CardSignIn, shown: &str, on_sign_in: &OnSi
     .label("Sign in once")
     .accessibility_label(format!("Sign in once to {shown}"))
     .tooltip(format!(
-        "Run {shown}'s sign-in command once, now. Nothing is saved, and nothing runs it again."
+        "Run {shown}'s sign-in command once, now. {}",
+        home_sign_in::afterwards(&[(shown.to_owned(), target.resumes)])
     ))
     // not-an-action: the click is the consent for one sign-in run.
     .on_click(move |_, _, cx| {
@@ -2351,8 +2357,13 @@ mod tests {
                 server: "https://127.0.0.1:6443".to_owned(),
                 definition: Some(7),
                 shown: Some(9),
+                resumes: false,
             }
         );
+        // Background sign-in allowed, and only waiting for this: its tooltip says it resumes.
+        plugin.status = KeepWatching::SignInNeeded;
+        let resuming = card_sign_in("eks", Some(&plugin), server, route, false);
+        assert!(matches!(resuming, Some(Ok(it)) if it.resumes));
         // Signed in elsewhere, no server, or not drawn with a plugin definition: nothing.
         assert!(card_sign_in("eks", Some(&plugin), server, route, true).is_none());
         assert!(card_sign_in("eks", Some(&plugin), None, route, false).is_none());
@@ -2506,6 +2517,7 @@ mod tests {
                 server: "https://127.0.0.1:6443".to_owned(),
                 definition: Some(7),
                 shown: Some(9),
+                resumes: false,
             }
         }
 
