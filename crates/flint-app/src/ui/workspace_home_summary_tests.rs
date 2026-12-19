@@ -3,8 +3,10 @@
 
 use std::path::Path;
 
+use flint_core::cluster_sets::ClusterSet;
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject};
+use flint_core::settings::ClusterPin;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, TestAppContext, VisualTestContext, point, px, size};
 use jiff::Timestamp;
@@ -101,6 +103,11 @@ async fn open_home(cx: &mut TestAppContext, dir: &Path, critical: usize) -> Test
         );
         cx.notify();
     });
+    // The one server behind every context, as a card read from it names it.
+    let server = t.workspace.read_with(cx, |ws, cx| {
+        let first = ws.cluster_summary(CLUSTERS[0].0, cx).unwrap();
+        first.info.server.clone().unwrap()
+    });
     let reads = CLUSTERS.map(|(name, status, _)| HomeRead {
         read: ClusterRead {
             cluster: name.into(),
@@ -108,7 +115,7 @@ async fn open_home(cx: &mut TestAppContext, dir: &Path, critical: usize) -> Test
             tag: None,
             blocked: None,
             telemetry: None,
-            server: "https://127.0.0.1:1".into(),
+            server: server.clone(),
             definition: 0,
             fingerprint: 0,
             thresholds: Default::default(),
@@ -475,5 +482,260 @@ async fn unknown_names_change_nothing(cx: &mut TestAppContext) {
         settle(cx, &t);
         assert_eq!(drawn(cx, &t), ["auth", "part", "start"], "{action}");
     }
+    untouched(cx, &t);
+}
+
+/// Opens a set of six on Home: the five clusters but `left_out`, and as many not in kubeconfig.
+fn open_large_set(cx: &mut TestAppContext, t: &TestWorkspace, left_out: &str) {
+    let names: Vec<_> = CLUSTERS
+        .iter()
+        .map(|(name, ..)| *name)
+        .filter(|name| *name != left_out)
+        .collect();
+    open_set_of(cx, t, &names);
+}
+
+/// Opens a set of six on Home: `names`, and as many not in kubeconfig.
+fn open_set_of(cx: &mut TestAppContext, t: &TestWorkspace, names: &[&str]) {
+    let pins = t.workspace.read_with(cx, |ws, cx| {
+        let pin = |name: &&str| {
+            let server = ws.cluster_summary(name, cx)?.info.server.clone()?;
+            Some(ClusterPin::new(*name, server))
+        };
+        let gone = |i| ClusterPin::new(format!("gone-{i}"), "https://gone.example:6443");
+        names
+            .iter()
+            .filter_map(pin)
+            .chain((0..6 - names.len()).map(gone))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(pins.len(), 6);
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            ws.sets.saved = vec![ClusterSet::new("prod", pins).unwrap()];
+            ws.open_home_set("prod".into(), window, cx);
+        });
+    })
+    .unwrap();
+    settle(cx, t);
+}
+
+fn set_filter(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<String> {
+    t.workspace
+        .read_with(cx, |ws, cx| ws.home_filter(cx).set.clone())
+}
+
+// With a large set open on Home the counts cover its members alone, so a count keeps the set.
+#[gpui_kit::test]
+async fn the_links_stay_within_a_large_set_open_on_home(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_home(cx, dir.path(), 1).await;
+    open_large_set(cx, &t, "new");
+    assert_eq!(
+        t.label(cx, "home-coverage").as_deref(),
+        Some(
+            "4 watched · 1 fully checked · 1 partly checked · 1 starting · 1 needs sign-in · \
+             2 not watched"
+        )
+    );
+    let counts: [(ElementId, &[&str]); 7] = [
+        (NOT_CHECKED.into(), &["auth", "start"]),
+        (CHECKED.into(), &["old"]),
+        (PARTIAL.into(), &["part"]),
+        (SIGN_IN.into(), &["auth"]),
+        (NEWEST.into(), &["part"]),
+        (OLDER.into(), &["old"]),
+        (UNREAD.into(), &["auth", "start"]),
+    ];
+    for in_table in [false, true] {
+        set_compact(cx, &t, in_table);
+        let all = drawn(cx, &t);
+        assert_eq!(all, ["auth", "part", "start"]);
+        for (id, wanted) in &counts {
+            click(cx, &t, id.clone());
+            assert_eq!(drawn(cx, &t), *wanted, "{id:?}, table: {in_table}");
+            assert_eq!(set_filter(cx, &t).as_deref(), Some("prod"), "{id:?}");
+            click(cx, &t, id.clone());
+            assert_eq!(drawn(cx, &t), all, "{id:?} again");
+            assert_eq!(set_filter(cx, &t).as_deref(), Some("prod"), "{id:?} again");
+        }
+        click(cx, &t, SIGN_IN);
+        click(cx, &t, WATCHED);
+        assert_eq!(drawn(cx, &t), ["auth", "old", "part", "start"]);
+        assert_eq!(set_filter(cx, &t).as_deref(), Some("prod"));
+        click(cx, &t, SIGN_IN);
+        click(cx, &t, BEHIND);
+        assert!(focused(cx, &t, "home-open-old"), "table: {in_table}");
+        assert_eq!(set_filter(cx, &t).as_deref(), Some("prod"));
+        t.dispatch(cx, "workspace::ToggleHomeHealthy", Value::Null)
+            .unwrap();
+        settle(cx, &t);
+    }
+    // Clear filters leaves the set too.
+    click(cx, &t, "home-filter-clear");
+    assert_eq!(set_filter(cx, &t), None);
+    assert_eq!(
+        t.label(cx, "home-coverage").as_deref(),
+        Some("5 watched · 2 fully checked · 1 partly checked · 1 starting · 1 needs sign-in")
+    );
+    untouched(cx, &t);
+}
+
+// Asked for by name, a cluster outside the set still shows: the set's filter gives way.
+#[gpui_kit::test]
+async fn a_cluster_outside_the_large_set_is_shown_when_asked_for(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_home(cx, dir.path(), 1).await;
+    open_large_set(cx, &t, "new");
+    assert!(!drawn(cx, &t).contains(&"new"));
+    t.dispatch(
+        cx,
+        "workspace::FocusHomeCluster",
+        json!({ "cluster": "new" }),
+    )
+    .unwrap();
+    settle(cx, &t);
+    assert!(focused(cx, &t, "home-open-new"));
+    assert_eq!(set_filter(cx, &t), None);
+    untouched(cx, &t);
+}
+
+// The large set's dashboard covers the summary: its links do nothing to Home under it.
+#[gpui_kit::test]
+async fn the_links_do_nothing_under_a_large_sets_dashboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_home(cx, dir.path(), 1).await;
+    open_large_set(cx, &t, "new");
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+        .unwrap();
+    t.wait_for_element(cx, "back-to-set-filter").await;
+    let before = t.workspace.read_with(cx, |ws, cx| ws.home_filter(cx));
+    t.dispatch(
+        cx,
+        "workspace::FilterHomeCoverage",
+        json!({ "coverage": "checked" }),
+    )
+    .unwrap();
+    settle(cx, &t);
+    let after = t.workspace.read_with(cx, |ws, cx| ws.home_filter(cx));
+    assert!(before == after, "the filter changed out of sight");
+    untouched(cx, &t);
+}
+
+// Members nobody reads are never a count of 0: with none watched the counts give way, and with
+// some, what is not watched is said beside them.
+#[gpui_kit::test]
+async fn a_large_sets_unwatched_members_never_read_as_zero(cx: &mut TestAppContext) {
+    const COUNTS: [&str; 4] = [
+        "home-health",
+        "home-coverage",
+        "kubernetes-versions",
+        "cross-cluster-problem-status",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_home(cx, dir.path(), 1).await;
+    open_set_of(cx, &t, &[]);
+    for id in COUNTS {
+        assert_eq!(t.label(cx, id), None, "{id}");
+    }
+    let note = t.label(cx, "home-set-not-watched").expect("says so");
+    assert!(note.contains("None of this set's 6 clusters"), "{note}");
+
+    // Read in full, with no problem.
+    t.workspace.update(cx, |ws, cx| {
+        let mut cards = ws.home.cards.clone();
+        let new = cards.iter_mut().find(|c| c.cluster() == "new").unwrap();
+        new.card.problems = Some(Vec::new().into());
+        ws.show_home_cards_for_test(cards, cx);
+    });
+    open_set_of(cx, &t, &["new"]);
+    assert_eq!(t.label(cx, "home-set-not-watched"), None);
+    assert_eq!(
+        COUNTS.map(|id| t.label(cx, id)),
+        [
+            Some("0 critical · 0 warnings · 5 not watched".to_owned()),
+            Some("1 watched · 1 fully checked · 5 not watched".to_owned()),
+            t.label(cx, "kubernetes-versions"),
+            Some("No problems found. 5 clusters in this set are not watched.".to_owned()),
+        ]
+    );
+    untouched(cx, &t);
+}
+
+// A large set that leaves a watched cluster out has a list of its own: built once, kept across
+// draws, and never shown for other members or other cards.
+#[gpui_kit::test]
+async fn a_large_sets_problem_list_is_built_once_per_change(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_home(cx, dir.path(), 1).await;
+    let builds = |cx: &mut TestAppContext| {
+        t.workspace
+            .read_with(cx, |ws, _| ws.home.scoped_builds.get())
+    };
+    let counts = |cx: &mut TestAppContext| {
+        t.workspace
+            .read_with(cx, |ws, cx| ws.home_view(cx).problems.problem_counts())
+    };
+    open_large_set(cx, &t, "new");
+    let built = builds(cx);
+    assert!(built > 0);
+    for _ in 0..3 {
+        t.workspace.update(cx, |_, cx| cx.notify());
+        settle(cx, &t);
+        assert_eq!(counts(cx), (1, 1));
+    }
+    assert_eq!(builds(cx), built, "a redraw builds nothing");
+
+    // Other members, under the same name.
+    open_large_set(cx, &t, "part");
+    assert_eq!(counts(cx), (0, 0));
+    assert_eq!(builds(cx), built + 1);
+    open_large_set(cx, &t, "new");
+    assert_eq!(counts(cx), (1, 1));
+    let built = builds(cx);
+
+    // Another read of the same clusters.
+    t.workspace.update(cx, |ws, cx| {
+        let mut cards = ws.home.cards.clone();
+        let part = cards.iter_mut().find(|c| c.cluster() == "part").unwrap();
+        part.card.problems = Some(problems(3).into());
+        ws.show_home_cards_for_test(cards, cx);
+    });
+    settle(cx, &t);
+    assert_eq!(counts(cx), (3, 1));
+    assert_eq!(builds(cx), built + 1);
+
+    // A card no longer its cluster's takes its problems with it.
+    t.workspace.update(cx, |ws, _| {
+        let at = ws.home.cards.iter().position(|c| c.cluster() == "part");
+        ws.home.cards[at.unwrap()].status = KeepWatching::SignInNeeded;
+    });
+    assert_eq!(counts(cx), (0, 0));
+    untouched(cx, &t);
+}
+
+// The read behind Home's cards builds the set's list with them, off the UI thread.
+#[gpui_kit::test]
+async fn reading_the_cards_builds_the_large_sets_list_with_them(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_home(cx, dir.path(), 1).await;
+    open_large_set(cx, &t, "new");
+    let read = t.workspace.update(cx, |ws, cx| {
+        ws.home.frozen = false;
+        ws.refresh_home(cx);
+        ws.home.cards_read
+    });
+    settle(cx, &t);
+    let (now, builds) = t.workspace.read_with(cx, |ws, _| {
+        (ws.home.cards_read, ws.home.scoped_builds.get())
+    });
+    assert!(now > read, "the cards were read");
+    t.workspace.update(cx, |ws, cx| ws.refresh_home(cx));
+    settle(cx, &t);
+    t.workspace.read_with(cx, |ws, cx| {
+        assert!(ws.home.cards_read > now, "and again");
+        assert_eq!(ws.home_view(cx).problems.problem_counts(), (0, 0));
+        assert_eq!(ws.home.scoped_builds.get(), builds, "built with the cards");
+    });
     untouched(cx, &t);
 }

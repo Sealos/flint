@@ -15,7 +15,7 @@
 
 use flint_core::ConnectionIdentity;
 use flint_core::KindId;
-use flint_core::cluster_sets::{MAX_CLUSTER_SET_MEMBERS, MIN_CLUSTER_SET_MEMBERS};
+use flint_core::cluster_sets::{MAX_OPEN_TOGETHER_MEMBERS, MIN_CLUSTER_SET_MEMBERS};
 use flint_core::display::ClusterNames;
 use flint_core::fleet::{FleetAction, FleetObject};
 use flint_core::handle::{AdmittedMember, LeftOutMember, LeftOutReason, OpenedSet};
@@ -70,7 +70,7 @@ impl HomeFleet {
     /// of 8 Clusters…", which asks which first.
     pub fn label(verb: &str, count: usize) -> String {
         match chooses_first(count) {
-            true => format!("{verb} on Up to {MAX_CLUSTER_SET_MEMBERS} of {count} Clusters…"),
+            true => format!("{verb} on Up to {MAX_OPEN_TOGETHER_MEMBERS} of {count} Clusters…"),
             false => format!("{verb} on {count} Clusters…"),
         }
     }
@@ -107,7 +107,7 @@ fn word_of(choice: FleetChoice) -> &'static str {
 }
 
 /// Why a run on `count` clusters can't start, if it can't: too few for a fleet action. More than
-/// a cluster set holds is not refused: the click asks which of them to act on first.
+/// a run takes prompts for a subset first.
 fn size_refusal(count: usize) -> Option<String> {
     (count < MIN_CLUSTER_SET_MEMBERS)
         .then(|| format!("a fleet action runs on at least {MIN_CLUSTER_SET_MEMBERS} clusters"))
@@ -116,7 +116,7 @@ fn size_refusal(count: usize) -> Option<String> {
 /// Whether a click on `count` clusters first asks which of them to act on: more than a run
 /// takes.
 fn chooses_first(count: usize) -> bool {
-    count > MAX_CLUSTER_SET_MEMBERS
+    count > MAX_OPEN_TOGETHER_MEMBERS
 }
 
 /// Why `cluster` can't be changed from Home now, if it can't, by its own cluster's checks: what
@@ -402,7 +402,7 @@ fn choose_clusters(
     cx: &mut Context<Workspace>,
 ) {
     let names = ws.cluster_names(cx);
-    let mut left = MAX_CLUSTER_SET_MEMBERS;
+    let mut left = MAX_OPEN_TOGETHER_MEMBERS;
     let rows: Vec<TargetRow> = action
         .clusters
         .iter()
@@ -479,10 +479,10 @@ fn choose_dialog(choice: FleetChoice, object: &FleetObject, count: usize) -> con
         _ => "Restart",
     };
     confirm::DialogText {
-        title: format!("{verb} {name}: choose up to {MAX_CLUSTER_SET_MEMBERS} clusters"),
+        title: format!("{verb} {name}: choose up to {MAX_OPEN_TOGETHER_MEMBERS} clusters"),
         text: format!(
             "Home shows this problem on {count} clusters, and a fleet action runs on \
-             {MIN_CLUSTER_SET_MEMBERS} to {MAX_CLUSTER_SET_MEMBERS} at a time. Choose the ones \
+             {MIN_CLUSTER_SET_MEMBERS} to {MAX_OPEN_TOGETHER_MEMBERS} at a time. Choose the ones \
              to {}. Nothing changes yet: the next step reviews and dry-runs it on each one \
              chosen, and shows the plan to confirm.\n\n{}",
             choice.verb(),
@@ -496,7 +496,7 @@ fn choose_dialog(choice: FleetChoice, object: &FleetObject, count: usize) -> con
 }
 
 /// What the cluster list says beside its buttons, and whether it can't go on yet: a run takes
-/// [`MIN_CLUSTER_SET_MEMBERS`] to [`MAX_CLUSTER_SET_MEMBERS`] clusters.
+/// [`MIN_CLUSTER_SET_MEMBERS`] to [`MAX_OPEN_TOGETHER_MEMBERS`] clusters.
 fn chosen_state(rows: &[TargetRow]) -> (String, bool) {
     let chosen = rows.iter().filter(|r| r.chosen).count();
     if chosen < MIN_CLUSTER_SET_MEMBERS {
@@ -505,9 +505,9 @@ fn chosen_state(rows: &[TargetRow]) -> (String, bool) {
             true,
         );
     }
-    if chosen > MAX_CLUSTER_SET_MEMBERS {
+    if chosen > MAX_OPEN_TOGETHER_MEMBERS {
         return (
-            format!("Choose at most {MAX_CLUSTER_SET_MEMBERS} clusters."),
+            format!("Choose at most {MAX_OPEN_TOGETHER_MEMBERS} clusters."),
             true,
         );
     }
@@ -668,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn home_offers_restart_and_scale_on_as_many_clusters_as_a_set_holds() {
+    fn home_asks_for_a_subset_past_the_fleet_limit() {
         assert_eq!(choice_of("restart"), Some(FleetChoice::RolloutRestart));
         assert_eq!(choice_of("scale"), Some(FleetChoice::Scale));
         assert_eq!(choice_of("delete"), None);

@@ -53,9 +53,19 @@ impl Workspace {
         }
     }
 
-    /// Whether the summary lines are on screen: not under the alerts, which share the page.
+    /// Whether the summary lines are on screen: not under the alerts or a large set's dashboard,
+    /// which share the page.
     fn home_summary_shown(&self, cx: &App) -> bool {
-        self.home_shown(cx) && self.home.alerts.is_none()
+        self.home_shown(cx) && self.home.alerts.is_none() && self.home.dashboard.is_none()
+    }
+
+    /// The filter that keeps every cluster the summary counts: none, or the large set open on
+    /// Home, whose members are all it counts.
+    fn counted_filter(&self, cx: &App) -> HomeFilter {
+        HomeFilter {
+            set: self.large_home_set(cx).map(|set| set.name.clone()),
+            ..HomeFilter::default()
+        }
     }
 
     /// Makes `filter` the only one applied. The sidebar's filter, which Home follows, is cleared:
@@ -75,21 +85,27 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Shows every watched cluster, the healthy ones unfolded.
+    /// Shows every cluster counted, the healthy ones unfolded.
     fn show_all_home_clusters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.replace_home_filter(HomeFilter::default(), window, cx);
+        self.replace_home_filter(self.counted_filter(cx), window, cx);
         self.home.healthy_expanded = true;
     }
 
-    /// Filters to `wanted` alone, or clears it when it is what Home is filtered to.
+    /// Filters to `wanted` alone, or clears it when it is what Home is filtered to. A large set
+    /// open on Home stays either way.
     fn toggle_home_filter(
         &mut self,
         wanted: HomeFilter,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let counted = self.counted_filter(cx);
+        let wanted = HomeFilter {
+            set: counted.set.clone(),
+            ..wanted
+        };
         if self.home_filter(cx) == wanted {
-            self.replace_home_filter(HomeFilter::default(), window, cx);
+            self.replace_home_filter(counted, window, cx);
         } else {
             self.replace_home_filter(wanted, window, cx);
             self.home.show_next = Some(HomeTarget::Filtered);
@@ -149,6 +165,10 @@ impl Workspace {
         }
         if !self.home_view(cx).drawn_clusters().contains(cluster) {
             self.show_all_home_clusters(window, cx);
+            // It is outside the large set open on Home.
+            if !self.home_view(cx).drawn_clusters().contains(cluster) {
+                self.replace_home_filter(HomeFilter::default(), window, cx);
+            }
         }
         self.home.show_next = Some(HomeTarget::Cluster(cluster.clone()));
         cx.notify();

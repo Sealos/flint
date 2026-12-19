@@ -223,6 +223,101 @@ async fn a_row_opens_only_while_the_dashboard_shows_it_for_its_server(cx: &mut T
     });
 }
 
+fn open_large_home_set(cx: &mut TestAppContext, t: &TestWorkspace, include_alpha: bool) {
+    use flint_core::cluster_sets::ClusterSet;
+    use flint_core::settings::ClusterPin;
+
+    let mut pins: Vec<_> = (0..6)
+        .map(|i| ClusterPin::new(format!("other-{i}"), format!("https://other-{i}.invalid")))
+        .collect();
+    if include_alpha {
+        pins.push(ClusterPin::new(
+            "kind-alpha",
+            row(cx, t).object.server.unwrap(),
+        ));
+    }
+    let set = ClusterSet::new("prod", pins).unwrap();
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            ws.sets.saved.push(set);
+            ws.open_home_set("prod".into(), window, cx);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn dashboard_counts_ignore_the_home_coverage_filter(cx: &mut TestAppContext) {
+    use crate::ui::dashboard::FeedId;
+    use crate::ui::dashboard::set::{TestFeeds, assemble};
+    use crate::ui::home_table::CoverageFilter;
+    use crate::ui::registry::OpenHomeProblemList;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = home_with_a_row(cx, dir.path()).await;
+    open_large_home_set(cx, &t, true);
+    let mut home = t.workspace.update(cx, |ws, cx| {
+        ws.home.filter.coverage = CoverageFilter::SignIn;
+        assert!(ws.home_view(cx).watched.is_empty());
+        ws.home.cards[0].clone()
+    });
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", json!(null))
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace
+            .read(cx)
+            .set_dashboard()
+            .is_some_and(|view| view.read(cx).model.cards.len() == 7)
+    })
+    .await;
+    let view = t
+        .workspace
+        .read_with(cx, |ws, _| ws.set_dashboard().unwrap());
+    let feed = FeedId::for_test("alpha");
+    home.card.feed = Some(feed.clone());
+    let mut action = OpenHomeProblemList {
+        cluster: home.card.cluster.clone(),
+        server: Some(home.card.server.clone()),
+        category: "short_workloads".into(),
+        kind: None,
+        feed: Some(feed.clone()),
+    };
+    view.update(cx, |view, cx| {
+        let mut feeds = TestFeeds::default();
+        feeds.feeds.insert(action.cluster.clone(), feed);
+        feeds.lists.insert(action.cluster.clone(), home.lists);
+        view.test_feeds = Some(feeds);
+        view.set_model(assemble(vec![home.card]), cx);
+    });
+    t.workspace.read_with(cx, |ws, cx| {
+        let (_, _, destination) = ws.check_home_problem_list(&action, cx).unwrap();
+        assert!(
+            matches!(destination, super::Destination::List(list) if list.kind == "deployments")
+        );
+        action.feed = Some(FeedId::for_test("old"));
+        assert!(ws.check_home_problem_list(&action, cx).is_err());
+    });
+}
+
+#[gpui_kit::test]
+async fn alerts_keep_live_problems_outside_the_selected_large_set(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = home_with_a_row(cx, dir.path()).await;
+    let alpha = row(cx, &t);
+    open_large_home_set(cx, &t, false);
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            assert!(!ws.home_problems(cx).contains(&alpha));
+            ws.open_alerts(window, cx);
+            assert!(ws.home_problems(cx).contains(&alpha));
+            ws.open_home(window, cx);
+            assert!(!ws.home_problems(cx).contains(&alpha));
+        });
+    })
+    .unwrap();
+}
+
 async fn click_background_count(cx: &mut TestAppContext, t: &TestWorkspace, id: &'static str) {
     t.click(cx, id);
     t.wait_for_state(cx, "kind-alpha", |state| {

@@ -10,7 +10,8 @@
 // module-tests: workspace_sets_tests.rs
 
 use flint_core::cluster_sets::{
-    MAX_CLUSTER_SET_MEMBERS, MIN_CLUSTER_SET_MEMBERS, set_cluster_set_members,
+    MAX_CLUSTER_SET_MEMBERS, MAX_OPEN_TOGETHER_MEMBERS, MIN_CLUSTER_SET_MEMBERS,
+    set_cluster_set_members,
 };
 use flint_core::settings::ClusterPin;
 use gpui_kit::base::TestSupportExt as _;
@@ -18,6 +19,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::*;
 
+use super::super::super::confirm;
 use super::super::super::registry::{
     self, ActionError, Bind, EditClusterSet, Guards, OpenClusterSet, ToggleClusterPicking,
     TogglePickedCluster, UpdateClusterSet,
@@ -149,19 +151,41 @@ impl Workspace {
     }
 
     /// The set `id` was written with the chosen members: the choice is over, and an open view of
-    /// it opens again.
+    /// it opens again. A set large enough to be open on Home stays there, where its filter and
+    /// dashboard follow the new members, unless it now opens combined.
     fn set_updated(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sets.editing.as_ref().is_none_or(|e| e.id != id) {
+        let Some(editing) = self.sets.editing.as_ref().filter(|e| e.id == id) else {
             return;
-        }
+        };
+        let was_large = editing.original.len() > MAX_OPEN_TOGETHER_MEMBERS;
         self.sets.stop_picking();
         let open = self
             .sets
             .running
             .as_ref()
             .is_some_and(|run| run.set_id.as_deref() == Some(id));
-        let name = self.sets.saved.iter().find(|s| s.id == id);
-        if let Some(name) = name.filter(|_| open).map(|s| s.name.clone()) {
+        let Some(set) = self.sets.saved.iter().find(|s| s.id == id) else {
+            return;
+        };
+        let (name, large) = (
+            set.name.clone(),
+            set.members.len() > MAX_OPEN_TOGETHER_MEMBERS,
+        );
+        let on_home = was_large
+            && self.home_shown(cx)
+            && self.home.alerts.is_none()
+            && self.home.filter.set.as_ref() == Some(&name);
+        if on_home && large {
+            // The button just used goes with the choice.
+            let pane = self.home_pane_focus(cx);
+            if !pane.contains_focused(window, cx) && !confirm::any_open(window, cx) {
+                window.focus(&pane, cx);
+            }
+        } else if open || on_home {
+            if on_home && self.take_home_dashboard(window, cx) {
+                // The questions about leaving give focus back to Home.
+                window.focus(&self.home_focus, cx);
+            }
             self.open_saved(&OpenClusterSet { name }, window, cx);
         }
     }
@@ -256,7 +280,14 @@ impl Workspace {
                         .child(title)
                         .test_support(),
                 )
-                .children(members)
+                .child(
+                    v_flex()
+                        .id("edit-set-members")
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .gap_1()
+                        .children(members),
+                )
                 .child(
                     div()
                         .id("picked-count")

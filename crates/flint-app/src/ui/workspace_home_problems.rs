@@ -25,8 +25,8 @@ use crate::ui::dashboard::cross_cluster::problem_target;
 use crate::ui::dashboard::{HELM_RELEASES_KIND, ProblemList, counted_list, set::category_named};
 use crate::ui::palette::Choice;
 use crate::ui::registry::{
-    ActionError, OpenCrossClusterProblem, OpenHomeProblemList, OpenObject, SelectProblem,
-    ShowHelmReleases,
+    ActionError, OpenCrossClusterProblem, OpenHomeProblemList, OpenObject, OpenSetMember,
+    SelectProblem, ShowHelmReleases,
 };
 
 #[cfg(test)]
@@ -77,6 +77,8 @@ enum ProblemClick {
     Row(OpenCrossClusterProblem),
     Watched(SelectProblem),
     Count(OpenHomeProblemList),
+    /// The card's name on a large set's dashboard.
+    Member(OpenSetMember),
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +88,8 @@ pub(in crate::ui::workspace) enum Destination {
     Helm,
     /// A count spanning several workload kinds has no single resource list.
     Overview,
+    /// The cluster itself, as selecting it in the sidebar shows it.
+    Cluster,
 }
 
 impl Destination {
@@ -123,6 +127,13 @@ impl ProblemActivation {
         self.reselect = None;
         self.adopt = false;
         self._partial_wait = None;
+    }
+
+    /// Whether the waiting click only selects its cluster, and opens nothing in it.
+    pub(in crate::ui) fn only_selects(&self) -> bool {
+        self.opening_problem
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.destination, Destination::Cluster))
     }
 
     /// `cluster` is about to be the selection by the person's last navigation: if activations
@@ -312,7 +323,7 @@ impl Workspace {
         {
             return Err(refused());
         }
-        let shown = if self.home_shown(cx) {
+        let shown = if self.home_shown(cx) && self.home.dashboard.is_none() {
             self.home_view(cx).problems.contains(action)
         } else if let Some(view) = self.set_dashboard() {
             self.card_is_current(&view, cluster, cx)
@@ -326,8 +337,7 @@ impl Workspace {
         Ok((summary.read_pin(), summary.slot_binding()))
     }
 
-    /// Recheck the visible card, including after any confirmation. Its lists and
-    /// counts were built from the same snapshot.
+    /// Recheck the visible card and the feed behind its count after any confirmation.
     pub(in crate::ui::workspace) fn check_home_problem_list(
         &self,
         action: &OpenHomeProblemList,
@@ -342,14 +352,28 @@ impl Workspace {
         if !self.home_shown(cx) || summary.paused {
             return Err(refused());
         }
-        let home = self
-            .home_view(cx)
-            .watched
-            .into_iter()
-            .find(|watched| watched.cluster == action.cluster)
-            .and_then(|watched| watched.card)
-            .ok_or_else(refused)?;
-        let card = &home.card;
+        let dashboard_lists;
+        let (card, lists) = if let Some(dashboard) = &self.home.dashboard {
+            let card = dashboard
+                .view
+                .read(cx)
+                .model
+                .card(&action.cluster)
+                .ok_or_else(refused)?;
+            dashboard_lists = self
+                .lists_of_feed(&card.cluster, card.feed.as_ref().ok_or_else(refused)?, cx)
+                .ok_or_else(refused)?;
+            (card, &dashboard_lists)
+        } else {
+            let home = self
+                .home_view(cx)
+                .watched
+                .into_iter()
+                .find(|watched| watched.cluster == action.cluster)
+                .and_then(|watched| watched.card)
+                .ok_or_else(refused)?;
+            (&home.card, &home.lists)
+        };
         if summary.info.server.as_ref() != Some(&card.server)
             || action
                 .server
@@ -366,7 +390,7 @@ impl Workspace {
                 Destination::Overview
             }
             (_, kind) => Destination::List(
-                counted_list(&home.lists, category, kind)
+                counted_list(lists, category, kind)
                     .ok_or_else(refused)?
                     .clone(),
             ),
@@ -382,6 +406,22 @@ impl Workspace {
     ) {
         self.open_problem_confirmed(
             &ProblemClick::Count(action.clone()),
+            &Confirmed::none(),
+            window,
+            cx,
+        );
+    }
+
+    /// Selects a member from its card on a large set's dashboard, on the endpoint it was
+    /// admitted on.
+    pub(in crate::ui::workspace) fn open_dashboard_member(
+        &mut self,
+        action: &OpenSetMember,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_problem_confirmed(
+            &ProblemClick::Member(action.clone()),
             &Confirmed::none(),
             window,
             cx,
@@ -431,6 +471,15 @@ impl Workspace {
                 return;
             }
             ProblemClick::Count(count) => self.check_home_problem_list(count, cx),
+            ProblemClick::Member(member) => match self.check_dashboard_member(member, cx) {
+                Ok((pin, slot)) => Ok((pin, slot, Destination::Cluster)),
+                // It may have changed behind a question just answered: say why nothing opens.
+                Err(error) => {
+                    self.refuse(error.for_person(), cx);
+                    self.refresh_set_dashboard(cx);
+                    return;
+                }
+            },
         };
         if let Ok(checked) = checked {
             self.with_confirmed(confirmed, |ws| {
@@ -447,24 +496,34 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let again = action.clone();
-        if self.asks_before_leaving(window, cx, move |ws, window, cx| {
-            ws.open_problem_confirmed(&again, &Confirmed::none(), window, cx);
-        }) {
-            return;
-        }
-        let again = action.clone();
-        if self.asks_before_leaving_set(window, cx, move |ws, window, cx| {
-            ws.open_problem_confirmed(&again, &Confirmed::none(), window, cx);
-        }) {
-            return;
-        }
         let cluster = match (&destination, action) {
             (Destination::Object(object), _) => object.cluster.clone().expect("checked above"),
             (_, ProblemClick::Count(count)) => count.cluster.clone(),
+            (_, ProblemClick::Member(member)) => member.cluster.clone(),
             _ => unreachable!("problem rows open objects"),
         };
-        let mv = self.switch_move(&cluster, self.sets.is_open());
+        // Only selecting a cluster leaves what selecting it in the sidebar leaves.
+        let (leaves, leaves_set) = match destination {
+            Destination::Cluster => self.selecting_leaves(&cluster, cx),
+            _ => (true, self.sets.is_open()),
+        };
+        let again = action.clone();
+        if leaves
+            && self.asks_before_leaving(window, cx, move |ws, window, cx| {
+                ws.open_problem_confirmed(&again, &Confirmed::none(), window, cx);
+            })
+        {
+            return;
+        }
+        let again = action.clone();
+        if leaves_set
+            && self.asks_before_leaving_set(window, cx, move |ws, window, cx| {
+                ws.open_problem_confirmed(&again, &Confirmed::none(), window, cx);
+            })
+        {
+            return;
+        }
+        let mv = self.switch_move(&cluster, leaves_set);
         let again = action.clone();
         if self.asks_before_ending_forwards(
             &mv,
@@ -577,15 +636,16 @@ impl Workspace {
                         .as_ref()
                         .is_some_and(|pending| pending.epoch == epoch)
                 {
+                    let refused = match ws.home.only_selects() {
+                        true => "The cluster could not be selected.",
+                        false => "The problem's cluster could not be selected.",
+                    };
                     ws.home.opening_problem = None;
                     tracing::warn!(?error, "problem's cluster could not be selected");
                     // It ends no forward after all.
                     let doing = ws.switch_move(&refused_cluster, false).doing;
                     ws.withdraw_forward_ends(&doing, cx);
-                    ws.refuse(
-                        "The problem's cluster could not be selected.".to_owned(),
-                        cx,
-                    );
+                    ws.refuse(refused.to_owned(), cx);
                 }
                 if ws.home.activations_out == 0 {
                     if let Some(again) = ws.home.reselect.take() {
@@ -686,12 +746,14 @@ impl Workspace {
         if self.home.activations_out > 0 {
             return false;
         }
+        let selects = matches!(destination, Destination::Cluster);
         if !active
-            || self
-                .model
-                .read(cx)
-                .discovered(cluster)
-                .is_none_or(|found| found.discovery.is_none())
+            || (!selects
+                && self
+                    .model
+                    .read(cx)
+                    .discovered(cluster)
+                    .is_none_or(|found| found.discovery.is_none()))
         {
             return false;
         }
@@ -728,10 +790,16 @@ impl Workspace {
         self.sidebar_cursor = Some(pending.cluster.clone());
         self.leave_home();
         self.list_in_front = false;
-        if self.sets.is_open() {
+        // A member of the open set, only selected, keeps the set open.
+        if self.sets.is_open() && !(selects && self.sets.has_member(Some(&pending.cluster))) {
             self.close_list(cx);
+            if selects {
+                // Back to what the cluster showed before the set.
+                self.sync(window, cx);
+            }
         }
         match pending.destination {
+            Destination::Cluster => crate::ui::palette::note_cluster(&pending.cluster, cx),
             Destination::Object(object) => self.open_object(&object, window, cx),
             Destination::List(list) => self.open_problem_list(list, window, cx),
             Destination::Overview => self.open_dashboard(window, cx),

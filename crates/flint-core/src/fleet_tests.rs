@@ -254,6 +254,27 @@ fn a_plan_needs_targets() {
 }
 
 #[test]
+fn a_fleet_plan_refuses_more_than_five_targets() {
+    let plan = |count| {
+        let object = FleetObject {
+            kind: KindId::new("apps", "deployments"),
+            namespace: Some("demo".to_owned()),
+            name: "web".to_owned(),
+        };
+        let members = (0..count)
+            .map(|i| AdmittedMember {
+                pin: crate::settings::ClusterPin::new(format!("prod-{i}"), "https://prod"),
+                at: crate::recheck::ContextPin::stale(),
+                endpoint: 0,
+            })
+            .collect();
+        FleetPlan::new(FleetAction::RolloutRestart, object, members)
+    };
+    assert!(plan(5).is_ok());
+    assert_eq!(plan(6).unwrap_err(), FleetPlanError::TooManyTargets);
+}
+
+#[test]
 fn a_plan_needs_a_plain_name_and_namespace() {
     let plan = |namespace: &str, name: &str| {
         let object = FleetObject {

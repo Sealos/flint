@@ -1223,6 +1223,9 @@ impl ClusterManager {
             Request::OpenRunningSet { pins, reply } => {
                 let _ = reply.send(self.open_running_set(pins));
             }
+            Request::DashboardMembers { set, reply } => {
+                let _ = reply.send(self.dashboard_members(set));
+            }
             Request::PreviewRunningSet { pins, drawn, reply } => {
                 let _ = reply.send(self.classify_running_set(pins, drawn));
             }
@@ -7206,6 +7209,26 @@ users:
         assert!(running_set::needs_sign_in(&error));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!ran.exists(), "the command never started");
+    }
+
+    #[tokio::test]
+    async fn a_large_dashboard_does_not_open_its_members_together() {
+        use crate::cluster_sets::{ClusterSet, MAX_OPEN_TOGETHER_MEMBERS};
+        use crate::settings::ClusterPin;
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_reading(dir.path(), &kubeconfig_with("https://remote-a")).await;
+        let mut pins = vec![ClusterPin::new("dev", "https://remote-a")];
+        pins.extend((1..12).map(|i| ClusterPin::new(format!("gone-{i}"), "https://gone")));
+        let dashboard = manager.dashboard_members(ClusterSet::new("prod", pins.clone()).unwrap());
+        assert_eq!(dashboard.members.len(), 1);
+        assert_eq!(dashboard.left_out.len(), 11);
+        assert_eq!(MAX_OPEN_TOGETHER_MEMBERS, 5);
+        let ids = pins.iter().map(|pin| pin.context.clone()).collect();
+        let limit = "A running set holds 2 to 5 clusters.";
+        assert_eq!(manager.open_running_set(pins.clone()).unwrap_err(), limit);
+        assert_eq!(manager.admit_running_set(pins).unwrap_err(), limit);
+        manager.set_running_set(ids);
+        assert!(manager.members.is_empty());
     }
 
     // A set is admitted whole or not at all, on the exact servers it was checked on.

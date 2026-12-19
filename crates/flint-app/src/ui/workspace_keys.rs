@@ -340,6 +340,13 @@ impl Workspace {
                 })
     }
 
+    pub(super) fn home_pane_focus(&self, cx: &App) -> FocusHandle {
+        self.home.dashboard.as_ref().map_or_else(
+            || self.home_focus.clone(),
+            |dashboard| dashboard.view.read(cx).focus_handle(cx),
+        )
+    }
+
     /// The panes and sidebar controls shown now, in Tab order, with their focus.
     fn panes(&self, window: &mut Window, cx: &mut App) -> Vec<(Pane, FocusHandle)> {
         let mut panes = vec![(Pane::Sidebar, self.sidebar_focus.clone())];
@@ -372,7 +379,7 @@ impl Workspace {
         }
         let home = self.home_shown(cx) && !self.dock_maximized;
         if home {
-            panes.push((Pane::Home, self.home_focus.clone()));
+            panes.push((Pane::Home, self.home_pane_focus(cx)));
             if self.home.alerts.is_some() {
                 for stop in tab_stops_within(&self.home_focus, window, cx) {
                     panes.push((Pane::Home, stop));
@@ -464,7 +471,7 @@ impl Workspace {
             return;
         }
         if self.home_shown(cx) {
-            window.focus(&self.home_focus, cx);
+            window.focus(&self.home_pane_focus(cx), cx);
             release_unfocused_input(window, cx);
             return;
         }

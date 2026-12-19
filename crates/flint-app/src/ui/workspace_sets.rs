@@ -12,8 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use flint_core::cluster_sets::{
-    ClusterSet, MAX_CLUSTER_SET_MEMBERS, MIN_CLUSTER_SET_MEMBERS, create_cluster_set,
-    delete_cluster_set, load_cluster_sets, rename_cluster_set,
+    ClusterSet, MAX_CLUSTER_SET_MEMBERS, MAX_OPEN_TOGETHER_MEMBERS, MIN_CLUSTER_SET_MEMBERS,
+    create_cluster_set, delete_cluster_set, load_cluster_sets, rename_cluster_set,
+    too_many_members,
 };
 use flint_core::combined::CombinedMember;
 use flint_core::display::{
@@ -344,6 +345,10 @@ impl ClusterSets {
         self.editing = None;
     }
 
+    fn running_id(&self) -> Option<&str> {
+        self.running.as_ref()?.set_id.as_deref()
+    }
+
     /// Whether the open set is one that was never saved.
     pub(super) fn is_unsaved(&self) -> bool {
         self.running
@@ -458,7 +463,7 @@ impl Workspace {
             ws.list.is_some() || ws.sets.running.as_ref().is_some_and(|r| !r.covers_list())
         }
         fn dashboard_open(ws: &Workspace, _: &App) -> bool {
-            ws.set_dashboard().is_some()
+            ws.home.dashboard.is_none() && ws.set_dashboard().is_some()
         }
         fn rows_open(ws: &Workspace, cx: &App) -> bool {
             list_open(ws, cx)
@@ -497,9 +502,15 @@ impl Workspace {
                 .is_some_and(RunningSet::covers_list)
         }
         Self::set_edit_guards(guards)
-            .when::<OpenClusterSetDashboard>(|ws, _| ws.sets.is_open())
+            .when::<OpenClusterSetDashboard>(|ws, cx| ws.sets.is_open() || ws.large_home_set(cx).is_some())
             .when::<ShowClusterSetList>(list_covered)
-            .when::<OpenSetMember>(dashboard_open)
+            .add::<OpenSetMember>(
+                |ws, _| ws.set_dashboard().is_some(),
+                |ws, action, cx| match ws.home.dashboard {
+                    Some(_) => ws.check_dashboard_member(action, cx).map(drop),
+                    None => Ok(()),
+                },
+            )
             .when::<OpenSetProblem>(dashboard_open)
             .when::<registry::RefreshSetHelm>(|ws, cx| {
                 ws.set_dashboard()
@@ -548,11 +559,21 @@ impl Workspace {
             // The sidebar's keys: Enter connects, Space chooses, and only one of them applies.
             .when::<ActivateSelectedCluster>(|ws, _| !ws.sets.picking())
             .when::<ToggleSelectedClusterInChoice>(|ws, _| ws.sets.picking())
-            .when::<OpenPickedClusters>(|ws, _| {
-                ws.sets.editing.is_none()
-                    && (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS)
-                        .contains(&ws.sets.picked.len())
-            })
+            .add::<OpenPickedClusters>(
+                |ws, _| {
+                    ws.sets.editing.is_none()
+                        && (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS)
+                            .contains(&ws.sets.picked.len())
+                },
+                |ws, _, _| {
+                    if ws.sets.picked.len() > MAX_OPEN_TOGETHER_MEMBERS {
+                        return Err(ActionError::rejected::<OpenPickedClusters>(format!(
+                            "Open Together accepts at most {MAX_OPEN_TOGETHER_MEMBERS} clusters. Choose fewer clusters or save the full set."
+                        )));
+                    }
+                    Ok(())
+                },
+            )
             .add::<TogglePickedCluster>(|_, _| true, |ws, a, cx| ws.check_pick(a, cx))
             .add::<SaveClusterSet>(
                 |ws, _| ws.sets.can_save(),
@@ -622,12 +643,18 @@ impl Workspace {
             let result = read.await;
             let _ = this.update(cx, |ws, cx| {
                 match result {
-                    Ok(saved) => ws.sets.saved = saved,
+                    Ok(saved) => ws.set_saved(saved),
                     Err(e) => ws.sets.error = Some(e.safe_reason()),
                 }
                 cx.notify();
             });
         });
+    }
+
+    /// Takes `saved` as the saved sets, just read from or written to the settings file.
+    fn set_saved(&mut self, saved: Vec<ClusterSet>) {
+        let before = std::mem::replace(&mut self.sets.saved, saved);
+        self.follow_renamed_home_set(&before);
     }
 
     fn check_pick(&self, action: &TogglePickedCluster, cx: &App) -> Result<(), ActionError> {
@@ -646,7 +673,7 @@ impl Workspace {
             return reject("the context has no API server");
         }
         if self.sets.picked.len() >= MAX_CLUSTER_SET_MEMBERS {
-            return reject("a cluster set holds at most 5 clusters");
+            return reject(&too_many_members());
         }
         Ok(())
     }
@@ -772,14 +799,14 @@ impl Workspace {
             let _ = this.update_in(cx, |ws, window, cx| {
                 match result {
                     Ok(saved) => {
-                        ws.sets.saved = saved;
+                        ws.set_saved(saved);
                         ws.sets.error = None;
                         done(ws, window, cx);
                     }
                     Err((e, on_disk)) => {
                         ws.sets.error = Some(e.safe_reason());
                         if let Some(saved) = on_disk {
-                            ws.sets.saved = saved;
+                            ws.set_saved(saved);
                         }
                         failed(ws, cx);
                     }
@@ -1020,7 +1047,7 @@ impl Workspace {
             confirmed.leave_set = true;
         }
         if closes {
-            self.close_set_confirmed(&confirmed, window, cx);
+            self.close_set_confirmed(&confirmed, None, window, cx);
         }
     }
 
@@ -1028,6 +1055,14 @@ impl Workspace {
         let Some(set) = self.sets.saved.iter().find(|s| s.name == action.name) else {
             return;
         };
+        if set.members.len() > MAX_OPEN_TOGETHER_MEMBERS {
+            if self.sets.running_id() == Some(&set.id) {
+                self.close_set_confirmed(&Confirmed::none(), Some(set.id.clone()), window, cx);
+            } else {
+                self.open_home_set(action.name.clone(), window, cx);
+            }
+            return;
+        }
         let pins = set.members.clone();
         let saved = SavedOpening {
             name: set.name.clone(),
@@ -1914,6 +1949,8 @@ impl Workspace {
     /// refuses such a change anyway; this keeps the actions from being offered.
     pub(super) fn check_set_row(&mut self, cx: &mut Context<Self>) {
         if !self.sets.is_open() {
+            // A large set's dashboard stands over Home with no set running.
+            self.refresh_set_dashboard(cx);
             return;
         }
         self.sweep_set_members(cx);
@@ -2120,7 +2157,7 @@ impl Workspace {
     }
 
     fn close_set(&mut self, _: &CloseClusterSet, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_set_confirmed(&Confirmed::none(), window, cx);
+        self.close_set_confirmed(&Confirmed::none(), None, window, cx);
     }
 
     /// Close Set, again after `confirmed` was: every question asks again, but only a forward
@@ -2128,17 +2165,37 @@ impl Workspace {
     fn close_set_confirmed(
         &mut self,
         confirmed: &Confirmed,
+        reopen_on_home: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.asks_before_leaving(window, cx, |ws, window, cx| {
-            ws.close_set(&CloseClusterSet, window, cx)
+        // A saved set that grew past the combined list limit now opens on Home.
+        // Recheck its identity and size after each question.
+        let mut name = None;
+        if let Some(id) = &reopen_on_home {
+            if self.sets.running_id() != Some(id) {
+                return;
+            }
+            let Some(set) = self
+                .sets
+                .saved
+                .iter()
+                .find(|set| &set.id == id && set.members.len() > MAX_OPEN_TOGETHER_MEMBERS)
+            else {
+                return;
+            };
+            name = Some(set.name.clone());
+        }
+        let again = reopen_on_home.clone();
+        if self.asks_before_leaving(window, cx, move |ws, window, cx| {
+            ws.close_set_confirmed(&Confirmed::none(), again.clone(), window, cx)
         }) {
             return;
         }
+        let again = reopen_on_home.clone();
         let asked = self.with_confirmed(confirmed, |ws| {
-            ws.asks_before_leaving_set(window, cx, |ws, window, cx| {
-                ws.close_set(&CloseClusterSet, window, cx)
+            ws.asks_before_leaving_set(window, cx, move |ws, window, cx| {
+                ws.close_set_confirmed(&Confirmed::none(), again.clone(), window, cx)
             })
         });
         if asked {
@@ -2151,12 +2208,17 @@ impl Workspace {
             confirmed,
             window,
             cx,
-            |ws, confirmed, window, cx| ws.close_set_confirmed(confirmed, window, cx),
+            move |ws, confirmed, window, cx| {
+                ws.close_set_confirmed(confirmed, reopen_on_home.clone(), window, cx)
+            },
         ) {
             return;
         }
         self.expect_forward_ends(&mv, cx);
         self.close_set_now(window, cx);
+        if let Some(name) = name {
+            self.open_home_set(name, window, cx);
+        }
     }
 
     /// Close Set, once its questions are answered.
@@ -2503,7 +2565,10 @@ impl Workspace {
                     .then(|| super::namespace_summary(list.namespaces())),
                 watch_note: run.watch_note.as_ref().map(|note| note.text.clone()),
                 list: list.view_state(),
-                dashboard: self.set_dashboard().map(|view| view.read(cx).view_state()),
+                dashboard: run
+                    .dashboard
+                    .as_ref()
+                    .map(|view| view.read(cx).view_state()),
                 external_secrets: self
                     .set_external_secrets()
                     .map(|view| view.read(cx).view_state(cx)),
@@ -2661,7 +2726,7 @@ impl Workspace {
         let sets = &self.sets;
         let open_id = sets.running.as_ref().and_then(|run| run.set_id.as_deref());
         let count = sets.picked.len();
-        let can_run = (MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS).contains(&count);
+        let can_save = sets.can_save();
         let typed = sets.name_input.read(cx).value().trim().to_string();
         v_flex()
             .id("cluster-sets")
@@ -2774,12 +2839,15 @@ impl Workspace {
                         ))
                         .test_support(),
                 )
+                .when(count > MAX_OPEN_TOGETHER_MEMBERS, |el| {
+                    el.child(format!("Open Together accepts at most {MAX_OPEN_TOGETHER_MEMBERS} clusters."))
+                })
                 .child(
                     Button::new("open-picked-clusters")
                         .xsmall()
                         .primary()
                         .w_full()
-                        .disabled(!can_run)
+                        .disabled(!can_save || count > MAX_OPEN_TOGETHER_MEMBERS)
                         .label("Open Together")
                         .on_click(registry::on_click(OpenPickedClusters)),
                 )
@@ -2789,7 +2857,7 @@ impl Workspace {
                         .xsmall()
                         .outline()
                         .w_full()
-                        .disabled(!can_run || typed.is_empty())
+                        .disabled(!can_save || typed.is_empty())
                         .label("Save Set")
                         .on_click(registry::on_click(SaveClusterSet { name: typed })),
                 )

@@ -1,6 +1,6 @@
 //! Named cluster sets (ADR-0014): the typed `cluster_sets` setting in `settings.toml`.
 //!
-//! A set has a name and 2 to 5 members, each pinned to a context and its API server as a
+//! A set has a name and 2 to 32 members, each pinned to a context and its API server as a
 //! [`ClusterPin`]. A context that now points elsewhere is reported as changed, never treated as
 //! the same cluster. An entry this version cannot use is left out when loading and stays in the
 //! file. Every change goes through the settings save path and its cross-process lock.
@@ -18,8 +18,15 @@ use crate::settings::{ClusterPin, Settings, SettingsError, edit_settings_locked,
 pub(crate) const SECTION_KEY: &str = "cluster_sets";
 /// The fewest clusters a set combines.
 pub const MIN_CLUSTER_SET_MEMBERS: usize = 2;
-/// The most clusters a set combines.
-pub const MAX_CLUSTER_SET_MEMBERS: usize = 5;
+/// A saved set can name as many clusters as Flint can keep watching.
+pub const MAX_CLUSTER_SET_MEMBERS: usize = crate::keep_watching::MAX_WATCHED_CLUSTERS;
+/// The most clusters Open Together or one fleet run can take.
+pub const MAX_OPEN_TOGETHER_MEMBERS: usize = 5;
+
+/// Why the picker or a settings change cannot add another member.
+pub fn too_many_members() -> String {
+    format!("a cluster set holds at most {MAX_CLUSTER_SET_MEMBERS} clusters")
+}
 
 /// A saved selection of clusters. Build one with [`ClusterSet::new`], which enforces the limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,9 +95,12 @@ fn checked_name(name: &str, members: &[ClusterPin]) -> Result<String, String> {
             crate::display::CUSTOM_NAME_PUNCTUATION
         )
     })?;
-    if !(MIN_CLUSTER_SET_MEMBERS..=MAX_CLUSTER_SET_MEMBERS).contains(&members.len()) {
+    if members.len() > MAX_CLUSTER_SET_MEMBERS {
+        return Err(too_many_members());
+    }
+    if members.len() < MIN_CLUSTER_SET_MEMBERS {
         return Err(format!(
-            "a cluster set has {MIN_CLUSTER_SET_MEMBERS} to {MAX_CLUSTER_SET_MEMBERS} clusters"
+            "a cluster set needs at least {MIN_CLUSTER_SET_MEMBERS} clusters"
         ));
     }
     if members
@@ -357,25 +367,31 @@ mod tests {
     #[test]
     fn a_set_round_trips_through_the_file() {
         let dir = tempfile::tempdir().unwrap();
-        let written = create_cluster_set(dir.path(), "  prod regions ", &pins(3)).unwrap();
+        let written = create_cluster_set(dir.path(), "  prod regions ", &pins(12)).unwrap();
         let loaded = load_cluster_sets(dir.path()).unwrap();
         assert_eq!(loaded, written.cluster_sets);
         assert_eq!(loaded[0].name, "prod regions");
-        assert_eq!(loaded[0].members, pins(3));
+        assert_eq!(loaded[0].members, pins(12));
         assert!(read(dir.path()).contains("[[cluster_sets.members]]"));
     }
 
     #[test]
-    fn member_limits_are_two_to_five() {
+    fn member_limits_are_two_to_thirty_two() {
         let dir = tempfile::tempdir().unwrap();
-        for count in [0, 1, 6] {
+        for count in [0, 1] {
             let error = create_cluster_set(dir.path(), "set", &pins(count)).unwrap_err();
-            assert!(reason(error).contains("2 to 5"), "{count} members");
+            assert!(reason(error).contains("at least 2"), "{count} members");
         }
         assert!(!dir.path().join(SETTINGS_FILE).exists());
         create_cluster_set(dir.path(), "two", &pins(2)).unwrap();
-        let settings = create_cluster_set(dir.path(), "five", &pins(5)).unwrap();
-        assert_eq!(names(&settings), ["two", "five"]);
+        let settings = create_cluster_set(dir.path(), "full", &pins(32)).unwrap();
+        assert_eq!(names(&settings), ["two", "full"]);
+        let error = create_cluster_set(dir.path(), "large", &pins(33)).unwrap_err();
+        assert_eq!(reason(error), "a cluster set holds at most 32 clusters");
+        assert_eq!(
+            load_cluster_sets(dir.path()).unwrap(),
+            settings.cluster_sets
+        );
     }
 
     #[test]
@@ -532,10 +548,10 @@ members = [{ context = "ctx-0", server = "https://0.example:6443", note = "kept"
         create_cluster_set(dir.path(), "set", &pins(2)).unwrap();
         let id = settings_id(dir.path());
         let before = read(dir.path());
-        for count in [1, 6] {
+        for (count, message) in [(1, "at least 2"), (33, "at most 32")] {
             let error = set_cluster_set_members(dir.path(), &id, &pins(2), &pins(count));
             assert!(
-                reason(error.unwrap_err()).contains("2 to 5"),
+                reason(error.unwrap_err()).contains(message),
                 "{count} members"
             );
         }

@@ -8,16 +8,20 @@
 
 // module-tests: workspace_home_tests.rs
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::rc::Rc;
 
 use flint_core::ConnectionState;
+use flint_core::cluster_sets::{ClusterSet, MAX_OPEN_TOGETHER_MEMBERS};
+use flint_core::display::ClusterNames;
 use flint_core::keep_watching::KeepWatching;
 use flint_core::settings::HomeLayout;
 use flint_core::telemetry::SideNeed;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Selectable as _, Sizable as _, Theme};
+use gpui_kit::component::{Selectable as _, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::Timestamp;
@@ -25,10 +29,10 @@ use jiff::Timestamp;
 use super::super::clusters::{Coverage, PickedCluster};
 use super::super::dashboard::FeedId;
 use super::super::dashboard::cluster_card::{
-    CardActions, CardTarget, ClusterRead, unreadable_state,
+    CardActions, CardTarget, ClusterCard, ClusterRead, unreadable_state,
 };
 use super::super::dashboard::cross_cluster::CrossClusterProblems;
-use super::super::dashboard::set::AGE_OUT_INTERVAL;
+use super::super::dashboard::set::{AGE_OUT_INTERVAL, OpenSetMember, SetDashboardView};
 use super::super::focus::RevealBlocks;
 use super::super::home::{
     self, HomeCard, HomePlan, HomeRead, HomeRow, HomeView, OnSignIn, WatchedCard,
@@ -67,6 +71,42 @@ pub(in crate::ui) struct MainKey {
     set: Option<EntityId>,
 }
 
+/// A dashboard over existing feeds. Its pins never become the running set.
+pub(super) struct HomeDashboard {
+    set: ClusterSet,
+    pub(super) pins: flint_core::handle::OpenedSet,
+    pub(super) view: Entity<SetDashboardView>,
+}
+
+/// The problem list of some of the watched clusters, with what it was built from: it stands only
+/// for those clusters and that read of their cards.
+struct ScopedProblems {
+    /// [`HomePage::cards_read`] then.
+    read: u64,
+    clusters: ScopedClusters,
+    problems: CrossClusterProblems,
+}
+
+/// Each cluster of a [`ScopedProblems`], with its shown name if it has no problem data: that name
+/// is all the list says of it, and the cards hold everything it says of the others.
+type ScopedClusters = BTreeMap<String, Option<String>>;
+
+fn scoped_clusters<'a>(
+    cards: impl IntoIterator<Item = (&'a str, Option<&'a ClusterCard>)>,
+    names: &ClusterNames,
+) -> ScopedClusters {
+    cards
+        .into_iter()
+        .map(|(cluster, card)| {
+            let uncovered = match card {
+                Some(card) => card.problems.is_none().then(|| card.shown.clone()),
+                None => Some(names.exact(cluster)),
+            };
+            (cluster.to_owned(), uncovered)
+        })
+        .collect()
+}
+
 /// The home screen's state in the workspace.
 #[derive(Default)]
 pub(in crate::ui) struct HomePage {
@@ -82,6 +122,14 @@ pub(in crate::ui) struct HomePage {
     /// The cards last read, in sidebar order.
     cards: Vec<HomeCard>,
     problems: CrossClusterProblems,
+    /// Moves whenever `cards` are read again.
+    cards_read: u64,
+    /// The problem list of part of `cards`, such as a large set's members, kept until the
+    /// clusters or their cards change.
+    scoped: RefCell<Option<ScopedProblems>>,
+    /// How often a scoped list was built for a draw, and not with the cards.
+    #[cfg(test)]
+    scoped_builds: std::cell::Cell<usize>,
     /// The watched clusters and states those cards were read for.
     built_for: Vec<(String, KeepWatching)>,
     /// No feed changed since the cards were read.
@@ -96,7 +144,9 @@ pub(in crate::ui) struct HomePage {
     /// Active column sort in compact table mode.
     table_sort: TableSort,
     /// Home-local filters (set, severity, coverage); name query follows the sidebar filter.
-    filter: HomeFilter,
+    pub(super) filter: HomeFilter,
+    pub(super) dashboard: Option<HomeDashboard>,
+    dashboard_request: Option<Task<()>>,
     /// The problem list shows every row, and not only its top ones.
     problems_expanded: bool,
     /// Why the last card's Sign in was refused, until the next one.
@@ -248,6 +298,152 @@ impl Workspace {
         }
     }
 
+    pub(super) fn open_home_set(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.home.filter = HomeFilter {
+            set: Some(name),
+            ..Default::default()
+        };
+        self.open_home(window, cx);
+    }
+
+    /// Home filters by a set's name: carries the filter, and the dashboard over it, to the name
+    /// that set has now, and drops the filter with a deleted set, so that a later set of that name
+    /// is not filtered to. `before` are the saved sets as they were.
+    pub(super) fn follow_renamed_home_set(&mut self, before: &[ClusterSet]) {
+        let Some(name) = &self.home.filter.set else {
+            return;
+        };
+        let Some(was) = before.iter().find(|set| set.name == *name) else {
+            return;
+        };
+        let Some(now) = self.sets.saved().iter().find(|set| set.id == was.id) else {
+            self.home.filter.set = None;
+            return;
+        };
+        let name = now.name.clone();
+        if let Some(dashboard) = &mut self.home.dashboard
+            && dashboard.set.id == now.id
+        {
+            dashboard.set.name = name.clone();
+        }
+        self.home.filter.set = Some(name);
+    }
+
+    pub(super) fn large_home_set(&self, cx: &App) -> Option<&ClusterSet> {
+        let name = self.home.filter.set.as_ref()?;
+        if self.home.alerts.is_some() || !self.home_shown(cx) {
+            return None;
+        }
+        self.sets
+            .saved()
+            .iter()
+            .find(|set| set.name == *name && set.members.len() > MAX_OPEN_TOGETHER_MEMBERS)
+    }
+
+    pub(super) fn show_home_dashboard(
+        &mut self,
+        set: ClusterSet,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigated(cx);
+        if let Some(dashboard) = &self.home.dashboard {
+            window.focus(&dashboard.view.read(cx).focus_handle(cx), cx);
+        }
+        self.read_home_dashboard(set, window, cx);
+    }
+
+    /// Takes a large set's dashboard off Home. `true` if focus was in it.
+    pub(super) fn take_home_dashboard(&mut self, window: &Window, cx: &App) -> bool {
+        self.home.dashboard_request = None;
+        self.home.dashboard.take().is_some_and(|dashboard| {
+            dashboard
+                .view
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+        })
+    }
+
+    /// Keeps Home's dashboard on its set: closed once that set is no longer a large one open on
+    /// Home, and read again, in place, once its members were edited.
+    fn follow_home_dashboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dashboard) = &self.home.dashboard else {
+            return;
+        };
+        let now = self
+            .large_home_set(cx)
+            .filter(|now| now.id == dashboard.set.id)
+            .cloned();
+        match now {
+            Some(now) if now.members == dashboard.set.members => {}
+            Some(now) => {
+                if let Some(dashboard) = &mut self.home.dashboard {
+                    dashboard.set = now.clone();
+                }
+                self.read_home_dashboard(now, window, cx);
+            }
+            None => {
+                if self.take_home_dashboard(window, cx) && self.home_shown(cx) {
+                    let home = self.home_focus.clone();
+                    window.defer(cx, move |window, cx| window.focus(&home, cx));
+                }
+            }
+        }
+    }
+
+    /// Asks the core which members of `set` its dashboard may read, and shows them: in the
+    /// dashboard already open, which keeps its focus, or in a new one.
+    fn read_home_dashboard(
+        &mut self,
+        set: ClusterSet,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = self.core(cx).dashboard_members(set.clone());
+        self.home.dashboard_request = Some(cx.spawn_in(window, async move |this, cx| {
+            let pins = request.await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                // Renamed meanwhile, it is the same set.
+                let Some(set) = ws
+                    .large_home_set(cx)
+                    .filter(|now| now.id == set.id && now.members == set.members)
+                    .cloned()
+                else {
+                    return;
+                };
+                let Some(pins) = pins else {
+                    if ws.take_home_dashboard(window, cx) {
+                        window.focus(&ws.home_focus, cx);
+                    }
+                    ws.refuse("Could not read the cluster set.".to_owned(), cx);
+                    return;
+                };
+                if let Some(dashboard) = &mut ws.home.dashboard {
+                    dashboard.view.update(cx, |view, _| view.drop_read());
+                    (dashboard.set, dashboard.pins) = (set, pins);
+                    ws.refresh_set_dashboard(cx);
+                    cx.notify();
+                    return;
+                }
+                let view = cx.new(|cx| {
+                    let mut view = SetDashboardView::new(cx);
+                    view.home_actions = Some(Self::dashboard_card_actions());
+                    view
+                });
+                window.focus(&view.read(cx).focus_handle(cx), cx);
+                ws.home.dashboard = Some(HomeDashboard { set, pins, view });
+                ws.refresh_set_dashboard(cx);
+                cx.notify();
+            });
+        }));
+    }
+
     /// Shows the home screen over the main area. The active cluster stays connected.
     pub(super) fn open_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_fleet_page(window, cx);
@@ -271,6 +467,8 @@ impl Workspace {
 
     /// Home and Alerts cover the same panes and give way to the same navigation.
     fn open_fleet_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.home.dashboard_request = None;
+        self.home.dashboard = None;
         self.navigated(cx);
         // Home is a view of the main area: a maximized dock gives it back.
         self.dock_maximized = false;
@@ -492,9 +690,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let header = if self.home_shown(cx) {
+        let header = if self.home_shown(cx) && self.home.dashboard.is_none() {
             cx.notify();
-            self.home.problems.toggle_group(id, window, cx)
+            let header = self.home.problems.toggle_group(id, window, cx);
+            let fleet = &self.home.problems;
+            if let Some(scoped) = self.home.scoped.get_mut() {
+                scoped.problems = std::mem::take(&mut scoped.problems).keep_focus_of(fleet);
+            }
+            header
         } else {
             let Some(view) = self.set_dashboard() else {
                 return;
@@ -511,7 +714,7 @@ impl Workspace {
 
     /// Shows every row of the problem list, or only its top ones.
     pub(super) fn toggle_home_problems(&mut self, cx: &mut Context<Self>) {
-        if !self.home_shown(cx)
+        if (!self.home_shown(cx) || self.home.dashboard.is_some())
             && !self.local_screen_open()
             && let Some(view) = self.set_dashboard()
         {
@@ -525,6 +728,9 @@ impl Workspace {
     fn expand_home_problems(&mut self, expanded: bool) {
         self.home.problems_expanded = expanded;
         self.home.problems = std::mem::take(&mut self.home.problems).expandable(expanded);
+        if let Some(scoped) = self.home.scoped.get_mut() {
+            scoped.problems = std::mem::take(&mut scoped.problems).expandable(expanded);
+        }
     }
 
     /// Leaves the home screen for the view under it.
@@ -534,6 +740,8 @@ impl Workspace {
         self.dock_maximized = false;
         self.home.alerts = None;
         self.home.open = false;
+        self.home.dashboard_request = None;
+        self.home.dashboard = None;
         self.home.opened_over = None;
     }
 
@@ -547,6 +755,7 @@ impl Workspace {
                 self.leave_home();
             }
         }
+        self.follow_home_dashboard(window, cx);
         // A problem row that held focus went with a refresh: focus falls back to the list, so
         // Up and Down keep moving through what is left. Only the frames right after the
         // refresh count, so focus the person moved elsewhere is left alone.
@@ -682,6 +891,9 @@ impl Workspace {
 
     /// Reads the cards again off the UI thread, one read at a time, while the home screen shows.
     pub(super) fn refresh_home(&mut self, cx: &mut Context<Self>) {
+        if self.home.dashboard.is_some() {
+            self.refresh_set_dashboard(cx);
+        }
         #[cfg(test)]
         if self.home.frozen {
             return;
@@ -726,6 +938,7 @@ impl Workspace {
         self.home.current = true;
         self.home.built_for = watched;
         let expanded = self.home.problems_expanded;
+        let set = self.large_home_set(cx).map(|set| set.members.clone());
         let job = cx.background_spawn(async move {
             let now = Timestamp::now();
             let cards = home::build(reads, now);
@@ -734,11 +947,31 @@ impl Workspace {
                 now,
             )
             .expandable(expanded);
-            (cards, problems)
+            // A large set's own list, unless it has every card.
+            let scoped = set.and_then(|pins| {
+                let members: Vec<_> = cards
+                    .iter()
+                    .filter(|card| {
+                        home_table::matches_set(
+                            card.cluster(),
+                            Some(&card.card.server),
+                            None,
+                            Some(&pins),
+                        )
+                    })
+                    .map(|card| (card.cluster(), Some(&card.card)))
+                    .collect();
+                (members.len() < cards.len()).then(|| ScopedProblems {
+                    read: 0,
+                    clusters: scoped_clusters(members.iter().copied(), &ClusterNames::default()),
+                    problems: CrossClusterProblems::build(members, now),
+                })
+            });
+            (cards, problems, scoped)
         });
         self.home._read =
             Some(cx.spawn(async move |this, cx| {
-                let (cards, problems) = job.await;
+                let (cards, problems, scoped) = job.await;
                 let _ =
                     this.update(cx, |ws, cx| {
                         ws.home.reading = false;
@@ -752,6 +985,7 @@ impl Workspace {
                         });
                         if !stale {
                             ws.home.cards = cards;
+                            ws.home.cards_read += 1;
                             // The list may have been expanded or collapsed while this read ran.
                             let problems = problems
                                 .expandable(ws.home.problems_expanded)
@@ -763,6 +997,16 @@ impl Workspace {
                                 ws.home.refocus = 3;
                             }
                             ws.home.problems = problems;
+                            ws.home.scoped = RefCell::new(scoped.map(|scoped| {
+                                ScopedProblems {
+                                    read: ws.home.cards_read,
+                                    problems: scoped
+                                        .problems
+                                        .expandable(ws.home.problems_expanded)
+                                        .keep_focus_of(&ws.home.problems),
+                                    ..scoped
+                                }
+                            }));
                         }
                         if std::mem::take(&mut ws.home.dirty) || stale {
                             ws.refresh_home(cx);
@@ -796,6 +1040,43 @@ impl Workspace {
                 && card.status == status
                 && self.feed_still_runs(cluster, card.card.feed.as_ref(), cx)
         })
+    }
+
+    /// The problem list of `watched` alone, built once for these clusters and this read of their
+    /// cards.
+    fn scoped_problems(
+        &self,
+        watched: &[WatchedCard<'_>],
+        names: &ClusterNames,
+    ) -> CrossClusterProblems {
+        let cards = || {
+            watched.iter().map(|watched| {
+                (
+                    watched.cluster.as_str(),
+                    watched.card.map(|home| &home.card),
+                )
+            })
+        };
+        let read = self.home.cards_read;
+        let clusters = scoped_clusters(cards(), names);
+        let mut scoped = self.home.scoped.borrow_mut();
+        if let Some(scoped) = &*scoped
+            && scoped.read == read
+            && scoped.clusters == clusters
+        {
+            return scoped.problems.clone();
+        }
+        #[cfg(test)]
+        self.home.scoped_builds.update(|builds| builds + 1);
+        let problems = CrossClusterProblems::build_with_names(cards(), Timestamp::now(), names)
+            .expandable(self.home.problems_expanded)
+            .keep_focus_of(&self.home.problems);
+        *scoped = Some(ScopedProblems {
+            read,
+            clusters,
+            problems: problems.clone(),
+        });
+        problems
     }
 
     fn home_view(&self, cx: &App) -> HomeView<'_> {
@@ -852,32 +1133,10 @@ impl Workspace {
         if !self.home.sidebar_order {
             home::order_worst_first(&mut watched);
         }
-        let problems = if watched.len() == self.home.cards.len()
-            && watched.iter().all(|watched| watched.card.is_some())
-        {
-            self.home.problems.clone()
-        } else {
-            // A card disappeared or a newly watched cluster has not been read yet.
-            CrossClusterProblems::build_with_names(
-                watched.iter().map(|watched| {
-                    (
-                        watched.cluster.as_str(),
-                        watched.card.map(|home| &home.card),
-                    )
-                }),
-                Timestamp::now(),
-                &names,
-            )
-            .expandable(self.home.problems_expanded)
-            .keep_focus_of(&self.home.problems)
-        };
+        // Over every watched cluster: a queue may hold some outside a large set open here.
         let queue = model
             .sign_in_queue()
             .and_then(|queue| QueuePanel::new(queue, &watched, |cluster| names.exact(cluster)));
-        let versions = home::versions(&watched);
-        let coverage = home::FleetCoverage::of(&watched);
-        let problems = problems.with_home_coverage(coverage.clone());
-        let fleet = super::super::fleet_view::home::offers(self, problems.workload_groups(), cx);
         let saved_sets = self.sets.saved();
         let sets = home_sets::rank(saved_sets, |cluster| {
             watched
@@ -899,6 +1158,34 @@ impl Workspace {
                     .find(|set| set.name == name)
                     .map(|set| set.members.as_slice())
             });
+        // A large set opens here instead of a combined list. Keep its comparisons and
+        // fleet offers on the same pins, before applying the other row filters.
+        let counts_set = self.home.alerts.is_none()
+            && set_members.is_some_and(|pins| pins.len() > MAX_OPEN_TOGETHER_MEMBERS);
+        if counts_set {
+            watched.retain(|item| {
+                let server = self
+                    .cluster_summary(&item.cluster, cx)
+                    .and_then(|summary| summary.info.server.as_deref());
+                home_table::matches_filter(item, server, &HomeFilter::default(), set_members)
+            });
+        }
+        let problems = if watched.len() == self.home.cards.len()
+            && watched.iter().all(|watched| watched.card.is_some())
+        {
+            self.home.problems.clone()
+        } else {
+            // A large set leaves some cards out, a card disappeared, or a newly watched cluster
+            // has not been read yet.
+            self.scoped_problems(&watched, &names)
+        };
+        let versions = home::versions(&watched);
+        let mut coverage = home::FleetCoverage::of(&watched);
+        if counts_set && let Some(pins) = set_members {
+            coverage.not_watched = pins.len().saturating_sub(watched.len());
+        }
+        let problems = problems.with_home_coverage(coverage.clone());
+        let fleet = super::super::fleet_view::home::offers(self, problems.workload_groups(), cx);
         if filter.is_active() {
             watched.retain(|item| {
                 let server = self
@@ -956,6 +1243,7 @@ impl Workspace {
             healthy_expanded: self.home.healthy_expanded,
             filter,
             total_watched,
+            counts_set,
             versions,
             coverage,
             watched,
@@ -972,6 +1260,9 @@ impl Workspace {
 
     /// The problem list Home shows now.
     pub(in crate::ui) fn home_problems(&self, cx: &App) -> CrossClusterProblems {
+        if let Some(dashboard) = &self.home.dashboard {
+            return dashboard.view.read(cx).model.problems.clone();
+        }
         let problems = self.home_view(cx).problems;
         if self.home.alerts.is_some() {
             // Alerts can refer to live rows below Home's fold.
@@ -998,6 +1289,7 @@ impl Workspace {
         .expandable(self.home.problems_expanded)
         .with_focus(&self.home.problems, cx);
         self.home.cards = cards;
+        self.home.cards_read += 1;
         cx.notify();
     }
 
@@ -1089,7 +1381,39 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The home screen, when the main area shows it.
+    /// The links of a large set's dashboard: Home's, with a member opened only on the endpoint and
+    /// feed its card was drawn from.
+    fn dashboard_card_actions() -> CardActions {
+        let home = Self::home_card_actions();
+        Rc::new(move |card, target| match target {
+            CardTarget::Cluster => Some(Box::new(OpenSetMember {
+                cluster: card.cluster.clone(),
+                drawn: None,
+                feed: card.feed.clone(),
+                server: Some(card.server.clone()),
+            })),
+            CardTarget::Problem { .. } => home(card, target),
+        })
+    }
+
+    /// What a click on a Home card opens.
+    fn home_card_actions() -> CardActions {
+        Rc::new(|card, target| match target {
+            CardTarget::Cluster => Some(Box::new(SelectCluster {
+                cluster: card.cluster.clone(),
+            })),
+            CardTarget::Problem { category, kind } => {
+                Some(Box::new(registry::OpenHomeProblemList {
+                    cluster: card.cluster.clone(),
+                    category: category.to_owned(),
+                    kind,
+                    feed: card.feed.clone(),
+                    server: Some(card.server.clone()),
+                }))
+            }
+        })
+    }
+
     pub(super) fn render_home(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if !self.home_shown(cx) {
             return None;
@@ -1103,20 +1427,27 @@ impl Workspace {
                 cx,
             ));
         }
-        let actions: CardActions = Rc::new(|card, target| match target {
-            CardTarget::Cluster => Some(Box::new(SelectCluster {
-                cluster: card.cluster.clone(),
-            })),
-            CardTarget::Problem { category, kind } => {
-                Some(Box::new(registry::OpenHomeProblemList {
-                    cluster: card.cluster.clone(),
-                    category: category.to_owned(),
-                    kind,
-                    feed: card.feed.clone(),
-                    server: Some(card.server.clone()),
-                }))
-            }
-        });
+        if let Some(dashboard) = &self.home.dashboard {
+            return Some(
+                v_flex()
+                    .size_full()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .p_2()
+                            .child(
+                                Button::new("back-to-set-filter")
+                                    .small()
+                                    .label("Back to Home")
+                                    .on_click(registry::on_click(OpenHome)),
+                            )
+                            .child(dashboard.set.name.clone()),
+                    )
+                    .child(div().flex_1().min_h_0().child(dashboard.view.clone()))
+                    .into_any_element(),
+            );
+        }
+        let actions = Self::home_card_actions();
         let workspace = cx.entity().downgrade();
         let on_sign_in: OnSignIn = Rc::new(move |target, cx| {
             let _ = workspace.update(cx, |ws, cx| ws.sign_in_home_card(target, cx));
@@ -1125,7 +1456,7 @@ impl Workspace {
         let on_sign_ins: OnSignIns = Rc::new(move |click, cx| {
             let _ = workspace.update(cx, |ws, cx| ws.sign_in_home_clusters(click, cx));
         });
-        Some(home::render(
+        let page = home::render(
             &self.home_view(cx),
             &actions,
             &SignInClicks {
@@ -1142,7 +1473,30 @@ impl Workspace {
             },
             super::super::alert_center::render_button(cx).map(IntoElement::into_any_element),
             cx,
-        ))
+        );
+        let Some(set) = self.large_home_set(cx) else {
+            return Some(page);
+        };
+        Some(
+            v_flex()
+                .size_full()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .p_2()
+                        .child(
+                            Button::new("home-set-dashboard")
+                                .small()
+                                .label(format!("Open {} Dashboard", set.name))
+                                .on_click(registry::on_click(registry::OpenClusterSetDashboard)),
+                        )
+                        .child(div().text_xs().child(format!(
+                            "Open Together supports at most {MAX_OPEN_TOGETHER_MEMBERS} clusters."
+                        ))),
+                )
+                .child(div().flex_1().min_h_0().child(page))
+                .into_any_element(),
+        )
     }
 
     pub(in crate::ui) fn open_home_button(&self, cx: &App) -> Button {
@@ -1195,6 +1549,11 @@ impl Workspace {
         use super::super::view_state::{
             HomeCardState, HomeRowState, HomeSetState, HomeSignInsState, Main, level_name,
         };
+        if let Some(dashboard) = &self.home.dashboard {
+            return Main::SetDashboard {
+                dashboard: dashboard.view.read(cx).view_state(),
+            };
+        }
         if self.home.alerts.is_some() {
             return Main::Alerts;
         }

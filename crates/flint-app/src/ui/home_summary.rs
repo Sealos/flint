@@ -85,6 +85,25 @@ impl Segment {
     }
 }
 
+/// The members of a large set that are not kept watching, if any. No link: none has a card.
+fn not_watched(coverage: &FleetCoverage) -> Option<Segment> {
+    let count = coverage.not_watched;
+    (count > 0).then(|| Segment {
+        count,
+        text: format!("{count} not watched"),
+        target: None,
+        severity: None,
+    })
+}
+
+/// What stands in the summary's place for a large set of `members` with none kept watching.
+pub(super) fn none_watched(members: usize) -> String {
+    format!(
+        "None of this set's {members} clusters is kept watching, so nothing is known of their \
+         health. Keep them watching to see it here."
+    )
+}
+
 /// "1 critical · 2 warnings · 2 not checked".
 pub(super) fn health(coverage: &FleetCoverage, problems: &CrossClusterProblems) -> Vec<Segment> {
     let (critical, warnings) = problems.problem_counts();
@@ -102,6 +121,7 @@ pub(super) fn health(coverage: &FleetCoverage, problems: &CrossClusterProblems) 
     if coverage.count(CoverageFilter::Unchecked) > 0 {
         segments.push(Segment::clusters(coverage, CoverageFilter::Unchecked));
     }
+    segments.extend(not_watched(coverage));
     segments
 }
 
@@ -116,8 +136,13 @@ pub(super) fn coverage(coverage: &FleetCoverage) -> Vec<Segment> {
         CoverageFilter::Unavailable,
     ]
     .into_iter()
-    .filter(|&filter| filter == CoverageFilter::Checked || coverage.count(filter) > 0)
+    .filter(|&filter| {
+        // Of a set with no member watched, "0 fully checked" says nothing.
+        (filter == CoverageFilter::Checked && (coverage.watched > 0 || coverage.not_watched == 0))
+            || coverage.count(filter) > 0
+    })
     .map(|filter| Segment::clusters(coverage, filter))
+    .chain(not_watched(coverage))
     .collect()
 }
 
@@ -333,7 +358,34 @@ mod tests {
             sign_in_names: vec![],
             starting: 1,
             unavailable: 1,
+            not_watched: 0,
         }
+    }
+
+    // Members nobody watches are said to be so, and never as a count of 0 alone.
+    #[test]
+    fn members_not_watched_are_counted_apart() {
+        let part = FleetCoverage {
+            watched: 1,
+            checked: 1,
+            not_watched: 11,
+            ..Default::default()
+        };
+        assert_eq!(
+            line(&health(&part, &CrossClusterProblems::default())),
+            "0 critical · 0 warnings · 11 not watched"
+        );
+        let segments = coverage(&part);
+        assert_eq!(
+            line(&segments),
+            "1 watched · 1 fully checked · 11 not watched"
+        );
+        assert!(segments[2].target.is_none());
+        let none = FleetCoverage {
+            not_watched: 12,
+            ..Default::default()
+        };
+        assert_eq!(line(&coverage(&none)), "12 not watched");
     }
 
     // "not checked" is the clusters nothing was read from: one read in part has a count of its

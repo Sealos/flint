@@ -27,6 +27,7 @@ use super::{
 };
 use crate::ui::clusters::ClustersModel;
 use crate::ui::confirm;
+use crate::ui::dashboard::set::SetDashboardView;
 use crate::ui::fleet_plan::FleetChoice;
 use crate::ui::fleet_view;
 use crate::ui::list::combined::row_id;
@@ -188,6 +189,155 @@ async fn choosing_clusters_never_connects_and_is_limited(cx: &mut TestAppContext
     pick(cx, &t, "kind-beta");
     assert_eq!(t.connection_attempts("kind-alpha"), 0);
     assert!(!t.server_was_contacted(), "choosing connects to nothing");
+}
+
+async fn prod_workspace(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+) -> (TestWorkspace, Vec<String>) {
+    let names: Vec<_> = (0..13).map(|i| format!("prod-{i:02}")).collect();
+    let t = open_workspace_with(cx, dir, |dir, servers| {
+        let path = dir.join("kubeconfig");
+        let contexts: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), servers.silent.as_str()))
+            .collect();
+        std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
+        vec![path]
+    })
+    .await;
+    cx.update(|cx| cx.set_global(SettingsDir(dir.to_owned())));
+    (t, names)
+}
+
+async fn open_prod_set(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    count: usize,
+) -> (TestWorkspace, Vec<String>) {
+    let (t, names) = prod_workspace(cx, dir).await;
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    for name in &names[..count] {
+        pick(cx, &t, name);
+    }
+    t.dispatch(cx, "cluster_sets::SaveClusterSet", json!({"name":"prod"}))
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        !workspace.read(cx).sets.saved.is_empty()
+    })
+    .await;
+    t.dispatch(cx, "cluster_sets::OpenClusterSet", json!({"name":"prod"}))
+        .unwrap();
+    (t, names)
+}
+
+// covers #1313: choosing a large set never starts its connections.
+#[gpui_kit::test]
+async fn twelve_clusters_open_on_home_and_its_dashboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, names) = prod_workspace(cx, dir.path()).await;
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    for name in &names[..6] {
+        pick(cx, &t, name);
+    }
+    let error = t
+        .dispatch(cx, "cluster_sets::OpenPickedClusters", Value::Null)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Open Together accepts at most 5 clusters"),
+        "{error}"
+    );
+    for name in &names[6..12] {
+        pick(cx, &t, name);
+    }
+    t.dispatch(cx, "cluster_sets::SaveClusterSet", json!({"name":"prod"}))
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        !workspace.read(cx).sets.saved.is_empty()
+    })
+    .await;
+    t.dispatch(cx, "cluster_sets::OpenClusterSet", json!({"name":"prod"}))
+        .unwrap();
+    t.workspace.read_with(cx, |ws, cx| {
+        let crate::ui::view_state::Main::Home {
+            sets, unwatched, ..
+        } = ws.home_state(cx)
+        else {
+            panic!("expected Home");
+        };
+        assert_eq!(sets[0].name, "prod");
+        assert!(sets[0].line.starts_with("12 clusters"));
+        assert_eq!(unwatched.len(), 12);
+        assert!(ws.sets.running.is_none());
+    });
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace
+            .read(cx)
+            .set_dashboard()
+            .is_some_and(|view| view.read(cx).model.cards.len() == 12)
+    })
+    .await;
+    assert!(!t.server_was_contacted());
+    for name in &names {
+        connect(cx, &t, name);
+    }
+    t.workspace.read_with(cx, |ws, cx| {
+        let columns = ws.compare_candidates(&names[0], cx).columns(&names[0]);
+        assert_eq!(columns, names[..12], "the 13th cluster is outside the set");
+    });
+}
+
+/// Renames the only saved set, and waits until the new name is written.
+async fn rename_saved_set(cx: &mut TestAppContext, t: &TestWorkspace, name: &'static str) {
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace.update(cx, |ws, cx| {
+            let id = ws.sets.saved[0].id.clone();
+            ws.rename_set(id, name.to_owned(), window, cx);
+        });
+    })
+    .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).sets.saved[0].name == name
+    })
+    .await;
+}
+
+// A large set is open on Home by its name: a rename keeps its filter and its dashboard.
+#[gpui_kit::test]
+async fn renaming_a_large_set_keeps_its_home_filter_and_dashboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = open_prod_set(cx, dir.path(), 6).await;
+    rename_saved_set(cx, &t, "regions").await;
+    cx.run_until_parked();
+    let on_home = |cx: &mut TestAppContext| {
+        t.workspace
+            .read_with(cx, |ws, cx| ws.large_home_set(cx).map(|s| s.name.clone()))
+    };
+    assert_eq!(on_home(cx).as_deref(), Some("regions"));
+
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+        .unwrap();
+    t.wait_for_element(cx, "back-to-set-filter").await;
+    let view = t
+        .workspace
+        .read_with(cx, |ws, _| ws.set_dashboard().unwrap());
+    rename_saved_set(cx, &t, "fleet").await;
+    cx.run_until_parked();
+    assert_eq!(on_home(cx).as_deref(), Some("fleet"));
+    let kept = t.workspace.read_with(cx, |ws, _| ws.set_dashboard());
+    assert_eq!(kept, Some(view), "the same dashboard stays open");
+    assert!(t.find(cx, "back-to-set-filter").is_some());
+    assert!(!t.server_was_contacted());
 }
 
 #[gpui_kit::test]
@@ -2004,7 +2154,7 @@ async fn in_the_sidebar_a_refused_space_shows_a_notice(cx: &mut TestAppContext) 
     t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
         .unwrap();
     t.workspace.update(cx, |ws, cx| {
-        ws.sets.picked = (0..5)
+        ws.sets.picked = (0..32)
             .map(|n| ClusterPin::new(format!("other-{n}"), format!("https://other-{n}.example")))
             .collect();
         cx.notify();
@@ -2023,11 +2173,11 @@ async fn in_the_sidebar_a_refused_space_shows_a_notice(cx: &mut TestAppContext) 
         )
     });
     assert!(
-        notice.is_some_and(|n| n.contains("at most 5")),
+        notice.is_some_and(|n| n.contains("at most 32")),
         "the refusal is a notice"
     );
     assert_eq!(error, None);
-    assert_eq!(picked, 5);
+    assert_eq!(picked, 32);
 }
 
 #[gpui_kit::test]
@@ -3441,6 +3591,32 @@ fn tab_until(
     })
 }
 
+#[gpui_kit::test]
+async fn tab_and_focus_recovery_reach_the_large_set_dashboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = open_prod_set(cx, dir.path(), 6).await;
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+        .unwrap();
+    let ring = "set-dashboard-focus-ring";
+    t.wait_for_element(cx, ring).await;
+    t.press(cx, "tab");
+    assert!(t.find(cx, ring).is_none());
+    t.press(cx, "shift-tab");
+    assert!(t.find(cx, ring).is_some());
+    t.press(cx, "shift-tab");
+    assert!(t.find(cx, ring).is_none());
+    t.press(cx, "tab");
+    assert!(t.find(cx, ring).is_some());
+    t.focus_workspace(cx);
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace
+            .update(cx, |ws, cx| ws.recover_focus(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(t.find(cx, ring).is_some());
+}
+
 // covers UP-33 (#1075): the set view is in the Tab cycle: its list, ringed while it has focus,
 // and its dashboard in the list's place.
 #[gpui_kit::test]
@@ -4414,6 +4590,314 @@ async fn a_home_cluster_is_held_to_its_own_checks_not_a_set_row(cx: &mut TestApp
         ws.home_member_blocked(&beta, cx)
     });
     assert!(own.is_some(), "its own pause still refuses it");
+}
+
+#[gpui_kit::test]
+async fn growing_an_open_set_to_six_members_replaces_the_combined_list_with_home(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, names) = open_prod_set(cx, dir.path(), 5).await;
+    t.wait_for_element(cx, "edit-cluster-set").await;
+    t.dispatch(cx, "cluster_sets::EditClusterSet", json!({"name":"prod"}))
+        .unwrap();
+    t.wait_for_element(cx, "editing-set").await;
+    pick(cx, &t, &names[5]);
+    t.dispatch(cx, "cluster_sets::UpdateClusterSet", Value::Null)
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace
+            .read(cx)
+            .large_home_set(cx)
+            .is_some_and(|set| set.members.len() == 6)
+    })
+    .await;
+    t.workspace
+        .read_with(cx, |ws, _| assert!(ws.sets.running.is_none()));
+}
+
+/// Opens the dashboard of the large set on Home, and waits for its `count` cards.
+async fn open_large_dashboard(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    count: usize,
+) -> Entity<SetDashboardView> {
+    t.dispatch(cx, "cluster_sets::OpenClusterSetDashboard", Value::Null)
+        .unwrap();
+    wait_for_cards(cx, t, count).await;
+    t.wait_for_element(cx, "back-to-set-filter").await;
+    t.workspace
+        .read_with(cx, |ws, _| ws.set_dashboard().unwrap())
+}
+
+async fn wait_for_cards(cx: &mut TestAppContext, t: &TestWorkspace, count: usize) {
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace
+            .read(cx)
+            .set_dashboard()
+            .is_some_and(|view| view.read(cx).model.cards.len() == count)
+    })
+    .await;
+}
+
+/// Edits the members of the saved set `prod` by toggling `names`, and waits until it is saved.
+async fn edit_prod(cx: &mut TestAppContext, t: &TestWorkspace, names: &[String]) {
+    let before = t
+        .workspace
+        .read_with(cx, |ws, _| ws.sets.saved[0].members.clone());
+    t.dispatch(cx, "cluster_sets::EditClusterSet", json!({"name":"prod"}))
+        .unwrap();
+    t.wait_for_element(cx, "editing-set").await;
+    for name in names {
+        pick(cx, t, name);
+    }
+    t.dispatch(cx, "cluster_sets::UpdateClusterSet", Value::Null)
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let ws = workspace.read(cx);
+        ws.sets.saved[0].members != before && ws.sets.editing.is_none()
+    })
+    .await;
+}
+
+/// Opens the last two of `names` as an unsaved set.
+async fn open_unsaved_pair(cx: &mut TestAppContext, t: &TestWorkspace, names: &[String]) {
+    t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
+        .unwrap();
+    for name in &names[names.len() - 2..] {
+        pick(cx, t, name);
+    }
+    t.dispatch(cx, "cluster_sets::OpenPickedClusters", Value::Null)
+        .unwrap();
+    t.wait_for_element(cx, "cluster-set-view").await;
+}
+
+// covers UP-83: a large set cut to five opens combined, from Home and from its dashboard.
+#[gpui_kit::test]
+async fn shrinking_an_open_large_set_to_five_opens_its_combined_list(cx: &mut TestAppContext) {
+    for from_dashboard in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, names) = open_prod_set(cx, dir.path(), 6).await;
+        if from_dashboard {
+            open_large_dashboard(cx, &t, 6).await;
+        }
+        edit_prod(cx, &t, &names[5..6]).await;
+        t.wait_for_element(cx, "cluster-set-view").await;
+        t.workspace.read_with(cx, |ws, cx| {
+            let run = ws.sets.running.as_ref().expect("opened combined");
+            assert_eq!(run.members.len(), 5, "from the dashboard: {from_dashboard}");
+            assert!(ws.home.dashboard.is_none() && !ws.home_shown(cx));
+            assert!(!ws.sets.picking && ws.sets.opening.is_none());
+        });
+    }
+}
+
+// Opening the cut set asks what leaving the view asks, and keeping that view leaves Home usable.
+#[gpui_kit::test]
+async fn shrinking_a_large_set_over_an_unsaved_one_asks_before_leaving_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, names) = open_prod_set(cx, dir.path(), 6).await;
+    open_unsaved_pair(cx, &t, &names).await;
+    t.dispatch(cx, "cluster_sets::OpenClusterSet", json!({"name":"prod"}))
+        .unwrap();
+    open_large_dashboard(cx, &t, 6).await;
+    edit_prod(cx, &t, &names[5..6]).await;
+    asked_about_unsaved_set(cx, &t).await;
+    t.click(cx, "cancel");
+    t.wait_for_no_confirmation(cx).await;
+    cx.run_until_parked();
+    t.workspace.read_with(cx, |ws, cx| {
+        assert!(ws.sets.is_unsaved(), "the open set stays");
+        assert!(ws.home_shown(cx) && ws.home.dashboard.is_none());
+        assert!(ws.sets.opening.is_none() && ws.sets.editing.is_none());
+    });
+}
+
+// Members changed within the large sizes: the same dashboard shows them, with its focus.
+#[gpui_kit::test]
+async fn editing_a_large_set_keeps_its_dashboard_open_on_the_new_members(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, names) = open_prod_set(cx, dir.path(), 6).await;
+    let view = open_large_dashboard(cx, &t, 6).await;
+    // One more, then one for another.
+    for (toggled, expected) in [(6..7, 0..7), (6..8, 0..8)] {
+        edit_prod(cx, &t, &names[toggled]).await;
+        let mut expected = names[expected].to_vec();
+        if expected.len() == 8 {
+            expected.remove(6);
+        }
+        let workspace = t.workspace.clone();
+        let wanted = expected.clone();
+        cx.wait_for(t.window, WAIT, move |_, cx| {
+            workspace.read(cx).set_dashboard().is_some_and(|view| {
+                let mut shown: Vec<_> = view
+                    .read(cx)
+                    .model
+                    .cards
+                    .iter()
+                    .map(|card| card.cluster.clone())
+                    .collect();
+                shown.sort();
+                shown == wanted
+            })
+        })
+        .await;
+        t.workspace.read_with(cx, |ws, _| {
+            assert!(
+                ws.set_dashboard().as_ref() == Some(&view),
+                "the same dashboard"
+            );
+            assert!(ws.sets.running.is_none());
+            let admitted = &ws.home.dashboard.as_ref().unwrap().pins.members;
+            let mut admitted: Vec<_> = admitted.iter().map(|m| m.context().to_owned()).collect();
+            admitted.sort();
+            assert_eq!(admitted, expected);
+        });
+        assert!(t.find(cx, "set-dashboard-focus-ring").is_some(), "focused");
+    }
+    assert!(!t.server_was_contacted());
+}
+
+#[gpui_kit::test]
+async fn deleting_a_large_set_closes_its_dashboard_and_drops_its_filter(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = open_prod_set(cx, dir.path(), 6).await;
+    open_large_dashboard(cx, &t, 6).await;
+    t.dispatch(cx, "cluster_sets::DeleteClusterSet", json!({"name":"prod"}))
+        .unwrap();
+    cx.wait_for(t.window, WAIT, |window, _| window.find_all("ok").len() == 1)
+        .await;
+    t.click(cx, "ok");
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let ws = workspace.read(cx);
+        ws.sets.saved.is_empty() && ws.home.dashboard.is_none()
+    })
+    .await;
+    cx.run_until_parked();
+    cx.update_window(t.window, |_, window, cx| {
+        let ws = t.workspace.read(cx);
+        assert!(ws.home_shown(cx) && ws.home.filter.set.is_none());
+        assert!(ws.home_focus.contains_focused(window, cx));
+    })
+    .unwrap();
+}
+
+// With no set running, the dashboard still follows the model at once, not on its timer.
+#[gpui_kit::test]
+async fn a_large_sets_dashboard_follows_a_model_change(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, names) = open_prod_set(cx, dir.path(), 6).await;
+    let view = open_large_dashboard(cx, &t, 6).await;
+    cx.run_until_parked();
+    let shown = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, _| {
+            view.model.card(&names[0]).unwrap().shown.clone()
+        })
+    };
+    assert_eq!(shown(cx), names[0]);
+    t.model.update(cx, |model, cx| {
+        let settings = Arc::make_mut(&mut model.settings);
+        settings
+            .cluster_names
+            .insert(names[0].clone(), "Payments".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(t.workspace.read_with(cx, |ws, _| ws.sets.running.is_none()));
+    assert!(shown(cx).contains("Payments"), "{}", shown(cx));
+}
+
+/// Shows `cluster`'s card on the dashboard as if a feed read it, and no build replaces it.
+fn show_live_card(cx: &mut TestAppContext, view: &Entity<SetDashboardView>, cluster: &str) {
+    use crate::ui::dashboard::FeedId;
+    use crate::ui::dashboard::cluster_card::CardState;
+    use crate::ui::dashboard::set::{TestFeeds, assemble};
+
+    view.update(cx, |view, cx| {
+        let feed = FeedId::for_test(cluster);
+        let mut feeds = TestFeeds::default();
+        feeds.feeds.insert(cluster.to_owned(), feed.clone());
+        view.test_feeds = Some(feeds);
+        let mut cards = view.model.cards.clone();
+        let card = cards.iter_mut().find(|c| c.cluster == cluster).unwrap();
+        card.state = CardState::Live;
+        card.feed = Some(feed);
+        view.set_model(assemble(cards), cx);
+    });
+}
+
+// A card opens the member it was drawn for: behind a question, its context may have moved.
+#[gpui_kit::test]
+async fn a_large_dashboards_card_opens_only_the_endpoint_it_was_drawn_for(cx: &mut TestAppContext) {
+    for moved in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, names) = open_prod_set(cx, dir.path(), 6).await;
+        open_unsaved_pair(cx, &t, &names).await;
+        t.dispatch(cx, "cluster_sets::OpenClusterSet", json!({"name":"prod"}))
+            .unwrap();
+        let view = open_large_dashboard(cx, &t, 6).await;
+        cx.run_until_parked();
+        show_live_card(cx, &view, &names[0]);
+        cx.run_until_parked();
+        let before = t.workspace.read_with(cx, |ws, _| ws.cluster.clone());
+        assert_ne!(before.as_ref(), Some(&names[0]));
+        t.click(
+            cx,
+            gpui_kit::ElementId::Name(format!("set-card-open-{}", names[0]).into()),
+        );
+        asked_about_unsaved_set(cx, &t).await;
+        if moved {
+            let path = dir.path().join("kubeconfig");
+            let silent = t.workspace.read_with(cx, |ws, cx| {
+                let summary = ws.cluster_summary(&names[0], cx).unwrap();
+                summary.info.server.clone().unwrap()
+            });
+            let contexts: Vec<_> = names
+                .iter()
+                .map(|name| match *name == names[0] {
+                    true => (name.as_str(), "https://moved.invalid"),
+                    false => (name.as_str(), silent.as_str()),
+                })
+                .collect();
+            std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
+            let core = t.workspace.read_with(cx, |ws, cx| ws.core(cx).clone());
+            core.reload_kubeconfig().await.unwrap();
+            cx.run_until_parked();
+        }
+        t.click(cx, "alternative");
+        t.wait_for_no_confirmation(cx).await;
+        if moved {
+            cx.run_until_parked();
+            t.workspace.read_with(cx, |ws, _| {
+                assert_eq!(ws.cluster, before, "nothing was selected");
+                assert!(ws.sets.is_unsaved(), "the open set stays");
+                let why = ws.action_error.clone().expect("says why");
+                assert!(why.contains(&names[0]), "{why}");
+            });
+            assert_eq!(t.connection_attempts(&names[0]), 0);
+        } else {
+            let (workspace, name) = (t.workspace.clone(), names[0].clone());
+            cx.wait_for(t.window, WAIT, move |_, cx| {
+                let ws = workspace.read(cx);
+                ws.cluster.as_ref() == Some(&name) && !ws.home_shown(cx)
+            })
+            .await;
+            t.workspace.read_with(cx, |ws, _| {
+                assert!(!ws.sets.is_open(), "Discard closed the unsaved set");
+                assert!(!ws.home.only_selects());
+            });
+        }
+        let pinned_only = t.model.read_with(cx, |model, _| {
+            !model.sent.iter().any(|command| {
+                matches!(command, flint_core::Command::Activate(name) if *name == names[0])
+            })
+        });
+        assert!(pinned_only, "selected by name alone");
+    }
 }
 
 // covers UP-83: a saved set's members are changed by choosing them again, within the limits, and

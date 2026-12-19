@@ -1619,7 +1619,9 @@ impl Workspace {
         if self.sets.is_open() && self.alert_click_cancelled(self.cluster.as_deref(), cx) {
             return;
         }
-        if self.finish_cross_cluster_problem(moved, window, cx) {
+        // A click that only selected its cluster leaves what to show in it to the rest of this.
+        let only_selects = self.home.only_selects();
+        if self.finish_cross_cluster_problem(moved, window, cx) && !only_selects {
             return;
         }
         let connected = self

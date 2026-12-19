@@ -31,9 +31,7 @@ pub use super::cluster_card::CardState;
 use super::cluster_card::{CardActions, CardLayout, CardTarget, card, count_link, render_card};
 pub use super::cluster_card::{ClusterCard as SetCard, ClusterRead as MemberRead};
 pub(in crate::ui) use super::cluster_card::{kind_entry, unreadable_state};
-#[cfg(test)]
-use super::feed::FeedId;
-use super::feed::{ProblemLists, problem_lists};
+use super::feed::{FeedId, ProblemLists, problem_lists};
 use super::{CATEGORY_NAMES, NO_VALUE, category_name};
 
 #[path = "set_helm.rs"]
@@ -45,7 +43,8 @@ pub(in crate::ui) const AGE_OUT_INTERVAL: std::time::Duration = std::time::Durat
 /// The narrowest a total tile gets before the row wraps.
 const TOTAL_TILE_MIN_WIDTH: f32 = 160.;
 
-/// Open the combined list filtered to one member.
+/// Open the combined list filtered to one member, or, from a large set's dashboard over Home, the
+/// member's own view.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = cluster_sets, no_json)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +53,11 @@ pub struct OpenSetMember {
     /// The [`SetDashboardView::drawn_feeds`] the link was drawn with.
     #[serde(default)]
     pub drawn: Option<u64>,
+    /// The feed and server of the card on a large set's dashboard the link was drawn on.
+    #[serde(skip)]
+    pub(in crate::ui) feed: Option<FeedId>,
+    #[serde(skip)]
+    pub(in crate::ui) server: Option<String>,
 }
 
 /// Open the combined list filtered to what a dashboard count counted.
@@ -312,6 +316,8 @@ impl TestFeeds {
 
 /// Draws a [`SetDashboardModel`]. The workspace feeds it, and answers its links.
 pub struct SetDashboardView {
+    /// Home has no combined list. Its cards open single-cluster views instead.
+    pub(in crate::ui) home_actions: Option<CardActions>,
     pub(in crate::ui) model: SetDashboardModel,
     /// Moves whenever a card's feed changes, so a link drawn before that opens nothing.
     pub(in crate::ui) drawn_feeds: u64,
@@ -351,6 +357,7 @@ impl Focusable for SetDashboardView {
 impl SetDashboardView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
+            home_actions: None,
             model: SetDashboardModel::default(),
             drawn_feeds: 0,
             helm: Default::default(),
@@ -403,6 +410,13 @@ impl SetDashboardView {
         }
     }
 
+    /// Drops the build under way, which was read for other members.
+    pub(in crate::ui) fn drop_read(&mut self) {
+        self._read = Task::ready(());
+        self.reading = false;
+        self.dirty = false;
+    }
+
     /// Shows every row of the problem list, or only its top ones.
     pub(in crate::ui) fn toggle_problems(&mut self, cx: &mut Context<Self>) {
         self.problems_expanded = !self.problems_expanded;
@@ -453,6 +467,7 @@ impl Render for SetDashboardView {
                 CardTarget::Cluster => Box::new(OpenSetMember {
                     cluster: cluster.to_owned(),
                     drawn: Some(drawn),
+                    ..Default::default()
                 }),
                 CardTarget::Problem { category, kind } => Box::new(OpenSetProblem {
                     category: category.to_owned(),
@@ -479,12 +494,14 @@ impl Render for SetDashboardView {
                     .filter(|t| !t.hidden(members))
                     .map(|total| {
                         let name = category_name(total.category);
-                        let action = total.opens.then(|| OpenSetProblem {
-                            category: name.to_owned(),
-                            cluster: None,
-                            kind: total_kind(&self.model.cards, total.category).map(str::to_owned),
-                            drawn: Some(drawn),
-                        });
+                        let action =
+                            (total.opens && self.home_actions.is_none()).then(|| OpenSetProblem {
+                                category: name.to_owned(),
+                                cluster: None,
+                                kind: total_kind(&self.model.cards, total.category)
+                                    .map(str::to_owned),
+                                drawn: Some(drawn),
+                            });
                         div()
                             .id(SharedString::from(format!("set-total-tile-{name}")))
                             .aria_label(total.description(members))
@@ -527,7 +544,7 @@ impl Render for SetDashboardView {
             .children(self.model.cards.iter().map(|card| {
                 render_card(
                     card,
-                    &open,
+                    self.home_actions.as_ref().unwrap_or(&open),
                     focus,
                     theme,
                     CardLayout::Dashboard,

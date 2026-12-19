@@ -375,6 +375,11 @@ pub(crate) enum Request {
         pins: Vec<ClusterPin>,
         reply: oneshot::Sender<Result<OpenedSet, String>>,
     },
+    /// Classify pins for a dashboard without changing the running set.
+    DashboardMembers {
+        set: crate::cluster_sets::ClusterSet,
+        reply: oneshot::Sender<OpenedSet>,
+    },
     /// What `OpenRunningSet` would do with these pins now, changing nothing.
     PreviewRunningSet {
         pins: Vec<ClusterPin>,
@@ -1559,6 +1564,16 @@ impl CoreHandle {
             rx.await
                 .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
         }
+    }
+
+    /// Bind dashboard reads to the saved endpoints without joining any cluster.
+    pub fn dashboard_members(
+        &self,
+        set: crate::cluster_sets::ClusterSet,
+    ) -> impl Future<Output = Option<OpenedSet>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.requests.push(Request::DashboardMembers { set, reply });
+        async move { rx.await.ok() }
     }
 
     /// What [`Self::open_running_set`] would do with `pins` if sent now, changing nothing: the

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use super::ClusterManager;
 use crate::cluster::{ClusterError, ClusterId, SafeErrorText};
+use crate::cluster_sets::{MAX_OPEN_TOGETHER_MEMBERS, MIN_CLUSTER_SET_MEMBERS};
 use crate::connection::member::{
     AttemptOutcome, Member, MemberAction, MemberEvent, MemberState, Pause, ServerIdentity,
 };
@@ -32,7 +33,8 @@ use crate::settings::ClusterPin;
 use crate::store::SyncState;
 
 /// The sizes a running set may have; an empty list clears it.
-pub(crate) const SET_SIZES: std::ops::RangeInclusive<usize> = 2..=5;
+pub(crate) const SET_SIZES: std::ops::RangeInclusive<usize> =
+    MIN_CLUSTER_SET_MEMBERS..=MAX_OPEN_TOGETHER_MEMBERS;
 
 /// How often members' watch health, retries and queue are looked at.
 const SET_TICK: Duration = Duration::from_millis(250);
@@ -212,16 +214,7 @@ impl ClusterManager {
                 SET_SIZES.end()
             ));
         }
-        let mut members = Vec::with_capacity(pins.len());
-        let mut left_out = Vec::new();
-        let mut drawn = drawn.map(Vec::into_iter);
-        for pin in pins {
-            let shown = drawn.as_mut().map(|drawn| drawn.next().flatten());
-            match self.classify_member(pin, shown) {
-                Ok(member) => members.push(member),
-                Err(member) => left_out.push(member),
-            }
-        }
+        let OpenedSet { members, left_out } = self.classify_pins(pins, drawn);
         if members.len() < *SET_SIZES.start() {
             return Ok(OpenedSet {
                 members: Vec::new(),
@@ -233,6 +226,29 @@ impl ClusterManager {
             return Err(problem);
         }
         Ok(OpenedSet { members, left_out })
+    }
+
+    /// Every pin gets a card, even when too few are readable to form a running set.
+    pub(super) fn dashboard_members(&self, set: crate::cluster_sets::ClusterSet) -> OpenedSet {
+        self.classify_pins(set.members, None)
+    }
+
+    fn classify_pins(
+        &self,
+        pins: Vec<ClusterPin>,
+        drawn: Option<Vec<Option<ConnectionIdentity>>>,
+    ) -> OpenedSet {
+        let mut members = Vec::with_capacity(pins.len());
+        let mut left_out = Vec::new();
+        let mut drawn = drawn.map(Vec::into_iter);
+        for pin in pins {
+            let shown = drawn.as_mut().map(|drawn| drawn.next().flatten());
+            match self.classify_member(pin, shown) {
+                Ok(member) => members.push(member),
+                Err(member) => left_out.push(member),
+            }
+        }
+        OpenedSet { members, left_out }
     }
 
     /// `pin` as an admitted member, or why it stays out. Anything [`Self::admit_member`] refuses
