@@ -243,6 +243,29 @@ pub struct LogView {
     pub(super) list_steps: usize,
 }
 
+/// Shared by the log and Helm text searches.
+pub(super) fn match_highlight(current: bool, theme: &Theme) -> HighlightStyle {
+    if current {
+        HighlightStyle {
+            color: Some(theme.foreground),
+            background_color: Some(theme::log_current_match(theme)),
+            font_weight: Some(FontWeight::BOLD),
+            underline: Some(UnderlineStyle {
+                thickness: px(1.),
+                color: Some(theme.warning),
+                wavy: false,
+            }),
+            ..Default::default()
+        }
+    } else {
+        HighlightStyle {
+            color: Some(theme.foreground),
+            background_color: Some(theme::log_match(theme)),
+            ..Default::default()
+        }
+    }
+}
+
 impl LogView {
     /// Says why Reconnect cannot run, or `None` once it can.
     pub(super) fn set_reconnect_blocked(&mut self, why: Option<String>, cx: &mut Context<Self>) {
@@ -1331,22 +1354,7 @@ impl LogView {
                 color: Some(theme.muted_foreground),
                 ..Default::default()
             },
-            log_model::Part::Match if current => HighlightStyle {
-                color: Some(theme.foreground),
-                background_color: Some(theme::log_current_match(theme)),
-                font_weight: Some(FontWeight::BOLD),
-                underline: Some(UnderlineStyle {
-                    thickness: px(1.),
-                    color: Some(theme.warning),
-                    wavy: false,
-                }),
-                ..Default::default()
-            },
-            log_model::Part::Match => HighlightStyle {
-                color: Some(theme.foreground),
-                background_color: Some(theme::log_match(theme)),
-                ..Default::default()
-            },
+            log_model::Part::Match => match_highlight(current, theme),
         }
     }
 
