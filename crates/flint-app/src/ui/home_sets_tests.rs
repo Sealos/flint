@@ -243,7 +243,7 @@ fn a_member_with_carried_values_says_starting() {
 }
 
 #[test]
-fn sign_in_members_say_needs_or_need_sign_in() {
+fn sign_in_members_say_sign_in_needed() {
     let ok = card_of("a", CardState::Live, &[]);
     let blocked = card_of("b", CardState::Blocked("Sign-in needed".into()), &[]);
     let one = rank(&[set("s", &["a", "b"])], |cluster| match cluster {
