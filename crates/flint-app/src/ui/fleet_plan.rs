@@ -78,13 +78,6 @@ impl FleetChoice {
             FleetChoice::Delete => Box::new(DeleteAcrossSet),
         }
     }
-
-    /// Whether the members that passed their dry run are listed first, to leave more out. Apply
-    /// and delete: what each member gets differs. A member whose review or dry run failed is
-    /// left out on its own either way.
-    pub(in crate::ui) fn chooses_targets(self) -> bool {
-        matches!(self, FleetChoice::ApplyYaml | FleetChoice::Delete)
-    }
 }
 
 impl From<&FleetAction> for FleetChoice {
@@ -262,7 +255,7 @@ fn clusters(n: usize) -> String {
     }
 }
 
-/// The verb of a title ("Restart", "Scale web to 5").
+/// What a title says it does ("Restart web", "Scale web to 5").
 fn doing(action: &FleetAction, name: &str) -> String {
     match action {
         FleetAction::Scale { to } => format!("Scale {name} to {to}"),
@@ -422,17 +415,13 @@ pub(in crate::ui) fn nothing_to_run(
     }
 }
 
-/// The step before an apply's or a delete's plan: each member with what its dry run said, to
-/// keep in the run or leave out. A member whose review or dry run failed, or that was left out
+/// The step before a fleet action's plan: each member with what its dry run said, to keep in
+/// the run or leave out. A member whose review or dry run failed, or that was left out
 /// before it, cannot be chosen: nothing runs on it.
 pub(in crate::ui) fn targets_dialog(action: &FleetAction, object: &FleetObject) -> DialogText {
     let name = confirm::title_name(&single_line(&object.name));
-    let what = match action {
-        FleetAction::Delete => format!("Delete {name}"),
-        _ => format!("Apply YAML to {name}"),
-    };
     DialogText {
-        title: format!("{what}: choose the clusters"),
+        title: format!("{}: choose the clusters", doing(action, &name)),
         text: "Each cluster's dry run is below. A cluster whose review or dry run failed is left out \
                already. Clear a cluster to leave it out too: it is sent nothing. The next step shows the plan for the clusters chosen, to confirm."
             .to_owned(),

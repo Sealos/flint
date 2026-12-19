@@ -13,7 +13,8 @@
 //! Nothing here decides access. A member is left out before the preview when its row could not
 //! be acted on (it left its admitted server, is paused, not connected or protected), and after
 //! it when its review or dry run was refused: a left-out member gets no request, and the plan and
-//! the report say why. Apply and delete then list the members that passed, to leave more out.
+//! the report say why. The members that passed are then listed, to leave more out, unless they
+//! were chosen one by one before the preview (Home's list).
 //! Locked members stay locked; there is no unlock here. The confirmation holds only while every
 //! acting member keeps the connection it was planned on, and each member's object is claimed
 //! while the run goes, as a single-cluster write claims it.
@@ -164,6 +165,9 @@ struct Planned {
     drawn: Vec<(String, ConnectionIdentity)>,
     /// Where it was started from.
     origin: Origin,
+    /// Whether its members were chosen one by one before the preview, so they are not asked
+    /// about again after it.
+    chosen: bool,
     /// The ended run it continues, if it is a Continue.
     continues: Option<Continues>,
 }
@@ -289,6 +293,7 @@ fn plan_from(
         shown,
         drawn: Vec::new(),
         origin,
+        chosen: false,
         continues: None,
     };
     for (member, why) in members {
@@ -598,11 +603,20 @@ fn previewed(
         ws.refuse_held(connection_changed_text(), cx);
         return;
     }
-    if FleetChoice::from(preview.action()).chooses_targets() {
+    if lists_targets(&planned, &preview) {
         choose_targets(ws, planned, object, preview, window, cx);
         return;
     }
     confirm_plan(ws, planned, object, preview, window, cx);
+}
+
+/// Whether the members are listed before the plan, to leave more out: not when they were chosen
+/// one by one already, nor when none is left to choose, where the plan only says why. An apply's
+/// list is shown even then: its manifest can be edited from there.
+fn lists_targets(planned: &Planned, preview: &FleetPreview) -> bool {
+    !planned.chosen
+        && (matches!(preview.action(), FleetAction::ApplyYaml { .. })
+            || !will_run(preview).is_empty())
 }
 
 /// The members `preview` would still write: neither refused nor left out.
@@ -615,7 +629,7 @@ fn will_run(preview: &FleetPreview) -> Vec<String> {
         .collect()
 }
 
-/// An apply's or a delete's target list: each member with its dry run, to keep in the run or
+/// The target list of a fleet action: each member with its dry run, to keep in the run or
 /// leave out, the failed ones left out already. Its confirmation goes on to the plan for the
 /// members chosen; nothing runs from here.
 fn choose_targets(
@@ -690,7 +704,7 @@ const TARGETS_HEIGHT: f32 = 280.;
 /// Goes back from a target list to the manifest editor.
 type EditAgain = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// The target list of an apply or a delete: a checkbox per member. Each checkbox performs a
+/// The target list of a fleet action: a checkbox per member. Each checkbox performs a
 /// registered action from this view's focus, as the drain options do.
 pub(in crate::ui) struct FleetTargets {
     focus: FocusHandle,
