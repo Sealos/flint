@@ -75,7 +75,8 @@ The test (`release_memory::release_build_with_a_large_list`) works from outside:
    footprint at the same two moments, which is the Memory column of Activity Monitor.
 3. Then it checks that the app was in the state it claims to measure. It ends the app's pods watches and expects each
    to go on from a resource version, which the app has only after a complete list; and the app's saved UI state must
-   name Pods as the open view. The run fails otherwise.
+   name Pods as the open view. The run fails otherwise. This proves the list complete at the end of the run only: the
+   one-minute figure is not itself proven to be of a complete list.
 
 What it does not do: there is no burst of deletes, no log tab, no input and no timing, since those need the automation
 channel. Its figures are therefore not the same measurement as `rss_before_burst_kib`, which is read at once when the
@@ -104,7 +105,7 @@ scripts/benchmark.sh [--profile debug|optimized|release] [--pods 1000,5000,10000
   a shipped one that the harness can drive. Debug assertions and the automation channel stay compiled in, so
   its memory is an optimized-dev measurement, not a release figure.
 - `release` is the real release build, measured from outside (see [Release build](#release-build)). `--soak-minutes` is
-  then how long the list stays open (default 10, at least 1).
+  then how long the list stays open (default 10, at least 1), and `--pods` defaults to 10,000 alone.
 
 Requirements: macOS with a GUI session (the test opens a window), `jq`, a Rust toolchain.
 

@@ -6,7 +6,8 @@
 #   scripts/benchmark.sh [--profile debug|optimized|release] [--pods 1000,5000,10000]
 #                        [--soak-minutes 30] [output.json]
 #
-#   --pods           pod counts, comma separated; each is a separate run of the app
+#   --pods           pod counts, comma separated; each is a separate run of the app (default
+#                    1000,5000,10000; with --profile release only 10000)
 #   --soak-minutes   how long a log tab follows after the burst (default 30, 0 skips the soak);
 #                    the soak adds that long to every pod count. With --profile release: how long
 #                    the Pods list stays open (default 10, at least 1)
@@ -29,8 +30,8 @@
 set -euo pipefail
 
 profile=optimized
-pods=1000,5000,10000
-soak_minutes=
+# Unset until given: the defaults depend on the profile, and an empty value is refused below.
+unset pods soak_minutes
 out=
 caller=$PWD
 while [ $# -gt 0 ]; do
@@ -38,13 +39,13 @@ while [ $# -gt 0 ]; do
     --profile) profile=${2:-}; shift 2 ;;
     --pods) pods=${2:-}; shift 2 ;;
     --soak-minutes) soak_minutes=${2:-}; shift 2 ;;
-    -h | --help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,29p' "$0"; exit 0 ;;
     *) out=$1; shift ;;
   esac
 done
 case $profile in
-  debug | optimized) soak_minutes=${soak_minutes:-30} ;;
-  release) soak_minutes=${soak_minutes:-10} ;;
+  debug | optimized) pods=${pods-1000,5000,10000} soak_minutes=${soak_minutes-30} ;;
+  release) pods=${pods-10000} soak_minutes=${soak_minutes-10} ;;
   *) echo "error: --profile is debug, optimized or release" >&2; exit 2 ;;
 esac
 
@@ -97,7 +98,8 @@ dirty=false
 # What is built, and the test that measures it.
 build=(--features automation)
 load_test=load::up_26_large_list_stays_responsive
-cargo_profile=$(jq -nc --arg opt_level 0 --arg debug_info 2 \
+cargo_profile=$(jq -nc --arg opt_level "${CARGO_PROFILE_DEV_OPT_LEVEL:-0}" \
+  --arg debug_info "${CARGO_PROFILE_DEV_DEBUG:-2}" \
   '{name: "dev", opt_level: $opt_level, debug_info: $debug_info, debug_assertions: true,
     features: ["automation"]}')
 case $profile in
