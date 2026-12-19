@@ -104,16 +104,25 @@ fn up_103_restarts_on_clusters_only_kept_watching() -> Result<()> {
         Any(json!({"object": "StatefulSet demo/db", "count": 2})),
     )?;
 
-    restart(&app)?;
-    wait_for_state(&app, "connected")?;
+    // A failure shows its own error, not the open dialog the teardown finds then.
+    run(&app, &two).inspect_err(|_| app.mark_failing())?;
+    app.quit()?;
+    ensure!((written(&two.a), written(&two.b)) == (1, 1), "written once");
+    Ok(())
+}
+
+/// Cancels a Restart at its connect step, then runs one to its end.
+fn run(app: &App, two: &TwoClusters) -> Result<()> {
+    restart(app)?;
+    wait_for_state(app, "connected")?;
     app.screenshot("up-103-connect")?;
     app.dispatch("ui::Cancel", Value::Null)?;
     app.wait_for("/dialog", Equals(Value::Null))?;
-    wait_for_state(&app, "disconnected")?;
+    wait_for_state(app, "disconnected")?;
     ensure!(two.a.writes().is_empty() && two.b.writes().is_empty());
 
-    restart(&app)?;
-    wait_for_state(&app, "connected")?;
+    restart(app)?;
+    wait_for_state(app, "connected")?;
     app.dispatch("ui::Confirm", Value::Null)?;
     app.wait_for(
         "/dialog/title",
@@ -136,19 +145,17 @@ fn up_103_restarts_on_clusters_only_kept_watching() -> Result<()> {
     )?;
     // The run has ended: both are let go of though its report is open, still watched, and Home
     // still shows.
-    wait_for_state(&app, "disconnected")?;
+    wait_for_state(app, "disconnected")?;
     app.wait_for(
         "/dialog/title",
         Equals("Restarting db on 2 clusters".into()),
     )?;
-    app.dispatch("ui::Confirm", Value::Null)?;
+    app.click("ok")?;
     app.wait_for("/dialog", Equals(Value::Null))?;
     app.wait_for("/main/view", Equals("home".into()))?;
     app.wait_for(
         "/main/coverage",
         Contains("2 watched · 2 fully checked".into()),
     )?;
-    app.quit()?;
-    ensure!((written(&two.a), written(&two.b)) == (1, 1), "written once");
     Ok(())
 }
