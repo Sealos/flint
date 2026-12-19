@@ -820,6 +820,12 @@ async fn left_to_a_forward() -> (Kept, PortForward, LogSession) {
     server.add_pod(FakePod::new("demo", "talker", &["app"]));
     kept.handle()
         .send(Command::DisconnectCluster("b".to_owned()));
+    eventually(async || {
+        let said = said(&kept.events).await;
+        (said.iter())
+            .any(|event| matches!(event, Event::WritesEnded { cluster, .. } if cluster == "b"))
+    })
+    .await;
     kept.until_watched("b").await;
     let connection = kept.connect(&["b"]).await.unwrap();
     until_connected(&connection, &["b"]).await;
@@ -897,20 +903,8 @@ async fn stopped(forward: &PortForward) {
     eventually(async || forward.snapshot().state == ForwardState::Stopped).await;
 }
 
-// The end of the last port-forward is enough: with nothing else asked of the core since, the log
-// tab's next lookup is refused.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_log_lookup_right_after_the_port_forward_ends_is_refused() {
-    let (kept, forward, mut logs) = left_to_a_forward().await;
-    stopped(&forward).await;
-    let why = logs_look_up_again(&kept, &mut logs).await;
-    assert!(
-        why.as_ref().is_some_and(|why| why.contains("disconnected")),
-        "{why:?}"
-    );
-}
-
-// Nor does a request that comes right after that end get the connection it had.
+// A request right after the last port-forward ended does not get the connection it had, whether or
+// not the core has been asked anything since.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_port_forward_right_after_the_last_one_ends_is_refused() {
     let (kept, last, _logs) = left_to_a_forward().await;
@@ -938,7 +932,8 @@ async fn the_connection_goes_by_itself_when_the_port_forward_ends() {
         } else {
             stopped(&forward).await;
         }
-        let gone = tokio::time::timeout(WAIT, async {
+        // Shorter than the time until something else wakes an idle core.
+        let gone = tokio::time::timeout(Duration::from_secs(5), async {
             while let Ok(event) = kept.events.recv().await {
                 if let Event::ConnectionChanged { cluster, state } = event
                     && cluster == "b"

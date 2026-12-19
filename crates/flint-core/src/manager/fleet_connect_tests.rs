@@ -4,8 +4,10 @@
 
 use std::time::{Duration, Instant};
 
-use super::super::ClusterManager;
+use tokio::sync::oneshot;
+
 use super::super::keep_watching::tests::{land, land_kept, land_kept_through, manager_on, sync};
+use super::super::{ClusterManager, Internal};
 use crate::auth_plugin::tests::FakePlugin;
 use crate::cluster_sets::MAX_OPEN_TOGETHER_MEMBERS;
 use crate::fleet_connect::{FleetConnectTarget, FleetOpened, FleetSignIn, FleetSlotState};
@@ -325,6 +327,46 @@ async fn a_disconnect_is_kept_when_no_connection_starts() {
     drop(opened);
     sync(&mut manager);
     assert!(manager.disconnects.holds("plain"));
+}
+
+// The connection was left to a port-forward. That one ended, and the next message the loop reads is
+// a log tab's lookup: the disconnect holds already, so the lookup gets no client.
+#[tokio::test]
+async fn a_log_lookup_right_after_a_forward_ends_gets_no_client() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    manager.disconnects.mark("plain");
+    let opened = open(&mut manager, &["plain"]).unwrap();
+    land(&mut manager, "plain").await;
+    sync(&mut manager);
+    let forward = manager.bound_forward_for_tests("plain", 8080);
+    drop(opened);
+    sync(&mut manager);
+    assert!(manager.can_read_slot("plain"), "left to the forward");
+
+    drop(forward);
+    let (reply, answer) = oneshot::channel();
+    let lookup = Internal::LogClient {
+        cluster: "plain".to_owned(),
+        pin: manager.session_pin("plain"),
+        read_on: None,
+        reply,
+    };
+    let _ = manager.internal_tx.send(lookup);
+    let (_commands, commands) = async_channel::unbounded();
+    let (_requests, requests) = async_channel::unbounded();
+    let answer = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            () = manager.run(commands, requests) => panic!("the loop ended"),
+            answer = answer => answer.unwrap(),
+        }
+    });
+    let refused = answer.await.expect("an answer").err();
+    let refused = refused.expect("no client of the old connection");
+    assert!(
+        format!("{refused:?}").contains("disconnected"),
+        "{refused:?}"
+    );
 }
 
 // A click whose turn comes too late runs nothing, and the cluster's line says why.
