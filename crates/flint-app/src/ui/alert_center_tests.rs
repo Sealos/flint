@@ -17,7 +17,7 @@ use flint_core::telemetry::{
     Availability, KindCheck, MetricsCheck, TelemetrySnapshot, WatchedKind,
 };
 use flint_e2e::fake_api::{FakeApiServer, Fault, Gvr, Options, WatchStep, write_kubeconfigs};
-use gpui_kit::test::TestAppContextExt as _;
+use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, ClipboardItem, TestAppContext};
 use jiff::{SignedDuration, Timestamp};
 use k8s_openapi::api::core::v1::{Node, NodeCondition, NodeStatus};
@@ -1637,6 +1637,69 @@ async fn acknowledging_in_the_inbox_updates_the_rows_and_count(cx: &mut TestAppC
     assert_eq!(after.recent[0].tag, tag);
     assert!(after.recent[0].acknowledged);
     assert!(!after.recent[1].acknowledged);
+    // Keep the frame's actual button handler while a new incident arrives.
+    let new_tag = cx
+        .update_window(t.window, |_, window, cx| {
+            use gpui_kit::{
+                InputEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+            };
+            window.render_frame(cx);
+            let position = window.find("alerts-ack-all").bounds().center();
+            let modifiers = Modifiers::default();
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            let tag = center.update(cx, |center, cx| {
+                let cluster = center.model.read(cx).active_cluster().unwrap();
+                let input = input(cluster, Reading::Lost);
+                let event = AlertEvent::Summary(AlertSummary {
+                    cluster: input.cluster.clone(),
+                    new: 1,
+                    resolved: 0,
+                    untracked: 0,
+                    highest: None,
+                });
+                center.tracker.record(event, &input, at(601)).tag
+            });
+            // Dispatch against the existing frame, without a test helper redrawing first.
+            window.dispatch_event(
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            tag
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let after = state(cx);
+    assert_eq!(after.unacknowledged, 1);
+    assert_eq!(after.recent[0].tag, new_tag);
+    assert!(!after.recent[0].acknowledged);
+    assert!(after.recent[1..].iter().all(|r| r.acknowledged));
+
     t.dispatch(
         cx,
         "workspace::AcknowledgeAllAlerts",

@@ -338,14 +338,16 @@ pub fn load(paths: &[PathBuf]) -> LoadedKubeconfig {
         crate::connection::proxy::ProxyEnvironment::current_with_generation();
     // Once per distinct proxy URL in a load, since each one with an account reads the route key.
     let mut identities: HashMap<String, String> = HashMap::new();
+    let clusters_by_name: HashMap<_, _> = merged
+        .clusters
+        .iter()
+        .filter_map(|c| Some((c.name.as_str(), c.cluster.as_ref()?)))
+        .collect();
     for info in &mut contexts {
-        let entry = info.cluster.as_ref().and_then(|cluster| {
-            merged
-                .clusters
-                .iter()
-                .find(|c| &c.name == cluster)
-                .and_then(|c| c.cluster.as_ref())
-        });
+        let entry = info
+            .cluster
+            .as_deref()
+            .and_then(|name| clusters_by_name.get(name));
         info.server = entry.and_then(|c| c.server.clone());
         info.proxy_url = crate::connection::proxy::chosen(
             entry.and_then(|c| c.proxy_url.as_deref()),
@@ -359,20 +361,18 @@ pub fn load(paths: &[PathBuf]) -> LoadedKubeconfig {
                 .clone()
         });
     }
-    for entry in &mut shadowed {
-        let server = match entry.kind {
-            "cluster" => merged
-                .clusters
-                .iter()
-                .find(|c| c.name == entry.name)
-                .and_then(|c| c.cluster.as_ref()?.server.as_deref()),
-            "context" => contexts
-                .iter()
-                .find(|c| c.name == entry.name)
-                .and_then(|c| c.server.as_deref()),
-            _ => None,
-        };
-        entry.origin = server.map(crate::redact::server_origin);
+    if !shadowed.is_empty() {
+        let contexts_by_name: HashMap<_, _> =
+            contexts.iter().map(|c| (c.name.as_str(), c)).collect();
+        for entry in &mut shadowed {
+            let name = entry.name.as_str();
+            let server = match entry.kind {
+                "cluster" => clusters_by_name.get(name).and_then(|c| c.server.as_deref()),
+                "context" => contexts_by_name.get(name).and_then(|c| c.server.as_deref()),
+                _ => None,
+            };
+            entry.origin = server.map(crate::redact::server_origin);
+        }
     }
     LoadedKubeconfig {
         shadowed,

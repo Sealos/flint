@@ -205,6 +205,40 @@ async fn closing_the_last_window_while_watching_runs_on(cx: &mut TestAppContext)
     assert_eq!(sender.0.lock().unwrap().len(), 1, "once per run");
 }
 
+// The core's a_disconnect_keeps_off_for_the_session_and_the_saved_choice covers
+// preservation of the session override. Check the last-window path sends that disconnect.
+#[gpui_kit::test]
+async fn closing_releases_a_selection_with_a_session_off(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestAppContextExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = installed(cx, dir.path(), &[("kind-beta", KeepWatching::Watching)]).await;
+    t.activate(cx, "kind-alpha").await;
+    t.wait_for_state(cx, "kind-alpha", |s| {
+        matches!(s, flint_core::ConnectionState::Connecting)
+    })
+    .await;
+    let mut choices = views(&[
+        ("kind-alpha", KeepWatching::Off),
+        ("kind-beta", KeepWatching::Watching),
+    ]);
+    choices.get_mut("kind-alpha").unwrap().session = Some(false);
+    t.model
+        .update(cx, |model, _| model.set_keep_watching_for_test(choices));
+    close_all(cx);
+    assert_eq!(quits(cx), 0);
+    cx.update(background::show_window);
+    let window = cx.windows()[0];
+    cx.wait_for(window, std::time::Duration::from_secs(5), move |_, cx| {
+        let model = t.model.read(cx);
+        model.active.is_none()
+            && model.clusters.iter().any(|c| {
+                c.info.name == "kind-alpha"
+                    && matches!(c.state, flint_core::ConnectionState::Disconnected)
+            })
+    })
+    .await;
+}
+
 // With nothing kept watching, closing the last window quits, as before, and posts nothing.
 #[gpui_kit::test]
 async fn closing_the_last_window_with_nothing_watched_quits(cx: &mut TestAppContext) {
