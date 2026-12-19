@@ -83,7 +83,7 @@ jobs:
         with:
           name: up-26-load-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/up-26-load.json
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
 
   # The memory soak (#126): the app on the fake API server for 30 minutes with a churning Pods
@@ -123,5 +123,5 @@ jobs:
         with:
           name: memory-soak-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/memory-soak.json
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30

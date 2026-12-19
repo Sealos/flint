@@ -60,6 +60,8 @@ for path in \
   crates/flint-app/src/ui/confirm.rs \
   crates/flint-app/src/ui/row_actions_tests.rs \
   crates/flint-app/src/ui/keep_watching.rs \
+  crates/flint-app/src/ui/settings_keep_watching.rs \
+  crates/flint-app/src/ui/palette.rs \
   crates/flint-app/src/ui/write_binding.rs \
   crates/flint-app/src/ui/write_follow.rs \
   crates/flint-app/src/ui/write_confirm.rs \
@@ -67,6 +69,7 @@ for path in \
   crates/flint-app/src/ui/fleet_plan.rs \
   crates/flint-app/src/ui/fleet_tests.rs \
   crates/flint-e2e/tests/fleet_actions.rs \
+  crates/flint-e2e/tests/app/fleet_new.rs \
   crates/flint-e2e/tests/app/m3.rs \
   crates/flint-e2e/tests/app/m3_write_requests.rs \
   crates/flint-app/src/ui/workspace_actions.rs \

@@ -69,6 +69,7 @@ needs_full() {
     crates/flint-app/src/main.rs | crates/flint-app/src/ui/write_* | \
       crates/flint-app/src/ui/fleet_* | crates/flint-app/src/ui/confirm.rs | \
       crates/flint-app/src/ui/row_actions* | crates/flint-app/src/ui/keep_watching.rs | \
+      crates/flint-app/src/ui/settings_keep_watching* | crates/flint-app/src/ui/palette.rs | \
       crates/flint-app/src/ui/resource_actions* | crates/flint-app/src/ui/detail_edit* | \
       crates/flint-app/src/ui/protect_tests* | crates/flint-app/src/ui/automation/* | \
       crates/flint-app/src/ui/clusters* | crates/flint-app/src/ui/detail.rs | \
