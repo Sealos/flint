@@ -826,7 +826,9 @@ async fn a_refresh_keeps_the_readers_place_and_the_highlighted_line(cx: &mut Tes
     cx.run_until_parked();
     let before = view.read_with(cx, |v, _| v.logs_offset());
     view.update(cx, |view, cx| {
-        view.set_stretch(RecordingId(1), Ok(read()), cx)
+        let mut again = read();
+        again.refresh = true;
+        view.set_stretch(RecordingId(1), Ok(again), cx)
     });
     cx.run_until_parked();
     assert_eq!(view.read_with(cx, |v, _| v.logs_offset()), before);
