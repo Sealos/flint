@@ -117,6 +117,42 @@ fn acknowledging_and_snoozing_while_a_pass_runs_stand() {
 }
 
 #[test]
+fn acknowledging_all_that_was_drawn_stands_around_a_late_answer() {
+    // Drawn while the pass runs, clicked before its answer or after it.
+    for clicked_first in [true, false] {
+        let mut late = Late::new();
+        let tag = late.first.tag.clone();
+        let drawn = late.tracker.bulk_action();
+        if clicked_first {
+            late.tracker.acknowledge_all(&drawn);
+        }
+        let (sent, later, mut tracker) = late.arrive(|_| {});
+        assert!(later.is_empty(), "{later:?}");
+        if !clicked_first {
+            tracker.acknowledge_all(&drawn);
+        }
+        assert!(tracker.find(&tag).unwrap().acknowledged, "{clicked_first}");
+        assert!(!tracker.find(&sent[0].tag).unwrap().acknowledged);
+        assert_eq!(tracker.unacknowledged_count(), 1, "only the new one");
+    }
+
+    // Drawn before the pass starts, clicked once its answer is in.
+    let prod = connected(PROD);
+    let discovery = complete();
+    let mut tracker = tracker();
+    let first = raised(&mut tracker, &prod, "n1");
+    let drawn = tracker.bulk_action();
+    let nodes = vec![bad_node(PROD, "n1"), bad_node(PROD, "n2")];
+    let both = snapshot(PROD, nodes, at(620));
+    let pass = [input(&prod, feed_of(&both, &discovery))];
+    let judged = tracker.start(&pass, at(620));
+    let sent = tracker.finish(judged, &pass);
+    tracker.acknowledge_all(&drawn);
+    assert!(tracker.find(&first.tag).unwrap().acknowledged);
+    assert!(!tracker.find(&sent[0].tag).unwrap().acknowledged);
+}
+
+#[test]
 fn a_cluster_muted_while_a_pass_runs_is_recorded_once_and_not_sent() {
     let (sent, later, mut tracker) = Late::new().arrive(|now| {
         now.deliver = false;
