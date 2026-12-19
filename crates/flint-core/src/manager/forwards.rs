@@ -602,7 +602,8 @@ impl ClusterManager {
     /// Drops each slot [`Self::reconnect_kept_slots`] connected, in flight or connected, that no
     /// forward on its cluster needs any more, its cluster still neither selected nor in the set:
     /// it is put back as its kept feed left it, reading only. One the cluster's selection or
-    /// membership took over, or that connected again since, is no longer this module's.
+    /// membership took over, or that connected again since, is no longer this module's. A cluster
+    /// that was disconnected before a fleet action is so again then, whatever connected it since.
     pub(super) fn release_background_slots(&mut self) {
         let slots: Vec<(ClusterId, u64)> = self
             .forwards
@@ -619,6 +620,12 @@ impl ClusterManager {
             } else if !self.forward_needs(&cluster) && !self.fleet_holds(&cluster) {
                 self.forwards.background.remove(&cluster);
                 self.drop_background_attempt(&cluster);
+            }
+        }
+        for cluster in self.disconnects.waiting_for_forwards() {
+            if !self.forward_needs(&cluster) && !self.fleet_holds(&cluster) {
+                self.drop_background_attempt(&cluster);
+                self.disconnects.mark(&cluster);
             }
         }
     }

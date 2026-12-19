@@ -491,8 +491,9 @@ impl ClusterManager {
     }
 
     /// Ends `held`'s slot, if it was connected here. One with a static credential that a
-    /// port-forward was started on meanwhile goes when that forward does; none starts on one
-    /// signed in here ([`Self::signed_in_for_fleet`]).
+    /// port-forward was started on meanwhile goes when that forward does, and the cluster is as
+    /// disconnected as before only then; none starts on one signed in here
+    /// ([`Self::signed_in_for_fleet`]).
     fn let_go_of_fleet_slot(&mut self, held: &mut Held) {
         let id = held.cluster.as_str();
         if let Some(made) = held.made
@@ -503,6 +504,9 @@ impl ClusterManager {
                 .is_some_and(|slot| slot.attempt == made && !slot.access.signed_in_once_access())
         {
             self.hand_slot_to_forwards(id, made);
+            if std::mem::take(&mut held.was_disconnected) {
+                self.disconnects.mark_after_forwards(&held.cluster);
+            }
             held.made = None;
             return;
         }

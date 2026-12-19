@@ -67,6 +67,9 @@ impl DisconnectCount {
 #[derive(Default)]
 pub(super) struct Disconnects {
     clusters: HashSet<ClusterId>,
+    /// Those whose mark was lifted for a fleet action and holds again once no port-forward needs
+    /// the connection that action left them ([`ClusterManager::release_background_slots`]).
+    after_forwards: HashSet<ClusterId>,
     log_stops: HashMap<u64, (ClusterId, watch::Sender<bool>)>,
     pub(super) count: DisconnectCount,
 }
@@ -76,15 +79,28 @@ impl Disconnects {
         self.clusters.contains(id)
     }
 
-    /// The person chose `id` again: it may connect.
+    /// The person chose `id` again, or a fleet action needs it: it may connect.
     pub(super) fn lift(&mut self, id: &str) {
         self.clusters.remove(id);
+        self.after_forwards.remove(id);
     }
 
     /// `id` was let go of by what had lifted its mark for a while: nothing connects it again
     /// until the person chooses it.
     pub(super) fn mark(&mut self, id: &str) {
+        self.after_forwards.remove(id);
         self.clusters.insert(id.to_owned());
+    }
+
+    /// As [`Self::mark`], once no port-forward on `id` needs its connection any more. Choosing
+    /// `id` before then ends that.
+    pub(super) fn mark_after_forwards(&mut self, id: &str) {
+        self.after_forwards.insert(id.to_owned());
+    }
+
+    /// The clusters whose mark waits for their port-forwards.
+    pub(super) fn waiting_for_forwards(&self) -> Vec<ClusterId> {
+        self.after_forwards.iter().cloned().collect()
     }
 
     /// The signal that ends log session `session` of `cluster`, asked for when `cluster` had
@@ -144,7 +160,7 @@ impl ClusterManager {
         self.disconnects
             .clusters
             .retain(|name| clusters.iter().any(|slot| slot.info.name == *name));
-        self.disconnects.clusters.insert(id.clone());
+        self.disconnects.mark(&id);
         // First: a write reviewed or confirmed before now is refused from here on, after a
         // reconnect too, and the front end's dialogs on this connection close.
         self.contexts.end_writes(&id);
