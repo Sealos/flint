@@ -217,21 +217,38 @@ impl Workspace {
             ws.model.update(cx, |m, _| m.cancel_sign_in(cluster));
         })
         .bind::<ShowHelmReleases>(Self::show_helm_releases)
-        .bind::<RefreshHelmReleases>(|ws, _, _, cx| ws.on_helm(cx, HelmView::refresh))
+        .bind::<RefreshHelmReleases>(|ws, _, window, cx| {
+            ws.on_helm(cx, |view, cx| {
+                view.refocus_from_find(window, cx);
+                view.refresh(cx);
+            });
+        })
         .bind::<SelectHelmRelease>(|ws, a, _, cx| {
             ws.on_helm(cx, |view, cx| view.select_named(&a.namespace, &a.name, cx));
         })
-        .bind::<ShowHelmDetails>(|ws, _, _, cx| {
-            ws.on_helm(cx, |view, cx| view.set_pane(HelmPane::Details, cx));
+        .bind::<ShowHelmDetails>(|ws, _, window, cx| {
+            ws.on_helm(cx, |view, cx| {
+                view.refocus_from_find(window, cx);
+                view.set_pane(HelmPane::Details, cx);
+            });
         })
-        .bind::<ShowHelmHistory>(|ws, _, _, cx| {
-            ws.on_helm(cx, |view, cx| view.set_pane(HelmPane::History, cx));
+        .bind::<ShowHelmHistory>(|ws, _, window, cx| {
+            ws.on_helm(cx, |view, cx| {
+                view.refocus_from_find(window, cx);
+                view.set_pane(HelmPane::History, cx);
+            });
         })
-        .bind::<ShowHelmValues>(|ws, _, _, cx| {
-            ws.on_helm(cx, |view, cx| view.set_pane(HelmPane::Values, cx));
+        .bind::<ShowHelmValues>(|ws, _, window, cx| {
+            ws.on_helm(cx, |view, cx| {
+                view.refocus_from_find(window, cx);
+                view.set_pane(HelmPane::Values, cx);
+            });
         })
-        .bind::<ShowHelmManifest>(|ws, _, _, cx| {
-            ws.on_helm(cx, |view, cx| view.set_pane(HelmPane::Manifest, cx));
+        .bind::<ShowHelmManifest>(|ws, _, window, cx| {
+            ws.on_helm(cx, |view, cx| {
+                view.refocus_from_find(window, cx);
+                view.set_pane(HelmPane::Manifest, cx);
+            });
         })
         .bind::<OpenCompare>(Self::open_compare)
         .bind::<CompareObject>(Self::compare_object)

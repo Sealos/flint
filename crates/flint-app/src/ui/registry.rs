@@ -693,6 +693,17 @@ actions!(
     ]
 );
 
+actions!(
+    helm,
+    [
+        FindHelmText,
+        NextMatchInHelm,
+        PreviousMatchInHelm,
+        CopyHelmText,
+        CloseHelmFind
+    ]
+);
+
 /// Open a recording's timeline on the Recordings screen (ADR-0018), read from the local store.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = recordings, no_json)]
@@ -1633,6 +1644,8 @@ pub enum Scope {
     Dialog,
     /// The bottom dock and its tabs.
     Dock,
+    /// The masked manifest or values in a Helm tab.
+    Helm,
     /// The log tab shown in the dock.
     Logs,
     /// The shell tab shown in the dock.
@@ -2705,6 +2718,8 @@ const ROW_MENU: &str = "(ResourceList || PortForwards || ProblemRow) && !Input";
 const LIST_FILTER: &str = "ResourceList > Input";
 /// The bottom dock's key context.
 pub const DOCK: &str = "Dock";
+pub const HELM_TEXT: &str = "HelmText";
+const HELM_FIND_INPUT: &str = "HelmText > Input";
 /// A log tab's key context.
 pub const LOG_VIEW: &str = "LogView";
 /// A shell tab's key context.
@@ -4229,6 +4244,21 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Show the selected release's manifest, with secrets masked.",
         )
         .of(C::Cluster, S::Workspace),
+        Spec::unit::<FindHelmText>("Find in Helm", "Find text in the displayed Helm manifest or values.")
+            .of(C::Cluster, S::Helm)
+            .keys(&["secondary-f"], Some(HELM_TEXT)),
+        Spec::unit::<NextMatchInHelm>("Next Helm Match", "Go to the next occurrence.")
+            .of(C::Cluster, S::Helm)
+            .keys(&["secondary-g"], Some(HELM_TEXT)),
+        Spec::unit::<PreviousMatchInHelm>("Previous Helm Match", "Go to the previous occurrence.")
+            .of(C::Cluster, S::Helm)
+            .keys(&["secondary-shift-g"], Some(HELM_TEXT)),
+        Spec::unit::<CopyHelmText>("Copy Helm Text", "Copy the displayed manifest or values with secrets masked.")
+            .of(C::Cluster, S::Helm)
+            .keys(&["secondary-c"], Some("HelmText && !Input")),
+        Spec::unit::<CloseHelmFind>("Close Helm Find", "Close the find field and return to the Helm tab.")
+            .of(C::Cluster, S::Helm)
+            .keys(&["escape"], Some(HELM_FIND_INPUT)),
         Spec::unit::<ShowRecordings>(
             "Show Recordings",
             "See the recordings by cluster, workload and time, and open one as a timeline.",
@@ -6177,7 +6207,8 @@ pub mod tests {
     fn plain_key_allowed(key: &str, context: Option<&str>) -> bool {
         key.contains('-')
             || context.is_some_and(|c| c.contains("!Input"))
-            || (key == "escape" && context == Some(super::LOG_SEARCH))
+            || (key == "escape"
+                && matches!(context, Some(super::LOG_SEARCH | super::HELM_FIND_INPUT)))
             || (key == "escape"
                 && context == Some(super::super::settings_view::SETTINGS_INPUT_KEYS))
             || context == Some(super::PALETTE_INPUT)
