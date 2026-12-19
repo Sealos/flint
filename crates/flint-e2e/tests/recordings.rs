@@ -276,10 +276,8 @@ async fn a_workload_recording_follows_a_replacement_pod() {
         "the first pod's data survived the handover"
     );
     // Every scripted line arrived, including the other replica's during the handover.
-    // If capture paused, its marker must show a completed interval.
-    for gap in &contents.gaps {
-        assert!(gap.to_ms.is_some_and(|end| end >= gap.from_ms), "{gap:?}");
-    }
+    // A replaced pod is no gap: gaps open only for capture pauses.
+    assert!(contents.gaps.is_empty(), "{:?}", contents.gaps);
     assert!(core.handle.stop_recording(id).await, "still recording web");
     assert!(server.writes().is_empty(), "a recording reads only");
 }

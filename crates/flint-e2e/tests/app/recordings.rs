@@ -292,12 +292,14 @@ fn up_112_clicking_an_event_shows_the_logs_around_it() -> Result<()> {
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_millis(),
     )?;
-    let start = end - 120_000;
+    let start = end - 300_000;
     store.set_enabled(&identity, &cluster.context, true, start)?;
     let target = RecordingTarget::Pod { name: "web".into() };
     let id = store.start(&identity, "demo", &target, start)?;
     let source = LogSource::new("web", "nginx");
     let mut batch = Batch::default();
+    // The event sits in the middle: a screen's worth of lines and more on both sides, so the
+    // right view is neither the first screen nor the last.
     for i in 0..100 {
         batch
             .lines
@@ -310,6 +312,11 @@ fn up_112_clicking_an_event_shows_the_logs_around_it() -> Result<()> {
     batch
         .lines
         .push(source.row(at + 1000, "restarted".into(), false));
+    for i in 0..100 {
+        batch
+            .lines
+            .push(source.row(at + 2000 + i * 1000, format!("after {i}"), false));
+    }
     batch.events.push(EventRow {
         at_ms: at,
         kind: EventKind::Warning,
@@ -347,7 +354,17 @@ fn up_112_clicking_an_event_shows_the_logs_around_it() -> Result<()> {
     let lines = state["main"]["visible_lines"]
         .as_array()
         .context("visible logs")?;
-    assert!(lines.ends_with(&around), "{lines:?}");
+    // The view puts the first line at or after the event at its top (`place_moment`): that
+    // line and the ones after it show, the line before it is just above the view. The view is
+    // neither the opening screen nor the end of the log.
+    assert_eq!(
+        lines.first(),
+        Some(&json!("web/nginx restarted")),
+        "{lines:?}"
+    );
+    assert!(lines.contains(&json!("web/nginx after 0")), "{lines:?}");
+    assert!(!lines.contains(&json!("web/nginx request 0")), "{lines:?}");
+    assert!(!lines.contains(&json!("web/nginx after 99")), "{lines:?}");
     app.quit()?;
     Ok(())
 }
