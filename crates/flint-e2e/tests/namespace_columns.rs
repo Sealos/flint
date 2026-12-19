@@ -6,7 +6,7 @@ use flint_core::metrics::Usage;
 use flint_core::namespace_summary::{NamespaceRow, NamespaceUsage, NamespaceWatch};
 use flint_core::problems::WorkloadKind;
 use flint_core::{ProblemKind, ProblemSubject, Settings};
-use flint_e2e::fake_api::{CONTEXT, FakeApiServer, FakePod, Fault, Gvr, Options, Verb};
+use flint_e2e::fake_api::{CONTEXT, FakeApiServer, FakePod, Fault, Gvr, Options, Verb, WatchStep};
 
 #[allow(dead_code, reason = "this binary uses only the started core")]
 mod core_support;
@@ -113,6 +113,54 @@ async fn up_69_sums_effective_requests_and_current_usage() {
     })
     .await;
     assert_eq!(reduced.requests, Some(usage("225m", "72Mi")));
+}
+
+// covers UP-69
+#[tokio::test]
+async fn short_pod_request_watches_refresh_the_tally_from_a_new_list() {
+    let server = FakeApiServer::start().await.unwrap();
+    populate(&server);
+    let core = Core::start_with(&server, None, Settings::default()).await;
+    let mut watch = open_watch(&core).await;
+    let pods = Gvr::core("pods");
+    until_row(&mut watch, DEMO, |row| row.requests.is_some()).await;
+    let watches = || {
+        server
+            .requests()
+            .iter()
+            .filter(|r| {
+                r.is_about(&pods)
+                    && r.verb == Verb::Watch
+                    && r.query.contains("includeObject=Object")
+            })
+            .count()
+    };
+    for count in 1..=2 {
+        tokio::time::timeout(WAIT, async {
+            while watches() < count {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if count == 2 {
+            server.send_watch(&pods, WatchStep::Bookmark);
+        }
+        server.send_watch(&pods, WatchStep::End);
+        until_row(&mut watch, DEMO, |row| row.requests.is_none()).await;
+        server.add_pod(FakePod::from_json(requested_pod(
+            DEMO,
+            &format!("extra-{count}"),
+            "100m",
+            "1Mi",
+        )));
+        let expected = if count == 1 {
+            usage("600m", "185Mi")
+        } else {
+            usage("700m", "186Mi")
+        };
+        until_row(&mut watch, DEMO, |row| row.requests == Some(expected)).await;
+    }
 }
 
 // covers UP-69: missing metrics leave the other aggregates available.

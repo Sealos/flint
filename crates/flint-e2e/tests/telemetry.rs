@@ -239,6 +239,41 @@ fn pod_lists(server: &FakeApiServer) -> usize {
 }
 
 #[tokio::test]
+async fn recovery_expires_while_the_first_retry_is_still_asleep() {
+    let server = FakeApiServer::start().await.unwrap();
+    let store = trends();
+    let timing = TelemetryTiming {
+        relist_recovery: Duration::from_millis(100),
+        backoff_min: Duration::from_secs(5),
+        backoff_max: Duration::from_secs(5),
+        ..timing()
+    };
+    let mut feed = start_for_tests(
+        &server.kubeconfig(None),
+        CONTEXT,
+        Arc::clone(&store),
+        timing,
+    )
+    .await
+    .unwrap();
+    until(&mut feed, "the first read", checked).await;
+    let pods = Gvr::core("pods");
+    server.wait_for_watches(&pods, 1, WAIT).await.unwrap();
+    let before = pod_lists(&server);
+    server.send_watch(&pods, WatchStep::Expired);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        until(&mut feed, "stale during backoff", |s| {
+            matches!(s.kind(WatchedKind::Pods), KindCheck::Failed(_))
+        }),
+    )
+    .await
+    .expect("coverage should expire before retry");
+    assert_eq!(pod_lists(&server), before);
+    feed.stop().await;
+}
+
+#[tokio::test]
 async fn a_relist_that_keeps_expiring_stops_counting_as_current() {
     let server = FakeApiServer::start().await.unwrap();
     let store = trends();
