@@ -32,14 +32,23 @@ use super::CountedObjects;
 pub const UNCHECKED_BANNER: &str = "list-problems-unchecked";
 
 /// The toolbar's toggle. The caller adds what a click does.
-pub fn toggle_button(on: bool) -> Button {
+pub fn toggle_button(on: bool, pane_width: Option<f32>) -> Button {
+    // At large text sizes even a 400 px pane has less than 360 px of unscaled
+    // space. Keep the toggle at icon width in both states to leave room for the filter.
+    let icon_only = pane_width.is_none_or(|width| width < 360.);
     Button::new("toggle-problems")
         .xsmall()
         .outline()
-        .label("Problems")
+        .when(icon_only, |button| {
+            button
+                .icon(IconName::TriangleAlert)
+                .accessibility_label("Problems")
+        })
+        .when(!icon_only, |button| button.label("Problems"))
         .selected(on)
         .toggled(on)
-        .when(on, |button| button.primary().icon(IconName::Check))
+        .when(on, |button| button.primary())
+        .when(on && !icon_only, |button| button.icon(IconName::Check))
         .tooltip("Show only rows with problems")
 }
 

@@ -2126,7 +2126,7 @@ impl ResourceList {
             .child(div().flex_1())
             .when(problems::ProblemListKind::of(&self.kind).is_some(), |el| {
                 el.child(
-                    problems::toggle_button(self.problems.is_on())
+                    problems::toggle_button(self.problems.is_on(), self.laid_out_width)
                         .on_click(registry::on_click(ToggleProblemsOnly)),
                 )
             })

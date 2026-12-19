@@ -1746,9 +1746,11 @@ impl CombinedResourceList {
                     )),
             )
             .when(self.has_problem_filter(), |el| {
-                el.child(problems::toggle_button(self.problems.is_on()).on_click(
-                    registry::on_click_in(self.focus.clone(), ToggleCombinedProblems),
-                ))
+                el.child(
+                    problems::toggle_button(self.problems.is_on(), self.laid_out_width).on_click(
+                        registry::on_click_in(self.focus.clone(), ToggleCombinedProblems),
+                    ),
+                )
             })
             .when(wide, |el| {
                 el.child(
