@@ -709,16 +709,13 @@ async fn a_running_recording_opens_on_its_newest_lines_and_follows_them(cx: &mut
     assert_eq!(offset(cx), 0.0);
 }
 
-/// `count` lines, one a second, read whole, with one event at each of `events` seconds.
+/// `count` lines, one a second, read whole, with one event at each of `events` milliseconds.
 fn lines_with_events(count: i64, events: &[i64]) -> Stretch {
     let contents = Contents {
         lines: (0..count)
             .map(|i| line(i * 1_000, &format!("line {i}")))
             .collect(),
-        events: events
-            .iter()
-            .map(|s| event(s * 1_000, "OOMKilled"))
-            .collect(),
+        events: events.iter().map(|at| event(*at, "OOMKilled")).collect(),
         samples: Vec::new(),
         gaps: Vec::new(),
     };
@@ -745,7 +742,7 @@ async fn an_event_shows_the_lines_leading_up_to_it_above_its_line(cx: &mut TestA
     t.click(cx, ("recording-row", 4usize));
     // Events in the middle, at the second line, at the last line and after the last line.
     view.update(cx, |view, cx| {
-        let read = lines_with_events(300, &[150, 1, 299, 450]);
+        let read = lines_with_events(300, &[150_000, 1_000, 299_000, 299_500]);
         view.set_stretch(RecordingId(1), Ok(read), cx)
     });
     cx.run_until_parked();
@@ -760,9 +757,9 @@ async fn an_event_shows_the_lines_leading_up_to_it_above_its_line(cx: &mut TestA
         Some(Load::Ready(timeline)) => timeline.events.clone(),
         _ => panic!("no timeline"),
     });
-    let index_of = |s: i64| events.iter().position(|e| e.at_ms == s * 1_000).unwrap();
+    let index_of = |at: i64| events.iter().position(|e| e.at_ms == at).unwrap();
 
-    let (line, (first, last)) = shown(cx, index_of(150));
+    let (line, (first, last)) = shown(cx, index_of(150_000));
     assert_eq!(line, 150);
     assert!(
         first < 150 && 150 < last,
@@ -770,17 +767,17 @@ async fn an_event_shows_the_lines_leading_up_to_it_above_its_line(cx: &mut TestA
     );
     assert!(150 - first >= 2 && last - 150 >= 2, "{first}..{last}");
 
-    let (line, (first, last)) = shown(cx, index_of(1));
+    let (line, (first, last)) = shown(cx, index_of(1_000));
     assert_eq!(line, 1);
     assert_eq!(first, 0, "the logs start at their first line");
     assert!(last > 1);
 
-    let (line, (first, last)) = shown(cx, index_of(299));
+    let (line, (first, last)) = shown(cx, index_of(299_000));
     assert_eq!(line, 299);
     assert!(first < 299 && last == 299, "{first}..{last}");
 
-    // After the last line, the last line is the moment.
-    let (line, (first, last)) = shown(cx, index_of(450));
+    // After the last line (still within the recording), the last line is the moment.
+    let (line, (first, last)) = shown(cx, index_of(299_500));
     assert_eq!(line, 299);
     assert!(first < 299 && last == 299, "{first}..{last}");
 }
@@ -793,7 +790,7 @@ async fn an_event_in_logs_shorter_than_the_view_shows_them_all(cx: &mut TestAppC
     let view = listed(cx, &t).await;
     t.click(cx, ("recording-row", 4usize));
     view.update(cx, |view, cx| {
-        view.set_stretch(RecordingId(1), Ok(lines_with_events(3, &[1])), cx)
+        view.set_stretch(RecordingId(1), Ok(lines_with_events(3, &[1_000])), cx)
     });
     cx.run_until_parked();
     view.update(cx, |view, cx| view.show_event(0, cx));
@@ -812,7 +809,7 @@ async fn a_refresh_keeps_the_readers_place_and_the_highlighted_line(cx: &mut Tes
     let t = open_workspace(cx, dir.path()).await;
     let view = listed(cx, &t).await;
     t.click(cx, ("recording-row", 4usize));
-    let read = || lines_with_events(300, &[150]);
+    let read = || lines_with_events(300, &[150_000]);
     view.update(cx, |view, cx| {
         view.set_stretch(RecordingId(1), Ok(read()), cx)
     });
