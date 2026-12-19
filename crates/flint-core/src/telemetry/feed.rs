@@ -113,8 +113,11 @@ impl KindFeed {
         loop {
             let mut api_version = None;
             if let Some(add_on) = K::ADD_ON {
-                let served = add_on
-                    .served(&self.client, &self.requests, self.timing.list_timeout)
+                let served = self
+                    .within_recovery::<K, _>(
+                        &mut recover_by,
+                        add_on.served(&self.client, &self.requests, self.timing.list_timeout),
+                    )
                     .await;
                 match served {
                     Served::Yes(version) => api_version = Some(version.to_owned()),
@@ -141,9 +144,14 @@ impl KindFeed {
             }
             if let Some(kind) = K::EXTERNAL_SECRETS {
                 api_version = match self
-                    .shared
-                    .external_secrets_discovery
-                    .discover(&self.client, &self.requests, self.timing.list_timeout)
+                    .within_recovery::<K, _>(
+                        &mut recover_by,
+                        self.shared.external_secrets_discovery.discover(
+                            &self.client,
+                            &self.requests,
+                            self.timing.list_timeout,
+                        ),
+                    )
                     .await
                 {
                     Ok(discovery) => {
@@ -169,7 +177,10 @@ impl KindFeed {
                 };
             }
             let api = K::api(self.client.clone(), api_version.as_deref());
-            let mut version = match self.list_within(&api, recover_by).await {
+            let mut version = match self
+                .within_recovery::<K, _>(&mut recover_by, self.list(&api))
+                .await
+            {
                 Ok((items, version)) => {
                     recover_by = None;
                     K::store(&mut self.shared.stores()).replace(items);
@@ -178,7 +189,11 @@ impl KindFeed {
                 }
                 Err(ListEnd::Expired) => {
                     recover_by.get_or_insert_with(|| Instant::now() + recovery);
-                    tokio::time::sleep(backoff.next()).await;
+                    self.within_recovery::<K, _>(
+                        &mut recover_by,
+                        tokio::time::sleep(backoff.next()),
+                    )
+                    .await;
                     continue;
                 }
                 Err(ListEnd::TooLarge) => {
@@ -210,7 +225,11 @@ impl KindFeed {
                     // Opens but delivers nothing: only a fresh list can show the kind is current.
                     WatchEnd::Ended { healthy: false } | WatchEnd::Expired => {
                         recover_by = Some(Instant::now() + recovery);
-                        tokio::time::sleep(backoff.next()).await;
+                        self.within_recovery::<K, _>(
+                            &mut recover_by,
+                            tokio::time::sleep(backoff.next()),
+                        )
+                        .await;
                         break;
                     }
                     WatchEnd::TooLarge => {
@@ -266,27 +285,37 @@ impl KindFeed {
         self.shared.dirty.notify_one();
     }
 
-    /// [`Self::list`], marking the kind unknown if it is still running at `recover_by`. The list
-    /// goes on, since finishing it is how the kind recovers.
-    async fn list_within<K: Tracked>(
+    /// One absolute budget across backoff, discovery and listing. Keep the operation
+    /// running after invalidation so the next successful watch can restore coverage.
+    async fn within_recovery<K: Tracked, T>(
         &self,
-        api: &Api<K>,
-        recover_by: Option<Instant>,
-    ) -> Result<(Vec<(K, K::Extra)>, String), ListEnd> {
-        let mut list = pin!(self.list(api));
-        let Some(deadline) = recover_by else {
-            return list.await;
+        recover_by: &mut Option<Instant>,
+        operation: impl Future<Output = T>,
+    ) -> T {
+        let Some(deadline) = *recover_by else {
+            return operation.await;
         };
+        // A more specific failure already invalidated these objects. Do not
+        // overwrite it with an old recovery timeout, even on repeated 410s.
+        if matches!(
+            K::store(&mut self.shared.stores()).check,
+            KindCheck::Failed(_) | KindCheck::TooLarge
+        ) {
+            *recover_by = None;
+            return operation.await;
+        }
+        let mut operation = pin!(operation);
         tokio::select! {
             biased;
-            listed = &mut list => listed,
             () = tokio::time::sleep_until(deadline.into()) => {
+                *recover_by = None;
                 self.invalidate::<K>(KindCheck::Failed(CheckFailure {
                     cause: FailureCause::Failed,
                     detail: SafeErrorText::reduced("could not catch up with the cluster"),
                 }));
-                list.await
+                operation.await
             }
+            result = &mut operation => result,
         }
     }
 
