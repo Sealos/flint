@@ -569,22 +569,31 @@ impl HelmView {
             .map(|(name, namespace)| (name.as_str(), namespace.as_str()))
     }
 
+    /// Moves focus from an open Find input to the tab, so closing the Find (a pane switch or a
+    /// refresh) does not leave the window without a focused tab.
+    pub(in crate::ui) fn refocus_from_find(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(find) = &self.find
+            && find.input.focus_handle(cx).is_focused(window)
+        {
+            window.focus(&self.focus, cx);
+        }
+    }
+
     fn load_pane(&mut self, cx: &mut Context<Self>) {
         if let Some(find) = self.find.take() {
             // A list read can finish without a Window. Keep the input's focus handle alive
             // until we can hand focus back, unless the user has already moved elsewhere.
             let input = find.input.focus_handle(cx);
             let helm = self.focus.clone();
-            // Spawned, not deferred: a pane click runs inside the window's update, which would
-            // refuse a second update of the same window.
-            cx.spawn(async move |_, cx| {
+            // Only for callers with no window to hand (a list read finishing); a click or key
+            // hands focus back first, through `refocus_from_find`.
+            cx.defer(move |cx| {
                 let _ = find.window.update(cx, |_, window, cx| {
                     if input.is_focused(window) {
                         window.focus(&helm, cx);
                     }
                 });
-            })
-            .detach();
+            });
         }
         self.pane_line = 0;
         self.pane_scroll.scroll_to_item(0, ScrollStrategy::Top);
