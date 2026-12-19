@@ -693,12 +693,14 @@ impl Engine {
                 }
                 match end {
                     StreamEnd::Closed { events } => {
-                        if from_initial || healthy || events > 0 {
+                        if healthy || events > 0 {
                             expiries = 0;
                             relist_backoff.reset();
                             backoff.reset();
                             self.watch_retry.reset();
-                        } else {
+                        } else if !from_initial {
+                            // A completed initial list can resume from its bookmark,
+                            // but must not reset backoff for repeatedly empty resumes.
                             // A proxy can accept every watch and immediately close it.
                             self.fail(
                                 FetchError::Other("the watch closed without progress".into()),

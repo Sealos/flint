@@ -1603,18 +1603,7 @@ async fn streaming_list_is_used_when_supported() {
     assert_eq!(names(&snap), ["a", "b"]);
     assert_eq!(fake.list_calls("pods"), 0);
     assert!(fake.watch_requests("pods")[0].initial_events);
-    // The initial bookmark is progress even when the stream ends right after it.
-    drop(tx);
-    fake.state.lock().unwrap().senders.clear();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while fake.watch_requests("pods").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(fake.watch_requests("pods")[1].resource_version, "7");
-    let tx = fake.sender("pods").unwrap();
+    // The same stream keeps delivering changes.
     tx.send(event("DELETED", pod("u1", "a", "Running", "8", false)))
         .unwrap();
     until(&mut rx, |s| names(s) == ["b"]).await;
@@ -2581,5 +2570,49 @@ async fn a_stalled_poll_stops_being_current() {
     })
     .await;
     assert!(fake.list_calls("pods") >= 2);
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_streaming_list_resumes_without_resetting_empty_watch_backoff() {
+    let fake = Fake::new();
+    fake.streaming.store(true, Ordering::SeqCst);
+    fake.list("pods", pod_table(&[], true, "7"));
+    let (task, _rx) = start_engine(&fake, pods(), Feed::Watch);
+    let fake_ref = &fake;
+    let wait = |n| async move {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fake_ref.watch_requests("pods").len() < n {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait(1).await;
+    for cycle in 0..3 {
+        assert!(fake.watch_requests("pods")[cycle * 2].initial_events);
+        fake.sender("pods")
+            .unwrap()
+            .send(event(
+                "BOOKMARK",
+                json!({
+                    "kind":"Table","metadata":{"resourceVersion":"7"},
+                    "rows":[{"cells":[],"object":{"metadata":{
+                        "annotations":{"k8s.io/initial-events-end":"true"}}}}]
+                }),
+            ))
+            .unwrap();
+        fake.state.lock().unwrap().senders.clear();
+        wait(cycle * 2 + 2).await;
+        assert_eq!(
+            fake.watch_requests("pods")[cycle * 2 + 1].resource_version,
+            "7"
+        );
+        let closed = tokio::time::Instant::now();
+        fake.state.lock().unwrap().senders.clear();
+        wait(cycle * 2 + 3).await;
+        assert!(closed.elapsed() >= Duration::from_millis(10 << cycle));
+    }
     task.abort();
 }
