@@ -720,7 +720,7 @@ impl ClusterManager {
                 to_ms,
                 limit,
             };
-            let _ = reply.send(match shared.query(config_dir, query).await {
+            let _ = reply.send(match shared.query(config_dir, query, Vec::new()).await {
                 Ok(Answer::Contents(contents)) => Ok(contents),
                 Ok(_) => Err("the store answered another question".to_owned()),
                 Err(error) => Err(error),
