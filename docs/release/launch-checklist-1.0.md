@@ -89,8 +89,9 @@ Open issues in the v1.0 milestone. Close, move or mark each `non-blocking` with 
   or account details.
 - [ ] Benchmark: the memory and startup benchmark ([#276](https://github.com/Sealos/flint/issues/276), closed) is
   re-run from the release commit, and any number quoted in the README or announcement comes from that run
-  ([BENCHMARK.md](../BENCHMARK.md)). The harness needs an automation feature that does not compile in release mode,
-  so label the numbers as an optimized-dev run, or add a procedure that measures the shipped binary.
+  ([BENCHMARK.md](../BENCHMARK.md)). Quote memory from `--profile release`, which measures the release build. The times
+  come from a build with the automation feature, which does not compile in release mode, so label those as an
+  optimized-dev run.
 
 ## 3. Packaging, signing and notarization
 

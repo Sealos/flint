@@ -647,6 +647,9 @@ KUBECONFIG=.dev/kubeconfig FLINT_TEST_KUBECONFIG=.dev/kubeconfig FLINT_CONFIG_DI
 The nightly run also sets `FLINT_TEST_SLOW=1`, so the API-server restart test (UP-27) runs there. Under `CI`, the
 live-list latency bound is 5 s instead of 2 s (`FLINT_TEST_LATENCY_MS` overrides it).
 The app load test (UP-26) also bounds the p95 latency of a key press during the burst, apart from the live-list bound: 500 ms, 1.5 s under `CI` (`FLINT_TEST_INPUT_LATENCY_MS` overrides it). The slowest key must stay under the live-list bound. Keys sent after convergence are reported separately and not gated on latency.
+`release_memory::release_build_with_a_large_list` reads a release build's memory from outside, with no automation channel
+(`docs/BENCHMARK.md`, "Release build"). It builds with `--release`, so it skips itself, and says so, unless the command
+line names `release_memory`.
 
 **Pinned versions.** The kind node image (`NODE_IMAGE` in `scripts/dev-cluster.sh`, also used by CI), metrics-server
 and the podinfo chart (top of `scripts/cluster-fixtures.sh`) and the kind version in the workflow are pinned. To bump
