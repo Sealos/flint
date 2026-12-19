@@ -11,24 +11,28 @@ use crate::support::*;
 const A: &str = TwoClusters::A;
 const B: &str = TwoClusters::B;
 
-/// A StatefulSet `db` in `demo` whose only pod crashes over and over.
+/// A StatefulSet `db` in `demo` whose pods crash over and over.
 fn crash(fake: &FakeApiServer) {
-    let pod = FakePod::new("demo", "db-0", &["app"])
-        .owner("StatefulSet", "db")
-        .restarted("app")
-        .restarted("app")
-        .restarted("app")
-        .restarted("app")
-        .waiting("app", "CrashLoopBackOff");
-    let uid = pod.clone().into_json()["metadata"]["ownerReferences"][0]["uid"].clone();
-    fake.add_pod(pod);
+    let pod = |name: &str| {
+        FakePod::new("demo", name, &["app"])
+            .owner("StatefulSet", "db")
+            .restarted("app")
+            .restarted("app")
+            .restarted("app")
+            .restarted("app")
+            .waiting("app", "CrashLoopBackOff")
+    };
+    let uid = pod("db-0").into_json()["metadata"]["ownerReferences"][0]["uid"].clone();
+    for name in ["db-0", "db-1"] {
+        fake.add_pod(pod(name));
+    }
     fake.set_object(
         &Gvr::new("apps", "v1", "statefulsets"),
         json!({
             "apiVersion": "apps/v1", "kind": "StatefulSet",
             "metadata": {"namespace": "demo", "name": "db", "uid": uid, "generation": 1},
-            "spec": {"replicas": 1, "template": {"metadata": {}}},
-            "status": {"observedGeneration": 1, "replicas": 1, "readyReplicas": 1},
+            "spec": {"replicas": 2, "template": {"metadata": {}}},
+            "status": {"observedGeneration": 1, "replicas": 2, "readyReplicas": 2},
         }),
     );
 }
@@ -97,7 +101,7 @@ fn up_103_restarts_on_clusters_only_kept_watching() -> Result<()> {
     for cluster in [A, B] {
         app.wait_for(
             "/main/problems/rows",
-            Any(json!({"cluster": cluster, "reason": "CrashLoopBackOff"})),
+            Any(json!({"cluster": cluster, "object": "StatefulSet demo/db"})),
         )?;
     }
 
