@@ -40,6 +40,50 @@ async fn the_overview_row_is_a_named_button(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui_kit::test]
+async fn kind_buttons_name_their_watch_state_and_listing_restrictions(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let nav = nav(cx, &t);
+    let mut pods = entry("", "pods", "Pod", "Pods", true);
+    for (state, listable, label) in [
+        (SyncState::Synced, true, "Pods"),
+        (SyncState::Loading, true, "Pods, loading"),
+        (
+            SyncState::Reconnecting { error: None },
+            true,
+            "Pods, reconnecting",
+        ),
+        (
+            SyncState::Failed {
+                error: "gone".into(),
+                cause: Some(RefusalCause::NotFound),
+            },
+            true,
+            "Pods, failed",
+        ),
+        (
+            SyncState::Failed {
+                error: "forbidden".into(),
+                cause: Some(RefusalCause::Denied),
+            },
+            true,
+            "Pods, cannot be listed",
+        ),
+        (SyncState::Idle, false, "Pods, cannot be listed"),
+    ] {
+        pods.listable = listable;
+        nav.update(cx, |nav, cx| {
+            nav.set_states(vec![(pods.id.clone(), state)], vec![], cx);
+            let row = nav.render_entry(&pods, cx.theme(), false).into_element();
+            let mut node = Node::new(row.a11y_role().expect("a kind button"));
+            row.write_a11y_info(&mut node);
+            assert_eq!(node.role(), Role::Button);
+            assert_eq!(node.label(), Some(label));
+        });
+    }
+}
+
 fn nav_selected(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<KindId> {
     let nav = nav(cx, t);
     nav.read_with(cx, |nav, _| nav.selected.clone())

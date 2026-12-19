@@ -1132,13 +1132,21 @@ impl NavPanel {
         }
     }
 
-    fn render_entry(&self, entry: &NavEntry, theme: &Theme, cursor: bool) -> AnyElement {
+    fn render_entry(&self, entry: &NavEntry, theme: &Theme, cursor: bool) -> impl IntoElement {
         let is_selected = self.selected.as_ref() == Some(&entry.id);
         let state = self.state_of(&entry.id);
         let mark = self.entry_marker(&entry.id);
         let state_text = state_text(state);
         let listable = entry.listable;
-        let denied = self.folding && state.is_some_and(SyncState::is_no_access);
+        let no_access = state.is_some_and(SyncState::is_no_access);
+        let denied = self.folding && no_access;
+        let label = match mark {
+            _ if !listable || no_access => format!("{}, cannot be listed", entry.label),
+            Some(Marker::Loading) => format!("{}, loading", entry.label),
+            Some(Marker::Reconnecting) => format!("{}, reconnecting", entry.label),
+            Some(Marker::Failed) => format!("{}, failed", entry.label),
+            None => entry.label.clone(),
+        };
         let empty = self.is_empty_kind(&entry.id);
         let coverage = self.set.as_ref().and_then(|s| s.coverage(&entry.id));
         let badge = coverage.and_then(|c| c.badge().map(|text| (text, c.detail())));
@@ -1172,8 +1180,8 @@ impl NavPanel {
         let row_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         h_flex()
             .id(SharedString::from(format!("nav-{}", entry.id)))
-            // Named for assistive technology (and view tests).
-            .aria_label(entry.label.clone())
+            .role(gpui_kit::accesskit::Role::Button)
+            .aria_label(label)
             .pl_5()
             .pr_2()
             .h(crate::ui::text_size::at_base(ROW_HEIGHT))
@@ -1182,10 +1190,7 @@ impl NavPanel {
             .gap_1()
             .rounded(theme.radius)
             .text_sm()
-            .when(!listable || denied, |el| {
-                el.text_color(theme.muted_foreground.opacity(0.6))
-            })
-            .when(empty && listable && !denied, |el| {
+            .when(!listable || denied || empty, |el| {
                 el.text_color(theme.muted_foreground)
             })
             .when(listable, |el| {
@@ -1270,7 +1275,6 @@ impl NavPanel {
                 .build(window, cx)
             })
             .test_support()
-            .into_any_element()
     }
 }
 
@@ -1425,7 +1429,7 @@ impl Render for NavPanel {
                             if self.selected.as_ref() == Some(&entry.id) {
                                 selected_row = Some(rows.len());
                             }
-                            self.render_entry(entry, &theme, ring)
+                            self.render_entry(entry, &theme, ring).into_any_element()
                         }
                         TreeRow::More {
                             key,

@@ -28,9 +28,9 @@ use serde::Deserialize;
 
 use super::super::focus::{RevealBlocks, Reveals, link_focus_then};
 pub use super::cluster_card::CardState;
+pub(in crate::ui) use super::cluster_card::unreadable_state;
 use super::cluster_card::{CardActions, CardLayout, CardTarget, card, count_link, render_card};
 pub use super::cluster_card::{ClusterCard as SetCard, ClusterRead as MemberRead};
-pub(in crate::ui) use super::cluster_card::{kind_entry, unreadable_state};
 use super::feed::{FeedId, ProblemLists, problem_lists};
 use super::{CATEGORY_NAMES, NO_VALUE, category_name};
 
@@ -266,6 +266,18 @@ pub(in crate::ui) fn build(members: Vec<MemberRead>, now: Timestamp) -> SetDashb
             .map(|member| card(member, now))
             .collect(),
     )
+}
+
+/// The card catalogue uses short keys for HPAs and ScaledObjects.
+pub(in crate::ui) fn kind_entry(kind: &str) -> Option<(flint_core::KindId, &'static str)> {
+    use flint_core::Scaler;
+
+    let key = [Scaler::Hpa, Scaler::Keda]
+        .into_iter()
+        .find(|scaler| scaler.qualified_plural() == kind)
+        .map(Scaler::resource)
+        .unwrap_or(kind);
+    super::cluster_card::kind_entry(key)
 }
 
 /// The objects behind each count of `telemetry`, read when a count is clicked.

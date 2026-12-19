@@ -13,7 +13,8 @@
 //! Nothing here decides access. A member is left out before the preview when its row could not
 //! be acted on (it left its admitted server, is paused, not connected or protected), and after
 //! it when its review or dry run was refused: a left-out member gets no request, and the plan and
-//! the report say why. Apply and delete then list the members that passed, to leave more out.
+//! the report say why. The members that passed are then listed, to leave more out, unless they
+//! were chosen one by one before the preview (Home's list).
 //! Locked members stay locked; there is no unlock here. The confirmation holds only while every
 //! acting member keeps the connection it was planned on, and each member's object is claimed
 //! while the run goes, as a single-cluster write claims it.
@@ -58,13 +59,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::cluster_tag::mark_chip;
+use super::clusters::ClustersModel;
 use super::confirm::{self, ConfirmState, DialogText};
 use super::detail::protected_reason;
 use super::fleet_plan::{
     FleetChoice, Outcome, PlanLine, ResultLine, TargetRow, current, cut_diffs, ended, ended_badly,
-    nothing_to_run, outcome_text, plan_dialog, plan_lines, record, remaining, result_lines,
-    run_dialog, running_write, stop_took_effect, strip_text, summary, target_rows, targets_dialog,
-    targets_state,
+    leave_out_changed, nothing_to_run, outcome_text, plan_dialog, plan_lines, record, remaining,
+    result_lines, run_dialog, running_write, stop_took_effect, strip_text, summary, target_rows,
+    targets_dialog, targets_state,
 };
 use super::notice::notice_with;
 use super::registry::{
@@ -164,6 +166,9 @@ struct Planned {
     drawn: Vec<(String, ConnectionIdentity)>,
     /// Where it was started from.
     origin: Origin,
+    /// Whether its members were chosen one by one before the preview, so they are not asked
+    /// about again after it.
+    chosen: bool,
     /// The ended run it continues, if it is a Continue.
     continues: Option<Continues>,
 }
@@ -289,6 +294,7 @@ fn plan_from(
         shown,
         drawn: Vec::new(),
         origin,
+        chosen: false,
         continues: None,
     };
     for (member, why) in members {
@@ -598,11 +604,20 @@ fn previewed(
         ws.refuse_held(connection_changed_text(), cx);
         return;
     }
-    if FleetChoice::from(preview.action()).chooses_targets() {
+    if lists_targets(&planned, &preview) {
         choose_targets(ws, planned, object, preview, window, cx);
         return;
     }
     confirm_plan(ws, planned, object, preview, window, cx);
+}
+
+/// Whether the members are listed before the plan, to leave more out: not when they were chosen
+/// one by one already, nor when none is left to choose, where the plan only says why. An apply's
+/// list is shown even then: its manifest can be edited from there.
+fn lists_targets(planned: &Planned, preview: &FleetPreview) -> bool {
+    !planned.chosen
+        && (matches!(preview.action(), FleetAction::ApplyYaml { .. })
+            || !will_run(preview).is_empty())
 }
 
 /// The members `preview` would still write: neither refused nor left out.
@@ -615,7 +630,7 @@ fn will_run(preview: &FleetPreview) -> Vec<String> {
         .collect()
 }
 
-/// An apply's or a delete's target list: each member with its dry run, to keep in the run or
+/// The target list of a fleet action: each member with its dry run, to keep in the run or
 /// leave out, the failed ones left out already. Its confirmation goes on to the plan for the
 /// members chosen; nothing runs from here.
 fn choose_targets(
@@ -638,6 +653,15 @@ fn choose_targets(
             let (planned, object, this) = (planned.clone(), object.clone(), this.clone());
             Some(Rc::new(move |window: &mut Window, cx: &mut App| {
                 confirm::close_newest(window, cx);
+                // The manifest is for every member planned: not once one of them changed.
+                if !planned.guard().holds(cx) {
+                    let this = this.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ =
+                            this.update(cx, |ws, cx| ws.refuse_held(connection_changed_text(), cx));
+                    });
+                    return;
+                }
                 let (planned, object, draft) = (planned.clone(), object.clone(), draft.clone());
                 let this = this.clone();
                 window.defer(cx, move |window, cx| {
@@ -648,13 +672,26 @@ fn choose_targets(
         }
         _ => None,
     };
-    // Held to the members whose dry run passed: one left out already can't be chosen.
-    let guard = planned.guard_of(&will_run(&preview));
     // Each member's mark is beside its own row, so a row's choice and a failed dry run cannot be
     // read against another's; the dialog itself marks none.
     let marks = planned.guard();
-    let guard = guard.marking_only(Vec::new());
-    let targets = cx.new(|cx| FleetTargets::new(target_rows(&lines), on_edit, marks, cx));
+    let model = ws.clusters_model();
+    let targets = cx.new(|cx| {
+        FleetTargets::new(target_rows(&lines), on_edit, marks, cx).held_to(
+            planned.member_guards(),
+            &model,
+            cx,
+        )
+    });
+    // Held to the members chosen now: one unchecked may reconnect, and is then left out for good.
+    // With none that could be chosen, nothing can be written from here, and it holds as the
+    // plan does.
+    let guard = if will_run(&preview).is_empty() {
+        planned.guard().marking_only(Vec::new())
+    } else {
+        let read = targets.clone();
+        ConnectionGuard::held_while(move |cx| read.read(cx).chosen_hold(cx))
+    };
     let text = targets_dialog(preview.action(), &object);
     let read = targets.clone();
     let state = move |cx: &App| {
@@ -690,7 +727,7 @@ const TARGETS_HEIGHT: f32 = 280.;
 /// Goes back from a target list to the manifest editor.
 type EditAgain = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// The target list of an apply or a delete: a checkbox per member. Each checkbox performs a
+/// The target list of a fleet action: a checkbox per member. Each checkbox performs a
 /// registered action from this view's focus, as the drain options do.
 pub(in crate::ui) struct FleetTargets {
     focus: FocusHandle,
@@ -698,6 +735,10 @@ pub(in crate::ui) struct FleetTargets {
     on_edit: Option<EditAgain>,
     /// Reads each member's colour tag and protection, for the mark beside its row. Display only.
     marks: ConnectionGuard,
+    /// Each member with the connection its dry run was made on ([`Self::held_to`]). Empty for a
+    /// list made before any dry run, whose dialog is held to all it lists.
+    held: Vec<(String, ConnectionGuard)>,
+    _changes: Option<Subscription>,
 }
 
 impl FleetTargets {
@@ -712,7 +753,40 @@ impl FleetTargets {
             rows,
             on_edit,
             marks,
+            held: Vec::new(),
+            _changes: None,
         }
+    }
+
+    /// Holds each member to its guard in `held`: one not chosen whose connection changes in
+    /// `model`, even for a while, can't be chosen again. Chosen ones are the dialog's to hold
+    /// ([`Self::chosen_hold`]): it closes.
+    fn held_to(
+        mut self,
+        held: Vec<(String, ConnectionGuard)>,
+        model: &Entity<ClustersModel>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        self.held = held;
+        self._changes = Some(cx.observe(model, |this, _, cx| {
+            let held = &this.held;
+            for row in this.rows.iter_mut().filter(|r| r.choosable && !r.chosen) {
+                if !holds_member(held, &row.cluster, cx) {
+                    leave_out_changed(row);
+                    cx.notify();
+                }
+            }
+        }));
+        self
+    }
+
+    /// Whether every member chosen now is still on the connection its dry run was made on. With
+    /// none chosen nothing can be confirmed, so nothing breaks it.
+    fn chosen_hold(&self, cx: &App) -> bool {
+        self.rows
+            .iter()
+            .filter(|row| row.chosen)
+            .all(|row| holds_member(&self.held, &row.cluster, cx))
     }
 
     /// Every action of the list and its handler, for [`Bind`].
@@ -724,7 +798,16 @@ impl FleetTargets {
                 .iter_mut()
                 .find(|r| r.cluster == action.cluster && r.choosable)
             {
-                row.chosen = !row.chosen;
+                // Its dry run counts only on the connection it was made on.
+                let held = &this.held;
+                if !held.is_empty() && !holds_member(held, &row.cluster, cx) {
+                    // A chosen one is the dialog's to close over.
+                    if !row.chosen {
+                        leave_out_changed(row);
+                    }
+                } else {
+                    row.chosen = !row.chosen;
+                }
                 cx.notify();
             }
         })
@@ -734,6 +817,13 @@ impl FleetTargets {
             }
         })
     }
+}
+
+/// Whether `cluster` is still on the connection `held` has for it; one `held` lacks is not.
+fn holds_member(held: &[(String, ConnectionGuard)], cluster: &str, cx: &App) -> bool {
+    held.iter()
+        .find(|(member, _)| member == cluster)
+        .is_some_and(|(_, guard)| guard.holds(cx))
 }
 
 impl Render for FleetTargets {

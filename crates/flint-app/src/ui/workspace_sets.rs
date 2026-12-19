@@ -2014,7 +2014,8 @@ impl Workspace {
             self.persist(save, cx);
             return;
         }
-        let cleared = matches!(event, CombinedListEvent::Selected(None));
+        let revision_hidden = matches!(event, CombinedListEvent::OldRevisionHidden);
+        let cleared = revision_hidden || matches!(event, CombinedListEvent::Selected(None));
         if cleared && self.unapplied_edit(cx).is_some() {
             // A row that left the list has nothing to undo: its edit simply stays on show.
             if list.update(cx, |list, cx| list.undo_selection(cx)) {
@@ -2026,13 +2027,19 @@ impl Workspace {
             return;
         }
         if cleared {
+            let detail_focused = self
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.read(cx).focus_handle().contains_focused(window, cx));
             self.clear_action_error(cx);
             self.detail = None;
             self._detail_subscriptions.clear();
             // The pane that watched a confirmation's object is gone with its row.
             self.close_changed_confirmations(window, cx);
             let focus = list.read(cx).focus_handle().clone();
-            window.focus(&focus, cx);
+            if !revision_hidden || detail_focused || focus.is_focused(window) {
+                window.focus(&focus, cx);
+            }
             release_unfocused_input(window, cx);
             cx.notify();
             return;
@@ -2148,6 +2155,7 @@ impl Workspace {
                 },
             ),
         ];
+        list.update(cx, |list, _| list.track_revision_detail(&detail));
         self.detail = Some(detail);
         // A right-click keeps the list in front: it hosts the row's menu.
         self.list_in_front = std::mem::take(&mut self.menu_row_pending);

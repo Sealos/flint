@@ -35,8 +35,8 @@ use super::alert_center::AlertGoal;
 use super::closing;
 use super::cluster_tag;
 use super::clusters::{
-    ClustersModel, Coverage, CoverageView as _, SidebarStatus, cluster_tooltip, connection_stopped,
-    state_label,
+    ClustersModel, Coverage, CoverageView as _, ProblemBadge, SidebarStatus, cluster_tooltip,
+    connection_stopped, state_label,
 };
 use super::confirm::{self, DialogText};
 use super::connection_progress;
@@ -2596,6 +2596,7 @@ impl Workspace {
         picked: Option<bool>,
         theme: &Theme,
     ) -> impl IntoElement {
+        let (label, corner) = cluster_dot_problem(label, status.problems, theme);
         let tip = (name.to_owned(), self.model.clone(), self.nav.clone());
         let picking = picked.is_some();
         div()
@@ -2636,7 +2637,9 @@ impl Workspace {
                     }
                 }
             })
+            .relative()
             .child(status.coverage.marker(theme))
+            .children(corner)
             .test_support()
     }
 
@@ -4036,6 +4039,21 @@ impl Workspace {
 fn may_still_be_discovered(discovery: &flint_core::ClusterDiscovery, kind: &str) -> bool {
     let group = kind.split_once('.').map_or("", |(_, group)| group);
     discovery.incomplete_groups.iter().any(|g| g == group)
+}
+
+fn cluster_dot_problem(
+    label: String,
+    problems: Option<ProblemBadge>,
+    theme: &Theme,
+) -> (String, Option<Div>) {
+    let Some(badge) = problems else {
+        return (label, None);
+    };
+    let corner = super::theme::status_dot(badge.color(theme), true)
+        .absolute()
+        .top(px(2.))
+        .right(px(2.));
+    (format!("{label}, {}", badge.label()), Some(corner))
 }
 
 /// A side pane's title. On macOS it matches the height of the main header and moves the window.
