@@ -75,6 +75,36 @@ const NUMERIC_CHAR_WIDTH: f32 = 7.0;
 const FILTER_PLACEHOLDER: &str = "Filter /";
 const FILTER_TOOLTIP: &str = "Filter by name, label, managed";
 
+/// Measure the pane even when a placeholder replaces the scrolling table.
+#[derive(Default)]
+struct WidthProbe(Rc<std::cell::Cell<Pixels>>);
+
+impl WidthProbe {
+    fn available(&self, zoom: f32) -> Option<f32> {
+        let width = self.0.get();
+        (width > px(0.)).then(|| f32::from(width) / zoom)
+    }
+
+    fn element(&self) -> impl IntoElement + use<> {
+        let width = self.0.clone();
+        canvas(
+            move |bounds, window, _| {
+                // Render reads the previous layout. Request the redraw here so even a
+                // single resize (e.g. opening detail) gets a frame at the new width.
+                if width.replace(bounds.size.width) != bounds.size.width {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .w_full()
+        .h(px(0.))
+    }
+}
+
 // The last measured pane width is already adjusted for text scaling.
 fn compact_toolbar(width: Option<f32>) -> bool {
     width.is_none_or(|width| width < 500.)
@@ -420,8 +450,8 @@ pub struct ResourceList {
     /// The columns drawn this frame and their widths, computed once in `render` for the header
     /// and every row.
     drawn: Vec<(usize, f32)>,
-    /// The pane width this frame was laid out for, at the default text size. The width is known
-    /// only after layout, so when it changed, the next frame draws again with the new one.
+    width_probe: WidthProbe,
+    /// The pane width this frame was laid out for, at the default text size.
     laid_out_width: Option<f32>,
     /// How much bigger than the default the text was last drawn ([`text_size::zoom`]).
     zoom: f32,
@@ -612,6 +642,7 @@ impl ResourceList {
             scroll: UniformListScrollHandle::new(),
             hscroll: ScrollHandle::new(),
             drawn: Vec::new(),
+            width_probe: WidthProbe::default(),
             laid_out_width: None,
             zoom: 1.,
             rows_in_one_namespace: false,
@@ -3177,21 +3208,10 @@ fn list_scrollbars(
 
 impl Render for ResourceList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The pane width from the last layout sets the widths of Name and Namespace. While it keeps
-        // changing (a pane drag, a window resize), draw again next frame with the new width,
-        // until it settles.
         // Column widths are laid out at the default text size and drawn scaled with the text.
         self.zoom = text_size::zoom(window);
-        let width = self.hscroll.bounds().size.width;
-        let available = (width > px(0.)).then(|| f32::from(width) / self.zoom);
-        if available != self.laid_out_width {
-            self.laid_out_width = available;
-            // Weak: a closed list must not live on until the next frame.
-            let this = cx.weak_entity();
-            window.on_next_frame(move |_, cx| {
-                let _ = this.update(cx, |_, cx| cx.notify());
-            });
-        }
+        let available = self.width_probe.available(self.zoom);
+        self.laid_out_width = available;
         self.drawn = self.layout(available);
         let subject = UsageSubject::of(&self.kind)
             .filter(|subject| subject.need().is_some() && self.usage_fits(available));
@@ -3252,6 +3272,7 @@ impl Render for ResourceList {
             .size_full()
             .min_w_0()
             .relative()
+            .child(self.width_probe.element())
             .child(self.render_toolbar(theme, cx))
             .children(self.banners(theme))
             .child(body)

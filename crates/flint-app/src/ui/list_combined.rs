@@ -230,6 +230,8 @@ pub struct CombinedResourceList {
     dirty: bool,
     remeasure: bool,
     pub(in super::super) drawn: Vec<(usize, f32)>,
+    width_probe: super::WidthProbe,
+    /// The pane width this frame was laid out for, at the default text size.
     laid_out_width: Option<f32>,
     /// How much bigger than the default the text was last drawn ([`text_size::zoom`]).
     zoom: f32,
@@ -321,6 +323,7 @@ impl CombinedResourceList {
             dirty: false,
             remeasure: false,
             drawn: Vec::new(),
+            width_probe: super::WidthProbe::default(),
             laid_out_width: None,
             zoom: 1.,
             scroll: UniformListScrollHandle::new(),
@@ -2238,15 +2241,8 @@ impl Render for CombinedResourceList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Column widths are laid out at the default text size and drawn scaled with the text.
         self.zoom = text_size::zoom(window);
-        let width = self.hscroll.bounds().size.width;
-        let available = (width > px(0.)).then(|| f32::from(width) / self.zoom);
-        if available != self.laid_out_width {
-            self.laid_out_width = available;
-            let this = cx.weak_entity();
-            window.on_next_frame(move |_, cx| {
-                let _ = this.update(cx, |_, cx| cx.notify());
-            });
-        }
+        let available = self.width_probe.available(self.zoom);
+        self.laid_out_width = available;
         self.drawn = self.layout(available);
         let open_menu = row_menu::drawn_row_menu(self, window, cx);
         let total_width: f32 = self.drawn.iter().map(|(_, w)| w).sum();
@@ -2314,6 +2310,7 @@ impl Render for CombinedResourceList {
             .size_full()
             .min_w_0()
             .relative()
+            .child(self.width_probe.element())
             .child(self.render_toolbar(theme))
             .child(self.render_members(theme))
             .children(self.render_kind_note(theme))

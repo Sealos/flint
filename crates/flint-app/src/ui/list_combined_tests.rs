@@ -166,6 +166,18 @@ fn open_sized(
 }
 
 #[gpui_kit::test]
+async fn empty_combined_list_toolbar_tracks_pane_width(cx: &mut TestAppContext) {
+    let source = CombinedSource::new(vec![member(
+        snapshot("ctx-prod", "Status", &[], SyncState::Synced),
+        "prod",
+        None,
+    )])
+    .unwrap();
+    let (window, list) = open(cx, source);
+    super::super::tests::check_placeholder_toolbar(cx, window, |cx| list.read(cx).laid_out_width);
+}
+
+#[gpui_kit::test]
 async fn combined_filter_placeholder_fits_beside_detail(cx: &mut TestAppContext) {
     let (window, list) = open_sized(cx, fixture(), SavedColumnWidths::new(), 400.);
     let filter = list.read_with(cx, |list, _| list.filter.clone());

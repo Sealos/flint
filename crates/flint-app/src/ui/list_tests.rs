@@ -2830,6 +2830,40 @@ async fn columns_stretch_to_the_list_width_when_the_detail_pane_is_open(cx: &mut
     );
 }
 
+pub(super) fn check_placeholder_toolbar(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    laid_out_width: impl Fn(&gpui_kit::App) -> Option<f32>,
+) {
+    for (width, compact) in [(1000., false), (400., true), (900., false)] {
+        if width != 1000. {
+            cx.simulate_window_resize(window, size(px(width), px(600.)));
+        }
+        cx.update_window(window, |_, window, cx| {
+            // The first frame lays out the probe, the next draws the toolbar at that width.
+            window.render_frame(cx);
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("list-placeholder").is_some());
+            let measured = laid_out_width(cx);
+            assert_eq!(measured, Some(width / crate::ui::text_size::zoom(window)));
+            assert_eq!(super::compact_toolbar(measured), compact);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+async fn empty_list_toolbar_tracks_pane_width(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open_sized(cx, core, "Pods", 1000.);
+    list.update(cx, |list, cx| {
+        list.set_snapshot(pods(&[], SyncState::Synced, 1), cx)
+    });
+    cx.run_until_parked();
+    check_placeholder_toolbar(cx, window, |cx| list.read(cx).laid_out_width);
+}
+
 // #1232: measure the editor inside the input, excluding borders, padding and any prefix.
 pub(super) fn check_narrow_filter(
     cx: &mut TestAppContext,
