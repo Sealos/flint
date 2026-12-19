@@ -6,8 +6,8 @@
 //! Each poll runs only while someone reads it ([`super::demand`]). Losing the last reader
 //! cancels an unfinished read without publishing it. Completed reads stay one interval apart:
 //! a first reader gets a read at once unless the last one is under an interval old. If nobody
-//! reads it when an interval ends, the poll stops and forgets what it read, so a later reader
-//! waits for a fresh read rather than seeing old values as current.
+//! reads it when an interval ends or a read is cancelled, the poll forgets what it read.
+//! A later reader waits for a fresh read rather than seeing old values as current.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -185,6 +185,7 @@ impl SideFeed {
             wanted(&mut self.demand, SideNeed::PodUsage).await;
             let read = read_pods(&self.client, &self.requests);
             let Some(result) = self.while_wanted(SideNeed::PodUsage, read).await else {
+                self.forget_if_unwanted(SideNeed::PodUsage, slot);
                 continue;
             };
             let next = match result {
@@ -207,6 +208,14 @@ impl SideFeed {
         slot: fn(&mut SideReads) -> &mut T,
     ) {
         tokio::time::sleep(every).await;
+        self.forget_if_unwanted(need, slot);
+    }
+
+    fn forget_if_unwanted<T: Default + PartialEq>(
+        &self,
+        need: SideNeed,
+        slot: fn(&mut SideReads) -> &mut T,
+    ) {
         if !self.demand.borrow().wants(need) {
             publish(&self.reads, slot, T::default());
         }
@@ -226,6 +235,7 @@ impl SideFeed {
             wanted(&mut self.demand, need).await;
             let read = self.read(&api, params.clone(), trim);
             let Some(next) = self.while_wanted(need, read).await else {
+                self.forget_if_unwanted(need, slot);
                 continue;
             };
             publish(&self.reads, slot, next);
@@ -466,6 +476,90 @@ mod tests {
         .await
         .unwrap();
         poll.abort();
+    }
+
+    #[allow(clippy::disallowed_methods)] // A stub transport, as in counted_feed.
+    async fn check_cancelled_refresh<F>(
+        need: SideNeed,
+        run: impl FnOnce(SideFeed) -> F,
+        page: &'static str,
+        is_current: impl Fn(&SideReads) -> bool,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let demands = super::super::SideDemands::default();
+        let every = Duration::from_millis(5);
+        let (mut feed, mut seen, _) = counted_feed(&demands, every);
+        feed.timing.metrics_every = every;
+        let (started, mut refreshing) = tokio::sync::mpsc::unbounded_channel();
+        let mut first = Some(page);
+        let service = tower::service_fn(move |_: http::Request<kube::client::Body>| {
+            let page = first.take();
+            let started = started.clone();
+            async move {
+                let Some(page) = page else {
+                    started.send(()).unwrap();
+                    return std::future::pending().await;
+                };
+                Ok::<_, std::convert::Infallible>(http::Response::new(kube::client::Body::from(
+                    page.as_bytes().to_vec(),
+                )))
+            }
+        });
+        feed.client = Client::new(service, "default");
+        let reader = demands.want("a", need);
+        let poll = tokio::spawn(run(feed));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            seen.changed().await.unwrap();
+            refreshing.recv().await.unwrap();
+            assert!(is_current(&seen.borrow()));
+            drop(reader);
+            seen.changed().await.unwrap();
+            assert_eq!(*seen.borrow(), SideReads::default());
+        })
+        .await
+        .unwrap();
+        poll.abort();
+    }
+
+    #[tokio::test]
+    async fn leaving_during_a_pod_usage_refresh_forgets_the_previous_sample() {
+        check_cancelled_refresh(
+            SideNeed::PodUsage,
+            SideFeed::run_pod_usage,
+            r#"{"items":[{"metadata":{"namespace":"n","name":"p"},
+                "containers":[{"name":"c","usage":{"cpu":"1m","memory":"1Mi"}}]}]}"#,
+            |reads| reads.pod_usage.get(&("n".into(), "p".into())).is_some(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn leaving_during_an_events_refresh_forgets_the_previous_list() {
+        check_cancelled_refresh(
+            SideNeed::EventsAndClaims,
+            SideFeed::run_warning_events,
+            r#"{"apiVersion":"v1","kind":"EventList","metadata":{},"items":[{"metadata":{"name":"e"}}]}"#,
+            |reads| reads.warning_events.current().is_some_and(|events| events.len() == 1),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn leaving_during_a_claims_refresh_forgets_the_previous_list() {
+        check_cancelled_refresh(
+            SideNeed::EventsAndClaims,
+            SideFeed::run_pending_claims,
+            r#"{"apiVersion":"v1","kind":"PersistentVolumeClaimList","metadata":{},
+                "items":[{"metadata":{"name":"data"}}]}"#,
+            |reads| {
+                reads
+                    .pending_claims
+                    .current()
+                    .is_some_and(|claims| claims.len() == 1)
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
