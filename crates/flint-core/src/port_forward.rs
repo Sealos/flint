@@ -610,6 +610,10 @@ pub(crate) fn gate_failure(refusal: &WriteError) -> ForwardFailure {
         WriteError::Refused(WriteRefusal::Removed { cluster }) => {
             format!("{cluster} is no longer in your kubeconfig files")
         }
+        WriteError::Refused(WriteRefusal::FleetActionOnly { cluster }) => format!(
+            "{cluster} is signed in for a fleet action only, and is disconnected when it ends: \
+             select it to forward ports"
+        ),
         WriteError::Refused(WriteRefusal::Stopped) => "Flint is shutting down".to_owned(),
         _ => "the cluster's connection changed; start the forward again".to_owned(),
     };

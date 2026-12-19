@@ -649,6 +649,13 @@ fn a_workload_with_rows_on_several_clusters_is_one_group() {
     );
     let groups = list.workload_groups();
     assert_eq!(groups.len(), 1, "{groups:?}");
+    // One on a single cluster is no group, and is found when asked for by name.
+    let mut api = groups[0].workload.clone();
+    api.name = "api".to_owned();
+    let on = list.workload_on(&api);
+    assert_eq!(on.len(), 1);
+    assert_eq!(on[0].cluster, "d");
+    assert_eq!(list.workload_on(&groups[0].workload), groups[0].on);
     let group = &groups[0];
     assert_eq!(group.workload.label(), "Deployment demo/web");
     assert_eq!(group.workload.plural(), "deployments");

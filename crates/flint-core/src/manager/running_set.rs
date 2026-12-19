@@ -228,6 +228,21 @@ impl ClusterManager {
         Ok(OpenedSet { members, left_out })
     }
 
+    /// [`Self::classify_running_set`] for one drawn cluster alone, which makes no set: the last one
+    /// of a fleet action whose others were left out.
+    pub(super) fn classify_drawn_member(
+        &self,
+        pin: ClusterPin,
+        drawn: ConnectionIdentity,
+    ) -> Result<OpenedSet, String> {
+        let id = pin.context.clone();
+        let opened = self.classify_pins(vec![pin], Some(vec![Some(drawn)]));
+        match self.member_problem(&id) {
+            Some(problem) if !opened.members.is_empty() => Err(problem),
+            _ => Ok(opened),
+        }
+    }
+
     /// Every pin gets a card, even when too few are readable to form a running set.
     pub(super) fn dashboard_members(&self, set: crate::cluster_sets::ClusterSet) -> OpenedSet {
         self.classify_pins(set.members, None)
@@ -425,17 +440,20 @@ impl ClusterManager {
                 SET_SIZES.end()
             ));
         }
-        wanted.iter().find_map(|id| {
-            let Some(slot) = self.cluster(id) else {
-                return Some(format!("cluster \"{id}\" no longer exists"));
-            };
-            if slot.info.server.is_none() {
-                return Some(format!("\"{id}\" names no server."));
-            }
-            // The server shown may be a fallback, which a member must not be bound to.
-            (!self.members.contains_key(id) && self.unsettled(id)).then(|| {
-                format!("\"{id}\" can't join while a kubeconfig file defining it is unreadable.")
-            })
+        wanted.iter().find_map(|id| self.member_problem(id))
+    }
+
+    /// Why `id` can't join a set now, if so.
+    fn member_problem(&self, id: &str) -> Option<String> {
+        let Some(slot) = self.cluster(id) else {
+            return Some(format!("cluster \"{id}\" no longer exists"));
+        };
+        if slot.info.server.is_none() {
+            return Some(format!("\"{id}\" names no server."));
+        }
+        // The server shown may be a fallback, which a member must not be bound to.
+        (!self.members.contains_key(id) && self.unsettled(id)).then(|| {
+            format!("\"{id}\" can't join while a kubeconfig file defining it is unreadable.")
         })
     }
 
@@ -445,6 +463,11 @@ impl ClusterManager {
         let Some(server) = self.cluster(id).and_then(|c| c.info.server.clone()) else {
             return;
         };
+        // Signed in for a fleet action alone: a member connects by its own rules, so it takes
+        // nothing over that ends with that action.
+        if self.signed_in_for_fleet(id) {
+            self.drop_background_attempt(id);
+        }
         let active = self.active.as_deref() == Some(id);
         let denied = (!active && self.runs_a_command(id) && self.member_consent(id).is_none())
             .then(|| SafeErrorText::reduced(SIGN_IN_IN_FRONT));

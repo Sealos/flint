@@ -276,6 +276,36 @@ pub(in crate::ui) fn open_gated_guarded(
     );
 }
 
+/// [`open_gated_guarded`] for a step whose content holds each thing it is about to what it was
+/// opened on, so nothing closes it for them. `on_cancel` is told when it is cancelled, as
+/// [`open_cancellable`]'s is.
+pub(in crate::ui) fn open_gated_cancellable(
+    window: &mut Window,
+    cx: &mut App,
+    dialog: DialogText,
+    content: AnyView,
+    state: impl Fn(&App) -> ConfirmState + 'static,
+    on_ok: impl Fn(&mut Window, &mut App) -> bool + 'static,
+    on_cancel: impl Fn() + 'static,
+) {
+    debug_assert!(!dialog.default_cancel);
+    let gate: Gate = Rc::new(state);
+    let guards = Guards {
+        cancelled: Some(Rc::new(on_cancel)),
+        ..Guards::default()
+    };
+    open_dialog(
+        window,
+        cx,
+        dialog,
+        0,
+        Some(content),
+        Some(gate),
+        guards,
+        on_ok,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_dialog(
     window: &mut Window,

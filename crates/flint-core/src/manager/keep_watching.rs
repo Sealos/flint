@@ -1065,8 +1065,9 @@ impl ClusterManager {
                 slot.access.set_role(Role::Paused);
             }
         }
-        // And one signed in once from the set view: its program stops until the files are read.
-        for id in self.signed_in_once_members() {
+        // And one signed in once, from the set view or for a fleet run: its program stops until
+        // the files are read.
+        for id in self.signed_in_once_slots() {
             if let Some(slot) = self.cluster(&id) {
                 slot.access.set_role(Role::Paused);
             }
@@ -1120,7 +1121,7 @@ impl ClusterManager {
             for id in self
                 .consented_members(false)
                 .into_iter()
-                .chain(self.signed_in_once_members())
+                .chain(self.signed_in_once_slots())
             {
                 if let Some(slot) = self.cluster(&id) {
                     slot.access.set_role(self.connection_role(&id));
@@ -1162,7 +1163,9 @@ impl ClusterManager {
             }
         }
         self.sync_warm_lists();
+        self.sync_fleet_connects();
         self.pump_sign_ins();
+        self.publish_fleet_connects();
         self.publish_keep_watching();
     }
 
