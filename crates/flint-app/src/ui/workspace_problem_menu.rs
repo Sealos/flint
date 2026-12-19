@@ -15,7 +15,7 @@
 //!   checks as an alert's. It writes nothing and starts no agent.
 //! - **Snooze** acts on the inbox entry the problem raised, if one is unacknowledged: local
 //!   alert state, nothing on the cluster.
-//! - **Record** is the row's Record ([`RecordObject`]), bound as the row is.
+//! - **Record** is the row's Record ([`registry::RecordObject`]), bound as the row is.
 
 // module-tests: workspace_problem_menu_tests.rs
 
