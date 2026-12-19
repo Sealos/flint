@@ -707,6 +707,12 @@ pub(crate) async fn prepare(
         let denied = kube::Error::Auth(crate::auth_plugin::not_allowed());
         return Err(ClusterError::kube(denied).for_target(&target));
     }
+    // Callers that bound the attempt waited already ([`bounded`]).
+    if source.runs_a_command()
+        && let Some(path) = crate::env_path::settled().await
+    {
+        crate::auth_provider::give_path(&mut config.auth_info, &path.value);
+    }
     let resolved =
         crate::auth_plugin::resolve_with_grant(&mut config, context, &grant, entry.as_deref())
             .await
@@ -1163,7 +1169,8 @@ pub(crate) async fn connect_read_only_with_policy(
 
 /// `attempt`, bounded by `timeout`, its error naming `context`'s server. The time a prompting
 /// run under `access` waits for the app's sign-in slot is left out: once its plugin starts, the
-/// connection still has all of `timeout`.
+/// connection still has all of `timeout`. So is the wait for Flint's `PATH` at startup
+/// ([`crate::env_path`]), which only a credential that runs a program needs.
 async fn bounded<T>(
     kubeconfig: &Kubeconfig,
     context: &str,
@@ -1172,6 +1179,15 @@ async fn bounded<T>(
     attempt: impl Future<Output = Result<T, ClusterError>>,
 ) -> Result<T, ClusterError> {
     let target = Target::of(kubeconfig, context);
+    let source = user_of(kubeconfig, context).map(CredentialSource::of);
+    let path_known = async {
+        if source
+            .as_ref()
+            .is_some_and(CredentialSource::runs_a_command)
+        {
+            crate::env_path::settled().await;
+        }
+    };
     let ended = match access {
         Some(access) => {
             // A plugin that may prompt takes its place in the line for the sign-in slot before
@@ -1179,9 +1195,13 @@ async fn bounded<T>(
             let _place = runs_exec_plugin(kubeconfig, context)
                 .then(|| access.reserve_sign_in())
                 .flatten();
+            path_known.await;
             crate::auth_plugin::timeout_excluding_waits(access.slot_waits(), timeout, attempt).await
         }
-        None => tokio::time::timeout(timeout, attempt).await.ok(),
+        None => {
+            path_known.await;
+            tokio::time::timeout(timeout, attempt).await.ok()
+        }
     };
     ended
         .unwrap_or_else(|| Err(ClusterError::timeout(timeout, None)))
@@ -1190,20 +1210,22 @@ async fn bounded<T>(
 
 /// Whether `context`'s user signs in through an exec plugin.
 fn runs_exec_plugin(kubeconfig: &Kubeconfig, context: &str) -> bool {
+    user_of(kubeconfig, context).is_some_and(|user| user.exec.is_some())
+}
+
+/// `context`'s user entry.
+fn user_of<'a>(kubeconfig: &'a Kubeconfig, context: &str) -> Option<&'a kube::config::AuthInfo> {
     let user = kubeconfig
         .contexts
         .iter()
         .find(|c| c.name == context)
         .and_then(|c| c.context.as_ref())
-        .and_then(|c| c.user.as_deref());
-    user.is_some_and(|user| {
-        kubeconfig
-            .auth_infos
-            .iter()
-            .find(|a| a.name == user)
-            .and_then(|a| a.auth_info.as_ref())
-            .is_some_and(|a| a.exec.is_some())
-    })
+        .and_then(|c| c.user.as_deref())?;
+    kubeconfig
+        .auth_infos
+        .iter()
+        .find(|a| a.name == user)
+        .and_then(|a| a.auth_info.as_ref())
 }
 
 /// A hash of everything that decides how a context connects: the context, its cluster entry, and

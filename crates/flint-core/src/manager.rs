@@ -45,6 +45,8 @@ mod history;
 mod keep_watching;
 mod keep_watching_lists;
 mod keep_watching_set;
+#[cfg(test)]
+mod late_path_tests;
 mod member_sign_in;
 mod presence;
 mod proxy_change;
@@ -781,6 +783,17 @@ impl ClusterManager {
         // Watching first, so a change after the first reads is noticed.
         self.arm_watcher();
         self.reload_kubeconfig().await;
+        // The window lists the clusters by now. A saved background sign-in is read back against
+        // the program its command finds on `PATH`, so nothing is said or done about any cluster
+        // until that is known: it would show, and could alert, that it needs a sign-in.
+        if self
+            .settings
+            .watched_clusters
+            .iter()
+            .any(|w| w.sign_in.is_some())
+        {
+            crate::env_path::settled().await;
+        }
         self.sync_keep_watching();
         self.sync_saved_sign_ins().await;
         let mut sign_in_waits = self.kept_grants().runs().queue().sign_in_waits();
@@ -799,7 +812,13 @@ impl ClusterManager {
                     // Every CoreHandle is gone.
                     Err(_) => break,
                 },
-                Ok(request) = requests.recv() => self.handle_request(request),
+                Ok(request) = requests.recv() => {
+                    // Here, so what was asked after it still comes after it.
+                    if request.seals_a_program() {
+                        crate::env_path::settled().await;
+                    }
+                    self.handle_request(request);
+                }
                 Some(msg) = internal_rx.recv() => self.handle_internal(msg).await,
             }
             self.sync_keep_watching();

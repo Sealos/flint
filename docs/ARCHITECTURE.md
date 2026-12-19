@@ -140,11 +140,22 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
 - Connecting runs the context's auth: client certificates, tokens, and exec plugins (`aws`,
   `gke-gcloud-auth-plugin`, `kubelogin`, …). `kube` handles all of these.
 - **PATH:** apps started from Finder (or from some Linux desktop launchers) do not get the user's shell `PATH`, so
-  exec plugins and `helm` would not be found. When Flint starts, it runs the user's shell once as an interactive login shell (`$SHELL -ilc env`), so that
-  both `.zprofile` and `.zshrc` are read. The call has a timeout. If it fails, Flint falls back to the current `PATH`
-  plus `/opt/homebrew/bin:/usr/local/bin`. A `path` value in `settings.toml` overrides all of this. Flint sets the
-  result as its own process `PATH` before starting the tokio runtime or any threads, because `kube` starts exec
-  plugins with Flint's own environment. VS Code does the same.
+  exec plugins would not be found. When Flint starts, it runs the user's shell once as an interactive login shell (`$SHELL -ilc env`), so that
+  both `.zprofile` and `.zshrc` are read. The call has a timeout (3 s). If it fails, Flint falls back to the current
+  `PATH` plus `/opt/homebrew/bin:/usr/local/bin`. A `path` value in `settings.toml` overrides all of this.
+  - **The window does not wait for the shell** (`env_path`). It runs on a thread of its own while the window opens and
+    lists the clusters. Clusters whose credential runs no program connect at once. What needs the `PATH` waits for the
+    answer, or for the fallback: a connection with an exec plugin or an auth provider (its connect timeout starts
+    after the wait), and giving a background sign-in or a one-time sign-in, which binds the program it resolves to. If
+    a background sign-in was saved ([ADR-0012](./adr/0012-keep-recently-used-clusters-warm.md)), the cluster manager
+    does nothing at all until then: the consent could not be checked, and would look lost.
+  - **The answer never becomes Flint's own environment.** Other threads run by then, and changing the environment of a
+    process with several threads is unsound. Flint passes the `PATH` to each program it starts, and looks programs up
+    on it through `env_path::app_path`, never through the environment. Before the answer that lookup finds nothing,
+    so a consent can't be bound to another program than the one that will run. kube starts an auth provider's command
+    itself, with Flint's environment, so Flint rewrites that command to one that sets `PATH` first
+    (`auth_provider`). Only a `path` from `settings.toml` is also set in the environment, before any thread starts.
+    The desktop's own URL opener on Linux, started by GPUI, gets the `PATH` Flint was started with.
 - **Dead connections:** API server connections use TCP keepalive as client-go does (first probe after 30 s idle,
   then every 30 s, 9 probes), so a connection that died silently (the Mac slept, the network or VPN changed) fails
   and its log stream, watch or shell reconnects or ends instead of waiting forever. There is no read timeout: it would

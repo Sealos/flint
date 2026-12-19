@@ -187,6 +187,8 @@ pub fn run(boot: Bootstrap) {
             None
         }
     };
+    // Only in the instance that goes on, and before the core, which waits for its answer.
+    boot.start_path_lookup();
     let core = match CoreHandle::start(boot.core_config()) {
         Ok(core) => core,
         Err(e) => {
@@ -269,6 +271,7 @@ pub fn run(boot: Bootstrap) {
         let relaunch_reaches = instance_file.is_some();
         cx.on_app_quit(move |cx| {
             let flush = quit_flush::QuitFlush::join(cx);
+            flint_core::bootstrap::stop_path_lookup();
             // Background sign-ins end first: nothing else would stop them on the way out.
             let plugins = quitting.stop_keep_watching();
             if let Some(file) = &instance_file {

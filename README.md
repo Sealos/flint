@@ -172,11 +172,11 @@ On macOS 15 and later, Control-click > Open no longer gets past this check. Unti
 quarantined and opens directly.
 
 **Environment.** Opened from Finder, the Dock or Spotlight, Flint gets no terminal environment. It runs your login
-shell once at startup to read its `PATH`, so exec credential plugins (`aws`, `gke-gcloud-auth-plugin`, `kubelogin`)
-are found as in a terminal. If the shell takes longer than 3 seconds or fails, Flint uses the `PATH` it was
-started with plus `/opt/homebrew/bin` and `/usr/local/bin`. Set `path` in `settings.toml` (below) to skip the shell
-and use your own. Only `PATH` is read: a `KUBECONFIG` exported in your shell is not, so Flint reads `~/.kube/config`
-unless you add files with `kubeconfig_paths`.
+shell once at startup, while the window opens, to read its `PATH`, so exec credential plugins (`aws`,
+`gke-gcloud-auth-plugin`, `kubelogin`) are found as in a terminal. If the shell takes longer than 3 seconds or fails,
+Flint uses the `PATH` it was started with plus `/opt/homebrew/bin` and `/usr/local/bin`. Set `path` in `settings.toml`
+(below) to skip the shell and use your own. Only `PATH` is read: a `KUBECONFIG` exported in your shell is not, so
+Flint reads `~/.kube/config` unless you add files with `kubeconfig_paths`.
 
 **Logs.** Flint writes diagnostics to `~/Library/Logs/Flint/flint.log`, including when opened from Finder or the
 Dock. Use **Go > Go to Folder** in Finder to open `~/Library/Logs/Flint/`. Before attaching a log to a bug report,

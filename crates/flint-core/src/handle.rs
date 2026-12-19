@@ -749,6 +749,23 @@ pub(crate) enum Request {
     },
 }
 
+impl Request {
+    /// Whether answering it binds a sign-in to the program its command runs now, which takes
+    /// knowing the `PATH` it is found on ([`crate::env_path`]).
+    pub(crate) fn seals_a_program(&self) -> bool {
+        matches!(
+            self,
+            Request::OfferKeepWatching { .. }
+                | Request::OfferSettingsSignIn { .. }
+                | Request::SignInMember { .. }
+                | Request::SignInWatched { .. }
+                | Request::StartSignIns { .. }
+                | Request::AllowSignIns { .. }
+                | Request::SignInFleet { .. }
+        )
+    }
+}
+
 /// The client for one request of a reviewed write, its context's pin, and its connection's
 /// credential, all read in one step.
 pub(crate) type BoundWriteClient = (GatedClient, ContextPin, WriteCredential, Option<String>);

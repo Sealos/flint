@@ -12,6 +12,7 @@ pub mod alerts;
 pub mod api_error;
 mod api_path;
 mod auth_plugin;
+mod auth_provider;
 pub mod autoscaler_hold;
 pub mod blast_radius;
 pub mod bootstrap;
