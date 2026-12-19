@@ -1159,6 +1159,7 @@ async fn a_failed_pod_list_is_retried_on_a_limited_list_republish(cx: &mut TestA
             limited_to: Some(Arc::new(flint_core::NamespaceLimit {
                 listed: vec!["demo".into()],
                 revisions: vec![revision],
+                current: vec![true],
                 ..Default::default()
             })),
             ..Default::default()
