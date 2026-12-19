@@ -15,11 +15,14 @@ pub(super) const SIGN_IN_BLOCKED: Option<&str> = if cfg!(feature = "automation")
     None
 };
 
+/// The words for a cluster that needs a sign-in: the card badge, and the coverage line on Home.
+pub(super) const SIGN_IN_NEEDED: &str = "sign-in needed";
+
 /// The sidebar's word for `status`. Health badges are not part of it.
 pub(super) fn badge(status: KeepWatching) -> Option<&'static str> {
     match status {
         KeepWatching::Watching => Some("watching"),
-        KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming => Some("sign-in needed"),
+        KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming => Some(SIGN_IN_NEEDED),
         KeepWatching::Off | KeepWatching::Paused => None,
     }
 }

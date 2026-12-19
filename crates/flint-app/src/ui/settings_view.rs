@@ -604,7 +604,7 @@ pub fn render(
                     theme,
                     Button::new("settings-save-anyway")
                         .xsmall()
-                        .label("Save anyway")
+                        .label("Save Anyway")
                         .disabled(invalid || draft.has_rejected())
                         .on_click(registry::on_click(SaveSettings)),
                 ));
@@ -855,7 +855,7 @@ fn section_body(
                 theme,
                 Button::new(Stop::SendTestNotification.id())
                     .small()
-                    .label("Send test notification")
+                    .label("Send Test Notification")
                     .on_click(registry::on_click(SendTestNotification)),
             )))
             .children(notes.test.map(|status| {

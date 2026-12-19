@@ -655,7 +655,7 @@ impl Render for SetLogView {
             });
         let retry = self.has_failed_streams().then(|| {
             Button::new("set-log-retry")
-                .label("Retry failed streams")
+                .label("Retry Failed Streams")
                 .xsmall()
                 .ghost()
                 .on_click(registry::on_click(RetrySetLogStreams))

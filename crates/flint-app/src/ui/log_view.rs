@@ -1948,7 +1948,7 @@ impl LogView {
                                 .icon(IconName::ArrowDown)
                                 .xsmall()
                                 .ghost()
-                                .when(fit.jump_label, |b| b.label("Jump to newest"))
+                                .when(fit.jump_label, |b| b.label("Jump to Newest"))
                                 .tooltip("Jump to the newest line and follow (End)")
                                 .on_click(registry::on_click(JumpToEnd)),
                         )

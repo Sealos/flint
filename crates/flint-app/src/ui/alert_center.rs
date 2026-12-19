@@ -104,11 +104,11 @@ const UNWATCHED_GRACE: SignedDuration = SignedDuration::from_secs(30);
 const NOTE_TIME: Duration = Duration::from_secs(4);
 
 /// What the setting promises, shown beside it.
-pub const COVERAGE: &str =
-    "Checks connected clusters with active watches and clusters actively kept watching.";
+pub const COVERAGE: &str = "Alerts cover the selected cluster, the clusters of an open set and every \
+     cluster you keep watching.";
 
 /// What it does not cover.
-pub const NOT_COVERED: &str = "Other clusters have no background detection.";
+pub const NOT_COVERED: &str = "Other clusters are not checked in the background.";
 
 /// Every kind of problem.
 const ALL_KINDS: [ProblemKind; ProblemKind::ALL.len()] = ProblemKind::ALL;

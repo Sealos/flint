@@ -9,6 +9,7 @@ use flint_core::combined::{CombinedCell, CombinedMember, RowRef};
 use flint_core::thresholds::Thresholds;
 use flint_core::{ClusterId, ColumnRole, KindSnapshot};
 
+use super::dashboard::NO_METRICS_SERVER;
 use super::list_model::combined::CombinedSource;
 use super::list_usage::{self, UsageSource, UsageValues};
 
@@ -120,7 +121,7 @@ impl CombinedSource {
     pub(super) fn usage_hover(&self, at: RowRef, role: ColumnRole) -> Option<String> {
         let member = &self.list.members()[at.member()];
         if self.usage.not_installed.contains(member.cluster()) {
-            return Some("No metrics-server on this cluster.".into());
+            return Some(NO_METRICS_SERVER.into());
         }
         let (values, _) = self.usage_values(at)?;
         values.hover(role, at.row(), member.snapshot())

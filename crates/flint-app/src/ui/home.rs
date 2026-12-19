@@ -870,7 +870,7 @@ pub(super) fn sign_in_button(target: &CardSignIn, shown: &str, on_sign_in: &OnSi
     )))
     .xsmall()
     .primary()
-    .label("Sign in once")
+    .label("Sign In Once")
     .accessibility_label(format!("Sign in once to {shown}"))
     .tooltip(format!(
         "Run {shown}'s sign-in command once, now. {}",
@@ -888,7 +888,7 @@ pub(super) fn disabled_sign_in_button(cluster: &str, shown: &str, why: &'static 
     Button::new(SharedString::from(format!("home-sign-in-{cluster}")))
         .xsmall()
         .outline()
-        .label("Sign in once")
+        .label("Sign In Once")
         .accessibility_label(format!("Sign in once to {shown}, unavailable"))
         .disabled(true)
         .tooltip(why)
@@ -1754,7 +1754,7 @@ pub(super) fn render(
                     Button::new("home-filter-clear")
                         .xsmall()
                         .ghost()
-                        .label("Clear filters")
+                        .label("Clear Filters")
                         .accessibility_label("Clear Home filters")
                         .tooltip("Reset Home severity, coverage, version and set filters.")
                         .on_click(registry::on_click(ClearHomeFilters)),
@@ -3455,7 +3455,7 @@ mod tests {
 
         assert_eq!(
             coverage.line(),
-            "8 watched · 2 fully checked · 1 partly checked · 1 starting · 2 need sign-in · 2 unavailable"
+            "8 watched · 2 fully checked · 1 partly checked · 1 starting · 2 sign-in needed · 2 unavailable"
         );
     }
 
@@ -3749,7 +3749,7 @@ mod tests {
         let coverage = FleetCoverage::of(&views(&cards));
         assert_eq!(
             coverage.line(),
-            "2 watched · 1 fully checked · 1 needs sign-in"
+            "2 watched · 1 fully checked · 1 sign-in needed"
         );
     }
 

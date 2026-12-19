@@ -299,7 +299,7 @@ pub(in crate::ui) fn follow_strips(window: WindowId, theme: &Theme, cx: &App) ->
         .map(|(id, active)| {
             let text = row_text(active);
             let stop = Button::new(("write-stop-following", id))
-                .label("Stop following")
+                .label("Stop Following")
                 .accessibility_label(stop_label(active))
                 .xsmall()
                 .on_click(registry::on_click(StopFollowingRollout { id }));

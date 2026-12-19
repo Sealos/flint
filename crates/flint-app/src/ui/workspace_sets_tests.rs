@@ -4123,8 +4123,8 @@ async fn no_member_signed_in_shows_one_row_each_instead_of_the_list(cx: &mut Tes
     assert_eq!(
         empty_block(cx, &t).unwrap(),
         [
-            ("kind-alpha".into(), "Sign-in needed", Some("Sign in")),
-            ("kind-beta".into(), "Sign-in needed", Some("Sign in")),
+            ("kind-alpha".into(), "Sign-in needed", Some("Sign In")),
+            ("kind-beta".into(), "Sign-in needed", Some("Sign In")),
         ]
     );
     t.wait_for_element(cx, "set-members-empty").await;
@@ -4191,7 +4191,7 @@ async fn a_chips_sign_in_is_its_own_control(cx: &mut TestAppContext) {
     t.wait_for_element(cx, "member-sign-in-kind-beta").await;
     assert_eq!(
         t.label(cx, "member-sign-in-kind-beta").as_deref(),
-        Some("Sign in")
+        Some("Sign In")
     );
 
     t.click(cx, "member-sign-in-kind-beta");
@@ -4277,7 +4277,7 @@ async fn mixed_causes_each_get_their_own_row(cx: &mut TestAppContext) {
     )
     .await;
     let rows = empty_block(cx, &t).unwrap();
-    assert_eq!(rows[0].2, Some("Sign in"));
+    assert_eq!(rows[0].2, Some("Sign In"));
     assert_eq!(rows[1].2, Some("Retry"));
 }
 
