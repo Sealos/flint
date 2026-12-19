@@ -1838,7 +1838,12 @@ impl Workspace {
                 .running
                 .as_ref()
                 .and_then(|run| run.reports.iter().find(|r| r.cluster == cluster));
-            member_refusal(member.pin(), summary, report, &shown)
+            member_refusal(member.pin(), summary, report, &shown).or_else(|| {
+                // A review waits for its connection, and whose that is was not asked.
+                summary
+                    .is_some_and(|c| matches!(c.state, flint_core::ConnectionState::Connecting))
+                    .then(|| format!("{shown} is still connecting"))
+            })
         })
     }
 

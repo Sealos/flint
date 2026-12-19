@@ -154,7 +154,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **When** I switch to another cluster and back, and the old cluster is not kept watching.
 - **Then** the old cluster's watches stop. Switching back loads fresh data; a cluster kept watching keeps its recent
   lists (UP-78). Log and exec sessions keep running across the switch; a port-forward keeps running only if its
-  cluster has keep watching on.
+  cluster has keep watching on. One never starts on a connection a click signed in for a fleet action alone (UP-103).
 - A move that would end a running port-forward asks first, naming each one by its quoted cluster and its target, local
   address and remote port; Enter cancels and nothing moves. It asks before a switch (also the first pick, and a pick
   of the selected cluster that leaves a set), Disconnect (which on the selected cluster ends the forwards of every
@@ -1590,26 +1590,42 @@ Deferred until cluster sets are scheduled (#199).
   clusters kept watching, and I choose Restart on N Clusters… or Scale on N Clusters… under "Same workload on
   several clusters".
 - **Then** the same review, server dry run, plan, confirmation and run as UP-100 follow, on those clusters, without
-  opening a cluster set and without connecting anything: a cluster that is not connected (selected earlier in this
-  session), is paused, protected, or no longer on the exact connection Home drew it on (the same URL under a
-  changed definition or a replaced connection included, even before the window has caught up) is left out with why
-  and sent nothing. A cluster only watched in the background is not connected: its watching connection only reads,
-  so selecting it once connects it for writes. When none of the clusters can be changed, both buttons are disabled
-  and say why for each, and how to connect one. With the problem on more than five clusters, the button reads
-  Restart on Up to 5 of N Clusters… and first lists them all: those that can be changed are chosen up to five, the
-  others (a cluster still connecting included) say why not and can't be chosen, and it goes on only with two to
-  five chosen; the list scrolls when it is long. The clusters chosen there are not asked about again: the plan
-  follows their dry runs, without UP-100's list. Each cluster is judged by its own checks, never by what an open
-  cluster set says of its row. Where a cluster's row showed the workload's uid, its review is bound to it: the same
-  name deleted and created again there is refused. The click is refused, and nothing is reviewed, if Home no longer
-  shows that problem on each of the clusters it acts on, each on the connection and uid Home showed it with. Every
-  dialog a Scale opens says scale, and a Restart's says restart. Consent covers that one run; a failed write or
-  rollout stops it, and the run stops before its next cluster once any acting cluster's connection changes (UP-102).
-  Continue with the Remaining N plans the clusters not tried as they were admitted from Home, held to the same
-  connections and uids: one whose connection changed or was replaced since, even back at the same server, is left out
-  with why. While a fleet run goes in the window, Home's fleet actions are disabled, saying why.
-- Tests: unit (`cross_cluster_problems_tests.rs`, `fleet_home.rs`, `fleet_tests.rs`), ui (`workspace_sets_tests.rs`),
-  e2e (`flint-e2e/tests/fleet_actions.rs`).
+  opening a cluster set or selecting any of them. A cluster only watched in the background is connected first, as its
+  watching connection only reads: while that takes time or needs a sign-in, a dialog lists every cluster with where it
+  stands. A token or certificate connects at once. A cluster that signs in with a command waits for a click on a
+  button naming it and the command, which runs it once; one button covers several clusters only when their runs are
+  the same in every part. OK and Enter never run one. A cluster that can't be connected says why and is left out; so
+  does one whose background connection goes down, or that is no longer kept watching, before it is connected. Any
+  other can be left out by unticking it: its sign-in is withdrawn, also one waiting its turn, a command running for it
+  is ended and what was connected for it is disconnected. Ticking it again starts over, and a command needs a new
+  click. Continue goes on to the review once the others are connected, also with only one left. Cancelling there or
+  later, or the run ending, disconnects what was connected for it; the clusters stay watched. While another fleet
+  action holds one of the clusters, also one whose window was closed as it wrote, the action is refused and says so.
+  A port-forward can't start or restart on a cluster signed in with a click for the action alone: it says to select
+  the cluster, as that connection ends with the action (UP-24). A cluster still connecting when the action is clicked
+  is left out and says so, also if it is up by the time the plan is made. A sign-in whose turn passed without running
+  says why on its cluster's line. Once confirmed, the run stops before its next write, the first included, if a
+  cluster still to come has lost its connection, and names it. A cluster that is
+  paused, protected, or no longer on the exact connection Home drew it on (the same URL under a changed definition or
+  a replaced connection included, even before the window has caught up) is left out with why and sent nothing; so is
+  one that is neither connected nor read by a live background connection, which selecting it once connects. When none
+  of the clusters can be changed, both buttons are disabled and say why for each, and how to connect one. With the
+  problem on more than five clusters, the button reads Restart on Up to 5 of N Clusters… and first lists them all:
+  those that can be changed are chosen up to five, the others (a cluster still connecting included) say why not and
+  can't be chosen, and it goes on only with two to five chosen; the list scrolls when it is long. The clusters chosen
+  there are not asked about again: the plan follows their dry runs, without UP-100's list. Each cluster is judged by
+  its own checks, never by what an open cluster set says of its row. Where a cluster's row showed the workload's uid,
+  its review is bound to it: the same name deleted and created again there is refused. The click is refused, and
+  nothing is reviewed, if Home no longer shows that problem on each of the clusters it acts on, each on the connection
+  and uid Home showed it with. Every dialog a Scale opens says scale, and a Restart's says restart. Consent covers
+  that one run; a failed write or rollout stops it, and the run stops before its next cluster once any acting
+  cluster's connection changes (UP-102). Continue with the Remaining N connects the clusters not tried again where
+  needed, and plans them as they were admitted from Home, held to the same connections and uids: one whose connection
+  changed or was replaced since, even back at the same server, is left out with why. While a fleet run goes in the
+  window, Home's fleet actions are disabled, saying why.
+- Tests: unit (`cross_cluster_problems_tests.rs`, `fleet_home.rs`, `fleet_connect_view.rs`, `fleet_tests.rs`), ui
+  (`workspace_sets_tests.rs`), e2e (`flint-e2e/tests/fleet_actions.rs`, `flint-e2e/tests/fleet_connect.rs`), app e2e
+  (`app/home_fleet.rs`).
 
 ## M8: Recordings (after 1.0)
 

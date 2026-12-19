@@ -592,9 +592,9 @@ pub(in crate::ui) fn record(lines: &mut [ResultLine], result: &FleetResult) {
         FleetStatus::Skipped(FleetSkip::AfterFailure) => {
             Outcome::NotTried("not tried: an earlier cluster failed")
         }
-        FleetStatus::Skipped(FleetSkip::Cancelled | FleetSkip::ConnectionChanged(_)) => {
-            Outcome::NotTried(STOPPED)
-        }
+        FleetStatus::Skipped(
+            FleetSkip::Cancelled | FleetSkip::ConnectionChanged(_) | FleetSkip::ConnectionEnded(_),
+        ) => Outcome::NotTried(STOPPED),
         FleetStatus::Skipped(FleetSkip::NotStarted) => {
             Outcome::NotTried("not tried: a failed cluster was not left out")
         }

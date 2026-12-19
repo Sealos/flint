@@ -24,6 +24,7 @@ mod exec_plugins;
 mod glance;
 mod harness;
 mod helm;
+mod home_fleet;
 mod home_watching;
 mod keyboard_palette;
 mod keymap;
