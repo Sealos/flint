@@ -1112,8 +1112,8 @@ async fn child_a_background_attempt_no_forward_waits_for_ends() {
     stop_attempt(&mut manager, "own");
     let attempt = manager.cluster("own").unwrap().attempt;
 
-    // The only forward stops while the attempt is in flight: nothing tells the manager, and the
-    // next message it reads is the attempt's success.
+    // The only forward stops while the attempt is in flight, and the manager reads the
+    // attempt's success before it hears of that.
     drop(grant);
     let result = Ok((bounded(built_connection(&manager, "own")).await, version()));
     bounded(manager.handle_internal(Internal::Connected {

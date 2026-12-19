@@ -475,7 +475,8 @@ async fn watch_target<D: Dialer>(
 }
 
 /// Serves `listener` until the forward is stopped or must end. Closes the listener and every
-/// connection before it says so.
+/// connection, and lets go of its grant, before it says so: whatever the core is asked after that,
+/// it knows this forward is over.
 pub(crate) async fn serve<D: Dialer>(
     listener: TcpListener,
     dialer: Arc<D>,
@@ -545,6 +546,7 @@ pub(crate) async fn serve<D: Dialer>(
     drop(waiting);
     drop(listener);
     conns.shutdown().await;
+    drop((ended, gate, target, rebinding, dialer));
     out.send_modify(|s| {
         s.state = end;
         s.connections = 0;
@@ -559,11 +561,13 @@ pub(crate) async fn run<D: Dialer>(
     channels: ForwardChannels,
 ) {
     let Some(checked) = channels.unless_stopped(dialer.check()).await else {
+        drop(dialer);
         channels.say_stopped();
         return;
     };
     // One that waits to be bound again listens meanwhile: the rebind decides.
     if let Err(DialError::Fatal(failure)) = checked {
+        drop(dialer);
         channels
             .out
             .send_modify(|s| s.state = ForwardState::Failed(failure));
@@ -573,6 +577,7 @@ pub(crate) async fn run<D: Dialer>(
         Ok(listener) => listener,
         Err(e) => {
             let failure = bind_failure(request.local_port, &e);
+            drop(dialer);
             channels
                 .out
                 .send_modify(|s| s.state = ForwardState::Failed(failure));

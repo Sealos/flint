@@ -2,7 +2,8 @@
 //!
 //! Each is bound to the connection it started on. [`ClusterManager::sync_forwards`] runs after
 //! every message of the loop and ends those that may not go on, so no path that drops a
-//! connection, changes a definition or turns keep watching off has to remember them.
+//! connection, changes a definition or turns keep watching off has to remember them. A forward
+//! that ends by itself wakes the loop, and what it leaves is let go of before the next message.
 //!
 //! A proxy change is the one move from a connection to another: each forward is held, keeping
 //! its local port, until its cluster is back on the new setting. It is then bound to the new
@@ -19,8 +20,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::watch;
 
-use super::ClusterManager;
 use super::proxy_change::Outcome;
+use super::{ClusterManager, Internal};
 use crate::ClusterId;
 use crate::credential::CredentialId;
 use crate::handle::{AdmittedMember, ConnectionState, Event, ForwardReconnect, SlotBinding};
@@ -254,6 +255,12 @@ impl ClusterManager {
             connection: connection.clone(),
             rebinding: false,
             holds: 0,
+        });
+        // Its task holds the only receivers, so this hears of its end whatever that was.
+        let (over, wake) = (ended.clone(), self.internal_tx.clone());
+        tokio::spawn(async move {
+            over.closed().await;
+            let _ = wake.send(Internal::ForwardEnded);
         });
         let local_port = Arc::new(AtomicU16::new(0));
         let kept = self.keep_watching(&cluster);
@@ -623,7 +630,10 @@ impl ClusterManager {
             }
         }
         for cluster in self.disconnects.waiting_for_forwards() {
-            if !self.forward_needs(&cluster) && !self.fleet_holds(&cluster) {
+            if !self.reconnects_in_background(&cluster) {
+                // Chosen meanwhile, which lifted the mark for good.
+                self.disconnects.forget_waiting(&cluster);
+            } else if !self.forward_needs(&cluster) && !self.fleet_holds(&cluster) {
                 self.drop_background_attempt(&cluster);
                 self.disconnects.mark(&cluster);
             }

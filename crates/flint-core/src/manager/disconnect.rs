@@ -68,7 +68,7 @@ impl DisconnectCount {
 pub(super) struct Disconnects {
     clusters: HashSet<ClusterId>,
     /// Those whose mark was lifted for a fleet action and holds again once no port-forward needs
-    /// the connection that action left them ([`ClusterManager::release_background_slots`]).
+    /// their connection any more ([`ClusterManager::release_background_slots`]).
     after_forwards: HashSet<ClusterId>,
     log_stops: HashMap<u64, (ClusterId, watch::Sender<bool>)>,
     pub(super) count: DisconnectCount,
@@ -96,6 +96,11 @@ impl Disconnects {
     /// `id` before then ends that.
     pub(super) fn mark_after_forwards(&mut self, id: &str) {
         self.after_forwards.insert(id.to_owned());
+    }
+
+    /// `id`'s mark waits for its port-forwards no more.
+    pub(super) fn forget_waiting(&mut self, id: &str) {
+        self.after_forwards.remove(id);
     }
 
     /// The clusters whose mark waits for their port-forwards.
