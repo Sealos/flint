@@ -10,7 +10,9 @@
 //! (the dialog closed, the run over, the window gone), every slot connected for it is put back
 //! with no connection, and a sign-in command still running for it is ended. A slot that was
 //! connected before, or that the person selected or opened in a set meanwhile, is left alone.
-//! [`FleetConnection::leave_out`] does the same for one cluster.
+//! [`FleetConnection::leave_out`] does the same for one cluster. One with a static credential
+//! that a port-forward uses goes with the last forward instead. A cluster that was disconnected
+//! before the action is so again once its slot goes, unless the person chose it meanwhile.
 //!
 //! A cluster whose credential is an exec plugin waits for a Sign in click of its own
 //! ([`FleetConnection::sign_in`]), also when its background sign-in is turned on: that consent
@@ -190,8 +192,10 @@ impl FleetEnd {
     }
 }
 
-/// Asks the core, right before a fleet run's write, whether the clusters still to be written have
-/// the connection that run is on. From [`FleetConnection::hold`], or
+/// Asks the core, before a fleet run's turn on a cluster, whether the clusters still to be written
+/// have the connection that run is on. The turn's write reads the live object first, so another
+/// action that takes a cluster during that read is not noticed: that write still goes only to the
+/// target it was reviewed for, through the write gate. From [`FleetConnection::hold`], or
 /// [`CoreHandle::connected_apart`](crate::CoreHandle::connected_apart) for a run that holds none.
 #[derive(Debug, Clone)]
 pub struct FleetHold {
