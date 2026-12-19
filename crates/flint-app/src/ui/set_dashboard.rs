@@ -528,7 +528,7 @@ impl Render for SetDashboardView {
                                 format!("set-total-{name}"),
                                 count_link(
                                     format!("set-total-{name}"),
-                                    total.label.to_owned(),
+                                    (None, total.label.to_owned()),
                                     (
                                         total.value(members),
                                         match (total.known, total.missing) {

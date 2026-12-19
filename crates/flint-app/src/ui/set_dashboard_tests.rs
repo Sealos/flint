@@ -852,6 +852,13 @@ async fn draws_metrics_and_an_unavailable_reason_on_their_own_cards(cx: &mut Tes
         ],
         now,
     );
+    let shown = "organisation/division/team/long-common-prefix/production-west";
+    model
+        .cards
+        .iter_mut()
+        .find(|c| c.cluster == "a")
+        .unwrap()
+        .shown = shown.into();
     let cpu = model
         .cards
         .iter_mut()
@@ -877,6 +884,9 @@ async fn draws_metrics_and_an_unavailable_reason_on_their_own_cards(cx: &mut Tes
         .unwrap();
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
+        let header = window.find("set-card-open-a");
+        assert_eq!(header.label(), Some(format!("Open {shown}").as_str()));
+        assert_eq!(header.description(), None);
         for (id, label) in [
             ("set-card-cpu-a", "CPU: 250m · 25%, last 4 min"),
             ("set-card-memory-a", "Memory: 64 MiB, Collecting"),
@@ -911,27 +921,36 @@ fn count_link_labels_include_the_count_or_unchecked_state() {
     use super::super::cluster_card::count_link_label;
 
     assert_eq!(
-        count_link_label("Crash-looping pods", "3", true),
+        count_link_label(Some("east"), "Crash-looping pods", "3", true),
+        "east, Crash-looping pods: 3. Open the list"
+    );
+    assert_eq!(
+        count_link_label(Some("west"), "Crash-looping pods", NO_VALUE, false),
+        "west, Crash-looping pods: not checked yet"
+    );
+
+    assert_eq!(
+        count_link_label(None, "Crash-looping pods", "3", true),
         "Crash-looping pods: 3. Open the list"
     );
     assert_eq!(
-        count_link_label("Crash-looping pods", "0", false),
+        count_link_label(None, "Crash-looping pods", "0", false),
         "Crash-looping pods: 0"
     );
     assert_eq!(
-        count_link_label("Crash-looping pods", NO_VALUE, true),
+        count_link_label(None, "Crash-looping pods", NO_VALUE, true),
         "Crash-looping pods: not checked yet. Open the list"
     );
     assert_eq!(
-        count_link_label("Crash-looping pods", NO_VALUE, false),
+        count_link_label(None, "Crash-looping pods", NO_VALUE, false),
         "Crash-looping pods: not checked yet"
     );
     assert_eq!(
-        count_link_label("Deployments short of replicas", "", true),
+        count_link_label(None, "Deployments short of replicas", "", true),
         "Deployments short of replicas. Open the list"
     );
     assert_eq!(
-        count_link_label("Deployments short of replicas", "", false),
+        count_link_label(None, "Deployments short of replicas", "", false),
         "Deployments short of replicas"
     );
 }
