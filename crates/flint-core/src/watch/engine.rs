@@ -608,17 +608,9 @@ impl Engine {
                 {
                     // Not in all namespaces: list namespace by namespace until the
                     // all-namespaces list works again.
-                    self.merging = true;
-                    let all_again = self.run_namespaced(reason, RefusalCause::Denied).await;
-                    self.merging = false;
-                    if !all_again {
+                    if !self.fallback(reason, Feed::Watch).await {
                         return;
                     }
-                    self.store = Store::new(self.kind.namespaced).with_kind(&self.kind);
-                    self.denials = 0;
-                    // The merged rows go with the lanes; the full list loads afresh.
-                    self.set_state(SyncState::Loading);
-                    self.hub.set_objects(self.epoch, 0);
                     continue 'sync;
                 }
                 Err(e) => {
@@ -972,6 +964,15 @@ impl Engine {
                     }
                     self.pause(jittered(self.config.poll_interval)).await;
                 }
+                Err(FetchError::Denied(reason))
+                    if self.denial_is_final() && self.scope.is_some() =>
+                {
+                    // A cluster-wide watch refusal says nothing about a namespace Role.
+                    let lanes = if retry_watch { Feed::Watch } else { Feed::Poll };
+                    if !self.fallback(reason, lanes).await {
+                        return None;
+                    }
+                }
                 Err(e) => self.fail(e, &mut backoff).await,
             }
         }
@@ -979,12 +980,29 @@ impl Engine {
 
     // --- namespace by namespace ----------------------------------------------------------
 
+    /// Keep the original feed mode when access requires one engine per namespace.
+    async fn fallback(&mut self, reason: String, feed: Feed) -> bool {
+        let original_feed = self.feed;
+        self.merging = true;
+        let restored = self.run_namespaced(reason, feed).await;
+        self.merging = false;
+        if restored {
+            self.store = Store::new(self.kind.namespaced).with_kind(&self.kind);
+            self.denials = 0;
+            self.set_feed(original_feed);
+            self.set_state(SyncState::Loading);
+            self.hub.set_objects(self.epoch, 0);
+        }
+        restored
+    }
+
     /// Lists and watches the kind in each namespace of the scope, one lane (an engine of its
     /// own) per namespace, and publishes the lanes' rows merged into one list. Follows the
     /// scope as it changes, and tries the all-namespaces list again now and then (the refusal
     /// may have been transient, or the user got more rights). Returns `true` when that list
     /// works again; lanes stop when this returns or the task stops.
-    async fn run_namespaced(&mut self, reason: String, cause: RefusalCause) -> bool {
+    async fn run_namespaced(&mut self, reason: String, feed: Feed) -> bool {
+        let cause = RefusalCause::Denied;
         let Some(mut scope) = self.scope.clone() else {
             return false;
         };
@@ -1005,7 +1023,7 @@ impl Engine {
             lanes.retain(|ns, _| wanted.contains(ns));
             for ns in wanted.iter() {
                 if !lanes.contains_key(ns) {
-                    let lane = self.start_lane(ns.clone(), changed.clone());
+                    let lane = self.start_lane(ns.clone(), changed.clone(), feed);
                     lanes.insert(ns.clone(), lane);
                 }
             }
@@ -1181,7 +1199,7 @@ impl Engine {
         });
     }
 
-    fn start_lane(&self, namespace: String, changed: Arc<Notify>) -> Lane {
+    fn start_lane(&self, namespace: String, changed: Arc<Notify>, feed: Feed) -> Lane {
         let hub = Arc::new(super::hub::Hub::child(
             self.cluster.clone(),
             self.id.clone(),
@@ -1191,6 +1209,7 @@ impl Engine {
         let mut loading =
             KindSnapshot::empty(self.cluster.clone(), self.id.clone(), SyncState::Loading);
         loading.namespaced = true;
+        loading.feed = feed;
         let epoch = hub.take_over(loading);
         let engine = Engine::new(
             self.cluster.clone(),
@@ -1203,7 +1222,7 @@ impl Engine {
         )
         .in_namespace(namespace, self.hub.clone());
         Lane {
-            task: tokio::spawn(engine.run(Feed::Watch)),
+            task: tokio::spawn(engine.run(feed)),
             hub,
             rx,
         }
@@ -1441,11 +1460,6 @@ fn merge_lanes(
                 shared_cause(denied.iter().map(|v| &v.state))
             },
         }
-    } else if open
-        .iter()
-        .any(|v| v.state == SyncState::Loading || v.state == SyncState::Idle)
-    {
-        SyncState::Loading
     } else if let Some(state) = most_troubled(open.iter().map(|v| &v.state)) {
         match state {
             // The message of the most useful lane, the cause of them all.
@@ -1455,6 +1469,11 @@ fn merge_lanes(
             },
             other => other.clone(),
         }
+    } else if open
+        .iter()
+        .any(|v| v.state == SyncState::Loading || v.state == SyncState::Idle)
+    {
+        SyncState::Loading
     } else if lagging {
         SyncState::Reconnecting { error: None }
     } else {
@@ -1956,6 +1975,14 @@ mod tests {
             .map(|(state, ns)| (ns.to_owned(), lane(state, &[], &cols, ns)))
             .collect();
         merge_lanes(&lanes, "forbidden", RefusalCause::Denied, true, true, None).state
+    }
+
+    #[tokio::test]
+    async fn a_loading_namespace_does_not_hide_a_disconnect() {
+        let down = SyncState::Reconnecting {
+            error: Some("offline".into()),
+        };
+        assert_eq!(merged_state(vec![SyncState::Loading, down.clone()]), down);
     }
 
     fn cause_of(state: &SyncState) -> Option<RefusalCause> {
