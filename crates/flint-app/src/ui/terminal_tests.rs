@@ -30,6 +30,7 @@ fn request() -> ShellRequest {
         pod: "web-1".into(),
         container: Some("app".into()),
         command: Default::default(),
+        uid: None,
     }
 }
 

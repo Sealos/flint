@@ -15,6 +15,11 @@
 //! command produces any output, which tells it apart from a shell that ran and failed. (Docker
 //! prints it on the TTY and exits with 126 or 127 instead; that is recognised too.)
 //!
+//! A request may be for one exact pod ([`ExecRequest::in_pod`]), and one that names a command must
+//! be: an exec goes by the pod's name, which a replacement may have since. The session then reads
+//! the pod right before each exec and sends none unless the uid is the same. The API takes no uid
+//! with an exec, so a pod replaced in the moment between that read and the exec is not caught.
+//!
 //! Input is held to a byte budget ([`INPUT_BUDGET`], see `budget`): keystrokes and pastes
 //! that do not fit while the command is not reading are refused ([`InputRefused`]), never
 //! queued without end. Resizes and closing do not queue behind input: a resize replaces the
@@ -80,6 +85,16 @@ const STATUS_WAIT: Duration = Duration::from_secs(2);
 /// loop then returns without ending the stream, which would otherwise never reach its end.
 const DRAIN_WAIT: Duration = Duration::from_millis(250);
 
+/// How long the read of the pod a session is for ([`ExecRequest::in_pod`]) may take.
+const POD_READ_WAIT: Duration = Duration::from_secs(15);
+
+/// How old that read may be when the exec is sent: the write gate is asked in between, and when its
+/// answer takes longer the pod is read again.
+const POD_READ_HOLDS: Duration = Duration::from_millis(500);
+
+/// How many times the pod is read for one command before the session gives up.
+const POD_READS: usize = 3;
+
 /// What to run, and where. Its `Debug` shows the server through [`crate::redact::server_url`], as a
 /// kubeconfig URL can carry credentials, and only how many arguments the command has, as a
 /// command typed by hand can too.
@@ -88,7 +103,8 @@ pub struct ExecRequest {
     pub cluster: ClusterId,
     pub namespace: String,
     pub pod: String,
-    /// The uid the pod must have.
+    /// The uid the pod must have, read right before each exec. `None` for whichever pod has the
+    /// name, which a request with a `command` may not ask for.
     pub uid: Option<String>,
     /// `None` lets the API server pick, which works when the pod has one container.
     pub container: Option<String>,
@@ -174,8 +190,17 @@ impl ExecRequest {
         self
     }
 
-    /// Refuses a command that names no program, which nothing could run.
+    /// Refuses a command that names no program, which nothing could run, and one that is not for
+    /// an exact pod.
     fn check_command(&self) -> Result<(), String> {
+        if self.uid.as_ref().is_some_and(String::is_empty)
+            || (self.command.is_some() && self.uid.is_none())
+        {
+            return Err(format!(
+                "pod {}'s uid is not known, so it can't be told from a replacement",
+                self.pod
+            ));
+        }
         match &self.command {
             Some(command) if command.first().is_none_or(String::is_empty) => {
                 Err("the command names no program to run".to_owned())
@@ -197,7 +222,7 @@ impl ExecRequest {
 }
 
 /// Where a session is in its life.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ExecState {
     /// Opening the connection (again, while falling back to the next shell).
     Connecting,
@@ -209,6 +234,22 @@ pub enum ExecState {
     Failed(ExecFailure),
     /// The front end closed the session.
     Closed,
+}
+
+/// Without the command's words, as [`ExecRequest`]'s: they can hold a secret.
+impl std::fmt::Debug for ExecState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExecState::Connecting => f.write_str("Connecting"),
+            ExecState::Running { command } => f
+                .debug_struct("Running")
+                .field("command_args", &command.len())
+                .finish(),
+            ExecState::Exited { code } => f.debug_struct("Exited").field("code", code).finish(),
+            ExecState::Failed(failure) => f.debug_tuple("Failed").field(failure).finish(),
+            ExecState::Closed => f.write_str("Closed"),
+        }
+    }
 }
 
 /// Why a session failed: a sentence safe to show, and its [`ExecFailureKind`], so a front end
@@ -744,6 +785,8 @@ impl LaunchError {
 /// Starts commands in one container. A seam so the session logic is testable without a cluster.
 pub(crate) trait Launcher: Send + Sync + 'static {
     fn launch(&self, command: Vec<String>) -> BoxFuture<'static, Result<Process, LaunchError>>;
+    /// Reads the pod and compares its uid with `uid`.
+    fn confirm(&self, uid: &str) -> BoxFuture<'static, Result<(), ExecFailure>>;
 }
 
 /// Runs commands with `Api::<Pod>::exec`.
@@ -754,6 +797,18 @@ struct KubeLauncher {
 }
 
 impl Launcher for KubeLauncher {
+    /// Through the client the exec uses, so a sign-in it needs is done by then.
+    fn confirm(&self, uid: &str) -> BoxFuture<'static, Result<(), ExecFailure>> {
+        let api = self.api.clone();
+        let pod = self.pod.clone();
+        let uid = uid.to_owned();
+        async move {
+            let read = tokio::time::timeout(POD_READ_WAIT, api.get(&pod)).await;
+            same_pod(&pod, &uid, read.ok())
+        }
+        .boxed()
+    }
+
     fn launch(&self, command: Vec<String>) -> BoxFuture<'static, Result<Process, LaunchError>> {
         let api = self.api.clone();
         let pod = self.pod.clone();
@@ -797,6 +852,54 @@ impl Launcher for KubeLauncher {
         }
         .boxed()
     }
+}
+
+/// Whether `read`, what reading `pod` gave (`None`: no answer in time), is the pod with `uid`.
+fn same_pod(
+    pod: &str,
+    uid: &str,
+    read: Option<Result<Pod, kube::Error>>,
+) -> Result<(), ExecFailure> {
+    use ExecFailureKind as K;
+    let (kind, why) = match read {
+        Some(Ok(now)) => match now.metadata.uid.as_deref() {
+            Some(now) if now == uid => return Ok(()),
+            Some(now) if !now.is_empty() => (
+                K::NotStartedReplaced,
+                format!("pod {pod} was replaced by another pod with the same name"),
+            ),
+            _ => (
+                K::NotStartedUnconfirmed,
+                format!("the server gave pod {pod} without a uid"),
+            ),
+        },
+        Some(Err(kube::Error::Api(status))) if status.code == 404 => {
+            (K::NotStartedReplaced, format!("pod {pod} is gone"))
+        }
+        Some(Err(kube::Error::Api(status))) if status.code == 403 => (
+            K::NotStartedUnconfirmed,
+            format!("your access does not allow reading pod {pod}"),
+        ),
+        Some(Err(error)) => {
+            let error = LaunchError::kube(error, "");
+            let kind = match error.kind {
+                kind @ (K::SignIn | K::Unreachable) => kind,
+                _ => K::NotStartedUnconfirmed,
+            };
+            (
+                kind,
+                format!("pod {pod} could not be read: {}", error.message),
+            )
+        }
+        None => (
+            K::NotStartedUnconfirmed,
+            format!(
+                "reading pod {pod} took longer than {} s",
+                POD_READ_WAIT.as_secs()
+            ),
+        ),
+    };
+    Err(ExecFailure::new(kind, why))
 }
 
 /// Says why a session must end because its context changed ([`crate::recheck::reason`]), or
@@ -912,6 +1015,56 @@ async fn ask_gate(
     }
 }
 
+/// What came of reading the pod a session is for.
+enum PodAnswer {
+    /// It is that pod, and the write gate, asked after the read, is open.
+    Same,
+    Failed(ExecFailure),
+    /// The session was closed first.
+    Closed,
+}
+
+/// Reads the pod and asks the write gate again, taking in what is typed meanwhile: neither answer
+/// is older than the other step when the exec goes out. A gate slow to answer makes the read too
+/// old ([`POD_READ_HOLDS`]), and the pod is read again.
+async fn confirm_pod(
+    launcher: &impl Launcher,
+    uid: &str,
+    session: &mut Session,
+    watch: &mut ContextWatch,
+    pending: &mut Replay,
+) -> PodAnswer {
+    for _ in 0..POD_READS {
+        let mut read = launcher.confirm(uid);
+        let answer = loop {
+            tokio::select! {
+                biased;
+                input = session.next_input() => {
+                    if session.handle_offline(input, Some(&mut *pending)) == Flow::Close {
+                        return PodAnswer::Closed;
+                    }
+                }
+                reason = watch.changed() => return PodAnswer::Failed(context_changed(reason)),
+                result = &mut read => break result,
+            }
+        };
+        if let Err(failure) = answer {
+            return PodAnswer::Failed(failure);
+        }
+        let read_at = Instant::now();
+        match ask_gate(session, watch.may_launch(), pending).await {
+            GateAnswer::Open if read_at.elapsed() <= POD_READ_HOLDS => return PodAnswer::Same,
+            GateAnswer::Open => {}
+            GateAnswer::Refused(refusal) => return PodAnswer::Failed(refused(&refusal, false)),
+            GateAnswer::Closed => return PodAnswer::Closed,
+        }
+    }
+    PodAnswer::Failed(ExecFailure::new(
+        ExecFailureKind::NotStartedUnconfirmed,
+        "the checks before the shell took too long to tell whether the pod is still the same",
+    ))
+}
+
 /// How a session shows a refusal from the write gate. `connected`: its connection was open, so
 /// it cannot say that nothing started.
 fn refused(refusal: &WriteRefusal, connected: bool) -> ExecFailure {
@@ -960,6 +1113,20 @@ pub(crate) async fn run(
             GateAnswer::Closed => {
                 session.set_state(ExecState::Closed);
                 return;
+            }
+        }
+        // The last step before the exec, which goes by the pod's name.
+        if let Some(uid) = &request.uid {
+            match confirm_pod(&launcher, uid, &mut session, &mut watch, &mut pending).await {
+                PodAnswer::Same => {}
+                PodAnswer::Failed(failure) => {
+                    session.set_state(ExecState::Failed(failure));
+                    break;
+                }
+                PodAnswer::Closed => {
+                    session.set_state(ExecState::Closed);
+                    return;
+                }
             }
         }
         let mut launch = launcher.launch(command.clone());
@@ -1913,6 +2080,8 @@ mod tests {
     struct FakeLauncher {
         results: Arc<Mutex<VecDeque<Result<Process, LaunchError>>>>,
         launched: Arc<Mutex<Vec<Vec<String>>>>,
+        /// The uid the pod has now, and how many times it was read.
+        pod: Arc<Mutex<(String, usize)>>,
     }
 
     impl FakeLauncher {
@@ -1926,6 +2095,17 @@ mod tests {
     }
 
     impl Launcher for FakeLauncher {
+        fn confirm(&self, uid: &str) -> BoxFuture<'static, Result<(), ExecFailure>> {
+            let mut pod = self.pod.lock().unwrap();
+            pod.1 += 1;
+            let same = pod.0 == uid;
+            async move {
+                let replaced = || ExecFailure::new(ExecFailureKind::NotStartedReplaced, "other");
+                same.then_some(()).ok_or_else(replaced)
+            }
+            .boxed()
+        }
+
         fn launch(&self, command: Vec<String>) -> BoxFuture<'static, Result<Process, LaunchError>> {
             self.launched.lock().unwrap().push(command);
             let result = self
@@ -2347,6 +2527,9 @@ mod tests {
         let text = format!("{request:?}");
         assert!(!text.contains("hunter2"), "{text}");
         assert!(text.contains("command_args: Some(3)"), "{text}");
+        let command = vec!["mysql".into(), "-phunter2".into()];
+        let text = format!("{:?}", ExecState::Running { command });
+        assert_eq!(text, "Running { command_args: 2 }");
     }
 
     // covers UP-41: a command must name a program; no command at all is the default shell. (That
@@ -2354,10 +2537,100 @@ mod tests {
     #[test]
     fn a_command_without_a_program_is_refused() {
         for command in [vec![], vec![String::new(), "-i".to_owned()]] {
-            assert!(request().command(command).check_command().is_err());
+            let error = request().in_pod("uid").command(command).check_command();
+            assert!(error.unwrap_err().contains("names no program"));
         }
         assert!(request().check_command().is_ok());
-        assert!(request().command(vec!["sh".into()]).check_command().is_ok());
+        let sh = || request().command(vec!["sh".into()]);
+        assert!(sh().in_pod("uid").check_command().is_ok());
+        assert!(sh().check_command().is_err(), "for no exact pod");
+        assert!(sh().in_pod("").check_command().is_err());
+        assert!(request().in_pod("").check_command().is_err());
+    }
+
+    /// Runs a command for pod `uid-1` with a gate that calls `asked` with the number of each ask.
+    fn open_bound(
+        launcher: &FakeLauncher,
+        asked: impl Fn(usize) -> BoxFuture<'static, Result<(), WriteRefusal>> + Send + Sync + 'static,
+    ) -> ExecSession {
+        let request = request().in_pod("uid-1").command(vec!["zsh".into()]);
+        let (session, channels) = ExecSession::new(request.clone());
+        let never: ContextCheck = Arc::new(|| async { None }.boxed());
+        let asks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate: LaunchCheck = Arc::new(move || asked(1 + asks.fetch_add(1, Ordering::SeqCst)));
+        let watch = ContextWatch::new(never, gate, CHECK_EVERY);
+        tokio::spawn(run(launcher.clone(), request, channels, watch));
+        session
+    }
+
+    // covers UP-41: a pod replaced while the write gate is asked, before the pod is read or after,
+    // gets no exec: an answer that took long makes the read too old, and the pod is read again.
+    #[tokio::test]
+    async fn a_pod_replaced_while_the_gate_answers_gets_no_exec() {
+        for (slow, reads) in [(1, 1), (2, 2)] {
+            let launcher = FakeLauncher::default();
+            launcher.pod.lock().unwrap().0 = "uid-1".into();
+            let pod = launcher.pod.clone();
+            let mut session = open_bound(&launcher, move |ask| {
+                let pod = pod.clone();
+                async move {
+                    if ask == slow {
+                        tokio::time::sleep(POD_READ_HOLDS * 2).await;
+                        pod.lock().unwrap().0 = "uid-2".into();
+                    }
+                    Ok(())
+                }
+                .boxed()
+            });
+            let snap = wait_for(&mut session, "the refusal", |s| s.state.is_finished()).await;
+            assert!(
+                matches!(&snap.state, ExecState::Failed(f)
+                    if f.kind == ExecFailureKind::NotStartedReplaced),
+                "{:?}",
+                snap.state
+            );
+            assert_eq!(launcher.launched(), Vec::<Vec<String>>::new());
+            assert_eq!(launcher.pod.lock().unwrap().1, reads);
+        }
+    }
+
+    // covers UP-41, UP-54: the gate is asked again after the pod is read, so one that closed
+    // meanwhile refuses.
+    #[tokio::test]
+    async fn the_gate_is_asked_again_after_the_pod_is_read() {
+        let launcher = FakeLauncher::default();
+        launcher.pod.lock().unwrap().0 = "uid-1".into();
+        let mut session = open_bound(&launcher, |ask| {
+            let answer = if ask == 1 {
+                Ok(())
+            } else {
+                Err(WriteRefusal::Stopped)
+            };
+            async move { answer }.boxed()
+        });
+        wait_for(&mut session, "the refusal", |s| s.state.is_finished()).await;
+        assert_eq!(launcher.launched(), Vec::<Vec<String>>::new());
+        assert_eq!(launcher.pod.lock().unwrap().1, 1);
+    }
+
+    // covers UP-41: only the same uid passes; gone, unreadable and unanswered are refused.
+    #[test]
+    fn only_the_same_uid_is_the_same_pod() {
+        use ExecFailureKind as K;
+        let pod = |uid: Option<&str>| {
+            let mut pod = Pod::default();
+            pod.metadata.uid = uid.map(str::to_owned);
+            Some(Ok(pod))
+        };
+        assert_eq!(same_pod("web", "a", pod(Some("a"))), Ok(()));
+        for (read, kind) in [
+            (pod(Some("b")), K::NotStartedReplaced),
+            (pod(None), K::NotStartedUnconfirmed),
+            (pod(Some("")), K::NotStartedUnconfirmed),
+            (None, K::NotStartedUnconfirmed),
+        ] {
+            assert_eq!(same_pod("web", "a", read).unwrap_err().kind, kind);
+        }
     }
 
     // covers UP-41
@@ -2492,6 +2765,10 @@ mod tests {
         #[derive(Clone)]
         struct Hanging(Arc<Mutex<Option<oneshot::Sender<()>>>>);
         impl Launcher for Hanging {
+            fn confirm(&self, _: &str) -> BoxFuture<'static, Result<(), ExecFailure>> {
+                async { Ok(()) }.boxed()
+            }
+
             fn launch(&self, _: Vec<String>) -> BoxFuture<'static, Result<Process, LaunchError>> {
                 let dropped = self.0.lock().unwrap().take();
                 async move {
@@ -2880,6 +3157,10 @@ mod tests {
     }
 
     impl Launcher for GatedLauncher {
+        fn confirm(&self, _: &str) -> BoxFuture<'static, Result<(), ExecFailure>> {
+            async { Ok(()) }.boxed()
+        }
+
         fn launch(&self, _: Vec<String>) -> BoxFuture<'static, Result<Process, LaunchError>> {
             let rx = self.0.lock().unwrap().pop_front().expect("a gated launch");
             async move {
@@ -2923,6 +3204,10 @@ mod tests {
     }
 
     impl Launcher for ScriptedLauncher {
+        fn confirm(&self, _: &str) -> BoxFuture<'static, Result<(), ExecFailure>> {
+            async { Ok(()) }.boxed()
+        }
+
         fn launch(&self, command: Vec<String>) -> BoxFuture<'static, Result<Process, LaunchError>> {
             self.launched.lock().unwrap().push(command);
             let rx = self.results.lock().unwrap().pop_front();

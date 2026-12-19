@@ -716,8 +716,13 @@ opens in a tab in the bottom dock.
   check runs then as for Shell; the dialog is also bound to the connection, the object it opened on and the pod it
   names (`BoundPod`, name and uid, so the action is off until that pod is loaded or listed). `RunShellCommand` carries
   that pod, and its uid is checked again against the pods listed for it (a pod's own shell: against the pod as
-  loaded); one replaced, gone or without a uid is refused. A chosen command is the only one tried. It is part of the
-  tab's `ShellRequest`, so Restart Shell repeats it and another command is another tab. It can hold a secret: the
+  loaded); one replaced, gone or without a uid is refused. The uid goes on in the tab's `ShellRequest` and in
+  `ExecRequest::in_pod`: the session reads the pod after the write gate's first answer, asks the gate again, and sends
+  the exec only for the same uid, reading again if the gate took over 500 ms. A pod that is replaced, gone or
+  unreadable gets no exec, and the core refuses a command that comes without a uid. The exec API takes no uid, so a pod
+  replaced between that read and the exec is not caught. Plain Shell and the container picker go by name, with no such
+  read. A chosen command is the only one tried. Command and uid are part of the `ShellRequest`, so Restart Shell
+  repeats both, and another command or a replacement pod is another tab. It can hold a secret: the
   action's JSON cannot carry it, its `Debug` gives the argument count, refusals never quote it and nothing writes it
   to disk. The API server's audit log may record it.
 - **Shell choice.** Without an explicit command, `bash` is tried, then `/bin/sh`. A missing executable is reported on

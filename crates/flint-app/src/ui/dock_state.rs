@@ -198,6 +198,7 @@ mod tests {
                 pod: "web-1".into(),
                 container: None,
                 command: Default::default(),
+                uid: None,
             })),
             "shell"
         );

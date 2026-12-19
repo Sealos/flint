@@ -77,6 +77,7 @@ fn shell_request_on(context: &str, pod: &str) -> ShellRequest {
         pod: pod.into(),
         container: Some("app".into()),
         command: Default::default(),
+        uid: None,
     }
 }
 
@@ -545,9 +546,12 @@ async fn session_titles_use_the_same_pattern(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn shells_running_other_commands_are_told_apart(cx: &mut TestAppContext) {
     use crate::ui::shell_command::ShellCommand;
+    use crate::ui::terminal_model::BoundPod;
 
     let (window, dock) = open_dock(cx);
-    let running = |text: &str| shell_request().running(ShellCommand::parse(text).unwrap());
+    let bound = |uid: &str| BoundPod::new(&shell_request().pod, Some(uid)).unwrap();
+    let running =
+        |text: &str| shell_request().running(ShellCommand::parse(text).unwrap(), &bound("uid-1"));
     let (default, _f1) = open_shell(cx, window, &dock);
     let (sh, _f2) = open_shell_for(cx, window, &dock, running("sh"));
     let (again, _f) = open_shell_for(cx, window, &dock, running("sh"));
@@ -563,6 +567,15 @@ async fn shells_running_other_commands_are_told_apart(cx: &mut TestAppContext) {
     let apart: std::collections::HashSet<_> = labels.iter().collect();
     assert_eq!(apart.len(), 4, "{labels:?}");
     assert!(labels[3].contains("#2"), "{labels:?}");
+
+    // The same command in a pod that took the name since is another tab, numbered apart, and the
+    // first pod's live one stays as it is.
+    let replaced = shell_request().running(ShellCommand::parse("sh").unwrap(), &bound("uid-2"));
+    let (new, _f5) = open_shell_for(cx, window, &dock, replaced);
+    assert_ne!(new, sh);
+    let label = tab_label(cx, window, new).unwrap();
+    assert!(label.contains("#2"), "{label}");
+    assert_eq!(tab_label(cx, window, sh).as_ref(), Some(&labels[1]));
 }
 
 // covers UP-41, UP-42: a tab names the cluster its session runs on, and so does a shell's

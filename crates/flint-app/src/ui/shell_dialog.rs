@@ -5,8 +5,8 @@
 //! The dialog opens only once its pod is known, and names it. It is bound to the connection, the
 //! object it was opened on and that pod, by uid ([`BoundPod`]): when any of them changes it closes
 //! and opens nothing. What Open performs carries the pod, whose uid is checked again when the shell
-//! opens, for a workload against pods listed then. A choice is not kept after the dialog closes,
-//! except by its tab.
+//! opens, for a workload against pods listed then, and by the core right before the exec. A choice
+//! is not kept after the dialog closes, except by its tab.
 
 // module-tests: shell_dialog_tests.rs
 
@@ -229,9 +229,10 @@ impl Target {
     /// `Err` says why there is no pod to name.
     fn of(detail: &DetailView, action: &OpenShellWithCommand) -> Result<Self, String> {
         let (shell, pod) = detail.shell_target(action.pod.as_deref())?;
-        // A menu listed the pod it picked: it must be this one still.
-        if let Some(uid) = &action.uid {
-            pod.check(Some(uid))?;
+        // A menu listed the pod it picked: it must be this one still, which an unknown uid can't
+        // tell.
+        if action.pod.is_some() {
+            pod.check(action.uid.as_deref())?;
         }
         let containers: Vec<Offered> = match &action.container {
             Some(_) => Vec::new(),
@@ -260,6 +261,7 @@ impl Target {
             pod: shell.pod,
             container: (containers.len() < 2).then(|| container.clone()),
             command: ShellCommand::default(),
+            uid: None,
         }
         .target();
         if let (Subject::Workload(kind), None) = (detail.subject(), &action.pod) {
@@ -282,9 +284,10 @@ fn dialog(target: &Target) -> DialogText {
     DialogText {
         title: "Open a shell with a command".into(),
         text: format!(
-            "Runs in a terminal in {}. If that pod is gone or replaced before it opens, nothing \
-             opens.\n\nThe command runs as typed, without a shell around it: \
-             quotes keep words together, and pipes or variables need sh -c '…'. Flint does not \
+            "Runs in a terminal in {}. Flint checks that it is still the same pod just before \
+             the shell opens, and opens nothing if it was replaced or is gone; a pod replaced in \
+             the moment after that check is not caught.\n\nThe command runs as typed, without a \
+             shell around it: quotes keep words together, and pipes or variables need sh -c '…'. Flint does not \
              save it, but the cluster's audit log may, so leave secrets out.",
             target.says
         ),

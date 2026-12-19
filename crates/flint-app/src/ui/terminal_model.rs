@@ -23,6 +23,9 @@ pub struct ShellRequest {
     pub cluster: ClusterId,
     pub namespace: String,
     pub pod: String,
+    /// The uid of the pod the command dialog named: the core sends the exec to no other, and a
+    /// pod that takes the name later has tabs of its own. `None`: whichever pod has the name.
+    pub uid: Option<String>,
     /// `None` lets the API server pick, which works when the pod has one container.
     pub container: Option<String>,
     pub command: ShellCommand,
@@ -69,9 +72,14 @@ pub fn uid_unknown(pod: &str) -> String {
 }
 
 impl ShellRequest {
-    /// This request, running `command`.
-    pub fn running(self, command: ShellCommand) -> Self {
-        Self { command, ..self }
+    /// This request, running `command` in `pod` only.
+    pub fn running(self, command: ShellCommand, pod: &BoundPod) -> Self {
+        Self {
+            command,
+            pod: pod.name.clone(),
+            uid: Some(pod.uid.clone()),
+            ..self
+        }
     }
 
     /// The core request, at `size`: the chosen command and no other, or `bash`, else `/bin/sh`
@@ -79,6 +87,9 @@ impl ShellRequest {
     pub fn exec_request(&self, size: TerminalSize) -> ExecRequest {
         let mut request =
             ExecRequest::shell(self.cluster.clone(), &self.namespace, &self.pod).size(size);
+        if let Some(uid) = &self.uid {
+            request = request.in_pod(uid.clone());
+        }
         if let Some(container) = &self.container {
             request = request.container(container.clone());
         }
@@ -541,10 +552,11 @@ fn kind_words(kind: ExecFailureKind) -> &'static str {
 }
 
 /// Whether starting the shell again would fail the same way: the server refused it for want of
-/// permission, which only a change on the cluster fixes.
+/// permission, which only a change on the cluster fixes, or its pod is no longer there.
 pub fn restart_is_pointless(failure: &ExecFailure) -> bool {
-    failure.kind == ExecFailureKind::Server
-        && server_words(&failure.message) == server_words("is forbidden")
+    failure.kind == ExecFailureKind::NotStartedReplaced
+        || (failure.kind == ExecFailureKind::Server
+            && server_words(&failure.message) == server_words("is forbidden"))
 }
 
 /// What a failure said, in full, with credentials hidden: exec errors carry the server's own
@@ -709,6 +721,7 @@ mod tests {
             pod: "web-1".into(),
             container: Some("app".into()),
             command: ShellCommand::default(),
+            uid: None,
         };
         // The namespace is in the title: two `web-1` pods never read alike.
         assert_eq!(request.title(), "demo/web-1 · app");
@@ -809,6 +822,7 @@ mod tests {
             pod: "api-1".into(),
             container: Some("app".into()),
             command: ShellCommand::default(),
+            uid: None,
         };
         let (title, text) = paste_question("rm -rf /data\n", 1, &request);
         assert_eq!(title, "Paste and run 1 line?");
@@ -920,6 +934,7 @@ mod tests {
             pod: "web-1".into(),
             container: Some("app".into()),
             command: ShellCommand::parse(command).unwrap(),
+            uid: None,
         }
     }
 
@@ -939,7 +954,11 @@ mod tests {
         );
         assert_ne!(request, shell("sh -c a b"));
 
-        let default = request.running(ShellCommand::default());
+        let pod = BoundPod::new("web-1", Some("uid-1")).unwrap();
+        let default = request.running(ShellCommand::default(), &pod);
+        let sent = default.exec_request(Default::default());
+        assert_eq!(sent.uid.as_deref(), Some("uid-1"), "for that pod only");
+        assert_eq!(shell("sh").exec_request(Default::default()).uid, None);
         assert_eq!(default.exec_request(Default::default()).command, None);
         assert_eq!(default.title(), "demo/web-1 · app");
         assert!(
@@ -1038,6 +1057,14 @@ mod tests {
             "The container is not running, so a shell can't start in it."
         );
         assert_eq!(server("InternalError: boom"), "The shell could not start.");
+        // covers UP-41: one whose pod was replaced says where to open it, and offers no restart.
+        let replaced = ExecFailure::new(ExecFailureKind::NotStartedReplaced, "replaced");
+        assert!(
+            failure_words(&replaced, &ShellCommand::default())
+                .0
+                .ends_with("Open it again from the new pod.")
+        );
+        assert!(restart_is_pointless(&replaced));
         // covers UP-06: a shell refused before it started does not read as one that ran.
         assert_eq!(
             words(ExecFailureKind::NotStartedMoved, "moved"),

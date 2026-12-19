@@ -406,10 +406,10 @@ impl DetailView {
             Pending::Shell {
                 container: None,
                 pod: None,
-                command,
+                ..
             } => self
                 .shell_plan::<OpenShell>(None, None, listed)?
-                .map(|request| Opened::Shell(request.running(command.clone()))),
+                .map(Opened::Shell),
             Pending::Shell {
                 container,
                 pod,
@@ -420,12 +420,16 @@ impl DetailView {
                     self.shell_plan::<OpenContainerShell>(container.as_deref(), name, listed)?;
                 // Against what the plan was just made from: the pods listed for it, or the pod
                 // loaded.
-                if let (Plan::Open(_), Some(PickedPod::Bound(bound))) = (&plan, pod) {
-                    self.bound_pod(bound)
-                        .unwrap_or_else(|| Err(terminal_model::uid_unknown(bound.name())))
-                        .map_err(ActionError::rejected::<RunShellCommand>)?;
+                match (plan, pod) {
+                    (Plan::Open(request), Some(PickedPod::Bound(bound))) => {
+                        self.bound_pod(bound)
+                            .unwrap_or_else(|| Err(terminal_model::uid_unknown(bound.name())))
+                            .map_err(ActionError::rejected::<RunShellCommand>)?;
+                        // The core checks the uid once more, right before the exec.
+                        Plan::Open(Opened::Shell(request.running(command.clone(), bound)))
+                    }
+                    (plan, _) => plan.map(Opened::Shell),
                 }
-                plan.map(|request| Opened::Shell(request.running(command.clone())))
             }
         })
     }
@@ -835,6 +839,7 @@ impl DetailView {
             pod: target.pod,
             container: Some(container),
             command: ShellCommand::default(),
+            uid: None,
         }))
     }
 

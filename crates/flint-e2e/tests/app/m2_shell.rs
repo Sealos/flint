@@ -772,6 +772,23 @@ fn up_41_a_shell_runs_the_command_i_choose() -> Result<()> {
     );
     app.screenshot_themes("up41-shell-command-missing")?;
     assert_eq!(exec_commands(fake).len(), 3, "nothing else was tried");
+
+    // Another pod takes the name: the tab's command is not restarted in it.
+    let again = fake.pod("demo", WEB).context("the pod")?.sibling(WEB);
+    fake.replace_pod("demo", WEB, again);
+    let before = tab_ids(&app.state()?);
+    let (_, l) = new_tab(&app, &before, || {
+        app.dispatch("dock::RestartShell", Value::Null)?;
+        Ok(())
+    })?;
+    let state = app.wait_for(&at(l, "status/state"), Equals("failed".into()))?;
+    assert_eq!(
+        tab_at(&state, l)["status"]["reason"],
+        "The shell did not start: the pod it was opened for was replaced or is gone. Open it \
+         again from the new pod."
+    );
+    app.screenshot_themes("up41-shell-command-replaced")?;
+    assert_eq!(exec_commands(fake).len(), 3, "nothing was sent");
     Ok(())
 }
 
