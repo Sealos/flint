@@ -26,6 +26,9 @@ pub enum SideNeed {
 pub(crate) struct SideDemand {
     events_and_claims: u32,
     pod_usage: u32,
+    // A watch receiver can miss a zero followed at once by a new reader.
+    counts_pauses: u64,
+    usage_pauses: u64,
 }
 
 impl SideDemand {
@@ -34,6 +37,8 @@ impl SideDemand {
     pub(crate) const EVERYTHING: Self = Self {
         events_and_claims: 1,
         pod_usage: 1,
+        counts_pauses: 0,
+        usage_pauses: 0,
     };
 
     pub(crate) fn wants(self, need: SideNeed) -> bool {
@@ -54,8 +59,15 @@ impl SideDemand {
         }
     }
 
+    pub(crate) fn pauses(self, need: SideNeed) -> u64 {
+        match need {
+            SideNeed::EventsAndClaims => self.counts_pauses,
+            SideNeed::PodUsage => self.usage_pauses,
+        }
+    }
+
     fn is_idle(self) -> bool {
-        self == Self::default()
+        self.events_and_claims == 0 && self.pod_usage == 0
     }
 }
 
@@ -106,6 +118,12 @@ impl SideDemands {
         sender.send_modify(|demand| {
             let count = demand.count_mut(need);
             *count = count.saturating_sub(1);
+            if *count == 0 {
+                match need {
+                    SideNeed::EventsAndClaims => demand.counts_pauses += 1,
+                    SideNeed::PodUsage => demand.usage_pauses += 1,
+                }
+            }
         });
         if sender.borrow().is_idle() && sender.receiver_count() == 0 {
             clusters.remove(cluster);

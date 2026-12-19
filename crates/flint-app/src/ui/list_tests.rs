@@ -17,7 +17,7 @@ use gpui_kit::{
     WindowBounds, WindowOptions, px, size,
 };
 
-use super::{Remembered, ResourceList};
+use super::{Remembered, ResourceList, UsageSource};
 use crate::ui::support_tests::{open_workspace_with, replicasets};
 
 pub(super) const WAIT: Duration = Duration::from_secs(10);
@@ -1345,13 +1345,12 @@ async fn a_denial_over_filtered_out_rows_does_not_mention_them(cx: &mut TestAppC
     }
 }
 
-// covers UP-27
-#[gpui_kit::test]
-async fn a_real_403_goes_from_checking_to_no_access_without_reconnecting(cx: &mut TestAppContext) {
-    let server = FakeApiServer::start_blocking(Options::default()).unwrap();
-    server.inject(Fault::forbidden().on(&Gvr::new("", "v1", "pods")));
-    let dir = tempfile::tempdir().unwrap();
-    let t = open_workspace_with(cx, dir.path(), |dir, _| {
+async fn open_fake_pods(
+    cx: &mut TestAppContext,
+    server: &FakeApiServer,
+    dir: &std::path::Path,
+) -> crate::ui::support_tests::TestWorkspace {
+    let t = open_workspace_with(cx, dir, |dir, _| {
         let path = dir.join("kubeconfig");
         server.write_kubeconfig(&path, Some("demo")).unwrap();
         vec![path]
@@ -1371,9 +1370,59 @@ async fn a_real_403_goes_from_checking_to_no_access_without_reconnecting(cx: &mu
     t.dispatch(
         cx,
         "workspace::OpenView",
-        serde_json::json!({ "kind": "pods" }),
+        serde_json::json!({"kind": "pods"}),
     )
     .unwrap();
+    t
+}
+
+// #1183: Home keeps the active cluster and list, but stops reading pod metrics.
+#[gpui_kit::test]
+async fn pod_usage_stops_on_home_and_resumes_on_return_to_the_list(cx: &mut TestAppContext) {
+    let server = FakeApiServer::start_blocking(Options::default()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_fake_pods(cx, &server, dir.path()).await;
+    let list = t.list(cx).expect("a list is open");
+    let polls = || {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/apis/metrics.k8s.io/v1beta1/pods")
+            .count()
+    };
+    let shown = list.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        matches!(shown.read(cx).usage.source(), UsageSource::Pods(..))
+    })
+    .await;
+    let before = polls();
+    assert!(before > 0);
+    t.dispatch(cx, "workspace::OpenHome", serde_json::Value::Null)
+        .unwrap();
+    // Only after a full poll interval does the idle feed forget its last reading.
+    let covered = list.clone();
+    cx.wait_for(
+        t.window,
+        flint_core::metrics::POLL_INTERVAL + WAIT,
+        move |_, cx| matches!(covered.read(cx).usage.source(), UsageSource::Hidden),
+    )
+    .await;
+    assert_eq!(polls(), before);
+    t.activate(cx, CONTEXT).await;
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        matches!(list.read(cx).usage.source(), UsageSource::Pods(..))
+    })
+    .await;
+    assert!(polls() > before);
+}
+
+// covers UP-27
+#[gpui_kit::test]
+async fn a_real_403_goes_from_checking_to_no_access_without_reconnecting(cx: &mut TestAppContext) {
+    let server = FakeApiServer::start_blocking(Options::default()).unwrap();
+    server.inject(Fault::forbidden().on(&Gvr::new("", "v1", "pods")));
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_fake_pods(cx, &server, dir.path()).await;
     let list = t.list(cx).expect("a list is open");
 
     // Every state the list reports on its way, not only the ones a poll happens to see.
@@ -2709,6 +2758,38 @@ async fn narrow_numeric_columns_are_right_sized_and_freed_width_goes_to_metric_b
         (cpu_bar - mem_bar).abs() < 1.0,
         "CPU ({cpu_bar}) and Memory ({mem_bar}) bars should match"
     );
+}
+
+// #1183: shedding both columns releases demand even after the feed forgets its values.
+#[gpui_kit::test]
+async fn usage_demand_follows_the_columns_beside_detail(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open_sized(cx, core, "Pods", 280.);
+    let pod = pod_like("pods", "api", "Running");
+    list.update(cx, |list, cx| {
+        list.pin_usage_source(UsageSource::Unknown, cx)
+    });
+    show_narrow(cx, window, &list, pod, &[]).await;
+    let held = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            list.read(cx).usage_interest.held()
+        })
+        .unwrap()
+    };
+    assert!(held(cx), "scrollable columns");
+    cx.update_window(window, |_, window, cx| window.click("row-uid-api", cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!held(cx), "neither column fits");
+    list.update(cx, |list, cx| {
+        list.pin_usage_source(UsageSource::Hidden, cx)
+    });
+    cx.run_until_parked();
+    assert!(!held(cx), "waiting does not restart polling");
+    list.update(cx, |list, cx| list.clear_selection(cx));
+    cx.run_until_parked();
+    assert!(held(cx), "the columns can appear again");
 }
 
 // Part of #1232: columns stretch to the list width when the detail pane is open.
