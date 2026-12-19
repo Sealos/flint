@@ -315,8 +315,9 @@ pub struct FleetPreview {
 }
 
 impl FleetPreview {
-    /// Runs only while every cluster still to be written has its connection, as `hold` says: one
-    /// without it stops the run before the next write, the first included.
+    /// Runs only while every cluster still to be written has its connection, as `hold` says when
+    /// a cluster's turn comes: one without it stops the run there, the first turn included. It is
+    /// not asked again after that turn's live read ([`FleetHold`]).
     pub fn on(mut self, hold: FleetHold) -> Self {
         self.hold = Some(hold);
         self

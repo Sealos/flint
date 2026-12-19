@@ -465,7 +465,9 @@ impl ClusterManager {
     }
 
     /// Puts `held`'s slot back with no connection, if what it has was started here, and as
-    /// disconnected as it was before, whether anything was started or not.
+    /// disconnected as it was before, whether anything was started or not. While a port-forward
+    /// still needs the cluster, such as one a proxy change holds, that waits for it: marked now,
+    /// nothing could connect it again for the forward.
     fn drop_fleet_slot(&mut self, held: &mut Held) {
         let id = held.cluster.clone();
         let ours = held.made.take().is_some_and(|made| {
@@ -478,7 +480,11 @@ impl ClusterManager {
             self.drop_background_attempt(&id);
         }
         if std::mem::take(&mut held.was_disconnected) && !self.leads(&id) {
-            self.disconnects.mark(&id);
+            if self.forward_needs(&id) {
+                self.disconnects.mark_after_forwards(&id);
+            } else {
+                self.disconnects.mark(&id);
+            }
         }
     }
 
@@ -491,8 +497,9 @@ impl ClusterManager {
     }
 
     /// Ends `held`'s slot, if it was connected here. One with a static credential that a
-    /// port-forward was started on meanwhile goes when that forward does; none starts on one
-    /// signed in here ([`Self::signed_in_for_fleet`]).
+    /// port-forward was started on meanwhile goes when that forward does, and the cluster is as
+    /// disconnected as before only then; none starts on one signed in here
+    /// ([`Self::signed_in_for_fleet`]).
     fn let_go_of_fleet_slot(&mut self, held: &mut Held) {
         let id = held.cluster.as_str();
         if let Some(made) = held.made
@@ -504,7 +511,6 @@ impl ClusterManager {
         {
             self.hand_slot_to_forwards(id, made);
             held.made = None;
-            return;
         }
         self.drop_fleet_slot(held);
     }

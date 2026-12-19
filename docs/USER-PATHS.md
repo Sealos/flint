@@ -1617,6 +1617,8 @@ Deferred until cluster sets are scheduled (#199).
   click. Continue goes on to the review once the others are connected, also with only one left. Cancelling there or
   later, or the run ending, disconnects what was connected for it; the clusters stay watched. While another fleet
   action holds one of the clusters, also one whose window was closed as it wrote, the action is refused and says so.
+  A cluster I had disconnected is so again after the action, or once the last port-forward started on it meanwhile
+  ends, unless I selected it or opened it in a set by then.
   A port-forward can't start or restart on a cluster signed in with a click for the action alone: it says to select
   the cluster, as that connection ends with the action (UP-24). A cluster still connecting when the action is clicked
   is left out and says so, also if it is up by the time the plan is made. A sign-in whose turn passed without running
