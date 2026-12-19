@@ -1684,6 +1684,15 @@ mod tests {
         assert!(before.same_as(&pass(&snapshot)), "unchanged by any of it");
         assert_eq!(changed.problems.len(), 28 + 50);
         assert_eq!(changed.inventory.pods, Some(299));
+        // The stores build their own pod index anew while a snapshot still shares the old one.
+        let indexed = |snapshot: &TelemetrySnapshot| {
+            let pods = snapshot.pods.as_ref().unwrap();
+            (pods.get("uid-0").is_some(), pods.len())
+        };
+        assert_eq!(
+            [indexed(&before), indexed(&changed)],
+            [(true, 300), (false, 299)]
+        );
         let pods_on = |snapshot: &TelemetrySnapshot, node: &str| {
             snapshot.capacity.as_ref().unwrap().node(node).unwrap().pods
         };
