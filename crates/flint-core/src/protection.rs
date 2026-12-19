@@ -401,6 +401,13 @@ pub enum WriteRefusal {
          from the cluster as it is now"
     )]
     Stale { cluster: String },
+    /// The context is on another connection than a chosen command was confirmed on: re-pointed, or
+    /// given another user or credentials, even at the same server.
+    #[error(
+        "the connection of \"{cluster}\" changed since this command was chosen (its server, user \
+         or credentials); open the shell again from the pod"
+    )]
+    Reconnected { cluster: String },
     /// A kubeconfig file that could define the context can't be read, so what shows may be a
     /// later file's definition, with its credentials.
     #[error(

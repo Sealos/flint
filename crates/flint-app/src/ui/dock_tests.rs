@@ -78,6 +78,7 @@ fn shell_request_on(context: &str, pod: &str) -> ShellRequest {
         container: Some("app".into()),
         command: Default::default(),
         uid: None,
+        on: None,
     }
 }
 
@@ -550,8 +551,13 @@ async fn shells_running_other_commands_are_told_apart(cx: &mut TestAppContext) {
 
     let (window, dock) = open_dock(cx);
     let bound = |uid: &str| BoundPod::new(&shell_request().pod, Some(uid)).unwrap();
-    let running =
-        |text: &str| shell_request().running(ShellCommand::parse(text).unwrap(), &bound("uid-1"));
+    let on = flint_core::SlotBinding {
+        generation: 1,
+        definition: 1,
+    };
+    let running = |text: &str| {
+        shell_request().running(ShellCommand::parse(text).unwrap(), &bound("uid-1"), on)
+    };
     let (default, _f1) = open_shell(cx, window, &dock);
     let (sh, _f2) = open_shell_for(cx, window, &dock, running("sh"));
     let (again, _f) = open_shell_for(cx, window, &dock, running("sh"));
@@ -570,7 +576,7 @@ async fn shells_running_other_commands_are_told_apart(cx: &mut TestAppContext) {
 
     // The same command in a pod that took the name since is another tab, numbered apart, and the
     // first pod's live one stays as it is.
-    let replaced = shell_request().running(ShellCommand::parse("sh").unwrap(), &bound("uid-2"));
+    let replaced = shell_request().running(ShellCommand::parse("sh").unwrap(), &bound("uid-2"), on);
     let (new, _f5) = open_shell_for(cx, window, &dock, replaced);
     assert_ne!(new, sh);
     let label = tab_label(cx, window, new).unwrap();

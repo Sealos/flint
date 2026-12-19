@@ -5,7 +5,9 @@
 use std::sync::Arc;
 
 use flint_core::terminal::TerminalSize;
-use flint_core::{Freshness, KindId, KindSnapshot, NavEntry, ObjectDetail, WorkloadPod};
+use flint_core::{
+    ExecState, Freshness, KindId, KindSnapshot, NavEntry, ObjectDetail, SlotBinding, WorkloadPod,
+};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, TestAppContext};
@@ -27,11 +29,32 @@ use crate::ui::view_state::Focus;
 const DIALOG: &str = "workspace::OpenShellWithCommand";
 const RUN: &str = "detail::RunShellCommand";
 
-/// What the dialog's Open performs for `sh` in pod `web` with `uid`.
-fn run_in(uid: &str) -> registry::RunShellCommand {
+/// The connection `kind-alpha` is on now.
+fn slot(cx: &mut TestAppContext, t: &TestWorkspace) -> SlotBinding {
+    t.model.read_with(cx, |model, _| {
+        let mut clusters = model.clusters.iter();
+        let alpha = clusters.find(|c| c.info.name == "kind-alpha");
+        alpha.expect("kind-alpha").slot_binding()
+    })
+}
+
+/// `kind-alpha` is given another user at the same server: a new slot.
+fn change_user(cx: &mut TestAppContext, t: &TestWorkspace) {
+    t.model.update(cx, |model, cx| {
+        let mut clusters = model.clusters.iter_mut();
+        let alpha = clusters.find(|c| c.info.name == "kind-alpha");
+        alpha.expect("kind-alpha").generation += 1;
+        cx.notify();
+    });
+    draw(cx, t);
+}
+
+/// What the dialog's Open performs for `sh` in pod `web` with uid `uid-web`.
+fn run_in_web(cx: &mut TestAppContext, t: &TestWorkspace) -> registry::RunShellCommand {
     registry::RunShellCommand {
+        on: Some(slot(cx, t)),
         container: Some("app".into()),
-        pod: BoundPod::new("web", Some(uid)),
+        pod: BoundPod::new("web", Some("uid-web")),
         command: ShellCommand::program("sh"),
     }
 }
@@ -195,6 +218,19 @@ async fn a_typed_command_runs_as_separate_arguments(cx: &mut TestAppContext) {
     assert_eq!(focus, Focus::Shell);
 }
 
+/// The core has no connection to the test server, so it refuses its sessions, a moment later:
+/// waits until the tab shown says so.
+async fn wait_for_a_failed_tab(cx: &mut TestAppContext, t: &TestWorkspace) {
+    let dock = t.workspace.read_with(cx, |ws, _| ws.dock.clone());
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let dock = dock.read(cx);
+        let tab = dock.active_id().and_then(|id| dock.tab(id));
+        tab.is_some_and(|tab| tab.item(cx).tab_status() == TabStatus::Failed)
+    })
+    .await;
+    draw(cx, t);
+}
+
 /// Opens the dialog and runs `sh` from it.
 async fn run_sh(cx: &mut TestAppContext, t: &TestWorkspace) {
     open_dialog(cx, t).await;
@@ -217,6 +253,7 @@ async fn a_replacement_pod_gets_its_own_tab(cx: &mut TestAppContext) {
         namespace: "demo".into(),
         pod: "web".into(),
         uid: Some("uid-web".into()),
+        on: Some(slot(cx, &t)),
         container: Some("app".into()),
         command: ShellCommand::program("sh"),
     };
@@ -244,16 +281,50 @@ async fn a_failed_commands_tab_is_not_shown_again(cx: &mut TestAppContext) {
     let t = open_workspace(cx, dir.path()).await;
     show_web(cx, &t, &[("app", true)]).await;
     run_sh(cx, &t).await;
-    // The core has no connection to the test server, so it refuses the session.
-    let dock = t.workspace.read_with(cx, |ws, _| ws.dock.clone());
-    cx.wait_for(t.window, WAIT, move |_, cx| {
-        let dock = dock.read(cx);
-        let tab = dock.tab_ids().first().and_then(|id| dock.tab(*id));
-        tab.is_some_and(|tab| tab.item(cx).tab_status() == TabStatus::Failed)
-    })
-    .await;
+    wait_for_a_failed_tab(cx, &t).await;
     run_sh(cx, &t).await;
     assert_eq!(commands(cx, &t).len(), 2);
+}
+
+// covers UP-41, UP-06: a chosen command runs again only on the connection it was confirmed on.
+// Unchanged, Restart Shell opens it again; with another user at the same server it is refused,
+// saying so, and so is an Open that arrives after that change.
+#[gpui_kit::test]
+async fn a_chosen_command_never_runs_as_another_user(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t, &[("app", true)]).await;
+    let run = run_in_web(cx, &t);
+    let request = ShellRequest {
+        cluster: "kind-alpha".into(),
+        namespace: "demo".into(),
+        pod: "web".into(),
+        uid: Some("uid-web".into()),
+        on: run.on,
+        container: Some("app".into()),
+        command: ShellCommand::program("sh"),
+    };
+    let (_, mut fake) = open_fake_shell_for(cx, &t, request.clone());
+    fake.set_state(ExecState::Exited { code: Some(0) });
+    draw(cx, &t);
+    t.dispatch(cx, "dock::RestartShell", Value::Null).unwrap();
+    assert_eq!(shells(cx, &t), [request.clone(), request]);
+    wait_for_a_failed_tab(cx, &t).await;
+
+    change_user(cx, &t);
+    let changed = "the connection of the context kind-alpha changed since this command was chosen";
+    t.dispatch(cx, "dock::RestartShell", Value::Null).unwrap();
+    let why = notice(cx, &t).expect("it says why");
+    assert!(why.contains(changed), "{why}");
+    assert!(why.contains("Open the shell again from the pod"), "{why}");
+    assert_eq!(shells(cx, &t).len(), 2, "nothing opened");
+
+    // Confirmed before the change, performed after it.
+    t.workspace.update(cx, |ws, cx| ws.refuse("-".into(), cx));
+    perform(cx, &t, &run).unwrap();
+    let why = notice(cx, &t).expect("it says why");
+    assert!(why.contains(changed), "{why}");
+    assert_eq!(shells(cx, &t).len(), 2, "nothing opened");
 }
 
 // covers UP-41: bash and sh run alone, with no other shell behind them.
@@ -357,8 +428,9 @@ async fn a_protected_cluster_opens_no_chosen_command(cx: &mut TestAppContext) {
         Err(ActionError::NotAvailable(DIALOG.into()))
     );
     // With its pod, so that only the protection is left to refuse it.
+    let run = run_in_web(cx, &t);
     assert_eq!(
-        perform(cx, &t, &run_in("uid-web")),
+        perform(cx, &t, &run),
         Err(ActionError::NotAvailable(RUN.into()))
     );
     assert!(t.find(cx, "detail-shell-command").is_none());
@@ -458,7 +530,17 @@ async fn only_the_dialog_gives_a_command(cx: &mut TestAppContext) {
         Err(ActionError::NotAvailable(RUN.into()))
     );
     assert_eq!(commands(cx, &t), []);
-    assert_eq!(perform(cx, &t, &run_in("uid-web")), Ok(()));
+    let run = run_in_web(cx, &t);
+    let unconnected = registry::RunShellCommand {
+        on: None,
+        ..run.clone()
+    };
+    assert_eq!(
+        perform(cx, &t, &unconnected),
+        Err(ActionError::NotAvailable(RUN.into())),
+        "nor without the connection it was confirmed on"
+    );
+    assert_eq!(perform(cx, &t, &run), Ok(()));
     assert_eq!(commands(cx, &t), [("app".to_owned(), words(&["sh"]))]);
     assert!(registry::find(DIALOG).is_some());
 }

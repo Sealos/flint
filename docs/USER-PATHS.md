@@ -327,12 +327,14 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   like mean nothing. An empty command or an unclosed quote is refused in the dialog. The tab names the command, Restart
   shell runs it again, and one that is not in the container fails naming it, with nothing else tried. The dialog
   closes, opening nothing, if the pod it names is gone or replaced, even by one with the same name, or the connection
-  changes. Open lists a workload's pods again, and Flint reads the named pod once more right before it sends the
-  command: if that pod was replaced, is gone or can't be read (my access may not allow it), nothing is sent and the tab
-  says why. Restart shell makes the same check for the pod its tab was opened in, and says to open the shell again from
-  the new pod. A pod replaced in the moment between that check and the command is not caught: Kubernetes takes only the
-  pod's name. The same command in a replacement pod gets a tab of its own. Flint does not save the command; the
-  cluster's audit log may.
+  changes. Open lists a workload's pods again, and Flint reads the named pod once more before it sends the command: if
+  that pod was replaced, is gone or can't be read (my access may not allow it), nothing is sent and the tab says why.
+  Restart shell makes the same check for the pod its tab was opened in, and says to open the shell again from the new
+  pod. A pod replaced after that read is not caught, since Kubernetes takes only the pod's name; the read is at most 2
+  seconds old when Flint starts to send the command, and Flint gives up after three checks that take longer. The
+  command also runs only on the connection I confirmed it on: once the context has another server, user or
+  credentials, Open and Restart shell send nothing and say to open the shell again. The same command in a replacement
+  pod, or on another connection, gets a tab of its own. Flint does not save the command; the cluster's audit log may.
 - Tests: unit (terminal model, session logic, key encoding, colors, grid size), cluster, ui.
 
 ### UP-42 Sessions outlive navigation

@@ -1039,7 +1039,8 @@ impl Workspace {
 
     /// [`Self::restart_tab`] once checked: on `member`'s server if it has one, else on the server
     /// its context points at now. Refused, saying why, while the cluster is not connected, and
-    /// for a shell whose context points at another server than the tab was opened on.
+    /// for a shell whose context points at another server than the tab was opened on, or, with a
+    /// chosen command, is on another connection.
     fn restart_tab_on(
         &mut self,
         id: u64,
@@ -1077,6 +1078,12 @@ impl Workspace {
         // since would put the new shell, under the same tab and title, on another cluster.
         if matches!(key, TabKey::Shell(_))
             && let Some(why) = self.restart_server_changed(id, key.context(), cx)
+        {
+            self.refuse(refused(opening, &why), cx);
+            return;
+        }
+        if let TabKey::Shell(request) = &key
+            && let Some(why) = self.command_context_changed(request, cx)
         {
             self.refuse(refused(opening, &why), cx);
             return;
@@ -1191,6 +1198,10 @@ impl Workspace {
             self.refuse(refused(Opening::Shell, &why), cx);
             return;
         }
+        if let Some(why) = self.command_context_changed(&request, cx) {
+            self.refuse(refused(Opening::Shell, &why), cx);
+            return;
+        }
         let core = self.session_core(member.as_ref(), cx);
         let key = TabKey::Shell(request.clone());
         let cluster = self.tab_cluster(&key, cx);
@@ -1242,6 +1253,17 @@ impl Workspace {
             cluster.server.as_deref(),
             now.as_deref(),
         ))
+    }
+
+    /// Why `request`'s chosen command does not run now: its cluster is on another slot or
+    /// definition than the dialog was confirmed on, such as another user at the same server. A
+    /// plain Shell is bound to none. The core checks it again when it admits the exec.
+    fn command_context_changed(&self, request: &ShellRequest, cx: &App) -> Option<String> {
+        let on = request.on?;
+        (self.slot_on(&request.cluster, cx) != Some(on)).then(|| {
+            let now = self.shown_server(&request.cluster, cx);
+            dock_model::command_context_changed(&request.cluster, now.as_deref())
+        })
     }
 
     /// The server `context` shows now, as the cluster list has it: what a tab opened on it is

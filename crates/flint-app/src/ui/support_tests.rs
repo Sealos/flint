@@ -333,6 +333,7 @@ pub fn open_fake_shell_in(
         container: Some("app".into()),
         command: Default::default(),
         uid: None,
+        on: None,
     };
     open_fake_shell_for(cx, t, request)
 }

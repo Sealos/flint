@@ -13,7 +13,7 @@ use flint_core::autoscaler_hold::{self, HoldState};
 use flint_core::cronjob_suspend;
 use flint_core::karpenter_protect::{self, Protection};
 use flint_core::port_forward::{DeclaredPort, ForwardTarget, declared_ports};
-use flint_core::{KindId, LogSubject, LogTarget, PodSet, WorkloadPod, WorkloadTarget};
+use flint_core::{KindId, LogSubject, LogTarget, PodSet, SlotBinding, WorkloadPod, WorkloadTarget};
 use gpui_kit::*;
 use serde_json::Value;
 
@@ -84,15 +84,16 @@ pub(in crate::ui) struct ShellPod {
 pub(in crate::ui) enum PickedPod {
     /// The pod of that name when the shell opens.
     Named(String),
-    /// The pod a dialog named: refused once another has its name.
-    Bound(BoundPod),
+    /// The pod a dialog named, and the connection it was confirmed on: refused once another has
+    /// its name, or the cluster is on another connection.
+    Bound(BoundPod, SlotBinding),
 }
 
 impl PickedPod {
     fn name(&self) -> &str {
         match self {
             PickedPod::Named(name) => name,
-            PickedPod::Bound(pod) => pod.name(),
+            PickedPod::Bound(pod, _) => pod.name(),
         }
     }
 }
@@ -250,13 +251,15 @@ impl DetailView {
                 view.request(shell, window, cx)
             })
             .bind::<RunShellCommand>(|view, action, window, cx| {
+                let pod = action.pod.clone().zip(action.on);
+                let unbound = pod.is_none();
                 let shell = Pending::Shell {
                     container: action.container.clone(),
-                    pod: action.pod.clone().map(PickedPod::Bound),
+                    pod: pod.map(|(pod, on)| PickedPod::Bound(pod, on)),
                     command: action.command.clone(),
                 };
                 // Its guard refuses this too: without a pod it would open in whichever is first.
-                if action.pod.is_none() {
+                if unbound {
                     let e = ActionError::unavailable::<RunShellCommand>();
                     return view.refuse(&shell, &e, cx);
                 }
@@ -421,12 +424,12 @@ impl DetailView {
                 // Against what the plan was just made from: the pods listed for it, or the pod
                 // loaded.
                 match (plan, pod) {
-                    (Plan::Open(request), Some(PickedPod::Bound(bound))) => {
+                    (Plan::Open(request), Some(PickedPod::Bound(bound, on))) => {
                         self.bound_pod(bound)
                             .unwrap_or_else(|| Err(terminal_model::uid_unknown(bound.name())))
                             .map_err(ActionError::rejected::<RunShellCommand>)?;
-                        // The core checks the uid once more, right before the exec.
-                        Plan::Open(Opened::Shell(request.running(command.clone(), bound)))
+                        // The core checks both once more, right before the exec.
+                        Plan::Open(Opened::Shell(request.running(command.clone(), bound, *on)))
                     }
                     (plan, _) => plan.map(Opened::Shell),
                 }
@@ -609,7 +612,7 @@ impl DetailView {
         &self,
         action: &RunShellCommand,
     ) -> Result<(), ActionError> {
-        let Some(pod) = &action.pod else {
+        let (Some(pod), Some(_)) = (&action.pod, action.on) else {
             return Err(ActionError::unavailable::<RunShellCommand>());
         };
         self.shell_check::<RunShellCommand>(action.container.as_deref(), Some(pod.name()))?;
@@ -840,6 +843,7 @@ impl DetailView {
             container: Some(container),
             command: ShellCommand::default(),
             uid: None,
+            on: None,
         }))
     }
 

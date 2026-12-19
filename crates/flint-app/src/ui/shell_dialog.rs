@@ -4,9 +4,10 @@
 //!
 //! The dialog opens only once its pod is known, and names it. It is bound to the connection, the
 //! object it was opened on and that pod, by uid ([`BoundPod`]): when any of them changes it closes
-//! and opens nothing. What Open performs carries the pod, whose uid is checked again when the shell
-//! opens, for a workload against pods listed then, and by the core right before the exec. A choice
-//! is not kept after the dialog closes, except by its tab.
+//! and opens nothing. What Open performs carries the pod and the connection. The pod's uid is
+//! checked again when the shell opens, for a workload against pods listed then, and by the core
+//! before the exec. The connection is checked then too, so the command never runs as another user.
+//! A choice is not kept after the dialog closes, except by its tab.
 
 // module-tests: shell_dialog_tests.rs
 
@@ -262,6 +263,7 @@ impl Target {
             container: (containers.len() < 2).then(|| container.clone()),
             command: ShellCommand::default(),
             uid: None,
+            on: None,
         }
         .target();
         if let (Subject::Workload(kind), None) = (detail.subject(), &action.pod) {
@@ -284,9 +286,9 @@ fn dialog(target: &Target) -> DialogText {
     DialogText {
         title: "Open a shell with a command".into(),
         text: format!(
-            "Runs in a terminal in {}. Flint checks that it is still the same pod just before \
-             the shell opens, and opens nothing if it was replaced or is gone; a pod replaced in \
-             the moment after that check is not caught.\n\nThe command runs as typed, without a \
+            "Runs in a terminal in {}. Flint checks that it is still the same pod, no more than \
+             2 seconds before it asks for the shell, and opens nothing if it was replaced or is \
+             gone; a pod replaced after that check is not caught.\n\nThe command runs as typed, without a \
              shell around it: quotes keep words together, and pipes or variables need sh -c '…'. Flint does not \
              save it, but the cluster's audit log may, so leave secrets out.",
             target.says
@@ -339,8 +341,10 @@ pub(in crate::ui) fn open(
         Ok(target) => target,
         Err(why) => return ws.refuse(refused(Opening::Shell, &why), cx),
     };
-    let (Some(guard), Some(object)) = (
+    // `on` is read with the guard, so what is confirmed is what the command is bound to.
+    let (Some(guard), Some(on), Some(object)) = (
         ws.connection_guard(&cluster, cx),
+        ws.slot_on(&cluster, cx),
         object_guard(ws, target.pod.clone(), cx),
     ) else {
         ws.refuse(refused(Opening::Shell, &connection_changed_text()), cx);
@@ -373,6 +377,7 @@ pub(in crate::ui) fn open(
         let run = RunShellCommand {
             container: Some(form.read(cx).container.clone()),
             pod: Some(pod.clone()),
+            on: Some(on),
             command,
         };
         match registry::perform(&run, window, cx) {

@@ -199,6 +199,7 @@ mod tests {
                 container: None,
                 command: Default::default(),
                 uid: None,
+                on: None,
             })),
             "shell"
         );

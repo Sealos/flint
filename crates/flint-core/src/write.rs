@@ -883,7 +883,7 @@ async fn kind_of(core: &CoreHandle, target: &WriteTarget) -> Result<KindInfo, Wr
     // A set's row: the replacement server's kinds say nothing about the server it was shown on.
     if core.is_bound()
         && let Err(moved @ WriteRefusal::Moved { .. }) = core
-            .write_client(&target.cluster, Some(target.server.clone()))
+            .write_client(&target.cluster, Some(target.server.clone()), None)
             .await
     {
         return Err(moved.into());
@@ -907,7 +907,7 @@ async fn kind_of(core: &CoreHandle, target: &WriteTarget) -> Result<KindInfo, Wr
     };
     // A target on a server the context no longer shows has moved, whatever else holds.
     match core
-        .write_client(&target.cluster, Some(target.server.clone()))
+        .write_client(&target.cluster, Some(target.server.clone()), None)
         .await
     {
         Err(moved @ WriteRefusal::Moved { .. }) => Err(moved.into()),

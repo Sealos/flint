@@ -31,6 +31,7 @@ fn request() -> ShellRequest {
         container: Some("app".into()),
         command: Default::default(),
         uid: None,
+        on: None,
     }
 }
 

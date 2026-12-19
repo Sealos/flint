@@ -1374,7 +1374,8 @@ pub struct OpenShellWithCommand {
 
 /// Open a shell that runs what the dialog of [`OpenShellWithCommand`] picked, in the pod it named.
 /// Only that dialog gives it a command and a pod: neither is read from a key binding or a file, so
-/// no command (which may hold a secret) is ever kept there. Without a pod it is refused.
+/// no command (which may hold a secret) is ever kept there. Without a pod, or the connection the
+/// dialog was confirmed on, it is refused.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = detail, no_json)]
 #[serde(deny_unknown_fields)]
@@ -1384,6 +1385,8 @@ pub struct RunShellCommand {
     pub container: Option<String>,
     #[serde(skip)]
     pub pod: Option<super::terminal_model::BoundPod>,
+    #[serde(skip)]
+    pub on: Option<flint_core::SlotBinding>,
     #[serde(skip)]
     pub command: super::shell_command::ShellCommand,
 }

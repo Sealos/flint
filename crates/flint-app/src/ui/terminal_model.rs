@@ -5,7 +5,7 @@
 
 use flint_core::exec::InputRefused;
 use flint_core::terminal::{Cell, CellFlags, CursorShape, SelectionKind, Side, TerminalSize};
-use flint_core::{ClusterId, ExecFailure, ExecFailureKind, ExecRequest, ExecState};
+use flint_core::{ClusterId, ExecFailure, ExecFailureKind, ExecRequest, ExecState, SlotBinding};
 
 use super::log_model::Tone;
 use super::shell_command::{self, ShellCommand};
@@ -26,6 +26,9 @@ pub struct ShellRequest {
     /// The uid of the pod the command dialog named: the core sends the exec to no other, and a
     /// pod that takes the name later has tabs of its own. `None`: whichever pod has the name.
     pub uid: Option<String>,
+    /// The connection of the cluster the command dialog was confirmed on: the command runs on no
+    /// other, not as another user the context has since. `None`: whatever the context is.
+    pub on: Option<SlotBinding>,
     /// `None` lets the API server pick, which works when the pod has one container.
     pub container: Option<String>,
     pub command: ShellCommand,
@@ -72,12 +75,13 @@ pub fn uid_unknown(pod: &str) -> String {
 }
 
 impl ShellRequest {
-    /// This request, running `command` in `pod` only.
-    pub fn running(self, command: ShellCommand, pod: &BoundPod) -> Self {
+    /// This request, running `command` in `pod` only, on the connection `on` only.
+    pub fn running(self, command: ShellCommand, pod: &BoundPod, on: SlotBinding) -> Self {
         Self {
             command,
             pod: pod.name.clone(),
             uid: Some(pod.uid.clone()),
+            on: Some(on),
             ..self
         }
     }
@@ -89,6 +93,9 @@ impl ShellRequest {
             ExecRequest::shell(self.cluster.clone(), &self.namespace, &self.pod).size(size);
         if let Some(uid) = &self.uid {
             request = request.in_pod(uid.clone());
+        }
+        if let Some(on) = self.on {
+            request = request.on_connection(on);
         }
         if let Some(container) = &self.container {
             request = request.container(container.clone());
@@ -459,6 +466,7 @@ pub fn state_text(state: &ExecState) -> (Tone, String) {
                 ExecFailureKind::NotStartedMoved
                     | ExecFailureKind::NotStartedRemoved
                     | ExecFailureKind::NotStartedStale
+                    | ExecFailureKind::NotStartedReconnected
             ) =>
         {
             (
@@ -537,6 +545,10 @@ fn kind_words(kind: ExecFailureKind) -> &'static str {
         ExecFailureKind::NotStartedStale => {
             "The shell did not start: its context changed since this tab was opened."
         }
+        ExecFailureKind::NotStartedReconnected => {
+            "The shell did not start: the connection to its cluster changed since the command was \
+             chosen. Open it again from the pod."
+        }
         ExecFailureKind::NotStartedReplaced => {
             "The shell did not start: the pod it was opened for was replaced or is gone. Open it \
              again from the new pod."
@@ -552,11 +564,14 @@ fn kind_words(kind: ExecFailureKind) -> &'static str {
 }
 
 /// Whether starting the shell again would fail the same way: the server refused it for want of
-/// permission, which only a change on the cluster fixes, or its pod is no longer there.
+/// permission, which only a change on the cluster fixes, or the pod or the connection its command
+/// was chosen for is no longer there.
 pub fn restart_is_pointless(failure: &ExecFailure) -> bool {
-    failure.kind == ExecFailureKind::NotStartedReplaced
-        || (failure.kind == ExecFailureKind::Server
-            && server_words(&failure.message) == server_words("is forbidden"))
+    matches!(
+        failure.kind,
+        ExecFailureKind::NotStartedReplaced | ExecFailureKind::NotStartedReconnected
+    ) || (failure.kind == ExecFailureKind::Server
+        && server_words(&failure.message) == server_words("is forbidden"))
 }
 
 /// What a failure said, in full, with credentials hidden: exec errors carry the server's own
@@ -722,6 +737,7 @@ mod tests {
             container: Some("app".into()),
             command: ShellCommand::default(),
             uid: None,
+            on: None,
         };
         // The namespace is in the title: two `web-1` pods never read alike.
         assert_eq!(request.title(), "demo/web-1 · app");
@@ -823,6 +839,7 @@ mod tests {
             container: Some("app".into()),
             command: ShellCommand::default(),
             uid: None,
+            on: None,
         };
         let (title, text) = paste_question("rm -rf /data\n", 1, &request);
         assert_eq!(title, "Paste and run 1 line?");
@@ -935,6 +952,7 @@ mod tests {
             container: Some("app".into()),
             command: ShellCommand::parse(command).unwrap(),
             uid: None,
+            on: None,
         }
     }
 
@@ -955,9 +973,14 @@ mod tests {
         assert_ne!(request, shell("sh -c a b"));
 
         let pod = BoundPod::new("web-1", Some("uid-1")).unwrap();
-        let default = request.running(ShellCommand::default(), &pod);
+        let on = SlotBinding {
+            generation: 1,
+            definition: 2,
+        };
+        let default = request.running(ShellCommand::default(), &pod, on);
         let sent = default.exec_request(Default::default());
         assert_eq!(sent.uid.as_deref(), Some("uid-1"), "for that pod only");
+        assert_eq!(sent.on, Some(on), "on that connection only");
         assert_eq!(shell("sh").exec_request(Default::default()).uid, None);
         assert_eq!(default.exec_request(Default::default()).command, None);
         assert_eq!(default.title(), "demo/web-1 · app");
@@ -1065,6 +1088,13 @@ mod tests {
                 .ends_with("Open it again from the new pod.")
         );
         assert!(restart_is_pointless(&replaced));
+        let reconnected = ExecFailure::new(ExecFailureKind::NotStartedReconnected, "changed");
+        assert!(
+            failure_words(&reconnected, &ShellCommand::default())
+                .0
+                .ends_with("chosen. Open it again from the pod.")
+        );
+        assert!(restart_is_pointless(&reconnected));
         // covers UP-06: a shell refused before it started does not read as one that ran.
         assert_eq!(
             words(ExecFailureKind::NotStartedMoved, "moved"),

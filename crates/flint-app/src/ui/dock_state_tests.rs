@@ -50,6 +50,7 @@ fn open_shell(cx: &mut TestAppContext, t: &TestWorkspace) -> (u64, FakeExec) {
         container: Some("app".into()),
         command: Default::default(),
         uid: None,
+        on: None,
     };
     let (session, fake) = FakeExec::open(request.exec_request(TerminalSize::default()));
     let dock = t.workspace.read_with(cx, |ws, _| ws.dock.clone());

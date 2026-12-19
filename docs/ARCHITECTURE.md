@@ -718,13 +718,17 @@ opens in a tab in the bottom dock.
   that pod, and its uid is checked again against the pods listed for it (a pod's own shell: against the pod as
   loaded); one replaced, gone or without a uid is refused. The uid goes on in the tab's `ShellRequest` and in
   `ExecRequest::in_pod`: the session reads the pod after the write gate's first answer, asks the gate again, and sends
-  the exec only for the same uid, reading again if the gate took over 500 ms. A pod that is replaced, gone or
-  unreadable gets no exec, and the core refuses a command that comes without a uid. The exec API takes no uid, so a pod
-  replaced between that read and the exec is not caught. Plain Shell and the container picker go by name, with no such
-  read. A chosen command is the only one tried. Command and uid are part of the `ShellRequest`, so Restart Shell
-  repeats both, and another command or a replacement pod is another tab. It can hold a secret: the
-  action's JSON cannot carry it, its `Debug` gives the argument count, refusals never quote it and nothing writes it
-  to disk. The API server's audit log may record it.
+  the exec only for the same uid. Read and gate together may take 2 s, counted from before the read is sent; a check
+  that takes longer starts over, three times at most. A pod that is replaced, gone or unreadable gets no exec, and the
+  core refuses a command that comes without a uid. The exec API takes no uid, so a pod replaced after that read, at
+  most 2 s before the exec is started, is not caught. The command is also bound to the slot and definition
+  (`SlotBinding`, as a port-forward's restart) its dialog was confirmed on: the UI compares them on Open and Restart
+  Shell, and the core when it admits the exec and whenever the gate is asked, so it never runs as another user. Plain
+  Shell and the container picker go by name on the context as it is, with no such read. A chosen command is the only
+  one tried. Command, uid and binding are part of the `ShellRequest`, so Restart Shell repeats them, and another
+  command, a replacement pod or another connection is another tab. It can hold a secret: the action's JSON cannot
+  carry it, its `Debug` gives the argument count, refusals never quote it and nothing writes it to disk. The API
+  server's audit log may record it.
 - **Shell choice.** Without an explicit command, `bash` is tried, then `/bin/sh`. A missing executable is reported on
   the exec status channel before the command prints anything (Docker prints it on the TTY and exits with 126 or
   127 instead), which tells it apart from a shell that ran and failed. Keystrokes typed meanwhile go to the shell that starts.

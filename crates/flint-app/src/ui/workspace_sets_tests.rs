@@ -1032,6 +1032,7 @@ async fn a_member_with_paused_writes_keeps_its_row_and_offers_no_write(cx: &mut 
         container: None,
         command: Default::default(),
         uid: None,
+        on: None,
     };
     let (workspace, window) = (t.workspace.clone(), t.window);
     cx.update_window(window, |_, window, cx| {

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use flint_core::handle::{Command, ConnectionState, CoreConfig, CoreHandle, Event};
 use flint_core::write::{WriteProposal, WriteTarget};
-use flint_core::{KindId, Settings, WatchMode, WatchTiming};
+use flint_core::{KindId, Settings, SlotBinding, WatchMode, WatchTiming};
 use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Gvr};
 
 pub const WAIT: Duration = Duration::from_secs(30);
@@ -162,4 +162,39 @@ pub fn three_replicas() -> WriteProposal {
             "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {EDITED}\nspec:\n  replicas: 3\n"
         ),
     }
+}
+
+/// Reloads kubeconfig and waits until [`CONTEXT`] is connected; the slot and definition the
+/// cluster list then shows for it, as the app pins a forward to.
+#[allow(dead_code, reason = "not every test binary uses it")]
+pub async fn reload_connected(core: &Core) -> SlotBinding {
+    let events = core.handle.events();
+    core.handle.send(Command::ReloadKubeconfig);
+    tokio::time::timeout(WAIT, async {
+        let mut on = None;
+        let mut connected = false;
+        loop {
+            match events.recv().await.expect("core running") {
+                Event::ClustersChanged(snapshot) => {
+                    if let Some(cluster) = snapshot.clusters.iter().find(|c| c.info.name == CONTEXT)
+                    {
+                        on = Some(SlotBinding {
+                            generation: cluster.generation,
+                            definition: cluster.definition,
+                        });
+                        connected = matches!(cluster.state, ConnectionState::Connected(_));
+                    }
+                }
+                Event::ConnectionChanged { cluster, state } if cluster.as_str() == CONTEXT => {
+                    connected = matches!(state, ConnectionState::Connected(_));
+                }
+                _ => {}
+            }
+            if connected && let Some(on) = on {
+                break on;
+            }
+        }
+    })
+    .await
+    .expect("connected in time")
 }

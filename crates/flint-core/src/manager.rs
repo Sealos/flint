@@ -1170,9 +1170,11 @@ impl ClusterManager {
             Request::WriteClient {
                 cluster,
                 server,
+                on,
                 reply,
             } => {
-                let _ = reply.send(self.shell_client(&cluster, server));
+                let client = self.shell_client(&cluster, server);
+                let _ = reply.send(self.on_connection(&cluster, on, client));
             }
             Request::BoundWriteClient {
                 cluster,
@@ -1185,9 +1187,11 @@ impl ClusterManager {
             Request::CheckWriteGate {
                 cluster,
                 pin,
+                on,
                 reply,
             } => {
-                let _ = reply.send(self.launch_gate(&cluster, &pin));
+                let gate = self.launch_gate(&cluster, &pin);
+                let _ = reply.send(self.on_connection(&cluster, on, gate));
             }
             Request::CheckWritePin {
                 cluster,
@@ -2584,6 +2588,27 @@ impl ClusterManager {
             })?;
         let user = slot.and_then(|slot| slot.info.user.clone());
         Ok((client, pin, credential, user))
+    }
+
+    /// `answer`, what a session bound to `on` would get, unless `cluster` is on another slot or
+    /// definition now. Then it is refused, as it is when not connected yet on the new one; every
+    /// other refusal keeps its own reason.
+    fn on_connection<T>(
+        &self,
+        cluster: &str,
+        on: Option<SlotBinding>,
+        answer: Result<T, WriteRefusal>,
+    ) -> Result<T, WriteRefusal> {
+        match answer {
+            Ok(_) | Err(WriteRefusal::NotConnected { .. })
+                if on.is_some() && self.slot_binding(cluster) != on =>
+            {
+                Err(WriteRefusal::Reconnected {
+                    cluster: cluster.to_owned(),
+                })
+            }
+            answer => answer,
+        }
     }
 
     /// The slot and definition of `cluster` as a view shows them now
@@ -6001,7 +6026,7 @@ mod tests {
         unlocks.unlock("dev", "https://remote-a");
         let pin = manager.contexts.pin_confirmed("dev");
         let (requests, inbox) = crate::core_queue::CoreQueue::new();
-        let check = crate::handle::launch_check(requests, "dev".into(), pin);
+        let check = crate::handle::launch_check(requests, "dev".into(), pin, None);
         let protected = Err(WriteRefusal::Protected {
             cluster: "dev".into(),
         });
