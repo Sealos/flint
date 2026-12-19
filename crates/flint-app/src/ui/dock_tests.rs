@@ -540,6 +540,29 @@ async fn session_titles_use_the_same_pattern(cx: &mut TestAppContext) {
     }
 }
 
+// covers UP-41: another command for the same container is another tab, named apart; two long ones
+// that read the same once cut are numbered.
+#[gpui_kit::test]
+async fn shells_running_other_commands_are_told_apart(cx: &mut TestAppContext) {
+    use crate::ui::shell_command::ShellCommand;
+
+    let (window, dock) = open_dock(cx);
+    let running = |text: &str| shell_request().running(ShellCommand::parse(text).unwrap());
+    let (default, _f1) = open_shell(cx, window, &dock);
+    let (sh, _f2) = open_shell_for(cx, window, &dock, running("sh"));
+    let long = |middle: &str| format!("python3 /opt/{middle}/run-the-tool.py");
+    let (a, _f3) = open_shell_for(cx, window, &dock, running(&long("aaaaaaaaaaaaaaaaaaaa")));
+    let (b, _f4) = open_shell_for(cx, window, &dock, running(&long("bbbbbbbbbbbbbbbbbbbb")));
+    let labels: Vec<_> = [default, sh, a, b]
+        .into_iter()
+        .map(|id| tab_label(cx, window, id).unwrap())
+        .collect();
+    assert!(labels[1].contains("· app · sh"), "{labels:?}");
+    let apart: std::collections::HashSet<_> = labels.iter().collect();
+    assert_eq!(apart.len(), 4, "{labels:?}");
+    assert!(labels[3].contains("#2"), "{labels:?}");
+}
+
 // covers UP-41, UP-42: a tab names the cluster its session runs on, and so does a shell's
 // toolbar, so a shell on one cluster never passes for one on another.
 #[gpui_kit::test]
