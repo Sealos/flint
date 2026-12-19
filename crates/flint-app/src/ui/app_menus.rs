@@ -165,11 +165,11 @@ actions!(
 
 thread_local! {
     /// Set while only the items' enabled states are read: [`named`] then asks the question and
-    /// builds nothing.
+    /// makes no item (the menu functions around it still run).
     static PROBING: Cell<bool> = const { Cell::new(false) };
-    /// How many times the whole bar was built, for tests of what a redraw costs.
+    /// How many times the menu bar was handed to the app, for tests of what a redraw costs.
     #[cfg(test)]
-    static BUILDS: Cell<usize> = const { Cell::new(0) };
+    static SETS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Sets whether a probe is running on this thread, and returns whether one was.
@@ -178,10 +178,11 @@ pub(super) fn set_probing(on: bool) -> bool {
     PROBING.replace(on)
 }
 
-/// How many times the whole menu bar was built on this thread.
+/// How many times the menu bar was set (built, kept and given to the platform) on this thread.
+/// Asking the items' enabled states is not counted: it still runs the menu functions.
 #[cfg(test)]
-pub(super) fn builds() -> usize {
-    BUILDS.get()
+pub(super) fn sets() -> usize {
+    SETS.get()
 }
 
 /// Whether an action would do something now.
@@ -401,13 +402,6 @@ fn update_given(cx: &mut App, given: Option<Given>, change: impl FnOnce(&mut Men
 
 /// The enabled state of every item built by `build`, in menu order, with the menus.
 pub(super) fn build_with(inputs: &MenuInputs, cx: &mut App) -> (Vec<Menu>, Vec<bool>) {
-    #[cfg(test)]
-    BUILDS.set(BUILDS.get() + 1);
-    build_with_unchecked(inputs, cx)
-}
-
-/// [`build_with`] without counting it as a build.
-fn build_with_unchecked(inputs: &MenuInputs, cx: &mut App) -> (Vec<Menu>, Vec<bool>) {
     // Asked of the window, which the registry's guards cannot see.
     let alerts = alert_center::can_show(cx);
     let mut states = Vec::new();
@@ -423,8 +417,11 @@ fn build_with_unchecked(inputs: &MenuInputs, cx: &mut App) -> (Vec<Menu>, Vec<bo
     (menus, states)
 }
 
-/// The enabled state of every item, in menu order, without building the menus: what
-/// [`build_with`] would report, for the cost of the questions alone.
+/// The enabled state of every item, in menu order: what [`build_with`] reports. It walks the
+/// same menu functions, so the menu order cannot drift, and builds and drops their vectors,
+/// submenus and strings; while it runs, [`named`] makes no item. What an unchanged redraw
+/// saves is the native menu being set and its copy of every action being kept (#831), and the
+/// retained model being replaced.
 pub(super) fn probe_states(inputs: &MenuInputs, cx: &mut App) -> Vec<bool> {
     /// Puts the flag back as it was, even if a guard panics: a probe inside a probe leaves the
     /// outer one running.
@@ -435,7 +432,7 @@ pub(super) fn probe_states(inputs: &MenuInputs, cx: &mut App) -> Vec<bool> {
         }
     }
     let _probing = Probing(PROBING.replace(true));
-    build_with_unchecked(inputs, cx).1
+    build_with(inputs, cx).1
 }
 
 /// Whether the menu bar must be built again: nothing was shown yet, or its inputs or an item's
@@ -449,9 +446,9 @@ pub(super) fn needs_rebuild(
     shown.is_none_or(|(old_inputs, old_enabled)| old_inputs != inputs || old_enabled != enabled)
 }
 
-/// Sets the menu bar when it differs from the last one set. The enabled states are read first,
-/// without building the menus: an unchanged bar is neither built nor set again, as the macOS
-/// backend keeps a copy of every action it is given (#831).
+/// Sets the menu bar when it differs from the last one set. The enabled states are read first
+/// (the menu functions run, but no item is made): an unchanged bar is not set again, as the
+/// macOS backend keeps a copy of every action it is given (#831).
 fn install(inputs: MenuInputs, given: Option<Given>, cx: &mut App) {
     let states = probe_states(&inputs, cx);
     let shown = cx
@@ -464,6 +461,8 @@ fn install(inputs: MenuInputs, given: Option<Given>, cx: &mut App) {
         return;
     }
     let (menus, enabled) = build_with(&inputs, cx);
+    #[cfg(test)]
+    SETS.set(SETS.get() + 1);
     cx.set_menus(menus);
     cx.set_global(Shown {
         inputs,

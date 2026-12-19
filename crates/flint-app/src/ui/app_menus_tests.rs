@@ -12,8 +12,8 @@ use serde_json::Value;
 use super::alert_center::{self, ShowAlerts};
 use super::all_menus;
 use super::app_menus::{
-    Given, MenuInputs, PaneMenu, Unavailable, build_with, builds, cluster_menu, file_menu,
-    installed, probe_states, resource_menu, set_probing, update_for,
+    Given, MenuInputs, PaneMenu, Unavailable, build_with, cluster_menu, file_menu, installed,
+    probe_states, resource_menu, set_probing, sets, update_for,
 };
 use super::registry::{
     self, CloseActiveTab, CloseWindow, DeleteAcrossSet, DeleteObject, DrainNode,
@@ -383,12 +383,12 @@ async fn an_unchanged_redraw_builds_no_names_and_no_menus(cx: &mut TestAppContex
     let t = open_workspace(cx, dir.path()).await;
     redraw(cx, &t);
     let names = t.model.read_with(cx, |m, _| m.names_built());
-    let menus = builds();
+    let menus = sets();
     assert!(names > 0 && menus > 0, "the first draw builds both");
 
     redraw(cx, &t);
     assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names);
-    assert_eq!(builds(), menus, "the menu bar was built for nothing");
+    assert_eq!(sets(), menus, "the menu bar was set for nothing");
 }
 
 #[gpui_kit::test]
@@ -403,7 +403,7 @@ async fn a_renamed_added_or_removed_cluster_shows_at_once(cx: &mut TestAppContex
             .map(|(_, name)| name)
     };
     assert_eq!(shown(cx, "kind-alpha").as_deref(), Some("kind-alpha"));
-    let (names, menus) = (t.model.read_with(cx, |m, _| m.names_built()), builds());
+    let (names, menus) = (t.model.read_with(cx, |m, _| m.names_built()), sets());
 
     // Renamed: the saved names changed, the clusters did not.
     let mut settings = t.model.read_with(cx, |m, _| (*m.settings).clone());
@@ -425,7 +425,7 @@ async fn a_renamed_added_or_removed_cluster_shows_at_once(cx: &mut TestAppContex
         switch_to(cx)
     );
     assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names + 1);
-    assert!(builds() > menus);
+    assert!(sets() > menus);
 
     // Added.
     let snapshot = t.model.read_with(cx, |m, _| {
@@ -465,11 +465,11 @@ async fn an_items_enabled_state_still_rebuilds_the_bar_alone(cx: &mut TestAppCon
     let t = alerts_workspace(cx, dir.path()).await;
     redraw(cx, &t);
     let before = installed_states(cx);
-    let (names, menus) = (t.model.read_with(cx, |m, _| m.names_built()), builds());
+    let (names, menus) = (t.model.read_with(cx, |m, _| m.names_built()), sets());
     t.dispatch(cx, "flint::About", Value::Null).unwrap();
     redraw(cx, &t);
     assert_ne!(installed_states(cx), before, "Show Alerts stayed enabled");
-    assert!(builds() > menus);
+    assert!(sets() > menus);
     assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names);
 }
 
@@ -511,9 +511,9 @@ async fn a_draw_writes_the_inputs_again_after_another_writer_changed_them(cx: &m
     redraw(cx, &t);
     assert_eq!(installed_inputs(cx), mine);
     // And a draw that changed nothing, with nobody else writing, builds nothing.
-    let menus = builds();
+    let menus = sets();
     redraw(cx, &t);
-    assert_eq!(builds(), menus);
+    assert_eq!(sets(), menus);
 
     // Back and forth between two windows: each draw puts its own back.
     for _ in 0..2 {

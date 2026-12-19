@@ -1668,10 +1668,11 @@ impl Workspace {
     }
 
     /// Whether another view covers the running set's combined list: its dashboard, External
-    /// Secrets, Home, the Alerts inbox, a local screen, a maximized dock, Settings, or the
-    /// selected row's detail alone in a narrow window.
+    /// Secrets, Home, the Alerts inbox, a local screen, a maximized dock, or Settings. A detail
+    /// alone in a narrow window does not count: it depends on the list for whether its object
+    /// is gone, for stepping and for reopening a row, so the list keeps working behind it.
     fn set_list_covered(&self, cx: &App) -> bool {
-        self.usage_panes_covered(cx) || self.set_detail_alone() || self.settings_page.open
+        self.usage_panes_covered(cx) || self.settings_page.open
     }
 
     /// Tells the running set's list whether it is covered, as the workspace draws. A list shown

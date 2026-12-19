@@ -680,6 +680,16 @@ impl CombinedResourceList {
         cx: &mut Context<Self>,
     ) {
         if self.out_of_date() {
+            // A chosen row is not dropped: it is selected once the rows have landed.
+            self.pending_object = Some((
+                ObjectIdentity {
+                    cluster: wanted.cluster.to_string(),
+                    namespace: None,
+                    name: String::new(),
+                    uid: Some(wanted.uid.to_string()),
+                },
+                window.window_handle(),
+            ));
             return;
         }
         if let Some(line) = model::line_of(&self.shown.list, &self.view, wanted) {

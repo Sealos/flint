@@ -644,4 +644,134 @@ mod tests {
             .read_with(cx, |ws, _| ws.sets.running.as_ref().unwrap().combined_dirty);
         assert!(!owed, "a merge that succeeded still owed one");
     }
+
+    /// A set with `kind-beta`'s row selected and its detail alone in a narrow window.
+    async fn narrow_with_a_detail_open(
+        cx: &mut TestAppContext,
+        dir: &std::path::Path,
+    ) -> TestWorkspace {
+        use gpui_kit::{px, size};
+        let t = open_quiet_workspace(cx, dir).await;
+        for cluster in ["kind-alpha", "kind-beta"] {
+            connect(cx, &t, cluster);
+        }
+        open_both(cx, &t).await;
+        select_row(cx, &t, "kind-beta");
+        cx.run_until_parked();
+        gpui_kit::VisualTestContext::from_window(t.window, cx)
+            .simulate_resize(size(px(500.), px(700.)));
+        redraw(cx, &t);
+        redraw(cx, &t);
+        let alone = t.workspace.read_with(cx, |ws, _| ws.set_detail_alone());
+        assert!(alone, "a narrow window shows the detail alone");
+        t
+    }
+
+    fn feed(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str, rows: &[(&str, &str, i64)]) {
+        let workspace = t.workspace.clone();
+        let snapshot = pods_of(cluster, rows);
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| ws.feed_member(snapshot, window, cx))
+        })
+        .unwrap();
+        redraw(cx, t);
+    }
+
+    // The detail on screen keeps its list working: a deleted object is marked gone.
+    #[gpui_kit::test]
+    async fn a_detail_alone_in_a_narrow_window_learns_its_object_is_gone(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = narrow_with_a_detail_open(cx, dir.path()).await;
+        feed(cx, &t, "kind-beta", &[("default", "api", 2)]);
+        let gone = t.workspace.read_with(cx, |ws, cx| {
+            ws.detail_view().is_some_and(|d| d.read(cx).is_gone())
+        });
+        assert!(gone, "the deleted object was still shown as live");
+    }
+
+    // Stepping through the rows still works after an update behind a narrow window's detail.
+    #[gpui_kit::test]
+    async fn stepping_works_after_an_update_behind_a_narrow_detail(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = narrow_with_a_detail_open(cx, dir.path()).await;
+        feed(
+            cx,
+            &t,
+            "kind-alpha",
+            &[("default", "web", 1), ("default", "zed", 1)],
+        );
+        let list = t.list(cx);
+        let before = t.workspace.read_with(cx, |ws, cx| {
+            ws.sets
+                .running
+                .as_ref()
+                .unwrap()
+                .list
+                .read(cx)
+                .selected()
+                .cloned()
+        });
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            let handle = workspace
+                .read(cx)
+                .sets
+                .running
+                .as_ref()
+                .unwrap()
+                .list
+                .read(cx)
+                .focus_handle()
+                .clone();
+            window.focus(&handle, cx);
+        })
+        .unwrap();
+        drop(list);
+        t.dispatch(cx, "resource_list::SelectFirst", Value::Null)
+            .unwrap();
+        t.dispatch(cx, "resource_list::SelectLast", Value::Null)
+            .unwrap();
+        let after = t.workspace.read_with(cx, |ws, cx| {
+            ws.sets
+                .running
+                .as_ref()
+                .unwrap()
+                .list
+                .read(cx)
+                .selected()
+                .cloned()
+        });
+        assert!(after.is_some() && after != before, "{before:?} {after:?}");
+    }
+
+    // Discard on an unapplied edit opens the row asked for, though the list updated meanwhile.
+    #[gpui_kit::test]
+    async fn discard_opens_the_chosen_row_after_an_update(cx: &mut TestAppContext) {
+        use super::super::super::unapplied_tests::{answered, asked, type_edit};
+        let dir = tempfile::tempdir().unwrap();
+        let t = narrow_with_a_detail_open(cx, dir.path()).await;
+        cx.update_window(t.window, |_, window, _| window.activate_window())
+            .unwrap();
+        let detail = t.detail(cx).expect("the row's detail");
+        type_edit(cx, &t, &detail, "default", "web");
+        feed(
+            cx,
+            &t,
+            "kind-alpha",
+            &[("default", "web", 1), ("default", "zed", 1)],
+        );
+        t.dispatch(
+            cx,
+            "combined_list::SelectCombinedRow",
+            serde_json::json!({ "cluster": "kind-alpha", "uid": "uid-zed" }),
+        )
+        .unwrap();
+        asked(cx, &t).await;
+        t.click(cx, "ok");
+        answered(cx, &t).await;
+        let shown = t.workspace.read_with(cx, |ws, cx| {
+            ws.detail_view().map(|d| d.read(cx).object().name.clone())
+        });
+        assert_eq!(shown.as_deref(), Some("zed"));
+    }
 }

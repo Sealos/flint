@@ -1876,6 +1876,28 @@ async fn a_covered_list_that_changed_reads_and_acts_on_no_rows(cx: &mut TestAppC
     .unwrap();
 }
 
+#[gpui_kit::test]
+async fn a_row_chosen_while_covered_is_selected_when_the_rows_land(cx: &mut TestAppContext) {
+    let (window, list) = open(cx, fixture());
+    cover(cx, &list);
+    list.update(cx, |list, cx| {
+        list.set_source(one(prod(&[("web", "Pending"), ("api", "Running")])), cx)
+    });
+    let row = CombinedRowId {
+        cluster: "ctx-prod".into(),
+        uid: "uid-api".into(),
+    };
+    cx.update_window(window, |_, window, cx| {
+        list.update(cx, |list, cx| {
+            list.reselect(&row, window, cx);
+            assert!(list.selected().is_none(), "nothing yet");
+        });
+    })
+    .unwrap();
+    show(cx, &list);
+    list.read_with(cx, |list, _| assert_eq!(list.selected(), Some(&row)));
+}
+
 fn state_rows(list: &CombinedResourceList) -> Vec<String> {
     list.view_state().rows.into_iter().map(|r| r.name).collect()
 }
