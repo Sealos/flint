@@ -13,9 +13,11 @@ use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::kubeconfig::ContextInfo;
 use flint_core::problems::{Classifier, Problem, ProblemKind, ProblemSeverity};
 use flint_core::settings::SETTINGS_FILE;
+use flint_core::suppressions::Suppression;
 use flint_core::telemetry::{
     Availability, KindCheck, MetricsCheck, TelemetrySnapshot, WatchedKind,
 };
+use flint_core::thresholds::Thresholds;
 use flint_e2e::fake_api::{FakeApiServer, Fault, Gvr, Options, WatchStep, write_kubeconfigs};
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, ClipboardItem, TestAppContext};
@@ -27,17 +29,18 @@ use super::super::support_tests::{WAIT, open_workspace, open_workspace_with, sta
 use flint_core::incident_history::IncidentStore;
 
 use super::inbox::Source;
+use super::pass::{Held, Judged, PassInput, Seen};
 use super::{
-    ALL_KINDS, AlertCenter, AlertOrigin, AlertTracker, Delivery, Discovered, MAX_INCIDENTS,
-    MutedClusters, Reading, TrackerInput, check_origin, kept_reading, kept_watching, menu_row,
+    ALL_KINDS, AlertCenter, AlertJudge, AlertOrigin, Delivery, Discovered, MAX_INCIDENTS,
+    MutedClusters, Reading, Standing, View, check_origin, kept_reading, kept_watching, menu_row,
     out_of_scope_kinds, reading, send_batch, source_of, verified_discovery,
 };
 use crate::notifications::{DeliveryError, FreedesktopSender, Notification, NotificationSender};
 
-const PROD: &str = "prod";
+pub(super) const PROD: &str = "prod";
 const SERVER: &str = "https://prod.example:6443";
 
-fn at(seconds: i64) -> Timestamp {
+pub(super) fn at(seconds: i64) -> Timestamp {
     static START: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     Timestamp::from_second(*START.get_or_init(|| Timestamp::now().as_second()) + seconds).unwrap()
 }
@@ -65,7 +68,7 @@ fn summary(name: &str, state: ConnectionState) -> ClusterSummary {
     }
 }
 
-fn connected(name: &str) -> ClusterSummary {
+pub(super) fn connected(name: &str) -> ClusterSummary {
     let version = flint_core::ServerVersion {
         git_version: "v1".into(),
         platform: "linux/arm64".into(),
@@ -73,7 +76,7 @@ fn connected(name: &str) -> ClusterSummary {
     summary(name, ConnectionState::Connected(version))
 }
 
-fn bad_node(cluster: &str, name: &str) -> Problem {
+pub(super) fn bad_node(cluster: &str, name: &str) -> Problem {
     let node = Node {
         metadata: ObjectMeta {
             name: Some(name.into()),
@@ -93,7 +96,7 @@ fn bad_node(cluster: &str, name: &str) -> Problem {
     Classifier::new(cluster, at(0)).node(&node).unwrap()
 }
 
-fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) -> TelemetrySnapshot {
+pub(super) fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) -> TelemetrySnapshot {
     let counts = ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), now);
     let mut snapshot = TelemetrySnapshot {
         suppressed: Vec::new(),
@@ -121,27 +124,169 @@ fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) -> TelemetryS
     snapshot
 }
 
-fn complete() -> ClusterDiscovery {
+pub(super) fn complete() -> ClusterDiscovery {
     ClusterDiscovery::new(Vec::new())
 }
 
-fn tracker() -> AlertTracker {
+/// One cluster's input to a pass.
+#[derive(Clone, Debug)]
+pub(super) struct TrackerInput<'a> {
+    pub(super) cluster: Arc<str>,
+    pub(super) origin: AlertOrigin,
+    pub(super) label: String,
+    pub(super) reading: Reading<'a>,
+    pub(super) left: bool,
+    pub(super) watching: bool,
+    pub(super) deliver: bool,
+    pub(super) turned_off: u64,
+    pub(super) rules: Vec<Suppression>,
+    pub(super) thresholds: Thresholds,
+}
+
+impl TrackerInput<'_> {
+    pub(super) fn standing(&self) -> Standing {
+        Standing {
+            cluster: Arc::clone(&self.cluster),
+            origin: self.origin.clone(),
+            label: self.label.clone(),
+            left: self.left,
+            watching: self.watching,
+            deliver: self.deliver,
+            turned_off: self.turned_off,
+            rules: self.rules.clone(),
+            thresholds: self.thresholds,
+        }
+    }
+}
+
+impl super::AlertTracker {
+    pub(super) fn record(
+        &mut self,
+        event: AlertEvent,
+        input: &TrackerInput<'_>,
+        now: Timestamp,
+    ) -> Notification {
+        self.enter(event, &input.origin, &input.label, input.deliver, now)
+    }
+}
+
+/// `reading`, holding a copy of what it reads.
+fn hold(reading: Reading<'_>) -> Held {
+    let (snapshot, discovery) = match reading {
+        Reading::Feed {
+            snapshot,
+            discovery,
+        } => (Some(snapshot), discovery),
+        Reading::Kept { snapshot, .. } => (Some(snapshot), None),
+        _ => (None, None),
+    };
+    let snapshot = snapshot.cloned().map(Arc::new);
+    let discovery = discovery.cloned().map(Arc::new);
+    Held::of(reading, snapshot.as_ref(), discovery.as_ref())
+}
+
+/// The inbox and the judge, run one after the other with nothing happening in between.
+pub(super) struct AlertTracker {
+    pub(super) inbox: super::AlertTracker,
+    pub(super) judge: Arc<AlertJudge>,
+    pub(super) grace: SignedDuration,
+    /// What the passes dropped in a row read.
+    pub(super) earlier: Vec<Seen>,
+}
+
+impl AlertTracker {
+    fn new(run: String) -> Self {
+        Self::with_config(run, AlertConfig::default())
+    }
+
+    pub(super) fn with_config(run: String, config: AlertConfig) -> Self {
+        Self {
+            inbox: super::AlertTracker::new(run),
+            judge: Arc::new(AlertJudge::new(config)),
+            grace: config.coverage_loss_after,
+            earlier: Vec::new(),
+        }
+    }
+
+    /// Applies one pass and returns what to send.
+    pub(super) fn observe(
+        &mut self,
+        inputs: &[TrackerInput<'_>],
+        now: Timestamp,
+    ) -> Vec<Notification> {
+        let judged = self.start(inputs, now);
+        self.finish(judged, inputs).expect("nothing changed")
+    }
+
+    /// Starts a pass, with its answer still on its way to the inbox.
+    pub(super) fn start(&mut self, inputs: &[TrackerInput<'_>], now: Timestamp) -> Judged {
+        let view = self.view(inputs);
+        let held = inputs.iter().map(|input| hold(input.reading)).collect();
+        let earlier = std::mem::take(&mut self.earlier);
+        PassInput::new(&mut self.inbox, earlier, view, held, now)
+            .judge(&self.judge)
+            .expect("no panic")
+    }
+
+    /// Takes the answer of a pass, with the clusters as `inputs` says by then. `None` if it is
+    /// dropped: the next pass judges what it read first.
+    pub(super) fn finish(
+        &mut self,
+        mut judged: Judged,
+        inputs: &[TrackerInput<'_>],
+    ) -> Option<Vec<Notification>> {
+        if !judged.holds(&self.view(inputs)) {
+            self.earlier = judged.into_seen();
+            return None;
+        }
+        let sent = self.inbox.apply(&mut judged);
+        self.judge = judged.judge;
+        Some(sent)
+    }
+
+    pub(super) fn view(&self, inputs: &[TrackerInput<'_>]) -> View {
+        View {
+            grace: self.grace,
+            clusters: inputs.iter().map(TrackerInput::standing).collect(),
+        }
+    }
+}
+
+impl std::ops::Deref for AlertTracker {
+    type Target = super::AlertTracker;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inbox
+    }
+}
+
+impl std::ops::DerefMut for AlertTracker {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inbox
+    }
+}
+
+pub(super) fn tracker() -> AlertTracker {
     AlertTracker::new("test".to_owned())
 }
 
-fn input<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> {
+pub(super) fn input<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> {
     TrackerInput {
         cluster: Arc::from(cluster.info.name.as_str()),
         origin: AlertOrigin::of(cluster),
         label: cluster.info.name.clone(),
         reading,
+        left: false,
         watching: false,
         deliver: true,
+        turned_off: 0,
+        rules: Vec::new(),
+        thresholds: Thresholds::default(),
     }
 }
 
 /// [`input`] of a cluster kept watching.
-fn kept<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> {
+pub(super) fn kept<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> {
     TrackerInput {
         watching: true,
         deliver: true,
@@ -150,7 +295,7 @@ fn kept<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> 
 }
 
 /// One pass of `cluster` reading `problems` with complete discovery.
-fn feed(
+pub(super) fn feed(
     tracker: &mut AlertTracker,
     cluster: &ClusterSummary,
     problems: Vec<Problem>,
@@ -166,7 +311,11 @@ fn feed(
 }
 
 /// Takes a healthy baseline, then raises one alert on `name`.
-fn raised(tracker: &mut AlertTracker, cluster: &ClusterSummary, name: &str) -> Notification {
+pub(super) fn raised(
+    tracker: &mut AlertTracker,
+    cluster: &ClusterSummary,
+    name: &str,
+) -> Notification {
     let id = &cluster.info.name;
     assert!(feed(tracker, cluster, Vec::new(), at(0)).is_empty());
     let mut sent = feed(tracker, cluster, vec![bad_node(id, name)], at(600));
@@ -437,7 +586,8 @@ fn a_resolved_problem_can_raise_a_fresh_unacknowledged_alert() {
     ));
     assert_eq!(tracker.unacknowledged_count(), 0);
 
-    tracker.acknowledge_all(&tracker.bulk_action());
+    let all = tracker.bulk_action();
+    tracker.acknowledge_all(&all);
     assert!(tracker.recent().all(|r| r.acknowledged));
     let sent = feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(1225));
     assert_eq!(sent.len(), 1);
@@ -753,7 +903,7 @@ fn only_admitted_contexts_are_tracked() {
         paused.paused = true;
         tracker.observe(&[input(&paused, Reading::Lost)], at(0));
     }
-    assert!(tracker.origins.is_empty());
+    assert!(tracker.judge.origins.is_empty());
 }
 
 #[test]
@@ -1008,6 +1158,7 @@ fn pass_until(
     let deadline = std::time::Instant::now() + WAIT;
     loop {
         center.update(cx, |center, cx| center.pass(cx));
+        cx.executor().advance_clock(super::PASS_GAP);
         cx.run_until_parked();
         if center.read_with(cx, |center, _| done(center)) {
             return;
@@ -1150,7 +1301,7 @@ fn keep_view(status: KeepWatching) -> KeepWatchView {
     }
 }
 
-fn short_outage() -> AlertConfig {
+pub(super) fn short_outage() -> AlertConfig {
     AlertConfig {
         coverage_loss_after: SignedDuration::from_secs(1),
         ..AlertConfig::default()
@@ -1458,7 +1609,7 @@ fn an_expected_outage_restarts_after_a_pause_in_watching() {
             .observe(&[input(&prod, Reading::NotWatched)], at(115))
             .is_empty()
     );
-    assert!(!tracker.origins.contains_key(PROD));
+    assert!(!tracker.judge.origins.contains_key(PROD));
     for second in [125, 200] {
         let sent = tracker.observe(&[kept(&prod, Reading::NotWatched)], at(second));
         assert!(sent.is_empty(), "{sent:?}");
@@ -1479,6 +1630,9 @@ fn a_kept_cluster_waiting_its_first_turn_starts_its_outage_when_tried() {
     let mut tracker = tracker();
     for at_second in [0, 120, 300] {
         let input = TrackerInput {
+            turned_off: 0,
+            rules: Vec::new(),
+            thresholds: Thresholds::default(),
             watching: kept_watching(Some(&queued)),
             deliver: true,
             ..input(&second, Reading::NotWatched)
@@ -1489,6 +1643,9 @@ fn a_kept_cluster_waiting_its_first_turn_starts_its_outage_when_tried() {
     // Its turn comes and it still cannot be reached: the outage runs from then.
     for at_second in [310, 400] {
         let input = TrackerInput {
+            turned_off: 0,
+            rules: Vec::new(),
+            thresholds: Thresholds::default(),
             watching: kept_watching(Some(&tried)),
             deliver: true,
             ..input(&second, Reading::NotWatched)
@@ -1549,9 +1706,7 @@ async fn a_kept_cluster_unreachable_from_launch_raises_cluster_unavailable(
     let center = cx.update(|cx| cx.new(|cx| AlertCenter::new(model, notifier, cx)));
     // Shorter than any grace the settings allow, so the test needs no minute of waiting.
     center.update(cx, |center, _| {
-        let grace = SignedDuration::from_secs(1);
-        center.tracker.engine.set_coverage_loss_after(grace);
-        center.tracker.quiet_engine.set_coverage_loss_after(grace);
+        center.grace = SignedDuration::from_secs(1);
     });
 
     pass_until(cx, &center, "b reports it can't be checked", |center| {
@@ -1733,6 +1888,10 @@ async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppConte
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            left: false,
+            turned_off: 0,
+            rules: Vec::new(),
+            thresholds: Thresholds::default(),
             cluster: Arc::from("kind-alpha"),
             origin: AlertOrigin::of(&summary),
             label: "kind-alpha".to_owned(),
@@ -1845,7 +2004,10 @@ fn trimming_preserves_the_resolution_between_raises() {
     }
 }
 
-fn feed_of<'a>(snapshot: &'a TelemetrySnapshot, discovery: &'a ClusterDiscovery) -> Reading<'a> {
+pub(super) fn feed_of<'a>(
+    snapshot: &'a TelemetrySnapshot,
+    discovery: &'a ClusterDiscovery,
+) -> Reading<'a> {
     Reading::Feed {
         snapshot,
         discovery: Some(discovery),
@@ -1853,7 +2015,7 @@ fn feed_of<'a>(snapshot: &'a TelemetrySnapshot, discovery: &'a ClusterDiscovery)
 }
 
 /// [`input`] of a cluster whose notifications are off.
-fn quiet<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> {
+pub(super) fn quiet<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> TrackerInput<'a> {
     TrackerInput {
         deliver: false,
         ..input(cluster, reading)
@@ -2040,6 +2202,10 @@ async fn a_stale_alert_click_does_not_override_a_later_navigation(cx: &mut TestA
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            left: false,
+            turned_off: 0,
+            rules: Vec::new(),
+            thresholds: Thresholds::default(),
             cluster: Arc::from("kind-alpha"),
             origin: AlertOrigin::of(&summary),
             label: "kind-alpha".to_owned(),
@@ -2150,6 +2316,10 @@ async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppCon
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            left: false,
+            turned_off: 0,
+            rules: Vec::new(),
+            thresholds: Thresholds::default(),
             cluster: Arc::from("kind-gamma"),
             origin: AlertOrigin::of(&summary),
             label: "kind-gamma".to_owned(),
@@ -2635,10 +2805,10 @@ fn a_cluster_that_left_is_no_longer_followed_as_quiet() {
         &[quiet(&prod, Reading::Lost), quiet(&other, Reading::Lost)],
         at(0),
     );
-    assert_eq!(tracker.quiet.len(), 2);
+    assert_eq!(tracker.judge.quiet.len(), 2);
     tracker.observe(&[quiet(&prod, Reading::Lost)], at(10));
-    assert_eq!(tracker.quiet.len(), 1);
-    assert!(tracker.quiet.contains(PROD));
+    assert_eq!(tracker.judge.quiet.len(), 1);
+    assert!(tracker.judge.quiet.contains(PROD));
 }
 
 #[test]
@@ -2960,7 +3130,8 @@ fn a_restored_alert_whose_context_loses_its_server_leaves_the_inbox_untouched() 
     tracker.observe(&[input(&serverless, Reading::NotWatched)], at(800));
     assert_eq!(tracker.recent().count(), 0);
     assert_eq!(tracker.unacknowledged_count(), 0, "not on the badge");
-    tracker.acknowledge_all(&tracker.bulk_action());
+    let all = tracker.bulk_action();
+    tracker.acknowledge_all(&all);
     assert_eq!(tracker.incidents(), before.incidents(), "kept as it was");
 
     // The context then goes: what went was not its definition, so it stays on disk.
@@ -3233,6 +3404,74 @@ async fn a_recovery_links_to_its_clusters_incident_history(cx: &mut TestAppConte
     assert!(t.find(cx, format!("alert-actions-{beta}")).is_some());
 }
 
+/// 10,000 ExternalSecret targets that cannot be verified and 12,500 problems: 10,000 crash loops
+/// over 2,000 Deployments, 2,000 StatefulSets in their hold-down and 500 pods of unknown owner.
+pub(super) fn large_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
+    use flint_core::external_secrets::{EsKind, Subject};
+    use flint_core::problems::{ProblemId, ProblemOwner, ProblemSubject, WorkloadKind};
+    let problem = |kind, subject, owner| Problem {
+        id: ProblemId {
+            cluster: Arc::from(cluster),
+            kind,
+            subject,
+        },
+        owner: Some(owner),
+        owner_known: true,
+        configured_hold_down: None,
+        affected: 0,
+        reason: None,
+        since: None,
+        detail: None,
+    };
+    let crash = |namespace: String, owner: String, pod: String| {
+        let subject = ProblemSubject::Container {
+            namespace,
+            pod_uid: Some(format!("uid-{pod}")),
+            pod,
+            container: "app".into(),
+        };
+        let owner = ProblemOwner::workload(WorkloadKind::Deployment, &owner);
+        problem(ProblemKind::CrashLoop, subject, owner)
+    };
+    let mut problems: Vec<Problem> = (0..10_000)
+        .map(|i| {
+            crash(
+                "apps".into(),
+                format!("web-{}", i % 2_000),
+                format!("p-{i}"),
+            )
+        })
+        .collect();
+    problems.extend((0..2_000).map(|i| {
+        let name = format!("db-{i}");
+        let owner = ProblemOwner::workload(WorkloadKind::StatefulSet, &name);
+        let subject = ProblemSubject::Workload {
+            kind: WorkloadKind::StatefulSet,
+            namespace: "apps".into(),
+            uid: Some(format!("uid-{name}")),
+            name,
+        };
+        problem(ProblemKind::WorkloadShort, subject, owner)
+    }));
+    problems.extend((0..500).map(|i| {
+        let mut orphan = crash(format!("ns-{i}"), "unknown".into(), format!("orphan-{i}"));
+        orphan.owner_known = false;
+        orphan
+    }));
+    let mut snapshot = snapshot(cluster, problems, now);
+    snapshot.unverified = (0..10_000)
+        .map(|i| {
+            flint_core::alerts::AlertKey::external_secret_target(&Subject {
+                kind: EsKind::ExternalSecret,
+                namespace: Some("apps".into()),
+                name: format!("es-{i}"),
+                uid: None,
+            })
+        })
+        .collect();
+    snapshot
+}
+
 #[test]
 fn bulk_acknowledgement_skips_new_and_changed_alerts() {
     let prod = connected(PROD);
@@ -3250,7 +3489,8 @@ fn bulk_acknowledgement_skips_new_and_changed_alerts() {
     tracker.acknowledge_all(&action);
     assert!(tracker.find(&first.tag).unwrap().snoozed_until.is_some());
     assert!(!tracker.find(&sent[0].tag).unwrap().acknowledged);
-    tracker.acknowledge_all(&tracker.bulk_action());
+    let all = tracker.bulk_action();
+    tracker.acknowledge_all(&all);
     assert!(
         tracker
             .recent()

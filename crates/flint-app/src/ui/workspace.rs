@@ -5145,23 +5145,30 @@ fn namespace_button_text(filter: &[String], limit: Option<&flint_core::Namespace
 impl Workspace {
     /// Builds the menu bar again once this render is over, when the active cluster, the clusters
     /// listed or what an action can do changed (the guards read the workspace, which is being
-    /// updated now).
+    /// updated now). A draw that finds the cluster, the panes and the names as the menu bar's inputs
+    /// stand for now collects nothing: only the enabled states are asked.
     fn sync_menus(&self, names: &ClusterNames, cx: &mut Context<Self>) {
-        let model = self.model.read(cx);
-        let cluster = model.active_cluster().map(|c| c.info.name.clone());
-        let clusters: Vec<(String, String)> = model
-            .clusters
-            .iter()
-            .map(|c| (c.info.name.clone(), names.with_real(&c.info.name)))
-            .collect();
         let panes = super::app_menus::PaneMenu {
             clusters_collapsed: self.panes.clusters_collapsed,
             navigation_collapsed: self.panes.navigation_collapsed,
             dock_visible: self.dock.read(cx).is_visible(),
             dock_maximized: self.dock_maximized,
         };
+        let model = self.model.read(cx);
+        let cluster = model.active_cluster().map(|c| c.info.name.as_str());
+        if super::app_menus::inputs_match(cx, cluster, panes, names) {
+            cx.defer(super::app_menus::refresh);
+            return;
+        }
+        let cluster = cluster.map(str::to_owned);
+        let clusters: Vec<(String, String)> = model
+            .clusters
+            .iter()
+            .map(|c| (c.info.name.clone(), names.with_real(&c.info.name)))
+            .collect();
+        let given = super::app_menus::Given::new(cluster.clone(), panes, names.clone());
         cx.defer(move |cx| {
-            super::app_menus::update(cx, |inputs| {
+            super::app_menus::update_for(cx, given, |inputs| {
                 inputs.cluster = cluster;
                 inputs.clusters = clusters;
                 inputs.panes = panes;
@@ -5192,6 +5199,7 @@ impl Render for Workspace {
         let window_height = f32::from(window.viewport_size().height);
         self.sync_narrow_layout(window_width, window, cx);
         self.sync_usage_visibility(cx);
+        self.follow_set_list(cx);
         self.two_row_header = self.header_has_two_rows(window_width, cx);
         let names = self.cluster_names(cx);
         self.sync_menus(&names, cx);

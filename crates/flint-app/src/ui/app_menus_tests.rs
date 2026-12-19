@@ -1,16 +1,19 @@
 //! The File, Cluster and Resource menus (#781): their items, and when each is enabled.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use flint_core::Appearance;
+use flint_core::{Appearance, Event};
 use gpui_kit::component::WindowExt as _;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Action, AppContext as _, Keystroke, Menu, MenuItem, TestAppContext};
 use serde_json::Value;
 
 use super::alert_center::{self, ShowAlerts};
 use super::all_menus;
 use super::app_menus::{
-    MenuInputs, Unavailable, build_with, cluster_menu, file_menu, installed, resource_menu,
+    Given, MenuInputs, PaneMenu, Unavailable, build_with, cluster_menu, file_menu, installed,
+    probe_states, resource_menu, set_probing, sets, update_for,
 };
 use super::registry::{
     self, CloseActiveTab, CloseWindow, DeleteAcrossSet, DeleteObject, DrainNode,
@@ -356,4 +359,183 @@ async fn show_alerts_restores_the_main_area_from_a_maximized_dock(cx: &mut TestA
     assert!(show_alerts_item(cx).1);
     choose_show_alerts(cx);
     assert!(t.find(cx, "alerts-view").is_some());
+}
+
+/// Draws the workspace again, with nothing changed.
+fn redraw(cx: &mut TestAppContext, t: &TestWorkspace) {
+    for _ in 0..3 {
+        t.workspace.update(cx, |_, cx| cx.notify());
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+/// What the Switch To submenu of the installed bar calls each cluster.
+fn switch_to(cx: &mut TestAppContext) -> Vec<(String, String)> {
+    cx.run_until_parked();
+    cx.update(|cx| installed(cx).expect("a menu bar is set").0.clusters)
+}
+
+#[gpui_kit::test]
+async fn an_unchanged_redraw_builds_no_names_and_no_menus(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    redraw(cx, &t);
+    let names = t.model.read_with(cx, |m, _| m.names_built());
+    let menus = sets();
+    assert!(names > 0 && menus > 0, "the first draw builds both");
+
+    redraw(cx, &t);
+    assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names);
+    assert_eq!(sets(), menus, "the menu bar was set for nothing");
+}
+
+#[gpui_kit::test]
+async fn a_renamed_added_or_removed_cluster_shows_at_once(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    redraw(cx, &t);
+    let shown = |cx: &mut TestAppContext, context: &str| {
+        switch_to(cx)
+            .into_iter()
+            .find(|(c, _)| c == context)
+            .map(|(_, name)| name)
+    };
+    assert_eq!(shown(cx, "kind-alpha").as_deref(), Some("kind-alpha"));
+    let (names, menus) = (t.model.read_with(cx, |m, _| m.names_built()), sets());
+
+    // Renamed: the saved names changed, the clusters did not.
+    let mut settings = t.model.read_with(cx, |m, _| (*m.settings).clone());
+    settings
+        .cluster_names
+        .insert("kind-alpha".into(), "Alpha Prime".into());
+    t.feed(
+        cx,
+        Event::SettingsChanged {
+            settings: Arc::new(settings),
+            error: None,
+            trust_settled: 0,
+        },
+    );
+    redraw(cx, &t);
+    assert!(
+        shown(cx, "kind-alpha").unwrap().contains("Alpha Prime"),
+        "{:?}",
+        switch_to(cx)
+    );
+    assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names + 1);
+    assert!(sets() > menus);
+
+    // Added.
+    let snapshot = t.model.read_with(cx, |m, _| {
+        let mut gamma = m.clusters[0].clone();
+        gamma.info.name = "kind-gamma".into();
+        flint_core::ClustersSnapshot {
+            clusters: m.clusters.iter().cloned().chain([gamma]).collect(),
+            ..Default::default()
+        }
+    });
+    t.feed(cx, Event::ClustersChanged(Arc::new(snapshot)));
+    redraw(cx, &t);
+    assert!(shown(cx, "kind-gamma").is_some(), "{:?}", switch_to(cx));
+    assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names + 2);
+
+    // Removed.
+    let snapshot = t.model.read_with(cx, |m, _| flint_core::ClustersSnapshot {
+        clusters: m
+            .clusters
+            .iter()
+            .filter(|c| c.info.name != "kind-beta")
+            .cloned()
+            .collect(),
+        ..Default::default()
+    });
+    t.feed(cx, Event::ClustersChanged(Arc::new(snapshot)));
+    redraw(cx, &t);
+    assert!(shown(cx, "kind-beta").is_none(), "{:?}", switch_to(cx));
+    assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names + 3);
+}
+
+// An item still enables and disables at the moment its guard says so, with no change to what the
+// bar is made from.
+#[gpui_kit::test]
+async fn an_items_enabled_state_still_rebuilds_the_bar_alone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = alerts_workspace(cx, dir.path()).await;
+    redraw(cx, &t);
+    let before = installed_states(cx);
+    let (names, menus) = (t.model.read_with(cx, |m, _| m.names_built()), sets());
+    t.dispatch(cx, "flint::About", Value::Null).unwrap();
+    redraw(cx, &t);
+    assert_ne!(installed_states(cx), before, "Show Alerts stayed enabled");
+    assert!(sets() > menus);
+    assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names);
+}
+
+/// The installed bar's inputs.
+fn installed_inputs(cx: &mut TestAppContext) -> MenuInputs {
+    cx.run_until_parked();
+    cx.update(|cx| installed(cx).expect("a menu bar is set").0)
+}
+
+// The inputs are one value for the app: another window or caller may write them, and the next
+// draw of a window showing something else puts its own back, without a draw that changed
+// nothing building anything.
+#[gpui_kit::test]
+async fn a_draw_writes_the_inputs_again_after_another_writer_changed_them(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    redraw(cx, &t);
+    let mine = installed_inputs(cx);
+    assert!(!mine.clusters.is_empty());
+
+    // Another window, on another cluster and with its sidebar hidden, writes the inputs.
+    let other = PaneMenu {
+        clusters_collapsed: !mine.panes.clusters_collapsed,
+        ..mine.panes
+    };
+    let given = Given::new(Some("kind-beta".into()), other, Default::default());
+    cx.update(|cx| {
+        update_for(cx, given, |inputs| {
+            inputs.cluster = Some("kind-beta".into());
+            inputs.clusters = vec![("kind-beta".into(), "Other".into())];
+            inputs.panes = other;
+        })
+    });
+    let theirs = installed_inputs(cx);
+    assert_eq!(theirs.cluster.as_deref(), Some("kind-beta"));
+    assert_ne!(theirs, mine);
+
+    // This window draws again: the bar says what this window shows.
+    redraw(cx, &t);
+    assert_eq!(installed_inputs(cx), mine);
+    // And a draw that changed nothing, with nobody else writing, builds nothing.
+    let menus = sets();
+    redraw(cx, &t);
+    assert_eq!(sets(), menus);
+
+    // Back and forth between two windows: each draw puts its own back.
+    for _ in 0..2 {
+        let given = Given::new(Some("kind-beta".into()), other, Default::default());
+        cx.update(|cx| {
+            update_for(cx, given, |inputs| inputs.panes = other);
+        });
+        assert_eq!(installed_inputs(cx).panes, other);
+        redraw(cx, &t);
+        assert_eq!(installed_inputs(cx), mine);
+    }
+}
+
+// A probe inside a probe leaves the outer one running.
+#[gpui_kit::test]
+async fn a_probe_puts_the_previous_flag_back(cx: &mut TestAppContext) {
+    let probe = |cx: &mut TestAppContext| {
+        cx.update(|cx| probe_states(&inputs(None, &[]), cx));
+    };
+    assert!(!set_probing(true), "no probe was running");
+    probe(cx);
+    assert!(set_probing(false), "the outer probe was ended");
+    probe(cx);
+    assert!(!set_probing(false));
 }
