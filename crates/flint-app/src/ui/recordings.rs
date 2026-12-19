@@ -412,11 +412,14 @@ impl RecordingsView {
     /// The first and last line of the open recording's logs in view, as last drawn.
     #[cfg(test)]
     pub fn logs_visible_lines(&self) -> Option<(usize, usize)> {
-        let state = self.opened.as_ref()?.log_scroll.0.borrow();
-        let row = f32::from(state.last_item_size?.item.height);
+        let opened = self.opened.as_ref()?;
+        let Load::Ready(read) = &opened.lines else {
+            return None;
+        };
+        let state = opened.log_scroll.0.borrow();
+        let row = f32::from(state.last_item_size?.contents.height) / read.lines.len() as f32;
         let view = f32::from(state.base_handle.bounds().size.height);
         let top = -f32::from(state.base_handle.offset().y);
-        eprintln!("DBG row={row} view={view} top={top}");
         let first = (top / row).floor() as usize;
         let last = ((top + view) / row).ceil() as usize;
         Some((first, last.saturating_sub(1)))
