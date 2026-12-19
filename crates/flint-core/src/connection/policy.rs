@@ -198,6 +198,8 @@ pub(crate) struct CredentialAccess {
     /// ([`LAUNCH_IDLE`], [`LAUNCHED`], [`WITHDRAWN`]): set by one compare-exchange, so a start and a
     /// withdrawal never both win.
     launch: Arc<AtomicU8>,
+    /// Whether one of its programs gave a credential ([`CredentialLease::note_credential`]).
+    credential_given: Arc<AtomicBool>,
     /// Set once the one start of an access signed in once was asked for, or the click was used
     /// up without it ([`Self::signed_in_once`]).
     once_used: Arc<AtomicBool>,
@@ -300,6 +302,7 @@ impl CredentialAccess {
             sign_in_slot: None,
             slot_waits: SlotWaits::default(),
             launch: Arc::new(AtomicU8::new(LAUNCH_IDLE)),
+            credential_given: Arc::default(),
             once_used: Arc::default(),
             reserved: Arc::default(),
         }
@@ -329,6 +332,12 @@ impl CredentialAccess {
     /// Whether a program of this access has been started.
     pub(crate) fn launched(&self) -> bool {
         self.launch.load(Ordering::SeqCst) == LAUNCHED
+    }
+
+    /// Whether a program of this access ran and gave a credential, so a failure after it is not
+    /// the program's.
+    pub(crate) fn credential_given(&self) -> bool {
+        self.credential_given.load(Ordering::SeqCst)
     }
 
     /// Withdraws this access's runs if none of its programs has started: from then on none
@@ -443,6 +452,18 @@ impl CredentialAccess {
             })
         }));
         access
+    }
+
+    /// [`Self::signed_in_once`] for `cluster`, with a check that refuses nothing.
+    #[cfg(test)]
+    pub(crate) fn clicked_for_tests(cluster: &str) -> Self {
+        Self::signed_in_once(
+            SendCheck::new(|| Box::pin(async { Ok(()) })),
+            Arc::new(|| {}),
+            PluginRuns::default(),
+            cluster.to_owned(),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        )
     }
 
     /// Whether this is the access of a member signed in once ([`Self::signed_in_once`]).
@@ -689,6 +710,12 @@ impl CredentialLease {
             Ok(_) | Err(LAUNCHED) => Some(start()),
             Err(_) => None,
         }
+    }
+
+    /// A program of the access ran and gave a credential Flint can use.
+    pub(crate) fn note_credential(&self) {
+        let access = &self.grant.access;
+        access.credential_given.store(true, Ordering::SeqCst);
     }
 
     /// Whether this is the access of a click whose one start was already asked for or used up

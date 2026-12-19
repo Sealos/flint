@@ -76,6 +76,8 @@ pub struct ClustersModel {
     connection_progress: Option<flint_core::ConnectionProgress>,
     /// Which cluster each cluster's sign-in waits for, as the core last reported it.
     sign_in_waits: Arc<std::collections::BTreeMap<ClusterId, flint_core::SignInWait>>,
+    /// The sign-ins of several watched clusters, as the core last reported them.
+    sign_in_queue: Option<Arc<flint_core::keep_watching::SignInQueueView>>,
     /// The cluster to activate once kubeconfig is loaded (`FLINT_CLUSTER`). Taken on first load.
     startup_cluster: Option<String>,
     /// How many times the person navigated (`Workspace::navigated`),
@@ -142,6 +144,7 @@ impl ClustersModel {
             ahead: HashMap::new(),
             connection_progress: None,
             sign_in_waits: Arc::default(),
+            sign_in_queue: None,
             keep_watching: Arc::default(),
             #[cfg(test)]
             presence_for_test: HashMap::new(),
@@ -204,6 +207,7 @@ impl ClustersModel {
                 }
             }
             Event::ConnectionProgress(progress) => self.connection_progress = progress,
+            Event::SignInQueueChanged(queue) => self.sign_in_queue = queue,
             Event::SignInWaits(waits) => self.sign_in_waits = waits,
             Event::WritesEnded {
                 cluster,
@@ -395,6 +399,28 @@ impl ClustersModel {
     /// Whether any cluster is kept watching now, a session-only watch included.
     pub fn any_kept_watching(&self) -> bool {
         any_watching(&self.keep_watching)
+    }
+
+    /// The sign-ins of several watched clusters asked for at once, until dismissed.
+    pub fn sign_in_queue(&self) -> Option<&flint_core::keep_watching::SignInQueueView> {
+        self.sign_in_queue.as_deref()
+    }
+
+    /// Ends those sign-ins, or forgets them once over: nothing still waiting runs.
+    pub fn stop_sign_ins(&mut self) {
+        if let Some(queue) = &self.sign_in_queue {
+            let id = queue.id;
+            self.send(Command::StopSignInQueue(id));
+        }
+    }
+
+    /// Sets the sign-in queue as the core would report it.
+    #[cfg(test)]
+    pub fn set_sign_in_queue_for_test(
+        &mut self,
+        queue: Option<flint_core::keep_watching::SignInQueueView>,
+    ) {
+        self.sign_in_queue = queue.map(Arc::new);
     }
 
     /// Sets the keep-watching toggles as the core would report them.

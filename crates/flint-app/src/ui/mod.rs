@@ -52,6 +52,7 @@ mod held;
 mod helm_view;
 mod home;
 mod home_sets;
+mod home_sign_in;
 mod home_summary;
 mod home_table;
 mod icons;

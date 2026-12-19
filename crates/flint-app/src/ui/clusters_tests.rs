@@ -657,6 +657,7 @@ fn keep_view(
         retry_at: None,
         route: None,
         grant_route: None,
+        credential: None,
     }
 }
 

@@ -1146,6 +1146,7 @@ fn keep_view(status: KeepWatching) -> KeepWatchView {
         saved: status != KeepWatching::Off,
         route: Some(SERVER.into()),
         grant_route: Some(SERVER.into()),
+        credential: None,
     }
 }
 

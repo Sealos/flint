@@ -23,6 +23,7 @@ fn off(sign_in: BackgroundSignIn) -> KeepWatchView {
         saved: false,
         route: None,
         grant_route: Some("https://a.invalid".to_owned()),
+        credential: None,
     }
 }
 

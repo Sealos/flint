@@ -130,6 +130,9 @@ actions!(
         ToggleHomeHealthy,
         /// Show every row of the home screen's problem list, or only its top rows.
         ToggleHomeProblems,
+        /// Stop the sign-ins of several clusters on the home screen, or hide how they went. This
+        /// never lets a sign-in command run.
+        StopHomeSignIns,
         /// Cycle the home screen's severity filter: all, critical, warning, healthy.
         CycleHomeSeverityFilter,
         /// Cycle the home screen's coverage filter.
@@ -4017,6 +4020,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<CycleHomeSetFilter>(
             "Cycle Home Set Filter",
             "Cycle the home screen's cluster set filter.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<StopHomeSignIns>(
+            "Stop Home Sign-ins",
+            "Stop signing in to several clusters from the home screen, or hide how it went.",
         )
         .of(C::Cluster, S::Workspace),
         Spec::unit::<ClearHomeFilters>(
