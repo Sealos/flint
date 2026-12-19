@@ -1734,7 +1734,7 @@ mod tests {
         let rounds = 20;
         let (mut locked, mut judged) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
         let (mut first, mut again) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
-        let mut update = |stores: &mut Stores, i: usize| {
+        let update = |stores: &mut Stores, i: usize| {
             let (pod, read) = untrimmed(spread_pod(i));
             let started = std::time::Instant::now();
             assert!(stores.pods.upsert(pod, read));
