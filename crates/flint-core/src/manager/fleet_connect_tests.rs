@@ -329,12 +329,14 @@ async fn a_disconnect_is_kept_when_no_connection_starts() {
     assert!(manager.disconnects.holds("plain"));
 }
 
-// The connection was left to a port-forward. That one ended, and the next message the loop reads is
-// a log tab's lookup: the disconnect holds already, so the lookup gets no client.
+// The connection was left to a port-forward. That one ends, and the next message the waiting loop
+// reads is a log tab's lookup: the disconnect holds already, so the lookup gets no client.
 #[tokio::test]
 async fn a_log_lookup_right_after_a_forward_ends_gets_no_client() {
     let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
     let mut manager = watched(&plugin, &config).await;
+    let route = manager.cluster("plain").unwrap().info.grant_server();
+    manager.unlocks.unlock("plain", &route.unwrap());
     manager.disconnects.mark("plain");
     let opened = open(&mut manager, &["plain"]).unwrap();
     land(&mut manager, "plain").await;
@@ -342,31 +344,38 @@ async fn a_log_lookup_right_after_a_forward_ends_gets_no_client() {
     let forward = manager.bound_forward_for_tests("plain", 8080);
     drop(opened);
     sync(&mut manager);
-    assert!(manager.can_read_slot("plain"), "left to the forward");
-
-    drop(forward);
-    let (reply, answer) = oneshot::channel();
-    let lookup = Internal::LogClient {
-        cluster: "plain".to_owned(),
-        pin: manager.session_pin("plain"),
-        read_on: None,
-        reply,
+    let pin = manager.session_pin("plain");
+    let internal = manager.internal_tx.clone();
+    let ask = || {
+        let (reply, answer) = oneshot::channel();
+        let _ = internal.send(Internal::LogClient {
+            cluster: "plain".to_owned(),
+            pin: pin.clone(),
+            read_on: None,
+            reply,
+        });
+        async {
+            let answer = tokio::time::timeout(Duration::from_secs(10), answer).await;
+            answer.expect("in time").expect("an answer")
+        }
     };
-    let _ = manager.internal_tx.send(lookup);
     let (_commands, commands) = async_channel::unbounded();
     let (_requests, requests) = async_channel::unbounded();
-    let answer = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::select! {
-            () = manager.run(commands, requests) => panic!("the loop ended"),
-            answer = answer => answer.unwrap(),
-        }
-    });
-    let refused = answer.await.expect("an answer").err();
+    let running = tokio::spawn(manager.run(commands, requests));
+    assert!(ask().await.is_ok(), "left to the forward");
+    // What the loop still had to read is read.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(forward.ended.borrow().is_none(), "it goes on");
+
+    // Both at once: nothing else runs on this thread in between.
+    drop(forward);
+    let refused = ask().await.err();
     let refused = refused.expect("no client of the old connection");
     assert!(
         format!("{refused:?}").contains("disconnected"),
         "{refused:?}"
     );
+    running.abort();
 }
 
 // A click whose turn comes too late runs nothing, and the cluster's line says why.
