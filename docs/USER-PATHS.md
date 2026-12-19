@@ -1565,7 +1565,9 @@ Deferred until cluster sets are scheduled (#199).
   resources of a definition, a claim's volume), read live from that member as a delete on one cluster reads it, and
   which counts could not be read there and why. The target list and the confirmation hold only while the members
   they would still write keep their connections: a member left out after its dry run, or unchecked, may reconnect
-  without closing them.
+  without closing them. One unchecked whose connection changed can't be checked again: its dry run was made on the
+  earlier connection, and its row says so. Edit Manifest Again then closes the list and says why, as the manifest
+  is for every member planned.
 - Tests: unit (`fleet_tests.rs`), e2e (`flint-e2e/tests/fleet_actions.rs`), ui (`workspace_sets_tests.rs`).
 
 ### UP-102 Keep a fleet run going and read its report later

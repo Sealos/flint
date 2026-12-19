@@ -467,6 +467,14 @@ pub(in crate::ui) fn target_rows(lines: &[PlanLine]) -> Vec<TargetRow> {
         .collect()
 }
 
+/// Leaves `row` out for good: its connection is no longer the one its dry run was made on, so
+/// that dry run says nothing about it now.
+pub(in crate::ui) fn leave_out_changed(row: &mut TargetRow) {
+    row.says = "left out: its connection changed since its dry run".to_owned();
+    row.choosable = false;
+    row.chosen = false;
+}
+
 /// What the target list says beside its buttons, and whether it can go on.
 pub(in crate::ui) fn targets_state(rows: &[TargetRow]) -> (String, bool) {
     let chosen = rows.iter().filter(|r| r.chosen).count();
