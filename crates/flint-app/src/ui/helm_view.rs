@@ -16,7 +16,9 @@ use flint_core::helm::{
 use flint_core::problems::{Problem, ProblemSubject};
 use flint_core::telemetry::{KindCheck, WatchedKind};
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::input::SearchMatcher;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Rope};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -253,6 +255,13 @@ enum Load<T> {
     Failed(HelmError),
 }
 
+struct Find {
+    input: Entity<InputState>,
+    _subscription: Subscription,
+    // Use the YAML editor's matcher, retaining Helm's virtualized line rendering.
+    matcher: SearchMatcher,
+}
+
 pub struct HelmView {
     core: CoreHandle,
     cluster: ClusterId,
@@ -283,6 +292,7 @@ pub struct HelmView {
     missing: Option<String>,
     pane: Pane,
     content: Load<Lines>,
+    find: Option<Find>,
     list_scroll: UniformListScrollHandle,
     pane_scroll: UniformListScrollHandle,
     pane_line: usize,
@@ -362,6 +372,7 @@ impl HelmView {
             missing: None,
             pane: Pane::Details,
             content: Load::Loading,
+            find: None,
             list_scroll: UniformListScrollHandle::new(),
             pane_scroll: UniformListScrollHandle::new(),
             pane_line: 0,
@@ -558,6 +569,7 @@ impl HelmView {
     }
 
     fn load_pane(&mut self, cx: &mut Context<Self>) {
+        self.find = None;
         self.pane_line = 0;
         self.pane_scroll.scroll_to_item(0, ScrollStrategy::Top);
         let Some(Ok(pin)) = self.pin.clone() else {
@@ -696,9 +708,166 @@ impl HelmView {
         cx.notify();
     }
 
-    fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn bind_text_actions<B: registry::Bind<Self>>(bind: B) -> B {
+        bind.bind::<registry::FindHelmText>(|view, _, window, cx| view.open_find(window, cx))
+            .bind::<registry::CopyHelmText>(|view, _, _, cx| view.copy_text(cx))
+    }
+
+    fn bind_find_actions<B: registry::Bind<Self>>(bind: B) -> B {
+        bind.bind::<registry::NextMatchInHelm>(|view, _, _, cx| view.move_match(false, cx))
+            .bind::<registry::PreviousMatchInHelm>(|view, _, _, cx| view.move_match(true, cx))
+            .bind::<registry::CloseHelmFind>(|view, _, window, cx| view.close_find(window, cx))
+    }
+
+    // Both actions use exactly the masked buffer from pane_lines, including its final newline.
+    fn displayed_text(&self) -> Option<&str> {
+        match &self.content {
+            Load::Ready(lines)
+                if self.selected.is_some()
+                    && matches!(self.pane, Pane::Manifest | Pane::Values) =>
+            {
+                Some(&lines.text)
+            }
+            _ => None,
+        }
+    }
+
+    fn copy_text(&self, cx: &mut App) {
+        if let Some(text) = self.displayed_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        }
+    }
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_none() {
+            let Some(text) = self.displayed_text() else {
+                return;
+            };
+            let mut matcher = SearchMatcher::new();
+            matcher.update(&Rope::from(text));
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find…"));
+            let subscription = cx.subscribe(&input, |view, input, event, cx| match event {
+                InputEvent::Change => view.set_query(&input.read(cx).value(), cx),
+                InputEvent::PressEnter { shift, .. } => view.move_match(*shift, cx),
+                _ => {}
+            });
+            self.find = Some(Find {
+                input,
+                _subscription: subscription,
+                matcher,
+            });
+            cx.notify();
+        }
+        if let Some(find) = &self.find {
+            find.input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
+        if let Some(find) = &mut self.find {
+            find.matcher.update_query(query, true);
+            self.reveal_match(cx);
+        }
+    }
+
+    fn move_match(&mut self, previous: bool, cx: &mut Context<Self>) {
+        if let Some(find) = &mut self.find {
+            if previous {
+                find.matcher.next_back();
+            } else {
+                find.matcher.next();
+            }
+            self.reveal_match(cx);
+        }
+    }
+
+    fn reveal_match(&mut self, cx: &mut Context<Self>) {
+        if let (Some(find), Load::Ready(lines)) = (&self.find, &self.content)
+            && let Some(index) = find.matcher.current()
+        {
+            let start = find.matcher.matched_ranges()[index].start;
+            self.pane_line = lines
+                .starts
+                .partition_point(|&offset| offset as usize <= start)
+                - 1;
+            self.pane_scroll
+                .scroll_to_item(self.pane_line, ScrollStrategy::Center);
+        }
+        cx.notify();
+    }
+
+    fn render_find(&self, find: &Find) -> impl IntoElement {
+        let count = super::log_model::match_count_text(find.matcher.len(), find.matcher.current());
+        h_flex()
+            .px_2()
+            .py_1()
+            .gap_1()
+            .text_xs()
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&find.input)
+                        .id("helm-find-input")
+                        .xsmall()
+                        .cleanable(true),
+                ),
+            )
+            .child(
+                div()
+                    .id("helm-matches")
+                    .aria_label(count.clone())
+                    .child(count)
+                    .test_support(),
+            )
+            .child(
+                Button::new("helm-previous")
+                    .ghost()
+                    .xsmall()
+                    .label("↑")
+                    .accessibility_label("Previous match")
+                    .tooltip("Previous match (Shift-Enter)")
+                    .on_click(registry::on_click_in(
+                        self.focus.clone(),
+                        registry::PreviousMatchInHelm,
+                    )),
+            )
+            .child(
+                Button::new("helm-next")
+                    .ghost()
+                    .xsmall()
+                    .label("↓")
+                    .accessibility_label("Next match")
+                    .tooltip("Next match (Enter)")
+                    .on_click(registry::on_click_in(
+                        self.focus.clone(),
+                        registry::NextMatchInHelm,
+                    )),
+            )
+            .child(
+                Button::new("helm-close-find")
+                    .ghost()
+                    .xsmall()
+                    .label("×")
+                    .accessibility_label("Close find")
+                    .tooltip("Close find (Esc)")
+                    .on_click(registry::on_click_in(
+                        self.focus.clone(),
+                        registry::CloseHelmFind,
+                    )),
+            )
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keys = &event.keystroke;
-        if keys.modifiers.modified() {
+        if keys.modifiers.modified() || !self.focus.is_focused(window) {
             return;
         }
         match keys.key.as_str() {
@@ -785,8 +954,27 @@ impl HelmView {
             return Vec::new();
         };
         let theme = cx.theme();
+        let matches = self
+            .find
+            .as_ref()
+            .map(|find| find.matcher.matched_ranges())
+            .unwrap_or_default();
+        let current = self.find.as_ref().and_then(|find| find.matcher.current());
         range
             .map(|ix| {
+                let line = lines.line(ix);
+                let start = lines.starts[ix] as usize;
+                let first = matches.partition_point(|m| m.start < start);
+                let highlights = matches[first..]
+                    .iter()
+                    .take_while(|m| m.end <= start + line.len())
+                    .enumerate()
+                    .map(|(i, m)| {
+                        (
+                            m.start - start..m.end - start,
+                            super::log_view::match_highlight(current == Some(first + i), theme),
+                        )
+                    });
                 div()
                     .id(("helm-line", ix))
                     .h(crate::ui::text_size::at_base(LINE_HEIGHT))
@@ -794,7 +982,7 @@ impl HelmView {
                     .whitespace_nowrap()
                     .text_xs()
                     .font_family(theme.mono_font_family.clone())
-                    .child(SharedString::from(lines.line(ix).to_owned()))
+                    .child(StyledText::new(line.to_owned()).with_highlights(highlights))
                     .into_any_element()
             })
             .collect()
@@ -954,6 +1142,9 @@ impl Render for HelmView {
                                     }
                                 })),
                         )
+                        .when_some(self.find.as_ref(), |el, find| {
+                            el.child(self.render_find(find))
+                        })
                         .child(div().flex_1().min_h_0().child(self.render_pane(cx)))
                         .when(matches!(self.pane, Pane::Values | Pane::Manifest), |el| {
                             el.child(
@@ -977,6 +1168,13 @@ impl Render for HelmView {
             .id("helm-releases-view")
             .aria_label("Helm releases")
             .track_focus(&self.focus)
+            .when(self.displayed_text().is_some(), |el| {
+                let el = el.key_context(registry::HELM_TEXT);
+                Self::bind_text_actions(registry::OnView::new(el, cx)).into_element()
+            })
+            .when(self.find.is_some(), |el| {
+                Self::bind_find_actions(registry::OnView::new(el, cx)).into_element()
+            })
             .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(|view, _: &SelectNext, _, cx| view.step(1, cx)))
             .on_action(cx.listener(|view, _: &SelectPrev, _, cx| view.step(-1, cx)))
@@ -1025,6 +1223,28 @@ impl Render for HelmView {
                             .child(read_status)
                             .test_support(),
                     )
+                    .when(self.displayed_text().is_some(), |el| {
+                        el.child(
+                            Button::new("helm-find")
+                                .ghost()
+                                .xsmall()
+                                .label("Find")
+                                .on_click(registry::on_click_in(
+                                    self.focus.clone(),
+                                    registry::FindHelmText,
+                                )),
+                        )
+                        .child(
+                            Button::new("helm-copy")
+                                .ghost()
+                                .xsmall()
+                                .label("Copy")
+                                .on_click(registry::on_click_in(
+                                    self.focus.clone(),
+                                    registry::CopyHelmText,
+                                )),
+                        )
+                    })
                     .child(
                         Button::new("helm-refresh")
                             .ghost()
@@ -1409,6 +1629,104 @@ mod tests {
         view.update(cx, |view, cx| view.list_loaded(Ok(list()), cx));
         let state = view.read_with(cx, |view, _| view.status_state());
         assert!(matches!(state.0, TabStatusState::Watching), "{state:?}");
+    }
+
+    #[test]
+    fn every_helm_text_action_is_bound() {
+        use crate::ui::registry::{Scope, tests::assert_binds_scope};
+        assert_binds_scope(Scope::Helm, |names| {
+            HelmView::bind_find_actions(HelmView::bind_text_actions(names))
+        });
+    }
+
+    fn show_text(
+        cx: &mut TestAppContext,
+        t: &TestWorkspace,
+        pane: Pane,
+        text: &str,
+    ) -> Entity<HelmView> {
+        let view = open_helm(cx, t);
+        let focus = view.update(cx, |view, cx| {
+            view._pinning = gpui_kit::Task::ready(());
+            view.list_task = None;
+            view.pane_task = None;
+            view.releases = Load::Ready([release("web", "demo")].into());
+            view.selected = Some(0);
+            view.pane = pane;
+            view.content = Load::Ready(pane_lines(pane, HelmOutput::Text(text.into())));
+            cx.notify();
+            view.tab_focus()
+        });
+        cx.update_window(t.window, |_, window, cx| window.focus(&focus, cx))
+            .unwrap();
+        assert!(t.find(cx, "helm-mask-note").is_some());
+        view
+    }
+
+    #[gpui_kit::test]
+    async fn manifest_copy_and_find_use_only_the_displayed_secret(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let secret = "hidden-credential-123";
+        let masked = flint_core::helm::mask_manifest(&format!(
+            "apiVersion: v1\nkind: Secret\nmetadata:\n  name: web\nstringData:\n  key: {secret}\n"
+        ));
+        assert!(masked.contains(MASK));
+        let view = show_text(cx, &t, Pane::Manifest, &masked);
+        assert!(t.available(cx).contains(&"helm::FindHelmText"));
+        t.press_key_of(cx, "helm::CopyHelmText");
+        let copy = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap();
+        assert_eq!(copy, masked);
+        assert!(!copy.contains(secret));
+
+        t.press(cx, "secondary-f");
+        assert!(t.find(cx, "helm-matches").is_some());
+        t.type_text(cx, secret);
+        assert_eq!(t.label(cx, "helm-matches").as_deref(), Some("No matches"));
+        t.press(cx, "secondary-f");
+        t.type_text(cx, MASK);
+        assert_eq!(t.label(cx, "helm-matches").as_deref(), Some("1 of 1"));
+        t.press(cx, "escape");
+        assert!(view.read_with(cx, |view, _| view.find.is_none()));
+    }
+
+    #[gpui_kit::test]
+    async fn find_visits_each_occurrence_and_wraps_in_both_directions(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let text = format!("é: Web web\n{}name: web\n", "\n".repeat(100));
+        let view = show_text(cx, &t, Pane::Values, &text);
+        t.click(cx, "helm-find");
+        assert!(t.find(cx, "helm-matches").is_some());
+        t.type_text(cx, "web");
+        let check = |cx: &mut TestAppContext, count: &str, line| {
+            assert_eq!(t.label(cx, "helm-matches").as_deref(), Some(count));
+            assert_eq!(view.read_with(cx, |view, _| view.pane_line), line);
+        };
+        check(cx, "1 of 3", 0);
+        t.press(cx, "enter");
+        check(cx, "2 of 3", 0);
+        t.press_key_of(cx, "helm::NextMatchInHelm");
+        check(cx, "3 of 3", 101);
+        t.press_key_of(cx, "helm::NextMatchInHelm");
+        check(cx, "1 of 3", 0);
+        t.press_key_of(cx, "helm::PreviousMatchInHelm");
+        check(cx, "3 of 3", 101);
+        t.press(cx, "shift-enter");
+        check(cx, "2 of 3", 0);
+        t.click(cx, "helm-copy");
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(text.as_str())
+        );
+        view.update(cx, |view, cx| view.set_pane(Pane::History, cx));
+        assert!(t.find(cx, "helm-matches").is_none());
+        assert!(!t.available(cx).contains(&"helm::CopyHelmText"));
     }
 
     #[gpui_kit::test]
