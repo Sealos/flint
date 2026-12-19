@@ -3629,6 +3629,7 @@ impl ClusterManager {
 
         let snapshot = ClustersSnapshot {
             clusters: self.summaries(),
+            shadowed: loaded.shadowed.clone(),
             errors: loaded.errors.clone(),
             paths: path_exist,
         };
