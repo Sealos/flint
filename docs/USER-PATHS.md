@@ -1597,15 +1597,15 @@ Deferred until cluster sets are scheduled (#199).
   Restart on Up to 5 of N Clusters… and first lists them all: those that can be changed are chosen up to five, the
   others (a cluster still connecting included) say why not and can't be chosen, and it goes on only with two to
   five chosen; the list scrolls when it is long. The clusters chosen there are not asked about again: the plan
-  follows their dry runs, without UP-100's list. Each cluster is judged by its own checks, never by what an open cluster set says of its row. Where a cluster's row showed the workload's
-  uid, its review is bound to it: the same name deleted and created again there is refused. The click is refused,
-  and nothing is reviewed, if Home no longer shows that problem on each of the clusters it acts on, each on the
-  connection and uid Home showed it with. Every dialog a Scale opens says scale, and a Restart's says restart.
-  Consent covers that one run; a failed write or rollout stops it, and the run stops before its next cluster once
-  any acting cluster's connection changes (UP-102). Continue with the Remaining N plans the clusters not tried as
-  they were admitted from Home, held to the same connections and uids: one whose connection changed or was replaced
-  since, even back at the same server, is left out with why. While a fleet run goes in the window, Home's fleet
-  actions are disabled, saying why.
+  follows their dry runs, without UP-100's list. Each cluster is judged by its own checks, never by what an open
+  cluster set says of its row. Where a cluster's row showed the workload's uid, its review is bound to it: the same
+  name deleted and created again there is refused. The click is refused, and nothing is reviewed, if Home no longer
+  shows that problem on each of the clusters it acts on, each on the connection and uid Home showed it with. Every
+  dialog a Scale opens says scale, and a Restart's says restart. Consent covers that one run; a failed write or
+  rollout stops it, and the run stops before its next cluster once any acting cluster's connection changes (UP-102).
+  Continue with the Remaining N plans the clusters not tried as they were admitted from Home, held to the same
+  connections and uids: one whose connection changed or was replaced since, even back at the same server, is left out
+  with why. While a fleet run goes in the window, Home's fleet actions are disabled, saying why.
 - Tests: unit (`cross_cluster_problems_tests.rs`, `fleet_home.rs`, `fleet_tests.rs`), ui (`workspace_sets_tests.rs`),
   e2e (`flint-e2e/tests/fleet_actions.rs`).
 
