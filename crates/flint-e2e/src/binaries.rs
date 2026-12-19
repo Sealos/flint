@@ -1,8 +1,8 @@
-//! Finds or builds the binary the harness runs: `flint` with `--features automation` for
-//! [`crate::app::App`].
+//! Finds or builds the binaries the harness runs: `flint` with `--features automation` for
+//! [`crate::app::App`], and the release `flint` without it for the memory benchmark.
 //!
 //! An environment variable can name a binary built elsewhere (CI builds once, then runs the
-//! tests): `FLINT_E2E_APP_BIN`. Otherwise the binary is built with cargo, once per test process,
+//! tests): `FLINT_E2E_APP_BIN` and `FLINT_E2E_RELEASE_BIN`. Otherwise the binary is built with cargo, once per test process,
 //! into the workspace's target directory.
 
 use std::path::{Path, PathBuf};
@@ -14,6 +14,9 @@ use serde_json::Value;
 
 /// Names a prebuilt `flint` (built with `--features automation`, without `--release`).
 pub const APP_BIN_ENV: &str = "FLINT_E2E_APP_BIN";
+
+/// Names a prebuilt `flint` (built with `--release`, without the automation channel).
+pub const RELEASE_BIN_ENV: &str = "FLINT_E2E_RELEASE_BIN";
 
 /// `flint` with the automation channel.
 pub fn app() -> Result<PathBuf> {
@@ -31,6 +34,32 @@ pub fn app() -> Result<PathBuf> {
         ],
         "flint",
     )
+}
+
+/// `flint` as the release workflow builds it: `--release` and no features. Refused if
+/// `scripts/check-no-automation.sh`, the release workflow's own check, finds the automation
+/// channel in it.
+pub fn release_app() -> Result<PathBuf> {
+    static APP: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    let binary = locate(
+        &APP,
+        RELEASE_BIN_ENV,
+        &["--release", "-p", "flint-app", "--bin", "flint"],
+        "flint",
+    )?;
+    let check = Command::new(workspace_root().join("scripts/check-no-automation.sh"))
+        .arg(&binary)
+        .output()
+        .context("running scripts/check-no-automation.sh")?;
+    if !check.status.success() {
+        bail!(
+            "{} is not a release build: {}{}",
+            binary.display(),
+            String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+    Ok(binary)
 }
 
 fn locate(

@@ -43,7 +43,7 @@ const SOAK_SAMPLE_EVERY: Duration = Duration::from_secs(10);
 const RSS_SAMPLE_EVERY: Duration = Duration::from_millis(50);
 
 /// How many pods the run generates: `FLINT_E2E_LOAD_PODS`, more than the burst deletes.
-fn pods_to_generate() -> Result<usize> {
+pub(crate) fn pods_to_generate() -> Result<usize> {
     let pods = env_number("FLINT_E2E_LOAD_PODS")?.map_or(DEFAULT_PODS, |n| n as usize);
     ensure!(
         pods > BURST,
@@ -83,7 +83,7 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 
 /// Adds [`PODS`] rows to the pods table of the fixtures at `root`. In the fixtures rather than
 /// through `FakeApiServer::add_pod`, whose scan of the rows makes 10,000 calls take minutes.
-fn add_generated_pods(root: &Path, pods: usize) -> Result<()> {
+pub(crate) fn add_generated_pods(root: &Path, pods: usize) -> Result<()> {
     let path = root.join("tables/core/v1/pods.json");
     let mut table: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
     let rows = table["rows"].as_array_mut().context("the pods table")?;

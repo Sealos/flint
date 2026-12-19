@@ -108,6 +108,10 @@ proxy connect through it (a kubeconfig `proxy-url`, the
 follows, port forwards, edits). A cluster saved as kept watching stays watched in the background after a disconnect;
 **Stop Watching** is the way to stop that.
 
+**Stay light on memory.** In [one measured run](docs/BENCHMARK.md#release-build-an-open-live-list) of the bare arm64
+release binary of 0.13.0 (not the download), with one cluster and 10,017 pods listed from a fake API server, the physical
+footprint was 78 MiB and the resident set size 154 MiB after 10 minutes.
+
 **Fit in.** Light and dark themes that follow the system, File, Cluster and Resource menus in the menu bar, cluster
 colour tags and custom cluster names. Flint never writes to your kubeconfig files.
 
