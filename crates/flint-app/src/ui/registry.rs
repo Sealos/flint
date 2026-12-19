@@ -694,11 +694,12 @@ actions!(
 );
 
 /// Open a recording's timeline on the Recordings screen (ADR-0018), read from the local store.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = recordings, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct OpenRecording {
     pub id: i64,
+    pub at_ms: Option<i64>,
 }
 
 /// Start recording one workload or pod (ADR-0018): its logs, its and its pods' events and its

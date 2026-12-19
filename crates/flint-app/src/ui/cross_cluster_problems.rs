@@ -292,6 +292,7 @@ pub(in crate::ui) struct WorkloadOn {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
+    at_ms: Option<i64>,
     subject: ProblemSubject,
     owner: Option<ProblemOwner>,
     open: OpenObject,
@@ -402,6 +403,8 @@ impl PartialEq for RowBounds {
 /// What a problem row's menu needs of it, taken when the menu opens.
 #[derive(Clone, Debug)]
 pub(in crate::ui) struct ProblemRowTarget {
+    pub at_ms: Option<i64>,
+    pub workload: Option<ProblemWorkload>,
     pub subject: ProblemSubject,
     pub owner: Option<ProblemOwner>,
     pub count: usize,
@@ -491,7 +494,7 @@ fn logs_of(row: &problem_list::ProblemRow) -> Result<LogSubject, &'static str> {
 }
 
 impl Row {
-    fn new(row: problem_list::ProblemRow, card: &ClusterCard) -> Self {
+    fn new(row: problem_list::ProblemRow, card: &ClusterCard, now: Timestamp) -> Self {
         let workload = ProblemWorkload::of(&row);
         let logs = logs_of(&row);
         let alert = Alert {
@@ -510,6 +513,7 @@ impl Row {
         let (object, open) =
             problem_target(&row, (!card.server.is_empty()).then(|| card.server.clone()));
         Self {
+            at_ms: row.age.map(|age| (now - age).as_millisecond()),
             subject: row.subject.clone(),
             owner: row.owner,
             cluster: cleaned(&card.shown),
@@ -727,7 +731,7 @@ impl CrossClusterProblems {
             .into_iter()
             .map(|row| {
                 let card = cards[row.cluster.as_str()].expect("a row has a card");
-                Row::new(row, card)
+                Row::new(row, card, now)
             })
             .collect();
         Self {
@@ -906,6 +910,16 @@ impl CrossClusterProblems {
     pub fn row_target(&self, id: &str) -> Option<ProblemRowTarget> {
         let row = self.members().find(|row| row.id() == id)?;
         Some(ProblemRowTarget {
+            at_ms: row.at_ms,
+            // A single failing pod can also compare its known controller.
+            workload: row.workload.as_ref().map(|(w, _)| w.clone()).or_else(|| {
+                let owner = row.owner.as_ref()?;
+                Some(ProblemWorkload {
+                    kind: owner.workload_kind()?,
+                    namespace: subject_parts(&row.subject).2.to_owned(),
+                    name: owner.name.clone(),
+                })
+            }),
             owner: row.owner.clone(),
             count: row.count,
             subject: row.subject.clone(),

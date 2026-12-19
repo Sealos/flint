@@ -688,3 +688,20 @@ fn state_colors_map_live_paused_and_starred() {
     assert_eq!(state_color("Paused · Starred", &theme), theme.warning);
     assert_eq!(state_color("Starred", &theme), theme.muted_foreground);
 }
+
+#[gpui_kit::test]
+async fn replay_moves_the_logs_to_the_incident(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+    t.dispatch(
+        cx,
+        "recordings::OpenRecording",
+        json!({"id": 1, "at_ms": 40000}),
+    )
+    .unwrap();
+    view.update(cx, |view, cx| {
+        view.set_stretch(RecordingId(1), Ok(stretch(minute())), cx)
+    });
+    assert_eq!(view.read_with(cx, |v, _| v.moment_line()), Some(8));
+}

@@ -463,6 +463,36 @@ async fn a_recording_a_gone_flint_left_lists_as_interrupted_at_once() {
     assert!(server.writes().is_empty(), "a recording reads only");
 }
 
+// covers #1309: Replay needs the server a recording was made on. One that ended still names it,
+// and does so again in a new run once its cluster is connected as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_recording_names_its_server_after_a_restart() {
+    let server = FakeApiServer::start().await.unwrap();
+    let first = Core::start_with(&server, Some("demo"), Default::default()).await;
+    let read = web_read(&first, &server).await;
+    let recorded_on = read.server.clone();
+    let id = first
+        .handle
+        .start_recording(CONTEXT, read, "demo", web())
+        .await
+        .expect("recording starts");
+    assert!(first.handle.stop_recording(id).await);
+    let named = async |core: &Core| {
+        let listed = core.handle.list_recordings().await.unwrap();
+        let summary = listed.into_iter().find(|s| s.id == id).expect("listed");
+        assert!(summary.ended_ms.is_some(), "{summary:?}");
+        summary.server
+    };
+    assert_eq!(named(&first).await.as_ref(), Some(&recorded_on));
+
+    let Core { handle, dir } = first;
+    drop(handle);
+    let kubeconfig = dir.path().join("kubeconfig");
+    let again = Core::start_on(dir, vec![kubeconfig], Default::default()).await;
+    assert_eq!(named(&again).await.as_ref(), Some(&recorded_on));
+    assert!(server.writes().is_empty(), "a recording reads only");
+}
+
 // covers UP-110, #1200: a workload recorded from a start read with its uid stops being recorded
 // once another object takes its name: the recording ends at its next check instead of following
 // the replacement's pods.

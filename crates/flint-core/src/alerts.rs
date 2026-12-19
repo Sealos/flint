@@ -1474,7 +1474,7 @@ impl<'a> Coverage<'a> {
 }
 
 /// The namespace of a pod or container problem, the only ones whose owner can be unknown.
-fn problem_namespace(problem: &Problem) -> Option<&str> {
+pub(crate) fn problem_namespace(problem: &Problem) -> Option<&str> {
     match &problem.id.subject {
         ProblemSubject::Pod { namespace, .. } | ProblemSubject::Container { namespace, .. } => {
             Some(namespace)

@@ -954,3 +954,137 @@ async fn record_trouble_needs_a_cluster_in_the_kubeconfig(cx: &mut TestAppContex
     );
     assert!(!state(cx, &t).settings.dirty);
 }
+
+async fn watch_with_recording_offer(cx: &mut TestAppContext, t: &TestWorkspace) {
+    t.connect_alpha(cx, super::support_tests::standard_sections())
+        .await;
+    t.focus_workspace(cx);
+    t.dispatch(
+        cx,
+        "workspace::ToggleKeepWatching",
+        json!({"cluster":"kind-alpha"}),
+    )
+    .unwrap();
+    cx.wait_for(t.window, WAIT, |window, cx| {
+        super::confirm::any_open(window, cx)
+    })
+    .await;
+    let dialog = state(cx, t).dialog.unwrap();
+    assert_eq!(dialog.title, "Record failures automatically");
+    assert!(dialog.text.contains("secrets") && dialog.text.contains("this computer"));
+    assert!(!t.settings_toml().contains("auto_record_clusters"));
+}
+
+#[gpui_kit::test]
+async fn declining_recording_keeps_the_watch(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch_with_recording_offer(cx, &t).await;
+    t.click(cx, "cancel");
+    t.wait_for_no_confirmation(cx).await;
+    assert!(t.settings_toml().contains("watched_clusters"));
+    assert!(!t.settings_toml().contains("auto_record_clusters"));
+}
+
+// covers #1309
+#[gpui_kit::test]
+async fn keep_watching_offers_recording_pinned_to_the_grant_server(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let server = grant_server(cx, &t, "kind-alpha");
+    watch_with_recording_offer(cx, &t).await;
+    t.click(cx, "ok");
+    wait_for_file(cx, &t, move |s| s.auto_record("kind-alpha", Some(&server))).await;
+    assert!(t.settings_toml().contains("auto_record_clusters"));
+}
+
+/// Clicks Keep Watching on kind-alpha, as shown with `definition`.
+fn click_keep_watching(cx: &mut TestAppContext, t: &TestWorkspace, definition: Option<u64>) {
+    t.model.update(cx, |model, _| {
+        let mut views = (*model.keep_watching_views()).clone();
+        views.get_mut("kind-alpha").unwrap().definition = definition;
+        model.set_keep_watching_for_test(views);
+    });
+    t.dispatch(
+        cx,
+        "workspace::ToggleKeepWatching",
+        json!({"cluster":"kind-alpha"}),
+    )
+    .unwrap();
+}
+
+/// Saves the watch by another way than the click, and checks no offer follows it.
+async fn watch_lands_without_an_offer(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    definition: Option<u64>,
+) {
+    t.model.update(cx, |model, _| {
+        model.set_keep_watching("kind-alpha".into(), definition)
+    });
+    wait_for_file(cx, t, |s| s.watched_cluster("kind-alpha").is_some()).await;
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let view = model.read(cx).keep_watching("kind-alpha").cloned();
+        view.is_some_and(|view| view.saved && !super::keep_watching::saves_on(&view))
+    })
+    .await;
+    cx.run_until_parked();
+    assert_eq!(state(cx, t).dialog, None);
+    assert!(!t.settings_toml().contains("auto_record_clusters"));
+}
+
+// covers #1309
+#[gpui_kit::test]
+async fn a_refused_keep_watching_click_drops_its_recording_offer(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, super::support_tests::standard_sections())
+        .await;
+    let definition = t.model.read_with(cx, |m, _| {
+        m.keep_watching("kind-alpha").unwrap().definition.unwrap()
+    });
+    // The core refuses a click made on another definition.
+    click_keep_watching(cx, &t, Some(definition.wrapping_add(1)));
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        model.read(cx).last_error.is_some()
+    })
+    .await;
+    // The view still shows the definition clicked, so only the refusal can have dropped the offer.
+    cx.run_until_parked();
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, _| !ws.recording_offer_waits())
+    );
+    watch_lands_without_an_offer(cx, &t, Some(definition)).await;
+}
+
+// covers #1309
+#[gpui_kit::test]
+async fn a_changed_target_drops_the_recording_offer(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, super::support_tests::standard_sections())
+        .await;
+    let views = t.model.read_with(cx, |m, _| m.keep_watching_views());
+    let definition = views["kind-alpha"].definition;
+    // From here only the test says what the core answered.
+    t.model.update(cx, |model, _| model.stop_core_events());
+    click_keep_watching(cx, &t, definition);
+    let waits = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        t.workspace
+            .read_with(cx, |ws, _| ws.recording_offer_waits())
+    };
+    t.model.update(cx, |_, cx| cx.notify());
+    assert!(waits(cx), "the watch has not landed yet");
+    let mut changed = (*views).clone();
+    changed.get_mut("kind-alpha").unwrap().definition = definition.map(|d| d.wrapping_add(1));
+    t.model.update(cx, |model, cx| {
+        model.set_keep_watching_for_test(changed);
+        cx.notify();
+    });
+    assert!(!waits(cx));
+    assert_eq!(state(cx, &t).dialog, None);
+}

@@ -91,9 +91,20 @@ impl RecordedAt {
     }
 }
 
+/// What a Keep Watching click offers automatic recording for: the cluster, its API server and the
+/// definition the click was made on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RecordingOffer {
+    pub cluster: String,
+    pub server: String,
+    pub definition: u64,
+}
+
 /// The recordings the workspace knows to be running, and the starts and stops on their way.
 #[derive(Default)]
 pub(in crate::ui) struct RecordingActions {
+    /// A saved Keep Watching click awaiting the core's acknowledgement.
+    pub(super) offer: Option<RecordingOffer>,
     /// As the core last published them ([`Workspace::follow_running_recordings`]).
     running: Arc<[RunningRecording]>,
     starting: Vec<RecordedAt>,
@@ -596,12 +607,19 @@ impl Workspace {
         if let Some(view) = self.recordings.clone() {
             view.update(cx, |view, cx| view.refresh_running(cx));
         }
+        self.home.recordings_dirty = true;
+        cx.notify();
         if self.recording_actions.running == running {
             return;
         }
         self.recording_actions.running = running;
         self.tell_detail_recording(cx);
-        cx.notify();
+    }
+
+    /// Whether a Keep Watching click still waits to offer automatic recording.
+    #[cfg(test)]
+    pub(in crate::ui) fn recording_offer_waits(&self) -> bool {
+        self.recording_actions.offer.is_some()
     }
 
     /// Tells the detail pane what its recording button offers.

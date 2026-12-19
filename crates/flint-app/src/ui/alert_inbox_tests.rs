@@ -35,6 +35,7 @@ fn row(tag: &str, level: Level) -> Row {
         snoozed: false,
         when: "Raised 10:00".to_owned(),
         unsent: None,
+        replay: None,
         investigate: Ok(()),
     }
 }

@@ -224,7 +224,7 @@ pub struct SetClusterAlerts {
 /// The identity of the cluster that raised an alert.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlertOrigin {
-    pin: ReadPin,
+    pub(super) pin: ReadPin,
     generation: u64,
 }
 
@@ -2447,7 +2447,12 @@ impl AlertCenter {
     }
 
     /// The inbox, by cluster, with the cluster names built once for every alert in it.
-    fn inbox(&self, sets: &[flint_core::cluster_sets::ClusterSet], cx: &App) -> Vec<inbox::Group> {
+    fn inbox(
+        &self,
+        sets: &[flint_core::cluster_sets::ClusterSet],
+        recordings: &[flint_core::recordings::RecordingSummary],
+        cx: &App,
+    ) -> Vec<inbox::Group> {
         let model = self.model.read(cx);
         let names = model.names();
         let (now, zone) = (Timestamp::now(), jiff::tz::TimeZone::system());
@@ -2459,6 +2464,13 @@ impl AlertCenter {
                 _ => source_of(alert, &model.clusters),
             };
             let mut row = inbox::Row::of(alert, investigate, now, &zone);
+            row.replay =
+                super::since_last_looked::matching_recording(alert, recordings).map(|id| {
+                    super::registry::OpenRecording {
+                        id: id.0,
+                        at_ms: Some(alert.at.as_millisecond()),
+                    }
+                });
             if let inbox::Source::Cluster(context) = &source
                 && let Some(server) = &alert.origin.pin.server
             {

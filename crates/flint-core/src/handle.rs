@@ -535,6 +535,7 @@ pub(crate) enum Request {
     },
     /// One object, no events, refused unless the context still matches `pin`.
     FetchPinnedObject {
+        through: crate::compare::ReadThrough,
         cluster: ClusterId,
         pin: ReadPin,
         kind: KindId,
@@ -1963,13 +1964,35 @@ impl CoreHandle {
         namespace: Option<&str>,
         name: &str,
     ) -> impl Future<Output = Result<Arc<ObjectDetail>, String>> + Send + 'static {
+        self.fetch_compare_object(
+            cluster,
+            pin,
+            crate::compare::CompareTarget {
+                kind: kind.clone(),
+                namespace: namespace.map(str::to_owned),
+                name: name.to_owned(),
+            },
+            crate::compare::ReadThrough::Slot,
+        )
+    }
+
+    /// Like [`Self::fetch_pinned_object`], on the connection `through` names. It never connects
+    /// the cluster or signs in to it.
+    pub fn fetch_compare_object(
+        &self,
+        cluster: &str,
+        pin: &ReadPin,
+        target: crate::compare::CompareTarget,
+        through: crate::compare::ReadThrough,
+    ) -> impl Future<Output = Result<Arc<ObjectDetail>, String>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
         let sent = self.requests.push(Request::FetchPinnedObject {
+            through,
             cluster: cluster.to_owned(),
             pin: pin.clone(),
-            kind: kind.clone(),
-            namespace: namespace.map(str::to_owned),
-            name: name.to_owned(),
+            kind: target.kind,
+            namespace: target.namespace,
+            name: target.name,
             reply,
         });
         async move {
