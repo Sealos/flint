@@ -1741,6 +1741,7 @@ impl CombinedResourceList {
                     .xsmall()
                     .ghost()
                     .label(if compact { "Group" } else { "Group by Cluster" })
+                    .accessibility_label("Group by Cluster")
                     .tooltip("Group by Cluster")
                     .selected(self.query.group_by_cluster)
                     .on_click(registry::on_click_in(

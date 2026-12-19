@@ -105,9 +105,10 @@ impl WidthProbe {
     }
 }
 
-// The last measured pane width is already adjusted for text scaling.
+// The last measured pane width is already adjusted for text scaling. Before the first layout
+// the width is unknown and counts as wide, so a wide list never flashes the compact toolbar.
 fn compact_toolbar(width: Option<f32>) -> bool {
-    width.is_none_or(|width| width < 500.)
+    width.is_some_and(|width| width < 500.)
 }
 
 fn toolbar(theme: &Theme, label: String, compact: bool) -> Div {
