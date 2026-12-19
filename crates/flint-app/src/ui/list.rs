@@ -72,10 +72,71 @@ const NAME_CAP_CHARS: usize = 36;
 /// their compact uppercase headers.
 const NUMERIC_CHAR_WIDTH: f32 = 7.0;
 
-/// Short filter placeholder that fits at the default toolbar width; the full hint lives in its
-/// tooltip.
-const FILTER_PLACEHOLDER: &str = "(/) Filter by name, label…";
+const FILTER_PLACEHOLDER: &str = "Filter /";
 const FILTER_TOOLTIP: &str = "Filter by name, label, managed";
+
+// The last measured pane width is already adjusted for text scaling.
+fn compact_toolbar(width: Option<f32>) -> bool {
+    width.is_none_or(|width| width < 500.)
+}
+
+fn toolbar(theme: &Theme, label: String, compact: bool) -> Div {
+    h_flex()
+        .h(px(super::workspace::HEADER_HEIGHT))
+        .when(compact, |el| el.px(px(5.)).gap(px(3.)))
+        .when(!compact, |el| el.px_3().gap_2())
+        .flex_none()
+        .min_w_0()
+        .overflow_hidden()
+        .border_b_1()
+        .border_color(theme.border)
+        // When the pane is narrow the filter gives way first, down to its minimum; only then
+        // does the kind's name truncate, so the filter stays usable (UP-21).
+        .child(
+            div()
+                .id("list-kind")
+                .test_support()
+                .text_sm()
+                .font_semibold()
+                .flex_shrink(1.)
+                .min_w(px(40.))
+                .max_w(px(200.))
+                .truncate()
+                .child(label),
+        )
+}
+
+fn filter_box(
+    filter: &Entity<InputState>,
+    hint: &'static str,
+    namespaces: Option<&[String]>,
+    zoom: f32,
+) -> impl IntoElement {
+    // Reserve room for the shortcut and input padding even when the namespace button clips.
+    let minimum = px(72. * zoom.max(1.));
+    div()
+        .id("list-filter-box")
+        .w(px(if namespaces.is_some() { 340. } else { 240. }))
+        .min_w(minimum)
+        .flex_shrink(1000.)
+        .overflow_hidden()
+        .tooltip(list_tooltip(SharedString::new_static(hint)))
+        .test_support()
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    div().flex_1().min_w(minimum).child(
+                        Input::new(filter)
+                            .id("list-filter")
+                            .aria_label(hint)
+                            .small()
+                            .cleanable(true),
+                    ),
+                )
+                .when_some(namespaces, |el, ns| el.child(namespace_button(ns))),
+        )
+}
 
 fn namespace_button(namespaces: &[String]) -> impl IntoElement {
     // Sits after the filter in its box and is clipped first when the box is narrow, so a narrow
@@ -1992,30 +2053,12 @@ impl ResourceList {
         let snapshot = &self.shown;
         let count = self.row_count();
         let wide = list_model::has_wide_columns(&snapshot.columns);
-        h_flex()
-            .h(px(super::workspace::HEADER_HEIGHT))
-            .px_3()
-            .gap_2()
-            .flex_none()
-            .min_w_0()
-            .overflow_hidden()
-            .border_b_1()
-            .border_color(theme.border)
-            // When the pane is narrow the filter gives way first, down to its minimum; only then
-            // does the kind's name truncate, so the filter stays usable (UP-21).
-            .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .flex_shrink(1.)
-                    .min_w(px(40.))
-                    .max_w(px(200.))
-                    .truncate()
-                    .child(self.label.clone()),
-            )
+        let compact = compact_toolbar(self.laid_out_width);
+        toolbar(theme, self.label.clone(), compact)
             .child(
                 div()
                     .id("row-count")
+                    .test_support()
                     .text_xs()
                     .flex_none()
                     .font_features(tabular_figures())
@@ -2099,34 +2142,12 @@ impl ResourceList {
                         .on_click(registry::on_click(ToggleWide)),
                 )
             })
-            .child(
-                // Shrinks with the pane, down to a usable minimum.
-                div()
-                    .id("list-filter-box")
-                    .w(px(if self.namespaced { 340. } else { 240. }))
-                    .min_w(px(72.))
-                    // Far more willing to shrink than the title, so it reaches its minimum first.
-                    .flex_shrink(1000.)
-                    .overflow_hidden()
-                    .tooltip(list_tooltip(SharedString::new_static(FILTER_TOOLTIP)))
-                    .test_support()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div().flex_1().min_w(px(72.)).child(
-                                    Input::new(&self.filter)
-                                        .id("list-filter")
-                                        .small()
-                                        .cleanable(true)
-                                        .prefix(Icon::new(IconName::Search).small()),
-                                ),
-                            )
-                            .when(self.namespaced, |el| {
-                                el.child(namespace_button(&self.query.namespaces))
-                            }),
-                    ),
-            )
+            .child(filter_box(
+                &self.filter,
+                FILTER_TOOLTIP,
+                self.namespaced.then_some(self.query.namespaces.as_slice()),
+                self.zoom,
+            ))
     }
 
     /// The toolbar's count: rows passing the text filter out of those in the selected
@@ -2918,6 +2939,7 @@ fn state_chip(state: &SyncState, feed: Feed, theme: &Theme) -> AnyElement {
     };
     h_flex()
         .id("sync-state")
+        .test_support()
         .gap_1()
         .flex_none()
         .text_xs()
