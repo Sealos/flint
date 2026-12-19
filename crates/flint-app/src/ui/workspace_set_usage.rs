@@ -636,7 +636,12 @@ mod tests {
             })
         })
         .unwrap();
-        cx.run_until_parked();
+        let merges = costs(cx, &t).0;
+        assert_eq!(merges, before + 3, "the recovery cost one merge");
         assert_eq!(state(cx), (false, 2));
+        let owed = t
+            .workspace
+            .read_with(cx, |ws, _| ws.sets.running.as_ref().unwrap().combined_dirty);
+        assert!(!owed, "a merge that succeeded still owed one");
     }
 }

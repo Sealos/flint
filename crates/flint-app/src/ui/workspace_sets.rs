@@ -1724,6 +1724,9 @@ impl Workspace {
         let sources = run.usage.sources.clone();
         let revoked = run.usage.revoked;
         let previous = run.list.read(cx).latest_usage();
+        // When its members were collected, in the list's terms: a list shown again since does
+        // not count it.
+        let span = run.list.read(cx).shown_epoch();
         let job = cx.background_spawn(async move {
             CombinedSource::with_usage_after(members, &sources, Some(&previous))
         });
@@ -1737,12 +1740,17 @@ impl Workspace {
                 let again = std::mem::take(&mut run.rebuild);
                 // Readings taken away while it was built: build again without them.
                 let stale = revoked != run.usage.revoked;
-                // A list out of date until the newest merge lands does not show an older one.
-                let superseded = again && run.list.read(cx).is_out_of_date();
                 match built {
-                    Ok(source) if !stale && !superseded => {
-                        run.merge_failed = false;
-                        run.list.update(cx, |list, cx| list.set_source(source, cx));
+                    Ok(source) if !stale => {
+                        let counted = run
+                            .list
+                            .update(cx, |list, cx| list.set_source_collected(source, span, cx));
+                        // A merge collected since the list was last shown has the changes
+                        // that came while it was covered: nothing is owed.
+                        if counted {
+                            run.combined_dirty = false;
+                            run.merge_failed = false;
+                        }
                     }
                     Ok(_) => {}
                     // The list keeps saying it is loading, not showing rows from before. One

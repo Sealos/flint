@@ -2034,38 +2034,138 @@ async fn a_list_shown_before_its_merge_lands_acts_on_no_old_row(cx: &mut TestApp
     shown_again_stays_inactive_until_the_newest_rows_land(cx, true).await;
 }
 
+/// The running computation lands, as its job would: over `started`, the source it began with.
+fn land(
+    list: &mut CombinedResourceList,
+    started: &CombinedSource,
+    cx: &mut gpui_kit::Context<CombinedResourceList>,
+) {
+    assert!(list.computing, "no computation is running");
+    let computed = compute_view(
+        started,
+        &CombinedQuery::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        0,
+    );
+    list.install(computed, started.clone(), None, false, cx);
+}
+
+fn rows_of(list: &CombinedResourceList) -> Vec<String> {
+    list.view_state().rows.into_iter().map(|r| r.name).collect()
+}
+
+// What changes after the list is shown again is an ordinary update, as for a list shown all
+// along: the computation that was started when it was shown ends the wait.
 #[gpui_kit::test]
-async fn a_change_while_the_shown_list_computes_keeps_it_out_of_date(cx: &mut TestAppContext) {
+async fn a_change_while_the_shown_list_computes_is_an_ordinary_update(cx: &mut TestAppContext) {
     let (_window, list) = open(cx, fixture());
     cover(cx, &list);
-    list.update(cx, |list, cx| {
-        list.set_source(one(prod(&[("api", "Running")])), cx)
-    });
+    let covered = one(prod(&[("api", "Running")]));
+    list.update(cx, |list, cx| list.set_source(covered.clone(), cx));
     list.update(cx, |list, cx| {
         list.set_shown(true, false, cx);
         // A change arrives while that computation runs.
-        let older = list.latest.clone();
         list.set_source(one(prod(&[("web", "Pending")])), cx);
-        // The computation over the older rows lands first.
-        let computed = compute_view(
-            &older,
-            &CombinedQuery::default(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            0,
-        );
-        list.install(computed, older, None, false, cx);
-        assert!(
-            list.out_of_date(),
-            "a result without the newest change cleared it"
-        );
+        // The computation over what was there when it was shown lands.
+        land(list, &covered, cx);
+        assert!(!list.out_of_date(), "an ordinary update kept it waiting");
+        assert_eq!(rows_of(list), ["api"], "rows as new as when it was shown");
     });
     cx.run_until_parked();
-    list.read_with(cx, |list, _| assert!(!list.out_of_date()));
     assert_eq!(order(&state(cx, &list)), [pair("prod", "web")]);
+}
+
+// However often rows change, a list shown again is current after the computation that started
+// when it was shown.
+#[gpui_kit::test]
+async fn steady_changes_cannot_keep_a_shown_list_waiting(cx: &mut TestAppContext) {
+    let (_window, list) = open(cx, fixture());
+    cover(cx, &list);
+    let at_show = one(prod(&[("api", "Running"), ("job", "Running")]));
+    list.update(cx, |list, cx| list.set_source(at_show.clone(), cx));
+    list.update(cx, |list, cx| {
+        list.set_shown(true, false, cx);
+        let mut started = at_show.clone();
+        for step in 0..3 {
+            if list.out_of_date() {
+                // Every computation is overtaken by a change before it lands.
+                let newer = one(prod(&[("web", &format!("v{step}"))]));
+                list.set_source(newer.clone(), cx);
+                land(list, &started, cx);
+                started = newer;
+            }
+        }
+        assert!(!list.out_of_date(), "never current");
+        assert!(
+            rows_of(list).contains(&"job".to_owned()),
+            "{:?}",
+            rows_of(list)
+        );
+    });
+}
+
+// A merge owed to the list: one that was collected before the list was shown again does not
+// count, the next one does, and a change during every merge and every computation after
+// that does not hold it up.
+#[gpui_kit::test]
+async fn a_merge_running_when_the_list_is_shown_does_not_count_and_the_next_one_does(
+    cx: &mut TestAppContext,
+) {
+    let (_window, list) = open(cx, fixture());
+    cover(cx, &list);
+    list.update(cx, |list, cx| {
+        // A merge collected while covered cannot have been asked for; this stands for one that
+        // was running when the list was covered.
+        let before_show = list.shown_epoch();
+        list.mark_stale();
+        list.set_shown(true, true, cx);
+        assert!(list.out_of_date());
+        // The merge that was running lands: rows are older than the covered changes.
+        let old = one(prod(&[("old", "Running")]));
+        assert!(!list.set_source_collected(old.clone(), before_show, cx));
+        assert!(list.out_of_date(), "an earlier merge counted");
+        land(list, &old, cx);
+        assert!(list.out_of_date(), "a computation over it counted");
+
+        // The next merge was collected after the list was shown. A change arrives during it
+        // and during the computation after it.
+        let fresh = one(prod(&[("fresh", "Running")]));
+        assert!(list.set_source_collected(fresh.clone(), list.shown_epoch(), cx));
+        list.set_source(one(prod(&[("later", "Running")])), cx);
+        // The computation started over the merge counts, whatever changed after it.
+        assert!(list.computing);
+        land(list, &fresh, cx);
+        assert!(!list.out_of_date(), "never current");
+        assert_eq!(rows_of(list), ["fresh"]);
+    });
+}
+
+// Covered again while loading starts over: what was started before does not count.
+#[gpui_kit::test]
+async fn covering_the_list_again_while_it_loads_starts_over(cx: &mut TestAppContext) {
+    let (_window, list) = open(cx, fixture());
+    cover(cx, &list);
+    let covered = one(prod(&[("api", "Running")]));
+    list.update(cx, |list, cx| list.set_source(covered.clone(), cx));
+    list.update(cx, |list, cx| {
+        list.set_shown(true, false, cx);
+        list.set_shown(false, false, cx);
+        let newer = one(prod(&[("web", "Pending")]));
+        list.set_source(newer.clone(), cx);
+        // The first computation lands while covered again: not current.
+        land(list, &covered, cx);
+        assert!(list.out_of_date());
+        list.set_shown(true, false, cx);
+        assert!(list.out_of_date());
+        // The one started when it was shown the second time ends it.
+        land(list, &newer, cx);
+        assert!(!list.out_of_date());
+        assert_eq!(rows_of(list), ["web"]);
+    });
 }
 
 #[gpui_kit::test]
