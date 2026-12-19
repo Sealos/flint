@@ -36,6 +36,9 @@ use super::super::home::{
     self, HomeCard, HomePlan, HomeRead, HomeRow, HomeView, OnSignIn, WatchedCard,
 };
 use super::super::home_sets;
+use super::super::home_sign_in::{
+    self, HomeSignIns, OnSignIns, QueuePanel, SignInClicks, SignInsClick,
+};
 use super::super::home_table::{self, HomeFilter, SortColumn, TableSort};
 use super::super::keep_watching;
 use super::super::registry::{self, OpenHome, SelectCluster};
@@ -1105,6 +1108,10 @@ impl Workspace {
         if !self.home.sidebar_order {
             home::order_worst_first(&mut watched);
         }
+        // Over every watched cluster: a queue may hold some outside a large set open here.
+        let queue = model
+            .sign_in_queue()
+            .and_then(|queue| QueuePanel::new(queue, &watched, |cluster| names.exact(cluster)));
         let saved_sets = self.sets.saved();
         let sets = home_sets::rank(saved_sets, |cluster| {
             watched
@@ -1162,6 +1169,15 @@ impl Workspace {
                 home_table::matches_filter(item, server, &filter, set_members)
             });
         }
+        let sign_ins = HomeSignIns {
+            // One queue at a time, and only over clusters the filters show.
+            groups: if model.sign_in_queue().is_some_and(|queue| queue.live()) {
+                Vec::new()
+            } else {
+                home_sign_in::groups(&watched, |cluster| model.keep_watching(cluster))
+            },
+            queue,
+        };
         let unwatched = plan
             .unwatched
             .into_iter()
@@ -1212,6 +1228,7 @@ impl Workspace {
             problems,
             since_last_looked,
             error: self.home.sign_in_error.clone(),
+            sign_ins,
             unwatched,
         }
     }
@@ -1294,6 +1311,35 @@ impl Workspace {
             target.shown,
             std::time::Instant::now(),
         );
+        self.await_home_sign_in(asked, cx);
+    }
+
+    /// For a click on Home's Sign in to several clusters, or on what their queue asks, alone
+    /// ([`SignInsClick`]): the consent for one run for each cluster the button named. The core
+    /// refuses it if any of them changed since, and nothing runs; why shows on the home screen.
+    pub(in crate::ui) fn sign_in_home_clusters(
+        &mut self,
+        click: SignInsClick,
+        cx: &mut Context<Self>,
+    ) {
+        let clicked = std::time::Instant::now();
+        let core = self.model.read(cx).core().clone();
+        match click {
+            SignInsClick::Start(targets) => {
+                self.await_home_sign_in(core.start_sign_ins(targets, clicked), cx);
+            }
+            SignInsClick::Allow { queue, targets } => {
+                self.await_home_sign_in(core.allow_sign_ins(queue, targets, clicked), cx);
+            }
+        }
+    }
+
+    /// Shows why the core refused the Sign in `asked`, if it does.
+    fn await_home_sign_in(
+        &mut self,
+        asked: impl Future<Output = Result<(), String>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
         self.home.sign_in_error = None;
         cx.spawn(async move |ws, cx| {
             if let Err(why) = asked.await {
@@ -1377,10 +1423,17 @@ impl Workspace {
         let on_sign_in: OnSignIn = Rc::new(move |target, cx| {
             let _ = workspace.update(cx, |ws, cx| ws.sign_in_home_card(target, cx));
         });
+        let workspace = cx.entity().downgrade();
+        let on_sign_ins: OnSignIns = Rc::new(move |click, cx| {
+            let _ = workspace.update(cx, |ws, cx| ws.sign_in_home_clusters(click, cx));
+        });
         let page = home::render(
             &self.home_view(cx),
             &actions,
-            &on_sign_in,
+            &SignInClicks {
+                one: on_sign_in,
+                several: on_sign_ins,
+            },
             &self.focus,
             home::HomeScroll {
                 scope: &self.home_focus,
@@ -1465,7 +1518,7 @@ impl Workspace {
     #[cfg(any(test, feature = "automation"))]
     pub(super) fn home_state(&self, cx: &App) -> super::super::view_state::Main {
         use super::super::view_state::{
-            HomeCardState, HomeRowState, HomeSetState, Main, level_name,
+            HomeCardState, HomeRowState, HomeSetState, HomeSignInsState, Main, level_name,
         };
         if let Some(dashboard) = &self.home.dashboard {
             return Main::SetDashboard {
@@ -1498,6 +1551,24 @@ impl Workspace {
             healthy_expanded: view.healthy_expanded,
             folded_healthy,
             problems: view.problems.view_state(),
+            sign_ins: Box::new(HomeSignInsState {
+                groups: view
+                    .sign_ins
+                    .groups
+                    .iter()
+                    .map(|group| (group.label(), group.text()))
+                    .collect(),
+                queue: view
+                    .sign_ins
+                    .queue
+                    .as_ref()
+                    .map(|queue| queue.now.iter().chain(&queue.lines).cloned().collect()),
+                asks: view
+                    .sign_ins
+                    .queue
+                    .as_ref()
+                    .and_then(|queue| Some(queue.asks.as_ref()?.0.clone())),
+            }),
             watched: view
                 .watched
                 .iter()

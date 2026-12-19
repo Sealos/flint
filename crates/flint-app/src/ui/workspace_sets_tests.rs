@@ -4167,6 +4167,7 @@ async fn home_with_problem_also_on(
                 saved: true,
                 route: None,
                 grant_route: None,
+                credential: None,
             };
             (cluster.to_owned(), view)
         })

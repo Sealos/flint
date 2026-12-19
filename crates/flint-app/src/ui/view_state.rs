@@ -749,6 +749,8 @@ pub enum Main {
         folded_healthy: usize,
         /// The saved cluster sets, worst first.
         sets: Vec<HomeSetState>,
+        /// The sign-ins of several watched clusters at once.
+        sign_ins: Box<HomeSignInsState>,
         /// The clusters kept watching, in sidebar order, each with its card.
         watched: Vec<HomeCardState>,
         /// The other clusters, in sidebar order.
@@ -798,6 +800,17 @@ pub struct RecordingState {
     pub target: String,
     pub running: bool,
     pub starred: bool,
+}
+
+/// The home screen's sign-ins of several watched clusters at once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct HomeSignInsState {
+    /// Each group's button, and what its click agrees to.
+    pub groups: Vec<(String, String)>,
+    /// How the sign-in queue goes, line by line, while there is one.
+    pub queue: Option<Vec<String>>,
+    /// The button of what the queue asks for, if it does.
+    pub asks: Option<String>,
 }
 
 /// One saved cluster set on the home screen.

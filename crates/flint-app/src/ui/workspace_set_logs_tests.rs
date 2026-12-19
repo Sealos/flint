@@ -33,6 +33,7 @@ fn watching(feed_up: bool) -> KeepWatchView {
         saved: true,
         route: None,
         grant_route: None,
+        credential: None,
     }
 }
 

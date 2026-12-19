@@ -31,6 +31,7 @@ use super::dashboard::cross_cluster::CrossClusterProblems;
 use super::fleet_view::home::HomeFleet;
 use super::focus::{AfterMove, RevealBlocks, Reveals, cycle_focus_within, link_focus_then};
 use super::home_sets::{self, HomeSet};
+use super::home_sign_in::{self, HomeSignIns, SignInClicks};
 use super::home_summary;
 use super::home_table::{self, CoverageFilter, HomeFilter, SeverityFilter, TableRow, TableSort};
 use super::keep_watching;
@@ -182,6 +183,9 @@ pub(super) struct CardSignIn {
     pub definition: Option<u64>,
     /// [`KeepWatchView::shown_sign_in`].
     pub shown: Option<u64>,
+    /// Background sign-in is allowed for it and only waits for this: a sign-in that works
+    /// resumes it ([`home_sign_in::afterwards`]).
+    pub resumes: bool,
 }
 
 /// The route a card is drawn for: the cluster's server with its proxy as the kubeconfig names
@@ -228,6 +232,8 @@ pub(super) fn card_sign_in(
         server: server.to_owned(),
         definition: view.definition,
         shown: view.shown_sign_in,
+        // Its consent stands: without one, or with a voided one, it is `NeedsConfirming`.
+        resumes: view.status == KeepWatching::SignInNeeded,
     }))
 }
 
@@ -787,6 +793,8 @@ pub(super) struct HomeView<'a> {
     pub since_last_looked: Option<SinceLastLooked>,
     /// Why the last Sign in was refused.
     pub error: Option<String>,
+    /// The sign-ins of several clusters at once (#1306).
+    pub sign_ins: HomeSignIns,
 }
 
 impl HomeView<'_> {
@@ -869,7 +877,8 @@ pub(super) fn sign_in_button(target: &CardSignIn, shown: &str, on_sign_in: &OnSi
     .label("Sign in once")
     .accessibility_label(format!("Sign in once to {shown}"))
     .tooltip(format!(
-        "Run {shown}'s sign-in command once, now. Nothing is saved, and nothing runs it again."
+        "Run {shown}'s sign-in command once, now. {}",
+        home_sign_in::afterwards(&[(shown.to_owned(), target.resumes)])
     ))
     // not-an-action: the click is the consent for one sign-in run.
     .on_click(move |_, _, cx| {
@@ -1520,7 +1529,7 @@ fn focus_problems(
 pub(super) fn render(
     view: &HomeView<'_>,
     actions: &CardActions,
-    on_sign_in: &OnSignIn,
+    clicks: &SignInClicks,
     focus: &FocusHandle,
     HomeScroll {
         scope,
@@ -1533,6 +1542,7 @@ pub(super) fn render(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    let on_sign_in = &clicks.one;
     let mut reveals = Reveals::new(blocks, scroll);
     let compact = view.layout == HomeLayout::Compact;
     let summary_filter = view.summary_filter();
@@ -1793,6 +1803,10 @@ pub(super) fn render(
                     .test_support(),
             );
         }
+        // Over the clusters it is for, whose own rows still offer each one's sign-in.
+        if let Some(sign_ins) = home_sign_in::render(&view.sign_ins, &clicks.several, theme) {
+            watched_section = watched_section.child(reveals.block("sign-ins", sign_ins, cx));
+        }
         // Those that need attention are compact rows above the cards or table, in the view's
         // order, and Home's filters apply to them as to the rest.
         if !order.rows.is_empty() {
@@ -2034,6 +2048,7 @@ mod tests {
             saved: false,
             route: None,
             grant_route: None,
+            credential: None,
         }
     }
 
@@ -2371,8 +2386,13 @@ mod tests {
                 server: "https://127.0.0.1:6443".to_owned(),
                 definition: Some(7),
                 shown: Some(9),
+                resumes: false,
             }
         );
+        // Background sign-in allowed, and only waiting for this: its tooltip says it resumes.
+        plugin.status = KeepWatching::SignInNeeded;
+        let resuming = card_sign_in("eks", Some(&plugin), server, route, false);
+        assert!(matches!(resuming, Some(Ok(it)) if it.resumes));
         // Signed in elsewhere, no server, or not drawn with a plugin definition: nothing.
         assert!(card_sign_in("eks", Some(&plugin), server, route, true).is_none());
         assert!(card_sign_in("eks", Some(&plugin), None, route, false).is_none());
@@ -2526,6 +2546,7 @@ mod tests {
                 server: "https://127.0.0.1:6443".to_owned(),
                 definition: Some(7),
                 shown: Some(9),
+                resumes: false,
             }
         }
 
@@ -2563,9 +2584,10 @@ mod tests {
                         filter: Default::default(),
                         since_last_looked: None,
                         error: None,
+                        sign_ins: Default::default(),
                     },
                     &actions,
-                    &sign_in,
+                    &super::SignInClicks::one(&sign_in),
                     &focus,
                     HomeScroll {
                         scope: &focus,
@@ -2757,9 +2779,10 @@ mod tests {
                         filter: Default::default(),
                         since_last_looked: None,
                         error: None,
+                        sign_ins: Default::default(),
                     },
                     &actions,
-                    &on_sign_in,
+                    &super::SignInClicks::one(&on_sign_in),
                     &focus,
                     HomeScroll {
                         scope: &focus,
@@ -2921,9 +2944,10 @@ mod tests {
                         filter: Default::default(),
                         since_last_looked: None,
                         error: None,
+                        sign_ins: Default::default(),
                     },
                     &actions,
-                    &on_sign_in,
+                    &super::SignInClicks::one(&on_sign_in),
                     &self.focus,
                     HomeScroll {
                         scope: &self.focus,
@@ -3098,9 +3122,10 @@ mod tests {
                         filter: Default::default(),
                         since_last_looked: None,
                         error: None,
+                        sign_ins: Default::default(),
                     },
                     &actions,
-                    &on_sign_in,
+                    &super::SignInClicks::one(&on_sign_in),
                     &self.focus,
                     HomeScroll {
                         scope: &self.focus,
@@ -3449,6 +3474,79 @@ mod tests {
         assert_eq!(
             coverage.no_problem_data(),
             "Sign in to prod to check its problems. 1 cluster is still starting."
+        );
+    }
+
+    // #1306: once signed in, a cluster with kinds it may not read is told apart from one whose
+    // sign-in failed, also when it may read none.
+    #[test]
+    fn a_finished_sign_in_queue_names_what_cannot_be_checked() {
+        use super::home_sign_in::QueuePanel;
+        use flint_core::keep_watching::{SignInQueueView, SignInResult};
+        let watching = KeepWatching::Watching;
+        let cards = cards(&[
+            spec("full", watching, CardState::Live, None),
+            spec(
+                "some",
+                watching,
+                CardState::Partial("No Secrets.".into()),
+                None,
+            ),
+            spec(
+                "none",
+                watching,
+                CardState::Unavailable("Forbidden.".into()),
+                None,
+            ),
+            spec(
+                "again",
+                KeepWatching::SignInNeeded,
+                CardState::Blocked("out".into()),
+                None,
+            ),
+        ]);
+        let watched = views(&cards);
+        let signed_in = |names: &[&str]| SignInQueueView {
+            id: 1,
+            running: None,
+            waiting: Vec::new(),
+            asks: None,
+            finished: names
+                .iter()
+                .map(|name| ((*name).to_owned(), SignInResult::SignedIn))
+                .collect(),
+            stopped: None,
+        };
+        let panel = |queue: &SignInQueueView| QueuePanel::new(queue, &watched, str::to_owned);
+
+        let mut queue = signed_in(&["full", "some", "none", "again"]);
+        queue
+            .finished
+            .push(("bad".to_owned(), SignInResult::Failed));
+        let why = flint_core::cluster::SafeErrorText::reduced("no answer");
+        queue
+            .finished
+            .push(("away".to_owned(), SignInResult::Unread(why)));
+        assert_eq!(
+            panel(&queue).unwrap().lines,
+            [
+                "Signed in to full.",
+                "Signed in to some. No Secrets.",
+                "Signed in to none. Forbidden.",
+                "The sign-in of away ran, but it can't be read: no answer",
+                "Sign-in failed for bad.",
+            ]
+        );
+        assert_eq!(panel(&signed_in(&["again"])), None, "nothing to say");
+
+        let mut carried = cards.clone();
+        carried[1].carried = true;
+        let watched = views(&carried);
+        let panel = QueuePanel::new(&signed_in(&["some"]), &watched, str::to_owned);
+        assert_eq!(
+            panel.unwrap().lines,
+            ["Signed in to some."],
+            "read before it"
         );
     }
 

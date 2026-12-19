@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use flint_core::SignInWait;
-use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching, WatchedCluster};
+use flint_core::keep_watching::{
+    BackgroundSignIn, KeepWatchView, KeepWatching, SharedCredential, SignInAsk, SignInQueueView,
+    SignInResult, SignInTarget, WatchedCluster,
+};
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext, px, size};
 use serde_json::json;
@@ -13,8 +16,10 @@ use serde_json::json;
 use crate::ui::registry;
 #[cfg(feature = "automation")]
 use crate::ui::support_tests::serve_pods;
-use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace, standard_sections};
-use crate::ui::view_state::{AppState, Focus, HomeCardState, HomeRowState, Main};
+use crate::ui::support_tests::{
+    TestWorkspace, WAIT, open_workspace, open_workspace_with, standard_sections,
+};
+use crate::ui::view_state::{AppState, Focus, HomeCardState, HomeRowState, HomeSignInsState, Main};
 
 fn state(cx: &mut TestAppContext, t: &TestWorkspace) -> AppState {
     let workspace = t.workspace.clone();
@@ -60,6 +65,7 @@ fn view(status: KeepWatching) -> KeepWatchView {
         saved: false,
         route: None,
         grant_route: None,
+        credential: None,
     }
 }
 
@@ -1885,4 +1891,213 @@ async fn home_since_last_looked_shows_earlier_run_incidents_and_clears_on_acknow
         let acked = recent.iter().find(|r| r.tag == new_tag).unwrap();
         assert!(acked.acknowledged);
     });
+}
+
+/// Every context of the test workspace kept watching on its own route, waiting for a sign-in
+/// through the plugin run its entry in `runs` names: (cluster, command, source, execution).
+fn keep_watching_plugins(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    runs: &[(&str, &str, u64, u64)],
+) {
+    t.model.update(cx, |model, cx| {
+        let mut views = BTreeMap::new();
+        let mut settings = (*model.settings).clone();
+        settings.watched_clusters.clear();
+        for (cluster, command, source, execution) in runs {
+            let summary = model.clusters.iter().find(|c| c.info.name == *cluster);
+            let route = summary.and_then(|c| c.info.grant_server()).unwrap();
+            settings
+                .watched_clusters
+                .push(WatchedCluster::new(*cluster, &route));
+            let view = KeepWatchView {
+                command: Some((*command).to_owned()),
+                credential: Some(SharedCredential {
+                    source: *source,
+                    execution: *execution,
+                }),
+                route: Some(route),
+                ..plugin_view(KeepWatching::SignInNeeded, BackgroundSignIn::Off)
+            };
+            views.insert((*cluster).to_owned(), view);
+        }
+        model.settings = Arc::new(settings);
+        model.set_keep_watching_for_test(views);
+        cx.notify();
+    });
+}
+
+fn sign_ins(cx: &mut TestAppContext, t: &TestWorkspace) -> HomeSignInsState {
+    render(cx, t);
+    let Main::Home { sign_ins, .. } = state(cx, t).main else {
+        panic!("not the home screen");
+    };
+    *sign_ins
+}
+
+/// A workspace on Home with three clusters, none selected.
+async fn three_clusters(cx: &mut TestAppContext, dir: &std::path::Path) -> TestWorkspace {
+    let contexts: String = ["one", "two", "three"]
+        .iter()
+        .map(|name| format!("- name: {name}\n  context:\n    cluster: {name}\n    user: {name}\n"))
+        .collect();
+    let clusters: String = ["one", "two", "three"]
+        .iter()
+        .map(|name| format!("- name: {name}\n  cluster:\n    server: https://{name}.example\n"))
+        .collect();
+    let users: String = ["one", "two", "three"]
+        .iter()
+        .map(|name| format!("- name: {name}\n  user: {{}}\n"))
+        .collect();
+    let yaml = format!(
+        "apiVersion: v1\nkind: Config\nclusters:\n{clusters}users:\n{users}contexts:\n{contexts}"
+    );
+    open_workspace_with(cx, dir, |dir, _| {
+        let path = dir.join("three-clusters");
+        std::fs::write(&path, yaml).unwrap();
+        vec![path]
+    })
+    .await
+}
+
+// covers UP-123: clusters signing in with one exec definition share one Sign in, which names them
+// and their command. One with another definition is in no group with them (#1306).
+#[gpui_kit::test]
+async fn clusters_sharing_a_credential_sign_in_together(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = three_clusters(cx, dir.path()).await;
+    keep_watching_plugins(
+        cx,
+        &t,
+        &[
+            ("one", "gke-auth", 1, 1),
+            ("two", "gke-auth", 1, 1),
+            ("three", "aws eks", 2, 2),
+        ],
+    );
+
+    let shown_ins = sign_ins(cx, &t);
+    assert_eq!(shown_ins.groups.len(), 1, "{shown_ins:?}");
+    let (label, text) = &shown_ins.groups[0];
+    assert_eq!(label, "Sign in to these 2");
+    assert!(
+        text.contains("Runs gke-auth once for one and two,"),
+        "{text}"
+    );
+    assert!(!text.contains("three"), "{text}");
+    assert!(shown(cx, &t, "home-sign-ins-0"));
+    for cluster in ["one", "two", "three"] {
+        assert!(offers_sign_in(cx, &t, cluster), "{cluster} keeps its own");
+    }
+
+    // One source, run another way for the third: in the group, but not under its first consent.
+    keep_watching_plugins(
+        cx,
+        &t,
+        &[
+            ("one", "aws one", 1, 1),
+            ("two", "aws one", 1, 1),
+            ("three", "aws three", 1, 3),
+        ],
+    );
+    let (label, text) = sign_ins(cx, &t).groups.remove(0);
+    assert_eq!(label, "Sign in to these 3");
+    assert!(
+        text.contains("Runs aws one once for one and two,"),
+        "{text}"
+    );
+    assert!(text.contains("Asks again before three,"), "{text}");
+
+    // A group of one is that cluster's own Sign in once.
+    keep_watching_plugins(cx, &t, &[("one", "aws", 1, 1), ("three", "aws", 2, 2)]);
+    assert!(sign_ins(cx, &t).groups.is_empty());
+}
+
+// While the queue goes on Home says where it is and offers no second one. It names the next
+// consent before asking for it, and its Stop goes to the core.
+#[gpui_kit::test]
+async fn the_sign_in_queue_shows_its_progress_and_asks(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = three_clusters(cx, dir.path()).await;
+    let runs = [
+        ("one", "aws one", 1, 1),
+        ("two", "aws one", 1, 1),
+        ("three", "aws three", 1, 3),
+    ];
+    keep_watching_plugins(cx, &t, &runs);
+    let queue = SignInQueueView {
+        id: 4,
+        running: Some("one".to_owned()),
+        waiting: vec!["two".to_owned(), "three".to_owned()],
+        asks: None,
+        finished: Vec::new(),
+        stopped: None,
+    };
+    let set = |cx: &mut TestAppContext, queue: &SignInQueueView| {
+        t.model.update(cx, |model, cx| {
+            model.set_sign_in_queue_for_test(Some(queue.clone()));
+            cx.notify();
+        });
+    };
+
+    set(cx, &queue);
+    let going = sign_ins(cx, &t);
+    assert!(going.groups.is_empty(), "one queue at a time");
+    assert_eq!(
+        going.queue.unwrap(),
+        ["Signing in to one. Then two and three."]
+    );
+    assert_eq!(going.asks, None);
+    assert!(!shown(cx, &t, "home-sign-ins-allow"));
+
+    let target = SignInTarget {
+        cluster: "three".to_owned(),
+        server: "https://three.example".to_owned(),
+        definition: Some(1),
+        shown: Some(7),
+    };
+    let asking = SignInQueueView {
+        running: None,
+        waiting: vec!["three".to_owned()],
+        asks: Some(SignInAsk {
+            command: "aws three".to_owned(),
+            targets: vec![target],
+            again: false,
+        }),
+        finished: vec![("two".to_owned(), SignInResult::Failed)],
+        ..queue.clone()
+    };
+    set(cx, &asking);
+    let asks = sign_ins(cx, &t);
+    assert_eq!(
+        asks.queue.unwrap(),
+        [
+            "Next runs aws three once for three.",
+            "Sign-in failed for two."
+        ]
+    );
+    assert_eq!(asks.asks.as_deref(), Some("Sign in to three"));
+    assert!(shown(cx, &t, "home-sign-ins-allow"));
+
+    dispatch(cx, &t, "workspace::StopHomeSignIns", json!(null));
+    t.model.read_with(cx, |model, _| {
+        assert!(matches!(
+            model.sent.last(),
+            Some(flint_core::Command::StopSignInQueue(4))
+        ));
+    });
+
+    let stopped = SignInQueueView {
+        waiting: Vec::new(),
+        asks: None,
+        stopped: Some("\"three\" changed.".to_owned()),
+        ..asking
+    };
+    set(cx, &stopped);
+    let over = sign_ins(cx, &t);
+    assert_eq!(
+        over.queue.unwrap()[0],
+        "Stopped, and nothing more runs. \"three\" changed."
+    );
+    assert_eq!(over.groups.len(), 1, "what still needs it is offered again");
 }
