@@ -15,10 +15,11 @@ use flint_core::fleet::{
 use flint_core::fleet_connect::{FleetConnectTarget, FleetConnection, FleetSignIn, FleetSlotState};
 use flint_core::handle::{AdmittedMember, Command, CoreHandle, Event, MemberStatus};
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatching, SignInTarget};
+use flint_core::logs::{LogOptions, LogState, LogTarget};
 use flint_core::port_forward::{ForwardRequest, ForwardState, ForwardTarget, PortForward};
 use flint_core::settings::ClusterPin;
-use flint_core::{ConnectionIdentity, ConnectionState, KindId, Settings};
-use flint_e2e::fake_api::{FakeApiServer, Fault, Gvr, Options, Rollouts};
+use flint_core::{ConnectionIdentity, ConnectionState, KindId, LogSession, Settings};
+use flint_e2e::fake_api::{ContainerLog, FakeApiServer, FakePod, Fault, Gvr, Options, Rollouts};
 use serde_json::{Value, json};
 
 #[allow(dead_code)]
@@ -809,6 +810,136 @@ async fn a_port_forward_started_meanwhile_keeps_its_connection() {
         drop(forward);
         eventually(async || !kept.writable("b").await).await;
     }
+}
+
+/// `b`, disconnected and still watched, connected for an action that has ended, its connection
+/// left to a port-forward that started meanwhile, with a log tab open on it.
+async fn left_to_a_forward() -> (Kept, PortForward, LogSession) {
+    let kept = Kept::start(&[("b", Static)]).await;
+    let server = kept.server("b");
+    server.add_pod(FakePod::new("demo", "talker", &["app"]));
+    kept.handle()
+        .send(Command::DisconnectCluster("b".to_owned()));
+    kept.until_watched("b").await;
+    let connection = kept.connect(&["b"]).await.unwrap();
+    until_connected(&connection, &["b"]).await;
+    let forward = forward(&kept, "b");
+    assert_eq!(until_started(&forward).await, ForwardState::Listening);
+    let target = LogTarget {
+        namespace: "demo".into(),
+        pod: "talker".into(),
+        container: None,
+    };
+    let logs = kept.handle().open_logs("b", target, LogOptions::default());
+    server.wait_for_log_streams(1, WAIT).await.unwrap();
+
+    drop(connection);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(forward.snapshot().state, ForwardState::Listening);
+    assert!(kept.writable("b").await, "the forward keeps the connection");
+    (kept, forward, logs)
+}
+
+/// Breaks the log tab's stream on `b`, so that it looks its cluster's connection up again, and
+/// waits for what comes of it: why it ended, or `None` once it streams again.
+async fn logs_look_up_again(kept: &Kept, logs: &mut LogSession) -> Option<String> {
+    let server = kept.server("b");
+    let before = server.log_requests().len();
+    let log = ContainerLog::new("demo", "talker");
+    assert_eq!(server.drop_log_streams(&log), 1);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let LogState::Ended { error, .. } = &logs.latest().state {
+                return Some(error.clone().unwrap_or_default());
+            }
+            if server.log_requests().len() > before {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the log tab looks its cluster up again")
+}
+
+// covers UP-103, UP-24: a cluster disconnected before the action is so again once the last
+// port-forward that kept its connection ends: an open log tab does not connect it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnect_holds_again_once_a_port_forward_lets_go() {
+    let (kept, first, mut logs) = left_to_a_forward().await;
+    let last = forward(&kept, "b");
+    assert_eq!(until_started(&last).await, ForwardState::Listening);
+
+    drop(first);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(last.snapshot().state, ForwardState::Listening);
+    assert!(kept.writable("b").await, "the last one still needs it");
+
+    drop(last);
+    eventually(async || !kept.writable("b").await).await;
+    let why = logs_look_up_again(&kept, &mut logs).await;
+    assert!(
+        why.as_ref().is_some_and(|why| why.contains("disconnected")),
+        "{why:?}"
+    );
+    tokio::time::sleep(QUIET).await;
+    assert!(!kept.writable("b").await, "nothing connected it again");
+    kept.until_watched("b").await;
+
+    // Choosing it again does.
+    kept.handle().send(Command::Activate("b".to_owned()));
+    eventually(async || kept.writable("b").await).await;
+}
+
+// A second action on the cluster, while the port-forward still has its connection, changes none
+// of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnect_holds_again_after_a_second_action_too() {
+    let (kept, forward, mut logs) = left_to_a_forward().await;
+    let connection = kept.connect(&["b"]).await.unwrap();
+    until_connected(&connection, &["b"]).await;
+    drop(forward);
+    tokio::time::sleep(QUIET).await;
+    assert!(kept.writable("b").await, "the second action goes on");
+
+    drop(connection);
+    eventually(async || !kept.writable("b").await).await;
+    let why = logs_look_up_again(&kept, &mut logs).await;
+    assert!(why.is_some_and(|why| why.contains("disconnected")));
+}
+
+// The person chose the cluster again while the port-forward ran: it is not disconnected later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnect_is_over_once_the_cluster_is_selected_meanwhile() {
+    let (kept, forward, mut logs) = left_to_a_forward().await;
+    for name in ["b", "a"] {
+        kept.handle().send(Command::Activate(name.to_owned()));
+        eventually(async || {
+            let said = said(&kept.events).await;
+            (said.iter()).any(|event| matches!(event, Event::ActiveChanged(Some(id)) if id == name))
+        })
+        .await;
+    }
+    assert_eq!(forward.snapshot().state, ForwardState::Listening);
+
+    drop(forward);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(logs_look_up_again(&kept, &mut logs).await, None);
+}
+
+// The same for one opened in a cluster set that is closed before the port-forward ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnect_is_over_once_the_cluster_is_opened_in_a_set_meanwhile() {
+    let (kept, forward, mut logs) = left_to_a_forward().await;
+    let pins = ["a", "b"].map(|name| ClusterPin::new(name, kept.server(name).url()));
+    let opened = kept.handle().open_running_set(pins.into()).await.unwrap();
+    assert_eq!(opened.members.len(), 2);
+    kept.handle().send(Command::SetRunningSet(Vec::new()));
+    eventually(async || kept.handle().running_set().await.is_empty()).await;
+
+    drop(forward);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(logs_look_up_again(&kept, &mut logs).await, None);
 }
 
 // covers UP-103, UP-24: no port-forward starts on a connection a click signed in for the action
