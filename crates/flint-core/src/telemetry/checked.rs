@@ -61,7 +61,11 @@ pub struct CheckedObjects {
 
 impl CheckedObjects {
     /// Records `items` as what was judged of `kind`. `None` records nothing.
-    pub(super) fn record<K: Resource>(&mut self, kind: WatchedKind, items: Option<&[K]>) {
+    pub(super) fn record<'a, K: Resource + 'a>(
+        &mut self,
+        kind: WatchedKind,
+        items: Option<impl IntoIterator<Item = &'a K> + Copy>,
+    ) {
         let keys = items
             .into_iter()
             .flatten()
@@ -176,7 +180,7 @@ mod tests {
         assert!(!snapshot.healthy_workload(WorkloadKind::Deployment, "demo", "web"));
         snapshot.kinds[WatchedKind::Pods as usize].1 = KindCheck::Current;
         assert!(snapshot.healthy_workload(WorkloadKind::Deployment, "demo", "web"));
-        checked.record::<Deployment>(kind, None);
+        checked.record(kind, None::<&[Deployment]>);
         assert!(!checked.saw_workload(kind, "demo", "web"));
     }
 

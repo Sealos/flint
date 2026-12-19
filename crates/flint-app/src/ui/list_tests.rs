@@ -1220,6 +1220,53 @@ async fn an_outage_without_rows_says_reconnecting_not_loading(cx: &mut TestAppCo
 
 // covers UP-27
 #[gpui_kit::test]
+async fn live_waits_for_the_recovered_rows_even_if_the_outage_is_coalesced(
+    cx: &mut TestAppContext,
+) {
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    let rows = [("demo", "web", 0)];
+    list.update(cx, |list, cx| {
+        list.set_snapshot(pods(&rows, SyncState::Synced, 1), cx)
+    });
+    cx.wait_for(window, WAIT, |_, cx| {
+        list.read(cx).shown.version == 1 && !list.read(cx).computing
+    })
+    .await;
+    let permits = list.update(cx, |list, _| list.hold_computes());
+    list.update(cx, |list, cx| {
+        list.set_snapshot(pods(&rows, SyncState::Synced, 2), cx);
+        list.set_snapshot(pods(&rows, SyncState::Reconnecting { error: None }, 3), cx);
+        assert_eq!(list.view_state().sync, "reconnecting");
+        assert!(
+            list.view_state()
+                .banners
+                .iter()
+                .any(|b| b.id == "list-banner")
+        );
+        list.set_snapshot(pods(&[], SyncState::Synced, 4), cx);
+        assert_eq!(list.view_state().sync, "reconnecting");
+    });
+    permits.try_send(()).unwrap();
+    cx.wait_for(window, WAIT, |_, cx| list.read(cx).shown.version == 2)
+        .await;
+    list.update(cx, |list, _| {
+        assert_eq!(list.view_state().sync, "reconnecting")
+    });
+    drop(permits);
+    cx.wait_for(window, WAIT, |_, cx| {
+        let view = list.read(cx).view_state();
+        view.total == 0 && view.sync == "live"
+    })
+    .await;
+    list.update(cx, |list, cx| {
+        list.set_snapshot(pods(&[], SyncState::Reconnecting { error: None }, 5), cx);
+        assert_eq!(list.view_state().placeholder, Some("reconnecting"));
+    });
+}
+
+// covers UP-27
+#[gpui_kit::test]
 async fn a_denied_list_checks_access_then_says_no_access(cx: &mut TestAppContext) {
     let (core, _dir) = core();
     let (window, list) = open(cx, core);

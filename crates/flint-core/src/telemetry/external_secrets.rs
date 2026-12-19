@@ -137,8 +137,8 @@ fn kind_read<K: Tracked, T: Clone>(
         KindCheck::Current => KindRead::Listed(
             store
                 .current()
-                .unwrap_or_default()
-                .iter()
+                .into_iter()
+                .flatten()
                 .filter_map(model)
                 .cloned()
                 .collect(),
@@ -226,9 +226,38 @@ type TargetName = (String, String);
 
 #[derive(Debug, Default)]
 pub(super) struct TargetChecks {
-    /// When each answer came (monotonic, for pacing; wall clock, to compare with a sync).
-    results: BTreeMap<TargetName, (Instant, Timestamp, TargetPresence)>,
+    results: TargetResults,
     cursor: Option<TargetName>,
+}
+
+/// When an answer came (monotonic, for pacing; wall clock, to compare with a sync), and the answer.
+type TargetAnswer = (Instant, Timestamp, TargetPresence);
+
+/// The answers held. A snapshot shares them: the first change after it copies the map, which
+/// happens at most once per pass and only as answers come, not on watch updates. The names are
+/// shared even then.
+#[derive(Clone, Debug, Default)]
+struct TargetResults(Arc<BTreeMap<Arc<TargetName>, TargetAnswer>>);
+
+impl TargetResults {
+    fn get(&self, target: &TargetName) -> Option<&TargetAnswer> {
+        self.0.get(target)
+    }
+
+    fn insert(&mut self, target: TargetName, answer: TargetAnswer) {
+        Arc::make_mut(&mut self.0).insert(Arc::new(target), answer);
+    }
+
+    fn retain(&mut self, keep: impl Fn(&TargetName, &TargetAnswer) -> bool) {
+        if !self.0.iter().all(|(target, answer)| keep(target, answer)) {
+            Arc::make_mut(&mut self.0).retain(|target, answer| keep(target, answer));
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
 }
 
 const TARGET_BATCH: usize = 24;
@@ -240,6 +269,14 @@ const BATCH_GAP: Duration = Duration::from_secs(5);
 const TARGET_MIN_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 impl TargetChecks {
+    /// The answers as they are now, sharing them.
+    pub(super) fn snapshot(&self) -> Self {
+        Self {
+            results: self.results.clone(),
+            cursor: None,
+        }
+    }
+
     fn get(&self, namespace: &str, name: &str) -> Option<(Timestamp, &TargetPresence)> {
         self.results
             .get(&(namespace.to_owned(), name.to_owned()))
@@ -436,6 +473,29 @@ mod tests {
         names.sort_unstable();
         assert_eq!(names, ["newer", "older"]);
         assert_eq!(inventory.secrets.exists("demo", "shared"), None);
+    }
+
+    #[test]
+    fn a_snapshot_keeps_the_answers_of_its_moment() {
+        let target = |name: &str| ("demo".to_owned(), name.to_owned());
+        let answer = |presence| (Instant::now(), Timestamp::now(), presence);
+        let mut stores = Stores::default();
+        let results = &mut stores.secret_targets.results;
+        results.insert(target("a"), answer(TargetPresence::Absent));
+        let snapshot = stores.snapshot();
+        let results = &mut stores.secret_targets.results;
+        results.insert(target("a"), answer(TargetPresence::Present));
+        results.insert(target("b"), answer(TargetPresence::Present));
+        let then = &snapshot.secret_targets;
+        assert_eq!(then.get("demo", "a").unwrap().1, &TargetPresence::Absent);
+        assert!(then.get("demo", "b").is_none());
+        let held = &stores.secret_targets;
+        assert_eq!(held.get("demo", "a").unwrap().1, &TargetPresence::Present);
+        // Dropping what no pass asks for any more leaves the snapshot alone too.
+        let later = Instant::now() + TARGET_MIN_INTERVAL;
+        stores.secret_targets.next(BTreeMap::new(), later);
+        assert_eq!(stores.secret_targets.results.len(), 0);
+        assert!(snapshot.secret_targets.get("demo", "a").is_some());
     }
 
     // covers UP-141

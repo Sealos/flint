@@ -67,20 +67,13 @@ impl RequestWatch {
         let opened = self.opened.clone();
         let current = Arc::new(AtomicBool::new(true));
         let report = Reports {
-            totals: totals.clone(),
+            totals,
             current: current.clone(),
         };
         let task = tokio::spawn(async move {
-            loop {
-                while totals.receiver_count() == 0 {
-                    opened.notified().await;
-                }
-                tokio::select! {
-                    () = idle(&totals, &opened) => {}
-                    () = source.run(scope.clone(), &report) => break,
-                }
-                report.send(NamespaceRequests::default());
-            }
+            report
+                .while_observed(&opened, || source.run(scope.clone(), &report))
+                .await;
         });
         self.running = Some((task, current));
     }
@@ -123,13 +116,33 @@ pub(crate) async fn idle<T>(totals: &watch::Sender<T>, opened: &Notify) {
     }
 }
 
-struct Reports {
-    totals: watch::Sender<Arc<NamespaceRequests>>,
-    current: Arc<AtomicBool>,
+type Reports = NamespaceReports<NamespaceRequests>;
+
+/// Both namespace feeds retain a task through brief view changes. Clear values
+/// after the idle grace and reject late results from an old connection.
+pub(crate) struct NamespaceReports<T> {
+    pub(crate) totals: watch::Sender<Arc<T>>,
+    pub(crate) current: Arc<AtomicBool>,
 }
 
-impl Reports {
-    fn send(&self, next: NamespaceRequests) {
+impl<T: Default + PartialEq> NamespaceReports<T> {
+    pub(crate) async fn while_observed<F: Future<Output = ()>>(
+        &self,
+        opened: &Notify,
+        run: impl Fn() -> F,
+    ) {
+        loop {
+            while self.totals.receiver_count() == 0 {
+                opened.notified().await;
+            }
+            tokio::select! {
+                () = idle(&self.totals, opened) => self.send(T::default()),
+                () = run() => return,
+            }
+        }
+    }
+
+    pub(crate) fn send(&self, next: T) {
         self.totals.send_if_modified(|old| {
             if !self.current.load(Ordering::Acquire) || **old == next {
                 return false;
