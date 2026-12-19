@@ -11,6 +11,7 @@ use flint_core::fleet::{FleetAction, FleetCancel, FleetObject, FleetPlan, FleetP
 use flint_core::fleet_connect::{FleetConnectTarget, FleetConnection, FleetSignIn, FleetSlotState};
 use flint_core::handle::{AdmittedMember, Command, CoreHandle, Event};
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatching, SignInTarget};
+use flint_core::port_forward::{ForwardRequest, ForwardState, ForwardTarget};
 use flint_core::settings::ClusterPin;
 use flint_core::{ConnectionIdentity, ConnectionState, KindId, Settings};
 use flint_e2e::fake_api::{FakeApiServer, Fault, Gvr, Options, Rollouts};
@@ -239,18 +240,23 @@ impl Kept {
     }
 
     /// The review of scaling the Deployment to 5 on `names`, each bound to the connection drawn.
-    async fn review(&self, names: &[&str]) -> FleetPreview {
+    async fn review(&self, names: &[&str]) -> Result<FleetPreview, String> {
         let mut drawn = Vec::new();
         for name in names {
             let pin = ClusterPin::new(*name, self.server(name).url());
             drawn.push((pin, Some(self.drawn(name).await)));
         }
-        let admitted = self
-            .handle()
-            .preview_running_set_drawn(drawn.clone())
-            .await
-            .unwrap();
-        let members: Vec<AdmittedMember> = admitted.members;
+        // Admitted with one more: a set holds at least two. Only `names` are in the plan.
+        let mut pins = drawn.clone();
+        let beside = self.contexts.iter().find(|(n, ..)| !names.contains(n));
+        let (beside, server, _) = beside.unwrap();
+        pins.push((
+            ClusterPin::new(*beside, server.url()),
+            Some(self.drawn(beside).await),
+        ));
+        let admitted = self.handle().preview_running_set_drawn(pins).await?;
+        let mut members: Vec<AdmittedMember> = admitted.members;
+        members.retain(|member| names.contains(&member.context()));
         let object = FleetObject {
             kind: KindId::new("apps", "deployments"),
             namespace: Some("demo".to_owned()),
@@ -262,12 +268,14 @@ impl Kept {
                 .with_drawn_connection(&pin.context, connection.unwrap())
                 .unwrap();
         }
-        self.handle().preview_fleet(plan).await
+        Ok(self.handle().preview_fleet(plan).await)
     }
 
     /// Whether a write to `name` can be reviewed now.
     async fn writable(&self, name: &str) -> bool {
-        self.review(&[name]).await.entries()[0].refusal().is_none()
+        self.review(&[name])
+            .await
+            .is_ok_and(|review| review.entries()[0].refusal().is_none())
     }
 
     /// Fails if the selection moved since the last look at the events.
@@ -385,7 +393,7 @@ async fn a_watched_cluster_is_written_to_only_while_connected_for_it() {
     held.release();
     until_connected(&connection, &["b"]).await;
 
-    let review = kept.review(&["b"]).await;
+    let review = kept.review(&["b"]).await.unwrap();
     assert_eq!(review.entries()[0].refusal(), None);
     assert_eq!(replicas(kept.server("b")), 2, "a dry run");
     kept.handle()
@@ -462,6 +470,7 @@ async fn a_cluster_changed_while_connecting_is_refused() {
     kept.server("b").clear_faults();
     held.release();
     tokio::time::sleep(QUIET).await;
+    assert!(elsewhere.writes().is_empty());
     assert!(refused(&state(&connection, "b")));
     assert!(!kept.writable("b").await);
 }
@@ -472,7 +481,7 @@ async fn a_cluster_changed_once_connected_is_refused() {
     let kept = Kept::start(&[("b", Static), ("c", Static)]).await;
     let connection = kept.connect(&["b", "c"]).await.unwrap();
     until_connected(&connection, &["b", "c"]).await;
-    let review = kept.review(&["b"]).await;
+    let review = kept.review(&["b"]).await.unwrap();
     let elsewhere = server().await;
 
     kept.repoint("b", &elsewhere).await;
@@ -554,7 +563,7 @@ async fn a_click_runs_the_sign_in_once_and_nothing_does_without() {
 
     click(&connection, &["b"]).await.unwrap();
     until_connected(&connection, &["b"]).await;
-    let review = kept.review(&["b"]).await;
+    let review = kept.review(&["b"]).await.unwrap();
     assert_eq!(review.entries()[0].refusal(), None);
     kept.handle()
         .run_fleet(review, FleetCancel::new(), |_| {})
@@ -728,4 +737,30 @@ async fn a_cluster_selected_meanwhile_stays_connected() {
     drop(connection);
     tokio::time::sleep(QUIET).await;
     assert!(kept.writable("b").await);
+}
+
+// A port-forward started on the connection keeps it until that forward ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_forward_started_meanwhile_keeps_its_connection() {
+    let kept = Kept::start(&[("b", Static)]).await;
+    let connection = kept.connect(&["b"]).await.unwrap();
+    until_connected(&connection, &["b"]).await;
+    let forward = kept.handle().port_forward(ForwardRequest {
+        cluster: "b".into(),
+        namespace: "demo".into(),
+        target: ForwardTarget::Pod("web-69c6f74b8b-qv4xv".into()),
+        remote_port: 8080,
+        local_port: None,
+        server: None,
+        uid: None,
+        on: None,
+    });
+    eventually(async || forward.snapshot().state != ForwardState::Starting).await;
+    assert_eq!(forward.snapshot().state, ForwardState::Listening);
+
+    drop(connection);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(forward.snapshot().state, ForwardState::Listening);
+    drop(forward);
+    eventually(async || !kept.writable("b").await).await;
 }
