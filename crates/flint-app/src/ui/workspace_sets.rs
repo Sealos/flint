@@ -185,6 +185,11 @@ pub(super) struct RunningSet {
     usage: usage::SetUsage,
     building: bool,
     rebuild: bool,
+    /// The last merge failed and was tried again once.
+    merge_failed: bool,
+    /// How many merges of the members were started, for tests of what a covered list costs.
+    #[cfg(test)]
+    merges: usize,
     pub(super) _feeds: Vec<Task<()>>,
     _build: Task<()>,
     _reports: Task<()>,
@@ -1546,6 +1551,9 @@ impl Workspace {
             usage: Default::default(),
             building: false,
             rebuild: false,
+            merge_failed: false,
+            #[cfg(test)]
+            merges: 0,
             _feeds: feeds,
             _build: Task::ready(()),
             _reports: reports,
@@ -1656,8 +1664,44 @@ impl Workspace {
         self.refuse(why, cx);
     }
 
+    /// Whether another view covers the running set's combined list: its dashboard, External
+    /// Secrets, Home, the Alerts inbox, a local screen, a maximized dock, or Settings. A detail
+    /// alone in a narrow window does not count: it depends on the list for whether its object
+    /// is gone, for stepping and for reopening a row, so the list keeps working behind it.
+    fn set_list_covered(&self, cx: &App) -> bool {
+        self.usage_panes_covered(cx) || self.settings_page.open
+    }
+
+    /// Tells the running set's list whether it is covered, as the workspace draws. A list shown
+    /// again merges and computes once, over the newest rows.
+    pub(super) fn follow_set_list(&mut self, cx: &mut Context<Self>) {
+        let shown = !self.set_list_covered(cx);
+        let Some(run) = &mut self.sets.running else {
+            return;
+        };
+        if run.list.read(cx).is_shown() == shown {
+            return;
+        }
+        // The list alone knows whether a merge is owed: it is cleared only by one that counted.
+        let merge = shown && run.list.read(cx).is_source_owed();
+        run.list
+            .update(cx, |list, cx| list.set_shown(shown, merge, cx));
+        if merge {
+            self.rebuild_combined(cx);
+        }
+    }
+
     /// Merges the members off the UI thread; changes during a merge are merged once after it.
     fn rebuild_combined(&mut self, cx: &mut Context<Self>) {
+        let Some(run) = &mut self.sets.running else {
+            return;
+        };
+        // Another view covers the list: nothing is merged for it until it is shown again, when
+        // [`Self::follow_set_list`] asks once for the newest rows.
+        if !run.list.read(cx).is_shown() {
+            run.list.update(cx, |list, _| list.mark_stale());
+            return;
+        }
         let Some(run) = &self.sets.running else {
             return;
         };
@@ -1667,10 +1711,20 @@ impl Workspace {
             }
             return;
         }
+        #[cfg(test)]
+        if let Some(run) = &mut self.sets.running {
+            run.merges += 1;
+        }
+        let Some(run) = &self.sets.running else {
+            return;
+        };
         let members = self.combined_members(&run.snapshots, cx);
         let sources = run.usage.sources.clone();
         let revoked = run.usage.revoked;
         let previous = run.list.read(cx).latest_usage();
+        // When its members were collected, in the list's terms: a list shown again since does
+        // not count it.
+        let span = run.list.read(cx).shown_epoch();
         let job = cx.background_spawn(async move {
             CombinedSource::with_usage_after(members, &sources, Some(&previous))
         });
@@ -1684,8 +1738,32 @@ impl Workspace {
                 let again = std::mem::take(&mut run.rebuild);
                 // Readings taken away while it was built: build again without them.
                 let stale = revoked != run.usage.revoked;
-                if !stale && let Ok(source) = built {
-                    run.list.update(cx, |list, cx| list.set_source(source, cx));
+                match built {
+                    Ok(source) if !stale => {
+                        let counted = run
+                            .list
+                            .update(cx, |list, cx| list.set_source_collected(source, span, cx));
+                        if counted {
+                            run.merge_failed = false;
+                        } else if run.list.read(cx).is_shown() && run.list.read(cx).is_source_owed()
+                        {
+                            // Collected before the list was last shown or covered: a merge that
+                            // counts is still owed, and nothing else would start it.
+                            ws.rebuild_combined(cx);
+                            return;
+                        }
+                    }
+                    Ok(_) => {}
+                    // The list keeps saying it is loading, not showing rows from before. One
+                    // more try now; after that a change or showing it again tries.
+                    Err(_) => {
+                        run.list.update(cx, |list, _| list.owe_source());
+                        let retry = !std::mem::replace(&mut run.merge_failed, true);
+                        if retry {
+                            ws.rebuild_combined(cx);
+                        }
+                        return;
+                    }
                 }
                 if again || stale {
                     ws.rebuild_combined(cx);
