@@ -416,6 +416,7 @@ impl RecordingsView {
         let row = f32::from(state.last_item_size?.item.height);
         let view = f32::from(state.base_handle.bounds().size.height);
         let top = -f32::from(state.base_handle.offset().y);
+        eprintln!("DBG row={row} view={view} top={top}");
         let first = (top / row).floor() as usize;
         let last = ((top + view) / row).ceil() as usize;
         Some((first, last.saturating_sub(1)))
