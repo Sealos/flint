@@ -29,7 +29,7 @@ use super::super::support_tests::{WAIT, open_workspace, open_workspace_with, sta
 use flint_core::incident_history::IncidentStore;
 
 use super::inbox::Source;
-use super::pass::Judged;
+use super::pass::{Held, Judged, PassInput, Seen};
 use super::{
     ALL_KINDS, AlertCenter, AlertJudge, AlertOrigin, Delivery, Discovered, MAX_INCIDENTS,
     MutedClusters, Reading, Standing, View, check_origin, kept_reading, kept_watching, menu_row,
@@ -135,6 +135,7 @@ pub(super) struct TrackerInput<'a> {
     pub(super) origin: AlertOrigin,
     pub(super) label: String,
     pub(super) reading: Reading<'a>,
+    pub(super) left: bool,
     pub(super) watching: bool,
     pub(super) deliver: bool,
     pub(super) turned_off: u64,
@@ -148,7 +149,7 @@ impl TrackerInput<'_> {
             cluster: Arc::clone(&self.cluster),
             origin: self.origin.clone(),
             label: self.label.clone(),
-            followed: self.watching || !matches!(self.reading, Reading::NotWatched),
+            left: self.left,
             watching: self.watching,
             deliver: self.deliver,
             turned_off: self.turned_off,
@@ -169,11 +170,28 @@ impl super::AlertTracker {
     }
 }
 
+/// `reading`, holding a copy of what it reads.
+fn hold(reading: Reading<'_>) -> Held {
+    let (snapshot, discovery) = match reading {
+        Reading::Feed {
+            snapshot,
+            discovery,
+        } => (Some(snapshot), discovery),
+        Reading::Kept { snapshot, .. } => (Some(snapshot), None),
+        _ => (None, None),
+    };
+    let snapshot = snapshot.cloned().map(Arc::new);
+    let discovery = discovery.cloned().map(Arc::new);
+    Held::of(reading, snapshot.as_ref(), discovery.as_ref())
+}
+
 /// The inbox and the judge, run one after the other with nothing happening in between.
 pub(super) struct AlertTracker {
     pub(super) inbox: super::AlertTracker,
     pub(super) judge: Arc<AlertJudge>,
     pub(super) grace: SignedDuration,
+    /// What the passes dropped in a row read.
+    pub(super) earlier: Vec<Seen>,
 }
 
 impl AlertTracker {
@@ -186,6 +204,7 @@ impl AlertTracker {
             inbox: super::AlertTracker::new(run),
             judge: Arc::new(AlertJudge::new(config)),
             grace: config.coverage_loss_after,
+            earlier: Vec::new(),
         }
     }
 
@@ -202,23 +221,26 @@ impl AlertTracker {
     /// Starts a pass, with its answer still on its way to the inbox.
     pub(super) fn start(&mut self, inputs: &[TrackerInput<'_>], now: Timestamp) -> Judged {
         let view = self.view(inputs);
-        let unacknowledged = self.inbox.begin(&view, true, now);
-        let readings = inputs.iter().map(|input| input.reading);
-        Judged::of(&self.judge, view, readings, &unacknowledged, now)
+        let held = inputs.iter().map(|input| hold(input.reading)).collect();
+        let earlier = std::mem::take(&mut self.earlier);
+        PassInput::new(&mut self.inbox, earlier, view, held, now)
+            .judge(&self.judge)
+            .expect("no panic")
     }
 
     /// Takes the answer of a pass, with the clusters as `inputs` says by then. `None` if it is
-    /// dropped.
+    /// dropped: the next pass judges what it read first.
     pub(super) fn finish(
         &mut self,
-        judged: Judged,
+        mut judged: Judged,
         inputs: &[TrackerInput<'_>],
     ) -> Option<Vec<Notification>> {
         if !judged.holds(&self.view(inputs)) {
+            self.earlier = judged.into_seen();
             return None;
         }
-        let (sent, judge) = self.inbox.apply(judged);
-        self.judge = judge;
+        let sent = self.inbox.apply(&mut judged);
+        self.judge = judged.judge;
         Some(sent)
     }
 
@@ -254,6 +276,7 @@ pub(super) fn input<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> Track
         origin: AlertOrigin::of(cluster),
         label: cluster.info.name.clone(),
         reading,
+        left: false,
         watching: false,
         deliver: true,
         turned_off: 0,
@@ -1865,6 +1888,7 @@ async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppConte
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            left: false,
             turned_off: 0,
             rules: Vec::new(),
             thresholds: Thresholds::default(),
@@ -2178,6 +2202,7 @@ async fn a_stale_alert_click_does_not_override_a_later_navigation(cx: &mut TestA
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            left: false,
             turned_off: 0,
             rules: Vec::new(),
             thresholds: Thresholds::default(),
@@ -2291,6 +2316,7 @@ async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppCon
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            left: false,
             turned_off: 0,
             rules: Vec::new(),
             thresholds: Thresholds::default(),

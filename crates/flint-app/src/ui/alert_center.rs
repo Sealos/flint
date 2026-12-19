@@ -94,7 +94,7 @@ const PASS_GAP: Duration = Duration::from_secs(1);
 
 /// How many passes in a row may be dropped because something changed while they ran. The next one
 /// runs on the UI thread.
-const MAX_DISCARDED: u32 = 3;
+const MAX_DISCARDED: usize = 3;
 
 /// How long a cluster may have no feed before its history is dropped. A feed restarting on a
 /// reconnect is back well within this, so it keeps its open alerts and does not raise them again.
@@ -1161,8 +1161,9 @@ pub struct AlertCenter {
     pass_again: bool,
     /// The last pass ended less than [`PASS_GAP`] ago, or failed less than [`PASS_EVERY`] ago.
     resting: bool,
-    /// How many passes in a row were dropped.
-    discarded: u32,
+    /// What the passes dropped in a row read, for the next one to judge first. Empty while one is
+    /// under way, which holds it.
+    earlier: Vec<Seen>,
     /// When the first of the latest passes to fail did, until one works.
     failing_since: Option<Timestamp>,
     /// Whether any cluster may alert.
@@ -1444,7 +1445,7 @@ impl AlertCenter {
             running: None,
             pass_again: false,
             resting: false,
-            discarded: 0,
+            earlier: Vec::new(),
             failing_since: None,
             enabled: false,
             global: false,
@@ -1535,6 +1536,7 @@ impl AlertCenter {
         let mut judge = Arc::clone(&self.judge);
         let mut tracker = self.tracker.clone();
         let mut again = self.pass_again;
+        let mut earlier = std::mem::take(&mut self.earlier);
         self.revision += 1;
         let revision = self.revision;
         cx.background_spawn(async move {
@@ -1542,14 +1544,24 @@ impl AlertCenter {
             let before = tracker.incidents();
             if let Some(answer) = answer {
                 match answer.recv().await {
-                    Ok(Some(judged)) if judged.holds(&view) => judge = tracker.apply(judged).1,
-                    _ => again = true,
+                    Ok(Some(mut judged)) if judged.holds(&view) => {
+                        tracker.apply(&mut judged);
+                        judge = judged.judge;
+                    }
+                    dropped => {
+                        again = true;
+                        earlier = dropped
+                            .ok()
+                            .flatten()
+                            .map_or_else(Vec::new, Judged::into_seen);
+                    }
                 }
             }
             if again
-                && let Some(judged) = PassInput::new(&mut tracker, view, held, now).judge(&judge)
+                && let Some(mut judged) =
+                    PassInput::new(&mut tracker, earlier, view, held, now).judge(&judge)
             {
-                tracker.apply(judged);
+                tracker.apply(&mut judged);
             }
             let incidents = tracker.incidents();
             if incidents != before {
@@ -1729,7 +1741,9 @@ impl AlertCenter {
                     cluster: Arc::from(id),
                     origin: AlertOrigin::of(summary),
                     label,
-                    followed: watching || !matches!(reading, Reading::NotWatched),
+                    left: !watching
+                        && (summary.paused
+                            || matches!(summary.state, ConnectionState::Disconnected)),
                     watching,
                     deliver: on && self.enabled,
                     turned_off: turned_off.get(id).copied().unwrap_or_default(),
@@ -1769,10 +1783,12 @@ impl AlertCenter {
         self.pass_again = false;
         let (view, held) = self.view(cx);
         let before = self.tracker.inbox_version();
-        let input = PassInput::new(&mut self.tracker, view, held, Timestamp::now());
+        let earlier = std::mem::take(&mut self.earlier);
+        let on_ui_thread = earlier.len() >= MAX_DISCARDED;
+        let input = PassInput::new(&mut self.tracker, earlier, view, held, Timestamp::now());
         self.inbox_changed(before, cx);
         let judge = Arc::clone(&self.judge);
-        if self.discarded >= MAX_DISCARDED {
+        if on_ui_thread {
             // Nothing can change while this one runs.
             self.finish_pass(input.judge(&judge), cx);
             return;
@@ -1783,12 +1799,19 @@ impl AlertCenter {
             let _ = done.try_send(input.judge(&judge));
         })
         .detach();
+        self.wait_for(answer, cx);
+    }
+
+    /// Takes `answer` of the pass under way once it is there. A pass that ends without one failed.
+    /// Quitting drops this task first, so it says nothing of a pass the app's end cut short.
+    fn wait_for(
+        &mut self,
+        answer: async_channel::Receiver<Option<Judged>>,
+        cx: &mut Context<Self>,
+    ) {
         let taken = answer.clone();
         let taking = cx.spawn(async move |this, cx| {
-            // A pass always answers, unless the app ends first.
-            let Ok(judged) = taken.recv().await else {
-                return;
-            };
+            let judged = taken.recv().await.ok().flatten();
             let _ = this.update(cx, |this, cx| this.answered(judged, cx));
         });
         self.running = Some(Running { answer, taking });
@@ -1803,9 +1826,8 @@ impl AlertCenter {
         }
         let judged = match judged {
             Some(judged) if !judged.holds(&self.view(cx).0) => {
-                cx.background_spawn(async move { drop(judged) }).detach();
-                self.discarded += 1;
-                if self.discarded == 1 {
+                self.earlier = judged.into_seen();
+                if self.earlier.len() == 1 {
                     self.start_pass(cx);
                 } else {
                     self.pass_again = true;
@@ -1821,7 +1843,7 @@ impl AlertCenter {
     /// Enters what a pass found and sends what is to be sent. `None` is a pass that failed: the
     /// judge is still the one from before it, so the next pass finds all of it.
     fn finish_pass(&mut self, judged: Option<Judged>, cx: &mut Context<Self>) {
-        let Some(judged) = judged else {
+        let Some(mut judged) = judged else {
             tracing::error!("an alert check failed; trying again in {PASS_EVERY:?}");
             self.failing_since.get_or_insert_with(Timestamp::now);
             self.tracker.checked.clear();
@@ -1830,16 +1852,15 @@ impl AlertCenter {
             self.rest(PASS_EVERY, cx);
             return;
         };
-        self.discarded = 0;
         if self.failing_since.take().is_some() {
             cx.notify();
         }
-        let now = judged.now;
+        let now = judged.now();
         let before = self.tracker.inbox_version();
-        let (notifications, judge) = self.tracker.apply(judged);
-        let old = std::mem::replace(&mut self.judge, judge);
-        // It can be the last to hold thousands of names.
-        cx.background_spawn(async move { drop(old) }).detach();
+        let notifications = self.tracker.apply(&mut judged);
+        std::mem::swap(&mut self.judge, &mut judged.judge);
+        // With the judge from before, it can be the last to hold thousands of names.
+        cx.background_spawn(async move { drop(judged) }).detach();
         // What is posted as a notification also goes to the webhooks with consent (#1303).
         super::alert_webhook::forward(&self.tracker.take_outbox(), now, cx);
         self.inbox_changed(before, cx);
@@ -2962,7 +2983,7 @@ pub(super) mod inbox;
 
 #[path = "alert_pass.rs"]
 mod pass;
-use pass::{AlertJudge, Held, Judged, PassInput, Running, Standing, View};
+use pass::{AlertJudge, Held, Judged, PassInput, Running, Seen, Standing, View};
 
 #[cfg(test)]
 #[path = "alert_center_tests.rs"]
