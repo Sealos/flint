@@ -454,9 +454,12 @@ fn daemon_set_wait(set: &DaemonSet, held: Held) -> Option<RolloutWait> {
 }
 
 /// The rollouts of `deployments`, one per Deployment, in no particular order.
-pub fn rollouts_of(deployments: &[Deployment], now: Timestamp) -> Vec<Rollout> {
+pub fn rollouts_of<'a>(
+    deployments: impl IntoIterator<Item = &'a Deployment>,
+    now: Timestamp,
+) -> Vec<Rollout> {
     deployments
-        .iter()
+        .into_iter()
         .filter_map(|d| rollout_of(d, now))
         .collect()
 }

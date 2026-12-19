@@ -321,21 +321,21 @@ impl Classifier {
     /// The problems of every NodePool of a complete list, and `history` brought up to date.
     /// `claims` is the complete list of NodeClaims, `None` when it cannot be read: a NodePool
     /// then keeps when it last had one joining.
-    pub fn node_pools(
+    pub fn node_pools<'a>(
         &self,
-        pools: &[NodePool],
-        claims: Option<&[NodeClaim]>,
+        pools: impl IntoIterator<Item = &'a NodePool>,
+        claims: Option<impl IntoIterator<Item = &'a NodeClaim>>,
         history: &mut ScalerHistory,
     ) -> Vec<Problem> {
         let joining: Option<HashSet<&str>> = claims.map(|claims| {
             claims
-                .iter()
+                .into_iter()
                 .filter(|claim| claim.joining())
                 .filter_map(|claim| node_pool_name(&claim.metadata))
                 .collect()
         });
         let found = pools
-            .iter()
+            .into_iter()
             .filter_map(|pool| {
                 let launching = joining.as_ref().map(|joining| {
                     pool.metadata
@@ -421,9 +421,13 @@ impl Classifier {
     }
 
     /// The problems of every NodeClaim of a complete list, and `history` brought up to date.
-    pub fn node_claims(&self, claims: &[NodeClaim], history: &mut ScalerHistory) -> Vec<Problem> {
+    pub fn node_claims<'a>(
+        &self,
+        claims: impl IntoIterator<Item = &'a NodeClaim>,
+        history: &mut ScalerHistory,
+    ) -> Vec<Problem> {
         let found = claims
-            .iter()
+            .into_iter()
             .filter_map(|claim| self.node_claim_seen(claim, history))
             .collect();
         history.forget_unseen(self.now);
