@@ -68,6 +68,11 @@ impl Tools {
         assert!(runs.iter().all(|run| *run == expected), "{runs:?}");
     }
 
+    /// The server that outlives a child, for a test of several.
+    fn kept_server(&self) -> String {
+        std::fs::read_to_string(self.0.join("server")).unwrap()
+    }
+
     fn config_dir(&self) -> PathBuf {
         self.0.join("config")
     }
@@ -193,18 +198,18 @@ async fn clusters_listed(core: &CoreHandle) {
 
 /// `dev`'s toggles, once `wanted` accepts them.
 async fn view(core: &CoreHandle, wanted: impl Fn(&KeepWatchView) -> bool) -> KeepWatchView {
-    tokio::time::timeout(LIMIT, async {
+    let mut last = None;
+    let found = tokio::time::timeout(LIMIT, async {
         loop {
-            if let Some(view) = core.keep_watching().await.remove("dev")
-                && wanted(&view)
-            {
+            last = core.keep_watching().await.remove("dev");
+            if let Some(view) = last.take_if(|view| wanted(view)) {
                 return view;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .expect("dev's toggles get there")
+    .await;
+    found.unwrap_or_else(|_| panic!("dev's toggles stay {last:?}"))
 }
 
 /// Keeps `dev` watched and turns its background sign-in on, as the two toggles do.
@@ -382,10 +387,12 @@ async fn consent_child() {
 
 // covers UP-05: a background sign-in allowed in an earlier run is kept and used once the PATH is
 // known, and until then nothing says the cluster needs a sign-in.
-#[test]
-fn a_saved_consent_is_read_back_once_the_path_is_known() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_consent_is_read_back_once_the_path_is_known() {
     let dir = tempfile::tempdir().unwrap();
     let tools = Tools::make(dir.path());
+    // Both runs use this server: the consent binds its address.
+    std::fs::write(dir.path().join("server"), api().await).unwrap();
     in_child("earlier_run_child", &tools, "shell");
     tools.only_the_shells_ran();
     std::fs::remove_file(dir.path().join("runs")).unwrap();
@@ -396,7 +403,7 @@ fn a_saved_consent_is_read_back_once_the_path_is_known() {
 #[tokio::test(flavor = "multi_thread")]
 async fn earlier_run_child() {
     let Some(tools) = child() else { return };
-    let core = tools.core(&api().await);
+    let core = tools.core(&tools.kept_server());
     allow(&core).await;
     view(&core, |view| view.feed_up).await;
     tokio::time::timeout(LIMIT, async {
@@ -416,15 +423,6 @@ async fn earlier_run_child() {
 #[tokio::test(flavor = "multi_thread")]
 async fn restored_child() {
     let Some(tools) = child() else { return };
-    // The consent binds the whole definition, server included: the earlier run's kubeconfig.
-    let server = kube::config::Kubeconfig::read_from(tools.0.join("kubeconfig"))
-        .unwrap()
-        .clusters[0]
-        .cluster
-        .clone()
-        .unwrap()
-        .server
-        .unwrap();
     let saved = |tools: &Tools| {
         load_settings(&tools.config_dir())
             .unwrap()
@@ -434,7 +432,7 @@ async fn restored_child() {
     let before = saved(&tools);
     assert!(before.is_some());
     env_path::expect_for_tests();
-    let core = tools.core(&server);
+    let core = tools.core(&tools.kept_server());
     clusters_listed(&core).await;
 
     let events = core.events();
@@ -451,16 +449,10 @@ async fn restored_child() {
     assert_eq!(saved(&tools), before);
 
     tools.answer();
-    let view = view(&core, |view| view.status == KeepWatching::Watching).await;
+    // Up by itself: the plugin ran under the saved consent.
+    let view = view(&core, |view| view.feed_up).await;
+    assert_eq!(view.status, KeepWatching::Watching);
     assert_eq!(view.sign_in, BackgroundSignIn::On);
-    // Its server is gone with the earlier run, so only the plugin shows that it is used.
-    tokio::time::timeout(LIMIT, async {
-        while tools.runs().is_empty() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the plugin runs under the saved consent");
     tools.only_the_shells_ran();
     assert_eq!(saved(&tools), before);
 }
