@@ -1926,3 +1926,171 @@ async fn revoked_readings_are_dropped_at_once_from_a_covered_list(cx: &mut TestA
     assert_eq!(computes(cx, &list), before + 1);
     list.read_with(cx, |list, _| assert!(!list.shown.usage.visible()));
 }
+
+/// Everything that reads or acts on a row of `list`, which must do nothing: the selected
+/// object, the row menu, a click, the keys, a pick and a confirmation's reselect.
+fn assert_inert(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    list: &Entity<CombinedResourceList>,
+) {
+    let selected = list.read_with(cx, |list, _| list.selected().cloned());
+    cx.update_window(window, |_, window, cx| {
+        list.update(cx, |list, cx| {
+            assert!(list.out_of_date());
+            assert!(list.selected_object().is_none(), "selected object");
+            assert!(!list.can_show_row_menu(), "row menu");
+            let api = CombinedRowId {
+                cluster: "ctx-prod".into(),
+                uid: "uid-api".into(),
+            };
+            assert!(!crate::ui::row_menu::RowMenuHost::is_listed_row(list, &api));
+            list.on_select_row(
+                &super::SelectCombinedRow {
+                    cluster: "ctx-prod".into(),
+                    uid: "uid-api".into(),
+                },
+                window,
+                cx,
+            );
+            list.on_next(&super::SelectNext, window, cx);
+            list.on_first(&super::SelectFirst, window, cx);
+            list.on_last(&super::SelectLast, window, cx);
+            list.on_open_selected(&super::OpenSelectedRow, window, cx);
+            list.select_first_if_none(window, cx);
+            list.reselect(&api, window, cx);
+            list.select_line(0, window, cx);
+            list.select_object(
+                ObjectIdentity {
+                    cluster: "ctx-prod".into(),
+                    namespace: Some("default".into()),
+                    name: "api".into(),
+                    uid: Some("uid-api".into()),
+                },
+                window,
+                cx,
+            );
+            assert_eq!(list.selected().cloned(), selected, "a row was picked");
+            let state = list.view_state();
+            assert!(state.rows.is_empty(), "automation rows");
+            assert_eq!(state.placeholder, Some("loading"));
+        })
+    })
+    .unwrap();
+}
+
+async fn shown_again_stays_inactive_until_the_newest_rows_land(
+    cx: &mut TestAppContext,
+    source_follows: bool,
+) {
+    let (window, list) = open(cx, fixture());
+    click(cx, window, "row-ctx-prod/uid-web");
+    cover(cx, &list);
+    let newest = || {
+        one(prod(&[
+            ("api", "Running"),
+            ("web", "Pending"),
+            ("zed", "Running"),
+        ]))
+    };
+    list.update(cx, |list, cx| list.set_source(newest(), cx));
+    list.update(cx, |list, cx| list.set_shown(true, source_follows, cx));
+    // Before anything is computed: the old rows are not current, though the list is shown.
+    assert_inert(cx, window, &list);
+    if source_follows {
+        // The merge lands, then one computation over it.
+        list.update(cx, |list, cx| list.set_source(newest(), cx));
+        assert_inert(cx, window, &list);
+    }
+    cx.run_until_parked();
+    list.read_with(cx, |list, _| assert!(!list.out_of_date()));
+    assert_eq!(
+        order(&state(cx, &list)),
+        [
+            pair("prod", "api"),
+            pair("prod", "web"),
+            pair("prod", "zed")
+        ]
+    );
+    // The object asked for while it was inactive is selected once the rows landed.
+    list.read_with(cx, |list, _| {
+        assert_eq!(list.selected_object().map(|o| o.name), Some("api".into()));
+    });
+    click(cx, window, "row-ctx-prod/uid-zed");
+    list.read_with(cx, |list, _| {
+        assert_eq!(list.selected_object().map(|o| o.name), Some("zed".into()));
+    });
+}
+
+#[gpui_kit::test]
+async fn a_list_shown_again_acts_on_no_old_row_until_its_computation_lands(
+    cx: &mut TestAppContext,
+) {
+    shown_again_stays_inactive_until_the_newest_rows_land(cx, false).await;
+}
+
+#[gpui_kit::test]
+async fn a_list_shown_before_its_merge_lands_acts_on_no_old_row(cx: &mut TestAppContext) {
+    shown_again_stays_inactive_until_the_newest_rows_land(cx, true).await;
+}
+
+#[gpui_kit::test]
+async fn a_change_while_the_shown_list_computes_keeps_it_out_of_date(cx: &mut TestAppContext) {
+    let (_window, list) = open(cx, fixture());
+    cover(cx, &list);
+    list.update(cx, |list, cx| {
+        list.set_source(one(prod(&[("api", "Running")])), cx)
+    });
+    list.update(cx, |list, cx| {
+        list.set_shown(true, false, cx);
+        // A change arrives while that computation runs.
+        let older = list.latest.clone();
+        list.set_source(one(prod(&[("web", "Pending")])), cx);
+        // The computation over the older rows lands first.
+        let computed = compute_view(
+            &older,
+            &CombinedQuery::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            0,
+        );
+        list.install(computed, older, None, false, cx);
+        assert!(
+            list.out_of_date(),
+            "a result without the newest change cleared it"
+        );
+    });
+    cx.run_until_parked();
+    list.read_with(cx, |list, _| assert!(!list.out_of_date()));
+    assert_eq!(order(&state(cx, &list)), [pair("prod", "web")]);
+}
+
+#[gpui_kit::test]
+async fn nothing_changed_while_covered_means_no_inactive_frame(cx: &mut TestAppContext) {
+    let (window, list) = open(cx, fixture());
+    click(cx, window, "row-ctx-prod/uid-web");
+    cover(cx, &list);
+    show(cx, &list);
+    list.read_with(cx, |list, _| {
+        assert!(!list.out_of_date());
+        assert!(list.selected_object().is_some());
+        assert_eq!(list.view_state().rows.len(), 4);
+    });
+}
+
+// A shown list is never disabled by ordinary updates.
+#[gpui_kit::test]
+async fn a_shown_list_stays_usable_through_every_update(cx: &mut TestAppContext) {
+    let (window, list) = open(cx, fixture());
+    click(cx, window, "row-ctx-prod/uid-web");
+    list.update(cx, |list, cx| {
+        list.set_source(one(prod(&[("web", "Running")])), cx);
+        assert!(!list.out_of_date());
+        list.forget_usage("ctx-prod", cx);
+        assert!(!list.out_of_date());
+        assert!(list.selected_object().is_some());
+    });
+}

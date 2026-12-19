@@ -12,7 +12,8 @@ use serde_json::Value;
 use super::alert_center::{self, ShowAlerts};
 use super::all_menus;
 use super::app_menus::{
-    MenuInputs, Unavailable, build_with, builds, cluster_menu, file_menu, installed, resource_menu,
+    Given, MenuInputs, PaneMenu, Unavailable, build_with, builds, cluster_menu, file_menu,
+    installed, probe_states, resource_menu, set_probing, update_for,
 };
 use super::registry::{
     self, CloseActiveTab, CloseWindow, DeleteAcrossSet, DeleteObject, DrainNode,
@@ -470,4 +471,71 @@ async fn an_items_enabled_state_still_rebuilds_the_bar_alone(cx: &mut TestAppCon
     assert_ne!(installed_states(cx), before, "Show Alerts stayed enabled");
     assert!(builds() > menus);
     assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names);
+}
+
+/// The installed bar's inputs.
+fn installed_inputs(cx: &mut TestAppContext) -> MenuInputs {
+    cx.run_until_parked();
+    cx.update(|cx| installed(cx).expect("a menu bar is set").0)
+}
+
+// The inputs are one value for the app: another window or caller may write them, and the next
+// draw of a window showing something else puts its own back, without a draw that changed
+// nothing building anything.
+#[gpui_kit::test]
+async fn a_draw_writes_the_inputs_again_after_another_writer_changed_them(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    redraw(cx, &t);
+    let mine = installed_inputs(cx);
+    assert!(!mine.clusters.is_empty());
+
+    // Another window, on another cluster and with its sidebar hidden, writes the inputs.
+    let other = PaneMenu {
+        clusters_collapsed: !mine.panes.clusters_collapsed,
+        ..mine.panes
+    };
+    let given = Given::new(Some("kind-beta".into()), other, Default::default());
+    cx.update(|cx| {
+        update_for(cx, given, |inputs| {
+            inputs.cluster = Some("kind-beta".into());
+            inputs.clusters = vec![("kind-beta".into(), "Other".into())];
+            inputs.panes = other;
+        })
+    });
+    let theirs = installed_inputs(cx);
+    assert_eq!(theirs.cluster.as_deref(), Some("kind-beta"));
+    assert_ne!(theirs, mine);
+
+    // This window draws again: the bar says what this window shows.
+    redraw(cx, &t);
+    assert_eq!(installed_inputs(cx), mine);
+    // And a draw that changed nothing, with nobody else writing, builds nothing.
+    let menus = builds();
+    redraw(cx, &t);
+    assert_eq!(builds(), menus);
+
+    // Back and forth between two windows: each draw puts its own back.
+    for _ in 0..2 {
+        let given = Given::new(Some("kind-beta".into()), other, Default::default());
+        cx.update(|cx| {
+            update_for(cx, given, |inputs| inputs.panes = other);
+        });
+        assert_eq!(installed_inputs(cx).panes, other);
+        redraw(cx, &t);
+        assert_eq!(installed_inputs(cx), mine);
+    }
+}
+
+// A probe inside a probe leaves the outer one running.
+#[gpui_kit::test]
+async fn a_probe_puts_the_previous_flag_back(cx: &mut TestAppContext) {
+    let probe = |cx: &mut TestAppContext| {
+        cx.update(|cx| probe_states(&inputs(None, &[]), cx));
+    };
+    assert!(!set_probing(true), "no probe was running");
+    probe(cx);
+    assert!(set_probing(false), "the outer probe was ended");
+    probe(cx);
+    assert!(!set_probing(false));
 }

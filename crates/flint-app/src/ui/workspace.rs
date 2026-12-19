@@ -345,8 +345,6 @@ pub struct Workspace {
     action_log_over: Option<ClusterId>,
     /// The sidebar's choice of clusters, saved sets and the running set's combined list.
     sets: sets::ClusterSets,
-    /// What the menu bar was last given from this window's draw.
-    menu_given: Option<super::app_menus::Given>,
     /// The Settings view and its draft, which outlives leaving it.
     settings_page: super::settings_view::SettingsPage,
     /// The fleet home screen.
@@ -650,7 +648,6 @@ impl Workspace {
             action_log: None,
             action_log_over: None,
             sets: cluster_sets,
-            menu_given: None,
             settings_page: super::settings_view::SettingsPage::new(cx),
             home: Default::default(),
             narrow: false,
@@ -5074,9 +5071,9 @@ fn namespace_button_text(filter: &[String], limit: Option<&flint_core::Namespace
 impl Workspace {
     /// Builds the menu bar again once this render is over, when the active cluster, the clusters
     /// listed or what an action can do changed (the guards read the workspace, which is being
-    /// updated now). A draw that finds the cluster, the panes and the names as the last one gave
-    /// them collects nothing: only the enabled states are asked.
-    fn sync_menus(&mut self, names: &ClusterNames, cx: &mut Context<Self>) {
+    /// updated now). A draw that finds the cluster, the panes and the names as the menu bar's inputs
+    /// stand for now collects nothing: only the enabled states are asked.
+    fn sync_menus(&self, names: &ClusterNames, cx: &mut Context<Self>) {
         let panes = super::app_menus::PaneMenu {
             clusters_collapsed: self.panes.clusters_collapsed,
             navigation_collapsed: self.panes.navigation_collapsed,
@@ -5085,11 +5082,7 @@ impl Workspace {
         };
         let model = self.model.read(cx);
         let cluster = model.active_cluster().map(|c| c.info.name.as_str());
-        if self
-            .menu_given
-            .as_ref()
-            .is_some_and(|given| given.matches(cluster, panes, names))
-        {
+        if super::app_menus::inputs_match(cx, cluster, panes, names) {
             cx.defer(super::app_menus::refresh);
             return;
         }
@@ -5099,13 +5092,9 @@ impl Workspace {
             .iter()
             .map(|c| (c.info.name.clone(), names.with_real(&c.info.name)))
             .collect();
-        self.menu_given = Some(super::app_menus::Given::new(
-            cluster.clone(),
-            panes,
-            names.clone(),
-        ));
+        let given = super::app_menus::Given::new(cluster.clone(), panes, names.clone());
         cx.defer(move |cx| {
-            super::app_menus::update(cx, |inputs| {
+            super::app_menus::update_for(cx, given, |inputs| {
                 inputs.cluster = cluster;
                 inputs.clusters = clusters;
                 inputs.panes = panes;

@@ -56,10 +56,13 @@ pub(super) struct PaneMenu {
     pub dock_maximized: bool,
 }
 
-/// What a window last gave the menu bar to show ([`update`]): the next draw that finds the same
-/// has nothing to collect or compare, and only asks whether an item's enabled state changed
+/// What the window that last wrote the menu bar's inputs showed ([`update_for`]). The inputs are
+/// one value for the whole app, so a window compares what it shows with this, not with what it
+/// wrote itself: another window or caller may have written since. A window that finds the same
+/// has nothing to collect or write, and only asks whether an item's enabled state changed
 /// ([`refresh`]). Same names are the same clusters and saved names, as
 /// [`flint_core::display::ClusterNames::is_same_build`] says.
+#[derive(Clone)]
 pub(super) struct Given {
     cluster: Option<String>,
     panes: PaneMenu,
@@ -67,16 +70,6 @@ pub(super) struct Given {
 }
 
 impl Given {
-    /// What the window shows now, read without copying anything.
-    pub(super) fn matches(
-        &self,
-        cluster: Option<&str>,
-        panes: PaneMenu,
-        names: &flint_core::display::ClusterNames,
-    ) -> bool {
-        self.cluster.as_deref() == cluster && self.panes == panes && self.names.is_same_build(names)
-    }
-
     pub(super) fn new(
         cluster: Option<String>,
         panes: PaneMenu,
@@ -88,6 +81,23 @@ impl Given {
             names,
         }
     }
+}
+
+/// Whether the menu bar's inputs stand for this cluster, these panes and these names now, read
+/// without copying anything.
+pub(super) fn inputs_match(
+    cx: &App,
+    cluster: Option<&str>,
+    panes: PaneMenu,
+    names: &flint_core::display::ClusterNames,
+) -> bool {
+    cx.try_global::<Shown>()
+        .and_then(|shown| shown.given.as_ref())
+        .is_some_and(|given| {
+            given.cluster.as_deref() == cluster
+                && given.panes == panes
+                && given.names.is_same_build(names)
+        })
 }
 
 /// View: the pane items, named for what they do now (Show or Hide, Maximize or Restore). The
@@ -130,6 +140,8 @@ pub(super) fn pane_items(panes: PaneMenu, enabled: Enabled) -> Vec<MenuItem> {
 struct Shown {
     inputs: MenuInputs,
     enabled: Vec<bool>,
+    /// What the window that wrote the inputs showed, if one did.
+    given: Option<Given>,
 }
 
 impl Global for Shown {}
@@ -158,6 +170,12 @@ thread_local! {
     /// How many times the whole bar was built, for tests of what a redraw costs.
     #[cfg(test)]
     static BUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Sets whether a probe is running on this thread, and returns whether one was.
+#[cfg(test)]
+pub(super) fn set_probing(on: bool) -> bool {
+    PROBING.replace(on)
 }
 
 /// How many times the whole menu bar was built on this thread.
@@ -356,6 +374,18 @@ pub(super) fn resource_menu(enabled: Enabled) -> Menu {
 
 /// Changes what the menus are built from, and builds them again if that changed the bar.
 pub(super) fn update(cx: &mut App, change: impl FnOnce(&mut MenuInputs)) {
+    let given = cx
+        .try_global::<Shown>()
+        .and_then(|shown| shown.given.clone());
+    update_given(cx, given, change);
+}
+
+/// [`update`] for a window showing `given`: what it changes is what `given` stands for.
+pub(super) fn update_for(cx: &mut App, given: Given, change: impl FnOnce(&mut MenuInputs)) {
+    update_given(cx, Some(given), change);
+}
+
+fn update_given(cx: &mut App, given: Option<Given>, change: impl FnOnce(&mut MenuInputs)) {
     let mut inputs = cx
         .try_global::<Shown>()
         .map(|shown| shown.inputs.clone())
@@ -366,7 +396,7 @@ pub(super) fn update(cx: &mut App, change: impl FnOnce(&mut MenuInputs)) {
             panes: PaneMenu::default(),
         });
     change(&mut inputs);
-    install(inputs, cx);
+    install(inputs, given, cx);
 }
 
 /// The enabled state of every item built by `build`, in menu order, with the menus.
@@ -395,16 +425,16 @@ fn build_with_unchecked(inputs: &MenuInputs, cx: &mut App) -> (Vec<Menu>, Vec<bo
 
 /// The enabled state of every item, in menu order, without building the menus: what
 /// [`build_with`] would report, for the cost of the questions alone.
-fn probe_states(inputs: &MenuInputs, cx: &mut App) -> Vec<bool> {
-    /// Ends the probe even if a guard panics.
-    struct Probing;
+pub(super) fn probe_states(inputs: &MenuInputs, cx: &mut App) -> Vec<bool> {
+    /// Puts the flag back as it was, even if a guard panics: a probe inside a probe leaves the
+    /// outer one running.
+    struct Probing(bool);
     impl Drop for Probing {
         fn drop(&mut self) {
-            PROBING.set(false);
+            PROBING.set(self.0);
         }
     }
-    PROBING.set(true);
-    let _probing = Probing;
+    let _probing = Probing(PROBING.replace(true));
     build_with_unchecked(inputs, cx).1
 }
 
@@ -422,17 +452,24 @@ pub(super) fn needs_rebuild(
 /// Sets the menu bar when it differs from the last one set. The enabled states are read first,
 /// without building the menus: an unchanged bar is neither built nor set again, as the macOS
 /// backend keeps a copy of every action it is given (#831).
-fn install(inputs: MenuInputs, cx: &mut App) {
+fn install(inputs: MenuInputs, given: Option<Given>, cx: &mut App) {
     let states = probe_states(&inputs, cx);
     let shown = cx
         .try_global::<Shown>()
         .map(|shown| (&shown.inputs, shown.enabled.as_slice()));
     if !needs_rebuild(shown, &inputs, &states) {
+        if cx.has_global::<Shown>() {
+            cx.global_mut::<Shown>().given = given;
+        }
         return;
     }
     let (menus, enabled) = build_with(&inputs, cx);
     cx.set_menus(menus);
-    cx.set_global(Shown { inputs, enabled });
+    cx.set_global(Shown {
+        inputs,
+        enabled,
+        given,
+    });
 }
 
 /// Builds the menu bar again if an item's enabled state changed since it was set, its inputs
@@ -444,9 +481,9 @@ pub(super) fn refresh(cx: &mut App) {
     // Taken out while the guards are asked, which need the app.
     let shown = cx.remove_global::<Shown>();
     let unchanged = probe_states(&shown.inputs, cx) == shown.enabled;
-    let inputs = (!unchanged).then(|| shown.inputs.clone());
+    let again = (!unchanged).then(|| (shown.inputs.clone(), shown.given.clone()));
     cx.set_global(shown);
-    if let Some(inputs) = inputs {
-        install(inputs, cx);
+    if let Some((inputs, given)) = again {
+        install(inputs, given, cx);
     }
 }

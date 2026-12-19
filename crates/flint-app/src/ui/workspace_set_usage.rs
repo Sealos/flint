@@ -542,4 +542,101 @@ mod tests {
     async fn settings_over_the_set_list_merge_nothing_until_it_is_shown(cx: &mut TestAppContext) {
         a_covered_set_list_merges_nothing_until_it_is_shown(cx, Cover::Settings).await;
     }
+
+    // Not parked after it is shown: the merge has not landed, so no old row is current.
+    #[gpui_kit::test]
+    async fn a_set_list_shown_again_reports_no_current_rows_until_the_merge_lands(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_quiet_workspace(cx, dir.path()).await;
+        for cluster in ["kind-alpha", "kind-beta"] {
+            connect(cx, &t, cluster);
+        }
+        open_both(cx, &t).await;
+        select_row(cx, &t, "kind-beta");
+        cover_the_set_list(cx, &t, Cover::Home).await;
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.feed_member(pods_of("kind-alpha", &[("default", "api", 1)]), window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, _| ws.leave_home());
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let current = |cx: &mut TestAppContext| {
+            t.workspace.read_with(cx, |ws, cx| {
+                let list = ws.sets.running.as_ref().unwrap().list.read(cx);
+                (
+                    list.is_shown(),
+                    list.is_out_of_date(),
+                    list.selected_object().is_some(),
+                    list.view_state().rows.len(),
+                )
+            })
+        };
+        assert_eq!(
+            current(cx),
+            (true, true, false, 0),
+            "before the merge lands"
+        );
+        cx.run_until_parked();
+        let (shown, out_of_date, _, rows) = current(cx);
+        assert!(
+            shown && !out_of_date && rows == 2,
+            "{shown} {out_of_date} {rows}"
+        );
+    }
+
+    // The merge fails while the list was covered: it keeps saying it is loading, shows no old
+    // row as current, tries once more, and recovers when the rows can be merged.
+    #[gpui_kit::test]
+    async fn a_failed_merge_leaves_a_covered_list_loading_and_recovers(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_quiet_workspace(cx, dir.path()).await;
+        for cluster in ["kind-alpha", "kind-beta"] {
+            connect(cx, &t, cluster);
+        }
+        open_both(cx, &t).await;
+        cover_the_set_list(cx, &t, Cover::Home).await;
+        let before = costs(cx, &t).0;
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                // The same cluster twice cannot be merged.
+                let run = ws.sets.running.as_mut().unwrap();
+                let twice = run.snapshots[0].clone();
+                run.snapshots.push(twice);
+                ws.feed_member(pods_of("kind-alpha", &[("default", "api", 1)]), window, cx);
+            })
+        })
+        .unwrap();
+        uncover_the_set_list(cx, &t, Cover::Home);
+        let state = |cx: &mut TestAppContext| {
+            t.workspace.read_with(cx, |ws, cx| {
+                let list = ws.sets.running.as_ref().unwrap().list.read(cx);
+                (list.is_out_of_date(), list.view_state().rows.len())
+            })
+        };
+        assert_eq!(state(cx), (true, 0), "old rows shown as current");
+        assert_eq!(costs(cx, &t).0, before + 2, "one try and one more");
+
+        // Fixed: the next change merges and the list is current again.
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.sets.running.as_mut().unwrap().snapshots.pop();
+                ws.feed_member(pods_of("kind-alpha", &[("default", "api", 1)]), window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(state(cx), (false, 2));
+    }
 }

@@ -187,6 +187,8 @@ pub(super) struct RunningSet {
     rebuild: bool,
     /// A change came while the list was covered: its rows are merged again once it is shown.
     combined_dirty: bool,
+    /// The last merge failed and was tried again once.
+    merge_failed: bool,
     /// How many merges of the members were started, for tests of what a covered list costs.
     #[cfg(test)]
     merges: usize,
@@ -1552,6 +1554,7 @@ impl Workspace {
             building: false,
             rebuild: false,
             combined_dirty: false,
+            merge_failed: false,
             #[cfg(test)]
             merges: 0,
             _feeds: feeds,
@@ -1734,8 +1737,24 @@ impl Workspace {
                 let again = std::mem::take(&mut run.rebuild);
                 // Readings taken away while it was built: build again without them.
                 let stale = revoked != run.usage.revoked;
-                if !stale && let Ok(source) = built {
-                    run.list.update(cx, |list, cx| list.set_source(source, cx));
+                // A list out of date until the newest merge lands does not show an older one.
+                let superseded = again && run.list.read(cx).is_out_of_date();
+                match built {
+                    Ok(source) if !stale && !superseded => {
+                        run.merge_failed = false;
+                        run.list.update(cx, |list, cx| list.set_source(source, cx));
+                    }
+                    Ok(_) => {}
+                    // The list keeps saying it is loading, not showing rows from before. One
+                    // more try now; after that a change or showing it again tries.
+                    Err(_) => {
+                        run.combined_dirty = true;
+                        let retry = !std::mem::replace(&mut run.merge_failed, true);
+                        if retry {
+                            ws.rebuild_combined(cx);
+                        }
+                        return;
+                    }
                 }
                 if again || stale {
                     ws.rebuild_combined(cx);

@@ -232,8 +232,15 @@ pub struct CombinedResourceList {
     /// is filtered or sorted: a change only marks the list as changed ([`Self::stale`]).
     visible: bool,
     /// The list changed while it was covered, or something under it did: `shown` and `view` are
-    /// not what a computation now would give, and are not trusted until one lands.
+    /// not what a computation now would give, and are not trusted until one that includes the
+    /// newest change lands, covered or shown. Only a covered list is made stale; a shown list
+    /// that is not stale stays usable through every ordinary update.
     stale: bool,
+    /// Moves with every change while `stale` or covered. A computation started at one value
+    /// clears `stale` only if it is still the value when that computation lands.
+    stale_epoch: u64,
+    /// `stale_epoch` as the computation now running started.
+    computing_epoch: u64,
     /// How many filter-and-sort jobs were started, for tests of what a covered list costs.
     #[cfg(test)]
     computes: usize,
@@ -332,6 +339,8 @@ impl CombinedResourceList {
             dirty: false,
             visible: true,
             stale: false,
+            stale_epoch: 0,
+            computing_epoch: 0,
             #[cfg(test)]
             computes: 0,
             remeasure: false,
@@ -674,7 +683,9 @@ impl CombinedResourceList {
         Arc::make_mut(&mut self.shown.usage).forget(cluster);
         self.filter_revision += 1;
         // The order and the filters of the view may have used what was taken away.
-        self.stale |= !self.visible;
+        if !self.visible {
+            self.note_change();
+        }
         cx.notify();
     }
 
@@ -701,15 +712,31 @@ impl CombinedResourceList {
         }
     }
 
-    /// Notes that the rows the list would show changed while it was covered.
-    pub(in crate::ui) fn mark_stale(&mut self) {
-        self.stale |= !self.visible;
+    /// Whether the list is out of date ([`Self::out_of_date`]): it shows no row as current.
+    pub(in crate::ui) fn is_out_of_date(&self) -> bool {
+        self.stale
     }
 
-    /// Whether `shown` and `view` are older than what the list was given: only a covered list
-    /// can be, as a shown one computes at once. Nothing reads a row or acts on one then.
+    /// Notes that the rows the list would show changed while it was covered.
+    pub(in crate::ui) fn mark_stale(&mut self) {
+        if !self.visible {
+            self.note_change();
+        }
+    }
+
+    /// Records a change `shown` and `view` do not include, for a list that was covered or is
+    /// already out of date.
+    fn note_change(&mut self) {
+        self.stale = true;
+        self.stale_epoch += 1;
+    }
+
+    /// Whether `shown` and `view` are older than what the list was given, because it was covered
+    /// while that changed and no computation that includes it has landed since. Nothing reads a
+    /// row or acts on one then, and the list says it is loading. A list shown all along is never
+    /// out of date, as it computes at once.
     pub(super) fn out_of_date(&self) -> bool {
-        !self.visible && self.stale
+        self.stale
     }
 
     /// How many filter-and-sort jobs were started since the list was made.
@@ -933,16 +960,20 @@ impl CombinedResourceList {
     fn recompute(&mut self, cx: &mut Context<Self>) {
         // A covered list only notes that it changed: it computes once when it is shown again.
         if !self.visible {
-            self.stale = true;
+            self.note_change();
             return;
         }
-        self.stale = false;
+        // Whatever is being computed, or lands next, lacks this change.
+        if self.stale {
+            self.stale_epoch += 1;
+        }
         if self.computing {
             self.dirty = true;
             return;
         }
         self.computing = true;
         self.dirty = false;
+        self.computing_epoch = self.stale_epoch;
         #[cfg(test)]
         {
             self.computes += 1;
@@ -1093,6 +1124,10 @@ impl CombinedResourceList {
         self.node_pools = source.fills_node_pools();
         self.shown = source;
         self.view = Arc::new(computed.view);
+        // Current only if nothing changed since this computation started.
+        if self.computing_epoch == self.stale_epoch {
+            self.stale = false;
+        }
         let sort_changed = self.applied_sort != sort;
         self.applied_sort = sort;
         self.drawn = self.layout(self.laid_out_width);
@@ -2078,7 +2113,7 @@ impl CombinedResourceList {
     /// What replaces the rows, if anything. Loading until the first view lands, since the
     /// empty view the list opens with says nothing about what matches.
     pub(super) fn empty_state(&self) -> Option<EmptyState> {
-        if !self.view_ready {
+        if !self.view_ready || self.out_of_date() {
             return Some(EmptyState::Loading);
         }
         model::empty_state(&self.shown, &self.view, &self.query.clusters)
