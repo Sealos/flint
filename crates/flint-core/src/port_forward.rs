@@ -721,7 +721,7 @@ impl Access {
             .requests
             .send(Request::BoundWriteClient {
                 cluster: self.cluster.clone(),
-                server: self.server.clone(),
+                server: self.server.clone().into(),
                 on: None,
                 reply,
             })

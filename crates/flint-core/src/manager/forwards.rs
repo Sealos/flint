@@ -212,7 +212,7 @@ impl ClusterManager {
     pub(super) fn admit_forward(
         &mut self,
         cluster: ClusterId,
-        server: Option<Option<String>>,
+        server: crate::handle::ServerExpectation,
         on: Option<SlotBinding>,
         target: String,
         admitted: Option<&Arc<AdmittedMember>>,

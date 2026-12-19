@@ -36,7 +36,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(15);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 const GROUP_VERSION: &str = "metrics.k8s.io/v1beta1";
-const API_PATH: &str = "/apis/metrics.k8s.io/v1beta1";
+pub(crate) const API_PATH: &str = "/apis/metrics.k8s.io/v1beta1";
 
 // ---------------------------------------------------------------------------------------------
 // Quantities
@@ -392,7 +392,7 @@ struct WireContainer {
 }
 
 #[derive(Deserialize)]
-struct WirePod {
+pub(crate) struct WirePod {
     metadata: WireMeta,
     timestamp: Option<String>,
     window: Option<String>,
@@ -401,7 +401,7 @@ struct WirePod {
 }
 
 #[derive(Deserialize)]
-struct WireNode {
+pub(crate) struct WireNode {
     metadata: WireMeta,
     timestamp: Option<String>,
     window: Option<String>,
@@ -411,7 +411,7 @@ struct WireNode {
 impl WirePod {
     /// `None` also for an empty `containers`, which metrics-server returns when it could not
     /// calculate usage: that is a missing sample, not a measured zero.
-    fn parse(self) -> Option<PodMetrics> {
+    pub(crate) fn parse(self) -> Option<PodMetrics> {
         if self.containers.is_empty() {
             return None;
         }
@@ -436,7 +436,7 @@ impl WirePod {
 }
 
 impl WireNode {
-    fn parse(self) -> Option<NodeMetrics> {
+    pub(crate) fn parse(self) -> Option<NodeMetrics> {
         Some(NodeMetrics {
             usage: self.usage.parse()?,
             name: self.metadata.name.filter(|n| !n.is_empty())?,
@@ -516,7 +516,7 @@ async fn list(client: &Client, path: String) -> Result<Vec<serde_json::Value>, L
     }
 }
 
-fn collect<W: DeserializeOwned, T>(
+pub(crate) fn collect<W: DeserializeOwned, T>(
     items: Vec<serde_json::Value>,
     parse: impl Fn(W) -> Option<T>,
 ) -> MetricsList<T> {
@@ -543,7 +543,7 @@ fn classify(err: &ListError) -> MetricsError {
     }
 }
 
-fn classify_kube(err: &kube::Error) -> MetricsError {
+pub(crate) fn classify_kube(err: &kube::Error) -> MetricsError {
     match ApiError::from_kube(err).map(|api| api.kind()) {
         Some(ApiErrorKind::NotFound) => MetricsError::NotInstalled,
         Some(ApiErrorKind::Forbidden) => {
@@ -566,7 +566,7 @@ async fn namespaced_not_found(client: &Client, err: &ListError) -> MetricsError 
     }
 }
 
-fn failed(text: &str) -> MetricsError {
+pub(crate) fn failed(text: &str) -> MetricsError {
     MetricsError::Failed(SafeErrorText::reduced(text))
 }
 

@@ -283,6 +283,28 @@ impl AttentionRow {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreStatus {
+    Ready,
+    NotReady,
+    Unknown,
+}
+
+impl StoreStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "Ready",
+            Self::NotReady => "Not ready",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    pub(super) fn cell(self, column: Column, theme: &Theme) -> Div {
+        cell(column, self.label(), theme)
+            .when(self == Self::NotReady, |el| el.text_color(theme.danger))
+    }
+}
+
 /// One store and how many `ExternalSecret`s read through it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoreRow {
@@ -296,7 +318,7 @@ pub struct StoreRow {
     /// `None` when the `ExternalSecret`s could not be listed.
     pub readers: Option<usize>,
     /// `Ready`, `Not ready` or `Unknown`.
-    pub ready: &'static str,
+    pub ready: StoreStatus,
     pub open: OpenObject,
     /// While the screen reads and something behind the store fails or is stale: how many, and
     /// the refresh of them all.
@@ -314,7 +336,7 @@ impl StoreRow {
             self.kind.kind(),
             self.name,
             self.provider,
-            self.ready.to_lowercase(),
+            self.ready.label().to_lowercase(),
         )
     }
 
@@ -666,9 +688,11 @@ fn store_rows(loaded: &Loaded, scope: &OpenScope, refreshes: bool) -> Vec<StoreR
                     .unwrap_or_else(|| NO_VALUE.to_owned()),
                 readers: readers(&store.key, inventory),
                 ready: match &store.ready {
-                    flint_core::external_secrets::Readiness::Ready { .. } => "Ready",
-                    flint_core::external_secrets::Readiness::NotReady { .. } => "Not ready",
-                    flint_core::external_secrets::Readiness::Unknown => "Unknown",
+                    flint_core::external_secrets::Readiness::Ready { .. } => StoreStatus::Ready,
+                    flint_core::external_secrets::Readiness::NotReady { .. } => {
+                        StoreStatus::NotReady
+                    }
+                    flint_core::external_secrets::Readiness::Unknown => StoreStatus::Unknown,
                 },
                 open: open_object(kind, namespace, &store.key.name, scope),
                 refresh: behind
@@ -1186,13 +1210,13 @@ fn note(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
 /// window; one without takes what is left, down to `min` too. The columns that say most (name,
 /// status, read by) keep a readable minimum; the others give way first.
 #[derive(Clone, Copy)]
-struct Column {
+pub(super) struct Column {
     label: &'static str,
     width: Option<f32>,
     min: f32,
 }
 
-const fn column(label: &'static str, width: Option<f32>, min: f32) -> Column {
+pub(super) const fn column(label: &'static str, width: Option<f32>, min: f32) -> Column {
     Column { label, width, min }
 }
 
@@ -1203,13 +1227,13 @@ fn sized(el: Div, column: Column) -> Div {
         .truncate()
 }
 
-fn cell(column: Column, text: impl Into<SharedString>, theme: &Theme) -> Div {
+pub(super) fn cell(column: Column, text: impl Into<SharedString>, theme: &Theme) -> Div {
     sized(div(), column)
         .text_color(theme.foreground)
         .child(text.into())
 }
 
-fn heading(columns: &[Column], theme: &Theme) -> Div {
+pub(super) fn heading(columns: &[Column], theme: &Theme) -> Div {
     h_flex()
         .w_full()
         .min_w_0()
@@ -1449,9 +1473,9 @@ fn store_row_button(row: &StoreRow, theme: &Theme) -> impl IntoElement {
                 ))
                 .child(cell(provider, row.provider.clone(), theme))
                 .child(
-                    cell(status, row.ready, theme)
+                    row.ready
+                        .cell(status, theme)
                         .id(SharedString::from(format!("{}/status", row.id)))
-                        .when(row.ready == "Not ready", |el| el.text_color(theme.danger))
                         .test_support(),
                 )
                 .child(
