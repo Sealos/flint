@@ -134,8 +134,15 @@ fn up_103_restarts_on_clusters_only_kept_watching() -> Result<()> {
         || (written(&two.a), written(&two.b)),
         |written| *written == (1, 1),
     )?;
-    // The run has ended: both are let go of, still watched, and Home still shows.
+    // The run has ended: both are let go of though its report is open, still watched, and Home
+    // still shows.
     wait_for_state(&app, "disconnected")?;
+    app.wait_for(
+        "/dialog/title",
+        Equals("Restarting db on 2 clusters".into()),
+    )?;
+    app.dispatch("ui::Confirm", Value::Null)?;
+    app.wait_for("/dialog", Equals(Value::Null))?;
     app.wait_for("/main/view", Equals("home".into()))?;
     app.wait_for(
         "/main/coverage",
