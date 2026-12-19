@@ -430,8 +430,9 @@ enum Internal {
     },
     /// Time to connect kept clusters that failed for a reason worth retrying.
     KeepWatchRetry,
-    /// A fleet connection was dropped ([`crate::fleet_connect::FleetConnection`]).
-    FleetConnectionEnded,
+    /// A fleet connection was dropped, or left a cluster out
+    /// ([`crate::fleet_connect::FleetConnection`]).
+    FleetConnectionChanged,
     /// A background sign-in consent saved with `cluster`'s keep-watching entry was read back
     /// (#1016): `consent` is `None` if it no longer holds.
     SignInRestored {
@@ -1235,6 +1236,9 @@ impl ClusterManager {
             Request::PreviewRunningSet { pins, drawn, reply } => {
                 let _ = reply.send(self.classify_running_set(pins, drawn));
             }
+            Request::PreviewDrawnMember { pin, drawn, reply } => {
+                let _ = reply.send(self.classify_drawn_member(pin, drawn));
+            }
             Request::CheckMember { member, reply } => {
                 let _ = reply.send(self.member_changed(&member));
             }
@@ -1290,6 +1294,11 @@ impl ClusterManager {
                 // Not taken any more: dropped here, which ends it.
                 let _ = reply.send(self.connect_fleet(targets));
             }
+            Request::TakeBackFleet {
+                connection,
+                cluster,
+                seen,
+            } => self.take_back_fleet(connection, &cluster, seen),
             Request::SignInFleet {
                 connection,
                 targets,
@@ -2182,8 +2191,8 @@ impl ClusterManager {
                 self.kept_started(&cluster, attempt);
             }
             Internal::KeepWatchFailed { cluster, attempt } => self.kept_failed(&cluster, attempt),
-            // The loop's sync starts what is due, and lets go of an ended fleet connection.
-            Internal::KeepWatchRetry | Internal::FleetConnectionEnded => {}
+            // The loop's sync starts what is due, and lets go of what a fleet connection did.
+            Internal::KeepWatchRetry | Internal::FleetConnectionChanged => {}
             Internal::SignInRestored {
                 cluster,
                 sign_in,

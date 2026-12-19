@@ -486,7 +486,7 @@ impl ClusterManager {
         grants.admit_member(id, &access);
         if let Some(queue) = queue {
             grants.admit_queue_run(queue, &access);
-            self.admit_fleet_sign_in(&access);
+            self.admit_fleet_sign_in(id, &access);
         }
         // After the admission: an end of the grant from now on finds this access there.
         if revoked.is_some_and(|count| grants.revocations(id) != count) {

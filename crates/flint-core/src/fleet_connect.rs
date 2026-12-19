@@ -10,6 +10,7 @@
 //! (the dialog closed, the run over, the window gone), every slot connected for it is put back
 //! with no connection, and a sign-in command still running for it is ended. A slot that was
 //! connected before, or that the person selected or opened in a set meanwhile, is left alone.
+//! [`FleetConnection::leave_out`] does the same for one cluster.
 //!
 //! A cluster whose credential is an exec plugin waits for a Sign in click of its own
 //! ([`FleetConnection::sign_in`]), also when its background sign-in is turned on: that consent
@@ -17,6 +18,7 @@
 
 // module-tests: manager/fleet_connect_tests.rs (and flint-e2e's fleet_connect.rs)
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -58,6 +60,8 @@ pub enum FleetSlotState {
     NeedsSignIn(FleetSignIn),
     /// Agreed to, behind another sign-in: nothing ran for it yet.
     SignInQueued,
+    /// Left out by the person ([`FleetConnection::leave_out`]): nothing runs or connects for it.
+    LeftOut,
     /// It could not be connected, and why. Nothing retries it.
     Failed(SafeErrorText),
     /// It is not, or no longer, what was drawn, or can't be connected from here, and why.
@@ -78,16 +82,52 @@ pub struct FleetSignIn {
     pub failed: Option<SafeErrorText>,
 }
 
-/// The end of a [`FleetConnection`], known at once to what runs for it, before the manager
-/// takes it up.
+/// Why [`CoreHandle::connect_fleet`](crate::CoreHandle::connect_fleet) connected nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetConnectRefusal {
+    pub why: String,
+    /// Refused only because another fleet action holds clusters, none of them asked for here:
+    /// each of these is connected apart from that action, exactly as asked, so there is nothing
+    /// to connect or to hold for them.
+    pub connected_apart: bool,
+}
+
+impl From<String> for FleetConnectRefusal {
+    fn from(why: String) -> Self {
+        Self {
+            why,
+            connected_apart: false,
+        }
+    }
+}
+
+/// The end of a [`FleetConnection`], and which of its clusters are left out, known at once to
+/// what runs for it, before the manager takes it up.
 #[derive(Default)]
 pub(crate) struct FleetEnd(Mutex<Ending>);
 
 #[derive(Default)]
 struct Ending {
     ended: bool,
-    /// What its sign-ins run under.
-    accesses: Vec<CredentialAccess>,
+    /// What its sign-ins run under, each for its cluster.
+    accesses: Vec<(ClusterId, CredentialAccess)>,
+    /// How often each cluster was left out, and the last of those that was taken back.
+    left: HashMap<ClusterId, Left>,
+}
+
+/// Counted, so taking a cluster back never undoes a later leaving out the manager has not seen.
+#[derive(Default)]
+struct Left {
+    out: u64,
+    back: u64,
+}
+
+impl Ending {
+    fn is_out(&self, cluster: &str) -> bool {
+        self.left
+            .get(cluster)
+            .is_some_and(|left| left.out > left.back)
+    }
 }
 
 impl FleetEnd {
@@ -99,20 +139,52 @@ impl FleetEnd {
         self.lock().ended
     }
 
-    /// Holds `access` for the end to revoke. One that came already revokes it here.
-    pub(crate) fn admit(&self, access: &CredentialAccess) {
+    /// Holds `cluster`'s `access` for the end, or its leaving out, to revoke. One that came
+    /// already revokes it here.
+    pub(crate) fn admit(&self, cluster: &str, access: &CredentialAccess) {
         let mut ending = self.lock();
-        if ending.ended {
+        if ending.ended || ending.is_out(cluster) {
             access.revoke();
+            return;
         }
-        ending.accesses.push(access.clone());
+        ending.accesses.push((cluster.to_owned(), access.clone()));
+    }
+
+    /// Whether `cluster` is left out now.
+    pub(crate) fn is_out(&self, cluster: &str) -> bool {
+        self.lock().is_out(cluster)
+    }
+
+    /// Leaves `cluster` out: no sign-in of it starts from now on, and one running is ended.
+    fn leave_out(&self, cluster: &str) {
+        let mut ending = self.lock();
+        ending.left.entry(cluster.to_owned()).or_default().out += 1;
+        ending.accesses.retain(|(of, access)| {
+            let stays = of != cluster;
+            if !stays {
+                access.revoke();
+            }
+            stays
+        });
+    }
+
+    /// How often `cluster` was left out, for [`Self::take_back`].
+    fn times_out(&self, cluster: &str) -> u64 {
+        self.lock().left.get(cluster).map_or(0, |left| left.out)
+    }
+
+    /// Takes `cluster` back in from the first `seen` times it was left out.
+    pub(crate) fn take_back(&self, cluster: &str, seen: u64) {
+        if let Some(left) = self.lock().left.get_mut(cluster) {
+            left.back = left.back.max(seen);
+        }
     }
 
     /// Ends it: no sign-in of it starts from now on, and one running is ended.
     pub(crate) fn end(&self) {
         let mut ending = self.lock();
         ending.ended = true;
-        for access in ending.accesses.drain(..) {
+        for (_, access) in ending.accesses.drain(..) {
             access.revoke();
         }
     }
@@ -123,7 +195,7 @@ pub(crate) struct FleetOpened {
     pub(crate) id: u64,
     pub(crate) end: Arc<FleetEnd>,
     pub(crate) slots: watch::Receiver<Arc<Vec<FleetSlot>>>,
-    /// Has the manager look for an ended connection.
+    /// Has the manager look at what ended or was left out.
     wake: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -140,6 +212,17 @@ impl FleetOpened {
             slots,
             wake: Box::new(wake),
         }
+    }
+
+    /// [`FleetConnection::leave_out`].
+    pub(crate) fn leave_out(&self, cluster: &str) {
+        self.end.leave_out(cluster);
+        (self.wake)();
+    }
+
+    /// How often `cluster` was left out so far, as taking it back names it.
+    pub(crate) fn times_out(&self, cluster: &str) -> u64 {
+        self.end.times_out(cluster)
     }
 }
 
@@ -184,6 +267,25 @@ impl FleetConnection {
     /// Moves each time [`Self::slots`] changes. Closed once the core stopped.
     pub fn changes(&self) -> watch::Receiver<Arc<Vec<FleetSlot>>> {
         self.opened.slots.clone()
+    }
+
+    /// Leaves `cluster` out. From this call on, no sign-in of it starts and a command running for
+    /// it is ended, and its slot is let go of as the whole connection's are. A click it waited
+    /// its turn on is withdrawn. The other clusters go on.
+    pub fn leave_out(&self, cluster: &str) {
+        self.opened.leave_out(cluster);
+    }
+
+    /// Takes `cluster` back in after [`Self::leave_out`], under every check of the start: it
+    /// connects again only as it was drawn, and one that signs in with a command waits for a new
+    /// click.
+    pub fn take_back(&self, cluster: &str) {
+        // A core that stopped connects nothing.
+        let _ = self.requests.push(Request::TakeBackFleet {
+            connection: self.opened.id,
+            cluster: cluster.to_owned(),
+            seen: self.opened.times_out(cluster),
+        });
     }
 
     /// For a click on a Sign in that names each of `targets` and their command, alone: the

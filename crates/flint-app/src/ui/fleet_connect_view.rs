@@ -7,7 +7,9 @@
 //! whose credential runs a command waits for its Sign in here: the button names the clusters and
 //! the command it runs once for each, and covers several only where that run is the same in every
 //! part. One that can't be connected says why and is left out; one still waiting can be left out
-//! too. Continue goes on to the review, and changes nothing.
+//! too. The core is told at once: it withdraws that cluster's sign-in, ends a command running for
+//! it and disconnects what it connected, so taking it back starts over, with a click of its own.
+//! Continue goes on to the review, and changes nothing.
 //!
 //! The connection is handed on with the plan and dropped at the end of the run, or as soon as
 //! the flow is left, which lets go of the clusters connected for it.
@@ -18,7 +20,9 @@ use std::rc::Rc;
 use flint_core::ConnectionState;
 use flint_core::display::ClusterNames;
 use flint_core::fleet::FleetObject;
-use flint_core::fleet_connect::{FleetConnectTarget, FleetConnection, FleetSignIn, FleetSlotState};
+use flint_core::fleet_connect::{
+    FleetConnectRefusal, FleetConnectTarget, FleetConnection, FleetSignIn, FleetSlotState,
+};
 use flint_core::keep_watching::SignInTarget;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::checkbox::Checkbox;
@@ -36,8 +40,9 @@ use super::{object_lines, refusal};
 
 /// What the connect step hands on.
 #[derive(Default)]
-pub(super) struct Reached {
-    /// Keeps the clusters connected for this action connected. `None` if none had to be.
+pub(in crate::ui) struct Reached {
+    /// Keeps the clusters connected for this action connected. `None` if they are all connected
+    /// apart from it.
     pub connection: Option<Rc<FleetConnection>>,
     /// The clusters left out here, with why.
     pub left: Vec<(String, String)>,
@@ -69,17 +74,46 @@ pub(super) fn first(
         // Asked for here, once an earlier action's review, and what it held, is gone.
         let opened = core.connect_fleet(targets).await;
         let _ = cx.update_window(handle, |_, window, cx| {
-            let _ = this.update(cx, |ws, cx| match opened {
-                Err(why) if needed => ws.refuse(refusal(choice, &why), cx),
-                Ok(connection) if needed || still_waits(&connection) => {
+            let _ = this.update(cx, |ws, cx| match next(needed, opened) {
+                Next::Refuse(why) => ws.refuse(refusal(choice, &why), cx),
+                Next::Ask(connection) => {
                     open(ws, choice, &object, connection, window, cx, then);
                 }
-                // All connected. What the core would not connect is left out by the plan.
-                _ => then(ws, Reached::default(), window, cx),
+                Next::Review(reached) => then(ws, reached, window, cx),
             });
         });
     });
     ws.set_write_review(task);
+}
+
+/// What follows the core's answer.
+pub(in crate::ui) enum Next {
+    Refuse(String),
+    /// The connect step's dialog.
+    Ask(FleetConnection),
+    Review(Reached),
+}
+
+/// What to do with the core's answer `opened`, `needed` saying whether this window shows a
+/// cluster that is not up.
+pub(in crate::ui) fn next(
+    needed: bool,
+    opened: Result<FleetConnection, FleetConnectRefusal>,
+) -> Next {
+    match opened {
+        Ok(connection) if needed || still_waits(&connection) => Next::Ask(connection),
+        // All connected. Held for the action even so: the core may have connected some of them
+        // just now. What it would not connect is left out by the plan.
+        Ok(connection) => Next::Review(Reached {
+            connection: Some(Rc::new(connection)),
+            left: Vec::new(),
+        }),
+        // Another fleet action holds clusters, none of them these.
+        Err(refused) if refused.connected_apart => Next::Review(Reached::default()),
+        // Also where this window shows them all connected: another action may have connected them
+        // for itself, and takes them with it when it ends.
+        Err(refused) => Next::Refuse(refused.why),
+    }
 }
 
 /// Whether this window has heard of `cluster`'s own connection.
@@ -136,6 +170,12 @@ fn open(
         let Some(then) = then.borrow_mut().take() else {
             return true;
         };
+        // Those not taken end here, whatever became of them since they were drawn.
+        if let Some(connection) = &connection {
+            for row in rows.iter().filter(|row| row.out().is_some()) {
+                connection.leave_out(&row.cluster);
+            }
+        }
         let reached = Reached {
             connection: connection.map(Rc::new),
             left: rows
@@ -212,6 +252,9 @@ impl ConnectRow {
     fn says(&self) -> String {
         if let Some(why) = self.cant() {
             return format!("left out: {why}");
+        }
+        if self.left_out {
+            return "left out".to_owned();
         }
         match &self.state {
             FleetSlotState::Connected => "connected".to_owned(),
@@ -401,9 +444,15 @@ impl FleetConnects {
             else {
                 return;
             };
+            let connection = this.connection.borrow();
+            let Some(connection) = connection.as_ref() else {
+                return;
+            };
             if row.left_out {
+                connection.take_back(&row.cluster);
                 this.left_out.retain(|cluster| *cluster != row.cluster);
             } else {
+                connection.leave_out(&row.cluster);
                 this.left_out.push(row.cluster.clone());
             }
             cx.notify();
@@ -482,8 +531,8 @@ impl Render for FleetConnects {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConnectRow, FleetChoice, FleetObject, FleetSignIn, FleetSlotState, SignInTarget,
-        connect_state, dialog, sign_ins,
+        ConnectRow, FleetChoice, FleetConnectRefusal, FleetObject, FleetSignIn, FleetSlotState,
+        Next, SignInTarget, connect_state, dialog, next, sign_ins,
     };
 
     fn at(cluster: &str, state: FleetSlotState) -> ConnectRow {
@@ -571,6 +620,25 @@ mod tests {
             ]
         );
         assert_eq!(groups[0].targets.len(), 2);
+    }
+
+    // covers UP-103: an action goes on beside another that holds none of its clusters, and is
+    // refused on any it holds, whatever this window shows.
+    #[test]
+    fn another_action_refuses_only_the_clusters_it_holds() {
+        let refused = |connected_apart| {
+            Err(FleetConnectRefusal {
+                why: "held".to_owned(),
+                connected_apart,
+            })
+        };
+        for needed in [false, true] {
+            let Next::Review(reached) = next(needed, refused(true)) else {
+                panic!("refused on clusters nobody holds");
+            };
+            assert!(reached.connection.is_none() && reached.left.is_empty());
+            assert!(matches!(next(needed, refused(false)), Next::Refuse(why) if why == "held"));
+        }
     }
 
     // covers UP-103: a Scale's step says scale.

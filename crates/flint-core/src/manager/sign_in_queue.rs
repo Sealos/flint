@@ -424,6 +424,15 @@ impl ClusterManager {
         })
     }
 
+    /// Takes `id` out of a fleet run's queue, waiting or running: the click on it is withdrawn,
+    /// and the queue goes on with the others.
+    pub(super) fn leave_fleet_queue(&mut self, id: &str) {
+        let queue = self.sign_in_queue.current.as_ref();
+        if queue.is_some_and(|queue| queue.signs_in == QueueFor::Fleet) {
+            self.queued_sign_in_canceled(id);
+        }
+    }
+
     /// Ends a fleet run's queue with that run: nothing waiting in it starts.
     pub(super) fn close_fleet_queue(&mut self) {
         let fleets = |queue: &mut SignInQueue| queue.signs_in == QueueFor::Fleet;

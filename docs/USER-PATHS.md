@@ -154,7 +154,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **When** I switch to another cluster and back, and the old cluster is not kept watching.
 - **Then** the old cluster's watches stop. Switching back loads fresh data; a cluster kept watching keeps its recent
   lists (UP-78). Log and exec sessions keep running across the switch; a port-forward keeps running only if its
-  cluster has keep watching on.
+  cluster has keep watching on. One never starts on a connection a click signed in for a fleet action alone (UP-103).
 - A move that would end a running port-forward asks first, naming each one by its quoted cluster and its target, local
   address and remote port; Enter cancels and nothing moves. It asks before a switch (also the first pick, and a pick
   of the selected cluster that leaves a set), Disconnect (which on the selected cluster ends the forwards of every
@@ -1594,9 +1594,15 @@ Deferred until cluster sets are scheduled (#199).
   watching connection only reads: while that takes time or needs a sign-in, a dialog lists every cluster with where it
   stands. A token or certificate connects at once. A cluster that signs in with a command waits for a click on a
   button naming it and the command, which runs it once; one button covers several clusters only when their runs are
-  the same in every part. OK and Enter never run one. A cluster that can't be connected says why and is left out, one
-  still waiting can be left out, and Continue goes on to the review once the others are connected. Cancelling there or
-  later, or the run ending, disconnects what was connected for it; the clusters stay watched. A cluster that is
+  the same in every part. OK and Enter never run one. A cluster that can't be connected says why and is left out; so
+  does one whose background connection goes down, or that is no longer kept watching, before it is connected. Any
+  other can be left out by unticking it: its sign-in is withdrawn, also one waiting its turn, a command running for it
+  is ended and what was connected for it is disconnected. Ticking it again starts over, and a command needs a new
+  click. Continue goes on to the review once the others are connected, also with only one left. Cancelling there or
+  later, or the run ending, disconnects what was connected for it; the clusters stay watched. While another fleet
+  action holds one of the clusters, also one whose window was closed as it wrote, the action is refused and says so.
+  A port-forward can't start or restart on a cluster signed in with a click for the action alone: it says to select
+  the cluster, as that connection ends with the action (UP-24). A cluster that is
   paused, protected, or no longer on the exact connection Home drew it on (the same URL under a changed definition or
   a replaced connection included, even before the window has caught up) is left out with why and sent nothing; so is
   one that is neither connected nor read by a live background connection, which selecting it once connects. When none

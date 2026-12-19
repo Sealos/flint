@@ -26,6 +26,7 @@ use flint_core::handle::{AdmittedMember, LeftOutMember, LeftOutReason, OpenedSet
 use flint_core::keep_watching::KeepWatching;
 use flint_core::problems::WorkloadKind;
 use flint_core::settings::ClusterPin;
+use futures::FutureExt as _;
 use gpui_kit::*;
 
 use super::super::confirm;
@@ -117,6 +118,12 @@ fn word_of(choice: FleetChoice) -> &'static str {
 fn size_refusal(count: usize) -> Option<String> {
     (count < MIN_CLUSTER_SET_MEMBERS)
         .then(|| format!("a fleet action runs on at least {MIN_CLUSTER_SET_MEMBERS} clusters"))
+}
+
+/// Whether `action` is down to the one cluster kept of a connect step that left the others out.
+/// It is too few to start an action on, and enough to go on with one.
+fn last_one_kept(action: &FleetFromHomeProblem, reached: &Reached) -> bool {
+    action.clusters.len() == 1 && !reached.left.is_empty()
 }
 
 /// Whether a click on `count` clusters first asks which of them to act on: more than a run
@@ -288,8 +295,14 @@ struct Checked {
 /// Why Home can't start `action` now, or what it is for: Home must still show the workload's
 /// problem on each of its clusters, each on the server its row was read from and, for a click,
 /// from the feed and on the connection Home drew it with. They may be some of the clusters Home
-/// shows it on (those chosen), never one it does not.
-fn check(ws: &Workspace, action: &FleetFromHomeProblem, cx: &App) -> Result<Checked, String> {
+/// shows it on (those chosen), never one it does not. `last_one`: it goes on with the one cluster
+/// kept ([`last_one_kept`]), whose row may by now be the only one of the workload.
+fn check(
+    ws: &Workspace,
+    action: &FleetFromHomeProblem,
+    last_one: bool,
+    cx: &App,
+) -> Result<Checked, String> {
     let choice = choice_of(&action.action).ok_or("Home offers only restart and scale")?;
     if !ws.home_shown(cx) {
         return Err("Home is not shown".to_owned());
@@ -302,7 +315,7 @@ fn check(ws: &Workspace, action: &FleetFromHomeProblem, cx: &App) -> Result<Chec
     if choice == FleetChoice::Scale && kind == WorkloadKind::DaemonSet {
         return Err("a DaemonSet has no replica count".to_owned());
     }
-    if let Some(why) = size_refusal(action.clusters.len()) {
+    if let Some(why) = size_refusal(action.clusters.len()).filter(|_| !last_one) {
         return Err(why);
     }
     let workload = ProblemWorkload {
@@ -310,13 +323,17 @@ fn check(ws: &Workspace, action: &FleetFromHomeProblem, cx: &App) -> Result<Chec
         namespace: action.namespace.clone(),
         name: action.name.clone(),
     };
-    let on: Vec<WorkloadOn> = ws
-        .home_problems(cx)
-        .workload_groups()
-        .iter()
-        .find(|group| group.workload == workload)
-        .map(|group| group.on.clone())
-        .unwrap_or_default();
+    let problems = ws.home_problems(cx);
+    let on: Vec<WorkloadOn> = if last_one {
+        problems.workload_on(&workload)
+    } else {
+        problems
+            .workload_groups()
+            .iter()
+            .find(|group| group.workload == workload)
+            .map(|group| group.on.clone())
+            .unwrap_or_default()
+    };
     let changed = || {
         "Home no longer shows this problem on the same clusters and connections. Look at Home \
          again and start it from there"
@@ -383,7 +400,7 @@ pub(in crate::ui) fn can_start(
     action: &FleetFromHomeProblem,
     cx: &App,
 ) -> Result<(), String> {
-    check(ws, action, cx).map(drop)
+    check(ws, action, false, cx).map(drop)
 }
 
 /// A refusal of `action`, as the error line says it.
@@ -415,7 +432,7 @@ fn start(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let checked = match check(ws, action, cx) {
+    let checked = match check(ws, action, false, cx) {
         Ok(checked) => checked,
         Err(why) => {
             ws.refuse(refused(action, &why), cx);
@@ -457,7 +474,8 @@ fn admit(
 ) {
     let order = held.clusters.clone();
     let held = without_left_out(held, &reached);
-    let checked = match check(ws, &held, cx) {
+    let last_one = last_one_kept(&held, &reached);
+    let checked = match check(ws, &held, last_one, cx) {
         Ok(checked) => checked,
         Err(why) => {
             ws.refuse_held(refused(&held, &why), cx);
@@ -466,11 +484,16 @@ fn admit(
     };
     // The core admits each cluster only on the connection Home drew, even before this window
     // has caught up with a change.
-    let pins = checked.pins.into_iter().zip(held.drawn.iter());
-    let admit = ws.core(cx).preview_running_set_drawn(
-        pins.map(|(pin, drawn)| (pin, drawn.connection.clone()))
-            .collect(),
-    );
+    let mut pins: Vec<(ClusterPin, Option<ConnectionIdentity>)> = checked
+        .pins
+        .into_iter()
+        .zip(held.drawn.iter().map(|drawn| drawn.connection.clone()))
+        .collect();
+    let core = ws.core(cx);
+    let admit = match pins.pop_if(|(_, drawn)| last_one && drawn.is_some()) {
+        Some((pin, Some(drawn))) => core.preview_drawn_member(pin, drawn).boxed(),
+        _ => core.preview_running_set_drawn(pins).boxed(),
+    };
     let handle = window.window_handle();
     let task = cx.spawn(async move |this, cx| {
         let admitted = admit.await;
@@ -484,7 +507,7 @@ fn admit(
 }
 
 /// `action` without the clusters `reached` leaves out, which may have changed since: they hold
-/// back none of the others. Whole if that leaves too few to admit.
+/// back none of the others, also when only one is left.
 fn without_left_out(action: FleetFromHomeProblem, reached: &Reached) -> FleetFromHomeProblem {
     let goes = |cluster: &String| !reached.left.iter().any(|(left, _)| left == cluster);
     let clusters: Vec<String> = action
@@ -493,9 +516,6 @@ fn without_left_out(action: FleetFromHomeProblem, reached: &Reached) -> FleetFro
         .filter(|c| goes(c))
         .cloned()
         .collect();
-    if clusters.len() < MIN_CLUSTER_SET_MEMBERS {
-        return action;
-    }
     FleetFromHomeProblem {
         drawn: action
             .drawn
@@ -652,7 +672,8 @@ fn admitted_then(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let checked = match check(ws, action, cx) {
+    let last_one = last_one_kept(action, &reached);
+    let checked = match check(ws, action, last_one, cx) {
         Ok(checked) => checked,
         Err(why) => {
             ws.refuse_held(refused(action, &why), cx);
@@ -663,7 +684,7 @@ fn admitted_then(
     let opened = match admitted {
         Ok(opened) if !opened.members.is_empty() => opened,
         Ok(opened) => {
-            let why = too_few(&opened.left_out, &names);
+            let why = too_few(&opened.left_out, last_one, &names);
             ws.refuse(refusal(checked.choice, &why), cx);
             return;
         }
@@ -783,13 +804,14 @@ fn left_out_why(left: &LeftOutMember, names: &ClusterNames) -> String {
     }
 }
 
-/// Why nothing runs when the core admitted too few of the clusters.
-fn too_few(left_out: &[LeftOutMember], names: &ClusterNames) -> String {
+/// Why nothing runs when the core admitted too few of the clusters, or not the `last_one` kept.
+fn too_few(left_out: &[LeftOutMember], last_one: bool, names: &ClusterNames) -> String {
     let why: Vec<String> = left_out.iter().map(|l| left_out_why(l, names)).collect();
-    format!(
-        "{}, which leaves fewer than {MIN_CLUSTER_SET_MEMBERS} clusters to act on",
-        why.join("; ")
-    )
+    let why = why.join("; ");
+    if last_one {
+        return why;
+    }
+    format!("{why}, which leaves fewer than {MIN_CLUSTER_SET_MEMBERS} clusters to act on")
 }
 
 #[cfg(test)]

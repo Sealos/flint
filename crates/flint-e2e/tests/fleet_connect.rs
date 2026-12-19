@@ -6,12 +6,13 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use flint_core::cluster_status::{FeedSource, Presence};
 use flint_core::events::Events;
 use flint_core::fleet::{FleetAction, FleetCancel, FleetObject, FleetPlan, FleetPreview};
 use flint_core::fleet_connect::{FleetConnectTarget, FleetConnection, FleetSignIn, FleetSlotState};
 use flint_core::handle::{AdmittedMember, Command, CoreHandle, Event};
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatching, SignInTarget};
-use flint_core::port_forward::{ForwardRequest, ForwardState, ForwardTarget};
+use flint_core::port_forward::{ForwardRequest, ForwardState, ForwardTarget, PortForward};
 use flint_core::settings::ClusterPin;
 use flint_core::{ConnectionIdentity, ConnectionState, KindId, Settings};
 use flint_e2e::fake_api::{FakeApiServer, Fault, Gvr, Options, Rollouts};
@@ -227,7 +228,8 @@ impl Kept {
         for name in names {
             targets.push(self.target(name).await);
         }
-        self.handle().connect_fleet(targets).await
+        let opened = self.handle().connect_fleet(targets).await;
+        opened.map_err(|refused| refused.why)
     }
 
     /// Writes the kubeconfig with `name` on `server`, and reads it.
@@ -392,9 +394,16 @@ async fn a_watched_cluster_is_written_to_only_while_connected_for_it() {
     assert_eq!(state(&connection, "b"), FleetSlotState::Connecting);
     held.reached().await;
     assert!(!kept.writable("b").await, "still connecting");
+    // Home and the sidebar show it as before meanwhile: read by its watch.
+    let watching = Presence::Watching {
+        source: FeedSource::Kept,
+    };
+    let shown = || kept.handle().cluster_status("b").unwrap().presence;
+    assert_eq!(shown(), watching);
     kept.server("b").clear_faults();
     held.release();
     until_connected(&connection, &["b"]).await;
+    assert_eq!(shown(), watching);
 
     let review = kept.review(&["b"]).await.unwrap();
     assert_eq!(review.entries()[0].refusal(), None);
@@ -742,14 +751,9 @@ async fn a_cluster_selected_meanwhile_stays_connected() {
     assert!(kept.writable("b").await);
 }
 
-// A port-forward started on the connection keeps it until that forward ends.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_port_forward_started_meanwhile_keeps_its_connection() {
-    let kept = Kept::start(&[("b", Static)]).await;
-    let connection = kept.connect(&["b"]).await.unwrap();
-    until_connected(&connection, &["b"]).await;
-    let forward = kept.handle().port_forward(ForwardRequest {
-        cluster: "b".into(),
+fn forward(kept: &Kept, name: &str) -> PortForward {
+    kept.handle().port_forward(ForwardRequest {
+        cluster: name.into(),
         namespace: "demo".into(),
         target: ForwardTarget::Pod("web-69c6f74b8b-qv4xv".into()),
         remote_port: 8080,
@@ -757,13 +761,214 @@ async fn a_port_forward_started_meanwhile_keeps_its_connection() {
         server: None,
         uid: None,
         on: None,
-    });
-    eventually(async || forward.snapshot().state != ForwardState::Starting).await;
-    assert_eq!(forward.snapshot().state, ForwardState::Listening);
+    })
+}
 
-    drop(connection);
+async fn until_started(forward: &PortForward) -> ForwardState {
+    eventually(async || forward.snapshot().state != ForwardState::Starting).await;
+    forward.snapshot().state
+}
+
+// A port-forward started on the connection keeps it until that forward ends, also when the
+// cluster is left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_forward_started_meanwhile_keeps_its_connection() {
+    for left_out in [false, true] {
+        let kept = Kept::start(&[("b", Static)]).await;
+        let connection = kept.connect(&["b"]).await.unwrap();
+        until_connected(&connection, &["b"]).await;
+        let forward = forward(&kept, "b");
+        assert_eq!(until_started(&forward).await, ForwardState::Listening);
+
+        if left_out {
+            connection.leave_out("b");
+            until_state(&connection, "b", |s| *s == FleetSlotState::LeftOut).await;
+        }
+        drop(connection);
+        tokio::time::sleep(QUIET).await;
+        assert_eq!(forward.snapshot().state, ForwardState::Listening);
+        drop(forward);
+        eventually(async || !kept.writable("b").await).await;
+    }
+}
+
+// covers UP-103, UP-24: no port-forward starts on a connection a click signed in for the action
+// alone, which would end with it: it says why. Selected, the cluster takes one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_forward_is_refused_on_a_connection_signed_in_for_the_action() {
+    let kept = Kept::start(&[("b", Plugin("one"))]).await;
+    let connection = kept.connect(&["b"]).await.unwrap();
+    click(&connection, &["b"]).await.unwrap();
+    until_connected(&connection, &["b"]).await;
+
+    let refused = forward(&kept, "b");
+    let ForwardState::Failed(failure) = until_started(&refused).await else {
+        panic!("{:?}", refused.snapshot().state);
+    };
+    assert!(
+        failure.message.contains("for a fleet action only"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(refused.snapshot().local_port, None, "it never listened");
+    assert!(kept.writable("b").await, "the action goes on");
+
+    kept.core.activate("b").await;
+    let forward = forward(&kept, "b");
+    assert_eq!(until_started(&forward).await, ForwardState::Listening);
+}
+
+// covers UP-103: the watch ending while a cluster waits for its click refuses it, with why, and
+// the click drawn before runs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cluster_no_longer_watched_is_refused_with_why() {
+    let kept = Kept::start(&[("b", Plugin("one"))]).await;
+    let before = kept.runs().len();
+    let connection = kept.connect(&["b"]).await.unwrap();
+    let asks = sign_in(&connection, "b");
+    kept.handle().send(Command::SetKeepWatching {
+        cluster: "b".to_owned(),
+        definition: None,
+    });
+    until_state(&connection, "b", refused).await;
+    let why = match state(&connection, "b") {
+        FleetSlotState::Refused(why) => why,
+        other => panic!("{other:?}"),
+    };
+    assert!(why.contains("no longer watched"), "{why}");
+    let clicked = connection.sign_in(vec![asks.target], Instant::now()).await;
+    assert!(clicked.is_err());
     tokio::time::sleep(QUIET).await;
-    assert_eq!(forward.snapshot().state, ForwardState::Listening);
-    drop(forward);
+    assert_eq!(kept.runs().len(), before);
+}
+
+// covers UP-103: a cluster left out while its command runs: that run is killed and never connects
+// it, and the next one's turn comes. Taken back, it runs nothing until another click.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_a_cluster_out_ends_its_running_sign_in() {
+    let kept = Kept::start(&[("b", Plugin("one")), ("c", Plugin("one"))]).await;
+    let (runs, ends) = (kept.runs().len(), lines(&kept.path("plugin-ends")).len());
+    std::fs::write(kept.path("plugin-waits"), "").unwrap();
+    let connection = kept.connect(&["b", "c"]).await.unwrap();
+    click(&connection, &["b", "c"]).await.unwrap();
+    eventually(async || kept.runs().len() == runs + 1).await;
+
+    connection.leave_out("b");
+    until_state(&connection, "b", |s| *s == FleetSlotState::LeftOut).await;
+    eventually(async || kept.runs().len() == runs + 2).await;
+    std::fs::remove_file(kept.path("plugin-waits")).unwrap();
+    until_connected(&connection, &["c"]).await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(state(&connection, "b"), FleetSlotState::LeftOut);
+    assert!(!kept.writable("b").await);
+    assert_eq!(kept.status("b").await, KeepWatching::Watching);
+    assert_eq!(
+        lines(&kept.path("plugin-ends")).len(),
+        ends + 1,
+        "only c's run came to its end"
+    );
+
+    connection.take_back("b");
+    until_state(&connection, "b", |s| {
+        matches!(s, FleetSlotState::NeedsSignIn(_))
+    })
+    .await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(kept.runs().len(), runs + 2, "nothing without a click");
+    click(&connection, &["b"]).await.unwrap();
+    until_connected(&connection, &["b"]).await;
+    assert_eq!(kept.runs().len(), runs + 3);
+}
+
+// covers UP-103: a cluster left out while it waits its turn behind another: its command never
+// runs, though the click on it is still good, also once it is taken back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_a_cluster_out_withdraws_its_queued_sign_in() {
+    let kept = Kept::start(&[("b", Plugin("one")), ("c", Plugin("one"))]).await;
+    let runs = kept.runs().len();
+    std::fs::write(kept.path("plugin-waits"), "").unwrap();
+    let connection = kept.connect(&["b", "c"]).await.unwrap();
+    click(&connection, &["b", "c"]).await.unwrap();
+    eventually(async || kept.runs().len() == runs + 1).await;
+    until_state(&connection, "c", |s| *s == FleetSlotState::SignInQueued).await;
+
+    connection.leave_out("c");
+    // At once, before the core has said it did.
+    connection.take_back("c");
+    connection.leave_out("c");
+    std::fs::remove_file(kept.path("plugin-waits")).unwrap();
+    until_connected(&connection, &["b"]).await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(state(&connection, "c"), FleetSlotState::LeftOut);
+    assert_eq!(kept.runs().len(), runs + 1, "c's command never ran");
+
+    connection.take_back("c");
+    until_state(&connection, "c", |s| {
+        matches!(s, FleetSlotState::NeedsSignIn(_))
+    })
+    .await;
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(kept.runs().len(), runs + 1);
+    assert!(!kept.writable("c").await);
+}
+
+// covers UP-103: a cluster that signs in with nothing is disconnected when left out, and connects
+// again when taken back; the others stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_a_cluster_out_lets_go_of_it_alone() {
+    let kept = Kept::start(&[("b", Static), ("c", Static)]).await;
+    let connection = kept.connect(&["a", "b", "c"]).await.unwrap();
+    until_connected(&connection, &["a", "b", "c"]).await;
+    for name in ["a", "b"] {
+        connection.leave_out(name);
+        until_state(&connection, name, |s| *s == FleetSlotState::LeftOut).await;
+    }
     eventually(async || !kept.writable("b").await).await;
+    assert!(kept.writable("a").await, "selected: not the action's");
+    assert_eq!(state(&connection, "c"), FleetSlotState::Connected);
+    connection.take_back("b");
+    until_connected(&connection, &["b"]).await;
+    drop(connection);
+    eventually(async || !kept.writable("b").await && !kept.writable("c").await).await;
+}
+
+// covers UP-103: while one action holds its clusters another is refused on any of them, though
+// they show connected, and not on clusters connected apart from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_action_is_refused_on_the_clusters_the_first_holds() {
+    let kept = Kept::start(&[("b", Static), ("c", Static)]).await;
+    let connection = kept.connect(&["b"]).await.unwrap();
+    until_connected(&connection, &["b"]).await;
+    let (a, b) = (kept.target("a").await, kept.target("b").await);
+    let refused = async |targets| kept.handle().connect_fleet(targets).await.unwrap_err();
+    assert!(!refused(vec![b.clone()]).await.connected_apart);
+    assert!(!refused(vec![a.clone(), b.clone()]).await.connected_apart);
+    assert!(refused(vec![a.clone()]).await.connected_apart);
+    let mut elsewhere = a;
+    elsewhere.connection = b.connection;
+    assert!(!refused(vec![elsewhere]).await.connected_apart);
+}
+
+// covers UP-103: the one cluster left of an action is admitted under the checks of a set's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_cluster_kept_is_admitted_only_as_drawn() {
+    let kept = Kept::start(&[("b", Static)]).await;
+    let pin = ClusterPin::new("b", kept.server("b").url());
+    let drawn = kept.drawn("b").await;
+    let ask = async || {
+        let asked = kept
+            .handle()
+            .preview_drawn_member(pin.clone(), drawn.clone());
+        asked.await.unwrap()
+    };
+    let admitted = ask().await;
+    assert_eq!(admitted.members.len(), 1);
+    assert_eq!(admitted.members[0].context(), "b");
+
+    let elsewhere = server().await;
+    kept.repoint("b", &elsewhere).await;
+    kept.repoint("b", kept.server("b")).await;
+    let changed = ask().await;
+    assert!(changed.members.is_empty(), "the same URL, not as drawn");
+    assert_eq!(changed.left_out.len(), 1);
 }

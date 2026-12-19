@@ -207,7 +207,8 @@ impl ClusterManager {
     }
 
     /// Admits a forward on `cluster`'s current connection, in one step with the gate. One bound
-    /// to a set's member needs that member to still be in the set.
+    /// to a set's member needs that member to still be in the set. Refused on a connection a
+    /// sign-in made for a fleet action alone, which ends with that action.
     pub(super) fn admit_forward(
         &mut self,
         cluster: ClusterId,
@@ -225,6 +226,9 @@ impl ClusterManager {
             return Err(WriteRefusal::Stale { cluster }.into());
         }
         self.forward_gate(&cluster, &pin)?;
+        if self.signed_in_for_fleet(&cluster) {
+            return Err(WriteRefusal::FleetActionOnly { cluster }.into());
+        }
         self.add_forward(cluster, pin, credential.id(), target, admitted.is_some())
             .ok_or_else(|| WriteRefusal::Stopped.into())
     }

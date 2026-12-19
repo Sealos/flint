@@ -57,7 +57,7 @@ fn open(manager: &mut ClusterManager, ids: &[&str]) -> Result<FleetOpened, Strin
         .collect();
     let opened = manager.connect_fleet(targets);
     sync(manager);
-    opened
+    opened.map_err(|refused| refused.why)
 }
 
 fn state(opened: &FleetOpened, id: &str) -> FleetSlotState {
@@ -175,6 +175,171 @@ async fn a_cluster_without_a_live_feed_is_refused() {
         state(&opened, "plain"),
         FleetSlotState::Refused(_)
     ));
+}
+
+/// `dev` waiting for its sign-in, and the click on it.
+fn click(opened: &FleetOpened, manager: &ClusterManager) -> Vec<(SignInTarget, u64)> {
+    let revoked = manager.kept_grants().revocations("dev");
+    vec![(sign_in(opened).target, revoked)]
+}
+
+fn refused_for(opened: &FleetOpened, id: &str) -> String {
+    match state(opened, id) {
+        FleetSlotState::Refused(why) => why,
+        other => panic!("{id} is not refused: {other:?}"),
+    }
+}
+
+// The feed lost while the cluster waits for its click: it is refused with why, and a click on the
+// button drawn before runs nothing.
+#[tokio::test]
+async fn a_feed_lost_before_the_sign_in_refuses_the_cluster() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    let opened = open(&mut manager, &["dev"]).unwrap();
+    let (asked, before) = (click(&opened, &manager), plugin.starts().len());
+    let (attempt, _) = manager.kept_attempt("dev").unwrap();
+    manager.kept_failed("dev", attempt);
+    assert!(
+        manager
+            .sign_in_fleet(opened.id, asked, Instant::now())
+            .is_err()
+    );
+    sync(&mut manager);
+    let why = refused_for(&opened, "dev");
+    assert!(why.contains("not being read"), "{why}");
+    assert_ne!(slot_state(&manager, "dev"), ConnectionState::Connecting);
+    assert_eq!(plugin.starts().len(), before);
+}
+
+// The same while its command waits to start, and while a slot that needs none connects.
+#[tokio::test]
+async fn a_feed_lost_while_connecting_refuses_the_cluster() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    let opened = open(&mut manager, &["dev", "plain"]).unwrap();
+    let asked = click(&opened, &manager);
+    manager
+        .sign_in_fleet(opened.id, asked, Instant::now())
+        .unwrap();
+    sync(&mut manager);
+    let access = manager.cluster("dev").unwrap().access.clone();
+    for id in ["dev", "plain"] {
+        assert_eq!(slot_state(&manager, id), ConnectionState::Connecting);
+        let (attempt, _) = manager.kept_attempt(id).unwrap();
+        manager.kept_failed(id, attempt);
+    }
+    sync(&mut manager);
+    for id in ["dev", "plain"] {
+        assert!(refused_for(&opened, id).contains("not being read"));
+        assert_eq!(slot_state(&manager, id), ConnectionState::Disconnected);
+    }
+    assert!(!runs(&access));
+}
+
+// One no longer kept watching says so, not that it needs a sign-in.
+#[tokio::test]
+async fn a_cluster_no_longer_watched_is_refused() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    let opened = open(&mut manager, &["dev"]).unwrap();
+    sign_in(&opened);
+    manager.set_keep_watching("dev".to_owned(), None).await;
+    sync(&mut manager);
+    let why = refused_for(&opened, "dev");
+    assert!(why.contains("no longer watched"), "{why}");
+}
+
+/// Whether a sign-in command may still run under `access`.
+fn runs(access: &crate::connection::policy::CredentialAccess) -> bool {
+    access
+        .grant(crate::credential::CredentialSource::Plugin)
+        .allowed()
+}
+
+// A cluster left out stops its command at once, before the loop gets to it, and never connects;
+// taking it back asks for another click.
+#[tokio::test]
+async fn a_cluster_left_out_while_signing_in_never_connects() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    let opened = open(&mut manager, &["dev", "plain"]).unwrap();
+    let asked = click(&opened, &manager);
+    manager
+        .sign_in_fleet(opened.id, asked, Instant::now())
+        .unwrap();
+    sync(&mut manager);
+    let access = manager.cluster("dev").unwrap().access.clone();
+    assert!(runs(&access));
+
+    opened.leave_out("dev");
+    assert!(!runs(&access), "at once");
+    sync(&mut manager);
+    assert_eq!(state(&opened, "dev"), FleetSlotState::LeftOut);
+    assert_eq!(slot_state(&manager, "dev"), ConnectionState::Disconnected);
+    assert_eq!(slot_state(&manager, "plain"), ConnectionState::Connecting);
+
+    manager.take_back_fleet(opened.id, "dev", opened.times_out("dev"));
+    sync(&mut manager);
+    sign_in(&opened);
+    assert_eq!(slot_state(&manager, "dev"), ConnectionState::Disconnected);
+}
+
+// Left out between its click and its turn, with the loop not told yet: nothing starts. Nor does an
+// earlier taking back undo a later leaving out.
+#[tokio::test]
+async fn a_cluster_left_out_before_its_turn_starts_nothing() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    let opened = open(&mut manager, &["dev"]).unwrap();
+    let (asked, before) = (click(&opened, &manager), plugin.starts().len());
+    opened.leave_out("dev");
+    let seen = opened.times_out("dev");
+    opened.leave_out("dev");
+    manager
+        .start_sign_in_queue(asked, Instant::now(), super::QueueFor::Fleet)
+        .unwrap();
+    assert_eq!(slot_state(&manager, "dev"), ConnectionState::Disconnected);
+
+    manager.take_back_fleet(opened.id, "dev", seen);
+    sync(&mut manager);
+    assert_eq!(state(&opened, "dev"), FleetSlotState::LeftOut);
+    assert_eq!(plugin.starts().len(), before);
+}
+
+// A second action is refused, and says whether its clusters need nothing of the first.
+#[tokio::test]
+async fn a_second_action_is_told_apart_by_its_clusters() {
+    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+    let mut manager = watched(&plugin, &config).await;
+    manager.ensure_connected("other");
+    land(&mut manager, "other").await;
+    let first = open(&mut manager, &["plain"]).unwrap();
+    land(&mut manager, "plain").await;
+    sync(&mut manager);
+    assert!(manager.can_read_slot("plain") && manager.can_read_slot("other"));
+    let apart = |manager: &mut ClusterManager, ids: &[&str]| {
+        let targets = ids
+            .iter()
+            .map(|id| {
+                let target = FleetConnectTarget {
+                    cluster: (*id).to_owned(),
+                    connection: manager.connection_of(id).unwrap(),
+                };
+                (target, manager.disconnects.count.of(id))
+            })
+            .collect();
+        manager
+            .connect_fleet(targets)
+            .err()
+            .unwrap()
+            .connected_apart
+    };
+    assert!(apart(&mut manager, &["other"]));
+    assert!(!apart(&mut manager, &["plain"]));
+    assert!(!apart(&mut manager, &["other", "plain"]));
+    assert!(!apart(&mut manager, &["other", "dev"]), "dev is not up");
+    drop(first);
 }
 
 // The click's window, its cluster's grants and the connection it names all hold, or nothing runs.
