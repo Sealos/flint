@@ -94,6 +94,7 @@ fn stretch(contents: Contents) -> Stretch {
         view: None,
         lines: LineUpdate::Replace(LinesRead::first(0, 60_001, contents.lines.clone())),
         timeline: Timeline::new(axis(), contents, &usage),
+        refresh: false,
     }
 }
 
@@ -669,6 +670,7 @@ fn live_lines(count: i64) -> Stretch {
         view: None,
         lines: LineUpdate::Replace(LinesRead::first(0, to_ms + 1, contents.lines.clone())),
         timeline: Timeline::new(axis, contents, &[]),
+        refresh: true,
     }
 }
 
@@ -728,6 +730,7 @@ fn lines_with_events(count: i64, events: &[i64]) -> Stretch {
         view: None,
         lines: LineUpdate::Replace(LinesRead::first(0, axis.to_ms + 1, contents.lines.clone())),
         timeline: Timeline::new(axis, contents, &[]),
+        refresh: false,
     }
 }
 
@@ -828,6 +831,175 @@ async fn a_refresh_keeps_the_readers_place_and_the_highlighted_line(cx: &mut Tes
     cx.run_until_parked();
     assert_eq!(view.read_with(cx, |v, _| v.logs_offset()), before);
     assert_eq!(view.read_with(cx, |v, _| v.moment_line()), Some(150));
+}
+
+/// Lines one a second from second `from` up to `to` of a recording 300 seconds long, as a read
+/// of that stretch (the whole recording when it spans it), with an event at each of `events`.
+fn stretch_of(from: i64, to: i64, events: &[i64], refresh: bool) -> Stretch {
+    let axis = TimeAxis {
+        from_ms: from * 1_000,
+        to_ms: to * 1_000,
+    };
+    let span = TimeAxis {
+        from_ms: 0,
+        to_ms: 300_000,
+    };
+    let contents = Contents {
+        lines: (from..to)
+            .map(|i| line(i * 1_000, &format!("line {i}")))
+            .collect(),
+        events: events.iter().map(|at| event(*at, "OOMKilled")).collect(),
+        samples: Vec::new(),
+        gaps: Vec::new(),
+    };
+    Stretch {
+        span,
+        view: (axis != span).then_some(axis),
+        lines: LineUpdate::Replace(LinesRead::first(
+            axis.from_ms,
+            axis.to_ms + 1,
+            contents.lines.clone(),
+        )),
+        timeline: Timeline::new(axis, contents, &[]),
+        refresh,
+    }
+}
+
+/// The screen on the whole of a 300-second recording with an event at 150 s, scrolled to the
+/// line of the event and then up to line 10, as a reader would.
+async fn scrolled_to_ten(cx: &mut TestAppContext, t: &TestWorkspace) -> Entity<RecordingsView> {
+    let view = listed(cx, t).await;
+    t.click(cx, ("recording-row", 4usize));
+    view.update(cx, |view, cx| {
+        view.set_stretch(
+            RecordingId(1),
+            Ok(stretch_of(0, 300, &[150_000], false)),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    view.update(cx, |view, cx| view.show_event(0, cx));
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        view.scroll_logs_to(10);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view
+}
+
+// covers UP-112: zoom and pan read another stretch; with the moment still in it, its line is
+// centred again, and with the moment out of it the logs do not jump.
+#[gpui_kit::test]
+async fn zoom_and_pan_centre_the_moment_again_unless_it_left_the_stretch(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = scrolled_to_ten(cx, &t).await;
+    let visible = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            (v.moment_line(), v.logs_visible_lines().unwrap())
+        })
+    };
+
+    // Zoomed in: the moment is the 51st line of 100 read.
+    view.update(cx, |view, cx| view.zoom(0.5, cx));
+    view.update(cx, |view, cx| {
+        view.set_stretch(
+            RecordingId(1),
+            Ok(stretch_of(100, 200, &[150_000], false)),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let (moment, (first, last)) = visible(cx);
+    assert_eq!(moment, Some(50));
+    assert!(first < 50 && 50 < last, "{first}..{last}");
+
+    // Panned later with the moment still in it, it sits at another row.
+    view.update(cx, |view, cx| view.pan(1, cx));
+    view.update(cx, |view, cx| {
+        view.set_stretch(
+            RecordingId(1),
+            Ok(stretch_of(130, 230, &[150_000], false)),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let (moment, (first, last)) = visible(cx);
+    assert_eq!(moment, Some(20));
+    assert!(first < 20 && 20 < last, "{first}..{last}");
+
+    // A stretch without it: no moment, and the place is where it was.
+    view.update(cx, |view, cx| {
+        view.scroll_logs_to(5);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let before = view.read_with(cx, |v, _| v.logs_offset());
+    view.update(cx, |view, cx| view.pan(1, cx));
+    view.update(cx, |view, cx| {
+        view.set_stretch(
+            RecordingId(1),
+            Ok(stretch_of(200, 300, &[150_000], false)),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.moment_line()), None);
+    assert_eq!(view.read_with(cx, |v, _| v.logs_offset()), before);
+}
+
+// covers UP-112: a live refresh keeps the reader's place also right after a zoom, and when the
+// read drops lines in front of it, the same line stays at the top of the view.
+#[gpui_kit::test]
+async fn a_refresh_after_a_zoom_keeps_the_place_and_the_line_at_the_top(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = scrolled_to_ten(cx, &t).await;
+    view.update(cx, |view, cx| view.zoom(0.5, cx));
+    view.update(cx, |view, cx| {
+        view.set_stretch(
+            RecordingId(1),
+            Ok(stretch_of(100, 200, &[150_000], false)),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        view.scroll_logs_to(30);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let top = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let (first, _) = v.logs_visible_lines().unwrap();
+            v.lines().unwrap()[first].text.clone()
+        })
+    };
+    assert_eq!(top(cx), "line 130");
+    let before = view.read_with(cx, |v, _| v.logs_offset());
+    view.update(cx, |view, cx| {
+        view.set_stretch(
+            RecordingId(1),
+            Ok(stretch_of(100, 200, &[150_000], true)),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.logs_offset()), before);
+    assert_eq!(view.read_with(cx, |v, _| v.moment_line()), Some(50));
+
+    // The stretch slides on: 20 lines gone in front, 20 new behind.
+    view.update(cx, |view, cx| {
+        view.set_stretch(
+            RecordingId(1),
+            Ok(stretch_of(120, 220, &[150_000], true)),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert_eq!(top(cx), "line 130", "the same line stays at the top");
+    assert_eq!(view.read_with(cx, |v, _| v.moment_line()), Some(30));
 }
 
 #[test]
