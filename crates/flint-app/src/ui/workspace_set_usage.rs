@@ -511,7 +511,7 @@ mod tests {
             listed(cx, &t),
             [
                 ("kind-alpha".to_owned(), "api".to_owned(), String::new()),
-                ("kind-beta".to_owned(), "job".to_owned(), String::new()),
+                ("kind-beta".to_owned(), "job".to_owned(), "—".to_owned()),
                 ("kind-beta".to_owned(), "web".to_owned(), "12m".to_owned()),
             ],
             "{cover:?}: the newest rows, and no pod that was removed"
