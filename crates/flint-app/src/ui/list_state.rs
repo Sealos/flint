@@ -259,7 +259,7 @@ impl ResourceList {
         ListState {
             kind: self.kind.to_string(),
             label: self.label.clone(),
-            sync: sync_word(&self.latest.state, self.latest.feed == Feed::Poll),
+            sync: sync_word(self.displayed_sync(), self.shown.feed == Feed::Poll),
             total: snapshot.rows.len(),
             shown: self.rows.len(),
             count: self.row_count().text,
@@ -300,7 +300,7 @@ impl ResourceList {
     /// Which message replaces the rows; the same cases as `placeholder`.
     fn placeholder_kind(&self) -> Option<&'static str> {
         let snapshot = &self.shown;
-        match &snapshot.state {
+        match self.displayed_sync() {
             SyncState::Idle | SyncState::Loading if snapshot.rows.is_empty() => Some("loading"),
             SyncState::Unavailable => Some("unavailable"),
             s if snapshot.rows.is_empty() && s.is_checking_access() => Some("checking_access"),
@@ -346,7 +346,8 @@ impl ResourceList {
                 text,
             ));
         }
-        if let Some(text) = snapshot
+        if let Some(text) = self
+            .sync_snapshot()
             .limited_to
             .as_ref()
             .and_then(|limit| limited_banner(&self.label, limit))
@@ -354,7 +355,7 @@ impl ResourceList {
             banners.push(Banner::new("list-limited", Level::Info, text));
         }
         let has_rows = !snapshot.rows.is_empty();
-        let state = match &snapshot.state {
+        let state = match self.displayed_sync() {
             s @ SyncState::RetryingRefusal { .. } if s.is_checking_access() && !has_rows => None,
             s @ SyncState::RetryingRefusal { error, .. } if s.is_checking_access() => Some((
                 Level::Muted,

@@ -325,6 +325,9 @@ pub struct ResourceList {
     selected_seen: Option<u64>,
     /// The selection the last change replaced, for [`ResourceList::undo_selection`].
     selection_before: Option<SelectionBefore>,
+    /// A loss of freshness is immediate. Even if recomputes coalesce across the
+    /// outage, only a result at least this new may clear the warning.
+    pending_sync: Option<Arc<KindSnapshot>>,
     computing: bool,
     /// Something changed while a computation ran: run again when it ends.
     dirty: bool,
@@ -534,6 +537,7 @@ impl ResourceList {
             pending_seen: None,
             selected_seen: None,
             selection_before: None,
+            pending_sync: None,
             computing: false,
             dirty: false,
             select_first_in: None,
@@ -730,8 +734,23 @@ impl ResourceList {
         }
     }
 
+    /// The badge, row tone and automation must agree while a newer view is computing.
+    fn sync_snapshot(&self) -> &KindSnapshot {
+        self.pending_sync.as_deref().unwrap_or(&self.shown)
+    }
+
+    fn displayed_sync(&self) -> &SyncState {
+        &self.sync_snapshot().state
+    }
+
     /// Feeds a snapshot in, as the subscription does. Tests use it to draw synthetic rows.
     pub fn set_snapshot(&mut self, snapshot: Arc<KindSnapshot>, cx: &mut Context<Self>) {
+        let state_changed = !snapshot.state.is_current()
+            && (*self.displayed_sync() != snapshot.state
+                || self.sync_snapshot().limited_to != snapshot.limited_to);
+        if !snapshot.state.is_current() {
+            self.pending_sync = Some(snapshot.clone());
+        }
         self.latest = snapshot;
         if let Some((namespace, name)) = self.pending_select.take() {
             if find_row(&self.latest, namespace.as_deref(), &name).is_some() {
@@ -749,12 +768,7 @@ impl ResourceList {
                 self.pending_select = Some((namespace, name));
             }
         }
-        // The state shows at once, even before the rows are recomputed; the rows redraw when
-        // the recompute lands.
-        let shown = &self.shown;
-        let state_changed = shown.state != self.latest.state
-            || shown.feed != self.latest.feed
-            || shown.limited_to != self.latest.limited_to;
+        // Show a warning immediately. Recovery follows the rows.
         self.recompute(cx);
         if state_changed {
             cx.notify();
@@ -1251,6 +1265,8 @@ impl ResourceList {
         self.reconcile_problem_selection(cx);
         self.node_pools =
             list_model::fills_node_pools(&snapshot.columns, snapshot.rows.iter().map(|row| &**row));
+        self.pending_sync
+            .take_if(|pending| snapshot.version >= pending.version);
         self.shown = snapshot;
         self.rows = rows;
         // `drawn` indexes into the snapshot's columns, and the automation state and `SortBy` read
@@ -1711,7 +1727,7 @@ impl ResourceList {
         let cx: &Context<Self> = cx;
         let theme = cx.theme();
         let now = unix_now();
-        let stale = !self.shown.state.is_current();
+        let stale = !self.displayed_sync().is_current();
         // Secret rows show only identity columns: a printer column
         // added by an extension could show a value.
         let secrets = is_secret_list(self.kind.as_str());
@@ -2023,7 +2039,7 @@ impl ResourceList {
                     .child(count.text)
                     .tooltip(move |window, cx| Tooltip::new(count.tip.clone()).build(window, cx)),
             )
-            .child(state_chip(&self.latest.state, self.latest.feed, theme))
+            .child(state_chip(self.displayed_sync(), self.shown.feed, theme))
             .when(self.has_old_revision_toggle(), |el| {
                 el.child(
                     h_flex()
@@ -2183,12 +2199,15 @@ impl ResourceList {
                 .into_any_element()
         };
         if snapshot.rows.is_empty()
-            && let Some(title) =
-                access_title(&snapshot.state, label, snapshot.limited_to.as_deref())
+            && let Some(title) = access_title(
+                self.displayed_sync(),
+                label,
+                self.sync_snapshot().limited_to.as_deref(),
+            )
         {
-            let detail = match &snapshot.state {
+            let detail = match self.displayed_sync() {
                 // Nothing to fall back to: the error says how to pick namespaces.
-                SyncState::Failed { error, .. } if snapshot.limited_to.is_some() => {
+                SyncState::Failed { error, .. } if self.sync_snapshot().limited_to.is_some() => {
                     Some(error.clone())
                 }
                 SyncState::Failed { error, .. } => {
@@ -2198,7 +2217,7 @@ impl ResourceList {
             };
             return Some(message(title, detail, theme.muted_foreground));
         }
-        match &snapshot.state {
+        match self.displayed_sync() {
             SyncState::Idle | SyncState::Loading if snapshot.rows.is_empty() => Some(
                 h_flex()
                     .id("list-placeholder")
@@ -2220,7 +2239,7 @@ impl ResourceList {
             )),
             SyncState::Failed { error, .. } if snapshot.rows.is_empty() => Some(message(
                 format!("Could not list {label}"),
-                Some(match &snapshot.limited_to {
+                Some(match &self.sync_snapshot().limited_to {
                     // Nothing to fall back to: the error says how to pick namespaces.
                     Some(_) => error.clone(),
                     None => format!("{error}\nFlint retries in the background."),
@@ -2431,7 +2450,8 @@ impl ResourceList {
                     .into_any_element(),
             );
         }
-        if let Some(text) = snapshot
+        if let Some(text) = self
+            .sync_snapshot()
             .limited_to
             .as_ref()
             .and_then(|limit| limited_banner(&self.label, limit))
@@ -2443,7 +2463,7 @@ impl ResourceList {
             );
         }
         let has_rows = !snapshot.rows.is_empty();
-        let state = match &snapshot.state {
+        let state = match self.displayed_sync() {
             // With no rows the placeholder says it all: there is nothing to call out of date.
             s @ SyncState::RetryingRefusal { .. } if s.is_checking_access() && !has_rows => None,
             s @ SyncState::RetryingRefusal { error, .. } if s.is_checking_access() => Some((
@@ -2919,13 +2939,15 @@ fn state_chip(state: &SyncState, feed: Feed, theme: &Theme) -> AnyElement {
     h_flex()
         .id("sync-state")
         .gap_1()
-        .flex_none()
+        .flex_shrink(1.)
+        .min_w(px(20.))
+        .overflow_hidden()
         .text_xs()
         .text_color(color)
         .child(super::theme::status_dot(color, true))
-        .child(text)
-        .when_some(detail, |el, detail| {
-            el.tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+        .child(div().min_w_0().truncate().child(text))
+        .tooltip(move |window, cx| {
+            Tooltip::new(detail.clone().unwrap_or_else(|| text.to_owned())).build(window, cx)
         })
         .into_any_element()
 }
