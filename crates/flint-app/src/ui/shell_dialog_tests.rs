@@ -288,7 +288,8 @@ async fn a_failed_commands_tab_is_not_shown_again(cx: &mut TestAppContext) {
 
 // covers UP-41, UP-06: a chosen command runs again only on the connection it was confirmed on.
 // Unchanged, Restart Shell opens it again; with another user at the same server it is refused,
-// saying so, and so is an Open that arrives after that change.
+// saying so. An open dialog closes, saying so, with the pane it was opened from, and a shell asked
+// for before the change that reaches the workspace after it is refused too.
 #[gpui_kit::test]
 async fn a_chosen_command_never_runs_as_another_user(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -308,10 +309,20 @@ async fn a_chosen_command_never_runs_as_another_user(cx: &mut TestAppContext) {
     fake.set_state(ExecState::Exited { code: Some(0) });
     draw(cx, &t);
     t.dispatch(cx, "dock::RestartShell", Value::Null).unwrap();
-    assert_eq!(shells(cx, &t), [request.clone(), request]);
+    assert_eq!(shells(cx, &t), [request.clone(), request.clone()]);
     wait_for_a_failed_tab(cx, &t).await;
 
+    open_dialog(cx, &t).await;
     change_user(cx, &t);
+    wait_for_no_dialog(cx, &t).await;
+    let why = notice(cx, &t).expect("it says why");
+    assert!(why.contains("The cluster connection changed"), "{why}");
+    assert!(t.detail(cx).is_none(), "the old connection's pane closed");
+    assert_eq!(
+        perform(cx, &t, &run),
+        Err(ActionError::NotAvailable(RUN.into()))
+    );
+    assert_eq!(shells(cx, &t).len(), 2, "nothing opened");
     let changed = "the connection of the context kind-alpha changed since this command was chosen";
     t.dispatch(cx, "dock::RestartShell", Value::Null).unwrap();
     let why = notice(cx, &t).expect("it says why");
@@ -319,9 +330,13 @@ async fn a_chosen_command_never_runs_as_another_user(cx: &mut TestAppContext) {
     assert!(why.contains("Open the shell again from the pod"), "{why}");
     assert_eq!(shells(cx, &t).len(), 2, "nothing opened");
 
-    // Confirmed before the change, performed after it.
+    // Confirmed before the change, and opened after it.
     t.workspace.update(cx, |ws, cx| ws.refuse("-".into(), cx));
-    perform(cx, &t, &run).unwrap();
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| ws.open_shell(request, true, window, cx))
+    })
+    .unwrap();
     let why = notice(cx, &t).expect("it says why");
     assert!(why.contains(changed), "{why}");
     assert_eq!(shells(cx, &t).len(), 2, "nothing opened");

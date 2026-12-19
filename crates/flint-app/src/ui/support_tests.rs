@@ -349,14 +349,21 @@ pub fn open_fake_shell_for(
     let (session, mut fake) = flint_core::exec::fake::FakeExec::open(
         request.exec_request(flint_core::TerminalSize::default()),
     );
-    let server = t.server.clone();
+    // The definition too, as the workspace pins a shell's tab: opening the same shell again finds
+    // only a tab on the same one.
+    let definition = t.model.read_with(cx, |model, _| {
+        let mut clusters = model.clusters.iter();
+        let alpha = clusters.find(|c| c.info.name == "kind-alpha");
+        alpha.map_or(0, |c| c.definition)
+    });
+    let cluster = TabCluster::new("kind-alpha", Some(&t.server)).defined_by(definition);
     let id = cx
         .update_window(t.window, |_, window, cx| {
             let dock = t.workspace.read(cx).dock_view();
             dock.update(cx, |dock, cx| {
                 dock.open(
                     crate::ui::dock::TabKey::Shell(request.clone()),
-                    TabCluster::new("kind-alpha", Some(&server)),
+                    cluster,
                     |window, cx| {
                         crate::ui::dock::DockTab::Shell(
                             cx.new(|cx| TerminalView::new(session, request, window, cx)),
