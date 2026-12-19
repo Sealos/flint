@@ -22,6 +22,7 @@ use crate::ui::registry::{self, ActionError};
 use crate::ui::shell_command::ShellCommand;
 use crate::ui::support_tests::{
     TestWorkspace, WAIT, alpha_and_beta, open_fake_shell_for, open_workspace, open_workspace_with,
+    pods,
 };
 use crate::ui::terminal_model::{BoundPod, ShellRequest};
 use crate::ui::view_state::Focus;
@@ -265,6 +266,18 @@ async fn a_replacement_pod_gets_its_own_tab(cx: &mut TestAppContext) {
         "the same pod's tab is shown"
     );
 
+    // The open pane is about the pod that is gone and offers no shell in the other one, which is
+    // listed and selected as its own row.
+    show(cx, &t, pod("uid-other", &[("app", true)]));
+    assert_eq!(
+        t.dispatch(cx, DIALOG, json!({})),
+        Err(ActionError::NotAvailable(DIALOG.into()))
+    );
+    let mut listed = Arc::unwrap_or_clone(pods(&[("demo", "web", 0)]));
+    listed.version += 1;
+    Arc::make_mut(&mut listed.rows[0]).uid = "uid-other".into();
+    t.feed_list(cx, Arc::new(listed)).await;
+    select_row(cx, &t, "web");
     show(cx, &t, pod("uid-other", &[("app", true)]));
     run_sh(cx, &t).await;
     let other = ShellRequest {
