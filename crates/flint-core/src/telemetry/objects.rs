@@ -51,7 +51,7 @@ fn key_of(meta: &ObjectMeta) -> Option<Key> {
 
 /// An object held, and what takes it back out of the totals.
 #[derive(Debug)]
-struct Held<K: Tracked> {
+pub(super) struct Held<K: Tracked> {
     item: K,
     tally_slot: K::TallySlot,
 }

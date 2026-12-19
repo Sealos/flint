@@ -5,7 +5,7 @@
 //! chunk. A change then copies the one or two chunks it touches, references only, and only the
 //! first time after each copy of the list: never the whole list, and never an item.
 
-use std::iter::Flatten;
+use std::iter::FlatMap;
 use std::slice;
 use std::sync::Arc;
 
@@ -52,7 +52,7 @@ impl<T> Chunks<T> {
     }
 
     pub(super) fn iter(&self) -> Iter<'_, T> {
-        Iter(self.chunks.iter().map(as_slice as fn(_) -> _).flatten())
+        Iter(self.chunks.iter().flat_map(as_slice as fn(_) -> _))
     }
 
     pub(super) fn push(&mut self, item: T) {
@@ -95,10 +95,11 @@ fn as_slice<T>(chunk: &Chunk<T>) -> &[Arc<T>] {
     chunk
 }
 
-type Slices<'a, T> = std::iter::Map<slice::Iter<'a, Chunk<T>>, fn(&'a Chunk<T>) -> &'a [Arc<T>]>;
+type Slices<'a, T> =
+    FlatMap<slice::Iter<'a, Chunk<T>>, &'a [Arc<T>], fn(&'a Chunk<T>) -> &'a [Arc<T>]>;
 
 /// The items of a [`Chunks`], in order.
-pub(super) struct Iter<'a, T>(Flatten<Slices<'a, T>>);
+pub(super) struct Iter<'a, T>(Slices<'a, T>);
 
 impl<'a, T> Iterator for Iter<'a, T> {
     type Item = &'a T;
