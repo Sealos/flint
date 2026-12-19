@@ -1827,7 +1827,7 @@ async fn home_since_last_looked_shows_earlier_run_incidents_and_clears_on_acknow
                 starred: false,
                 paused: false,
                 bytes: 2048,
-                server: None,
+                server: Some(server.clone()),
                 object: None,
                 abandoned: false,
             }],

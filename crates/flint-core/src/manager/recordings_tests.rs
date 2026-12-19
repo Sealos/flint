@@ -348,6 +348,63 @@ async fn list(manager: &ClusterManager) -> Vec<crate::recordings::RecordingSumma
     }
 }
 
+// Review of #1309: a recording that ended names its server again, after a restart too, but only
+// while its context is connected with exactly what it was recorded with. One made under the same
+// context name on another connection names none.
+#[tokio::test]
+async fn an_ended_recording_names_its_server_only_on_the_connection_it_was_made_on() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    let secret = crate::keyfile::load_or_make_key(config.path(), "recording-identity.key").unwrap();
+    let keys = crate::keyfile::DigestKey::with_secret(&secret);
+    select_and_land(&mut manager, "dev").await;
+    let pin = manager.session_pin("dev");
+    let (_, material) = manager.recording_client("dev", &pin).unwrap();
+    let here = ConnectionIdentity::from_material(&keys, &material).unwrap();
+    let recorder = Recorder::open(config.path().to_owned(), Retention::default())
+        .await
+        .unwrap();
+    let ids = recorder
+        .call(move |s| {
+            [here, ConnectionIdentity::for_tests(9)].map(|identity| {
+                s.set_enabled(&identity, "dev", true, 0).unwrap();
+                let target = RecordingTarget::Pod { name: "p".into() };
+                let id = s.start(&identity, "demo", &target, 0).unwrap();
+                s.stop(id, 1).unwrap();
+                id
+            })
+        })
+        .await
+        .unwrap();
+    recorder.shutdown().await.unwrap();
+    async fn servers(manager: &ClusterManager, ids: [RecordingId; 2]) -> [Option<String>; 2] {
+        let listed = list(manager).await;
+        ids.map(|id| {
+            let summary = listed.iter().find(|s| s.id == id).expect("listed");
+            assert!(summary.ended_ms.is_some());
+            summary.server.clone()
+        })
+    }
+    let server = manager.cluster("dev").unwrap().info.server.clone();
+    assert!(server.is_some());
+
+    assert_eq!(servers(&manager, ids).await, [server.clone(), None]);
+    // The same through this run's own store, once it opened one.
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    manager.star_recording(ids[0], true, reply);
+    answer.await.unwrap().unwrap();
+    assert_eq!(servers(&manager, ids).await, [server, None]);
+
+    // Another user, token or TLS setting since: another connection.
+    let slot = manager.cluster_mut("dev").unwrap();
+    slot.fingerprint = slot.fingerprint.map(|f| f.wrapping_add(1));
+    assert_eq!(servers(&manager, ids).await, [None, None]);
+
+    let disconnected = set_manager(&plugin, config.path().to_owned(), "other");
+    assert_eq!(servers(&disconnected, ids).await, [None, None]);
+}
+
 // The list reads an earlier run's store; with no store it is empty and makes none.
 #[tokio::test]
 async fn the_list_reads_the_store_and_makes_none() {

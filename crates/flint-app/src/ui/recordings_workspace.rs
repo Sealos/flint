@@ -67,7 +67,7 @@ impl Workspace {
     pub(in crate::ui) fn bind_recordings_actions<B: Bind<Self>>(bind: B) -> B {
         bind.bind::<ShowRecordings>(|ws, _, window, cx| ws.show_recordings(None, window, cx))
             .bind::<OpenRecording>(|ws, action, window, cx| {
-                ws.show_recordings(Some(RecordingId(action.id)), window, cx)
+                ws.show_recordings_at(Some(RecordingId(action.id)), action.at_ms, window, cx)
             })
             .bind::<CloseRecordings>(|ws, _, window, cx| {
                 ws.close_recordings(cx);
@@ -96,14 +96,24 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_recordings_at(open, None, window, cx);
+    }
+
+    fn show_recordings_at(
+        &mut self,
+        open: Option<RecordingId>,
+        at_ms: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.recordings.is_none() {
             if self.asks_before_leaving(window, cx, move |ws, window, cx| {
-                ws.show_recordings(open, window, cx)
+                ws.show_recordings_at(open, at_ms, window, cx)
             }) {
                 return;
             }
             if self.asks_before_leaving_set(window, cx, move |ws, window, cx| {
-                ws.show_recordings(open, window, cx)
+                ws.show_recordings_at(open, at_ms, window, cx)
             }) {
                 return;
             }
@@ -128,7 +138,7 @@ impl Workspace {
             }
         };
         match open {
-            Some(id) => view.update(cx, |view, cx| view.open(id, cx)),
+            Some(id) => view.update(cx, |view, cx| view.open_at(id, at_ms, cx)),
             // The entry, or Show Recordings, from a timeline: back to the list.
             None => {
                 view.update(cx, |view, cx| view.back(cx));
@@ -144,6 +154,8 @@ impl Workspace {
     pub(in crate::ui) fn close_recordings(&mut self, cx: &mut Context<Self>) {
         self.recordings_over = None;
         if self.recordings.take().is_some() {
+            // A recording may have been deleted on the screen.
+            self.home.recordings_dirty = true;
             cx.notify();
         }
     }

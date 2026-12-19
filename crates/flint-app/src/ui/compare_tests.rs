@@ -355,6 +355,7 @@ fn retained_columns_keep_names_told_apart() {
 #[test]
 fn a_menu_object_names_its_kind_exactly() {
     let object = CompareObject {
+        problem: None,
         cluster: EU.to_owned(),
         kind: "deployments.apps".to_owned(),
         namespace: Some("demo".to_owned()),
@@ -389,6 +390,7 @@ fn a_paused_cluster_is_not_read_and_the_controls_work(cx: &mut TestAppContext) {
             EU.to_owned(),
             target(KindId::new("", "configmaps")),
             vec![EU.to_owned(), US.to_owned()],
+            false,
             cx,
         )
     });

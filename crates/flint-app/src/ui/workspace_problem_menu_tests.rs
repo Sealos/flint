@@ -8,6 +8,7 @@ use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemReason, ProblemSubject};
 use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
 use flint_core::{ConnectionState, Event, LogSubject, LogTarget, ServerVersion};
+use gpui_kit::test::TestAppContextExt as _;
 use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext, px, size};
 use serde_json::json;
 
@@ -131,11 +132,16 @@ async fn home_with_beta_crash(
 /// Home showing kind-alpha's quiet card and kind-beta's, read on `read`, with container `app`
 /// of pod `demo/web-1` crash looping.
 fn show_home(cx: &mut TestAppContext, t: &TestWorkspace, read: ReadOn) {
-    let mut telemetry =
-        ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
-    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
-    snapshot.cluster = "kind-beta".into();
-    snapshot.problems = vec![Problem {
+    show_crash(cx, t, read, None);
+}
+
+fn show_crash(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    read: ReadOn,
+    since: Option<jiff::Timestamp>,
+) {
+    let problem = Problem {
         id: ProblemId {
             cluster: "kind-beta".into(),
             kind: ProblemKind::CrashLoop,
@@ -152,9 +158,18 @@ fn show_home(cx: &mut TestAppContext, t: &TestWorkspace, read: ReadOn) {
         affected: 0,
         reason: Some(ProblemReason::CrashLoopBackOff),
         detail: None,
-        since: None,
-    }]
-    .into();
+        since,
+    };
+    show_problem(cx, t, read, problem);
+}
+
+/// Home as [`show_home`] draws it, with `problem` on kind-beta.
+fn show_problem(cx: &mut TestAppContext, t: &TestWorkspace, read: ReadOn, problem: Problem) {
+    let mut telemetry =
+        ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    snapshot.cluster = "kind-beta".into();
+    snapshot.problems = vec![problem].into();
     snapshot.unchecked.clear();
     for (_, check) in &mut snapshot.kinds {
         *check = KindCheck::Current;
@@ -542,4 +557,137 @@ async fn a_problem_rows_logs_never_reuse_an_unbound_tab(cx: &mut TestAppContext)
         ],
         "one tab of its own, shown again the second time"
     );
+}
+
+// covers #1309
+#[gpui_kit::test]
+async fn replay_is_only_on_the_matching_problem_and_carries_its_start(cx: &mut TestAppContext) {
+    use flint_core::recordings::{RecordingId, RecordingSummary, RecordingTarget};
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = home_with_beta_crash(cx, dir.path(), ReadOn::Now).await;
+    show_crash(
+        cx,
+        &t,
+        ReadOn::Now,
+        Some(jiff::Timestamp::from_millisecond(60_000).unwrap()),
+    );
+    let id = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.home_problems(cx).row_ids()[0].clone());
+    let replay = |cx: &mut TestAppContext| {
+        t.workspace.read_with(cx, |ws, cx| {
+            let row = ws.home_problems(cx).row_target(&id).unwrap();
+            ws.problem_menu_entries(&row, cx).replay
+        })
+    };
+    assert_eq!(replay(cx), None);
+    let mut recording = RecordingSummary {
+        id: RecordingId(42),
+        cluster: 1,
+        context: "kind-alpha".into(),
+        namespace: "demo".into(),
+        target: RecordingTarget::Pod {
+            name: "web-1".into(),
+        },
+        started_ms: 0,
+        ended_ms: Some(90_000),
+        starred: false,
+        paused: false,
+        bytes: 100,
+        server: None,
+        object: None,
+        abandoned: false,
+    };
+    t.workspace.update(cx, |ws, cx| {
+        ws.set_home_recordings_for_test(vec![recording.clone()], cx)
+    });
+    assert_eq!(replay(cx), None);
+    recording.context = "kind-beta".into();
+    // Ended, on a server that can't be told, then on another one: the context was re-pointed.
+    for server in [None, Some("https://elsewhere.example".to_owned())] {
+        recording.server = server;
+        t.workspace.update(cx, |ws, cx| {
+            ws.set_home_recordings_for_test(vec![recording.clone()], cx)
+        });
+        assert_eq!(replay(cx), None);
+    }
+    recording.server = t.workspace.read_with(cx, |ws, cx| {
+        (ws.cluster_summary("kind-beta", cx).unwrap().info.server).clone()
+    });
+    t.workspace.update(cx, |ws, cx| {
+        ws.set_home_recordings_for_test(vec![recording], cx)
+    });
+    assert_eq!(
+        replay(cx),
+        Some(registry::OpenRecording {
+            id: 42,
+            at_ms: Some(60_000)
+        })
+    );
+
+    // The core can tell an earlier run's server only once its cluster is connected: they are
+    // listed again then. This core holds none.
+    cx.run_until_parked();
+    let listed = |ws: &crate::ui::workspace::Workspace| ws.incident_recordings().len();
+    assert_eq!(t.workspace.read_with(cx, |ws, _| listed(ws)), 1);
+    t.model.update(cx, |model, cx| {
+        let up = KeepWatchView {
+            feed_up: true,
+            ..watching()
+        };
+        model.set_keep_watching_for_test([("kind-beta".to_owned(), up)].into());
+        cx.notify();
+    });
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, crate::ui::support_tests::WAIT, move |_, cx| {
+        listed(workspace.read(cx)) == 0
+    })
+    .await;
+}
+
+// covers #1309: a GitOps resource is no apps workload and nothing records it.
+#[gpui_kit::test]
+async fn a_gitops_problem_offers_neither_replay_nor_compare(cx: &mut TestAppContext) {
+    use flint_core::problems::{GitOpsIssue, GitOpsKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = home_with_beta_crash(cx, dir.path(), ReadOn::Now).await;
+    let kinds = [
+        (GitOpsKind::ArgoApplication, GitOpsIssue::Degraded),
+        (
+            GitOpsKind::FluxKustomization,
+            GitOpsIssue::ReconciliationFailed,
+        ),
+        (GitOpsKind::FluxHelmRelease, GitOpsIssue::NotReady),
+    ];
+    for (kind, issue) in kinds {
+        let problem = Problem {
+            id: ProblemId {
+                cluster: "kind-beta".into(),
+                kind: ProblemKind::GitOps(kind, issue),
+                subject: ProblemSubject::GitOps {
+                    kind,
+                    namespace: "demo".into(),
+                    name: "web".into(),
+                    uid: Some("uid-web".into()),
+                },
+            },
+            owner: None,
+            owner_known: true,
+            configured_hold_down: None,
+            affected: 0,
+            reason: None,
+            detail: None,
+            since: None,
+        };
+        show_problem(cx, &t, ReadOn::Now, problem);
+        t.workspace.read_with(cx, |ws, cx| {
+            let list = ws.home_problems(cx);
+            let row = list.row_target(&list.row_ids()[0]).unwrap();
+            assert_eq!(row.kind, ProblemKind::GitOps(kind, issue));
+            assert_eq!(row.workload, None);
+            let entries = ws.problem_menu_entries(&row, cx);
+            assert_eq!(entries.replay, None);
+            assert_eq!(entries.compare, None);
+        });
+    }
 }

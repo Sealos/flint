@@ -87,7 +87,7 @@ fn link_key(draft: &Path, path: &Path, secret: &[u8; 32]) -> std::io::Result<boo
 }
 
 /// A key file: exactly 32 bytes, made the owner's only if it is not.
-fn read_key(path: &Path) -> std::io::Result<[u8; 32]> {
+pub(crate) fn read_key(path: &Path) -> std::io::Result<[u8; 32]> {
     let bytes = std::fs::read(path)?;
     let secret = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
         std::io::Error::new(

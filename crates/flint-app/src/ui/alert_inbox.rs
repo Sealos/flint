@@ -81,7 +81,8 @@ pub(super) struct Row {
     pub sets: Vec<String>,
     namespace: Option<String>,
     workload: Option<String>,
-    recording: Option<flint_core::recordings::RecordingId>,
+    /// The recording linked to the incident in its history, opened at the incident's time.
+    recording: Option<registry::OpenRecording>,
     problem: Option<&'static str>,
     age_seconds: i64,
     age: String,
@@ -94,6 +95,8 @@ pub(super) struct Row {
     pub when: String,
     /// Why no notification was shown for it, when none was.
     pub unsent: Option<String>,
+    /// The recording its menu replays, when one is still in the local store.
+    pub replay: Option<registry::OpenRecording>,
     /// Prompt restrictions independent of the live cluster check.
     pub investigate: Result<(), String>,
 }
@@ -152,7 +155,10 @@ impl Row {
                 super::AlertGoal::Object(object) => object.namespace,
                 _ => None,
             },
-            recording: alert.recording,
+            recording: alert.recording.map(|id| registry::OpenRecording {
+                id: id.0,
+                at_ms: Some(alert.at.as_millisecond()),
+            }),
             workload: incident_history::workload(&alert.event).map(str::to_owned),
             problem: match &alert.event {
                 AlertEvent::Raised(a) | AlertEvent::Resolved(a) => Some(a.key.kind.summary()),
@@ -178,6 +184,7 @@ impl Row {
                 raised_label(alert.at, now, zone)
             },
             unsent: (alert.delivery == super::Delivery::Off).then(|| alert.delivery.text()),
+            replay: None,
             // A kubeconfig refusal can mask a prompt restriction. Keep only the latter
             // here, since both actions also require the live Open check below.
             investigate: investigate.or_else(|_| match super::event_prompt(&alert.event) {
@@ -476,6 +483,9 @@ fn alert_menu(
         }
         Err(why) => PopupMenuItem::new(format!("Open unavailable: {why}")).disabled(true),
     });
+    if let Some(action) = &row.replay {
+        menu = menu.item(PopupMenuItem::new("Replay").on_click(registry::on_click(action.clone())));
+    }
     if !row.acknowledged {
         menu = menu.item(
             PopupMenuItem::new("Acknowledge")
@@ -654,12 +664,13 @@ impl Filters {
 
 pub(in crate::ui) fn render(
     filters: &Filters,
+    recordings: &[flint_core::recordings::RecordingSummary],
     sets: &[flint_core::cluster_sets::ClusterSet],
     focus: &FocusHandle,
     cx: &Context<Workspace>,
 ) -> AnyElement {
     let center = cx.global::<super::Alerts>().0.read(cx);
-    let groups = center.inbox(sets, cx);
+    let groups = center.inbox(sets, recordings, cx);
     let rows = || groups.iter().flat_map(|group| group.rows.iter());
     let mut bar = h_flex()
         .flex_wrap()
@@ -807,13 +818,13 @@ pub(in crate::ui) fn render(
                 .child(row.level.heading())
                 .child(format!("{} ago · {}", row.age, row.when))
                 .children(row.unsent.clone())
-                .when_some(row.recording, |controls, id| {
+                .when_some(row.recording.clone(), |controls, recording| {
                     controls.child(
                         Button::new(SharedString::from(format!("alert-recording-{}", row.tag)))
                             .xsmall()
                             .tab_stop(true)
                             .label("Recording")
-                            .on_click(registry::on_click(registry::OpenRecording { id: id.0 })),
+                            .on_click(registry::on_click(recording)),
                     )
                 });
             if history.is_none() {

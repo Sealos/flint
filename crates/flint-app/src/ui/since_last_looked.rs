@@ -104,6 +104,7 @@ pub(super) struct StripIncident {
     pub kind: IncidentKind,
     /// Formatted timestamp.
     pub when: String,
+    pub at_ms: i64,
     pub earlier_run: bool,
     /// Matching recording in the local store, when one exists.
     pub recording: Option<RecordingId>,
@@ -221,6 +222,7 @@ pub(super) fn build<'a>(
             tag: alert.notification.tag.clone(),
             text: incident_text(alert),
             kind,
+            at_ms: alert.at.as_millisecond(),
             when: format_time(alert.at, now, zone),
             earlier_run: alert.earlier_run,
             recording: matching_recording(alert, recordings),
@@ -277,29 +279,64 @@ pub(super) fn matching_recording(
     alert: &RecentAlert,
     recordings: &[RecordingSummary],
 ) -> Option<RecordingId> {
-    let (namespace, target) = alert_target(&alert.event)?;
-    let cluster = alert.notification.cluster.as_ref();
     let at_ms = alert.at.as_millisecond();
-    recordings
-        .iter()
-        .find(|rec| {
-            rec.context == cluster
+    matching_subject(
+        alert_subject(&alert.event)?,
+        &alert.notification.cluster,
+        alert.server(),
+        recordings,
+        |rec| {
+            rec.started_ms <= at_ms.saturating_add(RECORDING_START_GRACE_MS)
                 && rec
-                    .server
-                    .as_deref()
-                    .is_none_or(|server| alert.server() == Some(server))
-                && rec.namespace == namespace
-                && rec.target == target
-                && rec.started_ms <= at_ms.saturating_add(RECORDING_START_GRACE_MS)
-                && match rec.ended_ms {
-                    Some(end) => end >= at_ms.saturating_sub(RECORDING_END_GRACE_MS),
-                    None => !rec.abandoned,
-                }
-        })
-        .map(|rec| rec.id)
+                    .ended_ms
+                    .is_none_or(|end| end >= at_ms.saturating_sub(RECORDING_END_GRACE_MS))
+        },
+    )
+    .map(|rec| rec.id)
 }
 
-fn alert_target(event: &AlertEvent) -> Option<(&str, RecordingTarget)> {
+/// A live problem can be recorded at any point after it began. With no start known, nothing says
+/// an ended recording covers it: only one still running does.
+pub(super) fn problem_recording(
+    subject: &AlertSubject,
+    cluster: &str,
+    server: Option<&str>,
+    since_ms: Option<i64>,
+    recordings: &[RecordingSummary],
+) -> Option<OpenRecording> {
+    let rec = matching_subject(subject, cluster, server, recordings, |rec| {
+        rec.ended_ms
+            .is_none_or(|end| since_ms.is_some_and(|start| end >= start))
+    })?;
+    Some(OpenRecording {
+        id: rec.id.0,
+        at_ms: since_ms.map(|start| start.max(rec.started_ms)),
+    })
+}
+
+/// The newest recording of `subject` on `cluster` at `server` in the time `matches_time` allows.
+/// A context can be re-pointed, so a recording or a subject whose server is unknown never matches.
+fn matching_subject<'a>(
+    subject: &AlertSubject,
+    cluster: &str,
+    server: Option<&str>,
+    recordings: &'a [RecordingSummary],
+    matches_time: impl Fn(&RecordingSummary) -> bool,
+) -> Option<&'a RecordingSummary> {
+    let (namespace, target) = subject_target(subject)?;
+    let server = server?;
+
+    recordings.iter().find(|rec| {
+        rec.context == cluster
+            && rec.server.as_deref() == Some(server)
+            && rec.namespace == namespace
+            && rec.target == target
+            && (rec.ended_ms.is_some() || !rec.abandoned)
+            && matches_time(rec)
+    })
+}
+
+fn alert_subject(event: &AlertEvent) -> Option<&AlertSubject> {
     let alert = match event {
         AlertEvent::Raised(alert) | AlertEvent::Resolved(alert) => alert,
         AlertEvent::Summary(_)
@@ -307,7 +344,11 @@ fn alert_target(event: &AlertEvent) -> Option<(&str, RecordingTarget)> {
         | AlertEvent::ClusterUnavailable { .. }
         | AlertEvent::ClusterAvailable { .. } => return None,
     };
-    match &alert.key.subject {
+    Some(&alert.key.subject)
+}
+
+fn subject_target(subject: &AlertSubject) -> Option<(&str, RecordingTarget)> {
+    match subject {
         AlertSubject::Workload { namespace, owner } => Some((
             namespace.as_str(),
             RecordingTarget::Workload {
@@ -597,10 +638,13 @@ fn render_incident(
                         Button::new(SharedString::from(format!("home-since-recording-{tag}")))
                             .xsmall()
                             .outline()
-                            .label("Recording")
+                            .label("Replay")
                             .accessibility_label(format!("Open recording for: {}", incident.text))
                             .tooltip("Open the recording captured for this incident.")
-                            .on_click(registry::on_click(OpenRecording { id: rec_id.0 })),
+                            .on_click(registry::on_click(OpenRecording {
+                                id: rec_id.0,
+                                at_ms: Some(incident.at_ms),
+                            })),
                     )
                 })
                 .child(
@@ -730,7 +774,7 @@ mod tests {
             starred: false,
             paused: false,
             bytes: 1024,
-            server: None,
+            server: Some(format!("https://{context}.example")),
             object: None,
             abandoned: false,
         }
@@ -851,6 +895,12 @@ mod tests {
         assert_eq!(matching_recording(&earlier_prod, &[unrelated_rec]), None);
         let mut repointed = rec.clone();
         repointed.server = Some("https://elsewhere.example".into());
+        assert_eq!(
+            matching_recording(&earlier_prod, &[repointed.clone()]),
+            None
+        );
+        // Ended on a connection that can't be told: it may be another server's.
+        repointed.server = None;
         assert_eq!(matching_recording(&earlier_prod, &[repointed]), None);
 
         let summary = build(
@@ -1048,6 +1098,80 @@ mod tests {
             fleet_summary.clusters[0].incidents[0].kind,
             IncidentKind::Warning
         );
+    }
+
+    #[test]
+    fn late_recording_overlaps_a_live_problem_but_misses_the_original_alert() {
+        let alert = recent(
+            "t-now",
+            "prod",
+            workload_alert("prod", "payments", "Deployment", "checkout", false),
+            "2026-12-18T15:00:00Z",
+            false,
+            false,
+        );
+        let start = alert.at.as_millisecond();
+        let subject = super::alert_subject(&alert.event).unwrap();
+        let replay = |rec: &RecordingSummary| {
+            super::problem_recording(
+                subject,
+                "prod",
+                Some("https://prod.example"),
+                Some(start),
+                std::slice::from_ref(rec),
+            )
+        };
+        let mut rec = recording(
+            20,
+            "prod",
+            "payments",
+            RecordingTarget::Workload {
+                kind: "Deployment".into(),
+                name: "checkout".into(),
+            },
+            "2026-12-18T15:30:00Z",
+            None,
+        );
+        assert_eq!(matching_recording(&alert, std::slice::from_ref(&rec)), None);
+        assert_eq!(replay(&rec).unwrap().at_ms, Some(rec.started_ms));
+        rec.ended_ms = Some(rec.started_ms + 1000);
+        assert_eq!(replay(&rec).unwrap().id, 20);
+        rec.started_ms = start - 2000;
+        rec.ended_ms = Some(start - 1000);
+        assert!(replay(&rec).is_none());
+    }
+
+    // Review of #1309: image pulls and StatefulSet shortfalls have no start, so nothing says an
+    // ended recording covers them.
+    #[test]
+    fn a_problem_without_a_start_replays_only_a_running_recording() {
+        let alert = workload_alert("prod", "payments", "Deployment", "checkout", false);
+        let subject = super::alert_subject(&alert).unwrap();
+        let replay = |rec: &RecordingSummary, server| {
+            super::problem_recording(subject, "prod", server, None, std::slice::from_ref(rec))
+        };
+        let here = Some("https://prod.example");
+        let mut rec = recording(
+            20,
+            "prod",
+            "payments",
+            RecordingTarget::Workload {
+                kind: "Deployment".into(),
+                name: "checkout".into(),
+            },
+            "2026-12-18T15:30:00Z",
+            None,
+        );
+        let open = replay(&rec, here).expect("it records the problem now");
+        assert_eq!((open.id, open.at_ms), (20, None));
+        assert!(replay(&rec, Some("https://elsewhere.example")).is_none());
+        assert!(replay(&rec, None).is_none());
+        rec.server = None;
+        assert!(replay(&rec, here).is_none());
+        assert!(replay(&rec, None).is_none(), "two unknowns are no match");
+        rec.server = here.map(str::to_owned);
+        rec.ended_ms = Some(rec.started_ms + 1000);
+        assert!(replay(&rec, here).is_none());
     }
 
     #[test]

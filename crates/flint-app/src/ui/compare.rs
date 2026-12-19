@@ -11,8 +11,8 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use flint_core::compare::{
-    CompareOptions, CompareRow, CompareTarget, Comparison, FieldValue, RowState, SideRead,
-    SideState, Verdict, compare,
+    CompareOptions, CompareRow, CompareTarget, Comparison, FieldValue, ReadThrough, RowState,
+    SideRead, SideState, Verdict, compare,
 };
 use flint_core::display::{ClusterNames, single_line};
 use flint_core::handle::ReadPin;
@@ -50,6 +50,9 @@ actions!(
 #[action(namespace = compare, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct CompareObject {
+    /// A problem menu names both its row and the healthy peer. Rechecked on dispatch.
+    #[serde(skip)]
+    pub problem: Option<(String, String)>,
     pub cluster: String,
     /// `plural`, or `plural.group`.
     pub kind: String,
@@ -413,6 +416,8 @@ pub struct CompareView {
     pins: Vec<Option<ReadPin>>,
     /// The set members the columns were chosen among ([`CompareCandidates::scope`]).
     scope: Option<Vec<String>>,
+    /// A problem's cluster beside its healthy peer, which is read through its kept feed alone.
+    problem_pair: bool,
     names: ClusterNames,
     reads: Vec<SideRead>,
     options: CompareOptions,
@@ -435,6 +440,7 @@ impl CompareView {
         origin: String,
         target: CompareTarget,
         clusters: Vec<String>,
+        problem_pair: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let clusters = distinct(clusters);
@@ -457,6 +463,7 @@ impl CompareView {
             clusters,
             pins,
             scope: None,
+            problem_pair,
             names,
             options: CompareOptions::default(),
             show_same: false,
@@ -516,13 +523,13 @@ impl CompareView {
                 let Some(pin) = self.pins[side].as_ref().filter(|_| held[side].is_none()) else {
                     return Task::ready(());
                 };
-                let fetch = self.core.fetch_pinned_object(
-                    cluster,
-                    pin,
-                    &self.target.kind,
-                    self.target.namespace.as_deref(),
-                    &self.target.name,
-                );
+                let through = match (self.problem_pair, *cluster == self.origin) {
+                    (false, _) => ReadThrough::Slot,
+                    (true, true) => ReadThrough::KeptOrSlot,
+                    (true, false) => ReadThrough::Kept,
+                };
+                let fetch =
+                    (self.core).fetch_compare_object(cluster, pin, self.target.clone(), through);
                 cx.spawn(async move |this, cx| {
                     let fetched = fetch.await;
                     let _ = this.update(cx, |view, cx| {
@@ -543,6 +550,7 @@ impl CompareView {
         &mut self,
         clusters: Vec<String>,
         scope: Option<Vec<String>>,
+        problem_pair: bool,
         cx: &mut Context<Self>,
     ) {
         let stale = {
@@ -552,10 +560,15 @@ impl CompareView {
                 .zip(&self.pins)
                 .any(|(c, pin)| column_held(c, pin.as_ref(), known) == Some(CHANGED))
         };
-        if !stale && scope == self.scope {
+        if !stale
+            && scope == self.scope
+            && self.problem_pair == problem_pair
+            && (!problem_pair || self.clusters == clusters)
+        {
             return;
         }
         self.scope = scope;
+        self.problem_pair = problem_pair;
         self.clusters = distinct(clusters);
         self.pins = column_pins(&self.clusters, &self.source.read(cx).clusters);
         self.follow_names(cx);

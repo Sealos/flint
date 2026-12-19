@@ -104,6 +104,7 @@ use super::super::resource_actions::{self, ResourceAction};
 use super::super::terminal_view::TerminalView;
 use super::super::ui_state;
 use super::forwards::{Confirmed, STOP_WATCHING_QUESTION, SWITCH_QUESTION};
+use super::recording::RecordingOffer;
 use super::{MainPanes, Pane, Workspace, confirm_trust, confirm_unlock};
 
 /// A guard: the view `$view` returns (`log`, `shell`, `detail` or `list_wide`) is open and,
@@ -779,8 +780,7 @@ impl Workspace {
             .add::<CompareObject>(
                 |_, _| true,
                 |ws, a, cx| {
-                    ws.compare_candidates(&a.cluster, cx)
-                        .can_compare(&a.cluster)
+                    ws.check_compare_object(a, cx)
                         .map_err(ActionError::rejected::<CompareObject>)
                 },
             )
@@ -1798,9 +1798,101 @@ impl Workspace {
                 cx,
             );
         } else if let Some(definition) = view.definition {
+            self.recording_actions.offer = self
+                .pinnable::<ToggleKeepWatching>(&cluster, cx)
+                .ok()
+                .map(|server| RecordingOffer {
+                    cluster: cluster.clone(),
+                    server,
+                    definition,
+                });
             self.model
                 .update(cx, |m, _| m.set_keep_watching(cluster, Some(definition)));
         }
+    }
+
+    /// Whether `offer` still names the server and definition its click was made on.
+    fn recording_offer_holds(&self, offer: &RecordingOffer, cx: &App) -> bool {
+        let view = self.model.read(cx).keep_watching(&offer.cluster);
+        view.is_some_and(|view| view.definition == Some(offer.definition))
+            && self
+                .pinnable::<ToggleKeepWatching>(&offer.cluster, cx)
+                .is_ok_and(|server| server == offer.server)
+    }
+
+    /// Offer only after the saved watch lands. Session-only watches never write a preference.
+    /// A refused click or a changed target drops the offer, so a later watch never shows it.
+    pub(super) fn offer_auto_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(offer) = self.recording_actions.offer.take() else {
+            return;
+        };
+        let model = self.model.read(cx);
+        // The click cleared the last error and the core reports a refusal as one. An unrelated
+        // error drops the offer too: it can still be turned on in Settings.
+        if model.last_error.is_some() || !self.recording_offer_holds(&offer, cx) {
+            return;
+        }
+        let settings = &model.settings;
+        // An entry from before the click can already name this server: wait for the click's own.
+        let landed = model
+            .keep_watching(&offer.cluster)
+            .is_some_and(|view| !keep_watching::saves_on(view))
+            && settings
+                .watched_cluster(&offer.cluster)
+                .is_some_and(|watch| watch.server == offer.server);
+        if !landed {
+            self.recording_actions.offer = Some(offer);
+            return;
+        }
+        if settings.auto_record(&offer.cluster, Some(&offer.server)) {
+            return;
+        }
+        let shown = self.cluster_names(cx).with_real(&offer.cluster);
+        let retention = settings.recording_retention();
+        let days = retention.max_age.as_secs() / 86400;
+        let per_recording = retention.max_recording_bytes / 1_000_000;
+        let total = retention.max_total_bytes / 1_000_000;
+        let dialog = DialogText {
+            id: "offer-auto-record",
+            title: "Record failures automatically".into(),
+            text: format!(
+                "While Keep Watching is on for {shown}, record crash loops, out-of-memory kills and failed Jobs. Flint stores logs, events and usage on this computer. Logs can contain secrets and personal data. Storage limits are {days} days, {per_recording} MB per recording and {total} MB total. Each recording covers up to 10 pods and stops 30 minutes after recovery. You can turn this off in Settings under Cluster overrides."
+            ),
+            ok: "Record failures automatically".into(),
+            cancel: "Keep watching only".into(),
+            default_cancel: true,
+        };
+        let workspace = cx.weak_entity();
+        confirm::open(window, cx, dialog, move |_, cx| {
+            let _ = workspace.update(cx, |ws, cx| {
+                let model = ws.model.read(cx);
+                if !ws.recording_offer_holds(&offer, cx)
+                    || !model
+                        .settings
+                        .watched_cluster(&offer.cluster)
+                        .is_some_and(|watch| watch.server == offer.server)
+                {
+                    ws.refuse(
+                        "Keep Watching changed. Automatic recording was not enabled.".into(),
+                        cx,
+                    );
+                    return;
+                }
+                let change = crate::ui::settings_auto_record::change(
+                    &offer.cluster,
+                    Some(offer.server.clone()),
+                );
+                let reply = model.core().write_settings(vec![change]);
+                cx.spawn(async move |this, cx| {
+                    if let Err(why) = reply.await {
+                        let _ = this.update(cx, |ws, cx| {
+                            ws.refuse(format!("Could not enable automatic recording: {why}"), cx)
+                        });
+                    }
+                })
+                .detach();
+            });
+        });
     }
 
     /// Turns keeping `cluster` watched on for this session only, without saving, for the
@@ -1862,6 +1954,9 @@ impl Workspace {
             }
             self.expect_forward_ends(&mv, cx);
         }
+        // Stopped before its turn-on landed: that one no longer offers anything.
+        let offer = &mut self.recording_actions.offer;
+        offer.take_if(|offer| offer.cluster == cluster);
         let cluster = cluster.to_owned();
         let choice = match how {
             StopWatching::Saved => {
@@ -1942,30 +2037,38 @@ impl Workspace {
             namespace: object.namespace,
             name: object.name,
         };
-        self.open_compare_of(object.cluster, target, window, cx);
+        self.open_compare_of(object.cluster, target, None, window, cx);
     }
 
     /// Opens (or shows) the compare tab of the exact object a row's menu was opened on.
     fn compare_object(&mut self, a: &CompareObject, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(why) = self
-            .compare_candidates(&a.cluster, cx)
-            .can_compare(&a.cluster)
-        {
+        if let Err(why) = self.check_compare_object(a, cx) {
             self.refuse(compare::refused(&why), cx);
             return;
         }
-        self.open_compare_of(a.cluster.clone(), a.target(), window, cx);
+        self.open_compare_of(
+            a.cluster.clone(),
+            a.target(),
+            a.problem.as_ref().map(|(_, peer)| peer.clone()),
+            window,
+            cx,
+        );
     }
 
     fn open_compare_of(
         &mut self,
         origin: String,
         target: CompareTarget,
+        peer: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let candidates = self.compare_candidates(&origin, cx);
-        let clusters = candidates.columns(&origin);
+        let problem_pair = peer.is_some();
+        let clusters = peer.map_or_else(
+            || candidates.columns(&origin),
+            |peer| vec![origin.clone(), peer],
+        );
         let scope = candidates.scope;
         let key = TabKey::Compare(origin.clone(), target.clone());
         let tab_cluster = self.tab_cluster(&key, cx);
@@ -1976,7 +2079,8 @@ impl Workspace {
             tab_cluster,
             move |_, cx| {
                 DockTab::Compare(cx.new(|cx| {
-                    CompareView::new(model, origin, target, columns, cx).scoped(opened_in)
+                    CompareView::new(model, origin, target, columns, problem_pair, cx)
+                        .scoped(opened_in)
                 }))
             },
             true,
@@ -1986,7 +2090,9 @@ impl Workspace {
         // A tab already open may hold a column whose cluster has changed since.
         if let Some(DockTab::Compare(view)) = self.dock.read(cx).tab(id) {
             let view = view.clone();
-            view.update(cx, |view, cx| view.reopen(clusters, scope, cx));
+            view.update(cx, |view, cx| {
+                view.reopen(clusters, scope, problem_pair, cx)
+            });
         }
     }
 

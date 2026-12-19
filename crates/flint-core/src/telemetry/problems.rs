@@ -749,10 +749,19 @@ mod tests {
             untrimmed(pod)
         };
         stores.pods.replace((0..3).map(crashing_pod).collect());
+        let web = from_value(json!({
+            "metadata": {"namespace": "ns", "name": "web", "uid": "deployment"}
+        }))
+        .unwrap();
+        stores.deployments.replace(vec![(web, ())]);
 
         let cluster = Arc::from("one");
         let mut engine = AlertEngine::new(AlertConfig::default());
         let before = pass(&stores);
+        let healthy = |snapshot: &TelemetrySnapshot| {
+            snapshot.healthy_workload(WorkloadKind::Deployment, "ns", "web")
+        };
+        assert!(!healthy(&before));
         assert_eq!(before.counts.known_total(), 3);
         engine
             .observe(&cluster, now(), before.alert_snapshot())
@@ -792,8 +801,12 @@ mod tests {
         assert!(after.problems.is_empty());
         assert_eq!(after.counts.known_total(), 0);
         assert_eq!(after.suppressed, vec![open[0].key.clone()]);
+        // covers #1309: suppressed is not healthy, so Compare does not offer this cluster.
+        assert!(!healthy(&after));
         engine.suppress(&cluster, &after.suppressed);
         assert!(engine.open(&cluster).is_empty());
+        stores.pods.replace(Vec::new());
+        assert!(healthy(&pass(&stores)), "healthy once its pods recovered");
     }
 
     #[test]

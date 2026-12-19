@@ -8,8 +8,10 @@
 
 // module-tests: workspace_home_tests.rs
 
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::rc::Rc;
 
+use flint_core::ConnectionState;
 use flint_core::keep_watching::KeepWatching;
 use flint_core::settings::HomeLayout;
 use flint_core::telemetry::SideNeed;
@@ -129,10 +131,13 @@ pub(in crate::ui) struct HomePage {
     since_expanded: std::collections::BTreeSet<String>,
     /// Whether this window was active on the last activation check.
     pub(in crate::ui) window_active: bool,
-    /// Recordings cached for linking incidents in the strip to their recordings.
+    /// Local recordings shared by problem menus, Alerts and the incident strip.
     recordings: Vec<flint_core::recordings::RecordingSummary>,
-    /// Reload recordings from the local store on the next Home draw.
+    /// Refresh the local list when a problem dashboard or Alerts is visible.
     pub(in crate::ui) recordings_dirty: bool,
+    /// The connections up when [`Self::recordings`] was last asked for
+    /// ([`Workspace::connections_up`]).
+    recordings_read_on: u64,
     loading_recordings: bool,
     _recordings: Option<Task<()>>,
     /// The cards were given by a test, and are not read again.
@@ -259,6 +264,7 @@ impl Workspace {
     pub(in crate::ui) fn open_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_fleet_page(window, cx);
         self.home.alerts.get_or_insert_default();
+        self.home.recordings_dirty = true;
         self.refresh_home(cx);
         cx.notify();
     }
@@ -368,14 +374,37 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn incident_recordings(&self) -> &[flint_core::recordings::RecordingSummary] {
+        &self.home.recordings
+    }
+
+    /// Changes whenever a cluster's connection comes up or goes, or becomes another one. The core
+    /// names an earlier recording's server only while it is connected as it was recorded.
+    fn connections_up(&self, cx: &App) -> u64 {
+        let model = self.model.read(cx);
+        let mut hash = DefaultHasher::new();
+        for cluster in &model.clusters {
+            let name = &cluster.info.name;
+            let connected = matches!(cluster.state, ConnectionState::Connected(_));
+            let kept = model.keep_watching(name).is_some_and(|view| view.feed_up);
+            if (connected || kept) && !cluster.paused {
+                (name, cluster.generation, cluster.fingerprint).hash(&mut hash);
+            }
+        }
+        hash.finish()
+    }
+
     fn refresh_home_recordings(&mut self, cx: &mut Context<Self>) {
+        let up = self.connections_up(cx);
+        if self.home.recordings_read_on != up {
+            self.home.recordings_read_on = up;
+            self.home.recordings_dirty = true;
+        }
         if self.home.loading_recordings || !self.home.recordings_dirty {
             return;
         }
         self.home.recordings_dirty = false;
-        if !self.has_unacknowledged_since(cx) {
-            return;
-        }
+
         self.home.loading_recordings = true;
         let core = self.model.read(cx).core().clone();
         let read = cx.background_spawn(async move { core.list_recordings().await });
@@ -539,11 +568,7 @@ impl Workspace {
         {
             self.refresh_home(cx);
         }
-        if self.home.alerts.is_none()
-            && self.home_shown(cx)
-            && self.home.recordings_dirty
-            && !self.home.loading_recordings
-        {
+        if self.home_shown(cx) || self.set_dashboard().is_some() {
             self.refresh_home_recordings(cx);
         }
         self.show_home_target(window, cx);
@@ -982,8 +1007,11 @@ impl Workspace {
         recordings: Vec<flint_core::recordings::RecordingSummary>,
         cx: &mut Context<Self>,
     ) {
+        self.home._recordings = None;
+        self.home.loading_recordings = false;
         self.home.recordings = recordings;
         self.home.recordings_dirty = false;
+        self.home.recordings_read_on = self.connections_up(cx);
         cx.notify();
     }
 
@@ -1069,6 +1097,7 @@ impl Workspace {
         if let Some(filters) = &self.home.alerts {
             return Some(crate::ui::alert_center::inbox::render(
                 filters,
+                &self.home.recordings,
                 self.sets.saved(),
                 &self.home_focus,
                 cx,
