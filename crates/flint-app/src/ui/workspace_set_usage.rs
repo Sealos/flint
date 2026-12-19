@@ -827,6 +827,27 @@ mod tests {
             .unwrap();
     }
 
+    /// Covers the set's list with Home, or shows it again, and draws once, without letting work
+    /// that was started finish. Asserts the list followed: a cover that does nothing would make
+    /// every test around it pass.
+    fn set_cover(cx: &mut TestAppContext, t: &TestWorkspace, covered: bool) {
+        let workspace = t.workspace.clone();
+        cx.update_window(t.window, |_, window, cx| {
+            if covered {
+                crate::ui::registry::dispatch("workspace::OpenHome", Value::Null, window, cx)
+                    .unwrap();
+            } else {
+                workspace.update(cx, |ws, _| ws.leave_home());
+            }
+        })
+        .unwrap();
+        draw_now(cx, t);
+        let shown = t.workspace.read_with(cx, |ws, cx| {
+            ws.sets.running.as_ref().unwrap().list.read(cx).is_shown()
+        });
+        assert_eq!(shown, !covered, "the list did not follow the cover");
+    }
+
     fn rows_of(variant: u8) -> Vec<(&'static str, &'static str, i64)> {
         let extra = ["a", "b", "c"][usize::from(variant % 3)];
         vec![("default", "web", 1), ("default", extra, 1)]
@@ -945,14 +966,8 @@ mod tests {
                 log.push(step);
                 let workspace = t.workspace.clone();
                 match step {
-                    Step::Cover => {
-                        workspace.update(cx, |ws, _| ws.settings_page.open = true);
-                        draw_now(cx, &t);
-                    }
-                    Step::Uncover => {
-                        workspace.update(cx, |ws, _| ws.settings_page.open = false);
-                        draw_now(cx, &t);
-                    }
+                    Step::Cover => set_cover(cx, &t, true),
+                    Step::Uncover => set_cover(cx, &t, false),
                     Step::FeedAlpha(v) => {
                         alpha = rows_of(v);
                         feed_one(cx, &t, flavor, "kind-alpha", &alpha);
@@ -971,8 +986,7 @@ mod tests {
                 }
             }
             // Shown again, all the work done.
-            t.workspace
-                .update(cx, |ws, _| ws.settings_page.open = false);
+            set_cover(cx, &t, false);
             redraw(cx, &t);
             redraw(cx, &t);
             let (out_of_date, shown) = state_of_list(cx, &t);
@@ -997,11 +1011,7 @@ mod tests {
     async fn covered_again_before_its_merge_lands(cx: &mut TestAppContext, flavor: Flavor) {
         let dir = tempfile::tempdir().unwrap();
         let t = open_set_of(cx, dir.path(), flavor).await;
-        let cover = |cx: &mut TestAppContext, covered: bool| {
-            t.workspace
-                .update(cx, |ws, _| ws.settings_page.open = covered);
-            draw_now(cx, &t);
-        };
+        let cover = |cx: &mut TestAppContext, covered: bool| set_cover(cx, &t, covered);
         cover(cx, true);
         feed_one(cx, &t, flavor, "kind-alpha", &rows_of(1));
         cover(cx, false);
@@ -1043,8 +1053,7 @@ mod tests {
     async fn a_kind_switched_while_covered_ends_current(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let t = open_set_of(cx, dir.path(), Flavor::Pods).await;
-        t.workspace.update(cx, |ws, _| ws.settings_page.open = true);
-        draw_now(cx, &t);
+        set_cover(cx, &t, true);
         let workspace = t.workspace.clone();
         cx.update_window(t.window, |_, window, cx| {
             workspace.update(cx, |ws, cx| {
@@ -1069,8 +1078,7 @@ mod tests {
                 &[("default", "shop", 1)],
             );
         }
-        t.workspace
-            .update(cx, |ws, _| ws.settings_page.open = false);
+        set_cover(cx, &t, false);
         redraw(cx, &t);
         redraw(cx, &t);
         let (out_of_date, names) = state_of_list(cx, &t);
