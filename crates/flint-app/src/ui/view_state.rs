@@ -778,6 +778,8 @@ pub enum Main {
         recording: Option<i64>,
         /// The recordings listed, newest first, once read.
         listed: Vec<RecordingState>,
+        /// The lines visible in the open recording's log area.
+        visible_lines: Vec<String>,
         /// The recording the screen's actions act on.
         selected: Option<i64>,
     },

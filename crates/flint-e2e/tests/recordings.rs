@@ -206,6 +206,82 @@ async fn a_recording_keeps_a_workloads_logs_events_and_usage() {
     assert!(server.writes().is_empty(), "a recording reads only");
 }
 
+// covers UP-110: replacing a pod leaves its Deployment running and keeps both pods' data
+// in the same recording.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workload_recording_follows_a_replacement_pod() {
+    const NEW: &str = "web-69c6f74b8b-zz9kq";
+    let server = FakeApiServer::start().await.unwrap();
+    let events = server.gvr("events");
+    server.set_object(&events, event("old", "Pod", A, "BeforeRollout"));
+    server.set_metrics(&MetricsTarget::pod("demo", A), "250m", "64Mi");
+    let core = Core::start_with(&server, Some("demo"), Default::default()).await;
+    let id = core
+        .handle
+        .start_recording(CONTEXT, web_read(&core, &server).await, "demo", web())
+        .await
+        .expect("recording starts");
+    server.wait_for_log_streams(2, WAIT).await.unwrap();
+
+    server.append_log(&ContainerLog::new("demo", A), "old ready\nold draining\n");
+
+    let kept = |c: &Contents, pod: &str, lines: [&str; 2], reason: &str, cpu, memory| {
+        lines.iter().all(|text| {
+            c.lines
+                .iter()
+                .any(|l| l.pod == pod && l.container == "nginx" && l.text == *text)
+        }) && c
+            .events
+            .iter()
+            .any(|e| e.object_kind == "Pod" && e.object_name == pod && e.reason == reason)
+            && c.samples
+                .iter()
+                .any(|s| s.pod == pod && s.cpu_millicores == cpu && s.memory_bytes == memory)
+    };
+    let original = |c: &Contents| {
+        kept(
+            c,
+            A,
+            ["old ready", "old draining"],
+            "BeforeRollout",
+            250,
+            64 << 20,
+        )
+    };
+    until(&core, &server, id, "the original pod's data", original).await;
+
+    let replacement = server.pod("demo", A).expect("a pod of web").sibling(NEW);
+    server.replace_pod("demo", A, replacement);
+    server.append_log(&ContainerLog::new("demo", B), "during rollout\n");
+    server.set_object(&events, event("new", "Pod", NEW, "AfterRollout"));
+    server.set_metrics(&MetricsTarget::pod("demo", NEW), "500m", "128Mi");
+    server.append_log(&ContainerLog::new("demo", NEW), "new starting\nnew ready\n");
+
+    let contents = until(&core, &server, id, "the replacement pod's data", |c| {
+        c.lines
+            .iter()
+            .any(|l| l.pod == B && l.text == "during rollout")
+            && kept(
+                c,
+                NEW,
+                ["new starting", "new ready"],
+                "AfterRollout",
+                500,
+                128 << 20,
+            )
+    })
+    .await;
+    assert!(
+        original(&contents),
+        "the first pod's data survived the handover"
+    );
+    // Every scripted line arrived, including the other replica's during the handover.
+    // A replaced pod is no gap: gaps open only for capture pauses.
+    assert!(contents.gaps.is_empty(), "{:?}", contents.gaps);
+    assert!(core.handle.stop_recording(id).await, "still recording web");
+    assert!(server.writes().is_empty(), "a recording reads only");
+}
+
 // covers UP-110: a target that is not a workload, pod or selector is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_workload_kind_is_not_recorded() {
