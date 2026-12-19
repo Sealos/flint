@@ -264,8 +264,8 @@ fn up_111_an_automatic_recording_shows_on_the_open_recordings_screen() -> Result
     Ok(())
 }
 
-// covers UP-112: an event near the end of a stopped recording brings the lines on both
-// sides of it into view, away from the first screen of logs.
+// covers UP-112: an event in the middle of a stopped recording brings the lines on both
+// sides of it into view, away from the first and the last screen of logs.
 #[test]
 #[ignore = "app e2e: needs a GUI session (see docs/TESTING.md)"]
 fn up_112_clicking_an_event_shows_the_logs_around_it() -> Result<()> {
@@ -354,14 +354,11 @@ fn up_112_clicking_an_event_shows_the_logs_around_it() -> Result<()> {
     let lines = state["main"]["visible_lines"]
         .as_array()
         .context("visible logs")?;
-    // The view puts the first line at or after the event at its top (`place_moment`): that
-    // line and the ones after it show, the line before it is just above the view. The view is
+    // The view puts the line at or after the event (`restarted`) in the middle, so the lines
+    // leading up to it (`memory high`) show above it and the ones after it below. The view is
     // neither the opening screen nor the end of the log.
-    assert_eq!(
-        lines.first(),
-        Some(&json!("web/nginx restarted")),
-        "{lines:?}"
-    );
+    assert!(lines.contains(&json!("web/nginx memory high")), "{lines:?}");
+    assert!(lines.contains(&json!("web/nginx restarted")), "{lines:?}");
     assert!(lines.contains(&json!("web/nginx after 0")), "{lines:?}");
     assert!(!lines.contains(&json!("web/nginx request 0")), "{lines:?}");
     assert!(!lines.contains(&json!("web/nginx after 99")), "{lines:?}");
