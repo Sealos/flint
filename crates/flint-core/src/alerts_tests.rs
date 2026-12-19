@@ -2376,3 +2376,107 @@ fn a_problem_list_row_names_the_alert_its_problems_raised() {
         assert!(open.contains(&key), "{key:?} not in {open:?}");
     }
 }
+
+/// One of every kind of subject, with and without an owner.
+fn every_subject() -> Vec<Problem> {
+    use crate::external_secrets::Subject;
+    let (namespace, name) = ("ns".to_owned(), "x".to_owned());
+    let uid = Some("uid".to_owned());
+    let mut problems = Vec::new();
+    for owner in [None, Some("web")] {
+        for subject in [
+            ProblemSubject::Container {
+                namespace: namespace.clone(),
+                pod: name.clone(),
+                pod_uid: uid.clone(),
+                container: "c".into(),
+            },
+            ProblemSubject::Pod {
+                namespace: namespace.clone(),
+                name: name.clone(),
+                uid: uid.clone(),
+            },
+            ProblemSubject::Node {
+                name: name.clone(),
+                uid: uid.clone(),
+            },
+            ProblemSubject::Job {
+                namespace: namespace.clone(),
+                name: name.clone(),
+                uid: uid.clone(),
+            },
+            ProblemSubject::Workload {
+                kind: WorkloadKind::DaemonSet,
+                namespace: namespace.clone(),
+                name: name.clone(),
+                uid: uid.clone(),
+            },
+            ProblemSubject::Scaler {
+                scaler: Scaler::NodeClaim,
+                namespace: String::new(),
+                name: name.clone(),
+                uid: uid.clone(),
+            },
+            ProblemSubject::Scaler {
+                scaler: Scaler::Keda,
+                namespace: namespace.clone(),
+                name: name.clone(),
+                uid: uid.clone(),
+            },
+            ProblemSubject::GitOps {
+                kind: crate::problems::GitOpsKind::ArgoApplication,
+                namespace: namespace.clone(),
+                name: name.clone(),
+                uid: uid.clone(),
+            },
+            ProblemSubject::ExternalSecrets(Subject {
+                kind: EsKind::ClusterSecretStore,
+                namespace: None,
+                name: name.clone(),
+                uid: uid.clone(),
+            }),
+            ProblemSubject::HelmRelease {
+                namespace: namespace.clone(),
+                name: name.clone(),
+            },
+        ] {
+            problems.push(observation(ProblemKind::CrashLoop, subject, owner));
+        }
+    }
+    problems
+}
+
+// A pass groups by the borrowed key and tracks by the owned one, so the two must always agree.
+#[test]
+fn a_borrowed_key_is_its_owned_key_and_sorts_as_it_does() {
+    let problems = every_subject();
+    let keys: Vec<(KeyRef<'_>, AlertKey)> = problems
+        .iter()
+        .map(|problem| (KeyRef::of_problem(problem), key_of(problem)))
+        .collect();
+    for (borrowed, owned) in &keys {
+        assert_eq!(*borrowed, owned.borrowed());
+        for (other, other_owned) in &keys {
+            assert_eq!(borrowed.cmp(other), owned.cmp(other_owned), "{owned:?}");
+        }
+    }
+}
+
+/// What `engine` does with `problems` at `minute`.
+fn look(engine: &mut AlertEngine, minute: i64, problems: &[Problem]) -> Vec<AlertEvent> {
+    observe_unverified(engine, minute, problems, &[])
+}
+
+#[test]
+fn a_pass_over_a_copy_leaves_the_original_as_it_was() {
+    let mut engine = AlertEngine::new(config());
+    look(&mut engine, 0, &[]);
+    look(&mut engine, 1, &[node("old")]);
+    assert!(look(&mut engine, 2, &[]).is_empty(), "its cooldown runs");
+    let bad: Vec<Problem> = (0..5).map(|n| node(&format!("n{n}"))).collect();
+    let dropped = look(&mut engine.clone(), 12, &bad);
+    assert!(dropped.iter().any(|e| matches!(e, AlertEvent::Resolved(_))));
+    assert!(dropped.iter().any(|e| matches!(e, AlertEvent::Summary(_))));
+    assert_eq!(look(&mut engine, 12, &bad), dropped);
+    assert!(look(&mut engine, 13, &bad).is_empty());
+}

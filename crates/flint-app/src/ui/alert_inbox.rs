@@ -24,6 +24,7 @@ use super::{
     AcknowledgeAlert, AlertOrigin, InvestigateAlert, OpenAlert, RecentAlert, SNOOZE_HOURS,
     SnoozeAlert, UnsnoozeAlert, earlier_run_label, menu_row,
 };
+use crate::ui::notice::notice;
 use crate::ui::{menu_fit, registry};
 
 /// The least of a cluster's name its entry shows.
@@ -216,8 +217,13 @@ impl Row {
     }
 }
 
-/// When an alert of this run was raised: the time today, the day too before today.
+/// When an alert of this run was raised, as [`short_time`].
 pub(super) fn raised_label(at: Timestamp, now: Timestamp, zone: &jiff::tz::TimeZone) -> String {
+    format!("Raised {}", short_time(at, now, zone))
+}
+
+/// The time today, the day too before today.
+pub(super) fn short_time(at: Timestamp, now: Timestamp, zone: &jiff::tz::TimeZone) -> String {
     let (at, now) = (at.to_zoned(zone.clone()), now.to_zoned(zone.clone()));
     let format = if at.date() == now.date() {
         "%H:%M"
@@ -226,7 +232,7 @@ pub(super) fn raised_label(at: Timestamp, now: Timestamp, zone: &jiff::tz::TimeZ
     } else {
         "%b %-d %Y, %H:%M"
     };
-    format!("Raised {}", at.strftime(format))
+    at.strftime(format).to_string()
 }
 
 /// One cluster's alerts, newest first.
@@ -678,6 +684,9 @@ pub(in crate::ui) fn render(
 ) -> AnyElement {
     let center = cx.global::<super::Alerts>().0.read(cx);
     let groups = center.inbox(sets, recordings, cx);
+    let failing = center
+        .failing_text(Timestamp::now(), &jiff::tz::TimeZone::system())
+        .map(|text| notice("alerts-failing", text, cx.theme().warning).test_support());
     let rows = || groups.iter().flat_map(|group| group.rows.iter());
     let mut bar = h_flex()
         .flex_wrap()
@@ -901,6 +910,7 @@ pub(in crate::ui) fn render(
         .p_3()
         .gap_2()
         .child(bar)
+        .children(failing)
         .child(list)
         .into_any_element()
 }
