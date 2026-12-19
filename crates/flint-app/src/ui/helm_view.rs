@@ -256,6 +256,7 @@ enum Load<T> {
 }
 
 struct Find {
+    window: AnyWindowHandle,
     input: Entity<InputState>,
     _subscription: Subscription,
     // Use the YAML editor's matcher, retaining Helm's virtualized line rendering.
@@ -569,7 +570,19 @@ impl HelmView {
     }
 
     fn load_pane(&mut self, cx: &mut Context<Self>) {
-        self.find = None;
+        if let Some(find) = self.find.take() {
+            // A list read can finish without a Window. Keep the input's focus handle alive
+            // until we can hand focus back, unless the user has already moved elsewhere.
+            let input = find.input.focus_handle(cx);
+            let helm = self.focus.clone();
+            cx.defer(move |cx| {
+                let _ = find.window.update(cx, |_, window, cx| {
+                    if input.is_focused(window) {
+                        window.focus(&helm, cx);
+                    }
+                });
+            });
+        }
         self.pane_line = 0;
         self.pane_scroll.scroll_to_item(0, ScrollStrategy::Top);
         let Some(Ok(pin)) = self.pin.clone() else {
@@ -752,6 +765,7 @@ impl HelmView {
                 _ => {}
             });
             self.find = Some(Find {
+                window: window.window_handle(),
                 input,
                 _subscription: subscription,
                 matcher,
@@ -1300,7 +1314,7 @@ mod tests {
         HelmDetails, HelmError, HelmOutput, HelmRelease, HelmRevision, MASK, mask_values,
     };
     use flint_core::problems::{HelmIssue, Problem, ProblemId, ProblemKind, ProblemSubject};
-    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+    use gpui_kit::{AppContext as _, Entity, Focusable as _, TestAppContext};
     use serde_json::json;
 
     use crate::ui::dock::DockItem as _;
@@ -1661,6 +1675,69 @@ mod tests {
             .unwrap();
         assert!(t.find(cx, "helm-mask-note").is_some());
         view
+    }
+
+    fn show_focused_find(cx: &mut TestAppContext, t: &TestWorkspace) -> Entity<HelmView> {
+        let view = show_text(cx, t, Pane::Manifest, "kind: ConfigMap");
+        t.press(cx, "secondary-f");
+        cx.update_window(t.window, |_, window, cx| {
+            let find = view.read(cx).find.as_ref().unwrap();
+            assert!(find.input.focus_handle(cx).is_focused(window));
+        })
+        .unwrap();
+        view
+    }
+
+    fn assert_helm_focused(cx: &mut TestAppContext, t: &TestWorkspace, view: &Entity<HelmView>) {
+        assert!(t.find(cx, "helm-matches").is_none());
+        cx.update_window(t.window, |_, window, cx| {
+            assert!(view.read(cx).focus.is_focused(window));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn switching_panes_returns_find_focus_to_helm(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = show_focused_find(cx, &t);
+        t.click(cx, "helm-pane-history");
+        assert_helm_focused(cx, &t, &view);
+    }
+
+    fn finish_refresh(cx: &mut TestAppContext, view: &Entity<HelmView>) {
+        let list = HelmOutput::Releases {
+            releases: [release("web", "demo")].into(),
+            truncated: false,
+            timed_out: false,
+            limited: Vec::new(),
+        };
+        view.update(cx, |view, cx| view.list_loaded(Ok(list), cx));
+    }
+
+    #[gpui_kit::test]
+    async fn refreshing_returns_find_focus_to_helm(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = show_focused_find(cx, &t);
+        finish_refresh(cx, &view);
+        assert_helm_focused(cx, &t, &view);
+    }
+
+    #[gpui_kit::test]
+    async fn refreshing_after_leaving_find_keeps_workspace_focus(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = show_focused_find(cx, &t);
+        t.focus_workspace(cx);
+        assert!(t.find(cx, "helm-matches").is_some());
+        finish_refresh(cx, &view);
+        assert!(t.find(cx, "helm-matches").is_none());
+        cx.update_window(t.window, |_, window, cx| {
+            let focus = t.workspace.read(cx).focus_handle_for_tests();
+            assert!(focus.is_focused(window));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
