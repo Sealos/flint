@@ -1299,6 +1299,11 @@ impl ClusterManager {
                 cluster,
                 seen,
             } => self.take_back_fleet(connection, &cluster, seen),
+            Request::FleetLost {
+                connection,
+                clusters,
+                reply,
+            } => self.ask_fleet_lost(connection, clusters, reply),
             Request::SignInFleet {
                 connection,
                 targets,

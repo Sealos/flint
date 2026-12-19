@@ -463,6 +463,11 @@ impl ClusterManager {
         let Some(server) = self.cluster(id).and_then(|c| c.info.server.clone()) else {
             return;
         };
+        // Signed in for a fleet action alone: a member connects by its own rules, so it takes
+        // nothing over that ends with that action.
+        if self.signed_in_for_fleet(id) {
+            self.drop_background_attempt(id);
+        }
         let active = self.active.as_deref() == Some(id);
         let denied = (!active && self.runs_a_command(id) && self.member_consent(id).is_none())
             .then(|| SafeErrorText::reduced(SIGN_IN_IN_FRONT));

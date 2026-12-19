@@ -212,6 +212,15 @@ struct Continues {
 }
 
 impl Planned {
+    /// Takes `cluster` out of those that act, because of `why`. One left out already keeps why.
+    fn leave_out(&mut self, cluster: &str, why: String) {
+        if let Some(at) = self.acting.iter().position(|m| m.context() == cluster) {
+            self.acting.remove(at);
+            self.guards.remove(at);
+            self.refused.push((cluster.to_owned(), why));
+        }
+    }
+
     /// A guard that holds while every acting member keeps its connection.
     fn guard(&self) -> ConnectionGuard {
         ConnectionGuard::all(self.guards.clone())
@@ -1120,6 +1129,7 @@ fn start_run(
         connection,
         ..
     } = started;
+    let origin_home = matches!(origin, Origin::Home(_));
     let keys: Vec<WriteKey> = lines
         .iter()
         .filter(|l| l.acts())
@@ -1179,6 +1189,13 @@ fn start_run(
     // Replaces the report of an earlier run, which has ended.
     ws.fleet_run = Some(run);
     cx.notify();
+    // One from Home runs on the connections held for it, or on none another action holds: the
+    // core asks before the first write, and before each one after.
+    let preview = match (origin_home, &connection) {
+        (false, _) => preview,
+        (true, Some(connection)) => preview.on(connection.hold()),
+        (true, None) => preview.on(core.connected_apart()),
+    };
     let (sender, receiver) = async_channel::unbounded::<FleetResult>();
     let run = core.run_fleet(preview, cancel, move |result| {
         let _ = sender.try_send(result.clone());
@@ -1382,19 +1399,25 @@ pub(in crate::ui) fn continue_run(
         return;
     };
     // Let go of when the run ended: those only kept watching connect again first.
-    let targets = home::to_connect(
+    let (targets, barred) = home::to_connect(
         ws,
         admitted
             .iter()
             .filter(|home| only.iter().any(|c| c == home.member.context()))
-            .map(|home| (home.member.context().to_owned(), home.connection.clone())),
+            .map(|home| {
+                (
+                    home.member.context().to_owned(),
+                    Some(home.connection.clone()),
+                )
+            }),
         cx,
     );
     let words = object.clone();
     let then = move |ws: &mut Workspace,
-                     reached: connect::Reached,
+                     mut reached: connect::Reached,
                      window: &mut Window,
                      cx: &mut Context<Workspace>| {
+        reached.barred.extend(barred);
         let mut planned = home::plan_admitted(ws, admitted, &only, reached, cx);
         planned.continues = Some(continues);
         continue_planned(ws, planned, action, object, window, cx);
@@ -1512,8 +1535,16 @@ impl FleetRunView {
     pub(in crate::ui) fn heard(&mut self, result: &FleetResult, cx: &mut Context<Self>) {
         record(&mut self.lines, result);
         // The core's own check before a member's turn, which this window may not have heard of.
-        if let FleetStatus::Skipped(FleetSkip::ConnectionChanged(cluster)) = &result.status {
-            let why = format!("the connection of {} changed", self.shown(cluster));
+        let why = match &result.status {
+            FleetStatus::Skipped(FleetSkip::ConnectionChanged(cluster)) => {
+                Some(format!("the connection of {} changed", self.shown(cluster)))
+            }
+            FleetStatus::Skipped(FleetSkip::ConnectionEnded(cluster)) => {
+                Some(format!("the connection of {} ended", self.shown(cluster)))
+            }
+            _ => None,
+        };
+        if let Some(why) = why {
             self.stop(why, cx);
         }
         cx.notify();

@@ -283,9 +283,10 @@ impl Kept {
     async fn run(
         &self,
         review: FleetPreview,
-        _connection: &FleetConnection,
+        connection: &FleetConnection,
         heard: impl FnMut(&FleetResult) + Send + 'static,
     ) -> FleetReport {
+        let review = review.on(connection.hold());
         let run = self.handle().run_fleet(review, FleetCancel::new(), heard);
         tokio::time::timeout(WAIT, run).await.expect("in time")
     }
@@ -353,7 +354,7 @@ async fn until_connected(connection: &FleetConnection, names: &[&str]) {
 }
 
 fn connection_ended(name: &str) -> FleetStatus {
-    FleetStatus::Skipped(FleetSkip::ConnectionChanged(name.to_owned()))
+    FleetStatus::Skipped(FleetSkip::ConnectionEnded(name.to_owned()))
 }
 
 fn refused(state: &FleetSlotState) -> bool {
@@ -1009,6 +1010,39 @@ async fn a_connection_lost_during_the_run_stops_it_before_the_next_write() {
     assert_eq!(statuses, [FleetStatus::RolledOut, connection_ended("b")]);
     assert_eq!(replicas(kept.server("a")), 5);
     assert_eq!(replicas(kept.server("b")), 2);
+}
+
+// covers UP-103: a run writes only on the connection of its own action: not on a cluster that
+// connection does not name, nor, holding none, on one another action connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_never_writes_on_another_actions_connection() {
+    let kept = Kept::start(&[("b", Static), ("c", Static)]).await;
+    let connection = kept.connect(&["b"]).await.unwrap();
+    until_connected(&connection, &["b"]).await;
+    let cases = [
+        (&["b", "a"], connection.hold(), "a"),
+        (&["a", "b"], kept.handle().connected_apart(), "b"),
+    ];
+    for (names, hold, stopped_by) in cases {
+        let review = kept.review(names).await.unwrap();
+        assert!(review.is_ready());
+        let run = kept
+            .handle()
+            .run_fleet(review.on(hold), FleetCancel::new(), |_| {});
+        let report = tokio::time::timeout(WAIT, run).await.expect("in time");
+        let ended = connection_ended(stopped_by);
+        assert!(report.results.iter().all(|r| r.status == ended));
+    }
+    for name in ["a", "b"] {
+        assert_eq!(replicas(kept.server(name)), 2);
+    }
+    let review = kept.review(&["a"]).await.unwrap();
+    let hold = kept.handle().connected_apart();
+    let run = kept
+        .handle()
+        .run_fleet(review.on(hold), FleetCancel::new(), |_| {});
+    run.await;
+    assert_eq!(replicas(kept.server("a")), 5);
 }
 
 // covers UP-103: a cluster set opened meanwhile connects its member under its own saved consent,

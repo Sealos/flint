@@ -202,6 +202,7 @@ impl ClusterManager {
                 Err(Refusal::Changed(why)) => return Err(why),
                 Err(Refusal::Passed(why)) => {
                     let cluster = queued.target.cluster.clone();
+                    self.say_skipped(signs_in, &cluster, &why);
                     finished.push((cluster, SignInResult::Skipped(why)));
                     ran.push(queued);
                 }
@@ -367,7 +368,10 @@ impl ClusterManager {
         for queued in std::mem::take(&mut queue.waiting) {
             match self.queued_refusal(queue.signs_in, &queued.target, queued.revoked) {
                 Ok(()) => queue.waiting.push_back(queued),
-                Err(Refusal::Passed(why)) => queue.finish(queued, SignInResult::Skipped(why)),
+                Err(Refusal::Passed(why)) => {
+                    self.say_skipped(queue.signs_in, &queued.target.cluster, &why);
+                    queue.finish(queued, SignInResult::Skipped(why));
+                }
                 Err(Refusal::Changed(why)) => return self.end_queue(queue, why),
             }
         }
@@ -405,14 +409,26 @@ impl ClusterManager {
                 });
                 return;
             }
-            let why = "it can't sign in now".to_owned();
-            queue.finish(next, SignInResult::Skipped(why));
+            let why = match queue.signs_in {
+                QueueFor::Watching => "it can't sign in now",
+                QueueFor::Fleet => self.fleet_sign_in_blocked(&cluster),
+            };
+            self.say_skipped(queue.signs_in, &cluster, why);
+            queue.finish(next, SignInResult::Skipped(why.to_owned()));
         }
         if queue.signs_in == QueueFor::Fleet {
             for queued in std::mem::take(&mut queue.waiting) {
                 let why = click_too_old(&queued.target.cluster);
+                self.say_skipped(queue.signs_in, &queued.target.cluster, &why);
                 queue.finish(queued, SignInResult::Skipped(why));
             }
+        }
+    }
+
+    /// Tells the fleet action why `id`'s turn passed: its queue is shown nowhere else.
+    fn say_skipped(&mut self, signs_in: QueueFor, id: &str, why: &str) {
+        if signs_in == QueueFor::Fleet && !why.is_empty() {
+            self.fleet_sign_in_skipped(id, why);
         }
     }
 
@@ -520,8 +536,10 @@ impl ClusterManager {
     /// Ends `queue` early: nothing waiting in it starts. The one signing in now is withdrawn,
     /// unless its program has started: then the queue still waits to say how it went.
     fn end_queue(&mut self, queue: &mut SignInQueue, why: String) {
-        queue.waiting.clear();
-        queue.stopped.get_or_insert(why);
+        for queued in queue.waiting.drain(..) {
+            self.say_skipped(queue.signs_in, &queued.target.cluster, &why);
+        }
+        let stopped = queue.stopped.get_or_insert(why).clone();
         let withdrawn = queue.running.as_ref().is_some_and(|running| {
             let id = running.cluster();
             self.queued_attempt_up(queue.signs_in, running).is_some()
@@ -533,6 +551,7 @@ impl ClusterManager {
         if withdrawn {
             let skipped = SignInResult::Skipped("withdrawn before it started".to_owned());
             if let Some(running) = queue.running.take() {
+                self.say_skipped(queue.signs_in, running.cluster(), &stopped);
                 queue.finish(running.queued, skipped);
             }
         }

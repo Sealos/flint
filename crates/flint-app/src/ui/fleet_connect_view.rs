@@ -46,6 +46,9 @@ pub(in crate::ui) struct Reached {
     pub connection: Option<Rc<FleetConnection>>,
     /// The clusters left out here, with why.
     pub left: Vec<(String, String)>,
+    /// The clusters the core did not connect, or was not asked about, with why: never in the plan,
+    /// also if they are connected by then.
+    pub barred: Vec<(String, String)>,
 }
 
 /// Goes on with `then` once each of `targets` is connected or left out: at once, with no dialog,
@@ -103,11 +106,19 @@ pub(in crate::ui) fn next(
     match opened {
         Ok(connection) if needed || still_waits(&connection) => Next::Ask(connection),
         // All connected. Held for the action even so: the core may have connected some of them
-        // just now. What it would not connect is left out by the plan.
-        Ok(connection) => Next::Review(Reached {
-            connection: Some(Rc::new(connection)),
-            left: Vec::new(),
-        }),
+        // just now.
+        Ok(connection) => {
+            let barred = connection
+                .slots()
+                .iter()
+                .filter_map(|slot| Some((slot.cluster.clone(), cant(&slot.state)?)))
+                .collect();
+            Next::Review(Reached {
+                connection: Some(Rc::new(connection)),
+                left: Vec::new(),
+                barred,
+            })
+        }
         // Another fleet action holds clusters, none of them these.
         Err(refused) if refused.connected_apart => Next::Review(Reached::default()),
         // Also where this window shows them all connected: another action may have connected them
@@ -182,6 +193,7 @@ fn open(
                 .iter()
                 .filter_map(|row| Some((row.cluster.clone(), row.out()?)))
                 .collect(),
+            barred: Vec::new(),
         };
         let this = this.clone();
         // Once this has closed: the next step is a dialog of its own.
@@ -217,6 +229,15 @@ fn dialog(choice: FleetChoice, object: &FleetObject) -> DialogText {
     }
 }
 
+/// Why a cluster in `state` can't be connected, if it can't.
+fn cant(state: &FleetSlotState) -> Option<String> {
+    match state {
+        FleetSlotState::Failed(why) => Some(format!("it could not be connected: {why}")),
+        FleetSlotState::Refused(why) => Some(why.clone()),
+        _ => None,
+    }
+}
+
 /// A cluster of the connect step as it stands now.
 #[derive(Clone, Debug, PartialEq)]
 struct ConnectRow {
@@ -232,11 +253,7 @@ struct ConnectRow {
 impl ConnectRow {
     /// Why it can't be connected, if it can't.
     fn cant(&self) -> Option<String> {
-        match &self.state {
-            FleetSlotState::Failed(why) => Some(format!("it could not be connected: {why}")),
-            FleetSlotState::Refused(why) => Some(why.clone()),
-            _ => None,
-        }
+        cant(&self.state)
     }
 
     /// Why it does not take part, if it does not.

@@ -29,6 +29,11 @@ only. A write stays on the cluster's own slot, behind the write gate, with a cre
   the queue, a command running for it is ended, and its slot is let go of if this connection made it. Ticking it again
   starts over, with a new click for a plugin. Continue does the same for every cluster that is not taken, and reviews
   those that are, also when only one is left.
+- **What the run writes on.** Only clusters the core was asked about. One that can't be changed at the click, still
+  connecting included, stays out of the plan though it is up by then. Right before each write, the first included, the
+  core checks that every cluster still to be written has its usable connection, held by this action, or by no fleet
+  action if this one holds none. If one has not, nothing more is written, and the run names it. That is the rule for a
+  cluster whose connection changed.
 - **What else changes.** Nothing. The active cluster, what the window shows and port-forwards stay. The slot starts no
   list, and the kept watch runs on beside it.
 - **Credentials.** A token or a certificate needs no consent. An exec plugin runs once for the connection, after a
@@ -56,7 +61,9 @@ One cluster's slot ends earlier when the cluster is disconnected, paused or chan
 credential that runs out is not renewed in the background: the cluster asks for a sign-in again, and writes to it are
 refused until then. None of this ends the kept watch or its sign-in.
 
-A cluster selected, or opened in a running set, meanwhile keeps its slot as any such cluster does. A port-forward
+A cluster selected, or opened in a running set, meanwhile keeps its slot as any such cluster does. One signed in with
+a click for the action connects anew for that, by the selection's or the set's own rules: a set's member under its
+saved consent, or else it waits for a sign-in. The click never covers more than the action. A port-forward
 started on one meanwhile keeps a connection that has a static credential, as one that outlives a switch does. A
 connection signed in with a click takes no port-forward: the click was for this action, so the connection ends with it
 and the forward would too. Starting or restarting one there is refused, saying to select the cluster.

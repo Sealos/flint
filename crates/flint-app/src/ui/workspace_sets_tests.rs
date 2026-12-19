@@ -5203,6 +5203,41 @@ async fn a_cluster_left_out_of_the_step_never_signs_in(cx: &mut TestAppContext) 
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 0);
 }
 
+// covers UP-103: a cluster whose connection ended under the open plan, with nothing about it
+// changed, stops the confirmed run before any write, also to the cluster before it.
+#[gpui_kit::test]
+async fn a_connection_lost_under_the_plan_stops_the_run_from_home(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let program = login_program(dir.path());
+    let home = home_only_watched(cx, dir.path(), Some(&program)).await;
+    let t = &home.t;
+    perform_home_fleet(cx, t, false);
+    wait_for_dialog(cx, t, "Restart web: connect its clusters").await;
+    t.wait_for_label(cx, "confirm-footer-note", "Waiting for kind-beta.")
+        .await;
+    t.click(cx, "fleet-connect-sign-in-0");
+    t.wait_for_label(cx, "confirm-footer-note", "2 of 2 connected.")
+        .await;
+    press_only_ok(cx, t).await;
+    let plan = keep_restart_targets(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 2 of 2 clusters?");
+    // A cluster set takes nothing of that sign-in over: with no consent of its own it ends it.
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
+    let pins = ["kind-alpha", "kind-beta"].map(|c| ClusterPin::new(c, home_url(cx, t, c)));
+    core.open_running_set(pins.into()).await.unwrap();
+    let alpha = home.alpha_writes.load(Ordering::SeqCst);
+    let beta = home.beta_writes.load(Ordering::SeqCst);
+    t.click(cx, "ok");
+    t.wait_for_label(
+        cx,
+        "fleet-summary",
+        "Stopped: the connection of kind-beta ended. 2 not tried.",
+    )
+    .await;
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), alpha);
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), beta);
+}
+
 // covers #1176, UP-103: a cluster that signs in with a command waits in the connect step for a
 // click on a button naming it and the command, which runs it once; nothing runs before.
 #[gpui_kit::test]

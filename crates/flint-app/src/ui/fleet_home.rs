@@ -188,20 +188,30 @@ pub(super) fn connects_first(ws: &Workspace, cluster: &str, cx: &App) -> bool {
 }
 
 /// Those of `clusters`, each with the connection it was drawn on, that a fleet action can change:
-/// what it connects first, those connected already included.
+/// what it connects first, those connected already included. Also the others, each with why: the
+/// core is asked nothing about those, so they stay out of the plan whatever becomes of them.
 pub(super) fn to_connect(
     ws: &Workspace,
-    clusters: impl Iterator<Item = (String, ConnectionIdentity)>,
+    clusters: impl Iterator<Item = (String, Option<ConnectionIdentity>)>,
     cx: &App,
-) -> Vec<FleetConnectTarget> {
+) -> (Vec<FleetConnectTarget>, Vec<(String, String)>) {
     let names = ws.cluster_names(cx);
-    clusters
-        .filter(|(cluster, _)| cluster_blocked(ws, &names, cluster, cx).is_none())
-        .map(|(cluster, connection)| FleetConnectTarget {
-            cluster,
-            connection,
-        })
-        .collect()
+    let (mut targets, mut barred) = (Vec::new(), Vec::new());
+    for (cluster, connection) in clusters {
+        let why = cluster_blocked(ws, &names, &cluster, cx);
+        match (why, connection) {
+            (None, Some(connection)) => targets.push(FleetConnectTarget {
+                cluster,
+                connection,
+            }),
+            (why, _) => {
+                let shown = names.exact(&cluster);
+                let why = why.unwrap_or_else(|| format!("{shown} has no settled connection"));
+                barred.push((cluster, why));
+            }
+        }
+    }
+    (targets, barred)
 }
 
 /// How many clusters' reasons a disabled button names before it only counts the rest.
@@ -451,13 +461,15 @@ fn start(
     let drawn = held
         .drawn
         .iter()
-        .filter_map(|d| Some((d.cluster.clone(), d.connection.clone()?)));
-    let targets = to_connect(ws, drawn, cx);
-    let then =
-        move |ws: &mut Workspace,
-              reached: Reached,
-              window: &mut Window,
-              cx: &mut Context<Workspace>| { admit(ws, held, chosen, reached, window, cx) };
+        .map(|d| (d.cluster.clone(), d.connection.clone()));
+    let (targets, barred) = to_connect(ws, drawn, cx);
+    let then = move |ws: &mut Workspace,
+                     mut reached: Reached,
+                     window: &mut Window,
+                     cx: &mut Context<Workspace>| {
+        reached.barred.extend(barred);
+        admit(ws, held, chosen, reached, window, cx)
+    };
     let (choice, object) = (checked.choice, checked.object);
     connect::first(ws, choice, &object, targets, window, cx, then);
 }
@@ -786,6 +798,9 @@ pub(super) fn plan_admitted(
     let mut planned = plan_from(ws, &names, members, shown, Origin::Home(admitted), cx);
     planned.drawn = drawn;
     planned.refused.extend(reached.left);
+    for (cluster, why) in reached.barred {
+        planned.leave_out(&cluster, why);
+    }
     planned.connection = reached.connection;
     planned.order = only.to_vec();
     planned

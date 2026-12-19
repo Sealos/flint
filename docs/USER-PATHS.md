@@ -1602,7 +1602,10 @@ Deferred until cluster sets are scheduled (#199).
   later, or the run ending, disconnects what was connected for it; the clusters stay watched. While another fleet
   action holds one of the clusters, also one whose window was closed as it wrote, the action is refused and says so.
   A port-forward can't start or restart on a cluster signed in with a click for the action alone: it says to select
-  the cluster, as that connection ends with the action (UP-24). A cluster that is
+  the cluster, as that connection ends with the action (UP-24). A cluster still connecting when the action is clicked
+  is left out and says so, also if it is up by the time the plan is made. A sign-in whose turn passed without running
+  says why on its cluster's line. Once confirmed, the run stops before its next write, the first included, if a
+  cluster still to come has lost its connection, and names it. A cluster that is
   paused, protected, or no longer on the exact connection Home drew it on (the same URL under a changed definition or
   a replaced connection included, even before the window has caught up) is left out with why and sent nothing; so is
   one that is neither connected nor read by a live background connection, which selecting it once connects. When none

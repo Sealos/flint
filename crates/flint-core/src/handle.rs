@@ -473,6 +473,14 @@ pub(crate) enum Request {
         cluster: ClusterId,
         seen: u64,
     },
+    /// The first of `clusters` without a connection of that kind ([`FleetHold`]).
+    ///
+    /// [`FleetHold`]: crate::fleet_connect::FleetHold
+    FleetLost {
+        connection: Option<u64>,
+        clusters: Vec<ClusterId>,
+        reply: oneshot::Sender<Option<ClusterId>>,
+    },
     /// Signs clusters of that connection in ([`FleetConnection::sign_in`]), each with how many
     /// times its grant had been ended when clicked.
     ///
@@ -1877,6 +1885,13 @@ impl CoreHandle {
             rx.await
                 .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
         }
+    }
+
+    /// What a fleet run asks before each write where [`Self::connect_fleet`] held nothing for it,
+    /// its clusters being connected apart from the fleet action that is under way
+    /// ([`FleetPreview::on`](crate::fleet::FleetPreview::on)).
+    pub fn connected_apart(&self) -> crate::fleet_connect::FleetHold {
+        crate::fleet_connect::FleetHold::apart(self.requests.clone())
     }
 
     /// Connects each of `targets`' own slot, for a fleet action to review and write on, without

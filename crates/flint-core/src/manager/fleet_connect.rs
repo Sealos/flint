@@ -23,7 +23,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use super::member_sign_in::PendingSignIn;
 use super::sign_in_queue::{QueueFor, QueuedRun};
@@ -44,6 +44,16 @@ use crate::keep_watching::{KeepWatching, PluginConsent, SignIn, SignInTarget};
 pub(super) struct FleetConnects {
     current: Option<Current>,
     last_id: u64,
+    /// Asked, and answered once no change of the files waits to be read.
+    asked: Vec<AskedLost>,
+}
+
+/// A run's question which of its clusters still to be written has lost its connection
+/// ([`FleetHold`](crate::fleet_connect::FleetHold)).
+struct AskedLost {
+    connection: Option<u64>,
+    clusters: Vec<ClusterId>,
+    reply: oneshot::Sender<Option<ClusterId>>,
 }
 
 struct Current {
@@ -79,6 +89,9 @@ enum Phase {
     /// Over, for good.
     Out(FleetSlotState),
 }
+
+/// Why a cluster is not signed in here: that would replace the connection a forward uses.
+const FORWARD_RUNS: &str = "a port-forward runs on its connection; select it to sign in again";
 
 fn refused(why: &str) -> Phase {
     Phase::Out(FleetSlotState::Refused(why.to_owned()))
@@ -146,13 +159,56 @@ impl ClusterManager {
     /// acts on. `asked`: how many times it had been disconnected when asked.
     fn connected_apart(&self, target: &FleetConnectTarget, asked: u64) -> bool {
         let id = target.cluster.as_str();
-        let other_acts = self
-            .fleet_slot(id)
-            .is_some_and(|held| !matches!(held.phase, Phase::Left | Phase::Out(_)));
-        !other_acts
+        !self.other_fleet_acts_on(id)
             && !self.disconnects.count.ends_write(id, asked)
             && self.fleet_slot_changed(&self.as_drawn(target)).is_none()
             && self.can_read_slot(id)
+    }
+
+    /// Notes a run's question, answered after the sync that follows every message.
+    pub(super) fn ask_fleet_lost(
+        &mut self,
+        connection: Option<u64>,
+        clusters: Vec<ClusterId>,
+        reply: oneshot::Sender<Option<ClusterId>>,
+    ) {
+        self.fleet_connects.asked.push(AskedLost {
+            connection,
+            clusters,
+            reply,
+        });
+    }
+
+    fn answer_fleet_lost(&mut self) {
+        if self.fleet_connects.asked.is_empty() || !self.definitions_settled() {
+            return;
+        }
+        for asked in std::mem::take(&mut self.fleet_connects.asked) {
+            let lost = asked
+                .clusters
+                .into_iter()
+                .find(|id| !self.stands_for_fleet(asked.connection, id));
+            let _ = asked.reply.send(lost);
+        }
+    }
+
+    /// Whether `id` can be written to now on a connection held by `connection`, or, without one,
+    /// by no fleet action.
+    fn stands_for_fleet(&self, connection: Option<u64>, id: &str) -> bool {
+        let acts = match (&self.fleet_connects.current, connection) {
+            (Some(current), Some(asked)) => {
+                current.id == asked && !current.end.ended() && !current.end.is_out(id)
+            }
+            (None, Some(_)) => false,
+            (_, None) => return !self.other_fleet_acts_on(id) && self.can_read_slot(id),
+        };
+        acts && self.fleet_holds(id) && self.can_read_slot(id)
+    }
+
+    /// Whether the connection held now acts on `id`.
+    fn other_fleet_acts_on(&self, id: &str) -> bool {
+        self.fleet_slot(id)
+            .is_some_and(|held| !matches!(held.phase, Phase::Left | Phase::Out(_)))
     }
 
     /// `target` as it was drawn, with its definition now.
@@ -235,9 +291,7 @@ impl ClusterManager {
         match &*self.sign_in(id) {
             SignIn::Static => Phase::Due,
             // Signing in replaces the connection it was left with, which a forward still uses.
-            SignIn::Plugin(_) if self.forward_needs(id) => {
-                refused("a port-forward runs on its connection; select it to sign in again")
-            }
+            SignIn::Plugin(_) if self.forward_needs(id) => refused(FORWARD_RUNS),
             SignIn::Plugin(_) => Phase::SignIn(None),
             SignIn::Provider => refused(
                 "it signs in through an auth provider, which runs only for the selected cluster",
@@ -356,6 +410,8 @@ impl ClusterManager {
             Phase::Due if settled => {
                 self.start_fleet_slot(held);
                 if held.made.is_none() {
+                    // Nothing to drop, but a disconnect lifted for it holds again.
+                    self.drop_fleet_slot(held);
                     let why = SafeErrorText::reduced("it can't be connected now");
                     held.phase = Phase::Out(FleetSlotState::Failed(why));
                 }
@@ -408,16 +464,16 @@ impl ClusterManager {
         };
     }
 
-    /// Puts `held`'s slot back with no connection, if what it has was started here.
+    /// Puts `held`'s slot back with no connection, if what it has was started here, and as
+    /// disconnected as it was before, whether anything was started or not.
     fn drop_fleet_slot(&mut self, held: &mut Held) {
-        let Some(made) = held.made.take() else {
-            return;
-        };
         let id = held.cluster.clone();
-        let ours = !self.leads(&id)
-            && self.cluster(&id).is_some_and(|slot| {
-                slot.attempt == made || matches!(slot.state, ConnectionState::Failed(_))
-            });
+        let ours = held.made.take().is_some_and(|made| {
+            !self.leads(&id)
+                && self.cluster(&id).is_some_and(|slot| {
+                    slot.attempt == made || matches!(slot.state, ConnectionState::Failed(_))
+                })
+        });
         if ours {
             self.drop_background_attempt(&id);
         }
@@ -591,8 +647,29 @@ impl ClusterManager {
         if started {
             held.made = Some(attempt);
             held.phase = Phase::Slot;
+        } else if std::mem::take(&mut held.was_disconnected) && !self.leads(id) {
+            self.disconnects.mark(id);
         }
         (started && access.signed_in_once_access()).then_some((attempt, access))
+    }
+
+    /// Why [`Self::start_fleet_sign_in`] started nothing for `id`, for its line.
+    pub(super) fn fleet_sign_in_blocked(&self, id: &str) -> &'static str {
+        if self.forward_needs(id) {
+            FORWARD_RUNS
+        } else {
+            "it can't sign in now"
+        }
+    }
+
+    /// `id`'s turn passed without its command, because of `why`: its line says so beside the
+    /// button it still waits for.
+    pub(super) fn fleet_sign_in_skipped(&mut self, id: &str, why: &str) {
+        if let Some(held) = self.fleet_slot_mut(id)
+            && matches!(held.phase, Phase::SignIn(_))
+        {
+            held.phase = Phase::SignIn(Some(SafeErrorText::reduced(why)));
+        }
     }
 
     /// Holds `access`, which a sign-in of `id` for this connection runs under, for its end, or
@@ -635,7 +712,8 @@ impl ClusterManager {
 
     /// Tells the holder of the connection where each cluster stands, once what the files say now
     /// is known: one that connected while a change waits to be read is not called connected yet.
-    pub(super) fn publish_fleet_connects(&self) {
+    pub(super) fn publish_fleet_connects(&mut self) {
+        self.answer_fleet_lost();
         let Some(current) = &self.fleet_connects.current else {
             return;
         };

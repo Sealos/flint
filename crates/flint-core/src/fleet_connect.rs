@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, watch};
 
@@ -190,6 +190,48 @@ impl FleetEnd {
     }
 }
 
+/// Asks the core, right before a fleet run's write, whether the clusters still to be written have
+/// the connection that run is on. From [`FleetConnection::hold`], or
+/// [`CoreHandle::connected_apart`](crate::CoreHandle::connected_apart) for a run that holds none.
+#[derive(Debug, Clone)]
+pub struct FleetHold {
+    /// `None`: each is connected by nothing a fleet action holds.
+    connection: Option<u64>,
+    requests: CoreQueue<Request>,
+}
+
+impl FleetHold {
+    pub(crate) fn apart(requests: CoreQueue<Request>) -> Self {
+        Self {
+            connection: None,
+            requests,
+        }
+    }
+
+    /// The first of `clusters` without a usable connection of this kind, if there is one. While
+    /// a changed kubeconfig file is read it waits for that; without an answer in time, the first
+    /// one counts as lost.
+    pub(crate) async fn lost(&self, clusters: Vec<ClusterId>) -> Option<ClusterId> {
+        let first = clusters.first()?.clone();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let sent = self.requests.push(Request::FleetLost {
+            connection: self.connection,
+            clusters,
+            reply,
+        });
+        if sent.is_err() {
+            return Some(first);
+        }
+        match tokio::time::timeout(HOLD_ANSWER, answer).await {
+            Ok(Ok(lost)) => lost,
+            _ => Some(first),
+        }
+    }
+}
+
+/// How long a run waits to hear whether its connections stand.
+const HOLD_ANSWER: Duration = Duration::from_secs(10);
+
 /// What the manager keeps of a [`FleetConnection`] it answered with.
 pub(crate) struct FleetOpened {
     pub(crate) id: u64,
@@ -267,6 +309,17 @@ impl FleetConnection {
     /// Moves each time [`Self::slots`] changes. Closed once the core stopped.
     pub fn changes(&self) -> watch::Receiver<Arc<Vec<FleetSlot>>> {
         self.opened.slots.clone()
+    }
+
+    /// What a run on these clusters asks before each write ([`FleetPreview::on`]). It keeps nothing
+    /// connected: this connection must be held as long as the run.
+    ///
+    /// [`FleetPreview::on`]: crate::fleet::FleetPreview::on
+    pub fn hold(&self) -> FleetHold {
+        FleetHold {
+            connection: Some(self.opened.id),
+            requests: self.requests.clone(),
+        }
     }
 
     /// Leaves `cluster` out. From this call on, no sign-in of it starts and a command running for

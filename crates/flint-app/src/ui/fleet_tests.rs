@@ -705,6 +705,18 @@ fn the_cores_connection_check_says_why_the_run_stopped(cx: &mut TestAppContext) 
         view.finish(cx);
     });
     assert!(cancel.is_cancelled());
+    let lines = result_lines(&[acts("a", "x"), acts("b", "x")]);
+    let lost = cx.new(|_| FleetRunView::new(lines, FleetCancel::new()));
+    let ended = FleetStatus::Skipped(FleetSkip::ConnectionEnded("b".to_owned()));
+    lost.update(cx, |view, cx| {
+        view.heard(&result("a", ended.clone()), cx);
+        view.heard(&result("b", ended), cx);
+        view.finish(cx);
+        assert_eq!(
+            view.summary_text(),
+            "Stopped: the connection of b ended. 2 not tried."
+        );
+    });
     view.read_with(cx, |view, _| {
         assert_eq!(
             view.texts(),
