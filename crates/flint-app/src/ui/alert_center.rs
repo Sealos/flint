@@ -1526,7 +1526,11 @@ fn object_of(subject: &AlertSubject) -> AlertObject {
             scaler,
             namespace,
             name,
-        } => (scaler_kind(*scaler), namespace.as_str(), name.as_str()),
+        } => (
+            scaler.qualified_plural().to_owned(),
+            namespace.as_str(),
+            name.as_str(),
+        ),
         AlertSubject::ExternalSecrets {
             kind,
             namespace,
@@ -1541,17 +1545,6 @@ fn object_of(subject: &AlertSubject) -> AlertObject {
         kind,
         namespace: (!namespace.is_empty()).then(|| namespace.to_owned()),
         name: name.to_owned(),
-    }
-}
-
-/// An autoscaler's kind as `OpenView` takes it. Karpenter's are named with their group: another
-/// add-on, such as Crossplane's GKE provider, serves a `nodepools` too.
-fn scaler_kind(scaler: flint_core::problems::Scaler) -> String {
-    use flint_core::problems::Scaler;
-    match scaler {
-        Scaler::NodePool => "nodepools.karpenter.sh".to_owned(),
-        Scaler::NodeClaim => "nodeclaims.karpenter.sh".to_owned(),
-        other => other.resource().to_owned(),
     }
 }
 

@@ -612,9 +612,10 @@ fn every_problem_list_kind_has_an_entry() {
     }
     // Every autoscaler's list, as its count opens it.
     for scaler in flint_core::Scaler::ALL {
-        let kind = super::super::feed::scaler_list_kind(scaler);
+        let kind = scaler.qualified_plural();
         let (id, _) = kind_entry(kind).expect("an entry");
         assert_eq!(id, KindId::new(scaler.group(), scaler.resource()));
+        assert_eq!(kind, id.as_str());
     }
     assert!(kind_entry("configmaps").is_none());
     // Another add-on serves a `nodepools` too: Karpenter's is named only with its group.
@@ -1041,7 +1042,7 @@ async fn a_keda_count_opens_the_filtered_scaled_objects(cx: &mut TestAppContext)
         let lists = ProblemLists::from([(
             ProblemCategory::Keda,
             vec![ProblemList {
-                kind: "scaledobjects",
+                kind: "scaledobjects.keda.sh",
                 filter: ObjectFilter {
                     found_by: Default::default(),
                     label: "ScaledObjects that cannot scale or sit at their maximum".to_owned(),

@@ -36,6 +36,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::super::cluster_tag::tag_dot;
+use super::super::detail::DetailView;
 use super::super::list_combined_usage::CombinedUsage;
 use super::super::list_model::combined::{
     self as model, CombinedSource, EmptyState, MeasuredWidths, RowSeen, TrackedRow,
@@ -141,6 +142,7 @@ struct CombinedSelectionBefore {
     selected: Option<CombinedRowId>,
     line: Option<usize>,
     seen: Option<RowSeen>,
+    revealed_revision: bool,
 }
 
 pub enum CombinedListEvent {
@@ -149,6 +151,8 @@ pub enum CombinedListEvent {
     MenuPressed,
     /// A row was selected, with its own cluster, or the selection was cleared.
     Selected(Option<CombinedRowId>),
+    /// A rollout or filter change hid the selected ReplicaSet.
+    OldRevisionHidden,
     /// The selected row was asked for again (Enter, or another click): show its detail.
     Reopened(CombinedRowId),
     /// The selected object was deleted from its cluster. The selection stays, so its detail
@@ -200,6 +204,9 @@ pub struct CombinedResourceList {
     pub(in super::super) show_old_revisions: bool,
     /// How many old revisions the drawn view hides.
     old_revisions_hidden: usize,
+    /// Keep a revision opened by name or being edited until the selection moves.
+    revealed_revision: bool,
+    revision_detail: Option<WeakEntity<DetailView>>,
     /// The selected row is gone from its cluster: its pane stays open, marked gone.
     selected_gone: bool,
     pub(in super::super) problems: ProblemFilter,
@@ -295,6 +302,8 @@ impl CombinedResourceList {
             show_wide: false,
             show_old_revisions: false,
             old_revisions_hidden: 0,
+            revealed_revision: false,
+            revision_detail: None,
             selected_gone: false,
             problems: ProblemFilter::default(),
             widths: ColumnWidths::seeded(saved_widths.clone(), &columns),
@@ -446,10 +455,86 @@ impl CombinedResourceList {
         self.selected_gone = false;
         if self.selected.take().is_some() {
             self.selection_before = Some(before);
+            self.revealed_revision = false;
             self.selection_moved(cx);
             cx.emit(CombinedListEvent::Selected(None));
             cx.notify();
         }
+    }
+
+    pub(in crate::ui) fn track_revision_detail(&mut self, detail: &Entity<DetailView>) {
+        self.revision_detail = Some(detail.downgrade());
+    }
+
+    fn hides_revision(&self, source: &CombinedSource, id: &CombinedRowId) -> bool {
+        if self.show_old_revisions
+            || self.query.objects.is_some()
+            || source
+                .kind
+                .as_ref()
+                .is_none_or(|kind| kind.as_str() != list_model::OLD_REVISION_KIND)
+        {
+            return false;
+        }
+        let Some((index, member)) = source
+            .list
+            .members()
+            .iter()
+            .enumerate()
+            .find(|(_, member)| member.cluster() == &*id.cluster)
+        else {
+            return false;
+        };
+        let snapshot = member.snapshot();
+        let Some(row) = source.list.find_row(index, &id.uid) else {
+            return false;
+        };
+        let text = self.query.text.trim();
+        OldRevisionColumns::for_list(snapshot.kind.as_str(), &snapshot.columns)
+            .is_some_and(|columns| columns.is_old(row))
+            && (text.is_empty()
+                || (!member
+                    .display_name()
+                    .to_ascii_lowercase()
+                    .contains(&text.to_ascii_lowercase())
+                    && !flint_core::view::text_filter(snapshot, text, unix_now())(row)))
+    }
+
+    /// The job kept the selection provisionally. Check the live edit before publishing it.
+    fn reconcile_revision_selection(
+        &mut self,
+        source: &CombinedSource,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(id) = self
+            .selected
+            .as_ref()
+            .filter(|id| !self.revealed_revision && self.hides_revision(source, id))
+        else {
+            return false;
+        };
+        if self
+            .revision_detail
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .is_some_and(|detail| {
+                let detail = detail.read(cx);
+                let object = detail.object();
+                object.cluster.as_str() == &*id.cluster
+                    && *object.uid == *id.uid
+                    && detail.has_unapplied_edit(cx)
+            })
+        {
+            self.revealed_revision = true;
+            return false;
+        }
+        self.selected = None;
+        self.selected_line = None;
+        self.selected_seen = None;
+        self.selected_gone = false;
+        self.selection_before = None;
+        cx.emit(CombinedListEvent::OldRevisionHidden);
+        true
     }
 
     /// The old-revision filter keeps the selected row: once the selection moves, an old
@@ -506,7 +591,6 @@ impl CombinedResourceList {
             })
         };
         if let Some(line) = line {
-            self.pending_object = None;
             self.select_line(line, window, cx);
         }
     }
@@ -516,6 +600,7 @@ impl CombinedResourceList {
             selected: self.selected.clone(),
             line: self.selected_line,
             seen: self.selected_seen.clone(),
+            revealed_revision: self.revealed_revision,
         }
     }
 
@@ -528,6 +613,8 @@ impl CombinedResourceList {
         self.selected = before.selected;
         self.selected_line = before.line;
         self.selected_seen = before.seen;
+        self.revealed_revision = before.revealed_revision;
+        self.selection_moved(cx);
         self.selected_gone = false;
         cx.notify();
         true
@@ -910,6 +997,11 @@ impl CombinedResourceList {
     ) -> Option<AnyWindowHandle> {
         self.reconcile_problem_selection(cx);
         self.computing = false;
+        if self.selected == computed.selected && self.reconcile_revision_selection(&source, cx) {
+            self.remeasure |= restart;
+            self.recompute(cx);
+            return None;
+        }
         let first_install = !std::mem::replace(&mut self.view_ready, true);
         self.widths
             .update(&source.columns, &computed.measured.widths, restart);
@@ -1015,7 +1107,7 @@ impl CombinedResourceList {
             return;
         }
         // Any choice of a row ends a wait for another.
-        self.pending_object = None;
+        let named = self.pending_object.take().is_some();
         let before = self.selection_now();
         window.focus(&self.focus, cx);
         self.selected_line = Some(line);
@@ -1023,6 +1115,7 @@ impl CombinedResourceList {
         self.scroll.scroll_to_item(line, ScrollStrategy::Top);
         if self.selected.as_ref() != Some(&id) {
             self.selection_before = Some(before);
+            self.revealed_revision = named && self.hides_revision(&self.shown, &id);
             self.selected = Some(id.clone());
             self.selected_gone = false;
             self.selection_moved(cx);

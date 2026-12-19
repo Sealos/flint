@@ -785,7 +785,11 @@ pub(in crate::ui) fn lists_of(
         {
             continue;
         }
-        let shown = list(scaler_list_kind(scaler), scaler_list_label(scaler), objects);
+        let shown = list(
+            scaler.qualified_plural(),
+            scaler_list_label(scaler),
+            objects,
+        );
         lists.insert(category, vec![shown]);
     }
     lists.insert(
@@ -826,17 +830,6 @@ pub(in crate::ui) fn lists_of(
             .collect(),
     );
     lists
-}
-
-/// The kind an autoscaler's count opens, as `OpenView` takes it. Karpenter's are named with
-/// their group: another add-on, such as Crossplane's GKE provider, serves a `nodepools` too.
-pub(in crate::ui) const fn scaler_list_kind(scaler: Scaler) -> &'static str {
-    match scaler {
-        Scaler::Hpa => "horizontalpodautoscalers",
-        Scaler::Keda => "scaledobjects",
-        Scaler::NodePool => "nodepools.karpenter.sh",
-        Scaler::NodeClaim => "nodeclaims.karpenter.sh",
-    }
 }
 
 /// What the list an autoscaler's count opens is filtered to.

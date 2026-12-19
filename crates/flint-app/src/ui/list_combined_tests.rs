@@ -806,7 +806,7 @@ async fn a_set_list_hides_old_replica_set_revisions_like_a_single_cluster(cx: &m
 }
 
 #[gpui_kit::test]
-async fn a_selected_revision_that_becomes_old_stays_listed(cx: &mut TestAppContext) {
+async fn a_selected_revision_that_becomes_old_is_hidden_and_deselected(cx: &mut TestAppContext) {
     let source = |replicas| {
         CombinedSource::new(vec![member(
             replica_sets("ctx-prod", &[("web-a", replicas, true), ("web-b", 1, true)]),
@@ -819,18 +819,9 @@ async fn a_selected_revision_that_becomes_old_stays_listed(cx: &mut TestAppConte
     state(cx, &list);
     click(cx, window, "row-ctx-prod/uid-web-a");
 
-    // A rollout scales it to zero: it stays shown and selected, its pane open.
     list.update(cx, |list, cx| list.set_source(source(0), cx));
-    let shown = state(cx, &list);
-    assert_eq!(shown.rows.len(), 2);
-    assert_eq!(
-        list.read_with(cx, |list, _| list.selected().map(|id| id.uid.to_string())),
-        Some("uid-web-a".to_owned())
-    );
-
-    // Once the selection leaves it, it is hidden again.
-    list.update(cx, |list, cx| list.clear_selection(cx));
     assert_eq!(state(cx, &list).rows.len(), 1);
+    assert!(list.read_with(cx, |list, _| list.selected().is_none()));
     assert_eq!(list.read_with(cx, |list, _| list.old_revisions_hidden), 1);
 }
 
