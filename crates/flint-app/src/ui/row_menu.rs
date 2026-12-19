@@ -376,6 +376,8 @@ pub struct RowActions {
     /// A workload's ready pods, by name, once listed: Shell is a pod picker when there are
     /// several (each with its containers, when it has several).
     pub shell_pods: Vec<ShellPod>,
+    /// Whether the pod that Shell with Command names is known.
+    pub shell_target: Availability,
     /// A pod's containers (init ones too), once fetched: what Logs and Previous Logs pick
     /// from.
     pub log_containers: Vec<PodContainer>,
@@ -766,6 +768,7 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
         shell_pod: detail.shell_pod(),
         shell_picker: detail.shell_picker().is_some(),
         shell_pods: detail.shell_pods(),
+        shell_target: detail.shell_target(None).map(drop),
         log_containers: match subject {
             Subject::Pod => detail.log_containers().to_vec(),
             _ => Vec::new(),
@@ -1253,7 +1256,8 @@ fn offers_shell_command(a: &RowActions) -> bool {
 }
 
 /// Shell with Command…, after Shell: a workload with several ready pods picks one first, as for
-/// Shell; the dialog asks for anything else.
+/// Shell; the dialog asks for anything else. Disabled until the pod it would name is known. No
+/// note under it says so: the note would move the entries below when the pods arrive.
 fn shell_command_entry(
     menu: PopupMenu,
     a: &RowActions,
@@ -1269,7 +1273,7 @@ fn shell_command_entry(
             menu,
             SHELL_WITH_COMMAND.into(),
             Box::new(OpenShellWithCommand::default()),
-            &Ok(()),
+            &a.shell_target,
             false,
             workspace,
         );
@@ -1283,6 +1287,7 @@ fn shell_command_entry(
             let action = OpenShellWithCommand {
                 container: Some(container),
                 pod,
+                uid: choice.uid,
             };
             sub.item(
                 picker_item(choice.label, None).on_click(registry::on_click_or(
@@ -1305,6 +1310,8 @@ fn pod_picker(a: &RowActions) -> Option<&[ShellPod]> {
 struct PodChoice {
     label: String,
     action: OpenContainerShell,
+    /// The pod's uid, if known.
+    uid: Option<String>,
     /// The row the Shell key opens: the first pod's default container.
     key: bool,
 }
@@ -1332,6 +1339,7 @@ fn pod_choices(pods: &[ShellPod]) -> Vec<PodChoice> {
                     container: name.clone(),
                     pod: Some(pod.pod.clone()),
                 },
+                uid: pod.uid.clone(),
                 key,
             });
         }
@@ -1520,6 +1528,13 @@ pub(in crate::ui) fn refusal(
         return compare::refused(why.as_deref().unwrap_or("it cannot run now"));
     }
     let any = action.as_any();
+    if any.is::<OpenShellWithCommand>()
+        && let registry::ActionError::NotAvailable(_) = error
+        && let Some(why) =
+            row_actions(ws, cx).and_then(|a| a.blocked.or(a.shell.err()).or(a.shell_target.err()))
+    {
+        return refused(Opening::Shell, &why);
+    }
     let opening = if any.is::<OpenLogs>() {
         Opening::Logs
     } else if any.is::<OpenPreviousLogs>() {
@@ -1638,7 +1653,7 @@ fn listed(a: &RowActions) -> Vec<Listed> {
             let label = SHELL_WITH_COMMAND.to_owned();
             entries.push(match pod_picker(a) {
                 Some(_) => picker(label, pods),
-                None => entry(label, &Ok(())),
+                None => entry(label, &a.shell_target),
             });
         }
     }
@@ -1753,6 +1768,7 @@ pub(in crate::ui) mod tests {
             shell_pod: None,
             shell_picker: false,
             shell_pods: Vec::new(),
+            shell_target: Ok(()),
             log_containers: vec![container("app", true, false)],
             unlock: None,
             compare: None,
@@ -1950,6 +1966,7 @@ pub(in crate::ui) mod tests {
             ],
             shell_pod: Some(ShellPod {
                 pod: "web-1".into(),
+                uid: None,
                 containers: vec!["app".into(), "sidecar".into()],
                 default: "app".into(),
                 not_running: vec!["sidecar".into()],
@@ -2004,6 +2021,7 @@ pub(in crate::ui) mod tests {
             subject: Subject::Workload(WorkloadKind::Deployment),
             shell_pod: Some(ShellPod {
                 pod: "web-1".into(),
+                uid: None,
                 containers: vec!["app".into()],
                 default: "app".into(),
                 not_running: Vec::new(),
@@ -2221,6 +2239,7 @@ pub(in crate::ui) mod tests {
             subject: Subject::Workload(WorkloadKind::Deployment),
             shell_pod: Some(ShellPod {
                 pod: "web-platform-services-canary-release-".repeat(6),
+                uid: None,
                 containers: vec!["app".into()],
                 default: "app".into(),
                 not_running: Vec::new(),

@@ -691,20 +691,26 @@ impl Workspace {
                     None => Err(ActionError::unavailable::<OpenContainerShell>()),
                 },
             )
-            .add::<OpenShellWithCommand>(shell_opens::<OpenShellWithCommand>, |ws, a, cx| {
-                match (&a.container, &a.pod) {
+            .add::<OpenShellWithCommand>(
+                // Unlike Shell it does not wait for the pod: its dialog names it.
+                |ws, cx| {
+                    shell_opens::<OpenShellWithCommand>(ws, cx)
+                        && detail(ws, cx).is_some_and(|d| d.shell_target(None).is_ok())
+                },
+                |ws, a, cx| match (detail(ws, cx), &a.container, &a.pod) {
                     // The dialog asks for the container, so the default one may be down.
-                    (None, None) => Ok(()),
-                    (container, pod) => shell_allowed::<OpenShellWithCommand>(
-                        ws,
-                        container.as_deref(),
-                        pod.as_deref(),
-                        cx,
-                    ),
-                }
-            })
+                    (Some(_), None, None) => Ok(()),
+                    (Some(d), container, pod) => {
+                        d.shell_check::<OpenShellWithCommand>(container.as_deref(), pod.as_deref())
+                    }
+                    (None, ..) => Err(ActionError::unavailable::<OpenShellWithCommand>()),
+                },
+            )
             .add::<RunShellCommand>(shell_opens::<RunShellCommand>, |ws, a, cx| {
-                shell_allowed::<RunShellCommand>(ws, a.container.as_deref(), a.pod.as_deref(), cx)
+                match detail(ws, cx) {
+                    Some(d) => d.bound_shell_check(a),
+                    None => Err(ActionError::unavailable::<RunShellCommand>()),
+                }
             })
             .when::<ForwardPort>(|ws, cx| {
                 ws.sessions_open_here(cx)
@@ -2565,19 +2571,6 @@ fn shell_opens<A: Action>(ws: &Workspace, cx: &App) -> bool {
     ws.sessions_open_here(cx)
         && detail(ws, cx)
             .is_some_and(|d| d.shell_check::<A>(None, None).is_ok() || d.shell_picker().is_some())
-}
-
-/// Whether a shell can open in that container and pod, as for Open Container Shell.
-fn shell_allowed<A: Action>(
-    ws: &Workspace,
-    container: Option<&str>,
-    pod: Option<&str>,
-    cx: &App,
-) -> Result<(), ActionError> {
-    match detail(ws, cx) {
-        Some(d) => d.shell_check::<A>(container, pod),
-        None => Err(ActionError::unavailable::<A>()),
-    }
 }
 
 /// Whether the dock's shown tab can start its log (`logs`) or shell session again. Not while its

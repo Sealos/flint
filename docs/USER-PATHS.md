@@ -306,7 +306,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   Shift-Cmd-E says so when it is the default), and a native sidecar is offered like any app container. Shift-Cmd-E
   opens the default container at once. Shell with Command… (beside Shell in the pane, after it in the menu, Open
   Shell with Command… in the palette) asks first what to run: the default shell, `bash`, `sh` or a command I type,
-  and in which container when there are several.
+  and in which container when there are several. It names the pod, for a workload the first ready one or the one I
+  picked, so it is disabled, saying why, until that pod is known (still loading, or the workload's pods not listed,
+  listed before it changed, or failed to list).
 - **Then** a tab opens in the bottom dock with an interactive terminal that resizes with the dock and the window.
   Colors, bold, italic, underline, inverse and wide characters show as in other terminals, in both themes, and
   full-screen programs (`top`, `vi`, `less`) work. Tab, Esc, the arrows and Ctrl keys go to the shell; Cmd-C and
@@ -324,8 +326,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   typed, with no shell around it: spaces separate its arguments, quotes keep words together, and `$`, `*`, `|` and the
   like mean nothing. An empty command or an unclosed quote is refused in the dialog. The tab names the command, Restart
   shell runs it again, and one that is not in the container fails naming it, with nothing else tried. The dialog
-  closes, opening nothing, if the pod is replaced or the connection changes. Flint does not save the command; the
-  cluster's audit log may.
+  closes, opening nothing, if the pod it names is gone or replaced, even by one with the same name, or the connection
+  changes. Open lists a workload's pods again and runs in the named pod or, saying why, nowhere. Flint does not save
+  the command; the cluster's audit log may.
 - Tests: unit (terminal model, session logic, key encoding, colors, grid size), cluster, ui.
 
 ### UP-42 Sessions outlive navigation

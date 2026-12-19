@@ -530,6 +530,20 @@ async fn a_picked_pods_dialog_closes_when_it_is_replaced(cx: &mut TestAppContext
     let replaced = REPLACED.replace("web-0", "web-1");
     assert_eq!(notice(cx, &t), Some(replaced.clone()));
 
+    t.workspace.update(cx, |ws, cx| ws.refuse("-".into(), cx));
+    let picked = registry::OpenShellWithCommand {
+        container: Some("app".into()),
+        pod: Some("web-1".into()),
+        uid: Some("uid-web-1".into()),
+    };
+    cx.update_window(t.window, |_, window, cx| {
+        registry::perform(&picked, window, cx)
+    })
+    .unwrap()
+    .unwrap();
+    draw(cx, &t);
+    assert!(!t.has_dialog(cx));
+    assert_eq!(notice(cx, &t), Some(replaced));
     assert_eq!(commands(cx, &t), []);
 }
 

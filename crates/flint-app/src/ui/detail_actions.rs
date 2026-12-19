@@ -25,7 +25,7 @@ use super::super::registry::{
     ToggleLabels, ToggleManagedFields, ToggleSecretValue,
 };
 use super::super::shell_command::ShellCommand;
-use super::super::terminal_model::ShellRequest;
+use super::super::terminal_model::{self, BoundPod, ShellRequest};
 use super::access::Gated;
 use super::{
     DetailEvent, DetailTab, DetailView, Fetch, PENDING_TIMEOUT, Pending, Pods, Subject, TakeFocus,
@@ -69,12 +69,32 @@ impl<T> Plan<T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::ui) struct ShellPod {
     pub pod: String,
+    /// The pod's uid, if known.
+    pub uid: Option<String>,
     /// The app containers, in spec order.
     pub containers: Vec<String>,
     pub default: String,
     /// Those of them whose status says they are not running (waiting, crash-looping,
     /// terminated): a picker lists them disabled. Not known for a workload's pods.
     pub not_running: Vec<String>,
+}
+
+/// The pod a shell was asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ui) enum PickedPod {
+    /// The pod of that name when the shell opens.
+    Named(String),
+    /// The pod a dialog named: refused once another has its name.
+    Bound(BoundPod),
+}
+
+impl PickedPod {
+    fn name(&self) -> &str {
+        match self {
+            PickedPod::Named(name) => name,
+            PickedPod::Bound(pod) => pod.name(),
+        }
+    }
 }
 
 /// Why an action was refused, in words for the user.
@@ -220,7 +240,7 @@ impl DetailView {
             })
             .bind::<OpenContainerShell>(|view, action, window, cx| {
                 let container = Some(action.container.clone());
-                let pod = action.pod.clone();
+                let pod = action.pod.clone().map(PickedPod::Named);
                 let command = ShellCommand::default();
                 let shell = Pending::Shell {
                     container,
@@ -232,9 +252,14 @@ impl DetailView {
             .bind::<RunShellCommand>(|view, action, window, cx| {
                 let shell = Pending::Shell {
                     container: action.container.clone(),
-                    pod: action.pod.clone(),
+                    pod: action.pod.clone().map(PickedPod::Bound),
                     command: action.command.clone(),
                 };
+                // Its guard refuses this too: without a pod it would open in whichever is first.
+                if action.pod.is_none() {
+                    let e = ActionError::unavailable::<RunShellCommand>();
+                    return view.refuse(&shell, &e, cx);
+                }
                 view.request(shell, window, cx)
             })
     }
@@ -389,9 +414,19 @@ impl DetailView {
                 container,
                 pod,
                 command,
-            } => self
-                .shell_plan::<OpenContainerShell>(container.as_deref(), pod.as_deref(), listed)?
-                .map(|request| Opened::Shell(request.running(command.clone()))),
+            } => {
+                let name = pod.as_ref().map(PickedPod::name);
+                let plan =
+                    self.shell_plan::<OpenContainerShell>(container.as_deref(), name, listed)?;
+                // Against what the plan was just made from: the pods listed for it, or the pod
+                // loaded.
+                if let (Plan::Open(_), Some(PickedPod::Bound(bound))) = (&plan, pod) {
+                    self.bound_pod(bound)
+                        .unwrap_or_else(|| Err(terminal_model::uid_unknown(bound.name())))
+                        .map_err(ActionError::rejected::<RunShellCommand>)?;
+                }
+                plan.map(|request| Opened::Shell(request.running(command.clone())))
+            }
         })
     }
 
@@ -444,6 +479,7 @@ impl DetailView {
                     .collect();
                 Some(ShellPod {
                     pod: self.object.name.clone(),
+                    uid: self.forward_uid(),
                     containers,
                     default,
                     not_running,
@@ -508,6 +544,74 @@ impl DetailView {
             _ => Vec::new(),
         };
         Some((self.object.namespace.clone()?, target, ports))
+    }
+
+    /// The pod a dialog that names one opens a shell in, with its containers: the one of that
+    /// name, or what [`Self::shell_pod`] gives. `Err` says why none can be named now: it is not
+    /// loaded or listed (yet), or its uid is not known.
+    pub(in crate::ui) fn shell_target(
+        &self,
+        pod: Option<&str>,
+    ) -> Result<(ShellPod, BoundPod), String> {
+        let found = match self.subject {
+            Subject::Other => None,
+            Subject::Pod => match &self.fetch {
+                Fetch::Loading => return Err(format!("{} is still loading", self.object.name)),
+                Fetch::Failed(e) => return Err(format!("the pod could not be fetched: {e}")),
+                Fetch::Loaded { .. } => self.shell_pod_named::<RunShellCommand>(pod),
+            }
+            .map_err(|e| reason(&e))?,
+            Subject::Workload(kind) => match &self.pods {
+                Pods::Failed(e) => return Err(self.list_failed(kind, e)),
+                Pods::Listed(pods) if !self.pods_stale => {
+                    shell_pod_in::<RunShellCommand>(pods, pod).map_err(|e| reason(&e))?
+                }
+                _ => {
+                    return Err(format!(
+                        "the pods of {} {} are still being listed",
+                        kind.name(),
+                        self.object.name
+                    ));
+                }
+            },
+        };
+        let found = found.ok_or_else(|| self.no_shell_pod())?;
+        let bound = BoundPod::new(&found.pod, found.uid.as_deref())
+            .ok_or_else(|| terminal_model::uid_unknown(&found.pod))?;
+        Ok((found, bound))
+    }
+
+    /// Whether `bound` is still the pod of its name, as last loaded or listed (a list older than
+    /// the workload counts: Shell lists the pods again anyway); `Err` says why not. `None` while
+    /// nothing is loaded or listed to tell by.
+    pub(in crate::ui) fn bound_pod(&self, bound: &BoundPod) -> Option<Result<(), String>> {
+        let gone = || Err(format!("pod {} is gone", bound.name()));
+        Some(match (self.subject, &self.fetch, &self.pods) {
+            (Subject::Pod, Fetch::Loaded { .. }, _) if self.object.name != bound.name() => gone(),
+            (Subject::Pod, Fetch::Loaded { .. }, _) => bound.check(self.forward_uid().as_deref()),
+            (Subject::Workload(_), _, Pods::Listed(pods)) => {
+                match pods.iter().find(|p| p.name == bound.name()) {
+                    Some(pod) => bound.check(pod.uid.as_deref()),
+                    None => gone(),
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// Whether [`RunShellCommand`] can be asked for now: what [`Self::shell_check`] asks of the pod
+    /// it names, which must still be that pod.
+    pub(in crate::ui) fn bound_shell_check(
+        &self,
+        action: &RunShellCommand,
+    ) -> Result<(), ActionError> {
+        let Some(pod) = &action.pod else {
+            return Err(ActionError::unavailable::<RunShellCommand>());
+        };
+        self.shell_check::<RunShellCommand>(action.container.as_deref(), Some(pod.name()))?;
+        self.bound_pod(pod)
+            .unwrap_or(Ok(()))
+            .map_err(ActionError::rejected::<RunShellCommand>)
     }
 
     /// The uid of the pod shown, once loaded: a forward reaches that pod and no other.
@@ -1051,6 +1155,7 @@ fn shell_pod_in<A: Action>(
 fn shell_pod_from(pod: &WorkloadPod) -> Option<ShellPod> {
     Some(ShellPod {
         pod: pod.name.clone(),
+        uid: pod.uid.clone(),
         containers: pod.containers.clone(),
         default: pod.default_container.clone()?,
         not_running: Vec::new(),

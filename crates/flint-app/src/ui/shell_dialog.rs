@@ -2,8 +2,11 @@
 //! pod has several. It only asks. Its Open button performs [`RunShellCommand`], which passes
 //! every check a plain Shell does, at that moment and through the same path.
 //!
-//! The dialog is bound to the connection and the object it was opened on: when either changes it
-//! closes and opens nothing. A choice is not kept after the dialog closes, except by its tab.
+//! The dialog opens only once its pod is known, and names it. It is bound to the connection, the
+//! object it was opened on and that pod, by uid ([`BoundPod`]): when any of them changes it closes
+//! and opens nothing. What Open performs carries the pod, whose uid is checked again when the shell
+//! opens, for a workload against pods listed then. A choice is not kept after the dialog closes,
+//! except by its tab.
 
 // module-tests: shell_dialog_tests.rs
 
@@ -15,10 +18,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::confirm::{self, DialogText, ObjectGuard};
-use super::detail::{DetailView, Opening, ShellPod, Subject, reason, refused, shell_label};
+use super::detail::{DetailView, Opening, Subject, reason, refused, shell_label};
 use super::registry::{self, OpenShellWithCommand, RunShellCommand};
 use super::shell_command::ShellCommand;
-use super::terminal_model::ShellRequest;
+use super::terminal_model::{BoundPod, ShellRequest};
 use super::workspace::Workspace;
 use super::write_binding::connection_changed_text;
 
@@ -68,8 +71,8 @@ struct Offered {
 struct ShellForm {
     /// The containers to pick from; empty when there is nothing to pick.
     containers: Vec<Offered>,
-    /// The container picked; `None` until the pod is known, which opens the default one.
-    container: Option<String>,
+    /// The container picked.
+    container: String,
     pick: Pick,
     input: Entity<InputState>,
     /// Why Open did nothing.
@@ -80,7 +83,7 @@ struct ShellForm {
 impl ShellForm {
     fn new(
         containers: Vec<Offered>,
-        container: Option<String>,
+        container: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -131,12 +134,12 @@ impl ShellForm {
             Radio::new(SharedString::from(format!("shell-container-{name}")))
                 .small()
                 .label(shell_label(&c.name, c.default, c.running))
-                .checked(self.container.as_deref() == Some(&c.name))
+                .checked(self.container == c.name)
                 .disabled(!c.running)
                 .aria_position_in_set(ix + 1)
                 .aria_size_of_set(total)
                 .on_change(cx.listener(move |form, _, _, cx| {
-                    form.container = Some(name.clone());
+                    form.container = name.clone();
                     form.error = None;
                     cx.notify();
                 }))
@@ -212,33 +215,27 @@ impl Render for ShellForm {
     }
 }
 
-/// Where the shell would open: what the dialog says, offers and then asks for.
+/// Where the shell opens: what the dialog says, offers and then asks for.
 struct Target {
-    /// The pod asked for; `None` for a workload's first ready one, or a pod still loading.
-    pod: Option<String>,
+    pod: BoundPod,
+    /// The containers to pick from; empty when one was picked already (a row's menu).
     containers: Vec<Offered>,
-    container: Option<String>,
+    container: String,
     /// The sentence that names it.
     says: String,
 }
 
 impl Target {
-    fn of(detail: &DetailView, action: &OpenShellWithCommand) -> Self {
-        let known: Option<ShellPod> = match &action.pod {
-            Some(pod) => detail
-                .shell_pods()
-                .into_iter()
-                .chain(detail.shell_pod())
-                .find(|shell| shell.pod == *pod),
-            None => detail.shell_pod(),
-        };
-        let pod = action
-            .pod
-            .clone()
-            .or_else(|| known.as_ref().map(|shell| shell.pod.clone()));
-        // Picked already (a row's menu), or asked for here.
-        let containers: Vec<Offered> = match (&action.container, &known) {
-            (None, Some(shell)) => shell
+    /// `Err` says why there is no pod to name.
+    fn of(detail: &DetailView, action: &OpenShellWithCommand) -> Result<Self, String> {
+        let (shell, pod) = detail.shell_target(action.pod.as_deref())?;
+        // A menu listed the pod it picked: it must be this one still.
+        if let Some(uid) = &action.uid {
+            pod.check(Some(uid))?;
+        }
+        let containers: Vec<Offered> = match &action.container {
+            Some(_) => Vec::new(),
+            None => shell
                 .containers
                 .iter()
                 .map(|name| Offered {
@@ -247,44 +244,37 @@ impl Target {
                     running: !shell.not_running.contains(name),
                 })
                 .collect(),
-            _ => Vec::new(),
         };
-        let container = action.container.clone().or_else(|| {
+        let container = action.container.clone().unwrap_or_else(|| {
             let running = || containers.iter().filter(|c| c.running);
             running()
                 .find(|c| c.default)
                 .or_else(|| running().next())
                 // None runs: the check on Open says so.
-                .or_else(|| containers.iter().find(|c| c.default))
-                .map(|c| c.name.clone())
+                .map_or(shell.default, |c| c.name.clone())
         });
         let object = detail.object();
-        let namespace = object.namespace.clone().unwrap_or_default();
-        let named = match detail.subject() {
-            Subject::Pod => Some(object.name.clone()),
-            _ => pod.clone(),
-        };
-        let says = match named {
-            Some(named) => ShellRequest {
-                cluster: object.cluster.clone(),
-                namespace,
-                pod: named,
-                container: container.clone().filter(|_| containers.len() < 2),
-                command: ShellCommand::default(),
-            }
-            .target(),
-            None => format!(
-                "the first ready pod of {} in namespace {namespace} on {}",
-                object.name,
-                flint_core::display::single_line(&object.cluster)
-            ),
-        };
-        Self {
+        let mut says = ShellRequest {
+            cluster: object.cluster.clone(),
+            namespace: object.namespace.clone().unwrap_or_default(),
+            pod: shell.pod,
+            container: (containers.len() < 2).then(|| container.clone()),
+            command: ShellCommand::default(),
+        }
+        .target();
+        if let (Subject::Workload(kind), None) = (detail.subject(), &action.pod) {
+            says.push_str(&format!(
+                ", the first ready pod of {} {}",
+                kind.name(),
+                object.name
+            ));
+        }
+        Ok(Self {
             pod,
             containers,
             container,
             says,
-        }
+        })
     }
 }
 
@@ -292,7 +282,8 @@ fn dialog(target: &Target) -> DialogText {
     DialogText {
         title: "Open a shell with a command".into(),
         text: format!(
-            "Runs in a terminal in {}.\n\nThe command runs as typed, without a shell around it: \
+            "Runs in a terminal in {}. If that pod is gone or replaced before it opens, nothing \
+             opens.\n\nThe command runs as typed, without a shell around it: \
              quotes keep words together, and pipes or variables need sh -c '…'. Flint does not \
              save it, but the cluster's audit log may, so leave secrets out.",
             target.says
@@ -304,8 +295,9 @@ fn dialog(target: &Target) -> DialogText {
     }
 }
 
-/// Says why the object the dialog was opened on is no longer the one shown, if so.
-fn object_guard(ws: &Workspace, cx: &Context<Workspace>) -> Option<ObjectGuard> {
+/// Says why the object the dialog was opened on is no longer the one shown, or `pod` no longer the
+/// pod of that name, if so.
+fn object_guard(ws: &Workspace, pod: BoundPod, cx: &Context<Workspace>) -> Option<ObjectGuard> {
     let detail = ws.detail_view()?;
     let shown = detail.entity_id();
     let (name, uid) = {
@@ -314,18 +306,18 @@ fn object_guard(ws: &Workspace, cx: &Context<Workspace>) -> Option<ObjectGuard> 
     };
     let this = cx.weak_entity();
     Some(ObjectGuard::new(move |cx| {
-        let held = this.upgrade().is_some_and(|ws| {
-            ws.read(cx).detail_view().is_some_and(|detail| {
-                let now = detail.read(cx);
-                detail.entity_id() == shown && now.object().uid == uid && !now.is_gone()
-            })
-        });
-        (!held).then(|| {
-            refused(
-                Opening::Shell,
-                &format!("{name} was deleted, replaced or is no longer selected"),
-            )
-        })
+        let ws = this.upgrade();
+        let now = ws
+            .as_ref()
+            .and_then(|ws| ws.read(cx).detail_view())
+            .filter(|detail| detail.entity_id() == shown)
+            .map(|detail| detail.read(cx))
+            .filter(|now| now.object().uid == uid && !now.is_gone());
+        let why = match now {
+            Some(now) => now.bound_pod(&pod)?.err()?,
+            None => format!("{name} was deleted, replaced or is no longer selected"),
+        };
+        Some(refused(Opening::Shell, &why))
     }))
 }
 
@@ -340,12 +332,17 @@ pub(in crate::ui) fn open(
         return;
     };
     let cluster = detail.read(cx).object().cluster.clone();
-    let (Some(guard), Some(object)) = (ws.connection_guard(&cluster, cx), object_guard(ws, cx))
-    else {
+    let target = match Target::of(detail.read(cx), action) {
+        Ok(target) => target,
+        Err(why) => return ws.refuse(refused(Opening::Shell, &why), cx),
+    };
+    let (Some(guard), Some(object)) = (
+        ws.connection_guard(&cluster, cx),
+        object_guard(ws, target.pod.clone(), cx),
+    ) else {
         ws.refuse(refused(Opening::Shell, &connection_changed_text()), cx);
         return;
     };
-    let target = Target::of(detail.read(cx), action);
     let text = dialog(&target);
     let Target {
         pod,
@@ -371,8 +368,8 @@ pub(in crate::ui) fn open(
             }
         };
         let run = RunShellCommand {
-            container: form.read(cx).container.clone(),
-            pod: pod.clone(),
+            container: Some(form.read(cx).container.clone()),
+            pod: Some(pod.clone()),
             command,
         };
         match registry::perform(&run, window, cx) {

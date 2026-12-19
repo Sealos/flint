@@ -28,6 +28,46 @@ pub struct ShellRequest {
     pub command: ShellCommand,
 }
 
+/// A pod by name and uid: the one a dialog named, never another that has its name since. Without
+/// a uid the two cannot be told apart, so there is none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundPod {
+    name: String,
+    uid: String,
+}
+
+impl BoundPod {
+    /// `None` when the uid is not known.
+    pub fn new(name: &str, uid: Option<&str>) -> Option<Self> {
+        let uid = uid.filter(|uid| !uid.is_empty())?;
+        Some(Self {
+            name: name.to_owned(),
+            uid: uid.to_owned(),
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Why the pod of this name, which has `uid` now, is not this one; an unknown uid is refused.
+    pub fn check(&self, uid: Option<&str>) -> Result<(), String> {
+        match uid {
+            Some(uid) if uid == self.uid => Ok(()),
+            Some(uid) if !uid.is_empty() => Err(format!(
+                "pod {} was replaced by another pod with the same name",
+                self.name
+            )),
+            _ => Err(uid_unknown(&self.name)),
+        }
+    }
+}
+
+/// Why a shell that must reach one exact pod cannot: the pod's uid is not known.
+pub fn uid_unknown(pod: &str) -> String {
+    format!("pod {pod} has no uid to tell it from a replacement")
+}
+
 impl ShellRequest {
     /// This request, running `command`.
     pub fn running(self, command: ShellCommand) -> Self {
@@ -850,6 +890,20 @@ mod tests {
         assert_eq!(wheel.lines(-32., 16.), -1);
         wheel.reset();
         assert_eq!(wheel.lines(15., 16.), 0);
+    }
+
+    // covers UP-41: a pod is told from its replacement by uid, and an unknown one is refused.
+    #[test]
+    fn a_bound_pod_is_only_itself() {
+        for unknown in [None, Some("")] {
+            assert_eq!(BoundPod::new("web-0", unknown), None);
+        }
+        let pod = BoundPod::new("web-0", Some("uid-1")).unwrap();
+        assert_eq!(pod.check(Some("uid-1")), Ok(()));
+        assert!(pod.check(Some("uid-2")).unwrap_err().contains("replaced"));
+        for unknown in [None, Some("")] {
+            assert!(pod.check(unknown).unwrap_err().contains("no uid"));
+        }
     }
 
     fn shell(command: &str) -> ShellRequest {

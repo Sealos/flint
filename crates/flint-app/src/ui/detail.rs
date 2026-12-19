@@ -156,11 +156,11 @@ pub(in crate::ui) enum Pending {
     Logs {
         previous: bool,
     },
-    /// In the named container, or the default one, of the named pod of a workload, or of the
+    /// In the named container, or the default one, of the picked pod of a workload, or of the
     /// first ready one, running `command`.
     Shell {
         container: Option<String>,
-        pod: Option<String>,
+        pod: Option<PickedPod>,
         command: ShellCommand,
     },
 }
@@ -1317,6 +1317,7 @@ impl DetailView {
             containers,
             default,
             not_running,
+            ..
         }) = shell
         else {
             return Some(
@@ -1371,7 +1372,8 @@ impl DetailView {
     }
 
     /// The button beside Shell that opens the Open Shell with Command dialog, while a shell can
-    /// open: when it cannot, Shell says why.
+    /// open: when it cannot, Shell says why. Disabled, saying why, until the pod it would name is
+    /// known.
     fn render_shell_command_button(&self) -> Option<AnyElement> {
         let blocked =
             self.sessions_blocked.is_some() || self.row_writes_paused.is_some() || self.protected;
@@ -1381,12 +1383,16 @@ impl DetailView {
         {
             return None;
         }
+        let button = Button::new("detail-shell-command")
+            .icon(IconName::SquareTerminal)
+            .xsmall()
+            .ghost();
+        if let Err(why) = self.shell_target(None) {
+            return Some(disabled_with_reason(button, SHELL_WITH_COMMAND, why).into_any_element());
+        }
         Some(
-            Button::new("detail-shell-command")
+            button
                 .accessibility_label(SHELL_WITH_COMMAND)
-                .icon(IconName::SquareTerminal)
-                .xsmall()
-                .ghost()
                 .tooltip(SHELL_WITH_COMMAND)
                 .on_click(registry::on_click(OpenShellWithCommand::default()))
                 .into_any_element(),
@@ -2472,7 +2478,7 @@ mod usage;
 mod ring;
 
 pub(in crate::ui) use actions::{
-    Opening, PROTECTED_NOTE, ShellPod, protected_reason, reason, refused,
+    Opening, PROTECTED_NOTE, PickedPod, ShellPod, protected_reason, reason, refused,
 };
 #[cfg(test)]
 pub(in crate::ui) use cronjob::{JOB_LOOKUP_DEADLINE, TestJobLister};
