@@ -142,7 +142,7 @@ pub(in crate::ui) struct HomePage {
     /// Active column sort in compact table mode.
     table_sort: TableSort,
     /// Home-local filters (set, severity, coverage); name query follows the sidebar filter.
-    filter: HomeFilter,
+    pub(super) filter: HomeFilter,
     pub(super) dashboard: Option<HomeDashboard>,
     dashboard_request: Option<Task<()>>,
     /// The problem list shows every row, and not only its top ones.

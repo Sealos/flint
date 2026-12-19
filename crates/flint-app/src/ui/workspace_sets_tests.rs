@@ -4800,8 +4800,10 @@ async fn a_large_sets_dashboard_follows_a_model_change(cx: &mut TestAppContext) 
     };
     assert_eq!(shown(cx), names[0]);
     t.model.update(cx, |model, cx| {
-        let settings = &mut model.settings.cluster_names;
-        settings.insert(names[0].clone(), "Payments".into());
+        let settings = Arc::make_mut(&mut model.settings);
+        settings
+            .cluster_names
+            .insert(names[0].clone(), "Payments".into());
         cx.notify();
     });
     cx.run_until_parked();
