@@ -10,7 +10,9 @@ use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use serde_json::json;
 
-use super::recordings::{Load, RecordingsView, Stretch, state_color};
+use super::recordings::{
+    LineRead, LineUpdate, Load, RecordingsView, Stretch, line_read, state_color,
+};
 use super::recordings_model::{LinesRead, TimeAxis, Timeline};
 use super::registry::Scope;
 use super::registry::tests::assert_binds_scope;
@@ -90,7 +92,7 @@ fn stretch(contents: Contents) -> Stretch {
     Stretch {
         span: axis(),
         view: None,
-        lines: LinesRead::first(0, 60_001, contents.lines.clone()),
+        lines: LineUpdate::Replace(LinesRead::first(0, 60_001, contents.lines.clone())),
         timeline: Timeline::new(axis(), contents, &usage),
     }
 }
@@ -185,6 +187,34 @@ async fn the_screen_lists_recordings_by_cluster_with_live_ones_marked(cx: &mut T
     assert_eq!(
         t.label(cx, "recordings-detail").as_deref(),
         Some("3 recordings")
+    );
+}
+
+#[gpui_kit::test]
+async fn dense_event_columns_prefer_warnings_and_keep_keyboard_access(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+    t.click(cx, ("recording-row", 4usize));
+    let mut contents = minute();
+    contents.events = vec![event(10_000, "Warning"); MAX_READ_ROWS];
+    contents.events[0].kind = EventKind::Normal;
+    contents.events[1].reason = "OOMKilled".into();
+    view.update(cx, |view, cx| {
+        view.set_stretch(RecordingId(1), Ok(stretch(contents)), cx)
+    });
+    cx.run_until_parked();
+    assert!(t.label(cx, ("recording-event", 0usize)).is_none());
+    assert!(t.label(cx, ("recording-event", 2usize)).is_none());
+    t.click(cx, ("recording-event", 1usize));
+    assert_eq!(view.read_with(cx, |v, _| v.event_cursor()), Some(1));
+    view.update(cx, |v, cx| v.step(2, cx));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.event_cursor()), Some(3));
+    assert!(
+        t.label(cx, ("recording-event", 1usize))
+            .unwrap()
+            .contains("OOMKilled")
     );
 }
 
@@ -637,7 +667,7 @@ fn live_lines(count: i64) -> Stretch {
     Stretch {
         span: axis,
         view: None,
-        lines: LinesRead::first(0, to_ms + 1, contents.lines.clone()),
+        lines: LineUpdate::Replace(LinesRead::first(0, to_ms + 1, contents.lines.clone())),
         timeline: Timeline::new(axis, contents, &[]),
     }
 }
@@ -704,4 +734,86 @@ async fn replay_moves_the_logs_to_the_incident(cx: &mut TestAppContext) {
         view.set_stretch(RecordingId(1), Ok(stretch(minute())), cx)
     });
     assert_eq!(view.read_with(cx, |v, _| v.moment_line()), Some(8));
+}
+
+#[test]
+fn live_refresh_reads_around_the_selected_moment_even_as_the_window_slides() {
+    let old = TimeAxis {
+        from_ms: 0,
+        to_ms: 100,
+    };
+    let span = TimeAxis {
+        from_ms: 0,
+        to_ms: 120,
+    };
+    let sliding = TimeAxis {
+        from_ms: 20,
+        to_ms: 120,
+    };
+    for shown in [span, sliding] {
+        assert_eq!(
+            line_read(true, Some(old), shown, span, Some(50)),
+            LineRead::Around(50)
+        );
+    }
+    assert_eq!(
+        line_read(true, Some(old), old, old, Some(50)),
+        LineRead::Around(50)
+    );
+    assert_eq!(
+        line_read(true, Some(old), old, span, Some(50)),
+        LineRead::Keep
+    );
+}
+
+#[gpui_kit::test]
+async fn a_line_held_back_by_the_window_arrives_once_and_in_time_order(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+    t.dispatch(cx, "recordings::OpenRecording", json!({"id": 3}))
+        .unwrap();
+    let refresh = |cx: &mut TestAppContext, after, last, lines| {
+        let mut read = live_lines(1);
+        read.lines = LineUpdate::Tail { after, last, lines };
+        view.update(cx, |v, cx| v.set_stretch(RecordingId(3), Ok(read), cx));
+        cx.run_until_parked();
+    };
+    refresh(cx, None, Some(1), vec![line(10, "first")]);
+    // Nothing new is inside the window: the cursor stays.
+    refresh(cx, Some(1), None, Vec::new());
+    // The window reaches both lines, which were stored as A then B.
+    refresh(cx, Some(1), Some(3), vec![line(15, "B"), line(30, "A")]);
+    refresh(cx, Some(3), None, Vec::new());
+    view.read_with(cx, |v, _| {
+        let texts: Vec<_> = v.lines().unwrap().iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["first", "B", "A"]);
+    });
+}
+
+#[gpui_kit::test]
+async fn live_deltas_keep_only_the_newest_page_and_follow_same_time_lines(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+    t.dispatch(cx, "recordings::OpenRecording", json!({"id": 3}))
+        .unwrap();
+    let n = MAX_READ_ROWS as i64;
+    let refresh = |cx: &mut TestAppContext, after, last, lines| {
+        let mut read = live_lines(1);
+        read.lines = LineUpdate::Tail { after, last, lines };
+        view.update(cx, |v, cx| v.set_stretch(RecordingId(3), Ok(read), cx));
+        cx.run_until_parked();
+    };
+    refresh(cx, None, Some(n), vec![line(500, "first"); MAX_READ_ROWS]);
+    refresh(cx, Some(n), Some(n + 1), vec![line(500, "next")]);
+    refresh(cx, Some(n + 1), Some(n + 2), vec![line(400, "late")]);
+    refresh(cx, Some(n + 2), None, Vec::new());
+    view.read_with(cx, |v, _| {
+        let lines = v.lines().unwrap();
+        assert_eq!(lines.len(), MAX_READ_ROWS);
+        assert_eq!(lines[0].text, "first");
+        assert_eq!(lines.last().unwrap().text, "next");
+        assert_eq!(v.logs_drawn_at_end(), Some(true));
+    });
 }
