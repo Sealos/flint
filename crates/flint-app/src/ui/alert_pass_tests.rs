@@ -526,6 +526,19 @@ fn under_way(center: &mut AlertCenter, cx: &gpui_kit::App) -> impl FnOnce() + us
 
 #[gpui_kit::test]
 async fn quitting_records_what_the_pass_under_way_finds(cx: &mut TestAppContext) {
+    let delivery = quit_with_a_pass_under_way(cx, true).await;
+    assert_eq!(delivery, IncidentDelivery::Unanswered);
+}
+
+#[gpui_kit::test]
+async fn quitting_records_what_the_pass_under_way_finds_with_alerts_off(cx: &mut TestAppContext) {
+    let delivery = quit_with_a_pass_under_way(cx, false).await;
+    assert_eq!(delivery, IncidentDelivery::Off);
+}
+
+/// Quits while a pass that found a problem is under way, with alerts on or off. Returns what is
+/// saved of the problem's delivery.
+async fn quit_with_a_pass_under_way(cx: &mut TestAppContext, alerts: bool) -> IncidentDelivery {
     let history = tempfile::tempdir().unwrap();
     let store = IncidentStore::new(history.path());
     let (_dir, center) = center(cx, Some(store)).await;
@@ -535,7 +548,9 @@ async fn quitting_records_what_the_pass_under_way_finds(cx: &mut TestAppContext)
         // A connection on its way counts as followed, and needs no server to answer.
         center.model.update(cx, |model, _| {
             model.clusters[0].state = ConnectionState::Connecting;
+            model.settings.desktop_notifications = Some(alerts);
         });
+        center.enabled = alerts;
         let answer = under_way(center, cx);
         (answer, center.save_on_quit(cx))
     });
@@ -550,8 +565,8 @@ async fn quitting_records_what_the_pass_under_way_finds(cx: &mut TestAppContext)
     let found = saved
         .iter()
         .find(|i| matches!(i.event, AlertEvent::Raised(_)));
-    assert_eq!(found.unwrap().delivery, IncidentDelivery::Unanswered);
     assert!(!found.unwrap().acknowledged);
+    found.unwrap().delivery
 }
 
 #[test]
