@@ -347,10 +347,14 @@ fn tail(
 ) -> Result<Answer, RecordingError> {
     known(conn, id)?;
     let Some(after) = after else {
-        // The first read: the newest lines of the window.
+        // The first read: the newest lines of the window, but only those stored before the
+        // first line at or beyond `to_ms`, so `last` never passes a line the window has not
+        // reached (the same rule as a delta). The subquery is a short range on the time index.
         let mut statement = conn.prepare_cached(
             "SELECT at_ms, pod, container, text, truncated, id FROM log_lines
              WHERE recording_id = ?1 AND at_ms >= ?2 AND at_ms < ?3
+               AND id < COALESCE((SELECT MIN(id) FROM log_lines
+                                  WHERE recording_id = ?1 AND at_ms >= ?3), 9223372036854775807)
              ORDER BY at_ms DESC, id DESC LIMIT ?4",
         )?;
         let mut rows = statement.query(params![id.0, from_ms, to_ms, MAX_READ_ROWS as i64])?;
@@ -969,6 +973,71 @@ mod tests {
         let (lines, resume) = tail(&store, 31, last);
         assert_eq!(lines, ["B", "A"]);
         assert_eq!(tail(&store, 31, resume), (vec![], None));
+    }
+
+    #[test]
+    fn first_tail_read_holds_back_lines_stored_after_one_the_window_has_not_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), Retention::default()).unwrap();
+        let id = running(&mut store);
+        let identity = ConnectionIdentity::for_tests(1);
+        store
+            .append(id, &identity, batch(&[(5, "old"), (10, "older")], &[]))
+            .unwrap();
+        store
+            .append(id, &identity, batch(&[(30, "A"), (15, "B")], &[]))
+            .unwrap();
+        let tail = |to_ms, after| {
+            let Answer::Tail { lines, last } = store
+                .query(Query::Tail {
+                    id,
+                    from_ms: 0,
+                    to_ms,
+                    after,
+                })
+                .unwrap()
+            else {
+                panic!("not tail")
+            };
+            (lines.into_iter().map(|l| l.text).collect::<Vec<_>>(), last)
+        };
+        // Older lines are still returned; B waits behind A.
+        let (lines, last) = tail(20, None);
+        assert_eq!(lines, ["old", "older"]);
+        let (lines, last) = tail(31, last);
+        assert_eq!(lines, ["B", "A"]);
+        assert_eq!(tail(31, last), (vec![], None));
+        // With nothing before A, the first read is empty and keeps no cursor.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path(), Retention::default()).unwrap();
+        let id = running(&mut store);
+        store
+            .append(id, &identity, batch(&[(30, "A"), (15, "B")], &[]))
+            .unwrap();
+        let read = |to_ms| {
+            store
+                .query(Query::Tail {
+                    id,
+                    from_ms: 0,
+                    to_ms,
+                    after: None,
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            read(20),
+            Answer::Tail {
+                lines: vec![],
+                last: None
+            }
+        );
+        let Answer::Tail { lines, .. } = read(31) else {
+            panic!("not tail")
+        };
+        assert_eq!(
+            lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            ["B", "A"]
+        );
     }
 
     #[test]
