@@ -686,13 +686,22 @@ pub(in crate::ui) fn short_kind_label(kind_label: &str) -> String {
 
 /// Accessible name of a card count row or button, carrying the value (or "not checked yet" for
 /// [`NO_VALUE`]) and whether activating it opens the list.
-pub(in crate::ui) fn count_link_label(label: &str, value: &str, opens_list: bool) -> String {
+pub(in crate::ui) fn count_link_label(
+    cluster: Option<&str>,
+    label: &str,
+    value: &str,
+    opens_list: bool,
+) -> String {
     let summary = if value.is_empty() {
         label.to_owned()
     } else if value == NO_VALUE {
         format!("{label}: not checked yet")
     } else {
         format!("{label}: {value}")
+    };
+    let summary = match cluster {
+        Some(shown) => format!("{shown}, {summary}"),
+        None => summary,
     };
     if opens_list {
         format!("{summary}. Open the list")
@@ -703,14 +712,14 @@ pub(in crate::ui) fn count_link_label(label: &str, value: &str, opens_list: bool
 
 pub(in crate::ui) fn count_link(
     id: String,
-    label: String,
+    (cluster, label): (Option<&str>, String),
     (value, color): (String, Hsla),
     tile: Option<&ProblemTile>,
     action: Option<Box<dyn Action>>,
     focus: &FocusHandle,
     theme: &Theme,
 ) -> impl IntoElement {
-    let accessible_name = count_link_label(&label, &value, action.is_some());
+    let accessible_name = count_link_label(cluster, &label, &value, action.is_some());
     let value_id = SharedString::from(format!("{id}-value"));
     let content = h_flex()
         .w_full()
@@ -835,6 +844,18 @@ pub(super) fn home_note_tooltip(note: String) -> Tooltip {
     cap_width(Tooltip::new(note))
 }
 
+/// Put the tooltip on the truncated text. Button tooltips also become accessible
+/// descriptions, which would repeat the full name already in the button label.
+pub(in crate::ui) fn cluster_name(shown: &str) -> Stateful<Div> {
+    let name = SharedString::from(shown.to_owned());
+    div()
+        .id("cluster-name")
+        .min_w_0()
+        .truncate()
+        .child(name.clone())
+        .tooltip(move |window, cx| cap_width(Tooltip::new(name.clone())).build(window, cx))
+}
+
 /// The whole header opens the cluster, including while its counts are unavailable.
 pub(in crate::ui) fn home_header(
     cluster: &str,
@@ -881,7 +902,7 @@ pub(in crate::ui) fn render_card(
         .min_w_0()
         .font_weight(FontWeight::SEMIBOLD)
         .text_sm()
-        .child(div().min_w_0().truncate().child(card.shown.clone()))
+        .child(cluster_name(&card.shown))
         .when_some(card.tag, |el, tag| el.child(tag_dot(cluster, tag, theme)));
     let open_member = (home || opens)
         .then(|| actions(card, CardTarget::Cluster))
@@ -890,7 +911,7 @@ pub(in crate::ui) fn render_card(
         // A button, so Tab reaches it and Enter or Space opens the member.
         Some(action) if home => home_header(cluster, &card.shown, title, focus, action),
         Some(action) => Button::new(SharedString::from(format!("set-card-open-{cluster}")))
-            .accessibility_label(card.shown.clone())
+            .accessibility_label(format!("Open {}", card.shown))
             .ghost()
             .compact()
             .child(title)
@@ -930,7 +951,7 @@ pub(in crate::ui) fn render_card(
             let mut rows = vec![
                 count_link(
                     format!("set-card-{cluster}-{name}"),
-                    tile.label.to_owned(),
+                    (Some(&card.shown), tile.label.to_owned()),
                     (tile.value(), card.problem_color(tile, theme)),
                     Some(tile),
                     target.and_then(|target| actions(card, target)),
@@ -952,7 +973,7 @@ pub(in crate::ui) fn render_card(
                     Some(
                         count_link(
                             format!("set-card-{cluster}-{name}-{kind}"),
-                            short_kind_label(label),
+                            (Some(&card.shown), short_kind_label(label)),
                             (String::new(), theme.foreground),
                             None,
                             Some(action),

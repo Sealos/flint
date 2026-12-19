@@ -1028,7 +1028,7 @@ fn render_attention(
                 .min_w(px(60.))
                 .gap_1()
                 .text_sm()
-                .child(div().min_w_0().truncate().child(shown.clone()))
+                .child(cluster_card::cluster_name(shown))
                 .when_some(tag, |el, tag| el.child(tag_dot(cluster, tag, theme))),
         )
         .child(
@@ -1174,12 +1174,9 @@ fn render_watched(
                     cluster_card::home_header(
                         cluster,
                         shown,
-                        div()
-                            .min_w_0()
+                        cluster_card::cluster_name(shown)
                             .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(shown.clone()),
+                            .font_weight(FontWeight::SEMIBOLD),
                         focus,
                         Box::new(SelectCluster {
                             cluster: cluster.clone(),
@@ -1291,7 +1288,7 @@ fn render_row(row: &HomeRow, theme: &Theme) -> impl IntoElement {
                 .min_w_0()
                 .gap_1()
                 .text_sm()
-                .child(div().min_w_0().truncate().child(row.label.clone()))
+                .child(cluster_card::cluster_name(&row.label))
                 .when_some(row.tag, |el, tag| el.child(tag_dot(cluster, tag, theme))),
         )
         .when_some(row.state, |el, state| {
@@ -2908,6 +2905,9 @@ mod tests {
                     window.try_find("kubernetes-versions").unwrap().label(),
                     Some("Kubernetes 1.37 (1), 1.35 (1) · Behind 1.37: west · 1 not read yet")
                 );
+                let header = window.find("home-open-west");
+                assert_eq!(header.label(), Some("Open west"));
+                assert_eq!(header.description(), None);
             })
             .unwrap();
         }
