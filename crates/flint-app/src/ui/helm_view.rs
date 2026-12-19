@@ -1692,6 +1692,7 @@ mod tests {
     }
 
     fn assert_helm_focused(cx: &mut TestAppContext, t: &TestWorkspace, view: &Entity<HelmView>) {
+        cx.run_until_parked();
         assert!(t.find(cx, "helm-matches").is_none());
         cx.update_window(t.window, |_, window, cx| {
             assert!(view.read(cx).focus.is_focused(window));
