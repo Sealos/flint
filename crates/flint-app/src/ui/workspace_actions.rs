@@ -1234,6 +1234,12 @@ impl Workspace {
         super::super::write_binding::ConnectionGuard::of(&self.model, cluster, cx)
     }
 
+    /// The window's clusters, which every [`Self::connection_guard`] reads: what a dialog watches
+    /// to say at once that one it is about changed.
+    pub(in crate::ui) fn clusters_model(&self) -> Entity<super::super::clusters::ClustersModel> {
+        self.model.clone()
+    }
+
     /// Says why a confirmation closed by itself, and gives focus back if what held it is gone.
     pub(in crate::ui) fn confirmation_closed(
         &mut self,

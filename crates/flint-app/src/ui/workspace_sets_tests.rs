@@ -2446,23 +2446,24 @@ fn every_set_and_combined_action_is_bound() {
     assert_binds_scope(Scope::CombinedList, CombinedResourceList::bind_actions);
 }
 
-/// Asks for a fleet restart of the open row and waits for its one confirmation.
+/// Asks for a fleet restart of the open row, keeps every member its target list offers, and
+/// waits for its one confirmation.
 async fn offer_fleet_restart(cx: &mut TestAppContext, t: &TestWorkspace) -> confirm::DialogText {
-    let (workspace, window) = (t.workspace.clone(), t.window);
-    cx.update_window(window, |_, window, cx| {
-        workspace.update(cx, |ws, cx| {
-            assert_eq!(
-                fleet_view::available(ws, FleetChoice::RolloutRestart, cx),
-                Ok(())
-            );
-            fleet_view::request(ws, FleetChoice::RolloutRestart, window, cx);
-        })
+    ask_fleet(cx, t, FleetChoice::RolloutRestart);
+    keep_restart_targets(cx, t).await
+}
+
+/// Goes on from a restart's target list with the members chosen there, and waits for the plan to
+/// be the only dialog left.
+async fn keep_restart_targets(cx: &mut TestAppContext, t: &TestWorkspace) -> confirm::DialogText {
+    wait_for_dialog(cx, t, "Restart web: choose the clusters").await;
+    press_only_ok(cx, t).await;
+    cx.wait_for(t.window, WAIT, |window, cx| {
+        window.render_frame(cx);
+        window.find_all("ok").len() == 1
+            && confirm::shown(window, cx).is_some_and(|d| d.title.starts_with("Restart web on "))
     })
-    .unwrap();
-    cx.wait_for(t.window, WAIT, |window, _| window.find_all("ok").len() == 1)
-        .await;
-    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
-        .unwrap();
+    .await;
     cx.update_window(t.window, |_, window, cx| confirm::shown(window, cx))
         .unwrap()
         .expect("the plan")
@@ -2670,17 +2671,7 @@ async fn a_stopped_fleet_run_continues_with_the_rest_after_a_new_review(cx: &mut
     );
     t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
         .unwrap();
-    cx.wait_for(t.window, WAIT, |window, cx| {
-        window.render_frame(cx);
-        window.find_all("ok").len() == 1 && confirm::any_open(window, cx)
-    })
-    .await;
-    cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
-        .unwrap();
-    let plan = cx
-        .update_window(t.window, |_, window, cx| confirm::shown(window, cx))
-        .unwrap()
-        .expect("the plan");
+    let plan = keep_restart_targets(cx, t).await;
     assert_eq!(plan.title, "Restart web on 1 of 1 cluster?");
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 2, "a new dry run");
     assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 2, "alpha is done");
@@ -3139,6 +3130,319 @@ async fn a_healthy_member_can_be_left_out_of_a_fleet_delete(cx: &mut TestAppCont
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 2);
 }
 
+/// From `choice`'s target list, titled `list`: with no member chosen it does not go on; with
+/// only beta chosen, the plan, titled `plan`, and the run leave alpha out. Returns once beta is
+/// written.
+async fn leave_alpha_out(
+    cx: &mut TestAppContext,
+    row: &OpenRow,
+    list: &'static str,
+    plan: &'static str,
+) {
+    let t = &row.t;
+    wait_for_dialog(cx, t, list).await;
+    for i in [0usize, 1] {
+        assert_eq!(
+            t.find(cx, ("fleet-target", i)).unwrap().checked(),
+            Some(true)
+        );
+        t.click(cx, ("fleet-target", i));
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        t.label(cx, "confirm-footer-note").as_deref(),
+        Some("Choose a cluster to run on.")
+    );
+    t.click(cx, "ok");
+    cx.run_until_parked();
+    assert_eq!(shown_title(cx, t).as_deref(), Some(list), "none is chosen");
+    t.click(cx, ("fleet-target", 1usize));
+    cx.run_until_parked();
+    press_only_ok(cx, t).await;
+    let plan = wait_for_dialog(cx, t, plan).await;
+    assert!(plan.text.contains("Runs on: kind-beta"), "{}", plan.text);
+    assert!(
+        plan.text.contains("kind-alpha: left out: you left it out"),
+        "{}",
+        plan.text
+    );
+    press_only_ok(cx, t).await;
+    let beta = row.beta_writes.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| beta.load(Ordering::SeqCst) == 2)
+        .await;
+    assert_eq!(
+        t.label(cx, ("fleet-result", 0usize)).as_deref(),
+        Some("kind-alpha: left out: you left it out")
+    );
+}
+
+// covers #1153, UP-100: a member whose dry run passed can be left out of a restart.
+#[gpui_kit::test]
+async fn a_healthy_member_can_be_left_out_of_a_fleet_restart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    ask_fleet(cx, &row.t, FleetChoice::RolloutRestart);
+    leave_alpha_out(
+        cx,
+        &row,
+        "Restart web: choose the clusters",
+        "Restart web on 1 of 2 clusters?",
+    )
+    .await;
+    row.t
+        .wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
+        .await;
+    assert_eq!(
+        row.alpha_writes.load(Ordering::SeqCst),
+        1,
+        "its dry run only"
+    );
+    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 2);
+}
+
+// covers #1153, UP-100: a member whose dry run passed can be left out of a scale, whose list
+// says each member's replicas.
+#[gpui_kit::test]
+async fn a_healthy_member_can_be_left_out_of_a_fleet_scale(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    ask_fleet(cx, t, FleetChoice::Scale);
+    wait_for_dialog(cx, t, "Scale web across the set").await;
+    t.type_text(cx, "5");
+    press_only_ok(cx, t).await;
+    wait_for_dialog(cx, t, "Scale web to 5: choose the clusters").await;
+    assert_eq!(
+        t.label(cx, ("fleet-target-says", 0usize)).as_deref(),
+        Some("Replicas: 2 to 5.")
+    );
+    leave_alpha_out(
+        cx,
+        &row,
+        "Scale web to 5: choose the clusters",
+        "Scale web to 5 on 1 of 2 clusters?",
+    )
+    .await;
+    // The fake API answers every scale with 2 replicas, which the run reports: it is the write
+    // to beta alone that matters here, sent once.
+    t.wait_for_label(cx, "fleet-summary", "Finished: 1 failed, 1 left out.")
+        .await;
+    assert_eq!(
+        row.alpha_writes.load(Ordering::SeqCst),
+        1,
+        "its dry run only"
+    );
+    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 2);
+}
+
+// covers #1153, UP-100: a member whose connection changes while a restart's target list is open
+// closes it, and nothing is written.
+#[gpui_kit::test]
+async fn a_changed_member_closes_a_fleet_restarts_target_list(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    ask_fleet(cx, t, FleetChoice::RolloutRestart);
+    wait_for_dialog(cx, t, "Restart web: choose the clusters").await;
+    reconnect(cx, t, "kind-alpha");
+    t.wait_for_no_confirmation(cx).await;
+    for writes in [&row.alpha_writes, &row.beta_writes] {
+        assert_eq!(writes.load(Ordering::SeqCst), 1, "its dry run only");
+    }
+}
+
+// covers #1153, UP-100: with every dry run refused there is no member to choose: the restart
+// says why at once, as when every member is left out before its dry run.
+#[gpui_kit::test]
+async fn a_fleet_restart_with_no_dry_run_passed_lists_no_targets(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row_answering(cx, dir.path(), &[422]).await;
+    let t = &row.t;
+    // Beta takes no writes, so only alpha, which refuses its dry run, is asked.
+    t.model.update(cx, |model, cx| {
+        let beta = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.provisional = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    ask_fleet(cx, t, FleetChoice::RolloutRestart);
+    let dialog = wait_for_dialog(cx, t, "Nothing to restart for web").await;
+    assert!(dialog.cancel.is_empty(), "only Close");
+    assert!(
+        dialog.text.contains("kind-alpha: left out: "),
+        "{}",
+        dialog.text
+    );
+    assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 1, "its dry run");
+    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 0);
+}
+
+/// Says whether `cluster`'s definition can't be confirmed now, which leaves it with no settled
+/// connection. Once it is confirmed again, its connection's identity is the one it had.
+fn set_unconfirmed(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str, unconfirmed: bool) {
+    t.model.update(cx, |model, cx| {
+        let member = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == cluster)
+            .unwrap();
+        member.provisional = unconfirmed;
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// Whether the target list's `i`th member is chosen.
+fn target_checked(cx: &mut TestAppContext, t: &TestWorkspace, i: usize) -> Option<bool> {
+    t.find(cx, ("fleet-target", i)).unwrap().checked()
+}
+
+/// From `choice`'s target list, titled `list`: alpha, unchecked, reconnects. The list stays with
+/// beta chosen, alpha can't be chosen again on its old dry run, and the run writes beta alone.
+async fn unchecked_alpha_reconnects(
+    cx: &mut TestAppContext,
+    choice: FleetChoice,
+    list: &'static str,
+    plan: &'static str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    ask_fleet(cx, t, choice);
+    wait_for_dialog(cx, t, list).await;
+    t.click(cx, ("fleet-target", 0usize));
+    cx.run_until_parked();
+    reconnect(cx, t, "kind-alpha");
+    assert_eq!(shown_title(cx, t).as_deref(), Some(list), "the list stays");
+    assert_eq!(target_checked(cx, t, 1), Some(true), "beta is kept");
+    assert_eq!(
+        t.label(cx, ("fleet-target-says", 0usize)).as_deref(),
+        Some("left out: its connection changed since its dry run")
+    );
+    t.click(cx, ("fleet-target", 0usize));
+    cx.run_until_parked();
+    assert_eq!(target_checked(cx, t, 0), Some(false), "not chosen again");
+    press_only_ok(cx, t).await;
+    let plan = wait_for_dialog(cx, t, plan).await;
+    assert!(plan.text.contains("Runs on: kind-beta"), "{}", plan.text);
+    press_only_ok(cx, t).await;
+    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
+        .await;
+    assert_eq!(
+        row.alpha_writes.load(Ordering::SeqCst),
+        1,
+        "its dry run only"
+    );
+    assert_eq!(row.beta_writes.load(Ordering::SeqCst), 2);
+}
+
+// covers #1153, #1160, UP-100: a restart's open target list is held to the members chosen in it.
+#[gpui_kit::test]
+async fn an_unchecked_member_reconnecting_keeps_a_restarts_target_list(cx: &mut TestAppContext) {
+    unchecked_alpha_reconnects(
+        cx,
+        FleetChoice::RolloutRestart,
+        "Restart web: choose the clusters",
+        "Restart web on 1 of 2 clusters?",
+    )
+    .await;
+}
+
+// covers #1160, UP-101: so is a delete's.
+#[gpui_kit::test]
+async fn an_unchecked_member_reconnecting_keeps_a_deletes_target_list(cx: &mut TestAppContext) {
+    unchecked_alpha_reconnects(
+        cx,
+        FleetChoice::Delete,
+        "Delete web: choose the clusters",
+        "Delete web on 1 of 2 clusters?",
+    )
+    .await;
+}
+
+// covers #1160, UP-101: an unchecked member whose connection was unsettled for a while can't be
+// chosen again, even once its connection reads as the one it was reviewed on.
+#[gpui_kit::test]
+async fn a_member_unsettled_while_unchecked_stays_left_out(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    ask_fleet(cx, t, FleetChoice::Delete);
+    wait_for_dialog(cx, t, "Delete web: choose the clusters").await;
+    t.click(cx, ("fleet-target", 0usize));
+    cx.run_until_parked();
+    set_unconfirmed(cx, t, "kind-alpha", true);
+    set_unconfirmed(cx, t, "kind-alpha", false);
+    assert_eq!(
+        shown_title(cx, t).as_deref(),
+        Some("Delete web: choose the clusters")
+    );
+    t.click(cx, ("fleet-target", 0usize));
+    cx.run_until_parked();
+    assert_eq!(target_checked(cx, t, 0), Some(false));
+    assert_eq!(target_checked(cx, t, 1), Some(true));
+}
+
+// covers #1160, UP-101: a member chosen now closes the list when it reconnects, whatever was
+// unchecked: beta with alpha left out, and alpha once it is chosen again. Nothing is written.
+#[gpui_kit::test]
+async fn a_chosen_member_reconnecting_closes_the_target_list(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    for (reviews, clicks, moves) in [(1, 1, "kind-beta"), (2, 2, "kind-alpha")] {
+        ask_fleet(cx, t, FleetChoice::Delete);
+        wait_for_dialog(cx, t, "Delete web: choose the clusters").await;
+        for _ in 0..clicks {
+            t.click(cx, ("fleet-target", 0usize));
+            cx.run_until_parked();
+        }
+        assert_eq!(target_checked(cx, t, 0), Some(clicks == 2));
+        // As the core reports a definition that can't be confirmed for a while: the member can
+        // be asked again afterwards, on the connection this fake core still has.
+        set_unconfirmed(cx, t, moves, true);
+        t.wait_for_no_confirmation(cx).await;
+        set_unconfirmed(cx, t, moves, false);
+        for writes in [&row.alpha_writes, &row.beta_writes] {
+            assert_eq!(writes.load(Ordering::SeqCst), reviews, "dry runs only");
+        }
+    }
+}
+
+// covers #1160, UP-101: the manifest is not opened again for members one of which reconnected:
+// it says so, and nothing is sent.
+#[gpui_kit::test]
+async fn an_apply_does_not_edit_again_once_a_member_changed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    ask_fleet(cx, t, FleetChoice::ApplyYaml);
+    wait_for_dialog(cx, t, "Apply YAML to web across the set").await;
+    t.click(cx, "ok");
+    wait_for_dialog(cx, t, "Apply YAML to web: choose the clusters").await;
+    t.click(cx, ("fleet-target", 0usize));
+    cx.run_until_parked();
+    reconnect(cx, t, "kind-alpha");
+    assert_eq!(
+        shown_title(cx, t).as_deref(),
+        Some("Apply YAML to web: choose the clusters")
+    );
+    t.click(cx, "fleet-edit-again");
+    t.wait_for_no_confirmation(cx).await;
+    let said = t.workspace.read_with(cx, |ws, _| ws.action_error.clone());
+    assert!(
+        said.is_some_and(|why| why.starts_with("The cluster connection changed")),
+        "it says why"
+    );
+    for writes in [&row.alpha_writes, &row.beta_writes] {
+        assert_eq!(writes.load(Ordering::SeqCst), 1, "its dry run only");
+    }
+}
+
 // covers UP-101: an apply across the set opens the selected object's manifest, dry-runs it on
 // each member, shows each member's change, and after one confirmation applies it on each.
 #[gpui_kit::test]
@@ -3203,8 +3507,8 @@ async fn a_fleet_action_leaves_protected_members_out(cx: &mut TestAppContext) {
     .unwrap();
     let row = open_beta_row(cx, dir.path()).await;
     let t = &row.t;
-    let plan = offer_fleet_restart(cx, t).await;
-    assert_eq!(plan.title, "Nothing to restart for web");
+    ask_fleet(cx, t, FleetChoice::RolloutRestart);
+    let plan = wait_for_dialog(cx, t, "Nothing to restart for web").await;
     assert!(plan.cancel.is_empty());
     assert!(plan.text.contains("kind-beta: left out: "), "{}", plan.text);
     t.click(cx, "ok");
@@ -4207,7 +4511,8 @@ async fn wait_for_plan(cx: &mut TestAppContext, t: &TestWorkspace) -> confirm::D
         .expect("the plan")
 }
 
-/// Performs Home's restart of `web`, as drawn, as a click on it does, and waits for the plan.
+/// Performs Home's restart of `web`, as drawn, as a click on it does, keeps every cluster its
+/// target list offers, and waits for the plan.
 /// The entry sits under the problem list, below the test window's fold.
 async fn offer_home_restart(cx: &mut TestAppContext, t: &TestWorkspace) -> confirm::DialogText {
     cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
@@ -4222,7 +4527,7 @@ async fn offer_home_restart(cx: &mut TestAppContext, t: &TestWorkspace) -> confi
     })
     .unwrap()
     .unwrap();
-    wait_for_plan(cx, t).await
+    keep_restart_targets(cx, t).await
 }
 
 // covers UP-103: a workload whose problem Home shows on two connected clusters is restarted on
@@ -4385,6 +4690,7 @@ async fn home_asks_which_clusters_when_more_than_a_run_takes(cx: &mut TestAppCon
     t.click(cx, ("fleet-target", 1usize));
     cx.run_until_parked();
     t.click(cx, "ok");
+    // Chosen once: the plan comes next, with no second list to answer.
     let plan = wait_for_dialog(cx, t, "Restart web on 2 of 2 clusters?").await;
     assert!(
         plan.text.contains("Runs on: kind-alpha, kind-beta"),
@@ -4488,7 +4794,7 @@ async fn a_stopped_fleet_run_from_home_continues_with_the_rest(cx: &mut TestAppC
     wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
     t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
         .unwrap();
-    let plan = wait_for_plan(cx, t).await;
+    let plan = keep_restart_targets(cx, t).await;
     assert_eq!(plan.title, "Restart web on 1 of 1 cluster?");
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2, "a new dry run");
     t.click(cx, "ok");
