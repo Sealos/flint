@@ -1901,6 +1901,7 @@ async fn a_row_chosen_while_covered_is_selected_when_the_rows_land(cx: &mut Test
     })
     .unwrap();
     show(cx, &list);
+    cx.run_until_parked();
     list.read_with(cx, |list, _| assert_eq!(list.selected(), Some(&row)));
 }
 
