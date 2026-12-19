@@ -1033,6 +1033,7 @@ pub struct ForwardReconnect {
 /// The full cluster list. Sent whole whenever kubeconfig is (re)loaded.
 #[derive(Debug, Clone, Default)]
 pub struct ClustersSnapshot {
+    pub shadowed: Vec<crate::kubeconfig::ShadowedEntry>,
     pub clusters: Vec<ClusterSummary>,
     /// Kubeconfig files that could not be read or parsed. The error text may quote the file;
     /// show it through [`crate::redact::safe_error_summary`].

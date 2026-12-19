@@ -428,7 +428,7 @@ pub fn paths_body(page: &SettingsPage, shown: &Settings, theme: &Theme) -> Vec<A
     let mut rows = vec![
         group(
             "Extra kubeconfig files",
-            "Loaded after KUBECONFIG or ~/.kube/config, in this order. Clusters reload after \
+            "Loaded after KUBECONFIG or ~/.kube/config, in this order. The first file defining each context, cluster or user name wins. Clusters reload after \
              Save, as after editing settings.toml by hand.",
             draft.is_edited(&Field::KubeconfigPaths),
             theme,

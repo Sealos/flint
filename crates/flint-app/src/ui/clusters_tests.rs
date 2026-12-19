@@ -273,6 +273,30 @@ async fn the_empty_sidebar_opens_the_paths_settings(cx: &mut TestAppContext) {
     assert!(t.find(cx, "settings-kubeconfig-add").is_some());
 }
 
+#[gpui_kit::test]
+async fn empty_main_area_opens_paths(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, _| vec![dir.join("missing.yaml")]).await;
+    t.click(cx, "main-kubeconfig-paths");
+    assert!(t.find(cx, "settings-kubeconfig-add").is_some());
+}
+
+#[gpui_kit::test]
+async fn overlapping_kubeconfigs_name_the_winning_file(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, servers| {
+        let paths = vec![dir.join("first.yaml"), dir.join("second.yaml")];
+        for path in &paths {
+            std::fs::write(path, kubeconfig_yaml(&[("kind-alpha", &servers.silent)])).unwrap();
+        }
+        paths
+    })
+    .await;
+    let label = t.label(cx, ("kubeconfig-duplicate", 0usize)).unwrap();
+    assert!(label.contains("first.yaml"), "{label}");
+    assert!(label.contains(&t.server), "{label}");
+}
+
 // With contexts loaded, a configured file that is not there is still named with its actions.
 #[gpui_kit::test]
 async fn a_missing_file_is_named_next_to_loaded_contexts(cx: &mut TestAppContext) {
