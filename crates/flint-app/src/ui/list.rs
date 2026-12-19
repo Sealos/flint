@@ -83,7 +83,7 @@ fn compact_toolbar(width: Option<f32>) -> bool {
 fn toolbar(theme: &Theme, label: String, compact: bool) -> Div {
     h_flex()
         .h(px(super::workspace::HEADER_HEIGHT))
-        .when(compact, |el| el.px(px(5.)).gap(px(3.)))
+        .when(compact, |el| el.px(px(3.)).gap(px(2.)))
         .when(!compact, |el| el.px_3().gap_2())
         .flex_none()
         .min_w_0()
@@ -112,8 +112,10 @@ fn filter_box(
     namespaces: Option<&[String]>,
     zoom: f32,
 ) -> impl IntoElement {
-    // Reserve room for the shortcut and input padding even when the namespace button clips.
-    let minimum = px(72. * zoom.max(1.));
+    // 'Filter /' takes 63 px at the default size. Scale the text allowance, but keep
+    // the padding and 1 px borders fixed and preserve the 72 px floor at smaller sizes.
+    const PADDING: f32 = 4.;
+    let minimum = px((65. * zoom + 2. * (PADDING + 1.)).max(72.));
     div()
         .id("list-filter-box")
         .w(px(if namespaces.is_some() { 340. } else { 240. }))
@@ -131,6 +133,7 @@ fn filter_box(
                             .id("list-filter")
                             .aria_label(hint)
                             .small()
+                            .px(px(PADDING))
                             .cleanable(true),
                     ),
                 )
