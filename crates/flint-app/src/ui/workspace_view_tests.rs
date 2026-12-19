@@ -42,6 +42,60 @@ fn presence(state: &AppState, name: &str) -> &'static str {
         .presence
 }
 
+#[gpui_kit::test]
+async fn collapsed_cluster_dots_show_and_name_problems(cx: &mut TestAppContext) {
+    use super::{Coverage, ProblemBadge, SidebarStatus, cluster_dot_problem};
+    use gpui_kit::accesskit::{Node, Role};
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::{Element as _, IntoElement as _, Styled as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.workspace.read_with(cx, |ws, cx| {
+        let theme = cx.theme();
+        let warning = ProblemBadge {
+            warning: 1,
+            ..Default::default()
+        };
+        let both = ProblemBadge {
+            critical: 1,
+            ..warning
+        };
+        for (problems, color, label) in [
+            (
+                Some(both),
+                Some(theme.danger),
+                "demo, 2 problems, 1 critical",
+            ),
+            (
+                Some(warning),
+                Some(theme.warning),
+                "demo, 1 problem, 0 critical",
+            ),
+            (None, None, "demo"),
+        ] {
+            let status = SidebarStatus {
+                coverage: Coverage::OffThisSession,
+                problems,
+                pinned: false,
+                details: String::new(),
+            };
+            let dot = ws
+                .render_cluster_dot("demo", "demo".into(), status, (false, false), None, theme)
+                .into_element();
+            let mut node = Node::new(dot.a11y_role().unwrap_or(Role::GenericContainer));
+            dot.write_a11y_info(&mut node);
+            assert_eq!(node.label(), Some(label));
+
+            let (_, corner) = cluster_dot_problem("demo".into(), problems, theme);
+            assert_eq!(
+                corner.map(|mut mark| mark.style().background.clone()),
+                color.map(|color| gpui_kit::div().bg(color).style().background.clone()),
+            );
+        }
+    });
+}
+
 // covers UP-24: switching away stops watching a cluster whose background choice is off.
 #[gpui_kit::test]
 async fn an_inactive_connected_cluster_with_background_watching_off_is_idle(
