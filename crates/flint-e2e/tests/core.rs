@@ -1834,6 +1834,16 @@ async fn a_chosen_command_is_sent_as_it_is_and_never_replaced() {
     assert!(server.exec_requests().is_empty(), "nothing was sent");
 
     core.handle.unlock(CONTEXT, &server.url());
+    for nothing in [&[][..], &["", "-i"]] {
+        let mut shell = core.handle.exec(chosen(nothing));
+        let snap = until_exec(&mut shell, "the refusal", |s| s.state.is_finished()).await;
+        assert!(
+            matches!(snap.state, ExecState::Failed(_)),
+            "{:?}",
+            snap.state
+        );
+    }
+    assert!(server.exec_requests().is_empty(), "no default in its place");
     let mut shell = core.handle.exec(chosen(&script));
     until_exec(&mut shell, "the end", |s| s.state.is_finished()).await;
     let mut missing = core.handle.exec(chosen(&["nu", "--login"]));

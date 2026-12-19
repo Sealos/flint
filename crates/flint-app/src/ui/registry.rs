@@ -5917,7 +5917,7 @@ pub mod tests {
 
     #[test]
     fn names_are_unique_and_labels_consistent() {
-        let small = ["to", "by", "in", "from", "of", "on", "the", "a"];
+        let small = ["to", "by", "in", "from", "of", "on", "the", "a", "with"];
         let mut seen = HashSet::new();
         for spec in actions() {
             assert!(seen.insert(spec.name), "duplicate action {}", spec.name);

@@ -74,7 +74,7 @@ async fn show_web(cx: &mut TestAppContext, t: &TestWorkspace, containers: &[(&st
 }
 
 async fn open_dialog(cx: &mut TestAppContext, t: &TestWorkspace) {
-    t.dispatch(cx, DIALOG, Value::Null).unwrap();
+    t.dispatch(cx, DIALOG, json!({})).unwrap();
     t.wait_for_element(cx, "shell-command-input").await;
     draw(cx, t);
 }

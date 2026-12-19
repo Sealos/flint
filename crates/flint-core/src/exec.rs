@@ -2332,19 +2332,15 @@ mod tests {
         assert!(text.contains("command_args: Some(3)"), "{text}");
     }
 
-    // covers UP-41: a command that names no program is refused, with nothing launched and no
-    // default shell in its place.
-    #[tokio::test]
-    async fn a_command_without_a_program_is_refused() {
+    // covers UP-41: a command must name a program; no command at all is the default shell. (That
+    // nothing is launched for one is in `flint-e2e`'s `tests/core.rs`.)
+    #[test]
+    fn a_command_without_a_program_is_refused() {
         for command in [vec![], vec![String::new(), "-i".to_owned()]] {
-            let launcher = FakeLauncher::default();
-            assert!(request().command(command.clone()).check_command().is_err());
-            let mut session = open(&launcher, request().command(command));
-            let snap = wait_for(&mut session, "failure", |s| s.state.is_finished()).await;
-            assert!(matches!(snap.state, ExecState::Failed(_)));
-            assert_eq!(launcher.launched(), Vec::<Vec<String>>::new());
+            assert!(request().command(command).check_command().is_err());
         }
         assert!(request().check_command().is_ok());
+        assert!(request().command(vec!["sh".into()]).check_command().is_ok());
     }
 
     // covers UP-41

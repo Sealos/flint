@@ -711,7 +711,7 @@ fn up_41_sh_fallback_container_picker_and_paste() -> Result<()> {
 /// Opens the Open Shell with Command dialog, types `command` and presses Return.
 fn open_with_command(app: &App, before: &[u64], command: &str) -> Result<(u64, usize)> {
     new_tab(app, before, || {
-        app.dispatch("workspace::OpenShellWithCommand", Value::Null)?;
+        app.dispatch("workspace::OpenShellWithCommand", json!({}))?;
         app.wait_for(
             "/dialog/title",
             Equals("Open a shell with a command".into()),
@@ -738,7 +738,7 @@ fn up_41_a_shell_runs_the_command_i_choose() -> Result<()> {
     app.wait_for("/detail/fetch", Equals("loaded".into()))?;
 
     // What cannot be split keeps the dialog open; Escape opens nothing.
-    app.dispatch("workspace::OpenShellWithCommand", Value::Null)?;
+    app.dispatch("workspace::OpenShellWithCommand", json!({}))?;
     app.wait_for(
         "/dialog/title",
         Equals("Open a shell with a command".into()),
