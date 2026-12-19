@@ -433,6 +433,8 @@ enum Internal {
     /// A fleet connection was dropped, or left a cluster out
     /// ([`crate::fleet_connect::FleetConnection`]).
     FleetConnectionChanged,
+    /// A port-forward is over, however it ended.
+    ForwardEnded,
     /// A background sign-in consent saved with `cluster`'s keep-watching entry was read back
     /// (#1016): `consent` is `None` if it no longer holds.
     SignInRestored {
@@ -795,12 +797,23 @@ impl ClusterManager {
                     self.emit(Event::SignInWaits(waits));
                 }
                 command = commands.recv() => match command {
-                    Ok(command) => self.handle_command(command).await,
+                    Ok(command) => {
+                        self.release_background_slots();
+                        self.handle_command(command).await;
+                    }
                     // Every CoreHandle is gone.
                     Err(_) => break,
                 },
-                Ok(request) = requests.recv() => self.handle_request(request),
-                Some(msg) = internal_rx.recv() => self.handle_internal(msg).await,
+                // First what ended port-forwards leave: one may have ended since the last sync,
+                // and no message after that gets the connection it had.
+                Ok(request) = requests.recv() => {
+                    self.release_background_slots();
+                    self.handle_request(request);
+                }
+                Some(msg) = internal_rx.recv() => {
+                    self.release_background_slots();
+                    self.handle_internal(msg).await;
+                }
             }
             self.sync_keep_watching();
             self.sync_saved_sign_ins().await;
@@ -2200,8 +2213,11 @@ impl ClusterManager {
                 self.kept_started(&cluster, attempt);
             }
             Internal::KeepWatchFailed { cluster, attempt } => self.kept_failed(&cluster, attempt),
-            // The loop's sync starts what is due, and lets go of what a fleet connection did.
-            Internal::KeepWatchRetry | Internal::FleetConnectionChanged => {}
+            // The loop's sync starts what is due, and lets go of what a fleet connection or a
+            // port-forward did.
+            Internal::KeepWatchRetry
+            | Internal::FleetConnectionChanged
+            | Internal::ForwardEnded => {}
             Internal::SignInRestored {
                 cluster,
                 sign_in,
