@@ -904,7 +904,7 @@ async fn draws_metrics_and_an_unavailable_reason_on_their_own_cards(cx: &mut Tes
         assert_eq!(cpu.find("history-window").label(), Some("last 4 min"));
         assert_eq!(
             cpu.find("sparkline").label(),
-            Some("a, CPU history, last 4 min. Left and Right step through the chart; Home and End jump to the ends.")
+            Some(format!("{shown}, CPU history, last 4 min. Left and Right step through the chart; Home and End jump to the ends.").as_str())
         );
         for _ in 0..40 {
             if window.within("set-card-cpu-a").find("sparkline").focused() == Some(true) {
