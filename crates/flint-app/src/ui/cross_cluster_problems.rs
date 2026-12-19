@@ -614,9 +614,9 @@ fn subject_uid(subject: &ProblemSubject) -> Option<&str> {
     }
 }
 
-/// [`CrossClusterProblems::workload_groups`] of `rows`, in one pass: each workload and each of
-/// its clusters is looked up by key, not by scanning the groups.
-fn workload_groups(rows: &[Row]) -> Vec<WorkloadGroup> {
+/// Each workload of `rows` with the clusters it has a row on, in one pass: each workload and each
+/// of its clusters is looked up by key, not by scanning the groups.
+fn workloads_on(rows: &[Row]) -> Vec<WorkloadGroup> {
     let mut groups: Vec<WorkloadGroup> = Vec::new();
     let mut index: HashMap<&ProblemWorkload, usize> = HashMap::new();
     let mut seen: HashMap<(usize, &str), usize> = HashMap::new();
@@ -652,6 +652,12 @@ fn workload_groups(rows: &[Row]) -> Vec<WorkloadGroup> {
             }
         }
     }
+    groups
+}
+
+/// [`CrossClusterProblems::workload_groups`] of `rows`.
+fn workload_groups(rows: &[Row]) -> Vec<WorkloadGroup> {
+    let mut groups = workloads_on(rows);
     groups.retain(|group| group.on.len() > 1);
     groups
 }
@@ -970,6 +976,16 @@ impl CrossClusterProblems {
     /// cluster before anything runs. Worked out when the list is built, not on each call.
     pub fn workload_groups(&self) -> &[WorkloadGroup] {
         &self.groups
+    }
+
+    /// The clusters `workload` has a problem row on, as [`Self::workload_groups`] gives them, also
+    /// when it is only one.
+    pub fn workload_on(&self, workload: &ProblemWorkload) -> Vec<WorkloadOn> {
+        workloads_on(&self.rows)
+            .into_iter()
+            .find(|group| group.workload == *workload)
+            .map(|group| group.on)
+            .unwrap_or_default()
     }
 
     /// Whether every cluster in scope was read in full, so an empty list means none.

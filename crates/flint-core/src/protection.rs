@@ -418,6 +418,13 @@ pub enum WriteRefusal {
     /// A load confirmed the context is gone from the kubeconfig files.
     #[error("\"{cluster}\" is no longer in your kubeconfig files")]
     Removed { cluster: String },
+    /// A fleet action signed this connection in for itself and ends it when it is over, so
+    /// nothing that outlives the action starts on it.
+    #[error(
+        "\"{cluster}\" is signed in for a fleet action only, and is disconnected when it ends; \
+         select the cluster first"
+    )]
+    FleetActionOnly { cluster: String },
     #[error("the core is not running")]
     Stopped,
 }

@@ -30,12 +30,16 @@
 //!
 //! Home's problem list starts the same flow on the clusters it shows a workload's problem on
 //! ([`home`], UP-103), with no set open; Continue of such a run plans on those clusters as they
-//! were admitted from Home.
+//! were admitted from Home. Those only kept watching are connected first ([`connect`]), and let
+//! go of once the run ends or the flow is left.
 
 // module-tests: fleet_tests.rs
 
 #[path = "fleet_home.rs"]
 pub(in crate::ui) mod home;
+
+#[path = "fleet_connect_view.rs"]
+pub(in crate::ui) mod connect;
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -47,6 +51,7 @@ use flint_core::fleet::{
     FleetAction, FleetCancel, FleetManifest, FleetObject, FleetPlan, FleetPreview, FleetResult,
     FleetSkip, FleetStatus,
 };
+use flint_core::fleet_connect::FleetConnection;
 use flint_core::handle::{AdmittedMember, ConnectionIdentity};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
@@ -169,6 +174,9 @@ struct Planned {
     /// Whether its members were chosen one by one before the preview, so they are not asked
     /// about again after it.
     chosen: bool,
+    /// What keeps its clusters connected, for those connected for this action alone: they are let
+    /// go of with the last dialog or request that holds it.
+    connection: Option<Rc<FleetConnection>>,
     /// The ended run it continues, if it is a Continue.
     continues: Option<Continues>,
 }
@@ -204,6 +212,15 @@ struct Continues {
 }
 
 impl Planned {
+    /// Takes `cluster` out of those that act, because of `why`. One left out already keeps why.
+    fn leave_out(&mut self, cluster: &str, why: String) {
+        if let Some(at) = self.acting.iter().position(|m| m.context() == cluster) {
+            self.acting.remove(at);
+            self.guards.remove(at);
+            self.refused.push((cluster.to_owned(), why));
+        }
+    }
+
     /// A guard that holds while every acting member keeps its connection.
     fn guard(&self) -> ConnectionGuard {
         ConnectionGuard::all(self.guards.clone())
@@ -295,6 +312,7 @@ fn plan_from(
         drawn: Vec::new(),
         origin,
         chosen: false,
+        connection: None,
         continues: None,
     };
     for (member, why) in members {
@@ -931,6 +949,7 @@ fn confirm_plan(
     let started = Started {
         guards: planned.member_guards(),
         origin: planned.origin.clone(),
+        connection: planned.connection.clone(),
         continues: planned.continues.clone(),
     };
     let on_ok = move |window: &mut Window, cx: &mut App| {
@@ -957,6 +976,8 @@ struct Started {
     /// Each acting member's connection as reviewed: once one changes, the run stops.
     guards: Vec<(String, ConnectionGuard)>,
     origin: Origin,
+    /// Held until the run ends ([`Planned::connection`]).
+    connection: Option<Rc<FleetConnection>>,
     continues: Option<Continues>,
 }
 
@@ -1102,7 +1123,13 @@ fn start_run(
         );
         return;
     }
-    let Started { guards, origin, .. } = started;
+    let Started {
+        guards,
+        origin,
+        connection,
+        ..
+    } = started;
+    let origin_home = matches!(origin, Origin::Home(_));
     let keys: Vec<WriteKey> = lines
         .iter()
         .filter(|l| l.acts())
@@ -1162,6 +1189,13 @@ fn start_run(
     // Replaces the report of an earlier run, which has ended.
     ws.fleet_run = Some(run);
     cx.notify();
+    // One from Home runs on the connections held for it, or on none another action holds: the
+    // core asks before the first write, and before each one after.
+    let preview = match (origin_home, &connection) {
+        (false, _) => preview,
+        (true, Some(connection)) => preview.on(connection.hold()),
+        (true, None) => preview.on(core.connected_apart()),
+    };
     let (sender, receiver) = async_channel::unbounded::<FleetResult>();
     let run = core.run_fleet(preview, cancel, move |result| {
         let _ = sender.try_send(result.clone());
@@ -1175,6 +1209,8 @@ fn start_run(
             let _ = this.update(cx, |_, cx| cx.notify());
         }
         run.await;
+        // Nothing is written after this: Continue connects what it needs again.
+        drop(connection);
         cx.update(|cx| {
             // Whatever became of the window: a closed one must not keep the objects claimed.
             for key in &claimed {
@@ -1355,12 +1391,49 @@ pub(in crate::ui) fn continue_run(
         run: run.id,
         _held: held,
     };
-    let mut planned = match admitted {
-        None => plan_members(ws, &object, Some(&only), cx),
-        Some(admitted) => home::plan_admitted(ws, admitted, &only, cx),
-    };
-    planned.continues = Some(continues);
     cx.notify();
+    let Some(admitted) = admitted else {
+        let mut planned = plan_members(ws, &object, Some(&only), cx);
+        planned.continues = Some(continues);
+        continue_planned(ws, planned, action, object, window, cx);
+        return;
+    };
+    // Let go of when the run ended: those only kept watching connect again first.
+    let (targets, barred) = home::to_connect(
+        ws,
+        admitted
+            .iter()
+            .filter(|home| only.iter().any(|c| c == home.member.context()))
+            .map(|home| {
+                (
+                    home.member.context().to_owned(),
+                    Some(home.connection.clone()),
+                )
+            }),
+        cx,
+    );
+    let words = object.clone();
+    let then = move |ws: &mut Workspace,
+                     mut reached: connect::Reached,
+                     window: &mut Window,
+                     cx: &mut Context<Workspace>| {
+        reached.barred.extend(barred);
+        let mut planned = home::plan_admitted(ws, admitted, &only, reached, cx);
+        planned.continues = Some(continues);
+        continue_planned(ws, planned, action, object, window, cx);
+    };
+    connect::first(ws, choice, &words, targets, window, cx, then);
+}
+
+/// Reviews a Continue's `planned` members, or says why there are none.
+fn continue_planned(
+    ws: &mut Workspace,
+    planned: Planned,
+    action: FleetAction,
+    object: FleetObject,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     if planned.acting.is_empty() {
         let names = ws.cluster_names(cx);
         let lines = plan_lines(&planned.order, &planned.refused, None, |c| names.exact(c));
@@ -1462,8 +1535,16 @@ impl FleetRunView {
     pub(in crate::ui) fn heard(&mut self, result: &FleetResult, cx: &mut Context<Self>) {
         record(&mut self.lines, result);
         // The core's own check before a member's turn, which this window may not have heard of.
-        if let FleetStatus::Skipped(FleetSkip::ConnectionChanged(cluster)) = &result.status {
-            let why = format!("the connection of {} changed", self.shown(cluster));
+        let why = match &result.status {
+            FleetStatus::Skipped(FleetSkip::ConnectionChanged(cluster)) => {
+                Some(format!("the connection of {} changed", self.shown(cluster)))
+            }
+            FleetStatus::Skipped(FleetSkip::ConnectionEnded(cluster)) => {
+                Some(format!("the connection of {} ended", self.shown(cluster)))
+            }
+            _ => None,
+        };
+        if let Some(why) = why {
             self.stop(why, cx);
         }
         cx.notify();

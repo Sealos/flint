@@ -564,6 +564,9 @@ mod tests {
             "allow_sign_ins",
             "sign_in_home_clusters",
             "SignInsClick",
+            // A fleet action's clusters: the buttons of its connect step alone (#1176).
+            "sign_in_fleet_clusters",
+            "fleet_connect",
             // Settings' Cluster overrides: its background sign-in switch alone.
             "consent_to_settings_sign_in",
             "on_consent",

@@ -383,6 +383,12 @@ pub(crate) enum Request {
         pins: Vec<ClusterPin>,
         reply: oneshot::Sender<Result<Vec<AdmittedMember>, String>>,
     },
+    /// What [`CoreHandle::preview_drawn_member`] asks, changing nothing.
+    PreviewDrawnMember {
+        pin: ClusterPin,
+        drawn: ConnectionIdentity,
+        reply: oneshot::Sender<Result<OpenedSet, String>>,
+    },
     /// Makes the running set the pins that can join now, and says why the others can't.
     OpenRunningSet {
         pins: Vec<ClusterPin>,
@@ -447,6 +453,41 @@ pub(crate) enum Request {
     AllowSignIns {
         queue: u64,
         targets: Vec<crate::keep_watching::SignInTarget>,
+        clicked: Instant,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Connects the slots of `targets` for a fleet action, without selecting any
+    /// ([`CoreHandle::connect_fleet`]), each with how many times it was disconnected when asked.
+    ConnectFleet {
+        targets: Vec<(crate::fleet_connect::FleetConnectTarget, u64)>,
+        reply: oneshot::Sender<
+            Result<crate::fleet_connect::FleetOpened, crate::fleet_connect::FleetConnectRefusal>,
+        >,
+    },
+    /// Takes a cluster of that connection back in, left out `seen` times by then
+    /// ([`FleetConnection::take_back`]).
+    ///
+    /// [`FleetConnection::take_back`]: crate::fleet_connect::FleetConnection::take_back
+    TakeBackFleet {
+        connection: u64,
+        cluster: ClusterId,
+        seen: u64,
+    },
+    /// The first of `clusters` without a connection of that kind ([`FleetHold`]).
+    ///
+    /// [`FleetHold`]: crate::fleet_connect::FleetHold
+    FleetLost {
+        connection: Option<u64>,
+        clusters: Vec<ClusterId>,
+        reply: oneshot::Sender<Option<ClusterId>>,
+    },
+    /// Signs clusters of that connection in ([`FleetConnection::sign_in`]), each with how many
+    /// times its grant had been ended when clicked.
+    ///
+    /// [`FleetConnection::sign_in`]: crate::fleet_connect::FleetConnection::sign_in
+    SignInFleet {
+        connection: u64,
+        targets: Vec<(crate::keep_watching::SignInTarget, u64)>,
         clicked: Instant,
         reply: oneshot::Sender<Result<(), String>>,
     },
@@ -1641,6 +1682,26 @@ impl CoreHandle {
         }
     }
 
+    /// [`Self::preview_running_set_drawn`] for the one cluster left of a fleet action whose others
+    /// were left out: too few for a set, and admitted under the same checks.
+    pub fn preview_drawn_member(
+        &self,
+        pin: ClusterPin,
+        drawn: ConnectionIdentity,
+    ) -> impl Future<Output = Result<OpenedSet, String>> + Send + 'static {
+        let (reply, rx) = oneshot::channel();
+        let sent = self
+            .requests
+            .push(Request::PreviewDrawnMember { pin, drawn, reply });
+        async move {
+            if sent.is_err() {
+                return Err("the core is not running".to_owned());
+            }
+            rx.await
+                .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
     /// Makes the running set exactly `pins`; none clears it. Every pin is checked against the
     /// context's confirmed server first: if any fails, no member joins or leaves and the error
     /// says which. Taken in the order sent, whether or not the future is awaited.
@@ -1827,6 +1888,57 @@ impl CoreHandle {
             }
             rx.await
                 .unwrap_or_else(|_| Err("the core stopped before answering".to_owned()))
+        }
+    }
+
+    /// What a fleet run asks before each write where [`Self::connect_fleet`] held nothing for it,
+    /// its clusters being connected apart from the fleet action that is under way
+    /// ([`FleetPreview::on`](crate::fleet::FleetPreview::on)).
+    pub fn connected_apart(&self) -> crate::fleet_connect::FleetHold {
+        crate::fleet_connect::FleetHold::apart(self.requests.clone())
+    }
+
+    /// Connects each of `targets`' own slot, for a fleet action to review and write on, without
+    /// selecting it: the active cluster stays, and no watch starts. Nothing is connected for more
+    /// clusters than one run takes
+    /// ([`MAX_OPEN_TOGETHER_MEMBERS`](crate::cluster_sets::MAX_OPEN_TOGETHER_MEMBERS)), nor while
+    /// another such connection is held. A cluster is connected only while it is exactly what
+    /// `targets` says, not paused or unconfirmed, and kept watching by a feed that is up, unless
+    /// its slot is connected already. One whose credential runs a command runs none until its own
+    /// click ([`FleetConnection::sign_in`](crate::fleet_connect::FleetConnection::sign_in)).
+    /// Dropping the result lets go of every slot connected for it. The refusal says when the
+    /// clusters need no connection of this kind, being connected apart from the one held.
+    pub fn connect_fleet(
+        &self,
+        targets: Vec<crate::fleet_connect::FleetConnectTarget>,
+    ) -> impl Future<
+        Output = Result<
+            crate::fleet_connect::FleetConnection,
+            crate::fleet_connect::FleetConnectRefusal,
+        >,
+    > + Send
+    + 'static {
+        // A disconnect sent since, as in `activate_pinned`, refuses that cluster.
+        let targets = targets
+            .into_iter()
+            .map(|target| {
+                let asked = self.disconnects.of(&target.cluster);
+                (target, asked)
+            })
+            .collect();
+        let (reply, rx) = oneshot::channel();
+        let sent = self.requests.push(Request::ConnectFleet { targets, reply });
+        let (requests, kept) = (self.requests.clone(), self.kept.clone());
+        async move {
+            if sent.is_err() {
+                return Err("the core is not running".to_owned().into());
+            }
+            let opened = rx
+                .await
+                .unwrap_or_else(|_| Err("the core stopped before answering".to_owned().into()))?;
+            Ok(crate::fleet_connect::FleetConnection::new(
+                opened, requests, kept,
+            ))
         }
     }
 

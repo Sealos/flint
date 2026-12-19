@@ -4654,8 +4654,8 @@ async fn home_leaves_a_cluster_that_is_not_connected_out(cx: &mut TestAppContext
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 0, "sent nothing");
 }
 
-// covers #1152, UP-103: with none of its clusters connected (each only watched in the
-// background), Home's fleet actions are disabled, saying why and how to connect one. A Scale
+// covers #1152, UP-103: with none of its clusters connected, and none read by a live background
+// connection, Home's fleet actions are disabled, saying why and how to connect one. A Scale
 // dispatched anyway has nothing to run, says so in Scale's words, and sends nothing.
 #[gpui_kit::test]
 async fn home_disables_fleet_actions_when_no_cluster_can_be_changed(cx: &mut TestAppContext) {
@@ -4669,10 +4669,9 @@ async fn home_disables_fleet_actions_when_no_cluster_can_be_changed(cx: &mut Tes
             .unwrap_err();
         assert!(
             why.starts_with("none of these clusters can be changed now")
-                && why.contains(
-                    "kind-alpha is only watched in the background: select it once to connect it"
-                )
-                && why.contains("kind-beta is only watched in the background"),
+                && why
+                    .contains("kind-alpha is not being read in the background now: select it once")
+                && why.contains("kind-beta is not being read in the background now"),
             "{why}"
         );
     }
@@ -4735,7 +4734,7 @@ async fn home_asks_which_clusters_when_more_than_a_run_takes(cx: &mut TestAppCon
         .label(cx, ("fleet-target-says", 2usize))
         .unwrap_or_default();
     assert!(
-        says.contains("kind-c is only watched in the background"),
+        says.contains("kind-c is not being read in the background now"),
         "{says}"
     );
     let checked =
@@ -4779,6 +4778,508 @@ async fn home_asks_which_clusters_when_more_than_a_run_takes(cx: &mut TestAppCon
         .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2);
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2);
+}
+
+/// Home showing `web`'s problem on `kind-alpha` and `kind-beta`, both only kept watching by the
+/// core, their feeds up, and no cluster selected. With `plugin`, `kind-beta` signs in with that
+/// program, which the test agrees to once for its feed, as its home card's Sign in does.
+async fn home_only_watched(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    plugin: Option<&std::path::Path>,
+) -> HomeProblem {
+    use flint_core::keep_watching::KeepWatching;
+    let home = home_with_problem(cx, dir, &[]).await;
+    let t = &home.t;
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
+    if let Some(program) = plugin {
+        let path = dir.join("kubeconfig");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let (before, contexts) = text.split_once("contexts:\n").unwrap();
+        let beta = "cluster: \"c1-kind-beta\", user: ";
+        assert!(contexts.contains(beta), "{text}");
+        let contexts = contexts.replace(&format!("{beta}u"), &format!("{beta}p"));
+        let user = format!(
+            "- name: p\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      \
+             command: {}\n      interactiveMode: Never\n",
+            program.display()
+        );
+        std::fs::write(&path, format!("{before}{user}contexts:\n{contexts}")).unwrap();
+        core.reload_kubeconfig().await.unwrap();
+    }
+    for cluster in ["kind-alpha", "kind-beta"] {
+        let view = core.keep_watching().await[cluster].clone();
+        core.send(flint_core::Command::SetKeepWatching {
+            cluster: cluster.to_owned(),
+            definition: view.definition,
+        });
+        if cluster == "kind-beta" && plugin.is_some() {
+            while core.keep_watching().await[cluster].status != KeepWatching::NeedsConfirming {
+                cx.background_executor
+                    .timer(std::time::Duration::from_millis(10))
+                    .await;
+            }
+            let url = home_url(cx, t, cluster);
+            let now = std::time::Instant::now();
+            core.sign_in_watched(cluster, &url, view.definition, view.shown_sign_in, now)
+                .await
+                .unwrap();
+        }
+    }
+    let model = t.model.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        ["kind-alpha", "kind-beta"].iter().all(|cluster| {
+            model
+                .read(cx)
+                .keep_watching(cluster)
+                .is_some_and(|view| view.feed_up && view.status == KeepWatching::Watching)
+        })
+    })
+    .await;
+    let cards = ["kind-alpha", "kind-beta"].map(|c| home_card(c, &home_url(cx, t, c)));
+    t.workspace
+        .update(cx, |ws, cx| ws.show_home_cards_for_test(cards.into(), cx));
+    cx.run_until_parked();
+    home
+}
+
+/// Performs Home's fleet action on `web` as drawn now.
+fn perform_home_fleet(cx: &mut TestAppContext, t: &TestWorkspace, scale: bool) {
+    let drawn = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.home_fleet_for_test(scale, cx))
+        .expect("offered");
+    cx.update_window(t.window, |_, window, cx| {
+        crate::ui::registry::perform(&drawn, window, cx)
+    })
+    .unwrap()
+    .unwrap();
+}
+
+fn is_disconnected(state: &ConnectionState) -> bool {
+    matches!(state, ConnectionState::Disconnected)
+}
+
+// covers #1176, #1152, UP-103: with both clusters only kept watching, Home connects them first,
+// without selecting either, then reviews, plans and runs as ever, and lets go of them at the end.
+#[gpui_kit::test]
+async fn home_connects_the_clusters_it_only_watches_first(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_only_watched(cx, dir.path(), None).await;
+    let t = &home.t;
+    perform_home_fleet(cx, t, false);
+    wait_for_dialog(cx, t, "Restart web: connect its clusters").await;
+    t.wait_for_label(cx, "confirm-footer-note", "2 of 2 connected.")
+        .await;
+    assert_eq!(
+        t.label(cx, ("fleet-connect-says", 1usize)).as_deref(),
+        Some("connected")
+    );
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 0, "no review yet");
+    press_only_ok(cx, t).await;
+    let plan = keep_restart_targets(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 2 of 2 clusters?");
+    t.click(cx, "ok");
+    t.wait_for_label(cx, "fleet-summary", "Finished: 2 done.")
+        .await;
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2);
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2);
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.wait_for_state(cx, cluster, is_disconnected).await;
+    }
+    t.model
+        .read_with(cx, |model, _| assert_eq!(model.active, None));
+    assert!(!set_is_open(cx, t));
+}
+
+// covers #1176, UP-103: cancelling the connect step, or the plan after it, lets go of the
+// clusters and leaves their watches; one left out of the step is left out of the plan. A Scale's
+// step says scale.
+#[gpui_kit::test]
+async fn leaving_the_flow_lets_go_of_the_clusters_home_connected(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_only_watched(cx, dir.path(), None).await;
+    let t = &home.t;
+    perform_home_fleet(cx, t, true);
+    let step = wait_for_dialog(cx, t, "Scale web: connect its clusters").await;
+    assert!(!step.text.to_lowercase().contains("restart"));
+    t.wait_for_label(cx, "confirm-footer-note", "2 of 2 connected.")
+        .await;
+    t.click(cx, "cancel");
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.wait_for_state(cx, cluster, is_disconnected).await;
+    }
+    cx.wait_for(t.window, WAIT, |window, _| window.find_all("ok").is_empty())
+        .await;
+
+    perform_home_fleet(cx, t, false);
+    wait_for_dialog(cx, t, "Restart web: connect its clusters").await;
+    t.click(cx, ("fleet-connect", 1usize));
+    t.wait_for_label(cx, "confirm-footer-note", "1 of 2 connected.")
+        .await;
+    press_only_ok(cx, t).await;
+    let plan = keep_restart_targets(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 1 of 2 clusters?");
+    assert!(
+        plan.text.contains("kind-beta: left out: you left it out"),
+        "{}",
+        plan.text
+    );
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 0);
+    t.click(cx, "cancel");
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.wait_for_state(cx, cluster, is_disconnected).await;
+    }
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 1, "its dry run");
+    let watched = t.model.read_with(cx, |model, _| {
+        ["kind-alpha", "kind-beta"]
+            .iter()
+            .all(|c| model.keep_watching(c).is_some_and(|view| view.feed_up))
+    });
+    assert!(watched, "their watches run on");
+}
+
+/// A sign-in command in `dir` that notes each run, waits while `login-waits` exists and answers
+/// with a token.
+fn login_program(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let program = dir.join("login");
+    let token = json!({
+        "apiVersion": "client.authentication.k8s.io/v1", "kind": "ExecCredential",
+        "status": {"token": "t"},
+    });
+    let dir = dir.display();
+    let script = format!(
+        "#!/bin/sh\necho run >> '{dir}/login-runs'\n\
+         while [ -e '{dir}/login-waits' ]; do sleep 0.02; done\necho '{token}'\n"
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+/// How often [`login_program`] in `dir` ran.
+fn login_runs(dir: &std::path::Path) -> usize {
+    let ran = std::fs::read_to_string(dir.join("login-runs")).unwrap_or_default();
+    ran.lines().count()
+}
+
+/// Connects `clusters` for a fleet action of its own, as one whose window was closed still holds
+/// them, and waits until this window shows them connected.
+async fn held_by_another_action(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    clusters: &[&'static str],
+) -> flint_core::fleet_connect::FleetConnection {
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
+    let drawn = core.connection_identities().await;
+    let targets = clusters
+        .iter()
+        .map(|cluster| flint_core::fleet_connect::FleetConnectTarget {
+            cluster: (*cluster).to_owned(),
+            connection: drawn[*cluster].clone(),
+        })
+        .collect();
+    let held = core.connect_fleet(targets).await.unwrap();
+    for cluster in clusters {
+        t.wait_for_state(cx, cluster, |s| matches!(s, ConnectionState::Connected(_)))
+            .await;
+    }
+    held
+}
+
+// covers UP-103: clusters that show connected only because another fleet action holds them (its
+// window closed while it writes) are refused with why, not acted on with its connections. Once it
+// is over they connect for this one.
+#[gpui_kit::test]
+async fn home_refuses_clusters_another_fleet_action_holds(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_only_watched(cx, dir.path(), None).await;
+    let t = &home.t;
+    let held = held_by_another_action(cx, t, &["kind-alpha", "kind-beta"]).await;
+    perform_home_fleet(cx, t, false);
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace
+            .read(cx)
+            .action_error()
+            .is_some_and(|why| why.contains("Another fleet action holds its clusters"))
+    })
+    .await;
+    assert_eq!(shown_title(cx, t), None);
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 0, "no review");
+
+    drop(held);
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.wait_for_state(cx, cluster, is_disconnected).await;
+    }
+    perform_home_fleet(cx, t, false);
+    wait_for_dialog(cx, t, "Restart web: connect its clusters").await;
+    t.wait_for_label(cx, "confirm-footer-note", "2 of 2 connected.")
+        .await;
+    t.click(cx, "cancel");
+}
+
+// covers UP-103: a cluster still connecting when the action was clicked is left out of it, though
+// it is up by the time the replica count is confirmed: nothing asked whose connection that is.
+#[gpui_kit::test]
+async fn a_cluster_still_connecting_at_the_click_is_left_out(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_with_problem(cx, dir.path(), &["kind-alpha", "kind-beta"]).await;
+    let t = &home.t;
+    let set_beta = |cx: &mut TestAppContext, state: ConnectionState| {
+        t.model.update(cx, |model, cx| {
+            let beta = model
+                .clusters
+                .iter_mut()
+                .find(|c| c.info.name == "kind-beta");
+            let was = std::mem::replace(&mut beta.unwrap().state, state);
+            cx.notify();
+            was
+        })
+    };
+    let up = set_beta(cx, ConnectionState::Connecting);
+    perform_home_fleet(cx, t, true);
+    let asks = wait_for_dialog(cx, t, "Scale web on these clusters").await;
+    assert!(
+        asks.text.contains("each of the 1 clusters"),
+        "{}",
+        asks.text
+    );
+    set_beta(cx, up);
+    t.type_text(cx, "5");
+    press_only_ok(cx, t).await;
+    wait_for_dialog(cx, t, "Scale web to 5: choose the clusters").await;
+    press_only_ok(cx, t).await;
+    let plan = wait_for_dialog(cx, t, "Scale web to 5 on 1 of 2 clusters?").await;
+    assert!(
+        plan.text.contains("kind-beta is still connecting"),
+        "{}",
+        plan.text
+    );
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 0);
+}
+
+// covers UP-103: clusters the core connected just now, before this window showed them gone, stay
+// connected through the review though no dialog asked for them.
+#[gpui_kit::test]
+async fn clusters_connected_without_the_dialog_are_held(cx: &mut TestAppContext) {
+    use fleet_view::connect::{Next, next};
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_only_watched(cx, dir.path(), None).await;
+    let t = &home.t;
+    let opened = held_by_another_action(cx, t, &["kind-alpha", "kind-beta"]).await;
+    let slots = opened.changes();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        slots
+            .borrow()
+            .iter()
+            .all(|slot| slot.state == flint_core::fleet_connect::FleetSlotState::Connected)
+    })
+    .await;
+    let Next::Review(reached) = next(false, Ok(opened)) else {
+        panic!("nothing is waited for");
+    };
+    let connection = reached.connection.expect("held for the review");
+    assert!(reached.left.is_empty());
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
+    core.reload_kubeconfig().await.unwrap();
+    cx.run_until_parked();
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.wait_for_state(cx, cluster, |s| matches!(s, ConnectionState::Connected(_)))
+            .await;
+    }
+    drop(connection);
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.wait_for_state(cx, cluster, is_disconnected).await;
+    }
+}
+
+// covers UP-103: with one of two clusters gone by the time of Continue, the one that remains is
+// reviewed, on the connection and row the person kept, though it is the only one Home shows.
+#[gpui_kit::test]
+async fn continue_reviews_the_one_cluster_that_remains(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_only_watched(cx, dir.path(), None).await;
+    let t = &home.t;
+    perform_home_fleet(cx, t, false);
+    wait_for_dialog(cx, t, "Restart web: connect its clusters").await;
+    t.wait_for_label(cx, "confirm-footer-note", "2 of 2 connected.")
+        .await;
+    let alpha = home_url(cx, t, "kind-alpha");
+    let path = dir.path().join("kubeconfig");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let without: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.contains("name: \"kind-beta\"") && !line.contains("c1-kind-beta\","))
+        .collect();
+    std::fs::write(&path, without.join("\n")).unwrap();
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
+    core.reload_kubeconfig().await.unwrap();
+    t.wait_for_label(cx, "confirm-footer-note", "1 of 2 connected.")
+        .await;
+    assert_eq!(
+        t.label(cx, ("fleet-connect-says", 1usize)).as_deref(),
+        Some("left out: it is no longer in the kubeconfig")
+    );
+    t.workspace.update(cx, |ws, cx| {
+        ws.show_home_cards_for_test(vec![home_card("kind-alpha", &alpha)], cx)
+    });
+    press_only_ok(cx, t).await;
+    let plan = keep_restart_targets(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 1 of 2 clusters?");
+    assert!(
+        plan.text.contains("it is no longer in the kubeconfig"),
+        "{}",
+        plan.text
+    );
+    t.click(cx, "ok");
+    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
+        .await;
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2);
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 0);
+}
+
+// The one that remains is held to what was kept too: changed in turn, it is refused.
+#[gpui_kit::test]
+async fn the_one_cluster_that_remains_is_held_to_what_was_kept(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_only_watched(cx, dir.path(), None).await;
+    let t = &home.t;
+    perform_home_fleet(cx, t, false);
+    wait_for_dialog(cx, t, "Restart web: connect its clusters").await;
+    t.click(cx, ("fleet-connect", 1usize));
+    t.wait_for_label(cx, "confirm-footer-note", "1 of 2 connected.")
+        .await;
+    // Moved on under the dialog, which goes by the core's word and not this window's.
+    reconnect(cx, t, "kind-alpha");
+    press_only_ok(cx, t).await;
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace
+            .read(cx)
+            .action_error()
+            .is_some_and(|why| why.contains("Home no longer shows"))
+    })
+    .await;
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 0);
+}
+
+// covers UP-103: a cluster left out while its sign-in command runs is never connected by it, also
+// once Continue went on to the review.
+#[gpui_kit::test]
+async fn a_cluster_left_out_of_the_step_never_signs_in(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let program = login_program(dir.path());
+    let home = home_only_watched(cx, dir.path(), Some(&program)).await;
+    let t = &home.t;
+    let before = login_runs(dir.path());
+    let waits = dir.path().join("login-waits");
+    std::fs::write(&waits, "").unwrap();
+    perform_home_fleet(cx, t, false);
+    wait_for_dialog(cx, t, "Restart web: connect its clusters").await;
+    t.wait_for_label(cx, "confirm-footer-note", "Waiting for kind-beta.")
+        .await;
+    t.click(cx, "fleet-connect-sign-in-0");
+    let ran = dir.path().to_owned();
+    cx.wait_for(t.window, WAIT, move |_, _| login_runs(&ran) == before + 1)
+        .await;
+
+    t.click(cx, ("fleet-connect", 1usize));
+    t.wait_for_label(cx, ("fleet-connect-says", 1usize), "left out")
+        .await;
+    t.wait_for_label(cx, "confirm-footer-note", "1 of 2 connected.")
+        .await;
+    press_only_ok(cx, t).await;
+    std::fs::remove_file(&waits).unwrap();
+    let plan = keep_restart_targets(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 1 of 2 clusters?");
+    t.wait_for_state(cx, "kind-beta", is_disconnected).await;
+    t.click(cx, "ok");
+    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done, 1 left out.")
+        .await;
+    t.model.read_with(cx, |model, _| {
+        let beta = model.clusters.iter().find(|c| c.info.name == "kind-beta");
+        assert!(is_disconnected(&beta.unwrap().state));
+    });
+    assert_eq!(login_runs(dir.path()), before + 1);
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), 0);
+}
+
+// covers UP-103: a cluster whose connection ended under the open plan, with nothing about it
+// changed, stops the confirmed run before any write, also to the cluster before it.
+#[gpui_kit::test]
+async fn a_connection_lost_under_the_plan_stops_the_run_from_home(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let program = login_program(dir.path());
+    let home = home_only_watched(cx, dir.path(), Some(&program)).await;
+    let t = &home.t;
+    perform_home_fleet(cx, t, false);
+    wait_for_dialog(cx, t, "Restart web: connect its clusters").await;
+    t.wait_for_label(cx, "confirm-footer-note", "Waiting for kind-beta.")
+        .await;
+    t.click(cx, "fleet-connect-sign-in-0");
+    t.wait_for_label(cx, "confirm-footer-note", "2 of 2 connected.")
+        .await;
+    press_only_ok(cx, t).await;
+    let plan = keep_restart_targets(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 2 of 2 clusters?");
+    // A cluster set takes nothing of that sign-in over: with no consent of its own it ends it.
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
+    let pins = ["kind-alpha", "kind-beta"].map(|c| ClusterPin::new(c, home_url(cx, t, c)));
+    core.open_running_set(pins.into()).await.unwrap();
+    let alpha = home.alpha_writes.load(Ordering::SeqCst);
+    let beta = home.beta_writes.load(Ordering::SeqCst);
+    t.click(cx, "ok");
+    t.wait_for_label(
+        cx,
+        "fleet-summary",
+        "Stopped: the connection of kind-beta ended. 2 not tried.",
+    )
+    .await;
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), alpha);
+    assert_eq!(home.beta_writes.load(Ordering::SeqCst), beta);
+}
+
+// covers #1176, UP-103: a cluster that signs in with a command waits in the connect step for a
+// click on a button naming it and the command, which runs it once; nothing runs before.
+#[gpui_kit::test]
+async fn a_watched_cluster_signs_in_from_the_connect_step(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let program = login_program(dir.path());
+    let runs = || login_runs(dir.path());
+    let home = home_only_watched(cx, dir.path(), Some(&program)).await;
+    let t = &home.t;
+    let before = runs();
+
+    perform_home_fleet(cx, t, false);
+    wait_for_dialog(cx, t, "Restart web: connect its clusters").await;
+    t.wait_for_label(cx, "confirm-footer-note", "Waiting for kind-beta.")
+        .await;
+    let says = t.label(cx, "fleet-connect-sign-in-text-0").unwrap();
+    assert!(
+        says.contains("login once for kind-beta.") && says.contains("Nothing is saved"),
+        "{says}"
+    );
+    // Neither OK nor a tick runs it.
+    t.click(cx, "ok");
+    t.click(cx, ("fleet-connect", 1usize));
+    t.wait_for_label(cx, "confirm-footer-note", "1 of 2 connected.")
+        .await;
+    assert!(t.find(cx, "fleet-connect-sign-in-0").is_none());
+    t.click(cx, ("fleet-connect", 1usize));
+    t.wait_for_label(cx, ("fleet-connect-says", 1usize), "needs a sign-in")
+        .await;
+    assert_eq!(runs(), before, "nothing ran without the click");
+
+    t.click(cx, "fleet-connect-sign-in-0");
+    t.wait_for_label(cx, "confirm-footer-note", "2 of 2 connected.")
+        .await;
+    assert_eq!(runs(), before + 1);
+    assert!(t.find(cx, "fleet-connect-sign-in-0").is_none());
+    t.click(cx, "cancel");
+    t.wait_for_state(cx, "kind-beta", is_disconnected).await;
+    assert_eq!(runs(), before + 1);
 }
 
 /// The server `cluster` names now.
@@ -4879,6 +5380,55 @@ async fn a_stopped_fleet_run_from_home_continues_with_the_rest(cx: &mut TestAppC
         .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2, "not again");
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 3);
+}
+
+// covers #1176, UP-103: a run on clusters Home connected lets go of them when it stops, and
+// Continue connects the one left again, through the same step.
+#[gpui_kit::test]
+async fn continue_connects_the_watched_clusters_left_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = home_only_watched(cx, dir.path(), None).await;
+    let t = &home.t;
+    perform_home_fleet(cx, t, false);
+    wait_for_dialog(cx, t, "Restart web: connect its clusters").await;
+    t.wait_for_label(cx, "confirm-footer-note", "2 of 2 connected.")
+        .await;
+    press_only_ok(cx, t).await;
+    keep_restart_targets(cx, t).await;
+    home.hold_alpha.store(true, Ordering::SeqCst);
+    t.click(cx, "ok");
+    let alpha = home.alpha_writes.clone();
+    cx.wait_for(t.window, WAIT, move |_, _| {
+        alpha.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    close_fleet_results(cx, t).await;
+    t.dispatch(cx, "cluster_sets::StopFleetRun", Value::Null)
+        .unwrap();
+    home.hold_alpha.store(false, Ordering::SeqCst);
+    wait_for_strip(cx, t, "Restarting web on 2 clusters: Stopped:").await;
+    for cluster in ["kind-alpha", "kind-beta"] {
+        t.wait_for_state(cx, cluster, is_disconnected).await;
+    }
+
+    t.dispatch(cx, "cluster_sets::ContinueFleetRun", Value::Null)
+        .unwrap();
+    wait_for_dialog(cx, t, "Restart web: connect its clusters").await;
+    t.wait_for_label(cx, "confirm-footer-note", "1 of 1 connected.")
+        .await;
+    press_only_ok(cx, t).await;
+    let plan = keep_restart_targets(cx, t).await;
+    assert_eq!(plan.title, "Restart web on 1 of 1 cluster?");
+    t.click(cx, "ok");
+    t.wait_for_label(cx, "fleet-summary", "Finished: 1 done.")
+        .await;
+    assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2, "not again");
+    assert_eq!(
+        home.beta_writes.load(Ordering::SeqCst),
+        3,
+        "a dry run in each review, then its one write"
+    );
+    t.wait_for_state(cx, "kind-beta", is_disconnected).await;
 }
 
 // covers UP-103: Continue of a run from Home holds the clusters left to the connection Home drew

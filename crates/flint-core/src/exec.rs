@@ -1105,7 +1105,9 @@ fn refused(refusal: &WriteRefusal, connected: bool) -> ExecFailure {
         WriteRefusal::Stale { .. } | WriteRefusal::Unsettled { .. } => {
             ExecFailureKind::NotStartedStale
         }
-        WriteRefusal::NotConnected { .. } | WriteRefusal::Stopped => ExecFailureKind::Unreachable,
+        WriteRefusal::NotConnected { .. }
+        | WriteRefusal::FleetActionOnly { .. }
+        | WriteRefusal::Stopped => ExecFailureKind::Unreachable,
     };
     ExecFailure::new(kind, refusal.to_string())
 }
