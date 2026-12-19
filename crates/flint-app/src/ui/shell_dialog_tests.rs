@@ -161,13 +161,6 @@ async fn a_typed_command_runs_as_separate_arguments(cx: &mut TestAppContext) {
         })
         .unwrap();
     assert_eq!(focus, Focus::Shell);
-
-    // The same command again shows its tab.
-    open_dialog(cx, &t).await;
-    t.type_text(cx, "sh -c 'echo \"a b\"; $X'");
-    t.click(cx, "ok");
-    wait_for_no_dialog(cx, &t).await;
-    assert_eq!(commands(cx, &t).len(), 2);
 }
 
 // covers UP-41: bash and sh run alone, with no other shell behind them.
@@ -292,12 +285,8 @@ async fn a_protected_cluster_opens_no_chosen_command(cx: &mut TestAppContext) {
     wait_for_no_dialog(cx, &t).await;
     open_dialog(cx, &t).await;
     t.type_text(cx, "hunter2");
-    t.dispatch(
-        cx,
-        "workspace::LockCluster",
-        json!({"cluster": "kind-alpha"}),
-    )
-    .unwrap();
+    // As another window's Lock Again would: this one's actions wait for its dialog.
+    assert!(t.model.read_with(cx, |m, _| m.core().lock("kind-alpha")));
     let detail = t.detail(cx).unwrap();
     cx.wait_for(t.window, WAIT, move |_, cx| {
         detail.read(cx).shell_protected()

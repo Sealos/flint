@@ -550,6 +550,8 @@ async fn shells_running_other_commands_are_told_apart(cx: &mut TestAppContext) {
     let running = |text: &str| shell_request().running(ShellCommand::parse(text).unwrap());
     let (default, _f1) = open_shell(cx, window, &dock);
     let (sh, _f2) = open_shell_for(cx, window, &dock, running("sh"));
+    let (again, _f) = open_shell_for(cx, window, &dock, running("sh"));
+    assert_eq!(again, sh, "the same command shows its tab");
     let long = |middle: &str| format!("python3 /opt/{middle}/run-the-tool.py");
     let (a, _f3) = open_shell_for(cx, window, &dock, running(&long("aaaaaaaaaaaaaaaaaaaa")));
     let (b, _f4) = open_shell_for(cx, window, &dock, running(&long("bbbbbbbbbbbbbbbbbbbb")));

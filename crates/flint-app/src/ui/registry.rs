@@ -5187,7 +5187,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Terminal, S::Workspace),
         Spec::with_args::<RunShellCommand>(
-            "Run Shell Command",
+            "Run Shell Command…",
             "Open a shell that runs the command the Open Shell with Command dialog picked.",
             SHELL_TARGET,
         )
