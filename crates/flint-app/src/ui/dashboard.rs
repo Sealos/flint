@@ -62,7 +62,7 @@ mod state;
 mod tiles;
 
 use feed::DrawnLinks;
-pub(in crate::ui) use feed::{FeedId, LastOverview};
+pub(in crate::ui) use feed::{FEED_START_TIMEOUT, FeedId, LastOverview};
 pub use feed::{ProblemList, ProblemLists};
 #[cfg(test)]
 pub(in crate::ui) use feed::{lists_of, slot_to_read};
@@ -150,6 +150,7 @@ pub const INSTALL_HINT: &str = "CPU and memory need metrics-server, which this c
 pub const NO_WARNINGS: &str = "No Warning events or rollouts in the last hour.";
 /// Shown until the first cluster read.
 pub const CHECKING_CLUSTER: &str = "Checking this cluster…";
+pub(in crate::ui) const START_FAILED: &str = "Flint could not start reading this cluster.";
 /// What the metrics section says before the first poll has finished.
 pub const METRICS_WAITING: &str = "Waiting for the first metrics sample.";
 
@@ -676,8 +677,7 @@ impl DashboardModel {
     /// Says a cluster whose feed never began could not be read, in place of "Checking…" forever.
     /// Nothing that was waiting turns into a value.
     pub(super) fn could_not_start_reading(&mut self) {
-        const WHY: &str = "Flint could not start reading this cluster";
-        self.status = DashboardStatus::CannotBeChecked(format!("{WHY}."));
+        self.status = DashboardStatus::CannotBeChecked(START_FAILED.to_owned());
         for tile in &mut self.tiles {
             if tile.count.is_none() {
                 tile.missing = Missing::Because("could not start reading this cluster".to_owned());

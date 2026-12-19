@@ -740,12 +740,12 @@ async fn a_background_watch_agrees_with_its_badge_in_both_sidebar_widths(cx: &mu
     });
     let row = t.description(cx, "cluster-kind-beta").unwrap();
     assert!(
-        row.contains("\nWatching\n") && !row.to_lowercase().contains("not watched"),
+        row.contains("\nStarting\n") && !row.to_lowercase().contains("not watched"),
         "{row}"
     );
     assert_eq!(
         t.label(cx, "cluster-watching-kind-beta").as_deref(),
-        Some("watching")
+        Some("starting")
     );
     t.dispatch(cx, "workspace::ToggleClusterSidebar", json!(null))
         .unwrap();
@@ -754,6 +754,115 @@ async fn a_background_watch_agrees_with_its_badge_in_both_sidebar_widths(cx: &mu
         Some(row)
     );
     assert!(t.find(cx, "cluster-filter").is_none());
+
+    // Backdate the same wait without sleeping or publishing another telemetry update.
+    t.model.update(cx, |m, cx| {
+        let beta = m
+            .clusters
+            .iter()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        let coverage = m.coverage(beta);
+        let mut reads = super::FirstReads::default();
+        reads.observe(
+            beta,
+            &coverage,
+            None,
+            std::time::Instant::now() - super::FEED_START_TIMEOUT,
+        );
+        *m.first_reads.borrow_mut() = reads;
+        assert!(m.first_read_due());
+        assert_eq!(
+            m.card_block(beta, &coverage, None, None),
+            Some(super::CardState::Unavailable(
+                "Flint could not start reading this cluster.".into()
+            ))
+        );
+        cx.notify();
+    });
+    let row = t
+        .description(cx, "collapsed-cluster-dot-kind-beta")
+        .unwrap();
+    assert!(row.contains("\nUnavailable\n"), "{row}");
+    t.dispatch(cx, "workspace::ToggleClusterSidebar", json!(null))
+        .unwrap();
+    assert_eq!(
+        t.label(cx, "cluster-watching-kind-beta").as_deref(),
+        Some("unavailable")
+    );
+}
+
+// A row that says "unavailable" shows no problem badge from the feed that stopped; Home drops its
+// counts the same way. A carried feed that is still inside its deadline keeps the badge.
+#[gpui_kit::test]
+async fn an_unavailable_sidebar_row_hides_its_problem_badge(cx: &mut TestAppContext) {
+    use super::{Coverage, ReadPhase};
+    use flint_core::cluster_status::FeedSource;
+    use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject};
+    use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.model.update(cx, |m, _| {
+        let beta = m
+            .clusters
+            .iter()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap()
+            .clone();
+        let coverage = Coverage::Watching {
+            source: FeedSource::Kept,
+        };
+        m.set_presence_for_test("kind-beta", coverage.clone());
+        let mut feed =
+            ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+        feed.generation = beta.generation;
+        let snapshot = Arc::make_mut(&mut feed.snapshot);
+        snapshot.cluster = "kind-beta".into();
+        snapshot.problems = [Problem {
+            id: ProblemId {
+                cluster: "kind-beta".into(),
+                kind: ProblemKind::CrashLoop,
+                subject: ProblemSubject::Pod {
+                    namespace: "demo".into(),
+                    name: "api".into(),
+                    uid: None,
+                },
+            },
+            owner: None,
+            owner_known: true,
+            configured_hold_down: None,
+            affected: 1,
+            reason: None,
+            since: None,
+            detail: None,
+        }]
+        .into();
+        snapshot.unchecked.clear();
+        for (_, check) in &mut snapshot.kinds {
+            *check = KindCheck::Current;
+        }
+        snapshot.recount_problems();
+        // Carried values from an earlier feed: starting, not yet checked.
+        feed.carried = true;
+        m.feed_for_test.insert("kind-beta".into(), feed);
+
+        let (phase, badge) = m.sidebar_read(&beta, &coverage);
+        assert_eq!(phase, ReadPhase::Starting);
+        assert!(badge.is_some(), "inside the deadline the badge stays");
+
+        let mut reads = super::FirstReads::default();
+        let feed = m.feed_for_test.get("kind-beta").cloned();
+        reads.observe(
+            &beta,
+            &coverage,
+            feed.as_ref(),
+            std::time::Instant::now() - super::FEED_START_TIMEOUT,
+        );
+        *m.first_reads.borrow_mut() = reads;
+        let (phase, badge) = m.sidebar_read(&beta, &coverage);
+        assert_eq!(phase, ReadPhase::TimedOut);
+        assert_eq!(badge, None, "unavailable shows no badge");
+    });
 }
 
 // The owner saw rows jump as a cluster connected: a connecting row had no chip under its name
@@ -807,7 +916,7 @@ async fn a_sidebar_row_keeps_its_height_as_its_cluster_connects(cx: &mut TestApp
     set(cx, connected(), true);
     assert_eq!(
         t.label(cx, "cluster-watching-kind-beta").as_deref(),
-        Some("watching")
+        Some("starting")
     );
     assert_eq!(height(cx), disconnected, "connected and watching");
 

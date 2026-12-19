@@ -122,6 +122,15 @@ fn open_with(
     source: CombinedSource,
     saved: SavedColumnWidths,
 ) -> (AnyWindowHandle, Entity<CombinedResourceList>) {
+    open_sized(cx, source, saved, 1000.)
+}
+
+fn open_sized(
+    cx: &mut TestAppContext,
+    source: CombinedSource,
+    saved: SavedColumnWidths,
+    width: f32,
+) -> (AnyWindowHandle, Entity<CombinedResourceList>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         crate::ui::registry::init(cx);
@@ -129,7 +138,7 @@ fn open_with(
     let opened = cx.update(|cx| {
         let bounds = Bounds {
             origin: Point::default(),
-            size: size(px(1000.), px(600.)),
+            size: size(px(width), px(600.)),
         };
         let (window, list) = gpui_kit::open_window(
             WindowOptions {
@@ -154,6 +163,31 @@ fn open_with(
     });
     cx.run_until_parked();
     opened
+}
+
+#[gpui_kit::test]
+async fn empty_combined_list_toolbar_tracks_pane_width(cx: &mut TestAppContext) {
+    let source = CombinedSource::new(vec![member(
+        snapshot("ctx-prod", "Status", &[], SyncState::Synced),
+        "prod",
+        None,
+    )])
+    .unwrap();
+    let (window, list) = open(cx, source);
+    super::super::tests::check_placeholder_toolbar(cx, window, |cx| list.read(cx).laid_out_width);
+}
+
+#[gpui_kit::test]
+async fn combined_filter_placeholder_fits_beside_detail(cx: &mut TestAppContext) {
+    let (window, list) = open_sized(cx, fixture(), SavedColumnWidths::new(), 400.);
+    let filter = list.read_with(cx, |list, _| list.filter.clone());
+    super::super::tests::check_narrow_filter(
+        cx,
+        window,
+        filter,
+        super::FILTER_TOOLTIP,
+        "toggle-group-by-cluster",
+    );
 }
 
 fn state(cx: &mut TestAppContext, list: &Entity<CombinedResourceList>) -> ListState {

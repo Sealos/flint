@@ -321,7 +321,7 @@ impl QueuePanel {
 /// Why not every kind of a cluster read again can be checked, if so: its card names the kinds, and
 /// whether they are forbidden. Values carried from an earlier feed say nothing of this sign-in.
 fn limits(card: &WatchedCard<'_>) -> Option<String> {
-    match &card.card.filter(|card| !card.carried)?.card.state {
+    match &card.card.filter(|card| !card.card.carried)?.card.state {
         CardState::Partial(why) | CardState::Unavailable(why) => Some(why.clone()),
         _ => None,
     }

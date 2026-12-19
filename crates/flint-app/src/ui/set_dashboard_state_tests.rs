@@ -47,6 +47,7 @@ fn card(cluster: &str, state: CardState, failing: Option<u32>) -> SetCard {
         problems: counting.then(|| [].into()),
         badge: counting.then(Default::default),
         complete: counting,
+        carried: false,
         server: format!("https://{cluster}"),
         state,
     }
