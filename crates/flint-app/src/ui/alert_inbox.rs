@@ -662,6 +662,13 @@ impl Filters {
     }
 }
 
+fn acknowledge_label<'a>(rows: impl Iterator<Item = &'a Row>) -> String {
+    match rows.filter(|row| row.snoozed).count() {
+        0 => "Acknowledge all".into(),
+        n => format!("Acknowledge all (including {n} snoozed)"),
+    }
+}
+
 pub(in crate::ui) fn render(
     filters: &Filters,
     recordings: &[flint_core::recordings::RecordingSummary],
@@ -745,7 +752,7 @@ pub(in crate::ui) fn render(
                 Button::new("alerts-ack-all")
                     .xsmall()
                     .tab_stop(true)
-                    .label("Acknowledge all")
+                    .label(acknowledge_label(rows()))
                     .tooltip("Acknowledge every alert, including those hidden by filters")
                     .on_click(registry::on_click(acknowledge)),
             );
