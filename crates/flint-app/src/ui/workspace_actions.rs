@@ -1684,13 +1684,7 @@ impl Workspace {
     ) {
         match self.check_cluster::<SelectCluster>(&action.cluster, cx) {
             Ok(()) => {
-                // Only a move that closes the pane: a set's member keeps it open.
-                let leaves = self.cluster.as_deref() != Some(action.cluster.as_str())
-                    && !self.sets.has_member(Some(&action.cluster))
-                    && !self.edit_is_on(&action.cluster, cx);
-                // A cluster outside the open set leaves it, also when it is the active one.
-                let leaves_set =
-                    self.sets.is_open() && !self.sets.has_member(Some(&action.cluster));
+                let (leaves, leaves_set) = self.selecting_leaves(&action.cluster, cx);
                 let again = action.clone();
                 // The edit first, as every other way out of a set asks: after its Discard the
                 // question comes again with nothing left to ask about but the set, which
@@ -1731,6 +1725,16 @@ impl Workspace {
             }
             Err(e) => tracing::warn!("{e}"),
         }
+    }
+
+    /// Whether selecting `cluster` closes the open pane, and whether it leaves the open set.
+    pub(super) fn selecting_leaves(&self, cluster: &str, cx: &App) -> (bool, bool) {
+        let member = self.sets.has_member(Some(cluster));
+        // Only a move that closes the pane: a set's member keeps it open.
+        let leaves =
+            self.cluster.as_deref() != Some(cluster) && !member && !self.edit_is_on(cluster, cx);
+        // A cluster outside the open set leaves it, also when it is the active one.
+        (leaves, self.sets.is_open() && !member)
     }
 
     /// Goes ahead with a pick of a cluster, once its questions are answered.

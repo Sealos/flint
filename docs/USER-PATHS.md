@@ -58,7 +58,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   underlined and the Watched heading names the filter with Clear filters; clicking the link again also clears it.
   Watched shows every watched cluster again and goes to the first. Each name after Behind goes to that cluster's card.
   While a cluster set of more than five is open on Home (UP-83), the counts cover its members only and the links keep
-  that set's filter; Clear filters leaves the set.
+  that set's filter; Clear filters leaves the set. They say how many members are not watched, and with none watched a
+  line saying so stands in their place.
   None of them connects a cluster or starts a sign-in. Each card says how old its data is ("updated just now" while its cluster is read, "updated
   12 min ago" once it can no longer be read), in amber from two minutes on. Cards are ordered worst problem first, then by problem count;
   the Worst first button on the Watched heading switches to the sidebar's order and back.
@@ -826,9 +827,11 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 - **When** I choose Edit Members on a saved set (the set bar, or its menu in the sidebar), take clusters out or add
   them, and choose Update Set.
 - **Then** the choice starts at the saved members and allows two to 32 clusters. Update Set saves the set under
-  its name, and if it is open, opens it again on the new members (asking what leaving the view asks). A member that
-  stays keeps the server it was saved with; one gone from kubeconfig can still be removed. Cancel writes nothing, and
-  an edit of members that changed meanwhile is refused. Editing turns Keep Watching on or off for no cluster.
+  its name, and if it is open, opens it again on the new members (asking what leaving the view asks). A set open on
+  Home stays there while it has more than five, with its dashboard if that is open, and one cut to five or fewer opens
+  combined. A member that stays keeps the server it was saved with; one gone from kubeconfig can still be removed.
+  Cancel writes nothing, and an edit of members that changed meanwhile is refused. Editing turns Keep Watching on or
+  off for no cluster.
 - Tests: unit (limits, stale edit), ui, e2e.
 
 ### UP-84 Kinds and columns that differ between clusters

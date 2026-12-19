@@ -4921,7 +4921,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Cluster, S::Workspace),
         Spec::with_args::<OpenSetMember>(
             "Open Set Member…",
-            "Open the combined list filtered to one member.",
+            "Open one member from the set dashboard: in the combined list, or by itself.",
             CLUSTER,
         )
         .of(C::Cluster, S::ClusterSets)

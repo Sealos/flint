@@ -340,7 +340,7 @@ impl Workspace {
                 })
     }
 
-    fn home_pane_focus(&self, cx: &App) -> FocusHandle {
+    pub(super) fn home_pane_focus(&self, cx: &App) -> FocusHandle {
         self.home.dashboard.as_ref().map_or_else(
             || self.home_focus.clone(),
             |dashboard| dashboard.view.read(cx).focus_handle(cx),

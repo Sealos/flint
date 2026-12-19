@@ -504,7 +504,13 @@ impl Workspace {
         Self::set_edit_guards(guards)
             .when::<OpenClusterSetDashboard>(|ws, cx| ws.sets.is_open() || ws.large_home_set(cx).is_some())
             .when::<ShowClusterSetList>(list_covered)
-            .when::<OpenSetMember>(dashboard_open)
+            .add::<OpenSetMember>(
+                |ws, _| ws.set_dashboard().is_some(),
+                |ws, action, cx| match ws.home.dashboard {
+                    Some(_) => ws.check_dashboard_member(action, cx).map(drop),
+                    None => Ok(()),
+                },
+            )
             .when::<OpenSetProblem>(dashboard_open)
             .when::<registry::RefreshSetHelm>(|ws, cx| {
                 ws.set_dashboard()
@@ -1943,6 +1949,8 @@ impl Workspace {
     /// refuses such a change anyway; this keeps the actions from being offered.
     pub(super) fn check_set_row(&mut self, cx: &mut Context<Self>) {
         if !self.sets.is_open() {
+            // A large set's dashboard stands over Home with no set running.
+            self.refresh_set_dashboard(cx);
             return;
         }
         self.sweep_set_members(cx);

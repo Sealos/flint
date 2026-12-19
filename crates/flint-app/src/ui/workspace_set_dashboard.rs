@@ -8,10 +8,11 @@
 
 use std::sync::Arc;
 
-use flint_core::KindId;
 use flint_core::combined::CombinedObjects;
 use flint_core::dashboard::ProblemCategory;
+use flint_core::handle::ReadPin;
 use flint_core::telemetry::{Availability, SideNeed};
+use flint_core::{KindId, SlotBinding};
 use gpui_kit::*;
 use jiff::Timestamp;
 
@@ -22,8 +23,8 @@ use super::super::super::dashboard::set::{
 use super::super::super::dashboard::{FeedId, ProblemList, ProblemLists};
 use super::super::super::focus::release_unfocused_input;
 use super::super::super::registry::{
-    Bind, CompareSetHelmVersions, NextSetHelmPage, OpenClusterSetDashboard, PreviousSetHelmPage,
-    RefreshSetHelm, ShowClusterSetList,
+    ActionError, Bind, CompareSetHelmVersions, NextSetHelmPage, OpenClusterSetDashboard,
+    PreviousSetHelmPage, RefreshSetHelm, ShowClusterSetList,
 };
 use super::Workspace;
 
@@ -504,12 +505,47 @@ impl Workspace {
         })
     }
 
+    /// Whether a large set's dashboard still shows the member as the link was drawn: admitted on
+    /// the same endpoint, and read by the same feed. With the pins to select it on.
+    pub(in super::super) fn check_dashboard_member(
+        &self,
+        action: &OpenSetMember,
+        cx: &App,
+    ) -> Result<(ReadPin, SlotBinding), ActionError> {
+        let cluster = action.cluster.as_str();
+        if let Some(why) = self.dashboard_refusal(cluster, cx) {
+            return Err(ActionError::rejected::<OpenSetMember>(why));
+        }
+        let checked = self.home.dashboard.as_ref().and_then(|dashboard| {
+            let card = dashboard.view.read(cx).model.card(cluster)?;
+            let as_drawn = action
+                .server
+                .as_ref()
+                .is_none_or(|server| *server == card.server && action.feed == card.feed);
+            (self.home_shown(cx) && as_drawn && self.card_is_current(&dashboard.view, cluster, cx))
+                .then(|| self.cluster_summary(cluster, cx))
+                .flatten()
+        });
+        checked
+            .map(|summary| (summary.read_pin(), summary.slot_binding()))
+            .ok_or_else(|| {
+                let shown = self.cluster_names(cx).exact(cluster);
+                ActionError::rejected::<OpenSetMember>(format!(
+                    "{shown} changed on the dashboard. Open it from its card again."
+                ))
+            })
+    }
+
     fn open_set_member(
         &mut self,
         action: &OpenSetMember,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.home.dashboard.is_some() {
+            self.open_dashboard_member(action, window, cx);
+            return;
+        }
         let Some(view) = self.set_dashboard() else {
             return;
         };

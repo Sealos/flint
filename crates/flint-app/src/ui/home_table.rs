@@ -303,7 +303,7 @@ pub(super) fn matches_name(cluster: &str, shown: &str, query: &str) -> bool {
 
 /// Whether `cluster` (on `card_server` and/or `summary_server`) is a member of `set_members`,
 /// using the same rule as `home_sets`: both context name and API server must match a pin.
-fn matches_set(
+pub(super) fn matches_set(
     cluster: &str,
     card_server: Option<&str>,
     summary_server: Option<&str>,

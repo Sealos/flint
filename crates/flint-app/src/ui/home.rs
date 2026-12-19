@@ -477,6 +477,9 @@ pub(super) struct FleetCoverage {
     /// Paused, its feed can't read it now, or it has no feed it can read
     /// ([`unreachable_text`]).
     pub unavailable: usize,
+    /// Members of the large set these are of that are not kept watching: in no other count, as
+    /// nothing is known of them.
+    pub not_watched: usize,
 }
 
 impl FleetCoverage {
@@ -1555,7 +1558,7 @@ pub(super) fn render(
                 cx,
             ),
         )
-        .when(view.total_watched > 0, |el| {
+        .when(view.coverage.watched > 0, |el| {
             el.child(
                 v_flex()
                     .gap_1()
@@ -1588,6 +1591,19 @@ pub(super) fn render(
                     }),
             )
         })
+        // With nothing read of the set on Home, counts of 0 would read as healthy.
+        .when(view.counts_set && view.coverage.watched == 0, |el| {
+            let note = home_summary::none_watched(view.coverage.not_watched);
+            el.child(
+                div()
+                    .id("home-set-not-watched")
+                    .aria_label(note.clone())
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(note)
+                    .test_support(),
+            )
+        })
         .when_some(view.since_last_looked.as_ref(), |el, summary| {
             el.child(super::since_last_looked::render(summary, theme))
         })
@@ -1602,7 +1618,7 @@ pub(super) fn render(
                     .test_support(),
             )
         });
-    let (problems_handle, reveal): (Option<FocusHandle>, AfterMove) = if view.total_watched > 0 {
+    let (problems_handle, reveal): (Option<FocusHandle>, AfterMove) = if view.coverage.watched > 0 {
         let handle = reveals.handle("problems-section", cx);
         let (problems, reveal) = view.problems.render_with_anchors(
             scope,
@@ -3367,6 +3383,7 @@ mod tests {
                 sign_in_names: vec!["auth".into(), "ask".into()],
                 starting: 1,
                 unavailable: 2,
+                not_watched: 0,
             }
         );
 

@@ -964,6 +964,16 @@ impl CrossClusterProblems {
     }
 
     fn status(&self) -> String {
+        let status = self.list_status();
+        match self.home_coverage.as_ref().map_or(0, |c| c.not_watched) {
+            0 => status,
+            1 => format!("{status} 1 cluster in this set is not watched."),
+            n => format!("{status} {n} clusters in this set are not watched."),
+        }
+    }
+
+    /// What the list holds of the clusters it covers.
+    fn list_status(&self) -> String {
         let shown = self.shown().len();
         if shown < self.entries.len() {
             format!("Showing {shown} of {} problem rows.", self.entries.len())
