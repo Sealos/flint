@@ -29,6 +29,9 @@ fn request() -> ShellRequest {
         namespace: "demo".into(),
         pod: "web-1".into(),
         container: Some("app".into()),
+        command: Default::default(),
+        uid: None,
+        on: None,
     }
 }
 

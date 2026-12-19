@@ -117,6 +117,8 @@ mod settings_view_tests;
 mod settings_webhook;
 #[cfg(test)]
 mod settings_webhook_tests;
+mod shell_command;
+mod shell_dialog;
 mod since_last_looked;
 mod single_instance;
 mod startup;

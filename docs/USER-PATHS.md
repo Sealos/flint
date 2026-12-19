@@ -304,7 +304,11 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   workload (in its first ready pod; UP-47). When the pod has several containers, the button and the menu let me pick
   one, the default marked with Shift-Cmd-E beside it; a container that is not running is listed but disabled (and
   Shift-Cmd-E says so when it is the default), and a native sidecar is offered like any app container. Shift-Cmd-E
-  opens the default container at once.
+  opens the default container at once. Shell with Command… (beside Shell in the pane, after it in the menu, Open
+  Shell with Command… in the palette) asks first what to run: the default shell, `bash`, `sh` or a command I type,
+  and in which container when there are several. It names the pod, for a workload the first ready one or the one I
+  picked, so it is disabled, saying why, until that pod is known (still loading, or the workload's pods not listed,
+  listed before it changed, or failed to list).
 - **Then** a tab opens in the bottom dock with an interactive terminal that resizes with the dock and the window.
   Colors, bold, italic, underline, inverse and wide characters show as in other terminals, in both themes, and
   full-screen programs (`top`, `vi`, `less`) work. Tab, Esc, the arrows and Ctrl keys go to the shell; Cmd-C and
@@ -318,7 +322,19 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   list and the toolbar name the cluster and the namespace the shell runs in, and two clusters never read the same.
   Pasting anything with a line break (one line ending in Return too) into a shell that would run it as it arrives
   asks first, naming the pod, namespace and cluster and showing what runs; Enter cancels. A huge clipboard is
-  refused. If the context is re-pointed at another API server, the shell ends and says why.
+  refused. If the context is re-pointed at another API server, the shell ends and says why. A command I choose runs as
+  typed, with no shell around it: spaces separate its arguments, quotes keep words together, and `$`, `*`, `|` and the
+  like mean nothing. An empty command or an unclosed quote is refused in the dialog. The tab names the command, Restart
+  shell runs it again, and one that is not in the container fails naming it, with nothing else tried. The dialog
+  closes, opening nothing, if the pod it names is gone or replaced, even by one with the same name, or the connection
+  changes. Open lists a workload's pods again, and Flint reads the named pod once more before it sends the command: if
+  that pod was replaced, is gone or can't be read (my access may not allow it), nothing is sent and the tab says why.
+  Restart shell makes the same check for the pod its tab was opened in, and says to open the shell again from the new
+  pod. A pod replaced after that read is not caught, since Kubernetes takes only the pod's name; the read is at most 2
+  seconds old when Flint starts to send the command, and Flint gives up after three checks that take longer. The
+  command also runs only on the connection I confirmed it on: once the context has another server, user or
+  credentials, Open and Restart shell send nothing and say to open the shell again. The same command in a replacement
+  pod, or on another connection, gets a tab of its own. Flint does not save the command; the cluster's audit log may.
 - Tests: unit (terminal model, session logic, key encoding, colors, grid size), cluster, ui.
 
 ### UP-42 Sessions outlive navigation

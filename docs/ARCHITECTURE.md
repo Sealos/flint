@@ -709,6 +709,26 @@ opens in a tab in the bottom dock.
   during), and if the next shell starts, its snapshot says so (`input_not_replayed`). Resizes and closing never
   wait behind input: a resize replaces the size not yet taken in and has its own task to the pod's TTY, and
   closing is a signal of its own; the session then empties its input queue, giving the bytes back.
+- **Chosen command.** `workspace::OpenShellWithCommand` opens a dialog (`ui/shell_dialog.rs`) that picks the default
+  shell, `bash`, `sh` or a typed command. `ShellCommand::parse` (`ui/shell_command.rs`) splits a typed one into
+  arguments, by rules its module doc lists, and they are sent as separate exec parameters: nothing is joined, expanded
+  or passed to a shell. The dialog's Open performs `detail::RunShellCommand`, which has Shell's own guards, so every
+  check runs then as for Shell; the dialog is also bound to the connection, the object it opened on and the pod it
+  names (`BoundPod`, name and uid, so the action is off until that pod is loaded or listed). `RunShellCommand` carries
+  that pod, and its uid is checked again against the pods listed for it (a pod's own shell: against the pod as
+  loaded); one replaced, gone or without a uid is refused. The uid goes on in the tab's `ShellRequest` and in
+  `ExecRequest::in_pod`: the session reads the pod after the write gate's first answer, asks the gate again, and sends
+  the exec only for the same uid. Read and gate together may take 2 s, counted from before the read is sent; a check
+  that takes longer starts over, three times at most. A pod that is replaced, gone or unreadable gets no exec, and the
+  core refuses a command that comes without a uid. The exec API takes no uid, so a pod replaced after that read, at
+  most 2 s before the exec is started, is not caught. The command is also bound to the slot and definition
+  (`SlotBinding`, as a port-forward's restart) its dialog was confirmed on: the UI compares them on Open and Restart
+  Shell, and the core when it admits the exec and whenever the gate is asked, so it never runs as another user. Plain
+  Shell and the container picker go by name on the context as it is, with no such read. A chosen command is the only
+  one tried. Command, uid and binding are part of the `ShellRequest`, so Restart Shell repeats them, and another
+  command, a replacement pod or another connection is another tab. It can hold a secret: the action's JSON cannot
+  carry it, its `Debug` gives the argument count, refusals never quote it and nothing writes it to disk. The API
+  server's audit log may record it.
 - **Shell choice.** Without an explicit command, `bash` is tried, then `/bin/sh`. A missing executable is reported on
   the exec status channel before the command prints anything (Docker prints it on the TTY and exits with 126 or
   127 instead), which tells it apart from a shell that ran and failed. Keystrokes typed meanwhile go to the shell that starts.

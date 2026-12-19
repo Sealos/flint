@@ -103,7 +103,7 @@ pub(super) fn pods_entry() -> NavEntry {
     }
 }
 
-fn deployments_entry() -> NavEntry {
+pub(super) fn deployments_entry() -> NavEntry {
     NavEntry {
         id: KindId::new("apps", "deployments"),
         label: "Deployments".into(),
@@ -118,7 +118,7 @@ fn deployments_entry() -> NavEntry {
 }
 
 /// A Deployments list of `names` in `demo`, synced.
-fn deployments(names: &[&str]) -> Arc<KindSnapshot> {
+pub(super) fn deployments(names: &[&str]) -> Arc<KindSnapshot> {
     let column = |name: &str, role| Column {
         name: name.into(),
         ty: ColumnType::String,
@@ -206,11 +206,11 @@ pub(super) fn show_loading(cx: &mut TestAppContext, t: &TestWorkspace) {
     draw(cx, t);
 }
 
-type Listed = Result<Vec<WorkloadPod>, String>;
+pub(super) type Listed = Result<Vec<WorkloadPod>, String>;
 
 /// Pod lists the detail pane asks for, answered by hand.
 #[derive(Clone, Default)]
-struct FakePods(Rc<RefCell<Vec<Asked>>>);
+pub(super) struct FakePods(Rc<RefCell<Vec<Asked>>>);
 
 struct Asked {
     pods: PodSet,
@@ -227,7 +227,7 @@ impl Asked {
 
 impl FakePods {
     /// Answers the pane's pod lists from now on.
-    fn install(cx: &mut TestAppContext) -> Self {
+    pub(super) fn install(cx: &mut TestAppContext) -> Self {
         let fake = FakePods::default();
         let asked = fake.0.clone();
         cx.update(|cx| {
@@ -250,7 +250,7 @@ impl FakePods {
     }
 
     /// The lists asked for and not answered yet, oldest first, whose asker still waits.
-    fn waiting(&self) -> Vec<Freshness> {
+    pub(super) fn waiting(&self) -> Vec<Freshness> {
         self.0
             .borrow()
             .iter()
@@ -270,7 +270,7 @@ impl FakePods {
     }
 
     /// Answers the oldest list still waiting, and draws.
-    fn answer(&self, cx: &mut TestAppContext, t: &TestWorkspace, listed: Listed) {
+    pub(super) fn answer(&self, cx: &mut TestAppContext, t: &TestWorkspace, listed: Listed) {
         let ix = self
             .0
             .borrow()
@@ -298,7 +298,7 @@ impl FakePods {
 }
 
 /// Lets the delay pass after which a selected workload's pods are listed for showing.
-fn let_pods_list(cx: &mut TestAppContext, t: &TestWorkspace) {
+pub(super) fn let_pods_list(cx: &mut TestAppContext, t: &TestWorkspace) {
     cx.executor()
         .advance_clock(crate::ui::detail::SHOW_PODS_DELAY);
     draw(cx, t);
@@ -354,7 +354,7 @@ fn shell_button_disabled(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<b
     .unwrap()
 }
 
-fn workload_pod(name: &str, ready: bool, containers: &[&str]) -> WorkloadPod {
+pub(super) fn workload_pod(name: &str, ready: bool, containers: &[&str]) -> WorkloadPod {
     WorkloadPod {
         name: name.into(),
         uid: Some(format!("uid-{name}")),
@@ -406,7 +406,7 @@ async fn open_menu(cx: &mut TestAppContext, t: &TestWorkspace, name: &str) -> Ve
 }
 
 /// Clicks the open menu's entry `ix`.
-fn click_entry(cx: &mut TestAppContext, t: &TestWorkspace, ix: usize) {
+pub(super) fn click_entry(cx: &mut TestAppContext, t: &TestWorkspace, ix: usize) {
     cx.update_window(t.window, |_, window, cx| {
         window.within("popup-menu").click(ix, cx)
     })
@@ -415,7 +415,7 @@ fn click_entry(cx: &mut TestAppContext, t: &TestWorkspace, ix: usize) {
 }
 
 /// The open submenu's entries, after its "Container" label.
-fn submenu(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<String> {
+pub(super) fn submenu(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<String> {
     draw(cx, t);
     cx.update_window(t.window, |_, window, _| {
         let mut sub = window.within("submenu");
@@ -437,7 +437,7 @@ fn submenu(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<String> {
 }
 
 /// Clicks the open submenu's entry `ix` (1 is the first container).
-fn click_submenu(cx: &mut TestAppContext, t: &TestWorkspace, ix: usize) {
+pub(super) fn click_submenu(cx: &mut TestAppContext, t: &TestWorkspace, ix: usize) {
     cx.update_window(t.window, |_, window, cx| {
         window.within("submenu").click(ix, cx)
     })
@@ -509,6 +509,7 @@ async fn a_pod_rows_menu_opens_logs_previous_logs_and_a_shell(cx: &mut TestAppCo
             "Logs",
             "Previous Logs",
             "Shell",
+            "Shell with Command…",
             "Record",
             "Forward Port",
             "web is still loading",
@@ -534,6 +535,7 @@ async fn a_pod_rows_menu_opens_logs_previous_logs_and_a_shell(cx: &mut TestAppCo
             "Logs",
             "Previous Logs",
             "Shell",
+            "Shell with Command…",
             "Record",
             "Forward Port",
             "",
@@ -666,6 +668,7 @@ async fn keys_act_on_the_selected_pod_row(cx: &mut TestAppContext) {
             "Previous Logs".to_owned(),
             why.to_owned(),
             "Shell".to_owned(),
+            "Shell with Command…".to_owned(),
             "Record".to_owned(),
             "Forward Port".to_owned(),
             String::new(),
@@ -727,6 +730,7 @@ async fn a_workload_rows_logs_merge_its_pods(cx: &mut TestAppContext) {
         [
             "Logs",
             "Shell",
+            "Shell with Command…",
             "Show Pods",
             "Record",
             "",
@@ -887,6 +891,7 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
         [
             "Logs",
             "Shell",
+            "Shell with Command…",
             "Show Pods",
             "Record",
             "",
@@ -913,6 +918,7 @@ async fn a_workload_rows_shell_opens_in_a_ready_pod(cx: &mut TestAppContext) {
         [
             "Logs",
             "Shell",
+            "Shell with Command…",
             "Show Pods",
             "Record",
             "",
@@ -1292,6 +1298,7 @@ async fn an_open_menu_follows_its_row(cx: &mut TestAppContext) {
             "Logs",
             "Previous Logs",
             "Shell",
+            "Shell with Command…",
             "Record",
             "Forward Port",
             "",
@@ -1412,6 +1419,7 @@ async fn a_rebuilt_row_menu_keeps_its_highlighted_entry(cx: &mut TestAppContext)
             "Logs",
             "Previous Logs",
             "Shell",
+            "Shell with Command…",
             "Record",
             "Forward Port",
             "web is still loading",
@@ -2043,7 +2051,7 @@ async fn a_tab_opened_from_a_row_leaks_nothing_once_closed(cx: &mut TestAppConte
 
 /// Feeds the open list `snapshot` and waits until it shows it: the core filters and sorts its
 /// rows on its own runtime, which the test executor does not wait for.
-async fn feed(cx: &mut TestAppContext, t: &TestWorkspace, snapshot: Arc<KindSnapshot>) {
+pub(super) async fn feed(cx: &mut TestAppContext, t: &TestWorkspace, snapshot: Arc<KindSnapshot>) {
     let list = t.workspace.read_with(cx, |ws, _| ws.list.clone().unwrap());
     list.update(cx, |list, cx| list.set_snapshot(snapshot.clone(), cx));
     cx.wait_for(t.window, WAIT, move |_, cx| {
@@ -2196,6 +2204,7 @@ async fn a_stale_or_failed_pod_list_does_not_disable_shell(cx: &mut TestAppConte
         [
             "Logs",
             "Shell in web-a",
+            "Shell with Command…",
             "Show Pods",
             "Record",
             "",
@@ -2707,6 +2716,7 @@ async fn a_workload_rows_shell_picks_the_pod_then_the_container(cx: &mut TestApp
         [
             "Logs",
             "Shell",
+            "Shell with Command…",
             "Show Pods",
             "Record",
             "",

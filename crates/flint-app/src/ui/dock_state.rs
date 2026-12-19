@@ -197,6 +197,9 @@ mod tests {
                 namespace: "demo".into(),
                 pod: "web-1".into(),
                 container: None,
+                command: Default::default(),
+                uid: None,
+                on: None,
             })),
             "shell"
         );

@@ -38,11 +38,12 @@ use super::object::{
 };
 use super::registry::{
     self, ApplyYamlEdit, BackToYamlEdit, CancelYamlEdit, Close, EditYaml, OpenContainerLogs,
-    OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, RecordSelected, Refresh,
-    ReloadYamlEdit, ReviewYamlEdit, ShowHelmReleases, ShowOverview, ShowYaml,
-    StopSelectedRecording, ToggleAnnotations, ToggleLabels, ToggleManagedFields, ToggleSecretValue,
-    UnlockCluster,
+    OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, OpenShellWithCommand,
+    RecordSelected, Refresh, ReloadYamlEdit, ReviewYamlEdit, ShowHelmReleases, ShowOverview,
+    ShowYaml, StopSelectedRecording, ToggleAnnotations, ToggleLabels, ToggleManagedFields,
+    ToggleSecretValue, UnlockCluster,
 };
+use super::shell_command::ShellCommand;
 use super::terminal_model::ShellRequest;
 use super::workspace::recording::RecordButton;
 
@@ -155,11 +156,12 @@ pub(in crate::ui) enum Pending {
     Logs {
         previous: bool,
     },
-    /// In the named container, or the default one, of the named pod of a workload, or of the
-    /// first ready one.
+    /// In the named container, or the default one, of the picked pod of a workload, or of the
+    /// first ready one, running `command`.
     Shell {
         container: Option<String>,
-        pod: Option<String>,
+        pod: Option<PickedPod>,
+        command: ShellCommand,
     },
 }
 
@@ -958,6 +960,7 @@ impl DetailView {
                     .when(self.fetching, |el| el.child(Spinner::new().xsmall()))
                     .children(self.render_logs_button())
                     .children(self.render_shell_button())
+                    .children(self.render_shell_command_button())
                     .children(self.render_record_button())
                     .children(self.render_unlock_button(theme))
                     .child(
@@ -1314,6 +1317,7 @@ impl DetailView {
             containers,
             default,
             not_running,
+            ..
         }) = shell
         else {
             return Some(
@@ -1363,6 +1367,34 @@ impl DetailView {
                     }
                     menu
                 })
+                .into_any_element(),
+        )
+    }
+
+    /// The button beside Shell that opens the Open Shell with Command dialog, while a shell can
+    /// open: when it cannot, Shell says why. Disabled, saying why, until the pod it would name is
+    /// known.
+    fn render_shell_command_button(&self) -> Option<AnyElement> {
+        let blocked =
+            self.sessions_blocked.is_some() || self.row_writes_paused.is_some() || self.protected;
+        if self.subject == Subject::Other
+            || blocked
+            || (self.shell_check::<OpenShell>(None, None).is_err() && self.shell_picker().is_none())
+        {
+            return None;
+        }
+        let button = Button::new("detail-shell-command")
+            .icon(IconName::SquareTerminal)
+            .xsmall()
+            .ghost();
+        if let Err(why) = self.shell_target(None) {
+            return Some(disabled_with_reason(button, SHELL_WITH_COMMAND, why).into_any_element());
+        }
+        Some(
+            button
+                .accessibility_label(SHELL_WITH_COMMAND)
+                .tooltip(SHELL_WITH_COMMAND)
+                .on_click(registry::on_click(OpenShellWithCommand::default()))
                 .into_any_element(),
         )
     }
@@ -2247,6 +2279,9 @@ pub(in crate::ui) fn container_label(name: &str, init: bool, default: bool) -> S
     }
 }
 
+/// What a row's menu and the pane call the Open Shell with Command dialog.
+pub(in crate::ui) const SHELL_WITH_COMMAND: &str = "Shell with Command…";
+
 /// A Shell picker's entry: a container that is not running (waiting, crash-looping,
 /// terminated) is listed disabled, saying so.
 pub(in crate::ui) fn shell_label(name: &str, default: bool, running: bool) -> String {
@@ -2443,7 +2478,7 @@ mod usage;
 mod ring;
 
 pub(in crate::ui) use actions::{
-    Opening, PROTECTED_NOTE, ShellPod, protected_reason, reason, refused,
+    Opening, PROTECTED_NOTE, PickedPod, ShellPod, protected_reason, reason, refused,
 };
 #[cfg(test)]
 pub(in crate::ui) use cronjob::{JOB_LOOKUP_DEADLINE, TestJobLister};

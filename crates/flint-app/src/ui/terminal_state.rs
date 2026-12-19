@@ -5,6 +5,7 @@
 use flint_core::{ExecState, TerminalSnapshot};
 use gpui_kit::*;
 
+use super::super::shell_command::{ShellCommand, running_words};
 use super::super::terminal_model::{self, failure_words};
 use super::super::view_state::{CursorState, Focus, ShellTabState, TabStatusState};
 use super::TerminalView;
@@ -38,7 +39,7 @@ impl TerminalView {
                 reason: Some(why.clone()),
                 pod_deleted: false,
             },
-            None => status(&self.snapshot.state),
+            None => status(&self.snapshot.state, &self.request.command),
         };
         (status, text)
     }
@@ -52,15 +53,15 @@ impl TerminalView {
 }
 
 /// A shell's state, a failure in the words its banner uses.
-pub fn status(state: &ExecState) -> TabStatusState {
+pub fn status(state: &ExecState, command: &ShellCommand) -> TabStatusState {
     match state {
         ExecState::Connecting => TabStatusState::Connecting,
         ExecState::Running { command } => TabStatusState::Running {
-            command: command.join(" "),
+            command: running_words(command),
         },
         ExecState::Exited { code } => TabStatusState::Exited { code: *code },
         ExecState::Failed(failure) => TabStatusState::Failed {
-            reason: failure_words(failure).0.to_owned(),
+            reason: failure_words(failure, command).0,
         },
         ExecState::Closed => TabStatusState::Closed,
     }
@@ -85,10 +86,13 @@ mod tests {
     use serde_json::json;
 
     use super::{screen_lines, status};
+    use crate::ui::shell_command::ShellCommand;
 
     #[test]
     fn statuses_say_their_state_in_plain_words() {
-        let json = |state: &ExecState| serde_json::to_value(status(state)).unwrap();
+        let json = |state: &ExecState| {
+            serde_json::to_value(status(state, &ShellCommand::default())).unwrap()
+        };
         assert_eq!(json(&ExecState::Connecting), json!({"state": "connecting"}));
         assert_eq!(
             json(&ExecState::Running {

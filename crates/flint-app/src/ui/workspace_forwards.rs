@@ -780,7 +780,7 @@ impl Workspace {
     }
 
     /// The slot and definition `cluster` is on now, as the cluster list shows it.
-    fn slot_on(&self, cluster: &str, cx: &App) -> Option<SlotBinding> {
+    pub(in crate::ui) fn slot_on(&self, cluster: &str, cx: &App) -> Option<SlotBinding> {
         self.cluster_summary(cluster, cx).map(|c| SlotBinding {
             generation: c.generation,
             definition: c.definition,

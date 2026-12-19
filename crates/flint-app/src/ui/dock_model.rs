@@ -555,6 +555,19 @@ pub fn forward_restart_context_changed(context: &str, now: Option<&str>) -> Stri
     )
 }
 
+/// Why a chosen command does not run, or run again, on `context`: it is on another connection than
+/// the command was confirmed on, though it may point at the same server `now` (another user or
+/// credentials, or moved and back).
+pub fn command_context_changed(context: &str, now: Option<&str>) -> String {
+    format!(
+        "the connection of the context {} changed since this command was chosen (it was \
+         re-pointed, or its user or credentials changed), even if it still shows {}. Open the \
+         shell again from the pod to run it on the current connection.",
+        display::single_line(context),
+        server_origin_text(now)
+    )
+}
+
 const FORWARD_AGAIN: &str =
     "Forward the port again from the pod or service to reach the new server.";
 

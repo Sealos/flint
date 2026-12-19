@@ -681,6 +681,8 @@ pub(crate) enum Request {
         /// The server the session is for (its tab's), if it names one: refused if the context
         /// shows another.
         server: ServerExpectation,
+        /// Set for a chosen command: refused unless the context is still on it.
+        on: Option<SlotBinding>,
         reply: oneshot::Sender<Result<(GatedClient, ContextPin), WriteRefusal>>,
     },
     /// [`Self::WriteClient`] for one request of a reviewed write: also the credential of the same
@@ -697,6 +699,8 @@ pub(crate) enum Request {
     CheckWriteGate {
         cluster: ClusterId,
         pin: ContextPin,
+        /// As in [`Self::WriteClient`].
+        on: Option<SlotBinding>,
         reply: oneshot::Sender<Result<(), WriteRefusal>>,
     },
     /// [`Self::CheckWriteGate`] for a write, which also needs the definition pinned at `pin`.
@@ -2657,9 +2661,10 @@ impl CoreHandle {
         // auth plugin again (the cached client may hold it back after a timed-out refresh).
         crate::auth_plugin::retry_now(&request.cluster);
         let (session, channels) = ExecSession::new(request.clone());
-        let client = self.write_client(&request.cluster, request.server.clone());
+        let client = self.write_client(&request.cluster, request.server.clone(), request.on);
         let requests = self.requests.clone();
         let cluster = request.cluster.clone();
+        let on = request.on;
         let admitted = self.bound.clone();
         self.runtime.spawn(async move {
             let client = client.await.and_then(|(client, pin)| match &admitted {
@@ -2669,7 +2674,7 @@ impl CoreHandle {
                 _ => Ok((client, pin)),
             });
             let client = client.map(|(client, pin)| {
-                let launch = launch_check(requests.clone(), cluster.clone(), pin.clone());
+                let launch = launch_check(requests.clone(), cluster.clone(), pin.clone(), on);
                 let check = context_check(requests, cluster, pin);
                 (client, ContextWatch::new(check, launch, RECHECK_EVERY))
             });
@@ -2831,12 +2836,14 @@ impl CoreHandle {
         &self,
         cluster: &str,
         server: Option<Option<String>>,
+        on: Option<SlotBinding>,
     ) -> impl Future<Output = Result<(GatedClient, ContextPin), WriteRefusal>> + Send + 'static
     {
         let (reply, rx) = oneshot::channel();
         let sent = self.requests.push(Request::WriteClient {
             cluster: cluster.to_owned(),
             server: server.into(),
+            on,
             reply,
         });
         async move {
@@ -3570,12 +3577,13 @@ fn context_check(
     })
 }
 
-/// Asks the cluster manager's write gate about `cluster` as pinned at `pin`, each time it is
-/// called. With the core gone, the answer is a refusal.
+/// Asks the cluster manager's write gate about `cluster` as pinned at `pin`, and bound to `on` if
+/// set, each time it is called. With the core gone, the answer is a refusal.
 pub(crate) fn launch_check(
     requests: crate::core_queue::CoreQueue<Request>,
     cluster: ClusterId,
     pin: ContextPin,
+    on: Option<SlotBinding>,
 ) -> LaunchCheck {
     Arc::new(move || {
         let requests = requests.clone();
@@ -3587,6 +3595,7 @@ pub(crate) fn launch_check(
                 .send(Request::CheckWriteGate {
                     cluster,
                     pin,
+                    on,
                     reply,
                 })
                 .await
@@ -3717,7 +3726,7 @@ mod tests {
         flood(&core);
         core.send(marker("one"));
         core.send(Command::SetAppearance(Appearance::Dark));
-        let write = core.write_client("one", None);
+        let write = core.write_client("one", None, None);
         core.send(marker("two"));
         flood(&core);
 

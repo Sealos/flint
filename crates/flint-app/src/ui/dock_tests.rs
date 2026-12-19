@@ -76,6 +76,9 @@ fn shell_request_on(context: &str, pod: &str) -> ShellRequest {
         namespace: "demo".into(),
         pod: pod.into(),
         container: Some("app".into()),
+        command: Default::default(),
+        uid: None,
+        on: None,
     }
 }
 
@@ -537,6 +540,48 @@ async fn session_titles_use_the_same_pattern(cx: &mut TestAppContext) {
         assert_tab_title(cx, window, &dock, id, "Shell", title);
         close(cx, window, id);
     }
+}
+
+// covers UP-41: another command for the same container is another tab, named apart; two long ones
+// that read the same once cut are numbered.
+#[gpui_kit::test]
+async fn shells_running_other_commands_are_told_apart(cx: &mut TestAppContext) {
+    use crate::ui::shell_command::ShellCommand;
+    use crate::ui::terminal_model::BoundPod;
+
+    let (window, dock) = open_dock(cx);
+    let bound = |uid: &str| BoundPod::new(&shell_request().pod, Some(uid)).unwrap();
+    let on = flint_core::SlotBinding {
+        generation: 1,
+        definition: 1,
+    };
+    let running = |text: &str| {
+        shell_request().running(ShellCommand::parse(text).unwrap(), &bound("uid-1"), on)
+    };
+    let (default, _f1) = open_shell(cx, window, &dock);
+    let (sh, _f2) = open_shell_for(cx, window, &dock, running("sh"));
+    let (again, _f) = open_shell_for(cx, window, &dock, running("sh"));
+    assert_eq!(again, sh, "the same command shows its tab");
+    let long = |middle: &str| format!("python3 /opt/{middle}/run-the-tool.py");
+    let (a, _f3) = open_shell_for(cx, window, &dock, running(&long("aaaaaaaaaaaaaaaaaaaa")));
+    let (b, _f4) = open_shell_for(cx, window, &dock, running(&long("bbbbbbbbbbbbbbbbbbbb")));
+    let labels: Vec<_> = [default, sh, a, b]
+        .into_iter()
+        .map(|id| tab_label(cx, window, id).unwrap())
+        .collect();
+    assert!(labels[1].contains("· app · sh"), "{labels:?}");
+    let apart: std::collections::HashSet<_> = labels.iter().collect();
+    assert_eq!(apart.len(), 4, "{labels:?}");
+    assert!(labels[3].contains("#2"), "{labels:?}");
+
+    // The same command in a pod that took the name since is another tab, numbered apart, and the
+    // first pod's live one stays as it is.
+    let replaced = shell_request().running(ShellCommand::parse("sh").unwrap(), &bound("uid-2"), on);
+    let (new, _f5) = open_shell_for(cx, window, &dock, replaced);
+    assert_ne!(new, sh);
+    let label = tab_label(cx, window, new).unwrap();
+    assert!(label.contains("#2"), "{label}");
+    assert_eq!(tab_label(cx, window, sh).as_ref(), Some(&labels[1]));
 }
 
 // covers UP-41, UP-42: a tab names the cluster its session runs on, and so does a shell's
