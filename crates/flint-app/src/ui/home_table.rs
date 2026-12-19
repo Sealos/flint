@@ -849,7 +849,7 @@ fn render_table_row(
                 .items_center()
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
-                .child(div().min_w_0().truncate().child(shown.clone()))
+                .child(cluster_card::cluster_name(shown))
                 .when_some(row.tag, |el, tag| el.child(tag_dot(cluster, tag, theme))),
         )
         .on_click(registry::on_click(SelectCluster {

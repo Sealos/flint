@@ -266,6 +266,10 @@ async fn filtering_and_snoozing_from_the_sidebar_affects_only_the_chosen_alert(
     let beta_actions = format!("alert-actions-{beta}");
     assert!(t.find(cx, alpha_actions.clone()).is_some());
     assert!(t.find(cx, beta_actions.clone()).is_some());
+    assert_eq!(
+        t.label(cx, "alerts-ack-all").as_deref(),
+        Some("Acknowledge all")
+    );
 
     t.click(cx, "alerts-filter-Cluster");
     // All, then alpha.
@@ -283,14 +287,24 @@ async fn filtering_and_snoozing_from_the_sidebar_affects_only_the_chosen_alert(
         assert!(center.tracker.find(&beta).unwrap().snoozed_until.is_none());
         assert_eq!(center.view_count(), 1);
     });
-    assert!(t.find(cx, alpha_actions).is_some());
+    assert!(t.find(cx, alpha_actions.clone()).is_some());
     assert!(
         t.label(cx, format!("alert-row-{alpha}"))
             .unwrap()
             .starts_with("Snoozed: ")
     );
     t.click(cx, "alerts-clear");
+    t.click(cx, "alerts-filter-Cluster");
+    // All, alpha, beta. The snoozed alpha is hidden but still affected.
+    for key in ["down", "down", "down", "enter"] {
+        t.press(cx, key);
+    }
+    assert!(t.find(cx, alpha_actions).is_none());
     assert!(t.find(cx, beta_actions).is_some());
+    assert_eq!(
+        t.label(cx, "alerts-ack-all").as_deref(),
+        Some("Acknowledge all (including 1 snoozed)")
+    );
 }
 
 #[gpui_kit::test]
