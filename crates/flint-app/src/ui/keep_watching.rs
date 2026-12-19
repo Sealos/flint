@@ -538,6 +538,10 @@ mod tests {
             #[cfg(feature = "automation")]
             include_str!("automation/keys.rs"),
             #[cfg(feature = "automation")]
+            include_str!("automation/predicate.rs"),
+            #[cfg(feature = "automation")]
+            include_str!("automation/setup.rs"),
+            #[cfg(feature = "automation")]
             include_str!("automation/protocol.rs"),
             #[cfg(feature = "automation")]
             include_str!("automation/mod.rs"),

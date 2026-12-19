@@ -767,6 +767,7 @@ mod tests {
     use gpui_kit::test::TestAppContextExt as _;
     use serde_json::{Value, json};
 
+    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     use super::{Target, handle_line, write_new_file};
