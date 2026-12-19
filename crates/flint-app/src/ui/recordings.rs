@@ -409,6 +409,18 @@ impl RecordingsView {
         Some(-f32::from(offset))
     }
 
+    /// The first and last line of the open recording's logs in view, as last drawn.
+    #[cfg(test)]
+    pub fn logs_visible_lines(&self) -> Option<(usize, usize)> {
+        let state = self.opened.as_ref()?.log_scroll.0.borrow();
+        let row = f32::from(state.last_item_size?.item.height);
+        let view = f32::from(state.base_handle.bounds().size.height);
+        let top = -f32::from(state.base_handle.offset().y);
+        let first = (top / row).floor() as usize;
+        let last = ((top + view) / row).ceil() as usize;
+        Some((first, last.saturating_sub(1)))
+    }
+
     /// Scrolls the open recording's logs to line `ix`, as a reader would.
     #[cfg(test)]
     pub fn scroll_logs_to(&self, ix: usize) {
@@ -678,7 +690,12 @@ impl RecordingsView {
                         Load::Ready(read) => read.lines.len().checked_sub(1),
                         _ => None,
                     };
-                    opened.place_moment(cx);
+                    // A refresh keeps the reader's place: it only marks the moment's line again.
+                    if first {
+                        opened.place_moment(cx);
+                    } else {
+                        opened.mark_moment();
+                    }
                     if follows && let Some(last) = last {
                         opened
                             .log_scroll
@@ -1466,13 +1483,22 @@ impl Opened {
         to_bottom || self.log_scroll.is_scrolled_to_end().unwrap_or(true)
     }
 
+    /// Finds the line of the moment again in the lines read, without moving the logs.
+    fn mark_moment(&mut self) {
+        if let (Some(at_ms), Load::Ready(read)) = (self.moment, &self.lines) {
+            self.moment_line = line_at(&read.lines, at_ms);
+        }
+    }
+
+    /// Moves the logs to the moment, its line in the middle of the view so the lines leading up
+    /// to it show above it. Near either end of the logs, or when they all fit, the list keeps
+    /// the line as close to the middle as the lines allow. Strict: a line already in view still
+    /// moves, so the lines before it are not left out of view.
     fn place_moment(&mut self, cx: &mut Context<RecordingsView>) {
-        let (Some(at_ms), Load::Ready(read)) = (self.moment, &self.lines) else {
-            return;
-        };
-        self.moment_line = line_at(&read.lines, at_ms);
+        self.mark_moment();
         if let Some(line) = self.moment_line {
-            self.log_scroll.scroll_to_item(line, ScrollStrategy::Top);
+            self.log_scroll
+                .scroll_to_item_strict(line, ScrollStrategy::Center);
         }
         cx.notify();
     }

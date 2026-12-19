@@ -709,6 +709,130 @@ async fn a_running_recording_opens_on_its_newest_lines_and_follows_them(cx: &mut
     assert_eq!(offset(cx), 0.0);
 }
 
+/// `count` lines, one a second, read whole, with one event at each of `events` seconds.
+fn lines_with_events(count: i64, events: &[i64]) -> Stretch {
+    let contents = Contents {
+        lines: (0..count)
+            .map(|i| line(i * 1_000, &format!("line {i}")))
+            .collect(),
+        events: events
+            .iter()
+            .map(|s| event(s * 1_000, "OOMKilled"))
+            .collect(),
+        samples: Vec::new(),
+        gaps: Vec::new(),
+    };
+    let axis = TimeAxis {
+        from_ms: 0,
+        to_ms: count * 1_000,
+    };
+    Stretch {
+        span: axis,
+        view: None,
+        lines: LineUpdate::Replace(LinesRead::first(0, axis.to_ms + 1, contents.lines.clone())),
+        timeline: Timeline::new(axis, contents, &[]),
+    }
+}
+
+// covers UP-112: an event moves the logs so the lines leading up to it show above its line, and
+// it and the lines after it show too; at either end of the logs, or when they all fit, the
+// event's line is simply in view.
+#[gpui_kit::test]
+async fn an_event_shows_the_lines_leading_up_to_it_above_its_line(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+    t.click(cx, ("recording-row", 4usize));
+    // Events in the middle, at the second line, at the last line and after the last line.
+    view.update(cx, |view, cx| {
+        let read = lines_with_events(300, &[150, 1, 299, 450]);
+        view.set_stretch(RecordingId(1), Ok(read), cx)
+    });
+    cx.run_until_parked();
+    let shown = |cx: &mut TestAppContext, event: usize| {
+        view.update(cx, |view, cx| view.show_event(event, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            (v.moment_line().unwrap(), v.logs_visible_lines().unwrap())
+        })
+    };
+    let events = view.read_with(cx, |v, _| match v.timeline() {
+        Some(Load::Ready(timeline)) => timeline.events.clone(),
+        _ => panic!("no timeline"),
+    });
+    let index_of = |s: i64| events.iter().position(|e| e.at_ms == s * 1_000).unwrap();
+
+    let (line, (first, last)) = shown(cx, index_of(150));
+    assert_eq!(line, 150);
+    assert!(
+        first < 150 && 150 < last,
+        "lines on both sides: {first}..{last}"
+    );
+    assert!(150 - first >= 2 && last - 150 >= 2, "{first}..{last}");
+
+    let (line, (first, last)) = shown(cx, index_of(1));
+    assert_eq!(line, 1);
+    assert_eq!(first, 0, "the logs start at their first line");
+    assert!(last > 1);
+
+    let (line, (first, last)) = shown(cx, index_of(299));
+    assert_eq!(line, 299);
+    assert!(first < 299 && last == 299, "{first}..{last}");
+
+    // After the last line, the last line is the moment.
+    let (line, (first, last)) = shown(cx, index_of(450));
+    assert_eq!(line, 299);
+    assert!(first < 299 && last == 299, "{first}..{last}");
+}
+
+// covers UP-112: a log shorter than the view shows whole, the moment's line among it.
+#[gpui_kit::test]
+async fn an_event_in_logs_shorter_than_the_view_shows_them_all(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+    t.click(cx, ("recording-row", 4usize));
+    view.update(cx, |view, cx| {
+        view.set_stretch(RecordingId(1), Ok(lines_with_events(3, &[1])), cx)
+    });
+    cx.run_until_parked();
+    view.update(cx, |view, cx| view.show_event(0, cx));
+    cx.run_until_parked();
+    let (moment, (first, last)) = view.read_with(cx, |v, _| {
+        (v.moment_line().unwrap(), v.logs_visible_lines().unwrap())
+    });
+    assert_eq!((moment, first), (1, 0));
+    assert!(last >= 2);
+}
+
+// covers UP-112: a live refresh keeps the place the reader scrolled to, and the moment's line.
+#[gpui_kit::test]
+async fn a_refresh_keeps_the_readers_place_and_the_highlighted_line(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+    t.click(cx, ("recording-row", 4usize));
+    let read = || lines_with_events(300, &[150]);
+    view.update(cx, |view, cx| {
+        view.set_stretch(RecordingId(1), Ok(read()), cx)
+    });
+    cx.run_until_parked();
+    view.update(cx, |view, cx| view.show_event(0, cx));
+    cx.run_until_parked();
+    view.update(cx, |view, cx| {
+        view.scroll_logs_to(10);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let before = view.read_with(cx, |v, _| v.logs_offset());
+    view.update(cx, |view, cx| {
+        view.set_stretch(RecordingId(1), Ok(read()), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.logs_offset()), before);
+    assert_eq!(view.read_with(cx, |v, _| v.moment_line()), Some(150));
+}
+
 #[test]
 fn state_colors_map_live_paused_and_starred() {
     let theme = gpui_kit::component::Theme::default();
