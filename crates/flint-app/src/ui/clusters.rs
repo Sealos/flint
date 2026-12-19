@@ -153,6 +153,9 @@ pub struct ClustersModel {
     /// States set by tests in place of the core's store.
     #[cfg(test)]
     presence_for_test: HashMap<ClusterId, Coverage>,
+    /// Feeds set by tests in place of the core's telemetry, one per cluster.
+    #[cfg(test)]
+    feed_for_test: HashMap<ClusterId, ClusterTelemetry>,
     /// Whether a test fed the model a cluster's state itself, in place of the core: each
     /// cluster's state then comes from a stand-in for the core's store (`clusters_tests.rs`).
     #[cfg(test)]
@@ -240,6 +243,8 @@ impl ClustersModel {
             keep_watching: Arc::default(),
             #[cfg(test)]
             presence_for_test: HashMap::new(),
+            #[cfg(test)]
+            feed_for_test: HashMap::new(),
             #[cfg(test)]
             fed_for_test: false,
             auto_recordings: Default::default(),
@@ -716,6 +721,25 @@ impl ClustersModel {
         self.presence_for_test.insert(cluster.to_owned(), presence);
     }
 
+    /// Gives `cluster` a first read as the core's feed would: a checked snapshot of its current
+    /// generation, for tests.
+    #[cfg(test)]
+    pub(in crate::ui) fn publish_first_read_for_test(&mut self, cluster: &str) {
+        use flint_core::telemetry::Availability;
+        let Some(generation) = self
+            .clusters
+            .iter()
+            .find(|c| c.info.name == cluster)
+            .map(|c| c.generation)
+        else {
+            return;
+        };
+        let mut feed =
+            ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+        feed.generation = generation;
+        self.feed_for_test.insert(cluster.to_owned(), feed);
+    }
+
     pub(super) fn first_read_due(&self) -> bool {
         self.first_reads.borrow_mut().due(Instant::now())
     }
@@ -774,8 +798,10 @@ impl ClustersModel {
             }
             _ => coverage.display_phase(self.read_phase(cluster, coverage, feed.as_ref())),
         };
-        let problems = feed
-            .as_ref()
+        // A row that says "unavailable" carries no badge from the feed that stopped.
+        let problems = (phase != ReadPhase::TimedOut)
+            .then_some(())
+            .and(feed.as_ref())
             .and_then(|feed| self.counts_for(cluster, feed))
             .and_then(ProblemBadge::from_counts);
         (phase, problems)
@@ -830,6 +856,10 @@ impl ClustersModel {
     ) -> Option<ClusterTelemetry> {
         if !coverage.watching() {
             return None;
+        }
+        #[cfg(test)]
+        if let Some(feed) = self.feed_for_test.get(&cluster.info.name) {
+            return Some(feed.clone());
         }
         self.core
             .cluster_status(&cluster.info.name)

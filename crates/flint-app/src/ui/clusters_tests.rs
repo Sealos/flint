@@ -792,6 +792,79 @@ async fn a_background_watch_agrees_with_its_badge_in_both_sidebar_widths(cx: &mu
     );
 }
 
+// A row that says "unavailable" shows no problem badge from the feed that stopped; Home drops its
+// counts the same way. A carried feed that is still inside its deadline keeps the badge.
+#[gpui_kit::test]
+async fn an_unavailable_sidebar_row_hides_its_problem_badge(cx: &mut TestAppContext) {
+    use super::{Coverage, ReadPhase};
+    use flint_core::cluster_status::FeedSource;
+    use flint_core::problems::{Problem, ProblemId, ProblemKind, ProblemSubject};
+    use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck};
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.model.update(cx, |m, _| {
+        let beta = m
+            .clusters
+            .iter()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap()
+            .clone();
+        let coverage = Coverage::Watching {
+            source: FeedSource::Kept,
+        };
+        m.set_presence_for_test("kind-beta", coverage.clone());
+        let mut feed =
+            ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+        feed.generation = beta.generation;
+        let snapshot = Arc::make_mut(&mut feed.snapshot);
+        snapshot.cluster = "kind-beta".into();
+        snapshot.problems = [Problem {
+            id: ProblemId {
+                cluster: "kind-beta".into(),
+                kind: ProblemKind::CrashLoop,
+                subject: ProblemSubject::Pod {
+                    namespace: "demo".into(),
+                    name: "api".into(),
+                    uid: None,
+                },
+            },
+            owner: None,
+            owner_known: true,
+            configured_hold_down: None,
+            affected: 1,
+            reason: None,
+            since: None,
+            detail: None,
+        }]
+        .into();
+        snapshot.unchecked.clear();
+        for (_, check) in &mut snapshot.kinds {
+            *check = KindCheck::Current;
+        }
+        snapshot.recount_problems();
+        // Carried values from an earlier feed: starting, not yet checked.
+        feed.carried = true;
+        m.feed_for_test.insert("kind-beta".into(), feed);
+
+        let (phase, badge) = m.sidebar_read(&beta, &coverage);
+        assert_eq!(phase, ReadPhase::Starting);
+        assert!(badge.is_some(), "inside the deadline the badge stays");
+
+        let mut reads = super::FirstReads::default();
+        let feed = m.feed_for_test.get("kind-beta").cloned();
+        reads.observe(
+            &beta,
+            &coverage,
+            feed.as_ref(),
+            std::time::Instant::now() - super::FEED_START_TIMEOUT,
+        );
+        *m.first_reads.borrow_mut() = reads;
+        let (phase, badge) = m.sidebar_read(&beta, &coverage);
+        assert_eq!(phase, ReadPhase::TimedOut);
+        assert_eq!(badge, None, "unavailable shows no badge");
+    });
+}
+
 // The owner saw rows jump as a cluster connected: a connecting row had no chip under its name
 // while watching ones did. Every state keeps the chip's slot, filled or empty.
 #[gpui_kit::test]
