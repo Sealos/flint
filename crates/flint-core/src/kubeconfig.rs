@@ -59,11 +59,23 @@ impl ContextInfo {
     }
 }
 
+/// A name defined by two kubeconfig files. Only the first definition is effective.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowedEntry {
+    pub kind: &'static str,
+    pub name: String,
+    pub winner: PathBuf,
+    pub ignored: PathBuf,
+    /// Sanitized origin when the winning entry resolves to an API server.
+    pub origin: Option<String>,
+}
+
 /// The result of loading every kubeconfig source.
 #[derive(Debug, Clone, Default)]
 pub struct LoadedKubeconfig {
     /// The merged config used to build clients.
     pub merged: Kubeconfig,
+    pub shadowed: Vec<ShadowedEntry>,
     /// Contexts in merge order.
     pub contexts: Vec<ContextInfo>,
     /// Every path Flint looked at, existing or not. These are the files to watch, and the list
@@ -237,6 +249,8 @@ pub fn load(paths: &[PathBuf]) -> LoadedKubeconfig {
     let mut contexts = Vec::new();
     let mut errors = Vec::new();
     let mut defines = Vec::new();
+    let mut shadowed = Vec::new();
+    let mut context_sources = HashMap::new();
     let mut cluster_sources = HashMap::new();
     let mut user_sources = HashMap::new();
     let mut blank = Vec::new();
@@ -271,21 +285,34 @@ pub fn load(paths: &[PathBuf]) -> LoadedKubeconfig {
             path.clone(),
             config.contexts.iter().map(|c| c.name.clone()).collect(),
         ));
+        let mut record = |kind, name: &str, sources: &mut HashMap<String, PathBuf>| {
+            if let Some(winner) = sources.get(name) {
+                if winner == path {
+                    return false;
+                }
+                shadowed.push(ShadowedEntry {
+                    kind,
+                    name: name.to_owned(),
+                    winner: winner.clone(),
+                    ignored: path.clone(),
+                    origin: None,
+                });
+                false
+            } else {
+                sources.insert(name.to_owned(), path.clone());
+                true
+            }
+        };
         for cluster in &config.clusters {
-            cluster_sources
-                .entry(cluster.name.clone())
-                .or_insert_with(|| path.clone());
+            record("cluster", &cluster.name, &mut cluster_sources);
         }
         for user in &config.auth_infos {
-            user_sources
-                .entry(user.name.clone())
-                .or_insert_with(|| path.clone());
+            record("user", &user.name, &mut user_sources);
         }
-        let known: HashSet<String> = merged.contexts.iter().map(|c| c.name.clone()).collect();
         let new_contexts: Vec<NamedContext> = config
             .contexts
             .iter()
-            .filter(|c| !known.contains(&c.name))
+            .filter(|c| record("context", &c.name, &mut context_sources))
             .cloned()
             .collect();
         merged = match merged.merge(config) {
@@ -314,14 +341,16 @@ pub fn load(paths: &[PathBuf]) -> LoadedKubeconfig {
         crate::connection::proxy::ProxyEnvironment::current_with_generation();
     // Once per distinct proxy URL in a load, since each one with an account reads the route key.
     let mut identities: HashMap<String, String> = HashMap::new();
+    let clusters_by_name: HashMap<_, _> = merged
+        .clusters
+        .iter()
+        .filter_map(|c| Some((c.name.as_str(), c.cluster.as_ref()?)))
+        .collect();
     for info in &mut contexts {
-        let entry = info.cluster.as_ref().and_then(|cluster| {
-            merged
-                .clusters
-                .iter()
-                .find(|c| &c.name == cluster)
-                .and_then(|c| c.cluster.as_ref())
-        });
+        let entry = info
+            .cluster
+            .as_deref()
+            .and_then(|name| clusters_by_name.get(name));
         info.server = entry.and_then(|c| c.server.clone());
         info.proxy_url = crate::connection::proxy::chosen(
             entry.and_then(|c| c.proxy_url.as_deref()),
@@ -335,7 +364,21 @@ pub fn load(paths: &[PathBuf]) -> LoadedKubeconfig {
                 .clone()
         });
     }
+    if !shadowed.is_empty() {
+        let contexts_by_name: HashMap<_, _> =
+            contexts.iter().map(|c| (c.name.as_str(), c)).collect();
+        for entry in &mut shadowed {
+            let name = entry.name.as_str();
+            let server = match entry.kind {
+                "cluster" => clusters_by_name.get(name).and_then(|c| c.server.as_deref()),
+                "context" => contexts_by_name.get(name).and_then(|c| c.server.as_deref()),
+                _ => None,
+            };
+            entry.origin = server.map(crate::redact::server_origin);
+        }
+    }
     LoadedKubeconfig {
+        shadowed,
         merged,
         contexts,
         paths: paths.to_vec(),
@@ -1559,6 +1602,24 @@ mod tests {
         assert_eq!(prod.user.as_deref(), Some("u2"));
         assert_eq!(prod.server.as_deref(), Some("https://first.example"));
         assert_eq!(loaded.cluster_sources["c1"], first, "the entry that won");
+        for (kind, name) in [("cluster", "c1"), ("context", "shared")] {
+            let item = loaded
+                .shadowed
+                .iter()
+                .find(|e| e.kind == kind && e.name == name)
+                .unwrap();
+            assert_eq!(item.winner, first);
+            assert_eq!(item.ignored, second);
+            assert_eq!(item.origin.as_deref(), Some("https://first.example"));
+        }
+
+        let user = loaded
+            .shadowed
+            .iter()
+            .find(|e| e.kind == "user" && e.name == "u1")
+            .unwrap();
+        assert_eq!(user.origin, None);
+        assert!(load(&[first.clone(), first]).shadowed.is_empty());
 
         let dev = loaded.context("dev").unwrap();
         assert_eq!(dev.server_host(), Some("dev.example:6443"));

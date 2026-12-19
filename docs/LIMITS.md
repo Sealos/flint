@@ -27,9 +27,8 @@ Behaviour that is accepted for now. Each entry says what happens and what stays 
   (`instance.sock` in the config directory), uses different kubeconfig files (`KUBECONFIG`), or waits more than a
   few seconds for the running app to show a window starts a second app. On Linux such a second app, having no
   socket of its own, quits when its last window closes, watches or not.
-- **Closing the last window keeps a selected cluster selected when it has a keep-watching choice.** A selected
-  cluster with no choice is disconnected, but one set for the session or saved (even when off) stays selected and
-  connected until Quit, because disconnecting would end a choice for the session.
+- **Closing the last window disconnects the selected cluster when watching is off.** A session
+  choice to stop watching stays in effect, even when a saved watch exists.
 - **Disconnect keeps a saved Keep Watching.** A cluster whose saved choice is on goes back to background watching,
   with its saved background sign-in, unless you stopped it for this session (it then stays off). Stop Watching ends
   it. A choice to watch for the session alone, and a cluster with no saved choice, end with the disconnect.

@@ -324,6 +324,19 @@ impl AdmittedMember {
     }
 }
 
+/// A tab showing no server is still a specific expectation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ServerExpectation {
+    Current,
+    Shown(Option<String>),
+}
+
+impl From<Option<Option<String>>> for ServerExpectation {
+    fn from(server: Option<Option<String>>) -> Self {
+        server.map_or(Self::Current, Self::Shown)
+    }
+}
+
 /// Requests that carry a reply channel or come from a [`Subscription`].
 pub(crate) enum Request {
     /// Each cluster's keep-watching toggle.
@@ -555,8 +568,8 @@ pub(crate) enum Request {
         id: u64,
         cluster: ClusterId,
         /// The server the session is for, as the context showed it when the tab opened (its
-        /// label); `None` for whatever the context shows when the core takes the request.
-        server: Option<Option<String>>,
+        /// label); `Current` for whatever the context shows when the core takes the request.
+        server: ServerExpectation,
         /// Set for a running set's tab: the session is pinned to what was admitted.
         member: Option<AdmittedMember>,
         /// What the tab's object was read on, when the session must be on exactly that.
@@ -626,14 +639,14 @@ pub(crate) enum Request {
         cluster: ClusterId,
         /// The server the session is for (its tab's), if it names one: refused if the context
         /// shows another.
-        server: Option<Option<String>>,
+        server: ServerExpectation,
         reply: oneshot::Sender<Result<(GatedClient, ContextPin), WriteRefusal>>,
     },
     /// [`Self::WriteClient`] for one request of a reviewed write: also the credential of the same
     /// connection as the client.
     BoundWriteClient {
         cluster: ClusterId,
-        server: Option<Option<String>>,
+        server: ServerExpectation,
         /// Set for a request on behalf of a view: refused unless the context is still on it.
         on: Option<SlotBinding>,
         reply: oneshot::Sender<Result<BoundWriteClient, WriteError>>,
@@ -654,7 +667,7 @@ pub(crate) enum Request {
     /// Admits a port-forward on the cluster's current connection.
     AdmitForward {
         cluster: ClusterId,
-        server: Option<Option<String>>,
+        server: ServerExpectation,
         /// The slot it was asked for on ([`ForwardRequest::on`]).
         ///
         /// [`ForwardRequest::on`]: crate::port_forward::ForwardRequest::on
@@ -1000,6 +1013,7 @@ pub struct ForwardReconnect {
 /// The full cluster list. Sent whole whenever kubeconfig is (re)loaded.
 #[derive(Debug, Clone, Default)]
 pub struct ClustersSnapshot {
+    pub shadowed: Vec<crate::kubeconfig::ShadowedEntry>,
     pub clusters: Vec<ClusterSummary>,
     /// Kubeconfig files that could not be read or parsed. The error text may quote the file;
     /// show it through [`crate::redact::safe_error_summary`].
@@ -2314,7 +2328,7 @@ impl CoreHandle {
         let _ = self.requests.push(Request::OpenLogs {
             id,
             cluster: cluster.to_owned(),
-            server: server.clone(),
+            server: server.clone().into(),
             member: self.bound.as_deref().cloned(),
             read_on: read_on.clone(),
             disconnects: self.disconnects.of(cluster),
@@ -2563,7 +2577,7 @@ impl CoreHandle {
             let (reply, answer) = oneshot::channel();
             let asked = requests.send(Request::AdmitForward {
                 cluster: request.cluster.clone(),
-                server: request.server.clone(),
+                server: request.server.clone().into(),
                 on: request.on,
                 target: format!(
                     "{} port {} in {}",
@@ -2710,7 +2724,7 @@ impl CoreHandle {
         let (reply, rx) = oneshot::channel();
         let sent = self.requests.push(Request::WriteClient {
             cluster: cluster.to_owned(),
-            server,
+            server: server.into(),
             reply,
         });
         async move {
@@ -2727,7 +2741,7 @@ impl CoreHandle {
     pub(crate) fn bound_write_client(
         &self,
         cluster: &str,
-        server: Option<Option<String>>,
+        server: ServerExpectation,
         on: Option<SlotBinding>,
     ) -> impl Future<Output = Result<BoundWriteClient, WriteError>> + Send + 'static {
         let (reply, rx) = oneshot::channel();

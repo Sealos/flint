@@ -152,7 +152,7 @@ fn keeps(view: Option<&KeepWatchView>) -> bool {
 }
 
 /// Ends what only the window was holding: the running set, and the selected cluster when it has
-/// no keep-watching choice at all. With no window nobody is looking at them, and only the
+/// no watch or an explicit Off. With no window nobody is looking at them, and only the
 /// clusters chosen to be kept watching should still be read (UP-91).
 fn release_foreground(cx: &mut App) {
     let Some(model) = cx.try_global::<Background>().map(|bg| bg.model.clone()) else {
@@ -171,10 +171,10 @@ fn release_foreground(cx: &mut App) {
 }
 
 /// Whether closing the last window disconnects the selected cluster with keep-watching `view`.
-/// Disconnecting ends a choice for the session to keep it watching (a saved one stays), so a
-/// cluster with any choice stays selected instead: watching, saved on, or set for this session.
+/// Disconnect preserves an explicit Off for this session. Keep pending sign-ins and paused
+/// watches intact because disconnecting those can revoke an active choice.
 pub fn released_on_close(view: Option<&KeepWatchView>) -> bool {
-    !keeps(view) && view.is_none_or(|view| !view.saved && view.session.is_none())
+    view.is_none_or(|view| view.status == KeepWatching::Off)
 }
 
 /// Posts the notice, once per run.
