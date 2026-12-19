@@ -98,6 +98,9 @@ pub struct Stretch {
     pub view: Option<TimeAxis>,
     pub timeline: Timeline,
     pub lines: LineUpdate,
+    /// Whether this is a refresh of the view already shown, not a read of another stretch after
+    /// zoom or pan.
+    pub refresh: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -409,6 +412,22 @@ impl RecordingsView {
         Some(-f32::from(offset))
     }
 
+    /// The first and last line of the open recording's logs in view, as last drawn.
+    #[cfg(test)]
+    pub fn logs_visible_lines(&self) -> Option<(usize, usize)> {
+        let opened = self.opened.as_ref()?;
+        let Load::Ready(read) = &opened.lines else {
+            return None;
+        };
+        let state = opened.log_scroll.0.borrow();
+        let row = f32::from(state.last_item_size?.contents.height) / read.lines.len() as f32;
+        let view = f32::from(state.base_handle.bounds().size.height);
+        let top = -f32::from(state.base_handle.offset().y);
+        let first = (top / row).floor() as usize;
+        let last = ((top + view) / row).ceil() as usize;
+        Some((first, last.saturating_sub(1)))
+    }
+
     /// Scrolls the open recording's logs to line `ix`, as a reader would.
     #[cfg(test)]
     pub fn scroll_logs_to(&self, ix: usize) {
@@ -673,12 +692,24 @@ impl RecordingsView {
                     let follows = opened.summary.running()
                         && opened.moment.is_none()
                         && (first || opened.logs_at_end());
+                    // A refresh of the view keeps the reader's place, on the same line even when
+                    // the read dropped or added lines in front. A first read, zoom or pan has
+                    // the moment shown again.
+                    let place = first || !stretch.refresh;
+                    let top = if place { None } else { opened.top_line() };
                     opened.apply_lines(shown, stretch.lines);
                     let last = match &opened.lines {
                         Load::Ready(read) => read.lines.len().checked_sub(1),
                         _ => None,
                     };
-                    opened.place_moment(cx);
+                    if place {
+                        opened.place_moment(cx);
+                    } else {
+                        opened.mark_moment();
+                        if let Some((was, top)) = top {
+                            opened.keep_top_line(was, &top);
+                        }
+                    }
                     if follows && let Some(last) = last {
                         opened
                             .log_scroll
@@ -1466,13 +1497,54 @@ impl Opened {
         to_bottom || self.log_scroll.is_scrolled_to_end().unwrap_or(true)
     }
 
-    fn place_moment(&mut self, cx: &mut Context<RecordingsView>) {
-        let (Some(at_ms), Load::Ready(read)) = (self.moment, &self.lines) else {
+    /// The line at the top of the logs in view, as last drawn.
+    fn top_line(&self) -> Option<(usize, StoredLine)> {
+        let Load::Ready(read) = &self.lines else {
+            return None;
+        };
+        let state = self.log_scroll.0.borrow();
+        let row = f32::from(state.last_item_size?.contents.height) / read.lines.len() as f32;
+        let top = -f32::from(state.base_handle.offset().y);
+        if top <= 0.0 || !row.is_normal() {
+            return None;
+        }
+        let ix = (top / row).floor() as usize;
+        read.lines.get(ix).map(|line| (ix, line.clone()))
+    }
+
+    /// Scrolls the logs to put `top`, the line that was at row `was`, at the top of the view
+    /// again, when a read moved it to another row.
+    fn keep_top_line(&mut self, was: usize, top: &StoredLine) {
+        let Load::Ready(read) = &self.lines else {
             return;
         };
-        self.moment_line = line_at(&read.lines, at_ms);
+        if let Some(ix) = read
+            .lines
+            .iter()
+            .position(|line| line == top)
+            .filter(|ix| *ix != was)
+        {
+            self.log_scroll
+                .scroll_to_item_strict(ix, ScrollStrategy::Top);
+        }
+    }
+
+    /// Finds the line of the moment again in the lines read, without moving the logs.
+    fn mark_moment(&mut self) {
+        if let (Some(at_ms), Load::Ready(read)) = (self.moment, &self.lines) {
+            self.moment_line = line_at(&read.lines, at_ms);
+        }
+    }
+
+    /// Moves the logs to the moment, its line in the middle of the view so the lines leading up
+    /// to it show above it. Near either end of the logs, or when they all fit, the list keeps
+    /// the line as close to the middle as the lines allow. Strict: a line already in view still
+    /// moves, so the lines before it are not left out of view.
+    fn place_moment(&mut self, cx: &mut Context<RecordingsView>) {
+        self.mark_moment();
         if let Some(line) = self.moment_line {
-            self.log_scroll.scroll_to_item(line, ScrollStrategy::Top);
+            self.log_scroll
+                .scroll_to_item_strict(line, ScrollStrategy::Center);
         }
         cx.notify();
     }
@@ -1608,6 +1680,7 @@ async fn read_stretch(core: &CoreHandle, ask: StretchAsk) -> Result<Stretch, Str
         span,
         view,
         timeline: Timeline::new(shown, contents, &usage),
+        refresh: ask.previous.is_some(),
         lines,
     })
 }
