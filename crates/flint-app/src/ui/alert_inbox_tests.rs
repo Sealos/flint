@@ -266,6 +266,10 @@ async fn filtering_and_snoozing_from_the_sidebar_affects_only_the_chosen_alert(
     let beta_actions = format!("alert-actions-{beta}");
     assert!(t.find(cx, alpha_actions.clone()).is_some());
     assert!(t.find(cx, beta_actions.clone()).is_some());
+    assert_eq!(
+        t.label(cx, "alerts-ack-all").as_deref(),
+        Some("Acknowledge all")
+    );
 
     t.click(cx, "alerts-filter-Cluster");
     // All, then alpha.

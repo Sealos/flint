@@ -887,6 +887,9 @@ async fn draws_metrics_and_an_unavailable_reason_on_their_own_cards(cx: &mut Tes
         let header = window.find("set-card-open-a");
         assert_eq!(header.label(), Some(format!("Open {shown}").as_str()));
         assert_eq!(header.description(), None);
+        let prefix = format!("{shown}, ");
+        assert!(window.find("set-card-a-failing_pods").label().unwrap().starts_with(&prefix));
+        assert!(!window.find("set-total-failing_pods").label().unwrap().starts_with(&prefix));
         for (id, label) in [
             ("set-card-cpu-a", "CPU: 250m · 25%, last 4 min"),
             ("set-card-memory-a", "Memory: 64 MiB, Collecting"),
