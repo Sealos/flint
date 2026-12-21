@@ -49,16 +49,16 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   is listed as not watched, with Open and Keep Watching; Keep Watching asks for background sign-in consent as the row
   menu does. With no cluster kept watching, every context is listed. The home screen connects nothing. Clusters in a
   set are not grouped.
-- Home leads with critical and warning counts, then shows coverage, for example "3 watched · 2 fully checked · 1 needs sign-in"
+- Home leads with critical and warning counts, then shows coverage, for example "3 watched · 2 fully checked · 1 sign-in needed"
   (clusters read in part or still starting get a count of their own), then the Kubernetes versions read, for example
   "Kubernetes 1.37 (2), 1.35 (1) · Behind 1.37: homelab · 2 not read yet". Each count is a link, and one of 0 is plain
   text. Critical and warnings go to the first such problem in the list. Not checked, fully checked, partly checked,
-  starting, need sign-in, unavailable, not read yet and each version show only the clusters they count, as cards or in
+  starting, sign-in needed, unavailable, not read yet and each version show only the clusters they count, as cards or in
   the table, with healthy ones unfolded; this replaces any other filter, the sidebar's included. The link is then
-  underlined and the Watched heading names the filter with Clear filters; clicking the link again also clears it.
+  underlined and the Watched heading names the filter with Clear Filters; clicking the link again also clears it.
   Watched shows every watched cluster again and goes to the first. Each name after Behind goes to that cluster's card.
   While a cluster set of more than five is open on Home (UP-83), the counts cover its members only and the links keep
-  that set's filter; Clear filters leaves the set. They say how many members are not watched, and with none watched a
+  that set's filter; Clear Filters leaves the set. They say how many members are not watched, and with none watched a
   line saying so stands in their place.
   None of them connects a cluster or starts a sign-in. Each card says how old its data is ("updated just now" while its cluster is read, "updated
   12 min ago" once it can no longer be read), in amber from two minutes on. Cards are ordered worst problem first, then by problem count;
@@ -290,7 +290,7 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   says whether it is connecting, streaming, reconnecting (and which attempt), waiting for a pod that isn't scheduled
   yet or a container that hasn't started (and why, such as `ImagePullBackOff`), waiting for a crash-looping container
   to restart (back-off) or ended, and why in plain words (no permission, can't reach the API server). Show details
-  reveals the full error with credentials hidden, and Copy error copies it. A permission refusal offers Copy error
+  reveals the full error with credentials hidden, and Copy Error copies it. A permission refusal offers Copy Error
   instead of Reconnect. The tab distinguishes an unreachable node from an unreachable API server. Once a stream has
   ended there is nothing to pause. A previous instance whose log cannot be read says so (the container may have
   been removed), with Reconnect, instead of showing the kubelet's answer as a line. The toolbar
@@ -316,9 +316,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   the output. Images without `bash` fall back to `sh`. The tab says whether the shell is connecting, running, exited
   (with its exit code) or failed (and why, once, in plain words such as "You don't have permission to open a shell
   in this pod." or "Flint couldn't sign in to the cluster."). Show details reveals the full error with credentials
-  hidden, and Copy error copies it. The output stays readable and copyable until I close the tab. Restart shell
+  hidden, and Copy Error copies it. The output stays readable and copyable until I close the tab. Restart Shell
   (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it, on the API server the tab was
-  opened on: if the context points at another server since, Restart shell is refused, naming both. The tab, the tab
+  opened on: if the context points at another server since, Restart Shell is refused, naming both. The tab, the tab
   list and the toolbar name the cluster and the namespace the shell runs in, and two clusters never read the same.
   Pasting anything with a line break (one line ending in Return too) into a shell that would run it as it arrives
   asks first, naming the pod, namespace and cluster and showing what runs; Enter cancels. A huge clipboard is
@@ -329,11 +329,11 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   closes, opening nothing, if the pod it names is gone or replaced, even by one with the same name, or the connection
   changes. Open lists a workload's pods again, and Flint reads the named pod once more before it sends the command: if
   that pod was replaced, is gone or can't be read (my access may not allow it), nothing is sent and the tab says why.
-  Restart shell makes the same check for the pod its tab was opened in, and says to open the shell again from the new
+  Restart Shell makes the same check for the pod its tab was opened in, and says to open the shell again from the new
   pod. A pod replaced after that read is not caught, since Kubernetes takes only the pod's name; the read is at most 2
   seconds old when Flint starts to send the command, and Flint gives up after three checks that take longer. The
   command also runs only on the connection I confirmed it on: once the context has another server, user or
-  credentials, Open and Restart shell send nothing and say to open the shell again. The same command in a replacement
+  credentials, Open and Restart Shell send nothing and say to open the shell again. The same command in a replacement
   pod, or on another connection, gets a tab of its own. Flint does not save the command; the cluster's audit log may.
 - Tests: unit (terminal model, session logic, key encoding, colors, grid size), cluster, ui.
 
@@ -362,9 +362,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   or show stays in view, also when the window is resized, and the tab list (Shift-Cmd-J, or the button at the
   strip's end) shows every tab with its kind, cluster and status. Accessible tab labels also name the kind.
   Opening the same logs or shell again shows its tab while it runs. Once it ended or failed, a fresh tab opens
-  beside it, and Reconnect (logs) or Restart shell starts it again in a new tab beside it, keeping the ended one's
+  beside it, and Reconnect (logs) or Restart Shell starts it again in a new tab beside it, keeping the ended one's
   output. A failed tab shows its plain headline, with the server's own text behind Show details (also in the command
-  palette as Toggle Tab Error Details) and in Copy error. An empty dock says
+  palette as Toggle Tab Error Details) and in Copy Error. An empty dock says
   how to open logs or a shell. Log tabs share one memory budget (`log_total_mib`): over it, the tabs I looked at least
   recently drop their oldest lines first, never the one shown, keep streaming, and say "Older lines dropped to save
   memory". An ended tab can give back all its lines, and then says "All lines dropped to save memory."
@@ -500,13 +500,13 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   the node check after listing stops it), may still be terminating. After a scale to another count, a rollout restart or
   an applied YAML edit that changes the spec of a Deployment, StatefulSet or DaemonSet, a strip follows the rollout by
   reading the object only (never writing again), through the connection the change was confirmed on: it says how far the
-  rollout has got, in the window the change was confirmed in, with Stop following for that rollout alone (and Stop all
+  rollout has got, in the window the change was confirmed in, with Stop Following for that rollout alone (and Stop all
   (N) for that window's rollouts once it follows more than one; other windows' rollouts go on). The done notice then
   says it finished, failed (in the controller's words), is stuck after 10 minutes, or was not rolled out: a new pod
   template on a paused Deployment, or on a StatefulSet or DaemonSet updated OnDelete, keeps the old pods until it is
   resumed or they are deleted. An edit of metadata only, or a scale to the same count, is not followed. Following stops,
   saying why, if the object is changed again, replaced or deleted, or the cluster is locked, disconnected or its
-  connection changes; it stops silently on Stop following or Stop all, when the same object is written again, or when
+  connection changes; it stops silently on Stop Following or Stop all, when the same object is written again, or when
   the window closes.
 - Tests: cluster, ui, e2e (`rollout_follow.rs`: a rollout that finishes, fails or stalls; a template held by a paused
   Deployment or an OnDelete StatefulSet; metadata-only edits and same-count scales not followed; a disconnect, a new
@@ -927,7 +927,7 @@ Deferred until cluster sets are scheduled (#199).
   next one's, all named. So it does for one whose turn came more than 60 s
   after its click. A changed definition, server or program of any cluster in the queue, one already signed in or passed
   over included, stops all of it: the files are read again for all of them right before each start. A failed sign-in is
-  that cluster's alone. Nothing starts after a click on Stop, and the rows keep each cluster's own Sign in once. The tooltip of every Sign in button says
+  that cluster's alone. Nothing starts after a click on Stop, and the rows keep each cluster's own Sign In Once. The tooltip of every Sign in button says
   that nothing is saved and nothing runs the command again, or, for a cluster with background sign-in allowed, that
   signing in resumes it. Once over, Home says
   which clusters signed in, which failed, and which are reachable but can't have every kind checked (#1306).
@@ -955,21 +955,21 @@ Deferred until cluster sets are scheduled (#199).
 - Filter by cluster, saved set, namespace, workload, problem, time and severity. The view groups alerts by cluster, with critical
   problems first. Each row shows how long ago it was raised. Snoozed and acknowledged alerts stay visible.
   **Several clusters** holds fleet summaries. Alerts from a changed context are listed separately,
-  excluded from current sets and unavailable to open. **Incident history** on a row shows the
-  cluster's retained events newest first. **Back to alerts** restores the filters.
-  **Copy handover** copies the visible incidents as plain text with names, times, counts and Flint's own
+  excluded from current sets and unavailable to open. **Incident History** on a row shows the
+  cluster's retained events newest first. **Back to Alerts** restores the filters.
+  **Copy Handover** copies the visible incidents as plain text with names, times, counts and Flint's own
   descriptions. It excludes notification text, server URLs and recording contents.
 - Each row's **Actions** menu offers **Open**, **Acknowledge**, **Snooze 1 h**, **Snooze 4 h**,
   **Snooze 24 h** (or **Unsnooze**) and **Investigate with agent** when available.
   When the alert matches a live problem, its menu also offers the problem row's Logs, Previous Logs and Record actions where supported.
   Snoozing removes only that entry from the badge until the snooze ends. New problems still notify.
-  **Acknowledge all** applies across clusters, including alerts hidden by filters.
+  **Acknowledge All** applies across clusters, including alerts hidden by filters.
 - Alert history includes clusters with alerts off and lasts up to 30 days, subject to limits of 4096 events
   and 4 MiB on disk. A problem that returns on the same object after resolution counts as a recurrence.
   Each entry says when it was raised. One from an earlier run says so too, keeps its acknowledgement and
   snooze, and shows once its context points at the API server it was raised on; opening it goes to that context only while it still does. A
   history file that cannot be read starts the view empty and never stops Flint from starting.
-- **Send test notification** in Settings > Alerts (or the command palette, which opens that page) works even with desktop alerts off, and never asks the system for permission: only turning notifications on does. Settings shows the system's answer beside the test button and reports delivery for real alerts separately. The last permission answer and the last real delivery stay shown after alerts are turned off; a refusal is shown once. Clicking a test notification does not bring Flint forward.
+- **Send Test Notification** in Settings > Alerts (or the command palette, which opens that page) works even with desktop alerts off, and never asks the system for permission: only turning notifications on does. Settings shows the system's answer beside the test button and reports delivery for real alerts separately. The last permission answer and the last real delivery stay shown after alerts are turned off; a refusal is shown once. Clicking a test notification does not bring Flint forward.
 - Tests: e2e (`flint-e2e/tests/app/notifications.rs`), ui (`ui/alert_inbox_tests.rs`).
 
 ### UP-164 Get alerts on my phone or in Slack through a webhook
@@ -985,7 +985,7 @@ Deferred until cluster sets are scheduled (#199).
   once: the webhook follows the notification settings, so a cluster with notifications off sends nothing, though its
   incidents are still recorded. Sending never holds up an alert: each try has a timeout, with one retry for a timeout,
   a failed connection, a 429 or a 5xx.
-- Each webhook shows its host, when consent was given and its last delivery, with **Send test** and **Remove**, which
+- Each webhook shows its host, when consent was given and its last delivery, with **Send Test** and **Remove**, which
   withdraws the consent. The URL is a secret: it is kept in `alert-webhooks.toml` beside `settings.toml`, readable only
   by me, and never shown, logged or put in an error past its scheme and host. At most four webhooks.
 - Tests: unit (`flint-core/src/alert_webhook_tests.rs`: local receiver, consent, payload, retry), ui
@@ -1037,7 +1037,7 @@ Deferred until cluster sets are scheduled (#199).
   edits, otherwise after asking Discard or Keep editing, so no draft outlives it. Focus goes back to where it was.
   If `settings.toml` changes while the draft
   waits (from the Alerts menu, View > Appearance or an editor), a banner says so: Reload shows the file and drops the
-  draft, Save anyway writes only my edits. My edits leave the draft only once they are written: a Save that fails or
+  draft, Save Anyway writes only my edits. My edits leave the draft only once they are written: a Save that fails or
   cannot be confirmed keeps them and says so. While `settings.toml` is invalid, Save is disabled. Quitting or closing
   the window with a draft asks Save, Discard or Cancel, and a Save still being written is waited for. From the
   keyboard, Tab and Shift-Tab go round the view's own controls, and Enter or Space works the one under the cursor.
@@ -1055,7 +1055,7 @@ Deferred until cluster sets are scheduled (#199).
   and after Save the clusters reload as after a hand edit.
   `PATH` takes absolute folders separated by colons and applies after a restart; left empty it uses the login shell's.
   An old `helm` key in `settings.toml` is ignored. Turning protection of local clusters on saves without a question.
-  Turning it off asks at Save, whichever way Save is asked for (the button, Save anyway, the keyboard, the palette, or
+  Turning it off asks at Save, whichever way Save is asked for (the button, Save Anyway, the keyboard, the palette, or
   the quit and close question), saying that writes to local clusters will no longer be gated; Enter and Cancel keep the
   whole draft unsaved, only the button confirms. If my edits or `settings.toml` change while that question is open,
   confirming saves nothing and the footer says to review and save again; the next Save asks again, and says when the

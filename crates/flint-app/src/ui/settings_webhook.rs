@@ -361,7 +361,7 @@ pub fn body(page: &SettingsPage, view: &WebhookView, theme: &Theme) -> Vec<AnyEl
                             theme,
                             Button::new(test.id())
                                 .xsmall()
-                                .label("Send test")
+                                .label("Send Test")
                                 .disabled(!row.consented)
                                 .on_click(registry::on_click(SendTestWebhook { index })),
                         ))

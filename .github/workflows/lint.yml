@@ -133,6 +133,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: scripts/check-click-actions.sh
+      - run: scripts/check-button-labels.sh
 
   # The release jobs' automation check must fail closed: on a binary with the channel, an empty
   # file, or anything that is not a Flint binary.

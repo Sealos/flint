@@ -3938,7 +3938,7 @@ impl Workspace {
                     }))
                     .child(
                         Button::new("main-kubeconfig-paths")
-                            .label("Add kubeconfig in Settings…")
+                            .label("Add Kubeconfig in Settings…")
                             .on_click(registry::on_click(ShowSettingsSection {
                                 section: super::settings_view::Section::Paths,
                             })),

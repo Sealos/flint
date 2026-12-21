@@ -449,7 +449,7 @@ impl SetDashboardView {
                     Button::new("set-helm-compare")
                         .ghost()
                         .xsmall()
-                        .label("Compare versions")
+                        .label("Compare Versions")
                         .on_click(registry::on_click(CompareSetHelmVersions)),
                 )
             })

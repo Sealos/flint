@@ -1,0 +1,3 @@
+# Button labels that are not Title Case on purpose, for scripts/check-button-labels.sh.
+# One per line: `<path>: <label>   # why`. A label that shows a state or a value is not an action.
+# None today: the checkbox "All namespaces" in workspace.rs is a Checkbox, not a Button, so the check never sees it.
