@@ -749,6 +749,19 @@ pub(crate) enum Request {
     },
 }
 
+impl Request {
+    /// Whether it selects a cluster or opens a cluster set, which may take over a slot connected
+    /// for a fleet action. None of these is answered with a client.
+    pub(crate) fn chooses_clusters(&self) -> bool {
+        matches!(
+            self,
+            Self::ActivatePinned { .. }
+                | Self::AdmitRunningSet { .. }
+                | Self::OpenRunningSet { .. }
+        )
+    }
+}
+
 /// The client for one request of a reviewed write, its context's pin, and its connection's
 /// credential, all read in one step.
 pub(crate) type BoundWriteClient = (GatedClient, ContextPin, WriteCredential, Option<String>);
