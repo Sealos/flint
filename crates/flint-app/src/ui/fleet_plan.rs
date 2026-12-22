@@ -10,14 +10,14 @@ use flint_core::display::single_line;
 use flint_core::fleet::{
     FleetAction, FleetObject, FleetPreview, FleetResult, FleetSkip, FleetStatus, RolloutFailure,
 };
-use flint_core::write::{ResourceChange, ReviewedEdit, WorkloadStop, WriteTarget};
+use flint_core::write::{ResourceChange, ReviewedEdit, WriteTarget};
 use gpui_kit::Action;
 
 use super::blast_text;
 use super::confirm::{self, DialogText};
 use super::registry::{ApplyAcrossSet, DeleteAcrossSet, RestartAcrossSet, ScaleAcrossSet};
 use super::resource_actions::{ResourceAction, RunningWrite, error_text};
-use super::write_confirm::{change_lines, stop_lines, warning_text};
+use super::write_confirm::{change_lines, secret_data_lines, stop_lines, warning_text};
 use super::yaml_diff;
 
 /// Which fleet action was asked for, before a replica count or a manifest is known.
@@ -108,6 +108,7 @@ pub(in crate::ui) fn edit_lines(edit: &ReviewedEdit) -> Vec<String> {
         diff_lines(edit.before(), edit.after())
     };
     lines.extend(stop_lines(edit.stops_workload()));
+    lines.extend(secret_data_lines(edit.secret_data()));
     lines
 }
 
@@ -154,13 +155,15 @@ pub(in crate::ui) enum Verdict {
     Acts {
         change: Vec<String>,
         warnings: Vec<String>,
-        /// What a delete takes with it on this member, read live by its review, as a delete of
-        /// one object says it: counts that could not be read say so.
+        /// What a delete takes with it on this member, or the autoscalers that may override a
+        /// scale there, read live by its review, as for one object: what could not be read says
+        /// so.
         blast: Vec<String>,
+        /// A scale of a workload no autoscaler targets on this member, in the words for one
+        /// object: the plan says it once for all such members.
+        unscaled: Option<&'static str>,
         /// An apply's dry-run diff on this member.
         diff: Vec<String>,
-        /// An apply reviewed to stop every pod of a workload on this member, or perhaps to.
-        stops_workload: bool,
     },
     /// It is left out and gets no request, and why.
     Refused(String),
@@ -210,11 +213,9 @@ pub(in crate::ui) fn plan_lines(
                         };
                         Verdict::Acts {
                             change,
-                            blast: blast_text::lines(entry.blast()),
+                            blast: blast_text::member_lines(entry.blast()),
+                            unscaled: blast_text::no_autoscaler(entry.blast()),
                             diff: entry.edit().map(edit_diff).unwrap_or_default(),
-                            stops_workload: entry
-                                .edit()
-                                .is_some_and(|e| e.stops_workload() != WorkloadStop::No),
                             warnings: entry
                                 .warnings()
                                 .iter()
@@ -311,6 +312,34 @@ pub(in crate::ui) fn cut_diffs(lines: &[PlanLine]) -> Vec<(String, String, Vec<S
         .collect()
 }
 
+/// The members no autoscaler targets, said once for all of them: "No HorizontalPodAutoscaler
+/// targets it on a, b."
+fn unscaled_lines(acting: &[&PlanLine]) -> Vec<String> {
+    let mut said: Vec<(&'static str, Vec<&str>)> = Vec::new();
+    for line in acting {
+        let Verdict::Acts {
+            unscaled: Some(none),
+            ..
+        } = line.verdict
+        else {
+            continue;
+        };
+        match said.iter_mut().find(|(words, _)| *words == none) {
+            Some((_, members)) => members.push(&line.shown),
+            None => said.push((none, vec![&line.shown])),
+        }
+    }
+    said.into_iter()
+        .map(|(none, members)| {
+            format!(
+                "{} on {}.",
+                none.trim_end_matches('.'),
+                single_line(&members.join(", "))
+            )
+        })
+        .collect()
+}
+
 /// The one confirmation of a fleet action: a line per member, acting or refused and why, then
 /// the members it runs on and the object, pinned. With no member to act on it only says why,
 /// and has nothing to confirm. Returns the text and how many of its last lines are pinned.
@@ -352,6 +381,7 @@ pub(in crate::ui) fn plan_dialog(
             Verdict::Refused(why) => text.push(format!("{}: left out: {why}", line.shown)),
         }
     }
+    text.extend(unscaled_lines(&acting));
     if acting.is_empty() {
         return (nothing_to_run(FleetChoice::from(action), object, lines), 0);
     }
@@ -371,18 +401,9 @@ pub(in crate::ui) fn plan_dialog(
         ok: format!("{verb} on {}", title_clusters(acting.len())),
         cancel: "Cancel".to_owned(),
         id: "fleet-plan-description",
-        // A delete, a scale to 0 or an apply that sets a workload's replicas to 0 on any member
-        // cannot be got back: as on one cluster, Enter cancels it.
-        default_cancel: matches!(action, FleetAction::Delete | FleetAction::Scale { to: 0 })
-            || acting.iter().any(|line| {
-                matches!(
-                    line.verdict,
-                    Verdict::Acts {
-                        stops_workload: true,
-                        ..
-                    }
-                )
-            }),
+        // It opens by itself once every member was reviewed, and runs on several clusters: an
+        // Enter meant for something else must not start it.
+        default_cancel: true,
     };
     (dialog, count)
 }

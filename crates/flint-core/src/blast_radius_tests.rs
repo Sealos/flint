@@ -148,7 +148,7 @@ async fn read_for(
     change: ResourceChange,
     keda: Option<&KindInfo>,
 ) -> Result<BlastRadius, WriteError> {
-    read(gate, kind, target, live, &change, keda).await
+    read(gate, kind, target, live, &change, keda.map(Ok)).await
 }
 
 // covers #1072: a Namespace's deletion counts what it holds, kind by kind, from metadata lists,
@@ -551,6 +551,26 @@ fn a_reference_names_its_target_by_kind_group_and_name() {
     assert!(targets(&empty_kind, &kind, "web", true));
     let empty_version = json!({"name": "web", "kind": "Deployment", "apiVersion": ""});
     assert!(targets(&empty_version, &kind, "web", true));
+    // An HPA may leave out the apiVersion of a ReplicationController alone, which is in the core
+    // group; KEDA's then means apps/v1.
+    let controller = kind_info(
+        "",
+        "v1",
+        "ReplicationController",
+        "replicationcontrollers",
+        true,
+    );
+    for version in [json!(null), json!(""), json!("v1")] {
+        let rc = json!({"name": "web", "kind": "ReplicationController", "apiVersion": version});
+        assert!(targets(&rc, &controller, "web", false), "{rc}");
+        assert_eq!(
+            targets(&rc, &controller, "web", true),
+            version == "v1",
+            "{rc}"
+        );
+    }
+    let bare = json!({"name": "web", "kind": "Deployment"});
+    assert!(!targets(&bare, &kind, "web", false));
     let statefulset = kind_info("apps", "v1", "StatefulSet", "statefulsets", true);
     assert!(!targets(&empty, &statefulset, "web", true));
 }

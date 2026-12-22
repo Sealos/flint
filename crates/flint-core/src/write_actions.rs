@@ -189,7 +189,11 @@ pub(crate) fn review(
             if let Some(why) = autoscaler_hold::invalid(&kind.id(), change, from) {
                 return Err(WriteError::Rejected(why));
             }
-            Ok(ResourceChange::Autoscaler { change, from })
+            Ok(ResourceChange::Autoscaler {
+                change,
+                from,
+                workload: autoscaler_hold::workload(&kind.id(), live),
+            })
         }
         WriteProposal::Disruption(_) if !is_node(resource) => refuse("protected from disruption"),
         WriteProposal::Disruption(change) => {
@@ -2601,6 +2605,7 @@ mod tests {
             Ok(ResourceChange::Autoscaler {
                 change: HoldChange::Resume,
                 from: HoldState::Unreadable,
+                workload: Default::default(),
             })
         );
         assert_eq!(
@@ -2608,6 +2613,7 @@ mod tests {
             Ok(ResourceChange::Autoscaler {
                 change: HoldChange::Hold { replicas: 3 },
                 from: HoldState::Scaling,
+                workload: Default::default(),
             })
         );
         assert_eq!(
@@ -2615,6 +2621,7 @@ mod tests {
             Ok(ResourceChange::Autoscaler {
                 change: HoldChange::Pause,
                 from: HoldState::Held(2),
+                workload: Default::default(),
             })
         );
         assert_eq!(
@@ -2626,6 +2633,7 @@ mod tests {
             Ok(ResourceChange::Autoscaler {
                 change: HoldChange::Resume,
                 from: HoldState::Held(2),
+                workload: Default::default(),
             })
         );
         for (live, proposal) in [
@@ -2679,6 +2687,7 @@ mod tests {
                     now: ReplicaRange { min: 2, max: 10 },
                     saved: None,
                 },
+                workload: Default::default(),
             })
         );
         assert_eq!(
@@ -2692,6 +2701,7 @@ mod tests {
                         held: 3,
                     }),
                 },
+                workload: Default::default(),
             })
         );
         let mut keda = scaling.clone();
