@@ -412,10 +412,21 @@ mod tests {
         );
     }
 
-    /// The tab shown, no longer told of problems: it reads only when asked.
-    fn quiet_helm(cx: &mut TestAppContext, t: &TestWorkspace) -> Entity<HelmView> {
+    /// The tab shown, with nothing left to read by itself: no longer told of problems, and
+    /// `shop`'s pane read (the fixtures' own release, listed first, has a record that can't be).
+    async fn quiet_helm(cx: &mut TestAppContext, t: &TestWorkspace) -> Entity<HelmView> {
         let view = active_helm(cx, t);
-        view.update(cx, |view, _| view._problem_updates = Task::ready(()));
+        view.update(cx, |view, cx| {
+            view._problem_updates = Task::ready(());
+            view.select_named("demo", "shop", cx);
+        });
+        cx.wait_for(t.window, WAIT, |window, _| {
+            window
+                .try_find("helm-pane-release")
+                .is_some_and(|e| e.label() == Some("demo/shop, revision 1"))
+        })
+        .await;
+        assert!(!view.read_with(cx, |view, _| view.lacks_a_read()));
         view
     }
 
@@ -464,7 +475,7 @@ mod tests {
             .await;
         show_releases(cx, &t);
         wait_for_row(cx, &t, "shop in demo, revision 1, deployed").await;
-        quiet_helm(cx, &t);
+        quiet_helm(cx, &t).await;
 
         reconnect_elsewhere(cx, &t, &server, 2).await;
         t.click(cx, "helm-refresh");
@@ -487,7 +498,7 @@ mod tests {
             .await;
         show_releases(cx, &t);
         wait_for_row(cx, &t, "shop in demo, revision 1, deployed").await;
-        let tab = quiet_helm(cx, &t);
+        let tab = quiet_helm(cx, &t).await;
 
         reconnect_elsewhere(cx, &t, &server, 2).await;
         t.dispatch(
@@ -518,11 +529,8 @@ mod tests {
         t.wait_for_state(cx, CONTEXT, connected).await;
         show_releases(cx, &t);
         wait_for_row(cx, &t, "shop in demo, revision 1, deployed").await;
-        let old = quiet_helm(cx, &t);
-        old.update(cx, |view, cx| {
-            view.select_named("demo", "podinfo", cx);
-            view.set_filter("podinfo".into(), cx);
-        });
+        let old = quiet_helm(cx, &t).await;
+        old.update(cx, |view, cx| view.set_filter("shop".into(), cx));
 
         let first = std::fs::read_to_string(&file).unwrap();
         let mut config = serde_json::to_value(server.kubeconfig(Some("demo"))).unwrap();
@@ -545,7 +553,7 @@ mod tests {
             t.dispatch(
                 cx,
                 "workspace::ShowHelmReleases",
-                json!({"cluster": CONTEXT, "namespace": "demo", "name": "shop"}),
+                json!({"cluster": CONTEXT, "namespace": "demo", "name": "podinfo"}),
             )
             .unwrap();
             wait_for_row(cx, &t, "shop in demo, revision 1, deployed").await;
@@ -555,8 +563,8 @@ mod tests {
             assert_eq!(count, tabs);
             assert_ne!(active_helm(cx, &t), old);
             old.read_with(cx, |view, _| {
-                assert_eq!(view.chosen, Some(("demo".into(), "podinfo".into())));
-                assert_eq!(view.filter, "podinfo");
+                assert_eq!(view.chosen, Some(("demo".into(), "shop".into())));
+                assert_eq!(view.filter, "shop");
             });
         }
     }
