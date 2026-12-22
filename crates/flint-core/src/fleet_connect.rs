@@ -158,7 +158,7 @@ impl FleetEnd {
     }
 
     /// Leaves `cluster` out: no sign-in of it starts from now on, and one running is ended.
-    fn leave_out(&self, cluster: &str) {
+    pub(crate) fn leave_out(&self, cluster: &str) {
         let mut ending = self.lock();
         ending.left.entry(cluster.to_owned()).or_default().out += 1;
         ending.accesses.retain(|(of, access)| {

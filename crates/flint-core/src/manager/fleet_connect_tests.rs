@@ -496,12 +496,33 @@ async fn connected_for_an_action(
     (manager, opened)
 }
 
-// The action is over, and the manager has not read of that yet: what it handles before that gets
-// nothing of the action's connection.
+/// How `plain` leaves the action, as the manager may see it before the message that says so.
+#[derive(Debug, Clone, Copy)]
+enum Leaves {
+    /// The whole action is over.
+    Ended,
+    /// It is left out, and the action goes on.
+    LeftOut,
+}
+
+impl Leaves {
+    /// What this does first; its message to the manager comes after.
+    fn unread(self, opened: &FleetOpened) {
+        match self {
+            Self::Ended => opened.end.end(),
+            Self::LeftOut => opened.end.leave_out("plain"),
+        }
+    }
+}
+
+// The action is over or goes on without the cluster, and the manager has not read of that yet: what
+// it handles before that gets nothing of the action's connection.
 #[tokio::test]
 async fn nothing_asked_once_the_action_ended_gets_its_connection() {
     let mut given = Vec::new();
-    for asked in ["shell", "write", "forward", "logs"] {
+    let ways = ["shell", "write", "forward", "logs"];
+    let cases = ways.map(|asked| [(asked, Leaves::Ended), (asked, Leaves::LeftOut)]);
+    for (asked, leaves) in cases.into_iter().flatten() {
         let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
         let (manager, opened) = connected_for_an_action(&plugin, &config).await;
         let running = Running::start(manager).await;
@@ -517,39 +538,49 @@ async fn nothing_asked_once_the_action_ended_gets_its_connection() {
         assert_eq!(ask().await, Ok(()), "{asked}, while the action holds it");
         assert_eq!(running.write().await.map(drop), Ok(()), "{asked} took none");
 
-        // What dropping it does first; its message to the manager comes after.
-        opened.end.end();
+        leaves.unread(&opened);
         match ask().await {
-            Ok(()) => given.push(asked),
+            Ok(()) => given.push(format!("{asked}, {leaves:?}")),
             Err(refused) => assert!(refused.contains("connected"), "{asked}: {refused}"),
         }
         drop(opened);
     }
-    assert_eq!(given, [""; 0], "given the ended action's connection");
+    assert!(given.is_empty(), "given its connection: {given:?}");
 }
 
-// The same through the drop itself: the lookup is in the queue already, before the message.
+// The same through the drop or the leaving out itself: the lookup is in the queue already, before the message.
 #[tokio::test]
 async fn a_log_lookup_queued_before_the_action_ends_gets_no_client() {
-    let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
-    let (manager, opened) = connected_for_an_action(&plugin, &config).await;
-    let running = Running::start(manager).await;
-    assert!(answer(running.ask_logs()).await.is_ok());
-    // Both at once: nothing else runs on this thread in between.
-    let lookup = running.ask_logs();
-    drop(opened);
-    let refused = answer(lookup).await.err().expect("no client");
-    assert!(
-        format!("{refused:?}").contains("disconnected"),
-        "{refused:?}"
-    );
+    for leaves in [Leaves::Ended, Leaves::LeftOut] {
+        let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
+        let (manager, opened) = connected_for_an_action(&plugin, &config).await;
+        let running = Running::start(manager).await;
+        assert!(answer(running.ask_logs()).await.is_ok());
+        // Both at once: nothing else runs on this thread in between.
+        let lookup = running.ask_logs();
+        let mut opened = Some(opened);
+        match leaves {
+            Leaves::Ended => opened = None,
+            Leaves::LeftOut => opened.as_ref().unwrap().leave_out("plain"),
+        }
+        let Err(refused) = answer(lookup).await else {
+            panic!("{leaves:?}: given a client");
+        };
+        assert!(
+            format!("{refused:?}").contains("disconnected"),
+            "{leaves:?}: {refused:?}"
+        );
+        drop(opened);
+    }
 }
 
-// The action's end takes no connection from what needs it: a port-forward started meanwhile, or
+// The action's end, or leaving the cluster out, takes no connection from what needs it: a port-forward started meanwhile, or
 // the cluster selected or opened in a set right before.
 #[tokio::test]
 async fn the_end_of_an_action_leaves_a_connection_that_is_needed() {
-    for needs in ["forward", "selected", "selected as shown", "set"] {
+    let needs = ["forward", "selected", "selected as shown", "set"];
+    let cases = needs.map(|needs| [(needs, Leaves::Ended), (needs, Leaves::LeftOut)]);
+    for (needs, leaves) in cases.into_iter().flatten() {
         let (plugin, config) = (FakePlugin::hanging(), tempfile::tempdir().unwrap());
         let (mut manager, opened) = connected_for_an_action(&plugin, &config).await;
         let forward = (needs == "forward").then(|| manager.bound_forward_for_tests("plain", 8080));
@@ -562,7 +593,7 @@ async fn the_end_of_an_action_leaves_a_connection_that_is_needed() {
             panic!("{needs}: not connected");
         };
 
-        opened.end.end();
+        leaves.unread(&opened);
         match needs {
             "selected" => {
                 let select = Command::Activate("plain".to_owned());
@@ -593,10 +624,10 @@ async fn the_end_of_an_action_leaves_a_connection_that_is_needed() {
             _ => {}
         }
         let same = async || running.write().await.map(|now| now.is(&before));
-        assert_eq!(same().await, Ok(true), "{needs}");
+        assert_eq!(same().await, Ok(true), "{needs}, {leaves:?}");
         drop(opened);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(same().await, Ok(true), "{needs}, once told");
+        assert_eq!(same().await, Ok(true), "{needs}, {leaves:?}, once told");
         assert!(forward.is_none_or(|forward| forward.ended.borrow().is_none()));
     }
 }

@@ -16,8 +16,9 @@
 //!
 //! The slots go when the [`FleetConnection`](crate::fleet_connect::FleetConnection) is dropped,
 //! so none stays connected longer than one switched away from. What is asked of the manager after
-//! that gets no connection of theirs ([`ClusterManager::end_fleet_connection`]). A connection made under a click
-//! ends sooner if its credential runs out: nothing runs the command again without another click.
+//! that gets no connection of theirs, nor of a cluster left out
+//! ([`ClusterManager::release_fleet_slots`]). A connection made under a click ends sooner if its
+//! credential runs out: nothing runs the command again without another click.
 
 // module-tests: fleet_connect_tests.rs (and flint-e2e's fleet_connect.rs, on the fake API)
 
@@ -361,19 +362,16 @@ impl ClusterManager {
     /// Takes every cluster as far as it goes now, or lets go of all of them once the connection
     /// was dropped.
     pub(super) fn sync_fleet_connects(&mut self) {
-        self.end_fleet_connection();
+        self.release_fleet_slots();
         let Some(mut current) = self.fleet_connects.current.take() else {
             return;
         };
         let settled = self.definitions_settled();
         for held in &mut current.slots {
-            if matches!(held.phase, Phase::Left | Phase::Out(_)) {
-                continue;
-            }
-            if current.end.is_out(&held.cluster) {
-                self.leave_fleet_queue(&held.cluster);
-                self.let_go_of_fleet_slot(held);
-                held.phase = Phase::Left;
+            // One left out this moment starts nothing either; its slot goes with the next message.
+            if matches!(held.phase, Phase::Left | Phase::Out(_))
+                || current.end.is_out(&held.cluster)
+            {
                 continue;
             }
             self.sync_fleet_slot(held, settled);
@@ -486,15 +484,28 @@ impl ClusterManager {
         }
     }
 
-    /// Lets go of every slot of the connection if it was dropped, and does nothing otherwise. Also
-    /// asked before a message that may give a client out: the end is known before the manager
-    /// reads of it. Goes before [`Self::release_background_slots`], which leaves alone what a
-    /// fleet connection still holds.
-    pub(super) fn end_fleet_connection(&mut self) {
-        let over = |current: &mut Current| current.end.ended();
-        if let Some(current) = self.fleet_connects.current.take_if(over) {
+    /// Lets go of every slot of the connection if it was dropped, or else of those of clusters left
+    /// out of it, and starts nothing. Also asked before a message that may give a client out: both
+    /// are known before the manager reads of them. Goes before
+    /// [`Self::release_background_slots`], which leaves alone what a fleet connection still holds.
+    pub(super) fn release_fleet_slots(&mut self) {
+        let Some(mut current) = self.fleet_connects.current.take() else {
+            return;
+        };
+        if current.end.ended() {
             self.let_go_of_fleet(current);
+            return;
         }
+        for held in &mut current.slots {
+            if !matches!(held.phase, Phase::Left | Phase::Out(_))
+                && current.end.is_out(&held.cluster)
+            {
+                self.leave_fleet_queue(&held.cluster);
+                self.let_go_of_fleet_slot(held);
+                held.phase = Phase::Left;
+            }
+        }
+        self.fleet_connects.current = Some(current);
     }
 
     /// The connection was dropped: ends its sign-ins and every slot it connected.
