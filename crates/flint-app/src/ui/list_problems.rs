@@ -388,6 +388,9 @@ fn object_key(namespace: Option<&str>, name: &str, uid: Option<&str>) -> String 
     }
 }
 
+/// One problem as the overview says it, with how bad it is.
+type Said = (ProblemSeverity, Cow<'static, str>);
+
 /// Why each object with a counted problem in `snapshot` has one, by kind: its problems, the worst
 /// first, each once.
 fn reasons(snapshot: &TelemetrySnapshot) -> HashMap<ObjectKind, HashMap<String, SharedString>> {
@@ -398,8 +401,7 @@ fn reasons(snapshot: &TelemetrySnapshot) -> HashMap<ObjectKind, HashMap<String, 
             object.uid.as_deref(),
         )
     };
-    let mut said: HashMap<(ObjectKind, String), Vec<(ProblemSeverity, Cow<'static, str>)>> =
-        HashMap::new();
+    let mut said: HashMap<(ObjectKind, String), Vec<Said>> = HashMap::new();
     for problem in snapshot.counted_problems() {
         let severity = problem.severity();
         let object = ProblemObject::of_subject(&problem.id.subject, severity);

@@ -2165,8 +2165,8 @@ mod tests {
             assert!(why.contains("from 1 to 100000 replicas"), "{why}");
         }
         assert_eq!(
-            parse_held(&hpas, "two").as_deref(),
-            Err("Enter a whole number of replicas, 1 to 100000.")
+            parse_held(&hpas, "two"),
+            Err("Enter a whole number of replicas, 1 to 100000.".to_owned())
         );
     }
 

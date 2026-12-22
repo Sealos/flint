@@ -270,7 +270,7 @@ async fn each_row_says_why_it_is_shown_with_problems_on(cx: &mut TestAppContext)
     let select = |cx: &mut TestAppContext| {
         cx.update_window(window, |_, window, cx| {
             list.update(cx, |list, cx| {
-                let row = SelectCombinedRow {
+                let row = super::super::SelectCombinedRow {
                     cluster: "ctx-prod".into(),
                     uid: "uid-web".into(),
                 };
