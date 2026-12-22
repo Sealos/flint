@@ -2007,7 +2007,9 @@ impl Workspace {
         self.navigated(cx);
         self.open_kind(&entry, window, cx);
         if let Some(list) = &self.list {
-            list.update(cx, |list, cx| list.show_only(Some(problems.filter), cx));
+            list.update(cx, |list, cx| {
+                list.show_counted(problems.filter, window, cx);
+            });
         }
     }
 

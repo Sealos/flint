@@ -48,9 +48,9 @@ use super::super::registry::{
     self, ActionError, ActivateSelectedCluster, Bind, CloseClusterSet, CloseDetail,
     DeleteClusterSet, EditClusterSet, FocusFilter, Forward, Guards, OpenClusterSet,
     OpenClusterSetDashboard, OpenPickedClusters, OpenSelectedRow, RenameClusterSet, RetrySetMember,
-    SaveClusterSet, SelectFirst, SelectLast, SelectNext, SelectPrev, ShowClusterSetList,
-    ShowRowMenu, ToggleClusterPicking, TogglePickedCluster, ToggleSelectedClusterInChoice,
-    WatchClusterSet,
+    SaveClusterSet, SelectCluster, SelectFirst, SelectLast, SelectNext, SelectPrev,
+    ShowClusterSetList, ShowRowMenu, ToggleClusterPicking, TogglePickedCluster,
+    ToggleSelectedClusterInChoice, WatchClusterSet,
 };
 use super::super::set_members::{
     self, MemberAction, MemberCause, MemberHelp, MemberLine, MemberSignIn, SignInTarget,
@@ -90,6 +90,9 @@ pub(super) struct ClusterSets {
     /// Set while a confirmed discard of an unsaved set runs its action.
     leave_confirmed: bool,
     error: Option<String>,
+    /// The Retry clicks the core was asked for, with the definition each was bound to.
+    #[cfg(test)]
+    retried: Vec<(ClusterId, Option<u64>)>,
     pub(super) running: Option<RunningSet>,
     /// The newest admission still waiting for the core's answer.
     opening: Option<PendingOpen>,
@@ -247,6 +250,8 @@ impl ClusterSets {
             _enter,
             leave_confirmed: false,
             error: None,
+            #[cfg(test)]
+            retried: Vec::new(),
             running: None,
             opening: None,
             next_opening: 0,

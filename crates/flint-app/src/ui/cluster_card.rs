@@ -993,25 +993,26 @@ pub(in crate::ui) fn render_card(
             }
             rows
         });
-    let held_rows =
-        held::counts(&card.held)
-            .filter(|_| opens)
-            .map(|HeldCount { kind, label, count }| {
-                let target = CardTarget::Problem {
-                    category: held::HELD,
-                    kind: Some(kind.to_owned()),
-                };
-                count_link(
-                    format!("set-card-{cluster}-{}-{kind}", held::HELD),
-                    (Some(&card.shown), label.to_owned()),
-                    (count.to_string(), theme.foreground),
-                    None,
-                    actions(card, target),
-                    focus,
-                    theme,
-                )
-                .into_any_element()
-            });
+    let held_rows = held::counts(&card.held).filter(|_| opens).map(
+        |HeldCount {
+             kind, label, count, ..
+         }| {
+            let target = CardTarget::Problem {
+                category: held::HELD,
+                kind: Some(kind.to_owned()),
+            };
+            count_link(
+                format!("set-card-{cluster}-{}-{kind}", held::HELD),
+                (Some(&card.shown), label.to_owned()),
+                (count.to_string(), theme.foreground),
+                None,
+                actions(card, target),
+                focus,
+                theme,
+            )
+            .into_any_element()
+        },
+    );
     let held_note = opens
         .then(|| {
             held::unchecked_note(

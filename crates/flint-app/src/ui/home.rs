@@ -33,7 +33,9 @@ use super::focus::{AfterMove, RevealBlocks, Reveals, cycle_focus_within, link_fo
 use super::home_sets::{self, HomeSet};
 use super::home_sign_in::{self, HomeSignIns, SignInClicks};
 use super::home_summary;
-use super::home_table::{self, CoverageFilter, HomeFilter, SeverityFilter, TableRow, TableSort};
+use super::home_table::{
+    self, CoverageFilter, HeldClusters, HomeFilter, SeverityFilter, TableRow, TableSort,
+};
 use super::keep_watching;
 use super::registry::{
     self, CancelSignIn, ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter,
@@ -786,8 +788,8 @@ pub(super) struct HomeView<'a> {
     pub healthy_expanded: bool,
     /// Active Home filter (name follows the sidebar filter; set/severity/coverage are local).
     pub filter: HomeFilter,
-    /// How many watched clusters have something held, before the filters.
-    pub held_clusters: usize,
+    /// The clusters with something held or not checked for it, before the filters.
+    pub held_clusters: HeldClusters,
     /// New and resolved incidents per cluster since the user last looked (#1307).
     pub since_last_looked: Option<SinceLastLooked>,
     /// Why the last Sign in was refused.
@@ -1690,116 +1692,119 @@ pub(super) fn render(
                 .on_click(registry::on_click(CycleHomeCoverageFilter));
             if active { btn.outline() } else { btn.ghost() }
         };
-        let toolbar =
-            h_flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(section_title("WATCHED", theme))
-                // The table sorts by its column headers instead.
-                .when(!compact, |el| el.child(order_button(view.worst_first)))
-                .child(
-                    Button::new("home-layout")
-                        .xsmall()
-                        .ghost()
-                        .label(if compact { "Compact table" } else { "Cards" })
-                        .accessibility_label(if compact {
-                            "Layout: compact table. Activate for cards."
-                        } else {
-                            "Layout: cards. Activate for compact table."
-                        })
-                        .tooltip(if compact {
-                            "Showing compact table. Click to switch to cluster cards."
-                        } else {
-                            "Showing cluster cards. Click to switch to compact table."
-                        })
-                        .on_click(registry::on_click(ToggleHomeLayout)),
-                )
-                .child(severity_btn)
-                .child(coverage_btn)
-                .when(view.held_clusters > 0 || view.filter.held, |el| {
-                    let count = view.held_clusters;
-                    let active = view.filter.held;
-                    let clusters = if count == 1 { "cluster" } else { "clusters" };
-                    let btn = Button::new("home-filter-held")
+        let toolbar = h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(section_title("WATCHED", theme))
+            // The table sorts by its column headers instead.
+            .when(!compact, |el| el.child(order_button(view.worst_first)))
+            .child(
+                Button::new("home-layout")
                     .xsmall()
-                    .label(format!("Held ({count})"))
-                    .accessibility_label(format!(
-                        "Filter by holds: {count} {clusters} with something held. Activate to {}.",
-                        if active { "show all" } else { "show only these" }
-                    ))
-                    .tooltip(
-                        "Show only watched clusters with a paused or held autoscaler or a \
-                         protected node.",
-                    )
-                    .selected(active)
-                    .toggled(active)
-                    .on_click(registry::on_click(ToggleHomeHeldFilter));
-                    el.child(if active { btn.outline() } else { btn.ghost() })
-                })
-                .when(!view.set_names.is_empty(), |el| {
-                    let active = view.filter.set.is_some();
-                    let label = match &view.filter.set {
-                        Some(name) => format!("Set: {name}"),
-                        None => "All sets".to_owned(),
-                    };
-                    let btn = Button::new("home-filter-set")
+                    .ghost()
+                    .label(if compact { "Compact table" } else { "Cards" })
+                    .accessibility_label(if compact {
+                        "Layout: compact table. Activate for cards."
+                    } else {
+                        "Layout: cards. Activate for compact table."
+                    })
+                    .tooltip(if compact {
+                        "Showing compact table. Click to switch to cluster cards."
+                    } else {
+                        "Showing cluster cards. Click to switch to compact table."
+                    })
+                    .on_click(registry::on_click(ToggleHomeLayout)),
+            )
+            .child(severity_btn)
+            .child(coverage_btn)
+            .when(
+                view.held_clusters.offers_filter() || view.filter.held,
+                |el| {
+                    let label = view.held_clusters.label();
+                    let active = view.filter.held;
+                    let btn = Button::new("home-filter-held")
                         .xsmall()
                         .label(label.clone())
                         .accessibility_label(format!(
-                            "Filter by cluster set: {label}. Activate to cycle."
+                            "Filter by holds: {label}. Activate to {}.",
+                            if active {
+                                "show all"
+                            } else {
+                                "show only these"
+                            }
                         ))
-                        .tooltip("Filter watched clusters to a saved cluster set.")
-                        .on_click(registry::on_click(CycleHomeSetFilter));
+                        .tooltip(
+                            "Show only watched clusters with a paused or held autoscaler or a \
+                             protected node, and those not checked for one.",
+                        )
+                        .selected(active)
+                        .toggled(active)
+                        .on_click(registry::on_click(ToggleHomeHeldFilter));
                     el.child(if active { btn.outline() } else { btn.ghost() })
-                })
-                .when(view.filter.version != VersionFilter::All, |el| {
-                    el.child(
-                        div()
-                            .id("home-filter-version")
-                            .text_xs()
-                            .child(view.filter.version.label())
-                            .test_support(),
-                    )
-                })
-                .when(!view.filter.query.trim().is_empty(), |el| {
-                    let query = view.filter.query.trim().to_owned();
-                    el.child(
-                        div()
-                            .id("home-filter-query")
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Sidebar filter: {query}"))
-                            .test_support(),
-                    )
-                })
-                .when(view.filter.has_local_filters(), |el| {
-                    el.child(
-                        Button::new("home-filter-clear")
-                            .xsmall()
-                            .ghost()
-                            .label("Clear Filters")
-                            .accessibility_label("Clear Home filters")
-                            .tooltip(
-                                "Reset Home severity, coverage, held, version and set filters.",
-                            )
-                            .on_click(registry::on_click(ClearHomeFilters)),
-                    )
-                })
-                .when(view.total_watched > 0 && view.filter.is_active(), |el| {
-                    el.child(
-                        div()
-                            .id("home-filter-count")
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "Showing {} of {}",
-                                view.watched.len(),
-                                view.total_watched
-                            ))
-                            .test_support(),
-                    )
-                });
+                },
+            )
+            .when(!view.set_names.is_empty(), |el| {
+                let active = view.filter.set.is_some();
+                let label = match &view.filter.set {
+                    Some(name) => format!("Set: {name}"),
+                    None => "All sets".to_owned(),
+                };
+                let btn = Button::new("home-filter-set")
+                    .xsmall()
+                    .label(label.clone())
+                    .accessibility_label(format!(
+                        "Filter by cluster set: {label}. Activate to cycle."
+                    ))
+                    .tooltip("Filter watched clusters to a saved cluster set.")
+                    .on_click(registry::on_click(CycleHomeSetFilter));
+                el.child(if active { btn.outline() } else { btn.ghost() })
+            })
+            .when(view.filter.version != VersionFilter::All, |el| {
+                el.child(
+                    div()
+                        .id("home-filter-version")
+                        .text_xs()
+                        .child(view.filter.version.label())
+                        .test_support(),
+                )
+            })
+            .when(!view.filter.query.trim().is_empty(), |el| {
+                let query = view.filter.query.trim().to_owned();
+                el.child(
+                    div()
+                        .id("home-filter-query")
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Sidebar filter: {query}"))
+                        .test_support(),
+                )
+            })
+            .when(view.filter.has_local_filters(), |el| {
+                el.child(
+                    Button::new("home-filter-clear")
+                        .xsmall()
+                        .ghost()
+                        .label("Clear Filters")
+                        .accessibility_label("Clear Home filters")
+                        .tooltip("Reset Home severity, coverage, held, version and set filters.")
+                        .on_click(registry::on_click(ClearHomeFilters)),
+                )
+            })
+            .when(view.total_watched > 0 && view.filter.is_active(), |el| {
+                el.child(
+                    div()
+                        .id("home-filter-count")
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!(
+                            "Showing {} of {}",
+                            view.watched.len(),
+                            view.total_watched
+                        ))
+                        .test_support(),
+                )
+            });
 
         let mut watched_section = v_flex()
             .gap_2()
@@ -1915,7 +1920,12 @@ pub(super) fn render(
             if !order.healthy.is_empty() && (fold_healthy || view.offers_fold()) {
                 watched_section = watched_section.child(reveals.block(
                     "healthy-fold",
-                    home_table::render_healthy_fold(order.healthy.len(), !fold_healthy, theme),
+                    home_table::render_healthy_fold(
+                        order.healthy.len(),
+                        home_table::fold_holds(order.healthy.iter().map(|&i| &view.watched[i])),
+                        !fold_healthy,
+                        theme,
+                    ),
                     cx,
                 ));
             }
@@ -2658,7 +2668,7 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
-                        held_clusters: 0,
+                        held_clusters: Default::default(),
                         since_last_looked: None,
                         error: None,
                         sign_ins: Default::default(),
@@ -2854,7 +2864,7 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
-                        held_clusters: 0,
+                        held_clusters: Default::default(),
                         since_last_looked: None,
                         error: None,
                         sign_ins: Default::default(),
@@ -3023,7 +3033,7 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
-                        held_clusters: 0,
+                        held_clusters: Default::default(),
                         since_last_looked: None,
                         error: None,
                         sign_ins: Default::default(),
@@ -3202,7 +3212,7 @@ mod tests {
                         sort: Default::default(),
                         healthy_expanded: true,
                         filter: Default::default(),
-                        held_clusters: 0,
+                        held_clusters: Default::default(),
                         since_last_looked: None,
                         error: None,
                         sign_ins: Default::default(),

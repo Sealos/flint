@@ -1047,6 +1047,8 @@ pub mod combined {
         pub widths: Arc<[usize]>,
         /// How many rows were measured.
         pub rows: usize,
+        /// The most markers one of them draws beside its name.
+        pub markers: usize,
     }
 
     /// What a combined list draws from: the merged list, plus what the core keeps private to
@@ -1368,11 +1370,17 @@ pub mod combined {
             .list
             .sample_scope(&query.namespaces, super::SAMPLE_ROWS);
         let widths = measure(source, &sample, now);
+        let marks = |at: &RowRef| {
+            hold_chars(&source.list.members()[at.member()].snapshot().rows[at.row()])
+                / super::MARKER_CHARS
+        };
+        let markers = sample.iter().map(marks).max().unwrap_or(0);
         MeasuredWidths {
             list: source.list.clone(),
             namespaces: query.namespaces.clone(),
             widths: widths.into(),
             rows,
+            markers,
         }
     }
 

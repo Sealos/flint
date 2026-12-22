@@ -209,6 +209,8 @@ pub struct CombinedResourceList {
     selected_gone: bool,
     pub(in super::super) problems: ProblemFilter,
     widths: ColumnWidths,
+    /// The most markers a row drew beside its name while these columns are shown.
+    name_markers: usize,
     /// The widths last saved or reported to be: the newest measurement, not the grown ones.
     saved_widths: SavedColumnWidths,
     pub(in super::super) selected: Option<CombinedRowId>,
@@ -335,6 +337,7 @@ impl CombinedResourceList {
             revision_detail: None,
             selected_gone: false,
             problems: ProblemFilter::default(),
+            name_markers: 0,
             widths: ColumnWidths::seeded(saved_widths.clone(), &columns),
             saved_widths,
             selected: None,
@@ -1183,6 +1186,11 @@ impl CombinedResourceList {
         let first_install = !std::mem::replace(&mut self.view_ready, true);
         self.widths
             .update(&source.columns, &computed.measured.widths, restart);
+        self.name_markers = if restart {
+            computed.measured.markers
+        } else {
+            self.name_markers.max(computed.measured.markers)
+        };
         self.remember_widths(&source, &computed.measured, cx);
         self.measured = Some(computed.measured);
         self.node_pools = source.fills_node_pools();
@@ -1258,6 +1266,14 @@ impl CombinedResourceList {
         }
     }
 
+    fn column_width(&self, column: &flint_core::Column, chars: usize) -> f32 {
+        if column.role == flint_core::ColumnRole::Name {
+            layout::name_width(column, chars, self.name_markers)
+        } else {
+            super::column_width(column, chars)
+        }
+    }
+
     /// The members' names, in the order rows number them.
     fn member_names(&self) -> Vec<&str> {
         let members = self.shown.list.members();
@@ -1274,7 +1290,7 @@ impl CombinedResourceList {
                 .map(|i| {
                     (
                         i,
-                        super::column_width(&columns[i], self.widths.chars(i, &columns[i])),
+                        self.column_width(&columns[i], self.widths.chars(i, &columns[i])),
                     )
                 })
                 .collect();
@@ -1303,6 +1319,7 @@ impl CombinedResourceList {
                 one_namespace: self.rows_in_one_namespace,
             },
             usage: self.shown.usage.widths,
+            name_markers: self.name_markers,
         }
         .apply(&mut drawn, |i| sorted == Some(i));
         let room = room - super::SCROLLBAR_TRACK;

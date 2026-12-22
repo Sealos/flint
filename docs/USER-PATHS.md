@@ -130,7 +130,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   deleting, a pod going from Pending to Running. Age keeps counting.
 - In a 1280 px window with both sidebars open, every default column of Pods and Deployments is in view, CPU and Memory
   included: the namespace, the usage bars and then the name narrow first, and a cut name is whole in its tooltip.
-  Columns that still do not fit are reached by scrolling sideways, and the name stays in view.
+  Columns that still do not fit are reached by scrolling sideways, and the name stays in view while the pane has room
+  for it beside the widest other column.
 - Tests: cluster, ui.
 
 ### UP-21 Find what I'm looking for
@@ -831,7 +832,7 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   cluster, as on a single cluster's list; an action that needs that cluster open (Show Pods) is disabled with the
   reason, and once the row's cluster changes or leaves the set, the menu closes and its actions are refused. The
   columns fit by the rules of a single cluster's list (UP-20), and the cluster and the name both stay in view when the
-  table is scrolled sideways.
+  table is scrolled sideways, or the name alone in a narrow pane. Cut cluster names always stay different.
 - From the keyboard, once I am choosing (after a Cmd-click, or Choose Several Clusters), Space on the sidebar adds the
   cluster under the cursor to the choice or takes it out, as a click does, and Enter does not connect. Open Together
   takes at most five. A 33rd cluster is refused with a notice, whether the sidebar is open or collapsed. Space on a
@@ -861,7 +862,8 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
 - **Then** the resource tree lists the CRD with a `2/3` badge, its combined list names the cluster that lacks it, and
   columns that only some clusters return are shown with blank cells for the others. One unreachable member shows a
   note and doesn't block the others' rows. Its chip has a Retry that connects it again at once, in the open set and
-  without selecting it; a refused permission has none.
+  without selecting it; a refused permission has none. A Retry never runs a sign-in command I have not let run in the
+  background: such a member has its Sign In instead. One whose connection was ended until I select it has Select.
 - While the set is open, Cmd-P lists the kinds any member serves and the objects in every member's memory, each
   object naming its cluster, and Enter on one shows it selected in the set's list of its kind (with Show All to see
   the rest). Open Kind… offers the same kinds, with the `2/3` count where not all serve one. A member that was
@@ -879,8 +881,8 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   as not fully checked, never as healthy, and a set's name opens it. Every card, a member's in the set dashboard, a
   cluster's on Home and a saved set's on Home, has a red border for a critical problem and an amber one for a warning
   (or a CPU or memory threshold reached). Clicking a count opens the combined list filtered to it. The card of a
-  member whose connection failed says why and has a Retry; that of a signed-out one has the same one-time Sign In as
-  its chip in the list. The set bar shows each member's
+  member whose connection failed says why and has the Retry, Sign In or Select of its chip in the list (UP-84), also
+  while its background watch still fills the card; that of a signed-out one has the same one-time Sign In. The set bar shows each member's
   watch state, and for a watched member its background sign-in and alert state ("watching · alerts on"); a member
   that changed since the set opened shows that instead. Watch Set saves Keep Watching (UP-123) on for every member
   it can, each with its own entry and at the exact definition and route the set opened it on: a member whose
@@ -1416,8 +1418,10 @@ Deferred until cluster sets are scheduled (#199).
   row that a GitOps tool manages shows both markers.
 - **Counted.** A cluster's card, on Home and in a set, and its overview count paused or held ScaledObjects, held HPAs
   and protected nodes, each hidden at zero, in the text's own colour. Clicking a count opens its kind's list filtered
-  to those objects, and a **Held** filter on Home shows only the clusters with one. A hold is never a problem: it
-  changes no problem count, order or alert. A kind Flint cannot read is named as not checked.
+  to those objects, and a **Held** filter on Home shows only the clusters with one and those not checked for one.
+  Home's compact table and its line of folded healthy clusters name the holds too. A hold is never a problem: it
+  changes no problem count, order or alert. A kind Flint cannot read is named as not checked. An autoscaler is held by
+  its annotations, in the count as on its row.
 - **NodePool.** The Nodes list has a **NodePool** column, from Karpenter's `karpenter.sh/nodepool` label,
   drawn only while some node has one; it is text and does not open the NodePool.
 - The actions are for one node on one cluster: none runs across a cluster set.

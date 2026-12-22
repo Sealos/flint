@@ -9,10 +9,9 @@ use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
-use crate::autoscaler_hold::{self, HPA_HELD};
+use crate::autoscaler_hold::RowHold;
 use crate::karpenter_protect;
 use crate::problems::ScaledObject;
-use crate::read::KindId;
 use crate::telemetry::{KindCheck, WatchedKind};
 
 /// A kind whose objects can be held.
@@ -99,31 +98,28 @@ pub(crate) fn read_of(
     }
 }
 
-/// `scaled` if KEDA has it paused or held.
+/// `scaled` if its annotations pause or hold it, by the rule its list row is marked by
+/// ([`RowHold::of`]). KEDA's own `Paused` condition only follows them: read as well, an object
+/// just resumed would be counted with nothing on its row to show for it.
 pub(crate) fn scaled_object(scaled: &ScaledObject) -> Option<HeldObject> {
-    scaled
-        .is_paused()
-        .then(|| HeldObject::of(&scaled.metadata))
-        .flatten()
+    autoscaler("keda.sh", "ScaledObject", &scaled.metadata)
 }
 
-/// `hpa` if a hold is saved on it, read exactly as its detail reads it.
+/// `hpa` if a hold is saved on it, by the rule its list row is marked by.
 pub(crate) fn hpa(hpa: &HorizontalPodAutoscaler) -> Option<HeldObject> {
-    // Nearly none carries the annotation: only those are looked at in full.
-    let marked = hpa
-        .metadata
-        .annotations
-        .as_ref()
-        .is_some_and(|all| all.contains_key(HPA_HELD));
-    if !marked {
-        return None;
-    }
-    let kind = KindId::new("autoscaling", "horizontalpodautoscalers");
-    let object = serde_json::to_value(hpa).ok()?;
-    autoscaler_hold::state(&kind, &object)?
-        .is_held()
-        .then(|| HeldObject::of(&hpa.metadata))
-        .flatten()
+    autoscaler("autoscaling", "HorizontalPodAutoscaler", &hpa.metadata)
+}
+
+fn autoscaler(group: &str, kind: &str, meta: &ObjectMeta) -> Option<HeldObject> {
+    let annotations = meta.annotations.as_ref()?;
+    let owners = meta.owner_references.iter().flatten();
+    RowHold::of(
+        Some(group),
+        kind,
+        |key| annotations.get(key).map(String::as_str),
+        owners.map(|owner| (owner.kind.as_str(), owner.api_version.as_str())),
+    )?;
+    HeldObject::of(meta)
 }
 
 /// `node` if it is protected from Karpenter disruption.
@@ -149,6 +145,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::autoscaler_hold::HPA_HELD;
     use crate::cluster::SafeErrorText;
     use crate::telemetry::{CheckFailure, FailureCause};
 
@@ -201,6 +198,22 @@ mod tests {
         assert_eq!(autoscaler(None, None), None);
         assert_eq!(autoscaler(Some("3"), None), None);
         assert_eq!(autoscaler(Some(saved), Some("ScaledObject")), None);
+    }
+
+    // What a count opens carries the marker that says so: both go by the annotations alone.
+    #[test]
+    fn a_scaled_object_is_held_by_its_annotations_alone() {
+        let of = |annotations: serde_json::Value| {
+            let object = json!({
+                "metadata": {"name": "s", "namespace": "demo", "annotations": annotations},
+                "status": {"conditions": [{"type": "Paused", "status": "True"}]},
+            });
+            scaled_object(&serde_json::from_value(object).unwrap())
+        };
+        assert_eq!(of(json!({})), None, "just resumed: its row shows no hold");
+        assert!(of(json!({"autoscaling.keda.sh/paused": "true"})).is_some());
+        assert!(of(json!({"autoscaling.keda.sh/paused-replicas": "0"})).is_some());
+        assert_eq!(of(json!({"autoscaling.keda.sh/paused": "false"})), None);
     }
 
     #[test]

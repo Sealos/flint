@@ -6,7 +6,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use flint_core::handle::{MemberReport, MemberStatus, OpenedSet};
+use flint_core::handle::{FailedNext, MemberReport, MemberStatus, OpenedSet};
 use flint_core::protection::WriteRefusal;
 use flint_core::settings::ClusterPin;
 use flint_core::write::{WriteError, WriteProposal, WriteReview};
@@ -4098,8 +4098,13 @@ fn signed_out(cluster: &str) -> MemberReport {
 }
 
 fn failed(cluster: &str) -> MemberReport {
+    failed_until(cluster, FailedNext::Retry)
+}
+
+/// `cluster`'s connection failed, and `next` brings it back.
+fn failed_until(cluster: &str, next: FailedNext) -> MemberReport {
     let error = SafeErrorText::reduced("refused");
-    report(cluster, MemberStatus::Failed { error }, false)
+    report(cluster, MemberStatus::Failed { error, next }, false)
 }
 
 /// The empty-state block's rows as `(cluster, cause line, action label)`.
@@ -4259,6 +4264,14 @@ async fn a_failed_member_beside_a_working_one_is_retried_in_the_set(cx: &mut Tes
     cx.run_until_parked();
     assert_eq!(active(cx), before, "nothing is selected");
     t.workspace.read_with(cx, |ws, cx| {
+        let shown = ws.model.read(cx).keep_watching("kind-beta");
+        let definition = shown.and_then(|view| view.definition);
+        assert!(definition.is_some());
+        assert_eq!(
+            ws.sets.retried,
+            [("kind-beta".to_owned(), definition)],
+            "the core was asked once, for the definition shown"
+        );
         let run = ws.sets.running.as_ref().expect("the set stays open");
         assert_eq!(run.members.len(), 2);
         assert!(run.list.read(cx).query.clusters.is_empty(), "no filter");
@@ -4311,12 +4324,31 @@ async fn dashboard_cards_offer_retry_and_sign_in(cx: &mut TestAppContext) {
     let error = t.workspace.read_with(cx, |ws, _| ws.sets.error.clone());
     assert!(error.unwrap().contains("kind-beta"), "the core answered");
 
+    // A failed one whose sign-in nothing lets run needs its Sign In, not a Retry, and one ended
+    // until it is selected needs that.
+    for (next, offered) in [
+        (FailedNext::SignIn, "set-card-sign-in-kind-beta"),
+        (FailedNext::Select, "set-card-select-kind-beta"),
+    ] {
+        t.workspace.update(cx, |ws, cx| {
+            ws.set_member_reports(vec![failed_until("kind-beta", next)], cx)
+        });
+        t.wait_for_element(cx, offered).await;
+        assert!(t.find(cx, "set-card-retry-kind-beta").is_none(), "{next:?}");
+        let retry = t.dispatch(
+            cx,
+            "cluster_sets::RetrySetMember",
+            json!({ "cluster": "kind-beta" }),
+        );
+        assert!(retry.is_err(), "{next:?}");
+    }
+
     // A paused member offers nothing.
     t.workspace.update(cx, |ws, cx| {
         ws.set_member_reports(vec![report("kind-beta", MemberStatus::Live, true)], cx)
     });
     cx.run_until_parked();
-    for action in ["retry", "sign-in"] {
+    for action in ["retry", "sign-in", "select"] {
         let id = format!("set-card-{action}-kind-beta");
         assert!(
             !cx.update_window(t.window, |_, window, _| window.try_find(id).is_some())

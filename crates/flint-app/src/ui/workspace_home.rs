@@ -1196,10 +1196,7 @@ impl Workspace {
             self.scoped_problems(&watched, &names)
         };
         let versions = home::versions(&watched);
-        let held_clusters = watched
-            .iter()
-            .filter(|item| home_table::has_held(item))
-            .count();
+        let held_clusters = home_table::HeldClusters::of(&watched);
         let mut coverage = home::FleetCoverage::of(&watched);
         if counts_set && let Some(pins) = set_members {
             coverage.not_watched = pins.len().saturating_sub(watched.len());

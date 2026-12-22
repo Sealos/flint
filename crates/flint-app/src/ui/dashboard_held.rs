@@ -91,6 +91,8 @@ pub(in crate::ui) struct HeldCount {
     /// As a count's action names it, from [`HELD_KINDS`].
     pub kind: &'static str,
     pub label: &'static str,
+    /// The same inside a sentence.
+    pub name: &'static str,
     pub count: usize,
 }
 
@@ -102,6 +104,7 @@ pub(in crate::ui) fn counts(held: &HeldObjects) -> impl Iterator<Item = HeldCoun
             HeldRead::Known(objects) if !objects.is_empty() => Some(HeldCount {
                 kind: list_kind(kind),
                 label: label(kind),
+                name: list_label(kind),
                 count: objects.len(),
             }),
             _ => None,
@@ -116,6 +119,33 @@ pub(in crate::ui) fn unchecked(held: &HeldObjects) -> Option<String> {
         .map(plural)
         .collect();
     (!kinds.is_empty()).then(|| format!("Holds could not be checked: {}.", kinds.join(", ")))
+}
+
+/// Whether every kind of `held` was read.
+pub(in crate::ui) fn all_known(held: &HeldObjects) -> bool {
+    HeldKind::ALL
+        .into_iter()
+        .all(|kind| matches!(held.get(kind), HeldRead::Known(_)))
+}
+
+/// What several clusters hold together: "held HPAs: 2, protected nodes: 1". `None` for nothing.
+pub(in crate::ui) fn sum<'a>(
+    clusters: impl IntoIterator<Item = &'a HeldObjects>,
+) -> Option<String> {
+    let mut sums: Vec<HeldCount> = Vec::new();
+    for held in clusters {
+        for one in counts(held) {
+            match sums.iter_mut().find(|sum| sum.kind == one.kind) {
+                Some(sum) => sum.count += one.count,
+                None => sums.push(one),
+            }
+        }
+    }
+    let said: Vec<String> = sums
+        .iter()
+        .map(|sum| format!("{}: {}", sum.name, sum.count))
+        .collect();
+    (!said.is_empty()).then(|| said.join(", "))
 }
 
 /// Both in one line, for a card's description. `None` when there is nothing to say.
@@ -219,19 +249,23 @@ pub(super) fn section(
     }
     let buttons: Vec<_> = counts
         .into_iter()
-        .map(|HeldCount { kind, label, count }| {
-            let text = format!("{label}: {count}");
-            let button = Button::new(SharedString::from(format!("dashboard-held-{kind}")))
-                .accessibility_label(format!("{text}. Open the list"))
-                .outline()
-                .small()
-                .label(text)
-                .on_click(registry::on_click_in(
-                    focus.clone(),
-                    OpenHeldObjects { kind },
-                ));
-            reveals.block(format!("held-{kind}"), button, cx)
-        })
+        .map(
+            |HeldCount {
+                 kind, label, count, ..
+             }| {
+                let text = format!("{label}: {count}");
+                let button = Button::new(SharedString::from(format!("dashboard-held-{kind}")))
+                    .accessibility_label(format!("{text}. Open the list"))
+                    .outline()
+                    .small()
+                    .label(text)
+                    .on_click(registry::on_click_in(
+                        focus.clone(),
+                        OpenHeldObjects { kind },
+                    ));
+                reveals.block(format!("held-{kind}"), button, cx)
+            },
+        )
         .collect();
     Some(
         v_flex()
@@ -296,6 +330,20 @@ pub(in crate::ui) mod tests {
             "Protected nodes: 1, Holds could not be checked: ScaledObjects, HPAs."
         );
         assert!(list(&some, HELD_KINDS[0]).is_none());
+    }
+
+    #[test]
+    fn several_clusters_add_up_by_kind() {
+        let (a, b) = (
+            held([Some(0), Some(1), Some(2)]),
+            held([Some(0), Some(3), None]),
+        );
+        assert_eq!(
+            super::sum([&a, &b]).as_deref(),
+            Some("held HPAs: 4, protected nodes: 2")
+        );
+        assert_eq!(super::sum([&held([Some(0); 3])]), None);
+        assert!(super::all_known(&a) && !super::all_known(&b));
     }
 
     #[test]
