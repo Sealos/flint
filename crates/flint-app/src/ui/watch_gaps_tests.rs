@@ -684,6 +684,9 @@ async fn a_moved_context_that_left_is_not_the_watched_cluster(cx: &mut TestAppCo
     let dir = tempfile::tempdir().unwrap();
     let t = fed(cx, dir.path()).await;
     let saved = |server: &str| vec![WatchedCluster::new("kind-beta", server)];
+    let listed = clusters(cx, &t);
+    let beta = listed.iter().find(|c| c.info.name == "kind-beta");
+    let server = beta.unwrap().info.server.clone().unwrap();
     report(cx, &t, saved("https://a.example"), None, false);
     without(cx, &t, "kind-beta");
     let missing = |cx: &mut TestAppContext| {
@@ -696,6 +699,6 @@ async fn a_moved_context_that_left_is_not_the_watched_cluster(cx: &mut TestAppCo
     assert!(moved.since.is_some(), "the context left all the same");
 
     // The saved server but for a trailing slash is the same one.
-    report(cx, &t, saved(&format!("{}/", t.server)), None, false);
+    report(cx, &t, saved(&format!("{server}/")), None, false);
     assert!(missing(cx).last.is_some());
 }

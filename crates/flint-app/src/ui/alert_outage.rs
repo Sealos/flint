@@ -54,8 +54,18 @@ pub(super) struct OpenOutage {
 pub(super) type OpenOutages = HashMap<Arc<str>, OpenOutage>;
 
 /// Whether both are one API server. A saved watch behind a proxy lost its trailing slash.
-pub(super) fn same_server(a: Option<&str>, b: Option<&str>) -> bool {
+fn same_server(a: Option<&str>, b: Option<&str>) -> bool {
     a.map(server_identity) == b.map(server_identity)
+}
+
+/// Whether an entry about `event`, raised on `server`, is of the context that shows `now`. Compared
+/// exactly, but for an outage: a cluster not in kubeconfig is known by its saved watch alone.
+pub(super) fn raised_on(event: &AlertEvent, server: Option<&str>, now: Option<&str>) -> bool {
+    if is_availability(event) {
+        same_server(server, now)
+    } else {
+        server == now
+    }
 }
 
 impl AlertOrigin {

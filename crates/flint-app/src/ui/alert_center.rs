@@ -678,12 +678,16 @@ impl RecentAlert {
     }
 
     /// The identity to act on it with now. Slots and definitions are numbered per run, so an
-    /// alert of an earlier run follows its context for as long as that has the same server, a
-    /// trailing slash aside.
+    /// alert of an earlier run follows its context for as long as that has the same server,
+    /// compared as [`raised_on`] does.
     fn origin_now(&self, clusters: &[ClusterSummary]) -> AlertOrigin {
         let same_server = |c: &&ClusterSummary| {
             *c.info.name == *self.notification.cluster
-                && self.origin.same_server(c.info.server.as_deref())
+                && raised_on(
+                    &self.event,
+                    self.origin.pin.server.as_deref(),
+                    c.info.server.as_deref(),
+                )
         };
         self.earlier_run
             .then(|| clusters.iter().find(same_server))
@@ -790,8 +794,8 @@ impl AlertTracker {
     /// Drops the alerts of contexts that left kubeconfig, whether or not they were still tracked,
     /// listed or waiting. `present` gives the server of each context kubeconfig lists now.
     ///
-    /// An incident of an earlier run goes only if the context that left had its server, a trailing
-    /// slash aside, when this run last listed it: a context of the same name may belong to another
+    /// An incident of an earlier run goes only if the context that left had its server, compared
+    /// exactly (an outage's as [`raised_on`] says), when this run last listed it: a context of the same name may belong to another
     /// process or kubeconfig and point elsewhere. One whose server is not known to match stays,
     /// and one listed whose context no longer shows its server waits again, kept but not shown,
     /// until [`Self::resume`] finds that server again. Returns whether the inbox or the history
@@ -799,11 +803,11 @@ impl AlertTracker {
     fn purge_removed<'a>(&mut self, present: impl Fn(&str) -> Option<Option<&'a str>>) -> bool {
         let before = (self.recent.len(), self.waiting.len());
         let listed = &self.listed;
-        let removed_on = |cluster: &str, server: Option<&str>| {
+        let removed_on = |cluster: &str, server: Option<&str>, event: &AlertEvent| {
             present(cluster).is_none()
                 && listed
                     .get(cluster)
-                    .is_some_and(|last| same_server(last.as_deref(), server))
+                    .is_some_and(|last| raised_on(event, server, last.as_deref()))
         };
         let mut unlisted = Vec::new();
         self.recent.retain(|r| {
@@ -813,10 +817,10 @@ impl AlertTracker {
                 return present(cluster).is_some();
             }
             let server = r.origin.pin.server.as_deref();
-            if removed_on(cluster, server) {
+            if removed_on(cluster, server, &r.event) {
                 return false;
             }
-            if present(cluster).is_some_and(|now| same_server(now, server)) {
+            if present(cluster).is_some_and(|now| raised_on(&r.event, server, now)) {
                 return true;
             }
             // Its context left or shows another server: never listed against another cluster.
@@ -824,7 +828,7 @@ impl AlertTracker {
             false
         });
         self.waiting
-            .retain(|i| !removed_on(&i.cluster, Some(i.server.as_str())));
+            .retain(|i| !removed_on(&i.cluster, Some(i.server.as_str()), &i.event));
         if !unlisted.is_empty() {
             self.waiting.extend(unlisted);
             self.waiting.sort_by_key(|i| i.at);
@@ -944,7 +948,10 @@ impl AlertTracker {
                 self.listed
                     .insert(Arc::clone(&incident.cluster), context.pin.server.clone());
             }
-            let origin = context.filter(|origin| origin.same_server(Some(&incident.server)));
+            let origin = context.filter(|origin| {
+                let now = origin.pin.server.as_deref();
+                raised_on(&incident.event, Some(&incident.server), now)
+            });
             let Some(origin) = origin else {
                 self.waiting.push(incident);
                 continue;
@@ -3075,7 +3082,7 @@ mod outage;
 
 #[path = "alert_pass.rs"]
 mod pass;
-use outage::same_server;
+use outage::raised_on;
 use pass::{AlertJudge, Held, Judged, PassInput, Running, Seen, Standing, View};
 
 #[cfg(test)]
