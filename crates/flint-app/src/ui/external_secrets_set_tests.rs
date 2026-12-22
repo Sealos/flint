@@ -705,7 +705,7 @@ async fn the_screen_draws_each_member_and_a_cluster_on_each_row(cx: &mut TestApp
     assert!(
         label(cx, window, row)
             .unwrap()
-            .starts_with("Open alpha: ExternalSecret"),
+            .starts_with("Open alpha: SecretStore"),
         "the row names its cluster"
     );
 }
@@ -940,7 +940,9 @@ async fn the_screen_opens_in_a_set_and_names_the_member_without_the_operator(
     let row = view
         .read_with(cx, |view, cx| view.model_at(now(), cx))
         .attention
-        .remove(0);
+        .into_iter()
+        .find(|row| row.row.kind == EsKind::ExternalSecret)
+        .unwrap();
     let open = row.row.open;
     assert_eq!(open.cluster.as_deref(), Some("kind-alpha"));
     assert_eq!(open.server, server);

@@ -1136,7 +1136,10 @@ fn a_refused_read_says_the_cluster_changed() {
     let before = build_with(None, |input| input.refused = Some(Refused::Paused));
     assert_eq!(before.status, Status::Refused(Refused::Paused));
     assert_eq!(before.view_state().status, ExternalSecretsStatus::Paused);
-    let pending = build_with(Some(&loaded), |input| input.targets_pending = true);
+    let mut unanswered = mixed();
+    unanswered.secrets = SecretPresence::default();
+    let unanswered = read(unanswered);
+    let pending = build_with(Some(&unanswered), |input| input.targets_pending = true);
     assert_eq!(pending.notes, [CHECKING_TARGETS]);
 }
 
