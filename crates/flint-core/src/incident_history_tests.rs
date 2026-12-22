@@ -485,7 +485,7 @@ fn the_later_change_of_an_acknowledgement_counts() {
     store.save(1, vec![with(true, Some(1), 1)]).unwrap();
     let undone = with(false, Some(2), 2);
     store.save(2, vec![undone.clone()]).unwrap();
-    assert_eq!(load(dir.path()), [undone.clone()]);
+    assert_eq!(load(dir.path()), std::slice::from_ref(&undone));
 
     // Another Flint acknowledged it after that undo, on a copy that never saw it.
     let again = with(true, Some(3), 1);
