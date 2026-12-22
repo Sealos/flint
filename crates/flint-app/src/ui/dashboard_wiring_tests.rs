@@ -1565,3 +1565,51 @@ fn a_short_deployment_shows_while_daemonsets_cannot_be_read() {
         sets[0].line
     );
 }
+
+// #1166: a view of one cluster follows that cluster's telemetry, so the others' changes don't
+// wake it. Only what shows every cluster (Home and the sidebar, the alerts) follows them all.
+// Each count is what the views open then hold.
+#[gpui_kit::test]
+async fn views_of_one_cluster_follow_only_its_telemetry(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
+    let followers = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        let (alpha, all) = core.telemetry_followers_for_tests("kind-alpha");
+        (
+            alpha,
+            core.telemetry_followers_for_tests("kind-beta").0,
+            all,
+        )
+    };
+    let (none, _, all) = followers(cx);
+    assert_eq!(none, 0, "nothing shows kind-alpha yet");
+
+    // A connected cluster opens on its overview.
+    t.connect_alpha(cx, standard_sections()).await;
+    let first = dashboard(cx, &t).expect("the overview opened on connect");
+    assert_eq!(followers(cx), (1, 0, all), "the overview");
+
+    // Asked for again, it stays the same view, following once.
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    let again = dashboard(cx, &t).expect("the overview");
+    assert_eq!(first.entity_id(), again.entity_id());
+    drop((first, again));
+    assert_eq!(followers(cx), (1, 0, all), "one overview");
+
+    // The pod list takes the overview's place, and follows for its usage column.
+    t.open_pods(cx, &[("default", "web-0", 0)]).await;
+    assert!(dashboard(cx, &t).is_none() && t.list(cx).is_some());
+    assert_eq!(followers(cx), (1, 0, all), "the pod list");
+
+    // The Helm tab opens in the dock, beside the list.
+    t.dispatch(
+        cx,
+        "workspace::ShowHelmReleases",
+        json!({"cluster": "kind-alpha"}),
+    )
+    .unwrap();
+    assert!(t.list(cx).is_some());
+    assert_eq!(followers(cx), (2, 0, all), "the list and the Helm tab");
+}
