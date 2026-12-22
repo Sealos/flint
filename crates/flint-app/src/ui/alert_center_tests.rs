@@ -63,6 +63,7 @@ fn summary(name: &str, state: ConnectionState) -> ClusterSummary {
         fingerprint: Some(1),
         write_epoch: 0,
         confirmed: true,
+        untold: false,
         provisional: false,
         paused: false,
     }
@@ -137,6 +138,7 @@ pub(super) struct TrackerInput<'a> {
     pub(super) label: String,
     pub(super) reading: Reading<'a>,
     pub(super) unsure: bool,
+    pub(super) untold: bool,
     pub(super) provisional: bool,
     pub(super) left: bool,
     pub(super) watching: bool,
@@ -153,6 +155,7 @@ impl TrackerInput<'_> {
             origin: self.origin.clone(),
             label: self.label.clone(),
             unsure: self.unsure,
+            untold: self.untold,
             provisional: self.provisional,
             left: self.left,
             watching: self.watching,
@@ -282,6 +285,7 @@ pub(super) fn input<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> Track
         label: cluster.info.name.clone(),
         reading,
         unsure: false,
+        untold: false,
         provisional: false,
         left: false,
         watching: false,
@@ -1494,8 +1498,10 @@ fn a_paused_status_keeps_a_live_feed_but_drops_a_lost_one() {
     ));
 }
 
+// Paused behind a kubeconfig file that can't be read, nothing is told, and an outage that ran before
+// runs on. A disconnected foreground read in the background is checked.
 #[test]
-fn a_pause_or_disconnected_foreground_does_not_count_toward_loss() {
+fn a_pause_tells_nothing_and_leaves_an_outage_running() {
     let prod = connected(PROD);
     let mut tracker = tracker();
     feed(&mut tracker, &prod, Vec::new(), at(0));
@@ -1503,27 +1509,22 @@ fn a_pause_or_disconnected_foreground_does_not_count_toward_loss() {
     let mut paused = prod.clone();
     paused.paused = true;
     for second in [500, 700] {
-        assert!(
-            tracker
-                .observe(&[input(&paused, reading(&paused, None, None))], at(second))
-                .is_empty()
-        );
+        let input = TrackerInput {
+            unsure: true,
+            left: true,
+            ..input(&paused, reading(&paused, None, None))
+        };
+        assert!(tracker.observe(&[input], at(second)).is_empty());
     }
     let disconnected = summary(PROD, ConnectionState::Disconnected);
+    let sent = tracker.observe(&[kept(&disconnected, Reading::Lost)], at(701));
+    assert_eq!(sent.len(), 1, "{sent:?}");
     let discovery = complete();
-    let healthy = snapshot(PROD, Vec::new(), at(701));
+    let healthy = snapshot(PROD, Vec::new(), at(702));
     let background = reading(&disconnected, Some(&healthy), Some(&discovery));
-    assert!(
-        tracker
-            .observe(&[kept(&disconnected, Reading::Lost)], at(701))
-            .is_empty()
-    );
-    assert!(
-        tracker
-            .observe(&[kept(&disconnected, background)], at(1400))
-            .is_empty()
-    );
-    assert!(tracker.incidents().is_empty());
+    let back = tracker.observe(&[kept(&disconnected, background)], at(702));
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert_eq!(tracker.incidents().len(), 2);
 }
 
 #[test]
@@ -2185,6 +2186,7 @@ async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppConte
         });
         let input = TrackerInput {
             unsure: false,
+            untold: false,
             provisional: false,
             left: false,
             turned_off: 0,
@@ -2501,6 +2503,7 @@ async fn a_stale_alert_click_does_not_override_a_later_navigation(cx: &mut TestA
         });
         let input = TrackerInput {
             unsure: false,
+            untold: false,
             provisional: false,
             left: false,
             turned_off: 0,
@@ -2617,6 +2620,7 @@ async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppCon
         });
         let input = TrackerInput {
             unsure: false,
+            untold: false,
             provisional: false,
             left: false,
             turned_off: 0,

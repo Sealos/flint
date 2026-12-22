@@ -20,7 +20,9 @@
 //! | open | its watch is stopped, and nothing else reads it | as above |
 //! | open | its watch is stopped while it is the open cluster | as any open cluster: it recovers when it is read |
 //! | open | its watch is stopped while it is not in kubeconfig | it is dropped with the rest of that cluster |
-//! | any | `settings.toml` or a kubeconfig file can't be read, or the core has not said yet whether it is watched | nothing: no new alert, no change, no close, except by a full check |
+//! | none, in the grace | nothing is known of its watch: a kubeconfig file or `settings.toml` can't be read, the core has not said yet, or it waits for its turn to connect | nothing is told, and the grace runs on: the first check missed once it is known tells it |
+//! | open | the same | nothing: no change and no close, except by a full check |
+//! | none | it is watched, and the grace is over while `settings.toml` can't be read | it waits, as that file says whether to notify; told once it reads again, if the outage lasts |
 //!
 //! Open is an entry whose [`IncidentHistory::resolved_at`] is not set and that no later entry
 //! about the same cluster's availability follows.
@@ -52,7 +54,7 @@ pub(super) struct OpenOutage {
 pub(super) type OpenOutages = HashMap<Arc<str>, OpenOutage>;
 
 /// Whether both are one API server. A saved watch behind a proxy lost its trailing slash.
-fn same_server(a: Option<&str>, b: Option<&str>) -> bool {
+pub(super) fn same_server(a: Option<&str>, b: Option<&str>) -> bool {
     a.map(server_identity) == b.map(server_identity)
 }
 

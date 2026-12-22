@@ -1030,7 +1030,8 @@ Deferred until cluster sets are scheduled (#199).
   restart of Flint. When what keeps it from being checked changes (not in kubeconfig, sign-in, unreachable), the
   alert's text and the time of the change follow, with no second notification. It closes with a recovery at a full
   check, or as ended when I stop watching the cluster or its context points at another server. While `settings.toml`
-  or a kubeconfig file can't be read, no such alert is told, changed or closed.
+  or a kubeconfig file can't be read, no such alert is told, changed or closed; an outage that still lasts is told
+  once the file reads again.
 - **Send Test Notification** in Settings > Alerts (or the command palette, which opens that page) works even with desktop alerts off, and never asks the system for permission: only turning notifications on does. Settings shows the system's answer beside the test button and reports delivery for real alerts separately. The last permission answer and the last real delivery stay shown after alerts are turned off; a refusal is shown once. Clicking a test notification does not bring Flint forward.
 - Tests: e2e (`flint-e2e/tests/app/notifications.rs`), ui (`ui/alert_inbox_tests.rs`).
 

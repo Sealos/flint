@@ -678,11 +678,12 @@ impl RecentAlert {
     }
 
     /// The identity to act on it with now. Slots and definitions are numbered per run, so an
-    /// alert of an earlier run follows its context for as long as that has the same server,
-    /// compared exactly.
+    /// alert of an earlier run follows its context for as long as that has the same server, a
+    /// trailing slash aside.
     fn origin_now(&self, clusters: &[ClusterSummary]) -> AlertOrigin {
         let same_server = |c: &&ClusterSummary| {
-            *c.info.name == *self.notification.cluster && c.info.server == self.origin.pin.server
+            *c.info.name == *self.notification.cluster
+                && self.origin.same_server(c.info.server.as_deref())
         };
         self.earlier_run
             .then(|| clusters.iter().find(same_server))
@@ -789,8 +790,8 @@ impl AlertTracker {
     /// Drops the alerts of contexts that left kubeconfig, whether or not they were still tracked,
     /// listed or waiting. `present` gives the server of each context kubeconfig lists now.
     ///
-    /// An incident of an earlier run goes only if the context that left had its server, compared
-    /// exactly, when this run last listed it: a context of the same name may belong to another
+    /// An incident of an earlier run goes only if the context that left had its server, a trailing
+    /// slash aside, when this run last listed it: a context of the same name may belong to another
     /// process or kubeconfig and point elsewhere. One whose server is not known to match stays,
     /// and one listed whose context no longer shows its server waits again, kept but not shown,
     /// until [`Self::resume`] finds that server again. Returns whether the inbox or the history
@@ -802,7 +803,7 @@ impl AlertTracker {
             present(cluster).is_none()
                 && listed
                     .get(cluster)
-                    .is_some_and(|last| last.as_deref() == server)
+                    .is_some_and(|last| same_server(last.as_deref(), server))
         };
         let mut unlisted = Vec::new();
         self.recent.retain(|r| {
@@ -815,7 +816,7 @@ impl AlertTracker {
             if removed_on(cluster, server) {
                 return false;
             }
-            if present(cluster) == Some(server) {
+            if present(cluster).is_some_and(|now| same_server(now, server)) {
                 return true;
             }
             // Its context left or shows another server: never listed against another cluster.
@@ -943,8 +944,7 @@ impl AlertTracker {
                 self.listed
                     .insert(Arc::clone(&incident.cluster), context.pin.server.clone());
             }
-            let origin = context
-                .filter(|origin| origin.pin.server.as_deref() == Some(incident.server.as_str()));
+            let origin = context.filter(|origin| origin.same_server(Some(&incident.server)));
             let Some(origin) = origin else {
                 self.waiting.push(incident);
                 continue;
@@ -1765,6 +1765,7 @@ impl AlertCenter {
         let rules = core.problem_suppressions();
         let any_watching = model.any_kept_watching();
         let turned_off = &self.muted.lock().expect("the muted set").turned_off;
+        let untold = model.settings_error.is_some();
         let missing = unlisted_watches(model);
         let labels: Vec<(&str, String)> = (model.clusters.iter())
             .map(|summary| summary.info.name.as_str())
@@ -1806,6 +1807,7 @@ impl AlertCenter {
                     origin: AlertOrigin::of(summary),
                     label,
                     unsure: !watching && (summary.paused || watch_unsure(model, id)),
+                    untold,
                     provisional: summary.paused || !summary.confirmed,
                     left: !watching
                         && (summary.paused
@@ -1827,6 +1829,7 @@ impl AlertCenter {
                 origin: AlertOrigin::of_missing(missing),
                 label,
                 unsure,
+                untold,
                 provisional: unsure,
                 left: unsure,
                 watching: !unsure,
@@ -3072,6 +3075,7 @@ mod outage;
 
 #[path = "alert_pass.rs"]
 mod pass;
+use outage::same_server;
 use pass::{AlertJudge, Held, Judged, PassInput, Running, Seen, Standing, View};
 
 #[cfg(test)]

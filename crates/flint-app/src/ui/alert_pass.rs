@@ -61,6 +61,9 @@ pub(super) struct Standing {
     /// It is not known now whether it is kept watching or where it is: a file that says so can't be
     /// read, or the core has not said it yet. An outage told of it stays as it is.
     pub(super) unsure: bool,
+    /// Whether to notify about it is not known: `settings.toml` can't be read. An outage is told
+    /// once it reads again, if it still lasts.
+    pub(super) untold: bool,
     /// The server it shows may not be its own: a kubeconfig file can't be read.
     pub(super) provisional: bool,
     /// It was paused or disconnected, and nothing of it is told until it is back. A feed that only
@@ -440,7 +443,7 @@ impl AlertJudge {
                         self.engine_of(&input.cluster).end_outage(&input.cluster);
                         self.take_outage_changes(&input.cluster, now, found);
                     }
-                    self.note_unwatched(&input.cluster, now);
+                    self.note_unwatched(&input.cluster, input.unsure, now);
                     continue;
                 }
                 Reading::Lost | Reading::NotWatched | Reading::SignIn | Reading::Missing => {
@@ -543,6 +546,8 @@ impl AlertJudge {
             engine.observe(&input.cluster, now, pass)
         } else if full {
             engine.observe_full_check(&input.cluster, now, pass)
+        } else if input.untold {
+            engine.observe_untold_loss(&input.cluster, now, pass, coverage_loss(snapshot))
         } else {
             engine.observe_coverage_loss(&input.cluster, now, pass, coverage_loss(snapshot))
         }
@@ -601,12 +606,12 @@ impl AlertJudge {
                 }
                 _ => CoverageLoss::Unreachable,
             };
-            self.engine_of(&input.cluster).observe_coverage_loss(
-                &input.cluster,
-                now,
-                ClusterSnapshot::Unavailable,
-                reason,
-            )
+            let (engine, unread) = (self.engine_of(&input.cluster), ClusterSnapshot::Unavailable);
+            if input.untold {
+                engine.observe_untold_loss(&input.cluster, now, unread, reason)
+            } else {
+                engine.observe_coverage_loss(&input.cluster, now, unread, reason)
+            }
         } else {
             let (engine, unread) = (self.engine_of(&input.cluster), ClusterSnapshot::Unavailable);
             if input.unsure {
@@ -618,9 +623,19 @@ impl AlertJudge {
     }
 
     /// A cluster with no feed is unreadable at once, so its groups are unknown and no cooldown
-    /// runs. Its history is dropped once that has lasted [`UNWATCHED_GRACE`].
-    fn note_unwatched(&mut self, cluster: &Arc<str>, now: Timestamp) {
+    /// runs. Its history is dropped once that has lasted [`UNWATCHED_GRACE`]. While it is `unsure`
+    /// whether it is watched, an outage is no part of that: it runs on, told or not.
+    fn note_unwatched(&mut self, cluster: &Arc<str>, unsure: bool, now: Timestamp) {
         if !self.origins.contains_key(cluster) {
+            return;
+        }
+        let runs_on = unsure && self.engine_of(cluster).has_outage(cluster);
+        if runs_on {
+            self.engine_of(cluster).mark_groups_unknown(cluster);
+            let since = *(self.unwatched_since.entry(Arc::clone(cluster))).or_insert(now);
+            if now.duration_since(since) >= UNWATCHED_GRACE {
+                self.engine_of(cluster).restart(cluster, now);
+            }
             return;
         }
         // An outage only expected has no history to keep: a later one starts its own timer.

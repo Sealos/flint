@@ -130,3 +130,17 @@ fn a_stopped_watch_ends_an_outage_told_and_drops_one_that_was_not() {
     engine.end_outage("prod");
     assert_eq!(changes(&mut engine), []);
 }
+
+#[test]
+fn an_untold_loss_runs_and_is_told_by_the_next_check_missed() {
+    let mut engine = engine();
+    let mut untold = |minute| {
+        let told =
+            engine.observe_untold_loss(&name(), at(minute), ClusterSnapshot::Unavailable, SignIn);
+        told.unwrap().len()
+    };
+    assert_eq!((untold(0), untold(10), untold(60)), (0, 0, 0));
+    assert!(engine.has_outage("prod"));
+    engine.mark_groups_unknown("prod");
+    assert_eq!(lose(&mut engine, 61, SignIn), 1);
+}

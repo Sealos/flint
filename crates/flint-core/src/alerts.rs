@@ -927,6 +927,8 @@ enum Policy {
     /// A kept feed: only a full check (`None`) ends an outage, and a loss reports after
     /// [`AlertConfig::coverage_loss_after`].
     Kept(Option<CoverageLoss>),
+    /// As [`Self::Kept`] with a loss, which is not told yet: whether to tell it is not known.
+    KeptUntold(CoverageLoss),
     /// Whether it is still kept watching is not known. An outage of a kept feed is neither
     /// reported nor over, except by a full check. Any other cluster is judged as
     /// [`Self::Ordinary`].
@@ -1079,9 +1081,6 @@ impl ClusterState {
         config: &AlertConfig,
         budget: &mut AvailabilityBudget,
     ) -> Option<AlertEvent> {
-        if let Some(reason) = reason {
-            self.follow_reason(reason);
-        }
         let since = *self.unavailable_since.get_or_insert(now);
         let delay = if reason.is_some() {
             config.coverage_loss_after
@@ -1136,7 +1135,7 @@ impl ClusterState {
     /// Moves to `policy`. A switch restarts any pending outage, so neither policy's grace counts
     /// time spent under the other. Returns whether the cluster just left Keep Watching.
     fn enter(&mut self, policy: Policy) -> bool {
-        let kept = matches!(policy, Policy::Kept(_));
+        let kept = matches!(policy, Policy::Kept(_) | Policy::KeptUntold(_));
         if self.kept == kept || policy == Policy::Unsure {
             return false;
         }
@@ -1222,9 +1221,7 @@ impl AlertEngine {
     pub fn mark_unknown(&mut self, cluster: &str) {
         if let Some(state) = self.clusters.get_mut(cluster) {
             state.unavailable_since = None;
-            for entry in state.tracked.values_mut() {
-                entry.status = Status::Unknown;
-            }
+            state.mark_groups_unknown();
         }
     }
 
@@ -1291,12 +1288,19 @@ impl AlertEngine {
         };
         match snapshot {
             ClusterSnapshot::Unavailable => {
-                if let Policy::Kept(loss) = policy {
+                let kept = match policy {
+                    Policy::Kept(loss) => {
+                        let loss = loss.unwrap_or(CoverageLoss::Unreachable);
+                        Some(Policy::Kept(Some(loss)))
+                    }
+                    Policy::KeptUntold(_) => Some(policy),
+                    Policy::Ordinary | Policy::Unsure => None,
+                };
+                if let Some(policy) = kept {
                     self.admit(cluster, now)?;
-                    let loss = loss.unwrap_or(CoverageLoss::Unreachable);
-                    return Ok(self.observe_unavailable(cluster, now, Policy::Kept(Some(loss))));
+                    return Ok(self.observe_unavailable(cluster, now, policy));
                 }
-                if self.expected_only(cluster) {
+                if policy != Policy::Unsure && self.expected_only(cluster) {
                     self.forget(cluster);
                 }
                 Ok(self.observe_unavailable(cluster, now, policy))
@@ -1424,6 +1428,7 @@ impl AlertEngine {
         state.verified_any = false;
         let reason = match policy {
             Policy::Kept(loss) => loss,
+            Policy::KeptUntold(loss) => Some(loss),
             Policy::Ordinary | Policy::Unsure => None,
         };
         state.clamp_times(now);
@@ -1434,6 +1439,9 @@ impl AlertEngine {
         }
         let mut events = Vec::new();
         if policy != Policy::Unsure {
+            state.miss(now, reason);
+        }
+        if !matches!(policy, Policy::Unsure | Policy::KeptUntold(_)) {
             events.extend(state.report_loss(
                 cluster,
                 now,
@@ -1460,6 +1468,7 @@ impl AlertEngine {
         let left_kept = state.enter(policy);
         let loss = match policy {
             Policy::Kept(loss) => loss,
+            Policy::KeptUntold(loss) => Some(loss),
             Policy::Ordinary | Policy::Unsure => None,
         };
         state.clamp_times(now);
@@ -1598,7 +1607,11 @@ impl AlertEngine {
             }
         }
         if loss.is_some() {
-            events.extend(state.report_loss(cluster, now, loss, &config, &mut self.availability));
+            state.miss(now, loss);
+            if !matches!(policy, Policy::KeptUntold(_)) {
+                let budget = &mut self.availability;
+                events.extend(state.report_loss(cluster, now, loss, &config, budget));
+            }
         }
         events.extend(self.fleet.route(state.window.take_summary(cluster)));
         events

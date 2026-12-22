@@ -17,6 +17,7 @@ use flint_core::display::{file_name, single_line};
 use flint_core::handle::ClusterSummary;
 use flint_core::keep_watching::{KeepWatching, WatchedCluster};
 use flint_core::problem_objects::SeverityCounts;
+use flint_core::settings::server_identity;
 use jiff::Timestamp;
 
 use super::clusters::ClustersModel;
@@ -340,18 +341,26 @@ impl ClustersModel {
 
     /// The saved watch `entry`, whose context is not listed.
     fn missing_watch(&self, entry: &WatchedCluster) -> MissingWatch {
-        if let Some(departed) = self.gaps.departed.get(&entry.context) {
-            // It left in this run, so it was confirmed gone: the core keeps listing a context that
-            // an unreadable file defined.
+        let departed = self.gaps.departed.get(&entry.context);
+        // What was last known is of the watched cluster only if the context still pointed at it.
+        if let Some(departed) = departed
+            && let Some(server) = departed.summary.info.server.as_deref()
+            && server_identity(server) == server_identity(entry.api_server())
+        {
             return departed.missing(entry.api_server(), false);
         }
         MissingWatch {
             cluster: entry.context.clone(),
             server: entry.api_server().to_owned(),
-            since: None,
-            unread: (self.kubeconfig_errors.iter())
-                .map(|(path, _)| shown_file(path))
-                .collect(),
+            since: departed.map(|departed| departed.at),
+            // One that left in this run was confirmed gone: the core keeps listing a context that
+            // an unreadable file defined.
+            unread: match departed {
+                Some(_) => Vec::new(),
+                None => (self.kubeconfig_errors.iter())
+                    .map(|(path, _)| shown_file(path))
+                    .collect(),
+            },
             session: false,
             last: None,
             counts: None,

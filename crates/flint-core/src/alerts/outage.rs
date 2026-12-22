@@ -12,7 +12,10 @@ use std::sync::Arc;
 
 use k8s_openapi::jiff::Timestamp;
 
-use super::{AlertEngine, ClusterState, CoverageLoss};
+use super::{
+    AlertEngine, AlertEvent, ClusterLimitReached, ClusterSnapshot, ClusterState, CoverageLoss,
+    Policy, Status,
+};
 
 /// What happened to an outage already told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +81,32 @@ impl AlertEngine {
         }
     }
 
+    /// [`Self::observe_coverage_loss`] while it is not known whether to tell anyone: the outage
+    /// starts and runs, and is told by the first pass missed once that is known.
+    pub fn observe_untold_loss(
+        &mut self,
+        cluster: &Arc<str>,
+        now: Timestamp,
+        snapshot: ClusterSnapshot<'_>,
+        reason: CoverageLoss,
+    ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
+        self.observe_pass(cluster, now, snapshot, Policy::KeptUntold(reason))
+    }
+
+    /// Whether an outage of `cluster` runs under Keep Watching, told or not.
+    pub fn has_outage(&self, cluster: &str) -> bool {
+        (self.clusters.get(cluster))
+            .is_some_and(|state| state.kept && state.unavailable_since.is_some())
+    }
+
+    /// [`Self::mark_unknown`] of a cluster of which nothing is known now: an outage that runs
+    /// keeps running.
+    pub fn mark_groups_unknown(&mut self, cluster: &str) {
+        if let Some(state) = self.clusters.get_mut(cluster) {
+            state.mark_groups_unknown();
+        }
+    }
+
     /// Takes what happened to `cluster`'s outage since the last call.
     pub fn take_outage_changes(&mut self, cluster: &str) -> Vec<OutageChange> {
         self.clusters
@@ -87,8 +116,22 @@ impl AlertEngine {
 }
 
 impl ClusterState {
+    pub(super) fn mark_groups_unknown(&mut self) {
+        for entry in self.tracked.values_mut() {
+            entry.status = Status::Unknown;
+        }
+    }
+
+    /// Notes a check missed: the outage starts, or goes on for `reason`.
+    pub(super) fn miss(&mut self, now: Timestamp, reason: Option<CoverageLoss>) {
+        self.unavailable_since.get_or_insert(now);
+        if let Some(reason) = reason {
+            self.follow_reason(reason);
+        }
+    }
+
     /// Notes why an outage already told goes on.
-    pub(super) fn follow_reason(&mut self, reason: CoverageLoss) {
+    fn follow_reason(&mut self, reason: CoverageLoss) {
         if self.unavailable_reported && self.outage_reason != Some(reason) {
             self.outage_reason = Some(reason);
             self.outage_changes.push(OutageChange::Reason(reason));

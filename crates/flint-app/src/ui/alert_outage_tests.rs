@@ -363,3 +363,41 @@ fn a_trailing_slash_is_no_other_server_after_a_restart() {
     assert_eq!(outage.state(), (vec![NotInKubeconfig], 1, 1));
     assert!(outage.tracker.recent().all(|r| r.acknowledged));
 }
+
+// Watched for this session while settings.toml can't be read, its outage waits to be told: to
+// everyone once the file reads, or only recorded for a muted cluster. One over by then never was.
+#[test]
+fn an_outage_waits_while_nobody_knows_whether_to_notify() {
+    for way in [Way::Plain, Way::Drops] {
+        for deliver in [true, false] {
+            let untold = |outage: &Outage| TrackerInput {
+                untold: true,
+                deliver: false,
+                ..kept(&outage.prod, Reading::Lost)
+            };
+            let mut outage = Outage::new(way);
+            for grace in 0..4 {
+                let step = untold(&outage);
+                outage.step(grace * GRACE, step);
+            }
+            assert_eq!(outage.state(), (vec![], 0, 0), "{way:?}");
+            let repaired = TrackerInput {
+                deliver,
+                ..kept(&outage.prod.clone(), Reading::Lost)
+            };
+            outage.step(4 * GRACE, repaired);
+            let sent = usize::from(deliver);
+            assert_eq!(outage.state(), (vec![Unreachable], 1, sent), "{way:?}");
+        }
+        let mut over = Outage::new(way);
+        for second in [0, GRACE] {
+            let step = TrackerInput {
+                untold: true,
+                ..kept(&over.prod.clone(), Reading::Lost)
+            };
+            over.step(second, step);
+        }
+        over.check(2 * GRACE);
+        assert_eq!((over.state(), over.recoveries()), ((vec![], 0, 0), 0));
+    }
+}
