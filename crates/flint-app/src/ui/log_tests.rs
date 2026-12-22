@@ -3655,7 +3655,7 @@ async fn close_ended_leaves_a_workload_tab_that_still_follows(cx: &mut TestAppCo
         pods: 1,
         streams: vec![StreamStatus::new(
             Arc::new(LineSource::new("web-1", "app")),
-            "uid-web-1".into(),
+            "uid-web-1",
             ended("Permission denied"),
         )],
         ..Default::default()
