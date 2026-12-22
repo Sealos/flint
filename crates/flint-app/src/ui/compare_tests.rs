@@ -1147,7 +1147,8 @@ async fn comparing_again_through_the_workspace_reuses_the_tab(cx: &mut TestAppCo
         .unwrap();
     let shown = |cx: &mut TestAppContext| {
         t.workspace.read_with(cx, |ws, cx| {
-            let dock = ws.dock.read(cx);
+            let dock = ws.dock_view();
+            let dock = dock.read(cx);
             let view = dock.active_compare().expect("the compare tab").entity_id();
             (view, dock.tab_count())
         })
@@ -1155,7 +1156,9 @@ async fn comparing_again_through_the_workspace_reuses_the_tab(cx: &mut TestAppCo
     let first = shown(cx);
     let view = t
         .workspace
-        .read_with(cx, |ws, cx| ws.dock.read(cx).active_compare().cloned())
+        .read_with(cx, |ws, cx| {
+            ws.dock_view().read(cx).active_compare().cloned()
+        })
         .unwrap();
     view.update(cx, |view, cx| {
         drop_reads(view);
