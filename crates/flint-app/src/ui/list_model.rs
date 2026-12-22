@@ -842,6 +842,10 @@ impl<T: CellText> CellStyle<T> {
             && chars == super::list_usage::MISSING_TEXT
         {
             Tone::Muted
+        } else if !flags.stale
+            && let Some(tone) = super::list_namespaces::tone(column.role, chars)
+        {
+            tone
         } else if flags.stale || !flags.health || column.role == ColumnRole::Ready {
             Tone::Normal
         } else {

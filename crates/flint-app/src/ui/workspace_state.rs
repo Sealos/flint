@@ -16,7 +16,9 @@ use super::super::view_state::{
     KubeconfigPath, KubeconfigState, Level, Main, MenuEntryState, MenuState, PanesState,
     connection_error_text, error_text,
 };
-use super::{Workspace, header_controls, namespace_button_text, watch_mode_label};
+use super::{
+    EXTERNAL_SECRETS, Workspace, header_controls, namespace_button_text, watch_mode_label,
+};
 
 impl Workspace {
     /// What the window shows now, as data.
@@ -141,10 +143,13 @@ impl Workspace {
         let header = active_cluster.filter(|_| !covered).map(|cluster| {
             let name = &cluster.info.name;
             let filter = self.ui_state.namespace_filter(name).to_vec();
-            let controls = header_controls(&model.coverage(cluster), list);
+            let controls =
+                header_controls(&model.coverage(cluster), list, self.external_secrets_open());
             let mut breadcrumb = vec![names.of(name)];
             if let Some(list) = list {
                 breadcrumb.push(list.label().to_owned());
+            } else if self.external_secrets_open() {
+                breadcrumb.push(EXTERNAL_SECRETS.to_owned());
             }
             if let Some(detail) = detail {
                 breadcrumb.push(detail.object().name.clone());

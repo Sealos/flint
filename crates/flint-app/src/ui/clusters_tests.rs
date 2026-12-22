@@ -1068,6 +1068,7 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
         metrics: Default::default(),
         held: Default::default(),
         capacity: None,
+        unready_nodes: Default::default(),
         pods: None,
         inventory: Default::default(),
         rollouts: Arc::default(),

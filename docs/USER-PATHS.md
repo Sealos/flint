@@ -689,7 +689,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **When** metrics-server is installed and I look at the dashboard's usage tiles.
 - **Then** I see CPU and memory used against allocatable, and requests and limits against capacity, per node and in
   total. I can choose a time window for the CPU and memory sparklines and see how much history this cluster keeps; the chosen range is marked on its button, a dashed line shows the threshold, and the keyboard reads each chart (`Left`, `Right`, `Home`, `End`, `Esc`). Without metrics-server the
-  tiles say how to install it.
+  tiles say how to install it. What is left of each resource leaves out cordoned and NotReady
+  nodes; node taints are not looked at. A note says how many are left out and how many of them the node table does not
+  show, and the table marks the others.
 - Tests: unit (ring buffer, aggregation), e2e (fake API server: `flint-e2e/tests/dashboard_usage.rs`; the growing sparkline:
   `flint-e2e/tests/app/dashboard_usage.rs`), ui.
 
@@ -722,9 +724,12 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **Then** besides Name, Status and Age, each row shows Problems (failing or crash-looping pods, and workloads short of
   replicas that are not rolling out, counted by the dashboard's rules), Pods, and CPU and Memory as "used / requested".
   With nothing requested the cell shows usage alone and says "no requests" on hover. Without metrics-server the used
-  part is blank and says so on hover; when I may not read metrics, the hover says that instead. A namespace Flint
-  cannot watch shows "unavailable", not 0. The list is sorted by name; clicking a column sorts by it, and the choice is
-  remembered per cluster (#205). Counts update live.
+  part is blank and says so on hover; when I may not read metrics, the hover says that instead. Usage is the sum over
+  the running pods. While some have no sample it is marked "≥" and the hover says how many are covered, and when none
+  has been measured the used part is blank and the hover says so. While the pods' requests are loading or cannot be read,
+  the sum of every sample shows marked "≈" and the hover says so. A namespace Flint cannot watch shows "unavailable", not 0. A Problems
+  count above zero is coloured. The list is sorted by name; clicking a column sorts by it, with namespaces without usage
+  after the measured ones, and the choice is remembered per cluster (#205). Counts update live.
 - Tests: unit (aggregation, problem rules, effective requests), ui, e2e (fake API server with full pod objects and
   metrics). See [coverage and gaps](./E2E-COVERAGE.md#m3-and-later).
 
@@ -935,6 +940,12 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   The members are saved in one settings write, or none: past the 32-cluster cap (every saved entry counts) or with
   `settings.toml` unwritable, nothing is saved and the bar says why. The bar says it is asking until Flint answers,
   then what was saved, refused and skipped; the note goes once a member is turned off, paused or changed.
+- Under the cards, the members' Helm releases are a table with a column per member, read only. It says how many
+  releases are known to differ and how many of all were compared, and names the members not read or listed only in
+  part, which never count as the same or as not installed. Compare Versions reads the records of the page shown.
+  Differences Only keeps the releases known to differ. A cell that holds a release opens that member's Helm releases
+  on it, on the server it was read from, and the dashboard stays. Shift-Left and Shift-Right scroll the member columns
+  sideways while the release column stays in place.
 - Tests: unit (ordering, totals, watch plan, set watch binding and cap), ui, e2e.
 
 ### UP-86 One row per namespace across a cluster set
@@ -1171,9 +1182,15 @@ Deferred until cluster sets are scheduled (#199).
 - In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
   discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
   cover. No member is shown as healthy for want of data.
-- In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
-  discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
-  cover. No member is shown as healthy for want of data.
+- In a cluster set, the clusters are listed worst first, each with its colour tag, its stores that are not ready and its
+  failing secrets. Rows carry the tag too.
+- A count that is not current, leaves out a cluster or kind that was not read, or whose target Secrets were not all
+  checked says so below its number and does not look healthy. A cluster without the operator changes nothing. After
+  a disconnect every count, and in a set every total with that cluster in it, is out of date until it is read again. A
+  cluster that had nothing when it was last read says when that was, not that it has nothing.
+- The screen shows every namespace: the header names it, and the namespace filter is off, reads All namespaces and
+  keeps its value for the lists.
+- Tab reaches the screen, Up and Down walk its rows and their Refresh buttons, scrolling to each, and Enter opens a row.
 - A resource is failing when a sync failed, a store is not ready, a `ClusterExternalSecret` has failing namespaces,
   or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two
   refresh intervals missed and at least 5 minutes late. Create-once and on-change resources are never stale.
@@ -1193,6 +1210,10 @@ Deferred until cluster sets are scheduled (#199).
   and notifications.
 - Everything behind one broken store is one problem and one alert for the store, with the affected count. The
   screen still lists each affected resource, under the store. Alerts never contain Secret values.
+- A problem starts when its `Ready` condition turned false, and the screen says how long each has been failing. Home,
+  the set dashboard and the cluster's Overview order problems of one severity as they do for every kind: those that
+  started within a day, the newest first, then those of unknown age, then older ones. Where the operator gives no
+  time, as for a missing target Secret, the age stays unknown.
 - Tests: unit, ui, e2e.
 
 ### UP-131 Refresh an External Secret
@@ -1208,6 +1229,11 @@ Deferred until cluster sets are scheduled (#199).
   context, server and store. It runs one target at a time and says what became of each. A target that fails does not
   stop the others; a refusal of the write gate (the cluster locked, the connection changed) stops the rest. Nothing is
   retried.
+- One refresh covers at most 100. With more behind a store, the next refresh from the open screen takes those left out,
+  as its button says ("Refresh Next 50 of 150…"), and its confirmation says how many an earlier one covered or could
+  not refresh. Once all had their turn it starts over. While one runs, no
+  other starts behind the same store, and none of its `ExternalSecret`s is refreshed alone.
+- On a protected cluster, or one whose writes are paused, every Refresh is off and the screen says why.
 - Tests: unit, ui, e2e (fake API).
 
 ### UP-132 See what syncs a Secret

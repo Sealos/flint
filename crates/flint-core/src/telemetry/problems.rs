@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use jiff::Timestamp;
 use tokio::sync::watch;
 
-use super::capacity::{Inventory, capacity_of};
+use super::capacity::{Inventory, capacity_of, unready_of};
 use super::checked::CheckedObjects;
 use super::objects::{Stores, Tracked};
 use super::pods::PodIndex;
@@ -362,6 +362,7 @@ fn evaluate(
         metrics,
         held: Arc::new(held),
         capacity: capacity_of(stores),
+        unready_nodes: unready_of(stores),
         pods: PodIndex::of(&stores.pods, &stores.replica_sets, &stores.jobs),
         inventory: Inventory::of(stores),
         rollouts: stores
@@ -565,6 +566,28 @@ mod tests {
                 ..ProblemWaits::default()
             },
         )
+    }
+
+    // Cordoning changes no capacity figure, so only the unready nodes tell the passes apart.
+    #[test]
+    fn a_cordon_alone_changes_what_a_pass_says() {
+        // One set of stores throughout: the pod index is compared by identity.
+        let mut stores = all_current();
+        let mut pass_with = |cordoned: bool| {
+            let node: Node = serde_json::from_value(serde_json::json!({
+                "metadata": {"name": "a"},
+                "spec": {"unschedulable": cordoned},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            }))
+            .unwrap();
+            stores.nodes.replace(vec![(node, ())]);
+            stores.nodes.check = KindCheck::Current;
+            pass(&stores)
+        };
+        let (open, again, cordoned) = (pass_with(false), pass_with(false), pass_with(true));
+        assert!(open.same_as(&again), "nothing changed");
+        assert_eq!(open.capacity, cordoned.capacity);
+        assert!(!open.same_as(&cordoned));
     }
 
     /// `pod` as a store takes it, untrimmed.

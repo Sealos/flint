@@ -23,6 +23,7 @@ use super::super::registry::{
     ShowHelmManifest, ShowHelmValues, ToggleHelmProblemsOnly,
 };
 use flint_core::compare::CompareTarget;
+use flint_core::helm::HelmPin;
 use flint_core::keep_watching::SessionKeepWatching;
 
 use super::super::alert_center::inbox::{
@@ -1339,11 +1340,17 @@ impl Workspace {
         }
         let focus = match &self.list {
             Some(list) => list.read(cx).focus_handle().clone(),
-            None => self.focus.clone(),
+            None => self.focus_without_list(cx),
         };
         window.focus(&focus, cx);
         // A text field that had focus in the closed view (a list's filter, a log tab's search).
         release_unfocused_input(window, cx);
+    }
+
+    /// Where focus goes back to with no list open: the External Secrets screen, or the workspace.
+    fn focus_without_list(&self, cx: &App) -> FocusHandle {
+        self.external_secrets_focus(cx)
+            .unwrap_or_else(|| self.focus.clone())
     }
 
     fn settings_ok(&self, cx: &App) -> bool {
@@ -1383,10 +1390,10 @@ impl Workspace {
     ) {
         self.refuse_held(why, cx);
         if window.focused(cx).is_none() {
-            let focus = self
-                .list
-                .as_ref()
-                .map_or_else(|| self.focus.clone(), |l| l.read(cx).focus_handle().clone());
+            let focus = self.list.as_ref().map_or_else(
+                || self.focus_without_list(cx),
+                |l| l.read(cx).focus_handle().clone(),
+            );
             window.focus(&focus, cx);
         }
     }
@@ -2136,6 +2143,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_helm_releases_on(action, None, window, cx);
+    }
+
+    /// [`Self::show_helm_releases`], reading on the definition `pin` names when given one.
+    pub(super) fn show_helm_releases_on(
+        &mut self,
+        action: &ShowHelmReleases,
+        pin: Option<HelmPin>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Err(e) = self.check_cluster::<ShowHelmReleases>(&action.cluster, cx) {
             tracing::warn!("{e}");
             return;
@@ -2153,7 +2171,10 @@ impl Workspace {
             cx,
         );
         // A problem can show an existing tab. A new tab reads when its pin arrives.
-        self.on_helm(cx, HelmView::refresh);
+        match pin {
+            Some(pin) => self.on_helm(cx, |view, cx| view.pin_to(pin, cx)),
+            None => self.on_helm(cx, HelmView::refresh),
+        }
         if let (Some(namespace), Some(name)) = (&action.namespace, &action.name) {
             self.on_helm(cx, |view, cx| view.select_when_ready(namespace, name, cx));
         }

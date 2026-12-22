@@ -87,7 +87,7 @@ use crate::rollout::Rollout;
 pub(crate) use board::CarryAs;
 pub(crate) use board::TelemetryBoard;
 pub use board::{ClusterTelemetry, FeedDiscovery, TelemetryUpdates};
-pub use capacity::{Allocatable, ClusterCapacity, Inventory, NodeCapacity, Reserved};
+pub use capacity::{Allocatable, ClusterCapacity, Inventory, NodeCapacity, Reserved, UnreadyNode};
 pub(crate) use demand::{SideDemand, SideDemands};
 pub use demand::{SideInterest, SideInterests, SideNeed};
 use feed::KindFeed;
@@ -339,6 +339,8 @@ pub struct TelemetrySnapshot {
     pub held: Arc<HeldObjects>,
     /// `None` while nodes cannot be relied on.
     pub capacity: Option<ClusterCapacity>,
+    /// Of the nodes in [`Self::capacity`], those no new pod can use, sorted by name.
+    pub unready_nodes: Arc<[UnreadyNode]>,
     /// Each pod's requests, limits, node and owner. `None` while pods cannot be relied on.
     pub pods: Option<PodIndex>,
     pub inventory: Inventory,
@@ -395,6 +397,7 @@ impl TelemetrySnapshot {
             metrics: MetricsCheck::Waiting,
             held: Arc::default(),
             capacity: None,
+            unready_nodes: Arc::default(),
             pods: None,
             inventory: Inventory::default(),
             rollouts: Arc::from([]),
@@ -509,6 +512,7 @@ impl TelemetrySnapshot {
             && self.metrics == other.metrics
             && self.held == other.held
             && self.capacity == other.capacity
+            && self.unready_nodes == other.unready_nodes
             && self.pods == other.pods
             && self.inventory == other.inventory
             && self.rollouts == other.rollouts
