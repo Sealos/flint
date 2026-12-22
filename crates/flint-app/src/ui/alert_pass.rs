@@ -322,6 +322,11 @@ impl AlertJudge {
         }
     }
 
+    /// Whether the alert `key` of `cluster` is followed as hidden.
+    pub(super) fn hides(&self, cluster: &str, key: &AlertKey) -> bool {
+        self.engine.hides(cluster, key) || self.quiet_engine.hides(cluster, key)
+    }
+
     /// Goes on with the alerts `keys` of `cluster` that a person just stopped hiding.
     pub(super) fn open_again(&mut self, cluster: &str, keys: &[AlertKey]) {
         for key in keys {

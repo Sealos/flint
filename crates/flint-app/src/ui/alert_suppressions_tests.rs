@@ -226,3 +226,19 @@ async fn a_long_list_folds_and_a_count_opens_it_whole_without_filters(cx: &mut T
     let first = format!("end-suppression-{}", rules[0].id());
     assert_eq!(t.find(cx, first).unwrap().focused(), Some(true));
 }
+
+#[gpui_kit::test]
+async fn showing_what_is_suppressed_with_nothing_suppressed_keeps_the_keyboard(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = with_suppressed(cx, dir.path(), 0).await;
+    t.dispatch(cx, "workspace::ShowSuppressed", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    t.press(cx, "secondary-shift-m");
+    let opened = t
+        .workspace
+        .read_with(cx, |ws, _| ws.palette_view().is_some());
+    assert!(opened, "the workspace's keys still work");
+}

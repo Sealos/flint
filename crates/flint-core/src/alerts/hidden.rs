@@ -100,6 +100,12 @@ impl AlertEngine {
         }
     }
 
+    /// Whether the group `key` of `cluster` is followed here as hidden.
+    pub fn hides(&self, cluster: &str, key: &AlertKey) -> bool {
+        let state = self.clusters.get(cluster);
+        state.is_some_and(|state| state.tracked.get(key).is_some_and(|entry| entry.hidden))
+    }
+
     /// A person ended the suppression that alone hid the group `key`: it goes on as one that
     /// shows. If it had no alert of its own it stays hidden, and is told once it shows.
     pub fn open_again(&mut self, cluster: &str, key: &AlertKey) {

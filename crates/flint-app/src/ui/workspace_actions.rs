@@ -1880,7 +1880,7 @@ impl Workspace {
     }
 
     /// Goes ahead with a pick of a cluster, once its questions are answered.
-    fn pick_cluster(
+    pub(super) fn pick_cluster(
         &mut self,
         action: &SelectCluster,
         window: &mut Window,

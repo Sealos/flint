@@ -30,7 +30,7 @@ use crate::ui::palette::Choice;
 use crate::ui::problem_coverage::{NotChecked, ProblemCoverage, cluster_value, is_cluster};
 use crate::ui::registry::{
     ActionError, OpenCrossClusterProblem, OpenHomeProblemList, OpenObject, OpenSetMember,
-    SelectProblem, ShowHelmReleases,
+    SelectCluster, SelectProblem, ShowHelmReleases,
 };
 
 #[cfg(test)]
@@ -650,11 +650,16 @@ impl Workspace {
             return;
         }
         self.expect_forward_ends(&mv, cx);
+        if let ProblemClick::Cluster(..) = action {
+            // As a click in the sidebar, which also opens a cluster that is paused.
+            self.pick_cluster(&SelectCluster { cluster }, window, cx);
+            return;
+        }
         let keyboard = if let ProblemClick::Watched(pick) = action {
             self.home.cursor = Some(pick.problem.clone());
             true
         } else {
-            matches!(action, ProblemClick::Cluster(..))
+            false
         };
         self.begin_destination(&cluster, (pin, slot, destination), keyboard, window, cx);
     }
