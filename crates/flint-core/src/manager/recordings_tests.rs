@@ -2,8 +2,10 @@
 
 use super::recordings::RecordingsShared;
 use super::*;
+use crate::connection::member::MemberState;
+use crate::keep_watching::KeepWatching;
 use crate::manager::keep_watching::tests::{
-    select_and_land, set_manager, sync, token_plugin, watched_other,
+    open_set, select_and_land, set_manager, sync, token_plugin, watched_other,
 };
 use crate::recordings::capture::{Capture, Unavailable, Watched};
 use crate::recordings::{
@@ -28,6 +30,42 @@ async fn a_recording_of_a_disconnected_cluster_starts_nothing() {
     let slot = manager.cluster("dev").unwrap();
     assert!(slot.connect_task.is_none(), "no connection was started");
     assert!(matches!(slot.state, ConnectionState::Disconnected));
+}
+
+// Only a person's sign-in brings these back, as their card and the set view say: a cluster kept
+// watching without a background sign-in, and a member of the open set whose sign-in ran out. A
+// recording of one says so, and nothing signs in.
+#[tokio::test]
+async fn a_recording_that_waits_for_a_person_says_so() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    let definition = manager.keep_watching_views()["dev"].definition;
+    manager
+        .set_keep_watching("dev".to_owned(), definition)
+        .await;
+    sync(&mut manager);
+    assert_eq!(manager.keep_status("dev"), KeepWatching::NeedsConfirming);
+    let pin = manager.session_pin("dev");
+    assert!(matches!(
+        manager.recording_client("dev", &pin),
+        Err(Unavailable::SignInNeeded)
+    ));
+
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    open_set(&mut manager);
+    assert!(matches!(
+        manager.members["dev"].state(),
+        MemberState::SignInNeeded { .. }
+    ));
+    let pin = manager.session_pin("dev");
+    assert!(matches!(
+        manager.recording_client("dev", &pin),
+        Err(Unavailable::SignInNeeded)
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(plugin.starts().is_empty(), "no plugin ran");
 }
 
 // The selected cluster is read through its own connection.
@@ -548,6 +586,7 @@ async fn closing_ends_running_recordings_first() {
         pod_pin: Default::default(),
         earlier_left_out: 0,
         on_pause: Arc::new(|_| {}),
+        told: Default::default(),
     };
     let running = shared.clone();
     tokio::spawn(async move { running.run(id, capture, Vec::new(), stopped, ended).await });
@@ -613,6 +652,7 @@ async fn a_recording_whose_core_is_gone_ends_as_interrupted() {
             pod_pin: Default::default(),
             earlier_left_out: 0,
             on_pause: Arc::new(|_| {}),
+            told: Default::default(),
         };
         let running = shared.clone();
         let task =
@@ -908,6 +948,7 @@ async fn running_recordings_are_published_as_they_start_and_end() {
         pod_pin: Default::default(),
         earlier_left_out: 0,
         on_pause: Arc::new(|_| {}),
+        told: Default::default(),
     };
     let _kept = stopped;
     let (_stop, never) = tokio::sync::oneshot::channel();

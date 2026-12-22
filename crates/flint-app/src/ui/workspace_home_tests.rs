@@ -488,7 +488,7 @@ async fn a_home_card_selects_its_cluster_from_the_keyboard(cx: &mut TestAppConte
 }
 
 /// A watched cluster's view that signs in through an exec plugin.
-fn plugin_view(status: KeepWatching, sign_in: BackgroundSignIn) -> KeepWatchView {
+pub(in crate::ui) fn plugin_view(status: KeepWatching, sign_in: BackgroundSignIn) -> KeepWatchView {
     KeepWatchView {
         sign_in,
         command: Some("plugin".to_owned()),
@@ -498,7 +498,11 @@ fn plugin_view(status: KeepWatching, sign_in: BackgroundSignIn) -> KeepWatchView
 }
 
 /// `kind-beta` kept watching with `view`, its Keep Watching turned on for the route it has now.
-fn keep_watching_beta(cx: &mut TestAppContext, t: &TestWorkspace, view: KeepWatchView) {
+pub(in crate::ui) fn keep_watching_beta(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: KeepWatchView,
+) {
     let route = t.model.read_with(cx, |model, _| {
         let beta = model.clusters.iter().find(|c| c.info.name == "kind-beta");
         beta.and_then(|c| c.info.grant_server()).expect("a server")

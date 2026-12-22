@@ -143,7 +143,10 @@ async fn a_recording_that_waits_for_a_sign_in_says_so_once() {
         .expect("recording starts");
     let mut running = core.handle.running_recordings();
     tokio::time::timeout(WAIT, async {
-        while running.borrow_and_update().first().and_then(|r| r.paused)
+        while running
+            .borrow_and_update()
+            .first()
+            .and_then(|r| r.paused.map(|gap| gap.reason))
             != Some(GapReason::SignInNeeded)
         {
             running.changed().await.expect("core running");

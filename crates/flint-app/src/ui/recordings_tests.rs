@@ -8,7 +8,9 @@ use flint_core::recordings::{
 };
 use gpui_kit::component::Selectable as _;
 use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
-use gpui_kit::{AppContext as _, Entity, TestAppContext};
+use gpui_kit::{
+    AppContext as _, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext,
+};
 use serde_json::json;
 
 use super::recordings::{
@@ -20,6 +22,7 @@ use super::registry::Scope;
 use super::registry::tests::assert_binds_scope;
 use super::support_tests::{TestWorkspace, WAIT, open_workspace};
 use super::workspace::Workspace;
+use super::workspace::home_tests::{keep_watching_beta, plugin_view};
 
 fn summary(
     id: i64,
@@ -563,57 +566,146 @@ async fn a_failed_zoom_keeps_the_stretch_and_its_label_together(cx: &mut TestApp
     assert!(t.label(cx, "recordings-unread").is_none());
 }
 
-// covers UP-112: after a refresh that failed nothing is said to be live now, only when it was.
+// covers UP-112: once the list or the timeline could not be read again, everything drawn is of
+// the last moment both were: state, times, gaps and bars, said to be of then, on the header, the
+// rows and for assistive technology.
 #[gpui_kit::test]
 async fn a_failed_refresh_never_leaves_live_standing(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     let view = listed(cx, &t).await;
     view.update(cx, |view, cx| view.open(RecordingId(3), cx));
+    let read = |seconds: i64| {
+        let mut read = live_lines(seconds);
+        let contents = Contents {
+            gaps: vec![Gap {
+                from_ms: 1_000,
+                to_ms: None,
+                reason: GapReason::Disconnected,
+            }],
+            ..Contents::default()
+        };
+        read.timeline = Timeline::new(read.span, contents, &[]);
+        read
+    };
     view.update(cx, |view, cx| {
-        view.set_stretch(RecordingId(3), Ok(live_lines(3)), cx)
+        view.set_stretch(RecordingId(3), Ok(read(3)), cx)
     });
     cx.run_until_parked();
-    assert_eq!(t.label(cx, "recordings-state").as_deref(), Some("Live"));
+    let label = |cx: &mut TestAppContext, id: &'static str| t.label(cx, id).unwrap();
+    assert_eq!(label(cx, "recordings-state"), "Live");
+    assert!(label(cx, "recordings-detail").contains(" · since "));
 
+    // As it was then, in every part.
+    let as_then = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        let state = label(cx, "recordings-state");
+        let at = state.strip_prefix("Live at ").expect(&state).to_owned();
+        let detail = label(cx, "recordings-detail");
+        assert!(
+            detail.ends_with(&format!(" – {at}, when it was read")),
+            "{detail}"
+        );
+        let gap = t.label(cx, ("recording-gap", 0usize)).unwrap();
+        assert!(
+            gap.ends_with(&format!(" to {at}, when it was read")),
+            "{gap}"
+        );
+        let why = label(cx, "recordings-unread");
+        assert!(why.starts_with("Could not refresh: disk trouble"), "{why}");
+        assert!(why.ends_with(&format!("read at {at}.")), "{why}");
+        view.read_with(cx, |v, _| match v.timeline() {
+            Some(Load::Ready(timeline)) => assert_eq!(timeline.axis.to_ms, 3_000),
+            _ => panic!("no timeline"),
+        });
+    };
     view.update(cx, |view, cx| {
         view.set_stretch(RecordingId(3), Err("disk trouble".into()), cx)
+    });
+    as_then(cx);
+
+    // The list says more, and the timeline fails: its state is not drawn over the old bars.
+    // What can be done follows the list.
+    view.update(cx, |view, cx| {
+        view.set_list(Ok(vec![summary(3, "prod", "api", 3_000, Some(8_000))]), cx);
+        view.set_stretch(RecordingId(3), Err("disk trouble".into()), cx);
+    });
+    as_then(cx);
+    assert!(t.find(cx, "recording-stop-3").is_none(), "it has ended");
+
+    // The list fails, and a timeline read before it did arrives: newer than the state.
+    view.update(cx, |view, cx| {
+        view.set_list(Err("disk trouble".into()), cx);
+        view.set_stretch(RecordingId(3), Ok(read(9)), cx);
+    });
+    as_then(cx);
+
+    // Both read again: all of now.
+    view.update(cx, |view, cx| {
+        view.set_list(Ok(vec![summary(3, "prod", "api", 3_000, None)]), cx);
+        view.set_stretch(RecordingId(3), Ok(read(9)), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(label(cx, "recordings-state"), "Live");
+    assert!(t.label(cx, "recordings-unread").is_none());
+
+    // The rows of a list that could not be read again.
+    view.update(cx, |view, cx| {
+        view.back(cx);
+        view.set_list(Err("disk trouble".into()), cx);
+    });
+    cx.run_until_parked();
+    let row = t.label(cx, ("recording-row", 1usize)).unwrap();
+    assert!(row.contains(", when it was read, live at "), "{row}");
+}
+
+// covers UP-112: an open recording a list no longer holds is said to be as it was, and is not
+// read again and again.
+#[gpui_kit::test]
+async fn an_open_recording_no_longer_listed_says_so(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+    view.update(cx, |view, cx| view.open(RecordingId(3), cx));
+    view.update(cx, |view, cx| {
+        view.set_stretch(RecordingId(3), Ok(live_lines(3)), cx);
+        view.set_list(Ok(vec![summary(2, "dev", "web", 2_000, Some(9_000))]), cx);
     });
     cx.run_until_parked();
     let state = t.label(cx, "recordings-state").unwrap();
     assert!(state.starts_with("Live at "), "{state}");
     let why = t.label(cx, "recordings-unread").unwrap();
-    assert!(why.starts_with("Could not refresh: disk trouble"), "{why}");
-
-    view.update(cx, |view, cx| {
-        view.set_stretch(RecordingId(3), Ok(live_lines(4)), cx);
-        view.set_list(Err("disk trouble".into()), cx);
-    });
-    cx.run_until_parked();
-    let state = t.label(cx, "recordings-state").unwrap();
-    assert!(state.starts_with("Live at "), "the list failed: {state}");
+    assert!(
+        why.contains("no longer among the recordings listed"),
+        "{why}"
+    );
+    assert!(!view.read_with(cx, |v, _| v.follows_live()));
 }
 
 // covers UP-112: moved to an event, a running recording offers the way back to its newest
-// lines, and then follows them again.
+// lines, and then follows them again. When they can't be read, the moment and the way stay.
 #[gpui_kit::test]
 async fn jump_to_newest_follows_a_running_recording_again(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     let view = listed(cx, &t).await;
     view.update(cx, |view, cx| view.open(RecordingId(3), cx));
+    let lines = |count: i64| {
+        let mut read = live_lines(count);
+        let events = Contents {
+            events: vec![event(20_000, "OOMKilled")],
+            ..Contents::default()
+        };
+        read.timeline = Timeline::new(read.span, events, &[]);
+        read
+    };
     let read = |cx: &mut TestAppContext, count: i64| {
         view.update(cx, |view, cx| {
-            let mut read = live_lines(count);
-            let events = Contents {
-                events: vec![event(20_000, "OOMKilled")],
-                ..Contents::default()
-            };
-            read.timeline = Timeline::new(read.span, events, &[]);
-            view.set_stretch(RecordingId(3), Ok(read), cx)
+            view.set_stretch(RecordingId(3), Ok(lines(count)), cx)
         });
         cx.run_until_parked();
     };
+    let at_end = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.logs_drawn_at_end());
     read(cx, 300);
     assert!(t.find(cx, "recording-newest").is_none(), "it follows");
 
@@ -621,18 +713,108 @@ async fn jump_to_newest_follows_a_running_recording_again(cx: &mut TestAppContex
     cx.run_until_parked();
     assert!(t.find(cx, "recording-newest").is_some());
     read(cx, 301);
-    assert_eq!(
-        view.read_with(cx, |v, _| v.logs_drawn_at_end()),
-        Some(false)
-    );
+    assert_eq!(at_end(cx), Some(false));
 
+    // The store has no such recording: the jump fails.
     t.click(cx, "recording-newest");
+    cx.wait_for(t.window, WAIT, |window, _| {
+        window.try_find("recordings-unread").is_some()
+    })
+    .await;
+    assert!(t.find(cx, "recording-newest").is_some(), "to try again");
+    assert_eq!(view.read_with(cx, |v, _| v.moment_line()), Some(20));
     read(cx, 302);
+    assert_eq!(at_end(cx), Some(false), "a later refresh does not jump");
+
+    view.update(cx, |view, cx| {
+        view.jump_to_newest(cx);
+        view.set_stretch(RecordingId(3), Ok(lines(303)), cx);
+    });
+    cx.run_until_parked();
     assert_eq!(view.read_with(cx, |v, _| v.moment_line()), None);
-    assert_eq!(view.read_with(cx, |v, _| v.logs_drawn_at_end()), Some(true));
+    assert_eq!(at_end(cx), Some(true));
     assert!(t.find(cx, "recording-newest").is_none());
     read(cx, 400);
-    assert_eq!(view.read_with(cx, |v, _| v.logs_drawn_at_end()), Some(true));
+    assert_eq!(at_end(cx), Some(true));
+}
+
+// covers UP-112: a press on one recording's Star or Delete, released once the list has put
+// another recording there, does nothing to that one.
+#[gpui_kit::test]
+async fn a_click_never_reaches_a_recording_that_moved_under_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+    let ended = |id, started| summary(id, "prod", "web", started, Some(started + 10));
+    let list = |cx: &mut TestAppContext, recordings: Vec<RecordingSummary>| {
+        view.update(cx, |view, cx| view.set_list(Ok(recordings), cx));
+        cx.run_until_parked();
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    };
+    list(cx, vec![ended(1, 1_000)]);
+    let middle = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(t.window, |_, window, _| window.find(id).bounds().center())
+            .unwrap()
+    };
+    let at = middle(cx, "recording-delete-1");
+    let mouse = |cx: &mut TestAppContext, down: bool| {
+        let mut v = VisualTestContext::from_window(t.window, cx);
+        v.simulate_mouse_move(at, None, Modifiers::default());
+        if down {
+            v.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        } else {
+            v.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+        }
+        cx.run_until_parked();
+    };
+    mouse(cx, true);
+    // As long a name, so its Delete is in the same place.
+    list(cx, vec![ended(5, 1_000)]);
+    assert_eq!(middle(cx, "recording-delete-5"), at);
+    mouse(cx, false);
+    let asked = |cx: &mut TestAppContext| {
+        cx.update_window(t.window, |_, window, cx| super::confirm::shown(window, cx))
+            .unwrap()
+    };
+    assert!(asked(cx).is_none(), "nothing is asked of the other one");
+
+    // Pressed and released on one recording, it asks.
+    mouse(cx, true);
+    mouse(cx, false);
+    assert!(asked(cx).is_some());
+}
+
+// covers UP-112: a cluster set deleted while the list is narrowed to it narrows nothing.
+#[gpui_kit::test]
+async fn a_deleted_set_is_no_filter(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = listed(cx, &t).await;
+    let set = flint_core::cluster_sets::ClusterSet {
+        id: "s1".into(),
+        name: "Live".into(),
+        members: vec![flint_core::settings::ClusterPin::new("dev", "https://dev")],
+    };
+    view.update(cx, |view, cx| {
+        view.set_sets(std::slice::from_ref(&set), cx);
+        view.change_filter(
+            |filter| {
+                filter
+                    .choices
+                    .insert(super::recordings_list::ListField::Set, "s1".into());
+            },
+            cx,
+        );
+        assert_eq!(view.selected().map(|r| r.id), Some(RecordingId(2)));
+        view.set_sets(&[], cx);
+        assert_eq!(view.selected().map(|r| r.id), Some(RecordingId(2)));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        t.label(cx, "recordings-detail").as_deref(),
+        Some("3 recordings")
+    );
 }
 
 // covers UP-112: a search and the filters narrow the list, the keys staying on what is shown.
@@ -688,12 +870,12 @@ async fn the_actions_name_their_recording_and_stay_on_it(cx: &mut TestAppContext
         Some("Selected: Deployment api in shop on prod")
     );
     assert_eq!(
-        t.label(cx, "recording-stop").as_deref(),
+        t.label(cx, "recording-stop-3").as_deref(),
         Some("Stop recording Deployment api in shop on prod")
     );
     t.press(cx, "down");
     assert_eq!(
-        t.label(cx, "recording-delete").as_deref(),
+        t.label(cx, "recording-delete-1").as_deref(),
         Some("Delete the recording of Deployment web in shop on prod")
     );
     // Asked about recording 1, then the list moves another one to its place and drops it.
@@ -787,7 +969,12 @@ async fn a_paused_recording_shows_in_the_sidebar_and_offers_its_sign_in(cx: &mut
     view.update(cx, |view, cx| {
         view.set_list(Ok(vec![recording.clone()]), cx)
     });
-    let runs = |cx: &mut TestAppContext, paused| {
+    let runs = |cx: &mut TestAppContext, paused: Option<GapReason>| {
+        let paused = paused.map(|reason| Gap {
+            from_ms: 1,
+            to_ms: None,
+            reason,
+        });
         t.workspace.update(cx, |ws, cx| {
             ws.pretend_running(
                 vec![RunningRecording {
@@ -826,6 +1013,66 @@ async fn a_paused_recording_shows_in_the_sidebar_and_offers_its_sign_in(cx: &mut
     // Not kept watching, so its own card offers no sign-in: it is opened instead.
     assert!(t.find(cx, "recording-open-cluster").is_some());
     assert!(!t.server_was_contacted());
+}
+
+// covers UP-114: kept watching, its card's own Sign In Once is offered here, and once that was
+// agreed to nothing more is until the next check. Why a sign-in was refused shows only for the
+// cluster it was of.
+#[gpui_kit::test]
+async fn a_paused_recording_offers_its_cards_sign_in_and_no_second_one(cx: &mut TestAppContext) {
+    use flint_core::keep_watching::{BackgroundSignIn, KeepWatching};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = open_screen(cx, &t).await;
+    let recording = summary(1, "kind-beta", "web", 0, None);
+    view.update(cx, |view, cx| {
+        view.set_list(Ok(vec![recording.clone()]), cx)
+    });
+    let paused = RunningRecording {
+        id: recording.id,
+        context: recording.context.clone(),
+        server: String::new(),
+        namespace: recording.namespace.clone(),
+        target: recording.target.clone(),
+        object: None,
+        paused: Some(Gap {
+            from_ms: 1,
+            to_ms: None,
+            reason: GapReason::SignInNeeded,
+        }),
+    };
+    t.workspace
+        .update(cx, |ws, cx| ws.pretend_running(vec![paused], cx));
+    keep_watching_beta(
+        cx,
+        &t,
+        plugin_view(KeepWatching::NeedsConfirming, BackgroundSignIn::Off),
+    );
+    let refused = |cx: &mut TestAppContext, cluster: &str| {
+        t.workspace
+            .update(cx, |ws, cx| ws.pretend_sign_in_refused(cluster, cx));
+        cx.run_until_parked();
+        t.label(cx, "recording-sign-in-error")
+    };
+    assert_eq!(refused(cx, "kind-alpha"), None, "it was of another cluster");
+    assert_eq!(refused(cx, "kind-beta").as_deref(), Some("refused"));
+    assert!(t.find(cx, "home-sign-in-kind-beta").is_some());
+    assert!(t.find(cx, "recording-open-cluster").is_none());
+
+    keep_watching_beta(
+        cx,
+        &t,
+        plugin_view(KeepWatching::Watching, BackgroundSignIn::On),
+    );
+    cx.run_until_parked();
+    assert!(t.find(cx, "home-sign-in-kind-beta").is_none());
+    assert!(t.find(cx, "recording-open-cluster").is_none());
+    let text = t.label(cx, "recording-paused").unwrap();
+    assert!(
+        text.ends_with("the recording goes on at its next check."),
+        "{text}"
+    );
 }
 
 #[gpui_kit::test]
@@ -912,7 +1159,7 @@ async fn deleting_a_recording_asks_first_and_a_running_one_is_stopped_first(
 
     view.update(cx, |view, cx| view.open(RecordingId(3), cx));
     cx.run_until_parked();
-    assert!(t.find(cx, "recording-stop").is_some(), "it runs");
+    assert!(t.find(cx, "recording-stop-3").is_some(), "it runs");
     assert!(
         t.dispatch(cx, "recordings::DeleteSelectedRecording", json!({}))
             .is_err(),
@@ -925,9 +1172,9 @@ async fn deleting_a_recording_asks_first_and_a_running_one_is_stopped_first(
 
     view.update(cx, |view, cx| view.open(RecordingId(1), cx));
     cx.run_until_parked();
-    assert!(t.find(cx, "recording-stop").is_none(), "it has ended");
+    assert!(t.find(cx, "recording-stop-1").is_none(), "it has ended");
     assert_eq!(
-        t.label(cx, "recording-star").as_deref(),
+        t.label(cx, "recording-star-1").as_deref(),
         Some("Star the recording of Deployment web in shop on prod")
     );
     let shown = |cx: &mut TestAppContext| {

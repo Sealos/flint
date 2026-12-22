@@ -56,6 +56,38 @@ pub fn time_range_text(summary: &RecordingSummary, today: Timestamp, zone: &Time
     }
 }
 
+/// [`state_text`] as shown. `as_of` is when it was read, once it could not be read again: whether
+/// a recording still runs is then not known, so it says when it did.
+pub fn shown_state(
+    summary: &RecordingSummary,
+    as_of: Option<i64>,
+    today: Timestamp,
+    zone: &TimeZone,
+) -> Option<String> {
+    let state = state_text(summary)?;
+    Some(match as_of.filter(|_| summary.running()) {
+        Some(at) => format!("{state} at {}", clock(at, today, zone)),
+        None => state.to_owned(),
+    })
+}
+
+/// [`time_range_text`] as shown: one that ran when it was read, `as_of`, is said up to then.
+pub fn shown_range(
+    summary: &RecordingSummary,
+    as_of: Option<i64>,
+    today: Timestamp,
+    zone: &TimeZone,
+) -> String {
+    match as_of.filter(|_| summary.running()) {
+        Some(at) => format!(
+            "{} – {}, when it was read",
+            clock(summary.started_ms, today, zone),
+            clock(at, today, zone)
+        ),
+        None => time_range_text(summary, today, zone),
+    }
+}
+
 /// The state a row or header shows next to the time: still recording, paused and why, starred, or both;
 /// full, when a starred one stores nothing more though it runs; or interrupted, when the Flint recording it is gone.
 pub fn state_text(summary: &RecordingSummary) -> Option<&'static str> {
@@ -101,13 +133,14 @@ pub fn shown_name(names: &ClusterNames, context: &str) -> String {
 pub fn header_detail(
     summary: &RecordingSummary,
     cluster: &str,
+    as_of: Option<i64>,
     today: Timestamp,
     zone: &TimeZone,
 ) -> String {
     format!(
         "{cluster} · {} · {}",
         summary.namespace,
-        time_range_text(summary, today, zone)
+        shown_range(summary, as_of, today, zone)
     )
 }
 
@@ -115,6 +148,7 @@ pub fn header_detail(
 pub fn row_label(
     summary: &RecordingSummary,
     names: &ClusterNames,
+    as_of: Option<i64>,
     today: Timestamp,
     zone: &TimeZone,
 ) -> String {
@@ -123,9 +157,9 @@ pub fn row_label(
         target_label(&summary.target),
         summary.namespace,
         shown_name(names, &summary.context),
-        time_range_text(summary, today, zone)
+        shown_range(summary, as_of, today, zone)
     );
-    if let Some(state) = state_text(summary) {
+    if let Some(state) = shown_state(summary, as_of, today, zone) {
         label.push_str(", ");
         label.push_str(&state.to_lowercase());
     }
@@ -509,14 +543,35 @@ mod tests {
         let today = Timestamp::from_millisecond(0).unwrap();
         let zone = TimeZone::UTC;
         assert_eq!(
-            row_label(&recording, &names, today, &zone),
+            row_label(&recording, &names, None, today, &zone),
             "Deployment web-1 in shop on blue, 00:01:00 – 00:02:00"
         );
         // A context no longer in kubeconfig is named whole.
         let removed = shown_name(&ClusterNames::default(), context);
         assert_eq!(
-            header_detail(&recording, &removed, today, &zone),
+            header_detail(&recording, &removed, None, today, &zone),
             format!("{context} · shop · 00:01:00 – 00:02:00")
+        );
+    }
+
+    // covers UP-112: what could not be read again is said as it was when it was read.
+    #[test]
+    fn what_was_read_before_says_when() {
+        let zone = TimeZone::UTC;
+        let today = Timestamp::from_millisecond(0).unwrap();
+        let names = ClusterNames::default();
+        let live = summary(1, "dev", 60_000, None);
+        let as_of = Some(90_000);
+        assert_eq!(
+            row_label(&live, &names, as_of, today, &zone),
+            "Deployment web-1 in shop on dev, 00:01:00 – 00:01:30, when it was read, \
+             live at 00:01:30"
+        );
+        let ended = summary(2, "dev", 60_000, Some(70_000));
+        assert_eq!(
+            row_label(&ended, &names, as_of, today, &zone),
+            row_label(&ended, &names, None, today, &zone),
+            "an ended one stays as it is"
         );
     }
 
@@ -556,7 +611,7 @@ mod tests {
         let today = Timestamp::from_millisecond(0).unwrap();
         let live = summary(1, "dev", 60_000, None);
         assert_eq!(
-            row_label(&live, &ClusterNames::default(), today, &zone),
+            row_label(&live, &ClusterNames::default(), None, today, &zone),
             "Deployment web-1 in shop on dev, since 00:01:00, live"
         );
         let ended = summary(2, "dev", 60_000, Some(120_000));
@@ -573,7 +628,7 @@ mod tests {
         };
         assert_eq!(state_text(&live_starred), Some("Live · Starred"));
         assert_eq!(
-            row_label(&live_starred, &ClusterNames::default(), today, &zone),
+            row_label(&live_starred, &ClusterNames::default(), None, today, &zone),
             "Deployment web-1 in shop on dev, since 00:01:00, live · starred"
         );
         let paused = RecordingSummary {
@@ -610,7 +665,7 @@ mod tests {
         full.uncaptured.dropped_rows = 12;
         assert_eq!(state_text(&full), Some(FULL));
         assert_eq!(
-            row_label(&full, &ClusterNames::default(), today, &zone),
+            row_label(&full, &ClusterNames::default(), None, today, &zone),
             "Deployment web-1 in shop on dev, since 00:01:00, full: no longer recording, \
              capture incomplete: 12 rows lost"
         );

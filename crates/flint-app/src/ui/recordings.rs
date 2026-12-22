@@ -42,8 +42,8 @@ use super::recordings_list::{
 };
 use super::recordings_model::{
     LinesRead, MAX_GAP_NOTES, TimeAxis, Timeline, bars, clock, event_text, gap_text, header_detail,
-    line_at, line_text, named_gaps, row_label, shown_name, state_text, target_label,
-    time_range_text,
+    line_at, line_text, named_gaps, row_label, shown_name, shown_range, shown_state, state_text,
+    target_label,
 };
 use super::recordings_uncaptured::{
     self as uncaptured, incomplete_text, no_events_text, no_samples_text,
@@ -103,6 +103,7 @@ pub const LINES_CUT_BEFORE: &str =
     "Showing the newest lines of this stretch: zoom in, or pick an earlier event, for the rest.";
 pub const EVENTS_CUT: &str =
     "This stretch has more events than one read holds: zoom in to see them all.";
+const NOT_LISTED: &str = "it is no longer among the recordings listed";
 const OTHER_ANSWER: &str = "the store answered another question";
 
 /// A read in flight, done, or failed with the core's reason.
@@ -139,7 +140,11 @@ pub enum LineUpdate {
 
 /// A recording opened as a timeline.
 struct Opened {
+    /// As the list said when the stretch shown was read: what is drawn is all of those two reads,
+    /// and changes with both or not at all.
     summary: RecordingSummary,
+    /// As the list said last: what the actions act on.
+    latest: RecordingSummary,
     /// The whole run, once read.
     span: Option<TimeAxis>,
     /// The stretch shown when zoomed in; `None` shows the whole run.
@@ -147,7 +152,7 @@ struct Opened {
     /// The stretch asked for by a zoom or a move, until it is read: what is shown changes only
     /// once its data is here.
     asked: Option<TimeAxis>,
-    /// When the stretch shown was read, and why it could not be read since.
+    /// When the older of the two reads shown was made, and why neither could be made since.
     read_ms: i64,
     unread: Option<String>,
     timeline: Load<Timeline>,
@@ -282,6 +287,11 @@ impl RecordingsView {
     pub fn set_sets(&mut self, sets: &[ClusterSet], cx: &mut Context<Self>) {
         if self.sets != sets {
             self.sets = sets.to_vec();
+            // A set deleted since is no filter any more.
+            let gone = |id: &String| !sets.iter().any(|set| set.id == *id);
+            if self.filter.choices.get(&ListField::Set).is_some_and(gone) {
+                self.filter.choices.remove(&ListField::Set);
+            }
             self.fill_rows();
             cx.notify();
         }
@@ -372,7 +382,7 @@ impl RecordingsView {
     /// keys are on in the list.
     pub fn selected(&self) -> Option<&RecordingSummary> {
         if let Some(opened) = &self.opened {
-            return Some(&opened.summary);
+            return Some(&opened.latest);
         }
         let Load::Ready(recordings) = &self.list else {
             return None;
@@ -384,7 +394,7 @@ impl RecordingsView {
     /// The recording `id`, as last read, wherever it is in the list or hidden by a filter.
     pub fn recording(&self, id: RecordingId) -> Option<&RecordingSummary> {
         if let Some(opened) = self.opened.as_ref().filter(|o| o.summary.id == id) {
-            return Some(&opened.summary);
+            return Some(&opened.latest);
         }
         match &self.list {
             Load::Ready(recordings) => recordings.iter().find(|r| r.id == id),
@@ -588,6 +598,12 @@ impl RecordingsView {
         self.opened.as_ref()?.view
     }
 
+    /// Whether the open recording is read again now and then.
+    #[cfg(test)]
+    pub fn follows_live(&self) -> bool {
+        self.opened.as_ref().is_some_and(|o| o._live.is_some())
+    }
+
     /// The stretch a zoom or a move asked for, until it is read.
     #[cfg(test)]
     pub fn asked(&self) -> Option<TimeAxis> {
@@ -706,20 +722,37 @@ impl RecordingsView {
             Ok(recordings) => {
                 self.read_ms = Timestamp::now().as_millisecond();
                 self.unread = None;
-                let only_if_changed = std::mem::take(&mut self.reread_if_changed);
-                if let Some(opened) = &mut self.opened
-                    && let Some(now) = recordings.iter().find(|r| r.id == opened.summary.id)
-                {
-                    if only_if_changed && *now != opened.summary {
-                        self.reread = true;
+                self.reread_if_changed = false;
+                if let Some(opened) = &mut self.opened {
+                    match recordings.iter().find(|r| r.id == opened.summary.id) {
+                        Some(now) => {
+                            // Drawn once its timeline is read too.
+                            self.reread |= *now != opened.summary || opened.unread.is_some();
+                            opened.latest = now.clone();
+                        }
+                        // Past what a list holds, or deleted by another Flint: nothing says how
+                        // it goes on, so it is not followed.
+                        None => {
+                            self.reread = false;
+                            opened._live = None;
+                            opened.fail(NOT_LISTED.to_owned());
+                        }
                     }
-                    opened.summary = now.clone();
                 }
                 self.list = Load::Ready(recordings);
             }
-            // The last list stays, said to be as it was then.
-            Err(error) if matches!(self.list, Load::Ready(_)) => self.unread = Some(error),
-            Err(error) => self.list = Load::Failed(error),
+            // The last list stays, said to be as it was then, and so does the open timeline: one
+            // read now would be newer than the state it is drawn with.
+            Err(error) => {
+                (self.reread, self.reread_if_changed) = (false, false);
+                if let Some(opened) = &mut self.opened {
+                    opened.fail(error.clone());
+                }
+                match self.list {
+                    Load::Ready(_) => self.unread = Some(error),
+                    _ => self.list = Load::Failed(error),
+                }
+            }
         }
         self.fill_rows();
         if let Some((id, moment)) = self.pending.take() {
@@ -764,11 +797,12 @@ impl RecordingsView {
         self.cursor = Some(id);
         self.failed = None;
         self.opened = Some(Opened {
+            latest: summary.clone(),
             summary,
             span: None,
             view: None,
             asked: None,
-            read_ms: 0,
+            read_ms: self.read_ms,
             unread: None,
             timeline: Load::Loading,
             lines: Load::Loading,
@@ -783,7 +817,7 @@ impl RecordingsView {
             lines_task: None,
             _live: None,
         });
-        self.read_timeline(cx);
+        self.read_opened(cx);
         self.follow_live(cx);
         cx.notify();
     }
@@ -808,7 +842,7 @@ impl RecordingsView {
         let Some(opened) = &mut self.opened else {
             return;
         };
-        if !opened.summary.running() {
+        if !opened.latest.running() {
             return;
         }
         let id = opened.summary.id;
@@ -821,7 +855,7 @@ impl RecordingsView {
                         let running = view
                             .opened
                             .as_ref()
-                            .is_some_and(|o| o.summary.id == id && o.summary.running());
+                            .is_some_and(|o| o.summary.id == id && o.latest.running());
                         if running {
                             view.refresh(cx);
                         }
@@ -835,6 +869,16 @@ impl RecordingsView {
         }));
     }
 
+    /// Reads what the open recording asks for. While the list could not be read, that is read
+    /// again first: a timeline is drawn only with the state of the same moment.
+    fn read_opened(&mut self, cx: &mut Context<Self>) {
+        if self.unread.is_some() {
+            self.refresh(cx);
+        } else {
+            self.read_timeline(cx);
+        }
+    }
+
     /// Reads the open recording's run and the stretch shown: its events and gaps, its usage
     /// per slot, and its lines, around the moment the logs were moved to when it is shown.
     fn read_timeline(&mut self, cx: &mut Context<Self>) {
@@ -843,15 +887,15 @@ impl RecordingsView {
         };
         let ask = StretchAsk {
             id: opened.summary.id,
-            run: TimeAxis::of(&opened.summary, Timestamp::now().as_millisecond()),
-            live: opened.summary.running(),
+            run: TimeAxis::of(&opened.latest, Timestamp::now().as_millisecond()),
+            live: opened.latest.running(),
             span: opened.span,
             // Asked back to the whole recording, it is that however far it has run by then.
             view: match opened.asked {
                 Some(asked) => (opened.asked != opened.span).then_some(asked),
                 None => opened.view,
             },
-            moment: opened.moment,
+            moment: opened.moment.filter(|_| !opened.to_newest),
             // Only reuse a page on refresh of the same view.
             previous: match (&opened.timeline, &opened.lines) {
                 (Load::Ready(timeline), Load::Ready(_))
@@ -862,7 +906,7 @@ impl RecordingsView {
                 }
                 _ => None,
             },
-            tail: opened.tail,
+            tail: opened.tail.filter(|_| !opened.to_newest),
         };
         let core = self.core.clone();
         opened.read_task = Some(cx.spawn(async move |this, cx| {
@@ -879,21 +923,33 @@ impl RecordingsView {
         result: Result<Stretch, String>,
         cx: &mut Context<Self>,
     ) {
+        // Read before the list failed: its state is not of this moment.
+        if self.unread.is_some() {
+            return;
+        }
+        let list_ms = self.read_ms;
         let Some(opened) = self.opened.as_mut().filter(|o| o.summary.id == id) else {
             return;
         };
         opened.read_task = None;
-        let asked = opened.asked.take();
+        let asked = opened.asked;
         let mut around = None;
         match result {
             Ok(stretch) => {
-                opened.read_ms = Timestamp::now().as_millisecond();
+                opened.asked = None;
+                opened.summary = opened.latest.clone();
+                opened.read_ms = list_ms.min(Timestamp::now().as_millisecond());
                 opened.unread = None;
-                if asked.is_some() {
-                    // Lines on their way for a moment are of the stretch shown before.
+                let to_newest = std::mem::take(&mut opened.to_newest);
+                if asked.is_some() || to_newest {
+                    // Lines on their way for a moment are of what was shown before.
                     opened.lines_task = None;
                 }
-                let to_newest = std::mem::take(&mut opened.to_newest);
+                if to_newest {
+                    (opened.moment, opened.moment_line) = (None, None);
+                    opened.event_cursor = None;
+                    opened.tail = None;
+                }
                 let first = !matches!(opened.timeline, Load::Ready(_));
                 opened.span = Some(stretch.span);
                 opened.view = stretch.view;
@@ -952,17 +1008,7 @@ impl RecordingsView {
                     }
                 }
             }
-            // What is shown stays, whole, and says that it is as it was then.
-            Err(error) if matches!(opened.timeline, Load::Ready(_)) => {
-                opened.unread = Some(match asked {
-                    Some(_) => format!("Could not show that stretch: {error}"),
-                    None => format!("Could not refresh: {error}"),
-                });
-            }
-            Err(error) => {
-                opened.timeline = Load::Failed(error.clone());
-                opened.lines = Load::Failed(error);
-            }
+            Err(error) => opened.fail(error),
         }
         if let Some((at_ms, shown)) = around {
             self.read_around(at_ms, shown, cx);
@@ -1013,17 +1059,13 @@ impl RecordingsView {
 
     /// Shows the newest lines of a running recording again, and follows them.
     pub fn jump_to_newest(&mut self, cx: &mut Context<Self>) {
-        let Some(opened) = self.opened.as_mut().filter(|o| o.summary.running()) else {
+        let Some(opened) = self.opened.as_mut().filter(|o| o.latest.running()) else {
             return;
         };
         let Some(span) = opened.span else {
             return;
         };
-        opened.moment = None;
-        opened.moment_line = None;
-        opened.event_cursor = None;
-        opened.lines_task = None;
-        opened.tail = None;
+        // The moment shown stays until the newest lines are here.
         opened.to_newest = true;
         // A stretch zoomed in to keeps its length, and moves to the end.
         if let Some(view) = opened.asked.or(opened.view) {
@@ -1032,7 +1074,7 @@ impl RecordingsView {
                 to_ms: span.to_ms,
             });
         }
-        self.read_timeline(cx);
+        self.read_opened(cx);
         cx.notify();
     }
 
@@ -1097,7 +1139,7 @@ impl RecordingsView {
             return;
         }
         opened.asked = Some(next);
-        self.read_timeline(cx);
+        self.read_opened(cx);
         cx.notify();
     }
 
@@ -1149,37 +1191,33 @@ impl RecordingsView {
         }
     }
 
-    /// A recording's state as shown, in its color. Once the list, or the open stretch, could not be
-    /// read again, whether it still runs is not known: it says when it did.
-    fn shown_state(&self, recording: &RecordingSummary, theme: &Theme) -> Option<(String, Hsla)> {
-        let state = state_text(recording)?;
-        let stretch = self
-            .opened
-            .as_ref()
-            .filter(|o| o.unread.is_some())
-            .map(|o| o.read_ms);
-        let list = self.unread.as_ref().map(|_| self.read_ms);
-        match stretch.into_iter().chain(list).min() {
-            Some(read_ms) if recording.running() => {
-                let at = clock(read_ms, Timestamp::now(), &TimeZone::system());
-                Some((format!("{state} at {at}"), theme.muted_foreground))
-            }
-            _ => Some((state.to_owned(), state_color(state, theme))),
+    /// When what is shown was read, once it could not be read again: of the open recording, or of
+    /// the list.
+    fn as_of(&self) -> Option<i64> {
+        match &self.opened {
+            Some(opened) => opened.unread.as_ref().map(|_| opened.read_ms),
+            None => self.unread.as_ref().map(|_| self.read_ms),
         }
+    }
+
+    /// A recording's state as shown, in its color. The one place that says it.
+    fn shown_state(&self, recording: &RecordingSummary, theme: &Theme) -> Option<(String, Hsla)> {
+        let as_of = self.as_of();
+        let text = shown_state(recording, as_of, Timestamp::now(), &TimeZone::system())?;
+        let color = match as_of {
+            Some(_) if recording.running() => theme.muted_foreground,
+            _ => state_color(&text, theme),
+        };
+        Some((text, color))
     }
 
     /// Why what is shown could not be read again, and when it was.
     fn unread_text(&self) -> Option<String> {
-        let opened = self
-            .opened
-            .as_ref()
-            .and_then(|o| Some((o.unread.clone()?, o.read_ms)));
-        let list = self
-            .unread
-            .as_ref()
-            .map(|why| (format!("Could not refresh: {why}"), self.read_ms));
-        let (why, read_ms) = opened.or(list)?;
-        let at = clock(read_ms, Timestamp::now(), &TimeZone::system());
+        let at = clock(self.as_of()?, Timestamp::now(), &TimeZone::system());
+        let why = match &self.opened {
+            Some(opened) => opened.unread.clone()?,
+            None => format!("Could not refresh: {}", self.unread.as_ref()?),
+        };
         Some(format!("{why}. Showing what was read at {at}."))
     }
 
@@ -1225,7 +1263,13 @@ impl RecordingsView {
                         h_flex()
                             .id(("recording-row", ix))
                             .role(gpui_kit::accesskit::Role::Button)
-                            .aria_label(row_label(recording, &self.names, today, &zone))
+                            .aria_label(row_label(
+                                recording,
+                                &self.names,
+                                self.as_of(),
+                                today,
+                                &zone,
+                            ))
                             .w_full()
                             .h(crate::ui::text_size::at_base(ROW_HEIGHT))
                             .px_3()
@@ -1269,7 +1313,7 @@ impl RecordingsView {
                                     .flex_none()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(time_range_text(recording, today, &zone)),
+                                    .child(shown_range(recording, self.as_of(), today, &zone)),
                             )
                             .test_support()
                             .into_any_element()
@@ -1617,7 +1661,12 @@ impl RecordingsView {
                             None if opened.summary.abandoned => {
                                 "until the recording was interrupted".to_owned()
                             }
-                            None => "to now".to_owned(),
+                            None => match self.as_of() {
+                                Some(at) => {
+                                    format!("to {}, when it was read", clock(at, today, &zone))
+                                }
+                                None => "to now".to_owned(),
+                            },
                         };
                         let note = format!(
                             "{} from {} {to}",
@@ -1807,15 +1856,15 @@ impl RecordingsView {
             .into_any_element()
     }
 
-    /// Stop, Star and Delete for recording `selected`. Each names it, and acts on it by its id:
-    /// the list may move another into its place before the click.
+    /// Stop, Star and Delete for recording `selected`. Each names it, and is of it alone: the list
+    /// may put another one's in its place, even between a press and its release.
     fn recording_actions(&self, selected: &RecordingSummary) -> Vec<AnyElement> {
         let (id, running) = (selected.id.0, selected.running());
         let named = self.full_label(selected);
         let mut buttons = Vec::new();
         if running {
             buttons.push(
-                Button::new("recording-stop")
+                Button::new(SharedString::from(format!("recording-stop-{id}")))
                     .ghost()
                     .xsmall()
                     .label("Stop")
@@ -1827,7 +1876,7 @@ impl RecordingsView {
         }
         let star = if selected.starred { "Unstar" } else { "Star" };
         buttons.push(
-            Button::new("recording-star")
+            Button::new(SharedString::from(format!("recording-star-{id}")))
                 .ghost()
                 .xsmall()
                 .label(star)
@@ -1850,7 +1899,7 @@ impl RecordingsView {
                 }))
                 .into_any_element(),
         );
-        let delete = Button::new("recording-delete")
+        let delete = Button::new(SharedString::from(format!("recording-delete-{id}")))
             .ghost()
             .xsmall()
             .label("Delete…")
@@ -1947,7 +1996,7 @@ impl RecordingsView {
             .children(
                 self.opened
                     .iter()
-                    .flat_map(|o| self.recording_actions(&o.summary)),
+                    .flat_map(|o| self.recording_actions(&o.latest)),
             )
             .child(
                 Button::new("recordings-refresh")
@@ -2010,7 +2059,13 @@ impl RecordingsView {
         if let Some(opened) = &self.opened {
             let s = &opened.summary;
             let cluster = cluster_label(s, &self.names, &self.connections);
-            let detail = header_detail(s, &cluster, Timestamp::now(), &TimeZone::system());
+            let detail = header_detail(
+                s,
+                &cluster,
+                self.as_of(),
+                Timestamp::now(),
+                &TimeZone::system(),
+            );
             // The name it is called by, and the context itself where that is another.
             let tip = match cluster == s.context {
                 true => detail.clone(),
@@ -2122,6 +2177,22 @@ impl Opened {
                 self.tail = last.or(after);
                 self.lines = Load::Ready(LinesRead::newest(shown.from_ms, shown.to_ms + 1, lines));
             }
+        }
+    }
+
+    /// Neither the list nor the stretch asked for is here: what is shown stays, whole, with why.
+    fn fail(&mut self, error: String) {
+        self.read_task = None;
+        self.to_newest = false;
+        let asked = self.asked.take();
+        if matches!(self.timeline, Load::Ready(_)) {
+            self.unread = Some(match asked {
+                Some(_) => format!("Could not show that stretch: {error}"),
+                None => format!("Could not refresh: {error}"),
+            });
+        } else {
+            self.timeline = Load::Failed(error.clone());
+            self.lines = Load::Failed(error);
         }
     }
 

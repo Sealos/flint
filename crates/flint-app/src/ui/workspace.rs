@@ -5671,7 +5671,7 @@ mod home_entry;
 
 #[cfg(test)]
 #[path = "workspace_home_tests.rs"]
-mod home_tests;
+pub(in crate::ui) mod home_tests;
 
 #[path = "workspace_keys.rs"]
 mod keys;

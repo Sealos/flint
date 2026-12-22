@@ -189,7 +189,7 @@ pub fn entry_label(title: &str, running: &[RunningRecording]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use flint_core::recordings::{GapReason, RecordingTarget};
+    use flint_core::recordings::{Gap, GapReason, RecordingTarget};
     use flint_core::settings::ClusterPin;
 
     use super::*;
@@ -317,7 +317,11 @@ mod tests {
         let label = |of: &[RunningRecording]| entry_label("Recordings", of);
         assert_eq!(label(&[]), "Recordings");
         assert_eq!(label(&[running(None)]), "Recordings (1 running)");
-        let paused = running(Some(GapReason::SignInNeeded));
+        let paused = running(Some(Gap {
+            from_ms: 1,
+            to_ms: None,
+            reason: GapReason::SignInNeeded,
+        }));
         assert_eq!(
             label(std::slice::from_ref(&paused)),
             "Recordings (1 paused)"

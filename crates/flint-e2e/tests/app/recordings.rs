@@ -88,7 +88,7 @@ fn up_110_record_a_workload_from_its_row_menu() -> Result<()> {
     app.wait_for("/main/listed", Any(json!({"id": id, "starred": true})))?;
     app.screenshot("up112-recording-starred")?;
 
-    app.click("recording-delete")?;
+    app.click(&format!("recording-delete-{id}"))?;
     app.wait_for("/dialog/title", Exists(true))?;
     app.dispatch("ui::Confirm", Value::Null)?;
     app.wait_for("/main/listed", Equals(json!([])))?;
@@ -127,7 +127,7 @@ fn up_110_record_a_pod_from_the_detail_pane_and_the_palette() -> Result<()> {
     // Stop on the Recordings screen.
     app.dispatch("recordings::OpenRecording", json!({ "id": id }))?;
     app.wait_for("/main/selected", Equals(id.into()))?;
-    app.click("recording-stop")?;
+    app.click(&format!("recording-stop-{id}"))?;
     app.wait_for("/main/listed", Any(json!({"id": id, "running": false})))?;
     app.quit()?;
     Ok(())

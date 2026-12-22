@@ -57,6 +57,6 @@ pub struct RunningRecording {
     /// The uid of the object it is bound to, when its start knew it: another object of the
     /// same name is not the one recorded. `None` for one that follows a name.
     pub object: Option<String>,
-    /// Why it is paused now: nothing is recorded meanwhile.
-    pub paused: Option<GapReason>,
+    /// Since when and why it is paused now: nothing is recorded meanwhile.
+    pub paused: Option<Gap>,
 }

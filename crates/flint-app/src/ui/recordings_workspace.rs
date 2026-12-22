@@ -10,6 +10,7 @@
 use std::rc::Rc;
 
 use flint_core::ClusterId;
+use flint_core::keep_watching::KeepWatching;
 use flint_core::recordings::{GapReason, RecordingId};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -245,6 +246,14 @@ impl Workspace {
         self.recordings.clone()
     }
 
+    /// Shows why a Sign In Once of `cluster` was refused, as Home does.
+    #[cfg(test)]
+    pub(in crate::ui) fn pretend_sign_in_refused(&mut self, cluster: &str, cx: &mut Context<Self>) {
+        self.home.sign_in_error = Some("refused".into());
+        self.home.sign_in_asked = Some(cluster.to_owned());
+        cx.notify();
+    }
+
     /// The open recording, for the view state.
     #[cfg(any(test, feature = "automation"))]
     pub(super) fn recordings_state(&self, cx: &App) -> Option<super::super::view_state::Main> {
@@ -319,22 +328,37 @@ impl Workspace {
         let view = self.recordings.as_ref()?.read(cx);
         let id = view.selected()?.id;
         let recording = self.running_recordings().iter().find(|r| r.id == id)?;
-        if recording.paused != Some(GapReason::SignInNeeded) {
+        if recording.paused?.reason != GapReason::SignInNeeded {
             return None;
         }
         let cluster = recording.context.clone();
         let shown = self.cluster_names(cx).exact(&cluster);
-        let waits = self.model.read(cx).sign_in_waits_for(&cluster).is_some();
+        let model = self.model.read(cx);
+        let waits = model.sign_in_waits_for(&cluster).is_some();
+        let selected = self.cluster.as_deref() == Some(cluster.as_str());
+        // Its sign-in was agreed to: until the next check the recording is still paused.
+        let agreed = !selected
+            && model
+                .keep_watching(&cluster)
+                .is_some_and(|view| view.status == KeepWatching::Watching);
         let text = format!(
             "{} in {} is paused: nothing is recorded until {shown} is signed in to.{}",
             target_label(&recording.target),
             recording.namespace,
             if waits {
                 " Its sign-in waits for another one."
+            } else if agreed {
+                " Once it is, the recording goes on at its next check."
             } else {
                 ""
             }
         );
+        // Only why this cluster's was refused: Home's last one may have been another's.
+        let sign_in_error = self
+            .home
+            .sign_in_error
+            .clone()
+            .filter(|_| self.home.sign_in_asked.as_deref() == Some(cluster.as_str()));
         let button = match self.home_sign_in(&cluster, cx) {
             Some(Ok(target)) => {
                 let ws = cx.entity().downgrade();
@@ -344,7 +368,7 @@ impl Workspace {
                 Some(sign_in_button(&target, &shown, &sign_in))
             }
             Some(Err(why)) => Some(disabled_sign_in_button(&cluster, &shown, why)),
-            None if waits => None,
+            None if waits || agreed => None,
             None => {
                 let open = Button::new("recording-open-cluster")
                     .xsmall()
@@ -353,7 +377,7 @@ impl Workspace {
                     .accessibility_label(format!("Open {shown}"))
                     .tooltip(format!("Go to {shown}, and sign in to it there."));
                 // The selected cluster is behind this screen already.
-                Some(if self.cluster.as_deref() == Some(cluster.as_str()) {
+                Some(if selected {
                     open.on_click(registry::on_click(CloseRecordings))
                 } else {
                     open.on_click(registry::on_click(SelectCluster { cluster }))
@@ -375,7 +399,7 @@ impl Workspace {
                 .aria_label(text.clone())
                 .child(div().min_w_0().child(text))
                 .children(button)
-                .children(self.home.sign_in_error.clone().map(|why| {
+                .children(sign_in_error.map(|why| {
                     div()
                         .id("recording-sign-in-error")
                         .aria_label(why.clone())

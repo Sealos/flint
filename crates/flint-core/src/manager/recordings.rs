@@ -25,7 +25,8 @@ use tokio::task::JoinHandle;
 
 use super::recording_culprits as culprits;
 use super::{ClusterManager, Internal};
-use crate::handle::RecordingRead;
+use crate::connection::member::MemberState;
+use crate::handle::{FailedNext, RecordingRead};
 use crate::keep_watching::KeepWatching;
 use crate::keyfile::{DigestKey, load_or_make_key, read_key};
 use crate::logs::{
@@ -38,7 +39,7 @@ use crate::recordings::trigger::{
     self, AutoRecorder, Culprit, Decision, Eligibility, MAX_AUTO_PODS, Trouble, troubles_of,
 };
 use crate::recordings::{
-    Answer, AutoRecordings, ConnectionIdentity, Contents, GapReason, IdentityMaterial, Query,
+    Answer, AutoRecordings, ConnectionIdentity, Contents, Gap, GapReason, IdentityMaterial, Query,
     Reader, Recorder, RecordingError, RecordingId, RecordingTarget, Retention, RunningRecording,
     Store,
 };
@@ -262,8 +263,8 @@ impl RecordingsShared {
         });
     }
 
-    /// Publishes why running recording `id` is paused, or that it goes on.
-    fn set_paused(&self, id: RecordingId, reason: Option<GapReason>) {
+    /// Publishes since when and why running recording `id` is paused, or that it goes on.
+    fn set_paused(&self, id: RecordingId, reason: Option<Gap>) {
         let mut running = self.running();
         if let Some(entry) = running.get_mut(&id) {
             entry.recording.paused = reason;
@@ -349,6 +350,13 @@ impl RecordingsShared {
                 let entry = running.get(&summary.id);
                 if let Some(entry) = entry {
                     summary.server = Some(entry.recording.server.clone());
+                    // A pause the store could not take is told all the same.
+                    if let Some(gap) = entry.recording.paused
+                        && !summary.paused
+                    {
+                        summary.paused = true;
+                        summary.uncaptured.open_gap = Some(gap);
+                    }
                 }
                 summary.object = entry.and_then(|e| e.object.get().cloned().flatten());
             }
@@ -704,11 +712,12 @@ impl ClusterManager {
                 max_pods,
                 pod_pin,
                 earlier_left_out,
+                told: Default::default(),
                 on_pause: {
                     let shared = shared.clone();
                     Arc::new(move |reason| {
                         shared.set_paused(id, reason);
-                        if reason == Some(GapReason::SignInNeeded) {
+                        if reason.is_some_and(|gap| gap.reason == GapReason::SignInNeeded) {
                             let _ = paused.send(Internal::RecordingNeedsSignIn(id));
                         }
                     })
@@ -1170,10 +1179,26 @@ impl ClusterManager {
         if let Some(client) = slot_client {
             return Ok(client);
         }
-        Err(match self.keep_status(cluster) {
-            KeepWatching::SignInNeeded => Unavailable::SignInNeeded,
-            _ => Unavailable::Disconnected,
+        Err(if self.waits_for_a_person(cluster) {
+            Unavailable::SignInNeeded
+        } else {
+            Unavailable::Disconnected
         })
+    }
+
+    /// Whether only a person's sign-in connects `cluster` again, as its card or the set view says:
+    /// one kept watching without, or no longer with, a background sign-in, or a member whose
+    /// sign-in ran out. Tells only why; it signs in to nothing.
+    fn waits_for_a_person(&self, cluster: &str) -> bool {
+        let member = self.members.get(cluster).map(|member| member.state());
+        matches!(
+            self.keep_status(cluster),
+            KeepWatching::SignInNeeded | KeepWatching::NeedsConfirming
+        ) || match member {
+            Some(MemberState::SignInNeeded { .. }) => true,
+            Some(MemberState::Failed { .. }) => self.failed_next(cluster) == FailedNext::SignIn,
+            _ => false,
+        }
     }
 }
 

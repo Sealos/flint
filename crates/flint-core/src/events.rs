@@ -53,7 +53,7 @@ enum Key {
     KeepWatching,
     SignInQueue,
     /// Each automatic recording is announced on its own.
-    RecordingNews(i64, crate::handle::RecordingNews),
+    RecordingNews(u64),
     /// Errors are not replaced: each has its own number.
     Error(u64),
 }
@@ -78,7 +78,10 @@ fn key(event: &Event, next_error: &mut u64) -> Key {
         Event::DiscoveryChanged { cluster, .. } => Key::Discovery(cluster.clone()),
         Event::KeepWatchingChanged(_) => Key::KeepWatching,
         Event::SignInQueueChanged(_) => Key::SignInQueue,
-        Event::RecordingStarted(started) => Key::RecordingNews(started.id.0, started.news),
+        Event::RecordingStarted(_) => {
+            *next_error += 1;
+            Key::RecordingNews(*next_error)
+        }
         Event::Error(_) => {
             *next_error += 1;
             Key::Error(*next_error)
