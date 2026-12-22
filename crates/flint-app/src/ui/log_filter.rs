@@ -1,5 +1,5 @@
 //! A log tab's filtered view (#264, UP-48): "Matching lines only" (with N lines of context),
-//! "Errors and warnings", or both. A core [`LogFilter`] keeps the ids of the lines shown, scanning
+//! a choice of severities, or both. A core [`LogFilter`] keeps the ids of the lines shown, scanning
 //! only new lines when the tab is drawn; the first scan of a new filter, and a long catch-up,
 //! run on the core's threads ([`flint_core::CoreHandle::filter_logs`]), so a 100k-line buffer
 //! filters without holding up a frame. The list then has one item per row the filter shows, and every place
@@ -112,9 +112,16 @@ impl LogView {
     pub(super) fn filter_spec(&self) -> FilterSpec {
         FilterSpec {
             query: (self.matching_only && !self.query.text.is_empty()).then(|| self.query.clone()),
-            errors_only: self.errors_only,
+            levels: self.levels,
             context: self.context.min(MAX_CONTEXT),
         }
+    }
+
+    /// Lines the severity filter left out that state no level.
+    pub(super) fn hidden_without_level(&self) -> usize {
+        self.filter
+            .as_ref()
+            .map_or(0, flint_core::LogFilter::hidden_without_level)
     }
 
     /// Whether the tab shows a filtered view (or is computing one).
