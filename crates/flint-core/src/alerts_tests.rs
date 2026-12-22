@@ -466,6 +466,7 @@ fn run_scenarios(cases: Vec<(&str, AlertConfig, Vec<Step>)>) {
                     unchecked,
                     unverified: &[],
                     partial: &[],
+                    hidden: &[],
                 },
                 Down => ClusterSnapshot::Unavailable,
             };
@@ -836,6 +837,7 @@ fn a_pass_that_verified_nothing_is_not_a_recovery() {
                 unchecked: &ALL_KINDS,
                 unverified: &[],
                 partial: &[],
+                hidden: &[],
             },
         )
         .unwrap();
@@ -875,6 +877,7 @@ fn a_watched_feed_reports_once_after_ten_minutes_and_recovers_on_a_full_check() 
         unchecked: &[ProblemKind::NodeNotReady],
         unverified: &[],
         partial: &[],
+        hidden: &[],
     };
     let down = engine
         .observe_coverage_loss(&name, at(11), partial, CoverageLoss::Forbidden)
@@ -906,6 +909,7 @@ fn denied_nodes() -> ClusterSnapshot<'static> {
         unchecked: &[ProblemKind::NodeNotReady],
         unverified: &[],
         partial: &[],
+        hidden: &[],
     }
 }
 
@@ -1726,6 +1730,7 @@ fn observe_partial(
                 unchecked: partial,
                 unverified: &[],
                 partial,
+                hidden: &[],
             },
         )
         .unwrap();
@@ -1781,6 +1786,7 @@ fn partial_means_nothing_for_a_kind_that_was_checked() {
                     unchecked: &[],
                     unverified: &[],
                     partial: &KEDA,
+                    hidden: &[],
                 },
             )
             .unwrap();
@@ -1996,6 +2002,7 @@ fn an_outage_of_one_kind_does_not_resend_its_overflow() {
         unchecked: &[ProblemKind::JobFailed],
         unverified: &[],
         partial: &[],
+        hidden: &[],
     };
     assert!(
         engine
@@ -2041,6 +2048,7 @@ fn up_141_store_alerts_keep_their_key_when_the_affected_count_changes() {
                     unchecked: &[],
                     unverified: &[],
                     partial: &[],
+                    hidden: &[],
                 },
             )
             .unwrap()
@@ -2127,6 +2135,7 @@ fn up_141_an_unverified_target_holds_only_its_own_alert() {
                         unchecked: &[],
                         unverified,
                         partial: &[],
+                        hidden: &[],
                     },
                 )
                 .unwrap()
@@ -2187,6 +2196,7 @@ fn observe_unverified(
                 unchecked: &[],
                 unverified,
                 partial: &[],
+                hidden: &[],
             },
         )
         .unwrap()

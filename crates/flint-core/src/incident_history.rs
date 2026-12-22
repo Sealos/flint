@@ -56,6 +56,8 @@ pub enum IncidentDelivery {
     Failed,
     /// Never sent: too many waited for the permission to notify.
     Dropped,
+    /// Never sent: a suppression hid its problem.
+    Suppressed,
 }
 
 /// Snapshot for an object and problem on one pinned cluster. A recurrence is a
@@ -99,7 +101,7 @@ pub struct Incident {
     pub body: String,
     pub delivery: IncidentDelivery,
     pub acknowledged: bool,
-    /// Acknowledged by a suppression and not by a person: ending it takes that back.
+    /// A suppression hides its problem. It is open again once nothing does.
     pub suppressed: bool,
     pub snoozed_until: Option<Timestamp>,
     /// Its `cluster` (a fleet summary's `first`) is [`Self::cluster`].
@@ -629,21 +631,19 @@ fn merged(held: &HashSet<String>, ours: Vec<Incident>, theirs: Vec<Incident>) ->
     merged
 }
 
-/// Of two copies of one incident, the one changed more often. A person's acknowledgement is never
-/// taken back, so either copy's counts. A suppression's is, when it is ended early.
+/// Of two copies of one incident, the one changed more often. An acknowledgement is never
+/// taken back, so either copy's counts.
 fn newer(ours: Incident, theirs: Incident) -> Incident {
-    let by_person = |i: &Incident| i.acknowledged && !i.suppressed;
-    let by_person = by_person(&ours) || by_person(&theirs);
+    let acknowledged = ours.acknowledged || theirs.acknowledged;
     let recording = ours.recording.or(theirs.recording);
     let mut newer = if theirs.revision > ours.revision {
         theirs
     } else {
         ours
     };
-    newer.acknowledged |= by_person;
-    newer.suppressed &= !by_person;
+    newer.acknowledged = acknowledged;
     newer.recording = newer.recording.or(recording);
-    if newer.acknowledged {
+    if acknowledged {
         newer.snoozed_until = None;
     }
     newer

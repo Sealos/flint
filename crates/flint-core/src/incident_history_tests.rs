@@ -473,27 +473,18 @@ fn the_copy_changed_more_often_wins_and_an_acknowledgement_stays() {
 }
 
 #[test]
-fn an_acknowledgement_by_a_suppression_ends_with_it_and_a_persons_does_not() {
+fn an_entry_keeps_that_it_is_suppressed_until_a_newer_copy_says_otherwise() {
     let dir = tempfile::tempdir().unwrap();
-    let mut closed = plain("prod", 0);
-    (closed.acknowledged, closed.suppressed, closed.revision) = (true, true, 1);
-    IncidentStore::new(dir.path())
-        .save(1, vec![closed.clone()])
-        .unwrap();
-    assert_eq!(load(dir.path()), [closed.clone()]);
-    let mut open = plain("prod", 0);
-    open.revision = 2;
-    IncidentStore::new(dir.path())
-        .save(1, vec![open.clone()])
-        .unwrap();
-    assert_eq!(load(dir.path()), [open.clone()]);
-
-    let mut person = plain("prod", 0);
-    (person.acknowledged, person.revision) = (true, 1);
-    assert!(newer(open, person.clone()).acknowledged);
-    closed.revision = 3;
-    let kept = newer(person, closed);
-    assert!(kept.acknowledged && !kept.suppressed);
+    let store = IncidentStore::new(dir.path());
+    let mut hidden = plain("prod", 0);
+    (hidden.suppressed, hidden.revision) = (true, 1);
+    (hidden.snoozed_until, hidden.delivery) = (Some(at(60)), IncidentDelivery::Suppressed);
+    store.save(1, vec![hidden.clone()]).unwrap();
+    assert_eq!(load(dir.path()), [hidden.clone()]);
+    let mut open = hidden.clone();
+    (open.suppressed, open.revision) = (false, 2);
+    store.save(2, vec![open.clone()]).unwrap();
+    assert_eq!(load(dir.path()), [open]);
 }
 
 #[test]

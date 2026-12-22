@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use flint_core::alerts::{AlertEvent, AlertKey};
+use flint_core::alerts::{AlertEvent, AlertKey, HiddenChange};
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::handle::{ClusterSummary, ConnectionState};
 use flint_core::incident_history::{self, IncidentDelivery, IncidentStore};
-use flint_core::problems::{Problem, ProblemSubject};
+use flint_core::problems::{Problem, ProblemKind, ProblemOwner, ProblemSubject, WorkloadKind};
 use flint_core::settings::SETTINGS_FILE;
-use flint_core::suppressions::{HiddenProblem, Scope, Suppression};
+use flint_core::suppressions::{Scope, Suppression};
 use flint_core::telemetry::{Availability, TelemetrySnapshot};
 use flint_core::thresholds::{ThresholdMetric, ThresholdOverrides, Thresholds};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
@@ -21,7 +21,7 @@ use super::super::tests::{
 use super::super::{
     AlertCenter, AlertJudge, Delivery, MAX_DISCARDED, PASS_EVERY, PASS_GAP, Reading, kept_watching,
 };
-use super::{AlertConfig, Found, Held, Judged, PassInput, Running, Seen};
+use super::{AlertConfig, Change, Found, Held, Judged, PassInput, Running, Seen};
 use crate::notifications::{FreedesktopSender, Notification};
 use crate::ui::support_tests::{WAIT, kubeconfig_yaml, open_workspace, open_workspace_with};
 
@@ -307,7 +307,7 @@ fn a_problem_suppressed_while_a_pass_runs_is_not_told_until_the_rule_goes() {
 
     // The feed follows the rule, then the rule goes.
     let mut hidden = snapshot(PROD, vec![bad_node(PROD, "n1")], at(640));
-    hidden.suppressed.push(key(&n2));
+    hidden.hidden = [n2.clone()].into();
     let pass = [with_rule(feed_of(&hidden, &discovery))];
     assert!(tracker.observe(&pass, at(640)).is_empty());
     assert_eq!(raises(&tracker), 1);
@@ -316,104 +316,40 @@ fn a_problem_suppressed_while_a_pass_runs_is_not_told_until_the_rule_goes() {
     assert_eq!(raises(&tracker), 2);
 }
 
-/// `rule` in force until `until`, with its feed hiding `problem`.
-fn hiding(problem: &Problem, until: i64, now: i64) -> (Suppression, TelemetrySnapshot) {
-    let rule = Suppression {
-        expires_at: at(until),
-        ..rule(problem)
+/// Two problems of one alert, both hidden while the feed still shows one of them.
+#[test]
+fn a_group_hidden_in_two_ways_at_once_is_not_told_again() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let pods = ["web-1", "web-2"].map(|pod| {
+        let mut problem = bad_node(PROD, pod);
+        problem.id.kind = ProblemKind::CrashLoop;
+        problem.id.subject = ProblemSubject::Container {
+            namespace: "shop".into(),
+            pod: pod.into(),
+            pod_uid: None,
+            container: "app".into(),
+        };
+        problem.owner = Some(ProblemOwner::workload(WorkloadKind::Deployment, "web"));
+        problem
+    });
+    let rule = |pod: &Problem| Suppression {
+        kind: pod.kind(),
+        scope: Scope::Object(pod.id.subject.clone()),
+        ..rule(&bad_node(PROD, "any"))
     };
-    let mut hidden = snapshot(PROD, Vec::new(), at(now));
-    hidden.suppressed.push(key(problem));
-    hidden.hidden = [HiddenProblem {
-        problem: problem.clone(),
-        until: at(until),
-    }]
-    .into();
-    (rule, hidden)
-}
-
-#[test]
-fn ending_a_suppression_early_opens_the_alert_again_and_sends_nothing() {
-    let prod = connected(PROD);
-    let discovery = complete();
-    let n1 = bad_node(PROD, "n1");
-    let shown = snapshot(PROD, vec![n1.clone()], at(700));
-    let (rule, hidden) = hiding(&n1, 5000, 620);
-    // Its feed hides it, or has yet to follow the rule.
-    for reading in [&hidden, &shown] {
-        for by_person in [false, true] {
-            let mut tracker = tracker();
-            let first = raised(&mut tracker, &prod, "n1");
-            if by_person {
-                tracker.acknowledge(&first.tag);
-            }
-            let with_rule = TrackerInput {
-                rules: vec![rule.clone()],
-                ..input(&prod, feed_of(reading, &discovery))
-            };
-            assert!(tracker.observe(&[with_rule], at(620)).is_empty());
-            assert_eq!(tracker.unacknowledged_count(), 0);
-
-            // The rule goes first, and the feed follows a moment later.
-            let lagging = [input(&prod, feed_of(&hidden, &discovery))];
-            assert!(tracker.observe(&lagging, at(690)).is_empty());
-            assert_eq!(tracker.unacknowledged_count(), 0);
-            let ended = [input(&prod, feed_of(&shown, &discovery))];
-            assert!(
-                tracker.observe(&ended, at(700)).is_empty(),
-                "nothing is told"
-            );
-            assert_eq!(raises(&tracker), 1, "it is the same incident");
-            // What a person acknowledged stays so.
-            assert_eq!(tracker.unacknowledged_count(), usize::from(!by_person));
-
-            // Its recovery is still told.
-            let calm = snapshot(PROD, Vec::new(), at(720));
-            let calm = [input(&prod, feed_of(&calm, &discovery))];
-            assert!(tracker.observe(&calm, at(720)).is_empty());
-            assert_eq!(tracker.observe(&calm, at(1400)).len(), 1);
-        }
-    }
-}
-
-#[test]
-fn a_problem_that_outlasts_its_suppression_is_told_again() {
-    let prod = connected(PROD);
-    let discovery = complete();
-    let n1 = bad_node(PROD, "n1");
-    let (rule, hidden) = hiding(&n1, 700, 620);
     let mut tracker = tracker();
-    raised(&mut tracker, &prod, "n1");
-    let with_rule = TrackerInput {
-        rules: vec![rule],
-        ..input(&prod, feed_of(&hidden, &discovery))
-    };
-    assert!(tracker.observe(&[with_rule], at(620)).is_empty());
-    let shown = snapshot(PROD, vec![n1], at(700));
-    let expired = [input(&prod, feed_of(&shown, &discovery))];
-    assert_eq!(tracker.observe(&expired, at(700)).len(), 1);
-    assert_eq!((raises(&tracker), tracker.unacknowledged_count()), (2, 1));
-}
-
-#[test]
-fn a_suppression_ended_while_a_pass_runs_leaves_the_alert_open() {
-    let prod = connected(PROD);
-    let discovery = complete();
-    let n1 = bad_node(PROD, "n1");
-    let (rule, hidden) = hiding(&n1, 5000, 620);
-    let mut tracker = tracker();
-    let first = raised(&mut tracker, &prod, "n1");
-    let with_rule = || TrackerInput {
-        rules: vec![rule.clone()],
-        ..input(&prod, feed_of(&hidden, &discovery))
-    };
-    assert!(tracker.observe(&[with_rule()], at(620)).is_empty());
-    assert!(tracker.find(&first.tag).unwrap().acknowledged);
-    let judged = tracker.start(&[with_rule()], at(640));
-    let shown = snapshot(PROD, vec![n1.clone()], at(641));
-    let ended = [input(&prod, feed_of(&shown, &discovery))];
-    assert!(tracker.finish(judged, &ended).is_none());
-    assert!(tracker.observe(&ended, at(641)).is_empty());
+    feed(&mut tracker, &prod, Vec::new(), at(0));
+    assert_eq!(feed(&mut tracker, &prod, pods.to_vec(), at(600)).len(), 1);
+    let mut lagging = snapshot(PROD, vec![pods[0].clone()], at(620));
+    lagging.hidden = [pods[1].clone()].into();
+    let with_rules = [TrackerInput {
+        rules: pods.iter().map(rule).collect(),
+        ..input(&prod, feed_of(&lagging, &discovery))
+    }];
+    assert!(tracker.observe(&with_rules, at(620)).is_empty());
+    assert_eq!(tracker.unacknowledged_count(), 0);
+    assert!(feed(&mut tracker, &prod, pods.to_vec(), at(700)).is_empty());
     assert_eq!((raises(&tracker), tracker.unacknowledged_count()), (1, 1));
 }
 
@@ -425,16 +361,16 @@ fn a_rule_gone_while_a_pass_runs_closes_no_alert() {
     let first = raised(&mut tracker, &prod, "n1");
     let n1 = bad_node(PROD, "n1");
     let mut hidden = snapshot(PROD, vec![], at(620));
-    hidden.suppressed.push(key(&n1));
+    hidden.hidden = [n1.clone()].into();
     let with_rule = || TrackerInput {
         rules: vec![rule(&n1)],
         ..input(&prod, feed_of(&hidden, &discovery))
     };
     let judged = tracker.start(&[with_rule()], at(620));
     tracker.finish(judged, &[input(&prod, feed_of(&hidden, &discovery))]);
-    assert!(!tracker.find(&first.tag).unwrap().acknowledged);
+    assert!(!tracker.find(&first.tag).unwrap().suppressed);
     tracker.observe(&[with_rule()], at(640));
-    assert!(tracker.find(&first.tag).unwrap().acknowledged);
+    assert!(tracker.find(&first.tag).unwrap().suppressed);
 }
 
 #[test]
@@ -443,7 +379,7 @@ fn a_rule_that_expires_while_a_pass_runs_leaves_one_incident_open() {
     let discovery = complete();
     let n1 = bad_node(PROD, "n1");
     let mut hidden = snapshot(PROD, vec![], at(620));
-    hidden.suppressed.push(key(&n1));
+    hidden.hidden = [n1.clone()].into();
     let shown = snapshot(PROD, vec![n1.clone()], at(621));
     let start = || {
         let mut tracker = tracker();
@@ -462,13 +398,13 @@ fn a_rule_that_expires_while_a_pass_runs_leaves_one_incident_open() {
     assert!(tracker.observe(&usual, at(621)).is_empty());
     assert_eq!((raises(&tracker), tracker.unacknowledged_count()), (1, 1));
 
-    // The feed still hides it for a pass: the old one is closed as the new one is raised.
+    // The feed still hides it for a pass: it is the same incident all the same.
     let lagging = [input(&prod, feed_of(&hidden, &discovery))];
     let (mut tracker, judged) = start();
     assert!(tracker.finish(judged, &lagging).is_none());
     assert!(tracker.observe(&lagging, at(621)).is_empty());
-    assert_eq!(tracker.observe(&usual, at(622)).len(), 1);
-    assert_eq!((raises(&tracker), tracker.unacknowledged_count()), (2, 1));
+    assert!(tracker.observe(&usual, at(622)).is_empty());
+    assert_eq!((raises(&tracker), tracker.unacknowledged_count()), (1, 1));
 }
 
 #[test]
@@ -996,7 +932,7 @@ fn what_a_rule_hid_that_went_meanwhile_is_neither_closed_nor_recovering() {
     let first = raised(&mut tracker, &prod, "n1");
     let n1 = bad_node(PROD, "n1");
     let mut hidden = snapshot(PROD, Vec::new(), at(620));
-    hidden.suppressed.push(key(&n1));
+    hidden.hidden = [n1.clone()].into();
     let with_rule = TrackerInput {
         rules: vec![rule(&n1)],
         ..input(&prod, feed_of(&hidden, &discovery))
@@ -1344,15 +1280,13 @@ fn a_problem(cluster: Arc<str>) -> Found {
         summary: problem.summary(),
     });
     Found {
-        events: vec![(cluster, event, Timestamp::now())],
+        changes: vec![(cluster, Change::Tell(event), Timestamp::now())],
         ..Found::default()
     }
 }
 
 #[gpui_kit::test]
-async fn a_snoozed_alert_closed_by_a_suppression_is_saved_and_drawn_at_once(
-    cx: &mut TestAppContext,
-) {
+async fn an_alert_a_suppression_hides_is_saved_and_drawn_at_once(cx: &mut TestAppContext) {
     let history = tempfile::tempdir().unwrap();
     let store = IncidentStore::new(history.path());
     let (_dir, center) = center(cx, Some(store)).await;
@@ -1360,30 +1294,40 @@ async fn a_snoozed_alert_closed_by_a_suppression_is_saved_and_drawn_at_once(
     let count = drawn.clone();
     cx.update(|cx| cx.observe(&center, move |_, _| count.set(count.get() + 1)))
         .detach();
-    let tag = center.update(cx, |center, cx| {
-        let context = center.model.read(cx).clusters[0].info.name.clone();
-        let tag = center.summary_alert_for_test(&context, cx);
+    let found = async |found: fn(Arc<str>) -> Found, cx: &mut TestAppContext| {
+        let answer = center.update(cx, |center, cx| {
+            under_way(center, found, cx)();
+            hold(center)
+        });
+        let judged = answer.recv().await.unwrap();
+        center.update(cx, |center, cx| center.answered(judged, cx));
+        cx.run_until_parked();
+    };
+    found(a_problem, cx).await;
+    center.update(cx, |center, cx| {
+        let tag = center.tracker.recent().next().unwrap();
+        let tag = tag.notification.tag.clone();
         assert!(center.tracker.snooze(&tag, Timestamp::now(), 4));
         cx.notify();
-        tag
     });
     cx.run_until_parked();
-    assert!(!incident_history::load(history.path())[0].acknowledged);
+    assert!(!incident_history::load(history.path())[0].suppressed);
     drawn.set(0);
 
-    let answer = center.update(cx, |center, cx| {
-        let suppressed = |_| Found {
-            suppressed: vec![tag.clone()],
-            ..Found::default()
+    let hid = |cluster: Arc<str>| {
+        let mut found = a_problem(cluster);
+        let (_, change, _) = &mut found.changes[0];
+        let Change::Tell(AlertEvent::Raised(alert)) = change.clone() else {
+            panic!("a problem is raised")
         };
-        under_way(center, suppressed, cx)();
-        hold(center)
-    });
-    let judged = answer.recv().await.unwrap();
-    center.update(cx, |center, cx| center.answered(judged, cx));
-    cx.run_until_parked();
+        *change = Change::Hidden(HiddenChange::Hid { alert, told: true });
+        found
+    };
+    found(hid, cx).await;
     assert!(drawn.get() > 0);
-    assert!(incident_history::load(history.path())[0].acknowledged);
+    let saved = &incident_history::load(history.path())[0];
+    assert!(saved.suppressed && !saved.acknowledged);
+    assert!(saved.snoozed_until.is_some());
 }
 
 #[gpui_kit::test]

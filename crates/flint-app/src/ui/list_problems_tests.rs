@@ -66,6 +66,7 @@ fn snapshot_judging(
     let mut snapshot = TelemetrySnapshot {
         suppressed: Vec::new(),
         hidden: Default::default(),
+        suppressed_count: 0,
         cluster: "fixture".into(),
         at,
         availability,

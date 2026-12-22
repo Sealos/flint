@@ -54,6 +54,7 @@ fn snapshot(availability: Availability, metrics: MetricsCheck) -> TelemetrySnaps
     TelemetrySnapshot {
         suppressed: Vec::new(),
         hidden: Default::default(),
+        suppressed_count: 0,
         cluster: Arc::from(CLUSTER),
         at: now(),
         availability,

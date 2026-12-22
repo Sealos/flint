@@ -33,18 +33,18 @@ use std::sync::Arc;
 
 use flint_core::alerts::{
     AlertConfig, AlertEngine, AlertEvent, AlertKey, ClusterLimitReached, ClusterSnapshot,
-    CoverageLoss,
+    CoverageLoss, HiddenChange,
 };
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::problems::{Problem, ProblemKind};
-use flint_core::suppressions::{Suppression, hidden_until};
+use flint_core::suppressions::{Suppression, hides};
 use flint_core::telemetry::{Availability, KeptCoverage, TelemetrySnapshot};
 use flint_core::thresholds::Thresholds;
 use gpui_kit::Task;
 use jiff::{SignedDuration, Timestamp};
 
 use super::{
-    ALL_KINDS, AlertOrigin, AlertTracker, Delivery, Reading, UNWATCHED_GRACE, coverage_loss,
+    ALL_KINDS, AlertOrigin, AlertTracker, Reading, UNWATCHED_GRACE, coverage_loss,
     out_of_scope_kinds,
 };
 use crate::notifications::Notification;
@@ -128,12 +128,6 @@ impl Held {
         }
     }
 
-    /// Whether its feed hides a problem under a suppression.
-    fn suppresses(&self) -> bool {
-        matches!(self, Self::Feed { snapshot, .. } | Self::Kept { snapshot, .. }
-            if !snapshot.suppressed.is_empty())
-    }
-
     fn reading(&self) -> Reading<'_> {
         match self {
             Self::Feed {
@@ -154,14 +148,17 @@ impl Held {
     }
 }
 
-/// An alert of the inbox that a suppression would close.
+/// An entry of the inbox whose problem a suppression hid when it was last checked.
 #[derive(Clone, Debug)]
-pub(super) struct Unacknowledged {
-    tag: String,
-    cluster: Arc<str>,
-    server: String,
-    key: AlertKey,
+pub(super) struct Suppressed {
+    pub(super) server: Option<String>,
+    pub(super) key: AlertKey,
+    /// A person was told of it.
+    pub(super) told: bool,
 }
+
+/// [`Suppressed`] entries by cluster.
+pub(super) type SuppressedEntries = HashMap<Arc<str>, Vec<Suppressed>>;
 
 /// What was known of every cluster at one time.
 pub(super) struct Seen {
@@ -176,7 +173,7 @@ pub(super) struct PassInput {
     /// What the passes dropped since the last one taken read, oldest first.
     earlier: Vec<Seen>,
     seen: Seen,
-    unacknowledged: Vec<Unacknowledged>,
+    suppressed: SuppressedEntries,
 }
 
 impl PassInput {
@@ -189,19 +186,11 @@ impl PassInput {
         held: Vec<Held>,
         now: Timestamp,
     ) -> Self {
-        let suppressing = held
-            .iter()
-            .chain(earlier.iter().flat_map(|seen| &seen.held))
-            .any(Held::suppresses)
-            || view
-                .clusters
-                .iter()
-                .any(|cluster| !cluster.rules.is_empty());
-        let unacknowledged = inbox.begin(&view, suppressing, now);
+        let suppressed = inbox.begin(&view, now);
         Self {
             earlier,
             seen: Seen { view, held, now },
-            unacknowledged,
+            suppressed,
         }
     }
 
@@ -215,7 +204,7 @@ impl PassInput {
             judge.set_coverage_loss_after(view.grace);
             let mut found = Found::default();
             for seen in self.earlier.iter().chain([&self.seen]) {
-                judge.observe(view, seen, &self.unacknowledged, &mut found);
+                judge.observe(view, seen, &self.suppressed, &mut found);
             }
             Judged {
                 judge: Arc::new(judge),
@@ -258,19 +247,26 @@ impl Judged {
     }
 }
 
+/// What a pass has to say about one cluster.
+#[derive(Clone, Debug)]
+enum Change {
+    /// To enter and send.
+    Tell(AlertEvent),
+    /// Of a group a suppression hides or hid: the inbox follows it, and nothing is raised for it.
+    Hidden(HiddenChange),
+}
+
 /// What a pass found.
 #[derive(Default)]
 struct Found {
     /// What to report of each cluster and when it was read, in the order to report it. A message
     /// about several clusters is with the first of them.
-    events: Vec<(Arc<str>, AlertEvent, Timestamp)>,
+    changes: Vec<(Arc<str>, Change, Timestamp)>,
     /// Clusters the last reading could check for every kind of problem.
     checked: BTreeSet<Arc<str>>,
-    /// The tag of each alert in the inbox whose problem is suppressed.
-    suppressed: Vec<String>,
-    /// The alerts whose suppression was ended early while their problem goes on: the inbox lists
-    /// them as open again, and nothing is sent.
-    reopened: Vec<(Arc<str>, AlertKey)>,
+    /// The clusters whose engine was handed what the inbox lists as suppressed. Once for each
+    /// pass: from then on the engine is ahead of the inbox.
+    recalled: HashSet<Arc<str>>,
 }
 
 /// A pass under way.
@@ -346,13 +342,13 @@ impl AlertJudge {
     ///
     /// - nothing of a cluster that now has another origin, or was left since;
     /// - an outage only counts if the cluster was kept watching then too;
-    /// - what a rule hid that has gone since is neither closed nor counted as recovered;
+    /// - a suppression hides what it matches now, whatever it hid when that was read;
     /// - problems found under other thresholds are not told. They leave the cluster unknown.
     fn observe(
         &mut self,
         view: &View,
         seen: &Seen,
-        unacknowledged: &[Unacknowledged],
+        suppressed: &SuppressedEntries,
         found: &mut Found,
     ) {
         let (clusters, now) = (&view.clusters, seen.now);
@@ -414,12 +410,24 @@ impl AlertJudge {
                 }
                 Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. } => {
                     self.unwatched_since.remove(&input.cluster);
-                    if input.thresholds != then.thresholds && !snapshot.problems.is_empty() {
+                    let found_any = !snapshot.problems.is_empty() || !snapshot.hidden.is_empty();
+                    if input.thresholds != then.thresholds && found_any {
                         self.engine_of(&input.cluster).mark_unknown(&input.cluster);
                         continue;
                     }
-                    let shown = Shown::of(input, snapshot, input.rules != then.rules, now);
-                    found.note_suppressed(input, &shown.suppressed, unacknowledged);
+                    if let Some(listed) = suppressed.get(&input.cluster)
+                        && snapshot_is_read(snapshot)
+                        && found.recalled.insert(Arc::clone(&input.cluster))
+                    {
+                        let server = input.origin.pin.server.as_deref();
+                        let listed = listed.iter().filter(|s| s.server.as_deref() == server);
+                        self.engine_of(&input.cluster).recall(
+                            &input.cluster,
+                            now,
+                            listed.map(|s| (&s.key, s.told)),
+                        );
+                    }
+                    let shown = Shown::of(input, snapshot, now);
                     self.read(input, reading, snapshot, &shown, &mut found.checked, now)
                 }
             };
@@ -439,13 +447,12 @@ impl AlertJudge {
                 // Its expected outage ended unreported, or it was never admitted.
                 self.origins.remove(&input.cluster);
             }
-            let returned = self.engine_of(&input.cluster).take_returned(&input.cluster);
-            let returned = returned.into_iter();
-            (found.reopened).extend(returned.map(|key| (Arc::clone(&input.cluster), key)));
-            let events = events.into_iter();
-            found
-                .events
-                .extend(events.map(|event| (Arc::clone(&input.cluster), event, now)));
+            let hidden = self
+                .engine_of(&input.cluster)
+                .take_hidden_changes(&input.cluster);
+            let hidden = hidden.into_iter().map(Change::Hidden);
+            let changes = hidden.chain(events.into_iter().map(Change::Tell));
+            (found.changes).extend(changes.map(|change| (Arc::clone(&input.cluster), change, now)));
         }
         #[cfg(test)]
         assert!(!self.panics, "a pass made to fail");
@@ -457,7 +464,7 @@ impl AlertJudge {
                 _ => continue,
             };
             let cluster = Arc::clone(cluster);
-            (found.events).extend(event.map(|event| (cluster, event, now)));
+            (found.changes).extend(event.map(|event| (cluster, Change::Tell(event), now)));
         }
     }
 
@@ -491,25 +498,20 @@ impl AlertJudge {
         }
         let full = snapshot.availability == Availability::Checked
             && unchecked.is_empty()
-            && shown.unverified.is_empty();
+            && snapshot.unverified.is_empty();
         if full {
             checked.insert(Arc::clone(&input.cluster));
         }
         let engine = self.engine_of(&input.cluster);
-        engine.suppress(
-            &input.cluster,
-            now,
-            &shown.suppressed,
-            shown.hidden.iter().copied(),
-        );
         if matches!(snapshot.alert_snapshot(), ClusterSnapshot::Unavailable) {
             return self.unavailable(input, reading, now);
         }
         let pass = ClusterSnapshot::Available {
             problems: &shown.problems,
             unchecked: &unchecked,
-            unverified: &shown.unverified,
+            unverified: &snapshot.unverified,
             partial: &partial,
+            hidden: &shown.hidden,
         };
         if !input.watching {
             engine.observe(&input.cluster, now, pass)
@@ -582,104 +584,44 @@ impl AlertJudge {
     }
 }
 
-/// What a reading shows under the suppressions that hold now.
+/// Whether `snapshot` read anything of its cluster.
+fn snapshot_is_read(snapshot: &TelemetrySnapshot) -> bool {
+    !matches!(snapshot.alert_snapshot(), ClusterSnapshot::Unavailable)
+}
+
+/// What a reading shows and hides under the suppressions that hold now. Its feed follows a rule
+/// set or ended a moment later, so what it hid itself is judged again.
 struct Shown<'a> {
     problems: Cow<'a, [Problem]>,
-    suppressed: Cow<'a, [AlertKey]>,
-    /// The problems hidden, and when each counts again.
-    hidden: Vec<(&'a Problem, Timestamp)>,
-    unverified: Cow<'a, [AlertKey]>,
+    hidden: Cow<'a, [Problem]>,
 }
 
 impl<'a> Shown<'a> {
-    /// What `snapshot` shows. The problems `input`'s suppressions hide are left out if it still
-    /// shows any: a feed follows a new rule a moment later, and until then would have them told. With
-    /// `rules_changed` since it was read, what it hid is unknown, as the rule may have gone.
-    fn of(
-        input: &Standing,
-        snapshot: &'a TelemetrySnapshot,
-        rules_changed: bool,
-        now: Timestamp,
-    ) -> Self {
-        let mut shown = Self {
-            problems: Cow::Borrowed(&snapshot.problems),
-            suppressed: Cow::Borrowed(&snapshot.suppressed),
-            hidden: snapshot.hidden_until().collect(),
-            unverified: Cow::Borrowed(&snapshot.unverified),
-        };
-        if rules_changed && !snapshot.suppressed.is_empty() {
-            shown.hidden.clear();
-            let hidden = std::mem::take(&mut shown.suppressed);
-            shown.unverified.to_mut().extend_from_slice(&hidden);
-        }
+    fn of(input: &Standing, snapshot: &'a TelemetrySnapshot, now: Timestamp) -> Self {
         let server = input.origin.pin.server.as_deref();
-        let hides = |problem: &Problem| hidden_until(&input.rules, server?, problem, now);
-        if input.rules.is_empty() || !snapshot.problems.iter().any(|p| hides(p).is_some()) {
-            return shown;
-        }
-        let (mut hidden, mut open) = (Vec::new(), Vec::new());
-        for problem in snapshot.problems.iter() {
-            match hides(problem) {
-                Some(until) => {
-                    shown.hidden.push((problem, until));
-                    hidden.push(problem);
-                }
-                None => open.push(problem.clone()),
-            }
-        }
-        let key = |problem: &Problem| {
-            AlertKey::of(problem.kind(), &problem.id.subject, problem.owner.as_ref())
+        let hidden = |problem: &Problem| {
+            server.is_some_and(|server| hides(&input.rules, server, problem, now))
         };
-        // Several problems can share one alert. It stays open while any of them shows.
-        let keys: HashSet<AlertKey> = open.iter().map(key).collect();
-        let hidden = hidden
-            .into_iter()
-            .map(key)
-            .filter(|key| !keys.contains(key));
-        shown.suppressed.to_mut().extend(hidden);
-        shown.problems = Cow::Owned(open);
-        shown
-    }
-}
-
-impl Found {
-    /// Notes which of `unacknowledged` are about a `suppressed` problem.
-    fn note_suppressed(
-        &mut self,
-        input: &Standing,
-        suppressed: &[AlertKey],
-        unacknowledged: &[Unacknowledged],
-    ) {
-        if suppressed.is_empty() {
-            return;
+        let (problems, held) = (&*snapshot.problems, &*snapshot.hidden);
+        if !problems.iter().any(hidden) && held.iter().all(hidden) {
+            return Self {
+                problems: Cow::Borrowed(problems),
+                hidden: Cow::Borrowed(held),
+            };
         }
-        let keys: HashSet<&AlertKey> = suppressed.iter().collect();
-        // Suppressed again since an earlier reading of the same pass.
-        self.reopened
-            .retain(|(cluster, key)| *cluster != input.cluster || !keys.contains(key));
-        let server = input.origin.pin.server.as_deref();
-        self.suppressed.extend(
-            unacknowledged
-                .iter()
-                .filter(|alert| {
-                    alert.cluster == input.cluster
-                        && server == Some(alert.server.as_str())
-                        && keys.contains(&alert.key)
-                })
-                .map(|alert| alert.tag.clone()),
-        );
+        let all = problems.iter().chain(held).cloned();
+        let (hidden, problems): (Vec<_>, Vec<_>) = all.partition(hidden);
+        Self {
+            problems: Cow::Owned(problems),
+            hidden: Cow::Owned(hidden),
+        }
     }
 }
 
 impl AlertTracker {
-    /// Brings the inbox in line with the clusters of a pass about to start, and returns the
-    /// alerts a suppression may close when `suppressing`, as any feed says it has some.
-    pub(super) fn begin(
-        &mut self,
-        view: &View,
-        suppressing: bool,
-        now: Timestamp,
-    ) -> Vec<Unacknowledged> {
+    /// Brings the inbox in line with the clusters of a pass about to start, and returns what it
+    /// lists as suppressed.
+    pub(super) fn begin(&mut self, view: &View, now: Timestamp) -> SuppressedEntries {
         let clusters = view.by_cluster();
         self.purge_removed(|cluster| {
             let standing = clusters.get(cluster)?;
@@ -687,33 +629,7 @@ impl AlertTracker {
         });
         self.resume(now, |cluster| Some(clusters.get(cluster)?.origin.clone()));
         self.cancel_pending(|cluster| clusters.get(cluster).is_some_and(|c| !c.deliver));
-        if suppressing {
-            self.unacknowledged()
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// The newest raise of each alert, where that is not acknowledged: what
-    /// [`Self::problem_alert`] finds for its key.
-    fn unacknowledged(&self) -> Vec<Unacknowledged> {
-        let mut newest = HashSet::new();
-        self.recent()
-            .filter_map(|recent| {
-                let AlertEvent::Raised(alert) = &recent.event else {
-                    return None;
-                };
-                let (cluster, server) = (&recent.notification.cluster, recent.server()?);
-                (newest.insert((cluster, server, &alert.key)) && !recent.acknowledged).then(|| {
-                    Unacknowledged {
-                        tag: recent.notification.tag.clone(),
-                        cluster: Arc::clone(cluster),
-                        server: server.to_owned(),
-                        key: alert.key.clone(),
-                    }
-                })
-            })
-            .collect()
+        self.suppressed_entries()
     }
 
     /// Enters the answer of a pass that still [holds](Judged::holds), and returns what to send.
@@ -721,28 +637,21 @@ impl AlertTracker {
     pub(super) fn apply(&mut self, judged: &mut Judged) -> Vec<Notification> {
         let found = std::mem::take(&mut judged.found);
         self.checked = found.checked;
-        for tag in found.suppressed {
-            self.close_suppressed(&tag);
-            if self
-                .find(&tag)
-                .is_some_and(|entry| entry.delivery == Delivery::AwaitingPermission)
-            {
-                self.delivered(&tag, Delivery::Cancelled);
-            }
-        }
         let clusters = judged.seen.view.by_cluster();
-        for (cluster, key) in found.reopened {
-            if let Some(of) = clusters.get(&*cluster) {
-                self.reopen_suppressed(&cluster, of.origin.pin.server.as_deref(), &key);
-            }
-        }
         let mut sent = Vec::new();
-        for (cluster, event, now) in found.events {
+        for (cluster, change, now) in found.changes {
             let Some(of) = clusters.get(&*cluster) else {
                 continue;
             };
-            let notification = self.enter(event, &of.origin, &of.label, of.deliver, now);
-            sent.extend(of.deliver.then_some(notification));
+            match change {
+                Change::Tell(event) => {
+                    let notification = self.enter(event, &of.origin, &of.label, of.deliver, now);
+                    sent.extend(of.deliver.then_some(notification));
+                }
+                Change::Hidden(change) => {
+                    sent.extend(self.follow_hidden(change, &cluster, of, now));
+                }
+            }
         }
         sent
     }

@@ -101,6 +101,7 @@ pub(super) fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) ->
     let mut snapshot = TelemetrySnapshot {
         suppressed: Vec::new(),
         hidden: Default::default(),
+        suppressed_count: 0,
         cluster: Arc::from(cluster),
         at: now,
         availability: Availability::Checked,
@@ -387,27 +388,27 @@ fn a_new_problem_notifies_once_and_names_the_cluster() {
 fn suppressing_an_open_group_clears_the_badge_without_notifying_recovery() {
     let prod = connected(PROD);
     let mut tracker = tracker();
-    let first = raised(&mut tracker, &prod, "n1");
+    raised(&mut tracker, &prod, "n1");
+    let n1 = bad_node(PROD, "n1");
     let mut hidden = snapshot(PROD, vec![], at(615));
-    let AlertEvent::Raised(alert) = &tracker.find(&first.tag).unwrap().event else {
-        panic!("expected a raised alert")
-    };
-    hidden.suppressed.push(alert.key.clone());
+    hidden.hidden = [n1.clone()].into();
     let discovery = complete();
-    let reading = Reading::Feed {
-        snapshot: &hidden,
-        discovery: Some(&discovery),
+    let with_rule = TrackerInput {
+        rules: vec![Suppression {
+            cluster: PROD.into(),
+            server: prod.info.server.clone().unwrap(),
+            kind: n1.kind(),
+            scope: flint_core::suppressions::Scope::Object(n1.id.subject.clone()),
+            reason: "planned".into(),
+            who: "operator".into(),
+            expires_at: at(100_000),
+        }],
+        ..input(&prod, feed_of(&hidden, &discovery))
     };
-    assert!(
-        tracker
-            .observe(&[input(&prod, reading)], at(615))
-            .is_empty()
-    );
+    assert!(tracker.observe(&[with_rule], at(615)).is_empty());
     assert_eq!(tracker.unacknowledged_count(), 0);
-    assert_eq!(
-        feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(630)).len(),
-        1
-    );
+    assert!(feed(&mut tracker, &prod, vec![n1], at(630)).is_empty());
+    assert_eq!(tracker.unacknowledged_count(), 1);
 }
 
 #[test]

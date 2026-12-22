@@ -1051,6 +1051,7 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
     let mut snapshot = TelemetrySnapshot {
         suppressed: Vec::new(),
         hidden: Default::default(),
+        suppressed_count: 0,
         cluster: "demo".into(),
         at,
         availability: Availability::Partial,

@@ -25,10 +25,10 @@ use crate::ui::dashboard::cluster_card::counted_problems;
 use crate::ui::dashboard::cross_cluster::problem_target;
 use crate::ui::dashboard::{HELM_RELEASES_KIND, ProblemList, counted_list, set::category_named};
 use crate::ui::palette::Choice;
-use crate::ui::problem_coverage::{NotChecked, ProblemCoverage, picked_cluster};
+use crate::ui::problem_coverage::{NotChecked, ProblemCoverage, cluster_value, is_cluster};
 use crate::ui::registry::{
     ActionError, OpenCrossClusterProblem, OpenHomeProblemList, OpenObject, OpenSetMember,
-    SelectCluster, SelectProblem, ShowHelmReleases,
+    SelectProblem, ShowHelmReleases,
 };
 
 #[cfg(test)]
@@ -78,6 +78,8 @@ pub(in crate::ui) struct Reselect {
 enum ProblemClick {
     Row(OpenCrossClusterProblem),
     Watched(SelectProblem),
+    /// A cluster not checked in full, by its row in Go to Problem and its name.
+    Cluster(SelectProblem, String),
     Count(OpenHomeProblemList),
     /// The card's name on a large set's dashboard.
     Member(OpenSetMember),
@@ -206,16 +208,17 @@ impl Workspace {
         }
         let feed = status.telemetry.ok_or(STARTING)?;
         let snapshot = &feed.snapshot;
-        if matches!(snapshot.availability, Availability::CannotBeChecked(_)) {
-            return Err("unavailable");
-        }
-        if feed.carried || snapshot.problem_badge().is_none() {
+        if feed.carried || snapshot.availability == Availability::Starting {
             return Err(STARTING);
+        }
+        // It has answered, and no kind that can hold a problem could be read.
+        if snapshot.problem_badge().is_none() {
+            return Err("unavailable");
         }
         Ok(ReadProblems {
             problems: counted_problems(snapshot),
             complete: snapshot.unchecked.is_empty() && snapshot.unverified.is_empty(),
-            suppressed: snapshot.hidden.len(),
+            suppressed: snapshot.suppressed_count,
         })
     }
 
@@ -235,6 +238,7 @@ impl Workspace {
                 coverage.not_checked.push(NotChecked {
                     shown: names.exact(&cluster),
                     why: read.as_ref().err().copied(),
+                    slot: summary.slot_binding(),
                     cluster,
                 });
             }
@@ -327,12 +331,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(cluster) = picked_cluster(&pick.problem) {
-            // As a click on it in the sidebar: that is where a sign-in may be asked for.
-            let cluster = cluster.to_owned();
-            self.select_cluster(&SelectCluster { cluster }, window, cx);
-            return;
-        }
         self.open_problem_confirmed(
             &ProblemClick::Watched(pick.clone()),
             &Confirmed::none(),
@@ -520,6 +518,31 @@ impl Workspace {
             ProblemClick::Row(row) => self
                 .check_cross_cluster_problem(row, cx)
                 .map(|(pin, slot)| (pin, slot, Destination::Object(row.object.clone()))),
+            ProblemClick::Watched(pick) if is_cluster(&pick.problem) => {
+                // Its value holds the slot it was listed on, so a replacement is another row.
+                let clusters = &self.model.read(cx).clusters;
+                let listed = |c: &&ClusterSummary| {
+                    cluster_value(&c.info.name, c.slot_binding()) == pick.problem
+                };
+                let Some(summary) = clusters.iter().find(listed) else {
+                    let why = "This cluster changed since it was listed. Try again.";
+                    self.refuse(why.into(), cx);
+                    return;
+                };
+                let (pin, slot) = (summary.read_pin(), summary.slot_binding());
+                let click = ProblemClick::Cluster(pick.clone(), summary.info.name.clone());
+                self.with_confirmed(confirmed, |ws| {
+                    let checked = (pin, slot, Destination::Cluster);
+                    ws.open_problem_checked(&click, checked, confirmed, window, cx)
+                });
+                return;
+            }
+            // Asked again behind a question: checked as it was picked.
+            ProblemClick::Cluster(pick, _) => {
+                let again = ProblemClick::Watched(pick.clone());
+                self.open_problem_confirmed(&again, confirmed, window, cx);
+                return;
+            }
             ProblemClick::Watched(pick) => {
                 let Some(row) = self
                     .watched_problems(cx)
@@ -565,6 +588,7 @@ impl Workspace {
             (Destination::Object(object), _) => object.cluster.clone().expect("checked above"),
             (_, ProblemClick::Count(count)) => count.cluster.clone(),
             (_, ProblemClick::Member(member)) => member.cluster.clone(),
+            (_, ProblemClick::Cluster(_, cluster)) => cluster.clone(),
             _ => unreachable!("problem rows open objects"),
         };
         // Only selecting a cluster leaves what selecting it in the sidebar leaves.
@@ -607,7 +631,7 @@ impl Workspace {
             self.home.cursor = Some(pick.problem.clone());
             true
         } else {
-            false
+            matches!(action, ProblemClick::Cluster(..))
         };
         self.begin_destination(&cluster, (pin, slot, destination), keyboard, window, cx);
     }

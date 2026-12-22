@@ -552,6 +552,7 @@ impl Workspace {
         let cutoff = self.home.since_last_looked;
         alerts.0.read(cx).recent_alerts().any(|alert| {
             !alert.acknowledged
+                && !alert.suppressed
                 && alert.snoozed_until.is_none()
                 && cutoff.is_none_or(|since| alert.at >= since)
         })

@@ -724,3 +724,31 @@ async fn go_to_problem_names_a_cluster_it_could_not_check(cx: &mut TestAppContex
     })
     .await;
 }
+
+// A row is bound to the cluster it was listed for: the same name on another slot is another one.
+#[gpui_kit::test]
+async fn an_unchecked_clusters_row_does_not_open_its_replacement(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch(cx, &t, &[("kind-beta", KeepWatching::SignInNeeded)]);
+    let picked = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.problem_choices(cx).0[0].value.clone());
+    t.model.update(cx, |model, cx| {
+        let beta = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta");
+        beta.unwrap().generation += 1;
+        cx.notify();
+    });
+    t.dispatch(cx, "workspace::SelectProblem", json!({"problem": picked}))
+        .unwrap();
+    cx.run_until_parked();
+    t.workspace.read_with(cx, |ws, _| {
+        assert_eq!(ws.shown_cluster(), None);
+        let why = ws.action_error.as_deref().unwrap();
+        assert!(why.starts_with("This cluster changed"), "{why}");
+        assert!(ws.home.opening_problem.is_none());
+    });
+}

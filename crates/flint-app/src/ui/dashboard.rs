@@ -664,7 +664,7 @@ impl DashboardModel {
             problems: problems_panel(
                 &cluster_card::counted_problems(snapshot),
                 snapshot.settling.len(),
-                snapshot.hidden.len(),
+                snapshot.suppressed_count,
                 readable,
                 !snapshot.unchecked.is_empty() || !snapshot.unverified.is_empty(),
                 &scope,

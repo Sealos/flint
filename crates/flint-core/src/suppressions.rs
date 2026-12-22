@@ -96,26 +96,9 @@ impl Suppression {
     }
 }
 
-/// When the last of the `rules` hiding `problem` of `server` expires, `None` if none hides it.
-pub fn hidden_until(
-    rules: &[Suppression],
-    server: &str,
-    problem: &Problem,
-    now: Timestamp,
-) -> Option<Timestamp> {
-    rules
-        .iter()
-        .filter(|rule| rule.matches(server, problem, now))
-        .map(|rule| rule.expires_at)
-        .max()
-}
-
-/// A current problem a suppression hides from counts, rows and alerts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HiddenProblem {
-    pub problem: Problem,
-    /// When it counts again, unless its suppression is ended before.
-    pub until: Timestamp,
+/// Whether any of the `rules` hides `problem` of `server`.
+pub fn hides(rules: &[Suppression], server: &str, problem: &Problem, now: Timestamp) -> bool {
+    rules.iter().any(|rule| rule.matches(server, problem, now))
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -123,13 +106,13 @@ struct Rules {
     rules: Vec<Suppression>,
 }
 
-fn read(path: &Path) -> Result<Rules, SettingsError> {
+fn read<T: Default + serde::de::DeserializeOwned>(path: &Path) -> Result<T, SettingsError> {
     match std::fs::read_to_string(path) {
         Ok(text) => toml::from_str(&text).map_err(|source| SettingsError::Parse {
             path: path.into(),
             source,
         }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Rules::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(source) => Err(SettingsError::Read {
             path: path.into(),
             source,
@@ -142,7 +125,7 @@ pub(crate) struct Store(watch::Sender<Vec<Suppression>>);
 
 impl Store {
     pub(crate) fn load(dir: &Path) -> Self {
-        Self(watch::channel(read(&dir.join(FILE)).unwrap_or_default().rules).0)
+        Self(watch::channel(read::<Rules>(&dir.join(FILE)).unwrap_or_default().rules).0)
     }
 
     pub(crate) fn active(&self, now: Timestamp) -> Vec<Suppression> {
@@ -171,7 +154,7 @@ impl Store {
             path: path.clone(),
             source,
         })?;
-        let mut file = read(&path)?;
+        let mut file: Rules = read(&path)?;
         file.rules.retain(|r| {
             r.active(now)
                 && !(r.cluster == rule.cluster
@@ -185,27 +168,30 @@ impl Store {
         Ok(())
     }
 
-    /// Ends the rule [`Suppression::id`] names, and tells the running feeds. `false` when the
-    /// file no longer holds it: what it does hold is then taken over, so a list shows that.
-    pub(crate) fn remove(
-        &self,
-        dir: &Path,
-        id: &str,
-        now: Timestamp,
-    ) -> Result<bool, SettingsError> {
+    /// Ends the rule [`Suppression::id`] names, and tells the running feeds. Everything else in
+    /// the file stays, also what this version cannot read. `false` when the file no longer holds
+    /// it: what it does hold is then taken over, so a list shows that.
+    pub(crate) fn remove(&self, dir: &Path, id: &str) -> Result<bool, SettingsError> {
         let path = dir.join(FILE);
         let _lock = lock_file(&path).map_err(|source| SettingsError::Write {
             path: path.clone(),
             source,
         })?;
-        let mut file = read(&path)?;
-        let found = file.rules.iter().any(|r| r.id() == id);
-        if found {
-            file.rules.retain(|r| r.active(now) && r.id() != id);
+        let mut file: toml::Table = read(&path)?;
+        let is_it = |rule: &toml::Value| {
+            (rule.clone().try_into::<Suppression>()).is_ok_and(|rule| rule.id() == id)
+        };
+        let rules = file.get_mut("rules").and_then(toml::Value::as_array_mut);
+        let at = (rules.as_ref()).and_then(|rules| rules.iter().position(is_it));
+        if let (Some(rules), Some(at)) = (rules, at) {
+            rules.remove(at);
             write_private_atomic(&path, &toml::to_string(&file)?)?;
+            self.0
+                .send_modify(|held| held.retain(|rule| rule.id() != id));
+        } else {
+            self.0.send_replace(read::<Rules>(&path)?.rules);
         }
-        self.0.send_replace(file.rules);
-        Ok(found)
+        Ok(at.is_some())
     }
 
     pub(crate) fn feed(&self, server: Option<&str>) -> Feed {
@@ -229,22 +215,15 @@ impl Feed {
 
     /// Takes the hidden problems out of `problems` and returns them, by one consistent set of
     /// rules for the entire classification pass.
-    pub(crate) fn filter(&self, problems: &mut Vec<Problem>, now: Timestamp) -> Vec<HiddenProblem> {
+    pub(crate) fn filter(&self, problems: &mut Vec<Problem>, now: Timestamp) -> Vec<Problem> {
         let rules = self.store.0.borrow();
-        let mut hidden = Vec::new();
         if rules.is_empty() {
-            return hidden;
+            return Vec::new();
         }
-        let shown = std::mem::take(problems).into_iter().filter_map(|problem| {
-            match hidden_until(&rules, &self.server, &problem, now) {
-                Some(until) => {
-                    hidden.push(HiddenProblem { problem, until });
-                    None
-                }
-                None => Some(problem),
-            }
-        });
-        *problems = shown.collect();
+        let (hidden, shown) = std::mem::take(problems)
+            .into_iter()
+            .partition(|problem| hides(&rules, &self.server, problem, now));
+        *problems = shown;
         hidden
     }
 }
@@ -351,10 +330,9 @@ mod tests {
         let mut problems = found();
         let hidden = feed.filter(&mut problems, now);
         assert_eq!((problems.len(), hidden.len()), (0, 2));
-        assert_eq!(hidden[0].until, n1.expires_at);
 
         changes.mark_unchanged();
-        assert!(store.remove(dir.path(), &n1.id(), now).unwrap());
+        assert!(store.remove(dir.path(), &n1.id()).unwrap());
         assert!(changes.has_changed().unwrap());
         assert_eq!(store.active(now), vec![n2.clone()]);
         assert_eq!(Store::load(dir.path()).active(now), vec![n2.clone()]);
@@ -365,14 +343,48 @@ mod tests {
         // A control drawn for a rule replaced since ends nothing.
         let longer = rule("n2", 120);
         store.add(dir.path(), longer.clone(), now).unwrap();
-        assert!(!store.remove(dir.path(), &n2.id(), now).unwrap());
+        assert!(!store.remove(dir.path(), &n2.id()).unwrap());
         assert_eq!(store.active(now), vec![longer]);
 
         // A file that cannot be read keeps every rule in force.
         std::fs::write(dir.path().join(FILE), "not toml =").unwrap();
         let id = store.active(now)[0].id();
-        assert!(store.remove(dir.path(), &id, now).is_err());
+        assert!(store.remove(dir.path(), &id).is_err());
         assert_eq!(store.active(now).len(), 1);
+    }
+
+    #[test]
+    fn ending_a_rule_leaves_every_other_entry_of_the_file_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let now = Timestamp::from_second(1000).unwrap();
+        let rule = |name: &str, seconds| Suppression {
+            cluster: "dev".into(),
+            server: "https://one".into(),
+            kind: ProblemKind::NodeNotReady,
+            scope: Scope::Object(ProblemSubject::Node {
+                name: name.into(),
+                uid: None,
+            }),
+            who: "operator".into(),
+            reason: "maintenance".into(),
+            expires_at: Timestamp::from_second(seconds).unwrap(),
+        };
+        let (expired, chosen) = (rule("old", 10), rule("n1", 5000));
+        let rules = vec![expired.clone(), chosen.clone()];
+        let mut text = toml::to_string(&Rules { rules }).unwrap();
+        let store = Store::default();
+        store.0.send_replace(vec![expired.clone(), chosen.clone()]);
+        // A rule of a kind this version does not know.
+        text.push_str("\n[[rules]]\nkind = \"FromTheFuture\"\nnote = \"by hand\"\n");
+        std::fs::write(&path, text).unwrap();
+        assert!(store.remove(dir.path(), &chosen.id()).unwrap());
+        assert!(store.active(now).is_empty());
+        let left: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        let left = left["rules"].as_array().unwrap();
+        assert_eq!(left.len(), 2);
+        assert_eq!(left[0].clone().try_into::<Suppression>().unwrap(), expired);
+        assert_eq!(left[1]["note"].as_str(), Some("by hand"));
     }
 
     #[test]

@@ -200,17 +200,19 @@ impl HomeFilter {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RowHealth {
     Healthy,
+    /// Nothing counts, and suppressions hide problems.
+    Suppressed,
     Unknown,
     Warning,
     Critical,
 }
 
 impl RowHealth {
-    /// Worst highest: Critical (3) > Warning (2) > Unknown (1) > Healthy (0).
+    /// Worst highest: Critical (3) > Warning (2) > Unknown, Suppressed (1) > Healthy (0).
     pub(super) fn rank(self) -> u8 {
         match self {
             Self::Healthy => 0,
-            Self::Unknown => 1,
+            Self::Unknown | Self::Suppressed => 1,
             Self::Warning => 2,
             Self::Critical => 3,
         }
@@ -221,6 +223,7 @@ impl RowHealth {
             Self::Critical => "critical",
             Self::Warning => "warning",
             Self::Unknown => "unknown",
+            Self::Suppressed => "suppressed",
             Self::Healthy => "healthy",
         }
     }
@@ -240,13 +243,16 @@ pub(super) fn row_health(watched: &WatchedCard<'_>) -> RowHealth {
     }
     if is_healthy_checked(watched) {
         RowHealth::Healthy
+    } else if watched.standing() == Standing::Checked && home.card.suppressed > 0 {
+        RowHealth::Suppressed
     } else {
         RowHealth::Unknown
     }
 }
 
 /// Whether `watched` is healthy and fully checked, so it can fold into the "N healthy clusters"
-/// line: fully checked standing, no problems, no threshold warnings, and not stale.
+/// line: fully checked standing, no problems, none suppressed, no threshold warnings, and not
+/// stale.
 pub(super) fn is_healthy_checked(watched: &WatchedCard<'_>) -> bool {
     if watched.standing() != Standing::Checked {
         return false;
@@ -254,7 +260,10 @@ pub(super) fn is_healthy_checked(watched: &WatchedCard<'_>) -> bool {
     let Some(home) = watched.card else {
         return false;
     };
-    !home.stale() && home.card.worry() == WORRY_NONE && home.card.tone() == CardTone::Plain
+    !home.stale()
+        && home.card.suppressed == 0
+        && home.card.worry() == WORRY_NONE
+        && home.card.tone() == CardTone::Plain
 }
 
 /// Whether healthy, fully checked clusters should fold into the summary line.
@@ -274,9 +283,7 @@ pub(super) fn partition_healthy(watched: &[WatchedCard<'_>]) -> (Vec<usize>, Vec
     let mut attention = Vec::new();
     let mut healthy = Vec::new();
     for (index, item) in watched.iter().enumerate() {
-        // One with suppressed problems stays in view: the fold would call it healthy.
-        let suppressed = item.card.is_some_and(|home| home.card.suppressed > 0);
-        if is_healthy_checked(item) && !suppressed {
+        if is_healthy_checked(item) {
             healthy.push(index);
         } else {
             attention.push(index);
@@ -570,7 +577,10 @@ impl TableRow {
             .clone()
             .or_else(|| watched.session_tip.map(str::to_owned))
             .or_else(|| watched.card.and_then(|home| home.card.state.note()));
-        let (problems, problems_text) = format_problems(watched.card, standing);
+        let (problems, mut problems_text) = format_problems(watched.card, standing);
+        if let Some(hidden) = (watched.card.map(|home| home.card.suppressed)).filter(|n| *n > 0) {
+            problems_text.push_str(&format!(" ({hidden} suppressed)"));
+        }
         let cpu = watched.card.and_then(|home| home.card.cpu.as_ref());
         let memory = watched.card.and_then(|home| home.card.memory.as_ref());
         let age = watched.card.and_then(|home| home.age);
@@ -726,7 +736,7 @@ fn health_color(health: RowHealth, theme: &Theme) -> Hsla {
     match health {
         RowHealth::Critical => severity_color(Some(ProblemSeverity::Critical), theme),
         RowHealth::Warning => severity_color(Some(ProblemSeverity::Warning), theme),
-        RowHealth::Unknown => theme.muted_foreground,
+        RowHealth::Unknown | RowHealth::Suppressed => theme.muted_foreground,
         RowHealth::Healthy => theme.success,
     }
 }
@@ -838,7 +848,7 @@ fn render_table_row(
     let shown = &watched.shown;
     let health_dot = status_dot(
         health_color(row.health, theme),
-        row.health != RowHealth::Unknown,
+        !matches!(row.health, RowHealth::Unknown | RowHealth::Suppressed),
     );
     let name_btn = Button::new(SharedString::from(format!("home-open-{cluster}")))
         .xsmall()
@@ -1580,6 +1590,19 @@ mod tests {
             watched("b", "b", watching(), Some(&hidden)),
         ];
         assert_eq!(partition_healthy(&items), (vec![1], vec![0]));
+        // Neither the compact table nor the Healthy filter calls it healthy.
+        let row = TableRow::from_watched(&items[1]);
+        assert_eq!(row.health.label(), "suppressed");
+        assert_eq!(row.problems_text, "0 (2 suppressed)");
+        let filter = HomeFilter {
+            severity: SeverityFilter::Healthy,
+            ..Default::default()
+        };
+        let kept = |item| matches_filter(item, None, &filter, None);
+        assert_eq!([kept(&items[0]), kept(&items[1])], [true, false]);
+        // A cluster that went down keeps no count of what it hid.
+        hidden.card.take_down(CardState::Waiting);
+        assert_eq!(hidden.card.suppressed, 0);
     }
 
     #[test]

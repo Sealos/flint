@@ -1305,9 +1305,7 @@ impl CoreHandle {
     /// it expires. `false` if it is not in force any more. Blocks on the config lock. Running
     /// feeds wake after the atomic write, and count its problems again.
     pub fn end_suppression(&self, id: &str) -> Result<bool, crate::settings::SettingsError> {
-        self.telemetry
-            .suppressions
-            .remove(&self.config_dir, id, jiff::Timestamp::now())
+        self.telemetry.suppressions.remove(&self.config_dir, id)
     }
 
     /// [`Command::RevokeBackgroundSignIn`], and the consent saved for `cluster` (#1016) removed

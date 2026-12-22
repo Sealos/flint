@@ -1,6 +1,8 @@
 //! What Go to Problem and Next Problem looked at: how many watched clusters were checked, and
 //! which were not and why, so no problem listed never reads as an all-clear.
 
+use flint_core::SlotBinding;
+
 use super::dashboard::overview::{NO_PROBLEMS_SO_FAR, suppressed_note};
 use super::palette::Choice;
 
@@ -16,6 +18,8 @@ pub(super) struct NotChecked {
     pub cluster: String,
     /// Its name as shown.
     pub shown: String,
+    /// The slot it was listed on.
+    pub slot: SlotBinding,
     /// Why nothing of it was read, or `None` when only some kinds could not be.
     pub why: Option<&'static str>,
 }
@@ -91,7 +95,7 @@ impl ProblemCoverage {
                 "Partly checked"
             };
             Choice {
-                value: format!("{CLUSTER}{}", c.cluster),
+                value: cluster_value(&c.cluster, c.slot),
                 label: format!("{} · {state}", c.shown),
                 detail: Some(match c.why {
                     Some(why) => format!("Open the cluster: {why}"),
@@ -103,9 +107,14 @@ impl ProblemCoverage {
     }
 }
 
-/// The cluster a picked row opens, if it is one of [`ProblemCoverage::choices`].
-pub(super) fn picked_cluster(value: &str) -> Option<&str> {
-    value.strip_prefix(CLUSTER)
+/// What picking the row of `cluster` holds: the cluster on this slot, so not one that replaced it.
+pub(super) fn cluster_value(cluster: &str, slot: SlotBinding) -> String {
+    format!("{CLUSTER}{cluster:?}/{slot:?}")
+}
+
+/// Whether a picked row is one of [`ProblemCoverage::choices`].
+pub(super) fn is_cluster(value: &str) -> bool {
+    value.starts_with(CLUSTER)
 }
 
 fn named(names: &[String]) -> String {
@@ -117,12 +126,22 @@ fn named(names: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{NotChecked, ProblemCoverage, picked_cluster};
+    use flint_core::SlotBinding;
+
+    use super::{NotChecked, ProblemCoverage, cluster_value, is_cluster};
+
+    fn slot(generation: u64) -> SlotBinding {
+        SlotBinding {
+            generation,
+            definition: 1,
+        }
+    }
 
     fn cluster(name: &str, why: Option<&'static str>) -> NotChecked {
         NotChecked {
             cluster: format!("ctx-{name}"),
             shown: name.to_owned(),
+            slot: slot(1),
             why,
         }
     }
@@ -184,7 +203,9 @@ mod tests {
         let rows: Vec<_> = coverage.choices().collect();
         assert_eq!(rows.len(), 7);
         assert_eq!(rows[6].label, "g · Not checked");
-        assert_eq!(picked_cluster(&rows[6].value), Some("ctx-g"));
-        assert_eq!(picked_cluster("\"ctx-g\"/problem"), None);
+        assert!(is_cluster(&rows[6].value) && !is_cluster("\"ctx-g\"/problem"));
+        assert_eq!(rows[6].value, cluster_value("ctx-g", slot(1)));
+        // The same name on another slot is another cluster.
+        assert_ne!(rows[6].value, cluster_value("ctx-g", slot(2)));
     }
 }

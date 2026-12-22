@@ -124,6 +124,8 @@ impl PassHook {
 pub(super) struct PassMemory {
     suppressions: crate::suppressions::Feed,
     summariser: ProblemSummariser,
+    /// Runs the hold-downs of the problems suppressions hide.
+    hidden: ProblemSummariser,
     /// One per autoscaler, by [`Scaler::index`].
     scalers: [ScalerHistory; Scaler::ALL.len()],
 }
@@ -206,11 +208,11 @@ fn evaluate(
     let hidden = memory.suppressions.filter(&mut problems, now);
     let mut suppressed: std::collections::BTreeSet<AlertKey> = hidden
         .iter()
-        .map(|hidden| crate::alerts::key_of(&hidden.problem))
+        .map(|hidden| crate::alerts::key_of(hidden))
         .collect();
     let hidden_parents: std::collections::HashSet<_> = hidden
         .iter()
-        .filter_map(|hidden| match &hidden.problem.id.subject {
+        .filter_map(|hidden| match &hidden.id.subject {
             crate::problems::ProblemSubject::ExternalSecrets(parent) => Some(parent.clone()),
             _ => None,
         })
@@ -263,6 +265,16 @@ fn evaluate(
         now,
     );
     objects.add_grouped(&grouped_external_secrets);
+    let held = memory.hidden.tally(
+        &ProblemSnapshot {
+            problems: &hidden,
+            unchecked: &unchecked_categories,
+            warning_events: 0,
+            pending_claims: 0,
+        },
+        now,
+    );
+    let suppressed_count = hidden.len() - held.settling().len();
     let mut checked = CheckedObjects::default();
     checked.record(WatchedKind::Pods, stores.pods.current());
     checked.record(WatchedKind::Nodes, stores.nodes.current());
@@ -324,6 +336,7 @@ fn evaluate(
         problems: problems.into(),
         suppressed: suppressed.into_iter().collect(),
         hidden: hidden.into(),
+        suppressed_count,
         partial: partial
             .into_iter()
             .filter(|kind| unchecked.contains(kind))
@@ -725,7 +738,6 @@ mod tests {
                 at,
                 ProblemWaits::default(),
             );
-            engine.suppress(&cluster, at, &snapshot.suppressed, snapshot.hidden_until());
             let events = engine
                 .observe(&cluster, at, snapshot.alert_snapshot())
                 .unwrap();
@@ -734,7 +746,7 @@ mod tests {
                 snapshot.counts.known_total()
             );
             assert_eq!(
-                snapshot.counts.known_total() as usize + snapshot.hidden.len(),
+                snapshot.counts.known_total() as usize + snapshot.suppressed_count,
                 1,
                 "a hidden problem is counted as hidden"
             );
@@ -859,8 +871,10 @@ mod tests {
         assert_eq!(after.suppressed, vec![open[0].key.clone()]);
         // covers #1309: suppressed is not healthy, so Compare does not offer this cluster.
         assert!(!healthy(&after));
-        assert_eq!(after.hidden.len(), 3, "each hidden pod counts");
-        engine.suppress(&cluster, now(), &after.suppressed, after.hidden_until());
+        assert_eq!(after.suppressed_count, 3, "each hidden pod counts");
+        engine
+            .observe(&cluster, now(), after.alert_snapshot())
+            .unwrap();
         assert!(engine.open(&cluster).is_empty());
         stores.pods.replace(Vec::new());
         assert!(healthy(&pass(&stores)), "healthy once its pods recovered");

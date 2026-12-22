@@ -1,208 +1,177 @@
-//! What an engine remembers of the groups a suppression hides.
+//! Groups a suppression hides.
 //!
-//! Hiding a group is not a recovery: it leaves the tracked groups without a resolution. What
-//! happens when it shows again depends on why:
+//! A hidden group is an ordinary tracked group with the same hold-down, cooldown, unknown and
+//! recovery rules. It is only marked hidden, and what happens to it is a [`HiddenChange`] for the
+//! inbox and never an [`AlertEvent`](super::AlertEvent). Whether a person was told of it lives
+//! with its inbox entry, which is saved and handed back by [`AlertEngine::recall`], so a restart
+//! gives the same answer. Neither the expiry of a suppression nor how it ended matters.
 //!
-//! - **The suppression expired.** It is raised again: the planned time is over and the problem is
-//!   still there.
-//! - **The suppression was ended early**, by a person looking at it. A problem already known is
-//!   tracked again as it was, with no new alert, so its recovery is still reported. One that
-//!   started while it was hidden was never told, so it is raised.
+//! | The group | While hidden | Once nothing hides it |
+//! |---|---|---|
+//! | was told, and goes on | its entry is suppressed | the entry is open again, nothing is sent |
+//! | was told, and a problem not hidden before joins while others stay hidden | | raised |
+//! | was not told: it started while hidden, waited for permission to notify, or was there at the first check | its entry says it was not sent | raised |
+//! | recovered for the whole cooldown | its entry is over, nothing is sent | a later one is raised |
+//! | cannot be checked | unknown, no cooldown runs | as above, from the first check that can |
+//! | is within its hold-down | not listed | the hold-down goes on, then raised |
 //!
-//! A group hidden at the first check of its kind was there before, so it is known, like the rest
-//! of that baseline.
+//! A snooze and a person's acknowledgement stay with the entry throughout.
 
 // module-tests: hidden_tests.rs
 
-use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::sync::Arc;
 
 use k8s_openapi::jiff::Timestamp;
 
 use super::{
-    AlertConfig, AlertEngine, AlertKey, ClusterState, Coverage, KeyRef, MAX_TRACKED_PER_CLUSTER,
-    ReadPass, Status, Tracked, tracking_limit,
+    Alert, AlertEngine, AlertKey, ClusterState, MAX_TRACKED_PER_CLUSTER, Seen, Status, Tracked,
+    alert,
 };
-use crate::problems::{Problem, ProblemId, summary_of};
+use crate::problems::{ProblemId, summary_of};
 
-/// The groups of one cluster that a suppression hides, as they were when it hid them.
-#[derive(Clone, Debug, Default)]
-pub(super) struct HiddenAlerts {
-    groups: HashMap<Arc<AlertKey>, HiddenGroup>,
-    /// Those tracked again since [`AlertEngine::take_returned`].
-    returned: Vec<AlertKey>,
+/// What happened to a group a suppression hides, or hid until this pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HiddenChange {
+    /// It is hidden from now on.
+    Hid {
+        alert: Alert,
+        /// A person was told of it, on its own or in a summary.
+        told: bool,
+    },
+    /// It stayed clear for the whole cooldown while hidden.
+    Recovered(AlertKey),
+    /// Nothing hides it any more. It is open and has no alert of its own from this pass.
+    Returned {
+        key: AlertKey,
+        /// It was told before. Otherwise only a summary counts it.
+        told: bool,
+    },
 }
 
-#[derive(Clone, Debug)]
-struct HiddenGroup {
-    entry: Tracked,
-    /// The problems hidden under it, and when each suppression expires.
-    until: HashMap<ProblemId, Timestamp>,
-    /// The pass being judged says it is hidden.
-    hidden_now: bool,
-    /// Since when it is neither hidden nor shown.
-    clear_since: Option<Timestamp>,
-}
-
-impl HiddenAlerts {
-    /// The cluster cannot be read, so no group is known to be clear.
-    pub(super) fn mark_unknown(&mut self) {
-        for group in self.groups.values_mut() {
-            group.clear_since = None;
-        }
-    }
+/// How a hidden group met a pass that shows it.
+pub(super) enum Met {
+    /// It goes on as tracked.
+    Known,
+    /// It is to be raised as a new one.
+    Raise,
 }
 
 impl AlertEngine {
-    /// Hides the groups `keys` of `cluster` before a pass at `now` is observed, sending no
-    /// resolution. `hidden` are the problems hidden and when each counts again. A group with no
-    /// problem there is forgotten, and raised if it shows again.
-    pub fn suppress<'a>(
+    /// Goes on with the groups of `cluster` the inbox lists as suppressed, each with whether a
+    /// person was told of it. Call before a pass that can read the cluster is observed.
+    pub fn recall<'a>(
         &mut self,
         cluster: &Arc<str>,
         now: Timestamp,
-        keys: &[AlertKey],
-        hidden: impl IntoIterator<Item = (&'a Problem, Timestamp)>,
+        listed: impl IntoIterator<Item = (&'a AlertKey, bool)>,
     ) {
-        // The first check of a cluster can already hide something. Past the cluster limit, the
-        // pass itself reports it.
-        if keys.is_empty() || self.admit(cluster, now).is_err() {
+        let mut listed = listed.into_iter().peekable();
+        // Past the cluster limit, the pass itself reports it.
+        if listed.peek().is_none() || self.admit(cluster, now).is_err() {
             return;
         }
         let Some(state) = self.clusters.get_mut(cluster) else {
             return;
         };
-        let mut problems: HashMap<KeyRef<'_>, Vec<(&ProblemId, Timestamp)>> = HashMap::new();
-        for (problem, until) in hidden {
-            let group = problems.entry(KeyRef::of_problem(problem)).or_default();
-            group.push((&problem.id, until));
-        }
-        for key in keys {
-            let problems = problems.remove(&key.borrowed()).unwrap_or_default();
-            state.hide(key, &problems, self.config.alert_on_existing);
+        for (key, told) in listed {
+            match state.tracked.get_mut(key) {
+                Some(entry) if entry.hidden => entry.told = told,
+                Some(_) => state.changes.push(HiddenChange::Returned {
+                    key: key.clone(),
+                    told: true,
+                }),
+                None if state.has_room_to_hide() => {
+                    let entry = Tracked {
+                        status: Status::Unknown,
+                        raised: told,
+                        told,
+                        hidden: true,
+                        affected: 1,
+                        summary: summary_of(key.kind, None),
+                    };
+                    state.tracked.insert(Arc::new(key.clone()), entry);
+                }
+                None => {}
+            }
         }
     }
 
-    /// The groups of `cluster` tracked again without an alert since this was last asked, because
-    /// their suppression was ended early.
-    pub fn take_returned(&mut self, cluster: &str) -> Vec<AlertKey> {
+    /// What happened to the hidden groups of `cluster` since this was last asked, in order. It
+    /// comes before the events of the same pass.
+    pub fn take_hidden_changes(&mut self, cluster: &str) -> Vec<HiddenChange> {
         self.clusters
             .get_mut(cluster)
-            .map(|state| std::mem::take(&mut state.hidden.returned))
+            .map(|state| std::mem::take(&mut state.changes))
             .unwrap_or_default()
     }
 }
 
 impl ClusterState {
-    fn hide(&mut self, key: &AlertKey, problems: &[(&ProblemId, Timestamp)], existing: bool) {
-        let tracked = self.tracked.remove_entry(key);
-        if problems.is_empty() {
-            self.hidden.groups.remove(key);
+    pub(super) fn hidden_count(&self) -> usize {
+        self.tracked.values().filter(|entry| entry.hidden).count()
+    }
+
+    /// Hidden groups have their own bound, so they never keep out one that shows.
+    fn has_room_to_hide(&self) -> bool {
+        self.hidden_count() < MAX_TRACKED_PER_CLUSTER
+    }
+
+    /// Tracks a group first seen while hidden.
+    pub(super) fn hide_new(&mut self, cluster: &Arc<str>, key: AlertKey, group: &Seen) {
+        if !self.has_room_to_hide() {
             return;
         }
-        let until = || {
-            problems
-                .iter()
-                .map(|(id, at)| ((*id).clone(), *at))
-                .collect()
+        let entry = Tracked {
+            status: Status::Open,
+            raised: false,
+            told: false,
+            hidden: true,
+            affected: group.affected,
+            summary: group.summary,
         };
-        if let Some(group) = self.hidden.groups.get_mut(key) {
-            // Copied only when it changed: a rule can hide thousands of pods for days.
-            let same = group.until.len() == problems.len()
-                && problems
-                    .iter()
-                    .all(|(id, at)| group.until.get(id) == Some(at));
-            if !same {
-                group.until = until();
-            }
-            group.hidden_now = true;
-            group.clear_since = None;
-            return;
-        }
-        let (key, entry) = match tracked {
-            Some(known) => known,
-            None if !existing && !self.baselined.contains(&key.kind) => {
-                let entry = Tracked {
-                    status: Status::Unknown,
-                    raised: false,
-                    affected: 0,
-                    summary: summary_of(key.kind, None),
-                };
-                (Arc::new(key.clone()), entry)
-            }
-            // It started while hidden: nothing is known of it, so it is raised once it shows.
-            None => return,
-        };
-        if self.hidden.groups.len() < MAX_TRACKED_PER_CLUSTER {
-            let group = HiddenGroup {
-                entry,
-                until: until(),
-                hidden_now: true,
-                clear_since: None,
-            };
-            self.hidden.groups.insert(key, group);
-        }
+        self.changes.push(HiddenChange::Hid {
+            alert: alert(cluster, key.clone(), &entry),
+            told: false,
+        });
+        self.tracked.insert(Arc::new(key), entry);
     }
 }
 
-/// Tracks again each hidden group that `pass` shows because its suppression was ended early, and
-/// lets go of those that show for another reason or stayed clear for the whole cooldown.
-pub(super) fn settle(
-    state: &mut ClusterState,
+/// Follows a tracked group's `entry` as a pass sees it as `group`.
+pub(super) fn meet(
     cluster: &Arc<str>,
-    pass: &ReadPass<'_>,
-    coverage: &Coverage<'_>,
-    unverified: &HashSet<&AlertKey>,
-    now: Timestamp,
-    config: &AlertConfig,
-) {
-    if state.hidden.groups.is_empty() {
-        return;
+    key: &AlertKey,
+    entry: &mut Tracked,
+    group: &Seen,
+    changes: &mut Vec<HiddenChange>,
+) -> Met {
+    if group.visible && entry.hidden {
+        // Part of it is still hidden, and what shows was not: another problem joined.
+        let joined = group.partly_hidden && group.stranger;
+        if !entry.told || joined {
+            return Met::Raise;
+        }
+        entry.hidden = false;
+        changes.push(HiddenChange::Returned {
+            key: key.clone(),
+            told: true,
+        });
+    } else if !group.visible && !entry.hidden {
+        entry.hidden = true;
+        changes.push(HiddenChange::Hid {
+            alert: alert(cluster, key.clone(), entry),
+            told: entry.told,
+        });
     }
-    let mut shown: HashMap<KeyRef<'_>, Vec<&ProblemId>> = HashMap::new();
-    for problem in pass.problems {
-        if *problem.id.cluster == **cluster
-            && problem.owner_known
-            && !coverage.unchecked.contains(&problem.kind())
-        {
-            let group = shown.entry(KeyRef::of_problem(problem)).or_default();
-            group.push(&problem.id);
-        }
-    }
-    let mut back = Vec::new();
-    state.hidden.groups.retain(|key, group| {
-        if std::mem::take(&mut group.hidden_now) {
-            return true;
-        }
-        if let Some(ids) = shown.get(&key.borrowed()) {
-            // Any problem that was not hidden is another one, and one whose suppression ran out
-            // is due again: either raises the group.
-            if ids
-                .iter()
-                .all(|id| group.until.get(*id).is_some_and(|until| now < *until))
-            {
-                back.push((Arc::clone(key), group.entry));
-            }
-            return false;
-        }
-        if coverage.unchecked.contains(&key.kind)
-            || unverified.contains(&**key)
-            || coverage.may_hide(key)
-        {
-            group.clear_since = None;
-            return true;
-        }
-        let since = *group.clear_since.get_or_insert(now);
-        now.duration_since(since) < config.cooldown
-    });
-    for (key, entry) in back {
-        // Without room, it is reported as any other group that does not fit.
-        if state.tracked.len() < tracking_limit(key.kind.severity()) {
-            state.hidden.returned.push(AlertKey::clone(&key));
-            let status = Status::Open;
-            state.tracked.insert(key, Tracked { status, ..entry });
-        }
-    }
+    Met::Known
+}
+
+/// Stands for a problem's identity without copying its names.
+pub(super) fn mark(id: &ProblemId) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[cfg(test)]

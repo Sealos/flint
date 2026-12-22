@@ -495,6 +495,7 @@ impl ClusterCard {
         self.short_kinds.clear();
         self.feed = None;
         self.problems = None;
+        self.suppressed = 0;
         self.badge = None;
         self.complete = false;
         self.carried = false;
@@ -633,7 +634,7 @@ pub(in crate::ui) fn card_with_lists(
         problems: current
             .filter(|_| badge.is_some())
             .map(|telemetry| counted_problems(&telemetry.snapshot)),
-        suppressed: current.map_or(0, |telemetry| telemetry.snapshot.hidden.len()),
+        suppressed: current.map_or(0, |telemetry| telemetry.snapshot.suppressed_count),
         server: member.server,
         definition: member.definition,
         fingerprint: member.fingerprint,

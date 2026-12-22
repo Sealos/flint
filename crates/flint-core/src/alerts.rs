@@ -85,6 +85,8 @@ use serde::{Deserialize, Serialize};
 
 mod hidden;
 
+pub use hidden::HiddenChange;
+
 use crate::external_secrets::EsKind;
 use crate::problems::{
     ExternalSecretsIssue, HelmIssue, Problem, ProblemId, ProblemKind, ProblemOwner,
@@ -502,7 +504,7 @@ pub(crate) fn key_of(problem: &Problem) -> AlertKey {
 /// A NodePool's are too, for the same reason, and so are a Helm release's: one stuck pending
 /// that then fails is the same trouble. Both kinds are always checked together, so the one
 /// standing for them is unchecked with them.
-fn alert_kind(kind: ProblemKind) -> ProblemKind {
+pub fn alert_kind(kind: ProblemKind) -> ProblemKind {
     match kind {
         ProblemKind::Scaling(scaler @ (Scaler::Keda | Scaler::NodePool), _) => {
             ProblemKind::Scaling(scaler, ScalingIssue::CannotScale)
@@ -573,6 +575,8 @@ pub enum ClusterSnapshot<'a> {
         /// be missing: see [partly checked kinds](self#partly-checked-kinds). The two issues of a
         /// ScaledObject or of a NodePool are one alert, so they are listed together.
         partial: &'a [ProblemKind],
+        /// Current problems a suppression hides: followed like the others, and never told.
+        hidden: &'a [Problem],
     },
     /// The cluster could not be read.
     Unavailable,
@@ -586,6 +590,7 @@ impl<'a> ClusterSnapshot<'a> {
             unchecked: &[],
             unverified: &[],
             partial: &[],
+            hidden: &[],
         }
     }
 }
@@ -805,6 +810,10 @@ struct Tracked {
     status: Status,
     /// Whether this group raised its own alert, and so reports its own resolution.
     raised: bool,
+    /// A person was told of it, by its own alert or in a summary.
+    told: bool,
+    /// A suppression hides all of it: see [`hidden`].
+    hidden: bool,
     affected: u32,
     summary: &'static str,
 }
@@ -880,8 +889,10 @@ impl RateWindow {
 #[derive(Clone, Debug)]
 struct ClusterState {
     tracked: HashMap<Arc<AlertKey>, Tracked>,
-    /// What was known of the groups a suppression hides.
-    hidden: hidden::HiddenAlerts,
+    /// What happened to hidden groups and was not taken yet.
+    changes: Vec<HiddenChange>,
+    /// The problems hidden in the last pass, by [`hidden::mark`].
+    hidden_marks: HashSet<u64>,
     /// The kinds of problem that have had their first check.
     baselined: HashSet<ProblemKind>,
     /// Targets that could not be verified when their kind had its first check: a problem found
@@ -1086,7 +1097,7 @@ impl ClusterState {
                 open: saturating_u32(
                     self.tracked
                         .values()
-                        .filter(|entry| entry.status == Status::Unknown)
+                        .filter(|entry| entry.status == Status::Unknown && !entry.hidden)
                         .count(),
                 ),
                 reason,
@@ -1098,7 +1109,8 @@ impl ClusterState {
     fn new(now: Timestamp) -> Self {
         Self {
             tracked: HashMap::new(),
-            hidden: hidden::HiddenAlerts::default(),
+            changes: Vec::new(),
+            hidden_marks: HashSet::new(),
             baselined: HashSet::new(),
             baseline_pending: HashSet::new(),
             baseline_partial: HashSet::new(),
@@ -1151,6 +1163,12 @@ pub struct ClusterHistory(ClusterState);
 struct Seen {
     /// It updated a tracked group, so it is not new.
     known: Cell<bool>,
+    /// Some of it shows.
+    visible: bool,
+    /// Some of it shows and some is hidden.
+    partly_hidden: bool,
+    /// Something of it shows that the last pass did not hide, while that hid anything.
+    stranger: bool,
     affected: u32,
     summary: &'static str,
 }
@@ -1193,7 +1211,6 @@ impl AlertEngine {
     pub fn mark_unknown(&mut self, cluster: &str) {
         if let Some(state) = self.clusters.get_mut(cluster) {
             state.unavailable_since = None;
-            state.hidden.mark_unknown();
             for entry in state.tracked.values_mut() {
                 entry.status = Status::Unknown;
             }
@@ -1261,6 +1278,7 @@ impl AlertEngine {
                 unchecked,
                 unverified,
                 partial,
+                hidden,
             } => {
                 self.admit(cluster, now)?;
                 if let Some(state) = self.clusters.get_mut(cluster) {
@@ -1271,6 +1289,7 @@ impl AlertEngine {
                     unchecked,
                     unverified,
                     partial,
+                    hidden,
                 };
                 Ok(self.observe_available(cluster, now, &pass, policy))
             }
@@ -1352,6 +1371,7 @@ impl AlertEngine {
         let mut open: Vec<OpenAlert> = state
             .tracked
             .iter()
+            .filter(|(_, entry)| !entry.hidden)
             .map(|(key, entry)| OpenAlert {
                 key: AlertKey::clone(key),
                 state: if entry.status == Status::Unknown {
@@ -1384,7 +1404,6 @@ impl AlertEngine {
         state.clamp_times(now);
         state.window.roll(now, self.config.burst_window);
         self.fleet.roll(now, &self.config);
-        state.hidden.mark_unknown();
         for entry in state.tracked.values_mut() {
             entry.status = Status::Unknown;
         }
@@ -1421,7 +1440,6 @@ impl AlertEngine {
         self.fleet.roll(now, &config);
 
         let mut events = Vec::new();
-        let problems = pass.problems;
         // Built once, so each lookup below is constant time: a cluster can hold thousands of
         // targets that cannot be verified.
         let unverified: HashSet<&AlertKey> = pass.unverified.iter().collect();
@@ -1448,11 +1466,22 @@ impl AlertEngine {
             });
         }
 
-        hidden::settle(state, cluster, pass, &coverage, &unverified, now, &config);
-        let waiting = update_hold_downs(state, cluster, problems, &coverage, now, &config);
-        let (seen, mut untracked) = group(cluster, problems, unchecked, &waiting);
-        let resolved = update_tracked(state, &seen, &coverage, &unverified, now, config.cooldown);
+        let waiting = update_hold_downs(state, cluster, pass, &coverage, now, &config);
+        let (seen, mut untracked) = group(cluster, pass, unchecked, &waiting, &state.hidden_marks);
+        let Updated { resolved, shown } = update_tracked(
+            state,
+            cluster,
+            &seen,
+            &coverage,
+            &unverified,
+            now,
+            config.cooldown,
+        );
         for (key, entry) in resolved {
+            if entry.hidden {
+                state.changes.push(HiddenChange::Recovered(key));
+                continue;
+            }
             if !entry.raised {
                 continue;
             }
@@ -1475,14 +1504,28 @@ impl AlertEngine {
             .into_iter()
             .filter(|kind| !unchecked.contains(kind) && !state.baselined.contains(kind))
             .collect();
+        let mut room_taken = state.tracked.len() - state.hidden_count();
         for (key, group) in new {
-            if state.tracked.len() >= tracking_limit(key.kind.severity()) {
-                *untracked.entry(key.kind).or_default() += 1;
-                over_capacity.insert(key.kind);
+            if !group.visible {
+                state.hide_new(cluster, key.to_key(), &group);
                 continue;
             }
+            // Hidden until this pass, and to be told.
+            let due = !shown.is_empty() && shown.contains(&key.to_key());
+            if room_taken >= tracking_limit(key.kind.severity()) {
+                *untracked.entry(key.kind).or_default() += 1;
+                over_capacity.insert(key.kind);
+                if due {
+                    let key = key.to_key();
+                    let change = HiddenChange::Returned { key, told: false };
+                    state.changes.push(change);
+                }
+                continue;
+            }
+            room_taken += 1;
             let key = key.to_key();
-            let baseline = !config.alert_on_existing
+            let baseline = !due
+                && !config.alert_on_existing
                 && (!state.baselined.contains(&key.kind)
                     || state.baseline_pending.contains(&key)
                     || (state.baseline_partial.contains(&key.kind)
@@ -1503,15 +1546,26 @@ impl AlertEngine {
             let entry = Tracked {
                 status: Status::Open,
                 raised,
+                told: !baseline,
+                hidden: false,
                 affected: group.affected,
                 summary: group.summary,
             };
             if raised {
                 events.push(AlertEvent::Raised(alert(cluster, key.clone(), &entry)));
+            } else if due {
+                let change = HiddenChange::Returned {
+                    key: key.clone(),
+                    told: false,
+                };
+                state.changes.push(change);
             }
             state.tracked.insert(Arc::new(key), entry);
         }
 
+        state.hidden_marks.clear();
+        let hidden = pass.hidden.iter().map(|problem| hidden::mark(&problem.id));
+        state.hidden_marks.extend(hidden);
         state.baseline_pending.extend(
             pass.unverified
                 .iter()
@@ -1577,6 +1631,15 @@ struct ReadPass<'a> {
     unchecked: &'a [ProblemKind],
     unverified: &'a [AlertKey],
     partial: &'a [ProblemKind],
+    hidden: &'a [Problem],
+}
+
+impl<'a> ReadPass<'a> {
+    /// Every current problem, those that show first, and whether each does.
+    fn all(&self) -> impl Iterator<Item = (&'a Problem, bool)> + use<'a> {
+        let shown = self.problems.iter().map(|problem| (problem, true));
+        shown.chain(self.hidden.iter().map(|problem| (problem, false)))
+    }
 }
 
 /// What a pass can judge.
@@ -1610,7 +1673,7 @@ impl<'a> Coverage<'a> {
             .map(|kind| alert_kind(*kind))
             .collect();
         let mut unknown_owners = HashSet::new();
-        for problem in pass.problems {
+        for (problem, _) in pass.all() {
             let kind = problem.kind();
             if problem.owner_known || *problem.id.cluster != **cluster || unchecked.contains(&kind)
             {
@@ -1666,7 +1729,7 @@ pub(crate) fn problem_namespace(problem: &Problem) -> Option<&str> {
 fn update_hold_downs<'a>(
     state: &mut ClusterState,
     cluster: &Arc<str>,
-    problems: &'a [Problem],
+    pass: &ReadPass<'a>,
     coverage: &Coverage<'_>,
     now: Timestamp,
     config: &AlertConfig,
@@ -1680,7 +1743,7 @@ fn update_hold_downs<'a>(
         .filter(|(_, entry)| !entry.cooldown_over(now, config.cooldown))
         .map(|(key, _)| key.borrowed())
         .collect();
-    for problem in problems {
+    for (problem, _) in pass.all() {
         if *problem.id.cluster != **cluster || unchecked.contains(&problem.kind()) {
             continue;
         }
@@ -1715,13 +1778,14 @@ fn update_hold_downs<'a>(
 /// name, so a problem already known costs no allocation.
 fn group<'a>(
     cluster: &Arc<str>,
-    problems: &'a [Problem],
+    pass: &ReadPass<'a>,
     unchecked: &[ProblemKind],
     waiting: &HashSet<&ProblemId>,
+    hidden_before: &HashSet<u64>,
 ) -> (HashMap<KeyRef<'a>, Seen>, HashMap<ProblemKind, u32>) {
     let mut seen: HashMap<KeyRef<'a>, Seen> = HashMap::new();
     let mut oversized: HashMap<ProblemKind, u32> = HashMap::new();
-    for problem in problems {
+    for (problem, visible) in pass.all() {
         if *problem.id.cluster != **cluster
             || !problem.owner_known
             || unchecked.contains(&problem.kind())
@@ -1731,7 +1795,9 @@ fn group<'a>(
         }
         let key = KeyRef::of_problem(problem);
         if !key.subject.is_bounded() {
-            *oversized.entry(key.kind).or_default() += 1;
+            if visible {
+                *oversized.entry(key.kind).or_default() += 1;
+            }
             continue;
         }
         let summary = problem.summary();
@@ -1740,13 +1806,25 @@ fn group<'a>(
         } else {
             1
         };
+        let stranger = visible
+            && !hidden_before.is_empty()
+            && !hidden_before.contains(&hidden::mark(&problem.id));
         seen.entry(key)
             .and_modify(|group| {
+                // Those that show come first: the group is what shows of it.
+                if group.visible && !visible {
+                    group.partly_hidden = true;
+                    return;
+                }
+                group.stranger |= stranger;
                 group.affected = group.affected.saturating_add(affected);
                 group.summary = group.summary.min(summary);
             })
             .or_insert(Seen {
                 known: Cell::new(false),
+                visible,
+                partly_hidden: false,
+                stranger,
                 affected,
                 summary,
             });
@@ -1754,21 +1832,38 @@ fn group<'a>(
     (seen, oversized)
 }
 
-/// Updates known groups from a pass, marking them known in `seen`, and returns those that
-/// resolved.
+/// What a pass did to the known groups.
+struct Updated {
+    resolved: Vec<(AlertKey, Tracked)>,
+    /// Those a suppression hid until now that are to be raised.
+    shown: HashSet<AlertKey>,
+}
+
+/// Updates known groups from a pass, marking them known in `seen`.
 fn update_tracked(
     state: &mut ClusterState,
+    cluster: &Arc<str>,
     seen: &HashMap<KeyRef<'_>, Seen>,
     coverage: &Coverage<'_>,
     unverified: &HashSet<&AlertKey>,
     now: Timestamp,
     cooldown: SignedDuration,
-) -> Vec<(AlertKey, Tracked)> {
+) -> Updated {
     let mut resolved = Vec::new();
-    let take = |key: &AlertKey| {
+    let mut shown = HashSet::new();
+    let changes = &mut state.changes;
+    // `Some(false)` lets go of a group that is to be raised as a new one.
+    let mut follow = |key: &AlertKey, entry: &mut Tracked| {
         let group = seen.get(&key.borrowed())?;
+        if let hidden::Met::Raise = hidden::meet(cluster, key, entry, group, changes) {
+            shown.insert(key.clone());
+            return Some(false);
+        }
         group.known.set(true);
-        Some((group.affected, group.summary))
+        entry.status = Status::Open;
+        entry.affected = group.affected;
+        entry.summary = group.summary;
+        Some(true)
     };
     state.tracked.retain(|key, entry| {
         let key: &AlertKey = key;
@@ -1779,15 +1874,10 @@ fn update_tracked(
         if unverified.contains(key) || coverage.may_hide(key) {
             // A problem found is established even if the rest could not be verified, such as
             // one the operator itself reports: it updates the alert instead of raising it again.
-            match take(key) {
-                Some((affected, summary)) => {
-                    entry.status = Status::Open;
-                    entry.affected = affected;
-                    entry.summary = summary;
-                }
-                None => entry.status = Status::Unknown,
-            }
-            return true;
+            return follow(key, entry).unwrap_or_else(|| {
+                entry.status = Status::Unknown;
+                true
+            });
         }
         let clearing_since = match entry.status {
             Status::Clearing { since } => Some(since),
@@ -1795,11 +1885,8 @@ fn update_tracked(
         };
         // A group back after its deadline stays in `seen`, to raise as a new occurrence.
         let expired = entry.cooldown_over(now, cooldown);
-        if let Some((affected, summary)) = (!expired).then(|| take(key)).flatten() {
-            entry.status = Status::Open;
-            entry.affected = affected;
-            entry.summary = summary;
-            return true;
+        if let Some(kept) = (!expired).then(|| follow(key, entry)).flatten() {
+            return kept;
         }
         let since = clearing_since.unwrap_or(now);
         if now.duration_since(since) >= cooldown {
@@ -1810,7 +1897,7 @@ fn update_tracked(
         true
     });
     resolved.sort_by(|(a, _), (b, _)| alert_order(a.borrowed()).cmp(&alert_order(b.borrowed())));
-    resolved
+    Updated { resolved, shown }
 }
 
 fn alert(cluster: &Arc<str>, key: AlertKey, entry: &Tracked) -> Alert {

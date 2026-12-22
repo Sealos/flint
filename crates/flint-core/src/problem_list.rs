@@ -207,7 +207,7 @@ pub fn build_capped<'a>(
         total_problems += problems.len();
         for problem in problems {
             let subject = ObjectKey::from(&problem.id.subject);
-            let target = known_owner(problem).map_or(subject, |owner| ObjectKey {
+            let target = grouping_owner(problem).map_or(subject, |owner| ObjectKey {
                 name: &owner.name,
                 namespace: subject.namespace,
                 identity: ObjectIdentity::Owner(&owner.group, &owner.kind),
@@ -239,7 +239,7 @@ pub fn build_capped<'a>(
                 kind,
                 severity: problem.severity(),
                 subject: problem.id.subject.clone(),
-                owner: known_owner(problem).cloned(),
+                owner: grouping_owner(problem).cloned(),
                 summary: problem.summary(),
                 reason: problem.reason,
                 detail: problem.detail.clone(),
@@ -258,6 +258,12 @@ pub fn build_capped<'a>(
 
 pub(crate) fn known_owner(problem: &Problem) -> Option<&ProblemOwner> {
     problem.owner.as_ref().filter(|_| problem.owner_known)
+}
+
+/// The controller a problem is grouped under. A node owns its static pods and is no controller
+/// of theirs: two of them are two applications, each a row of its own.
+fn grouping_owner(problem: &Problem) -> Option<&ProblemOwner> {
+    known_owner(problem).filter(|owner| !(owner.group.is_empty() && owner.kind == "Node"))
 }
 
 fn representative_key(
@@ -408,6 +414,25 @@ mod tests {
             since: since.map(at),
             detail: None,
         }
+    }
+
+    #[test]
+    fn static_pods_of_one_node_are_rows_of_their_own() {
+        let mut pods = ["etcd-n1", "scheduler-n1"].map(|pod| crashing_pod("dev", "sys", pod, None));
+        for pod in &mut pods {
+            pod.owner = Some(ProblemOwner {
+                group: String::new(),
+                kind: "Node".into(),
+                name: "n1".into(),
+            });
+        }
+        let input = ClusterInput::Covered {
+            cluster: "dev",
+            problems: &pods,
+        };
+        let list = build([input], at(0));
+        assert_eq!(list.rows.len(), 2);
+        assert!(list.rows.iter().all(|row| row.owner.is_none()));
     }
 
     fn unready_node(name: &str, since: Option<i64>) -> Problem {

@@ -530,6 +530,8 @@ pub enum Delivery {
     Off,
     /// Never sent: too many waited for the permission to notify.
     Dropped,
+    /// Never sent: a suppression hid its problem.
+    Suppressed,
 }
 
 impl Delivery {
@@ -544,6 +546,7 @@ impl Delivery {
             Self::Dropped => {
                 "Not sent: too many alerts were waiting for permission to notify.".to_owned()
             }
+            Self::Suppressed => "Not sent: its problem was suppressed.".to_owned(),
         }
     }
 
@@ -552,6 +555,7 @@ impl Delivery {
         match self {
             Self::Off => IncidentDelivery::Off,
             Self::Dropped => IncidentDelivery::Dropped,
+            Self::Suppressed => IncidentDelivery::Suppressed,
             Self::Accepted => IncidentDelivery::Accepted,
             Self::Cancelled => IncidentDelivery::Cancelled,
             Self::Refused(DeliveryError::NotPermitted) => IncidentDelivery::NotPermitted,
@@ -567,6 +571,7 @@ impl Delivery {
         match stored {
             IncidentDelivery::Off => Self::Off,
             IncidentDelivery::Dropped => Self::Dropped,
+            IncidentDelivery::Suppressed => Self::Suppressed,
             IncidentDelivery::Accepted => Self::Accepted,
             IncidentDelivery::Cancelled => Self::Cancelled,
             IncidentDelivery::NotPermitted => Self::Refused(DeliveryError::NotPermitted),
@@ -587,6 +592,7 @@ impl Delivery {
             Self::Cancelled => "cancelled",
             Self::Off => "off",
             Self::Dropped => "dropped",
+            Self::Suppressed => "suppressed",
             Self::Refused(DeliveryError::NotPermitted) => "not_permitted",
             Self::Refused(DeliveryError::NeedsAppBundle) => "needs_app_bundle",
             Self::Refused(DeliveryError::Unanswered) => "unknown",
@@ -611,8 +617,9 @@ pub struct RecentAlert {
     /// and notification delivery are independent, so each new event notifies with a fresh,
     /// unacknowledged tag.
     pub acknowledged: bool,
-    /// A suppression acknowledged it, not a person.
-    suppressed: bool,
+    /// A suppression hides its problem: it is no new alert until nothing does. Its snooze and
+    /// acknowledgement stay as they are.
+    pub suppressed: bool,
     pub snoozed_until: Option<Timestamp>,
     /// When it was raised.
     pub at: Timestamp,
@@ -648,6 +655,13 @@ impl RecentAlert {
     /// Notes a change to what is saved of it.
     fn changed(&mut self) {
         self.revision = self.revision.saturating_add(1);
+    }
+
+    /// It only keeps that a problem started while suppressed. It is no alert until it is told.
+    pub(super) fn never_told(&self) -> bool {
+        self.delivery == Delivery::Suppressed
+            && (self.suppressed || self.acknowledged)
+            && matches!(self.event, AlertEvent::Raised(_))
     }
 
     /// Whether it belongs to `cluster` on `server`.
@@ -823,6 +837,7 @@ impl AlertTracker {
         deliver: bool,
         now: Timestamp,
     ) -> Notification {
+        let listed = self.supersede_suppressed(&event, origin);
         let tag = self.next_tag();
         let notification = Notification::from_event(&event, label).tagged(tag);
         if deliver {
@@ -848,6 +863,13 @@ impl AlertTracker {
             recording: None,
             earlier_run: false,
         });
+        if let (Some(listed), Some(entry)) = (listed, self.recent.back_mut()) {
+            // The same incident, told only now.
+            entry.id = listed.id;
+            entry.revision = listed.revision.saturating_add(1);
+            entry.history.first_seen = listed.history.first_seen;
+            entry.recording = listed.recording;
+        }
         self.trim();
         notification
     }
@@ -865,7 +887,12 @@ impl AlertTracker {
             let oldest = self
                 .recent
                 .iter()
-                .position(|r| r.acknowledged && !matches!(r.event, AlertEvent::Resolved(_)))
+                .position(RecentAlert::never_told)
+                .or_else(|| {
+                    self.recent
+                        .iter()
+                        .position(|r| r.acknowledged && !matches!(r.event, AlertEvent::Resolved(_)))
+                })
                 .or_else(|| {
                     self.recent.iter().position(|r| {
                         !matches!(r.event, AlertEvent::Raised(_) | AlertEvent::Resolved(_))
@@ -992,34 +1019,12 @@ impl AlertTracker {
         changed
     }
 
-    /// Acknowledges an entry whose problem is suppressed.
-    fn close_suppressed(&mut self, tag: &str) {
-        if self.acknowledge(tag)
-            && let Some(alert) = self.recent.iter_mut().find(|r| r.notification.tag == tag)
-        {
-            alert.suppressed = true;
-        }
-    }
-
-    /// Lists the newest raise of `key` as open again if a suppression closed it: that was ended
-    /// early, and the problem goes on. One a person acknowledged stays acknowledged.
-    fn reopen_suppressed(&mut self, cluster: &str, server: Option<&str>, key: &AlertKey) {
-        let newest = self.recent.iter_mut().rev().find(|r| {
-            r.belongs(cluster, server)
-                && matches!(&r.event, AlertEvent::Raised(alert) if alert.key == *key)
-        });
-        if let Some(alert) = newest.filter(|alert| alert.suppressed) {
-            (alert.acknowledged, alert.suppressed) = (false, false);
-            alert.changed();
-        }
-    }
-
     fn bulk_action(&self) -> AcknowledgeAllAlerts {
         AcknowledgeAllAlerts {
             snapshot: Some(
                 self.recent
                     .iter()
-                    .filter(|r| !r.acknowledged)
+                    .filter(|r| !r.acknowledged && !r.suppressed)
                     .map(|r| (r.id.clone(), r.revision))
                     .collect(),
             ),
@@ -1029,6 +1034,7 @@ impl AlertTracker {
     fn acknowledge_all(&mut self, action: &AcknowledgeAllAlerts) {
         for alert in &mut self.recent {
             if alert.acknowledged
+                || alert.suppressed
                 || action
                     .snapshot
                     .as_ref()
@@ -1086,6 +1092,7 @@ impl AlertTracker {
             .iter()
             .filter(|r| {
                 !r.acknowledged
+                    && !r.suppressed
                     && r.snoozed_until.is_none()
                     && inbox::Level::of(&r.event).needs_attention()
             })
@@ -1170,6 +1177,8 @@ pub struct AlertRowState {
     pub body: String,
     pub delivery: &'static str,
     pub acknowledged: bool,
+    /// A suppression hides its problem.
+    pub suppressed: bool,
     pub snoozed: bool,
     /// When it was raised.
     pub at: String,
@@ -1929,10 +1938,9 @@ impl AlertCenter {
             self.link_recordings(cx);
         }
         self.held.retain(|n| {
-            !self
-                .tracker
-                .find(&n.tag)
-                .is_some_and(|entry| matches!(entry.delivery, Delivery::Cancelled))
+            !self.tracker.find(&n.tag).is_some_and(|entry| {
+                matches!(entry.delivery, Delivery::Cancelled | Delivery::Suppressed)
+            })
         });
         if after != before {
             cx.notify();
@@ -2436,7 +2444,7 @@ impl AlertCenter {
         let model = self.model.read(cx);
         let names = model.names();
         let (now, zone) = (Timestamp::now(), jiff::tz::TimeZone::system());
-        let rows = self.tracker.recent().map(|alert| {
+        let rows = self.recent_alerts().map(|alert| {
             let investigate = investigation_in(alert, model, &names).map(drop);
 
             let source = match &alert.event {
@@ -2541,14 +2549,17 @@ impl AlertCenter {
     pub(in crate::ui) fn latest_alert(&self, cluster: &ClusterSummary) -> Option<String> {
         self.tracker
             .recent()
-            .filter(|r| !r.earlier_run && !matches!(r.event, AlertEvent::FleetSummary(_)))
+            .filter(|r| {
+                !r.earlier_run && !r.suppressed && !matches!(r.event, AlertEvent::FleetSummary(_))
+            })
             .find(|r| *r.notification.cluster == *cluster.info.name && r.origin.holds(cluster))
             .map(|r| r.notification.body.clone())
     }
 
-    /// Every incident currently in the inbox, newest first (current run and earlier runs).
+    /// Every incident currently in the inbox, newest first (current run and earlier runs),
+    /// without the problems that started while suppressed and were not told.
     pub(in crate::ui) fn recent_alerts(&self) -> impl Iterator<Item = &RecentAlert> {
-        self.tracker.recent()
+        self.tracker.recent().filter(|recent| !recent.never_told())
     }
 
     #[cfg(any(test, feature = "automation"))]
@@ -2574,6 +2585,7 @@ impl AlertCenter {
                     body: r.notification.body.clone(),
                     delivery: r.delivery.state(),
                     acknowledged: r.acknowledged,
+                    suppressed: r.suppressed,
                     snoozed: r.snoozed_until.is_some(),
                     at: r.at.to_string(),
                     earlier_run: r.earlier_run,
@@ -3006,6 +3018,8 @@ pub(super) fn register_leaf_submenu(
     inbox::register_leaf_submenu(menu, parent, cx);
 }
 
+#[path = "alert_hidden.rs"]
+mod hidden;
 #[path = "alert_inbox.rs"]
 pub(super) mod inbox;
 

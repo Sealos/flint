@@ -970,9 +970,10 @@ Deferred until cluster sets are scheduled (#199).
   **Acknowledge All** applies across clusters, including alerts hidden by filters.
 - Below the alerts, **Suppressed** lists every suppression in force with its cluster, target, reason, author, local
   expiry time and the time left, and follows the filters, except Time. **End Suppression** ends one at once: its
-  problems are counted again, and an alert already told before is listed as open again with no new notification,
-  unless I had acknowledged it myself. A problem that started while suppressed is told, and so is one still there
-  when its suppression expires.
+  problems are counted again. Once a suppression ends or expires, an alert told before is open again as I left it,
+  snoozed or acknowledged, with no new notification. A problem that started while suppressed, or that recovered and
+  came back, is told then. All of this holds after a restart too. While suppressed, an alert is marked so and not
+  counted as new.
 - Alert history includes clusters with alerts off and lasts up to 30 days, subject to limits of 4096 events
   and 4 MiB on disk. A problem that returns on the same object after resolution counts as a recurrence.
   Each entry says when it was raised. One from an earlier run says so too, keeps its acknowledgement and

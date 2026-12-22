@@ -4,6 +4,7 @@
 
 // module-tests: alert_suppressions_tests.rs
 
+use flint_core::alerts::alert_kind;
 use flint_core::cluster_sets::ClusterSet;
 use flint_core::display::{ClusterNames, single_line};
 use flint_core::problems::ProblemSubject;
@@ -88,10 +89,12 @@ pub(super) struct Entry {
     pub(super) cluster: String,
     sets: Vec<String>,
     pub(super) namespace: Option<String>,
-    /// The object it names. `None` for one that covers a namespace.
-    object: Option<String>,
-    problem: &'static str,
-    severity: &'static str,
+    /// The object it names. `None` when it can be about any workload the filter may name: one
+    /// that covers a namespace, or a pod, whose controller the rule does not say.
+    pub(super) object: Option<String>,
+    /// As an alert of it says it: some kinds of problem share one alert.
+    pub(super) problem: &'static str,
+    pub(super) severity: &'static str,
     text: String,
     until: String,
 }
@@ -105,7 +108,7 @@ impl Entry {
         zone: &TimeZone,
     ) -> Self {
         let (target, object) = match &rule.scope {
-            Scope::Object(subject) => (subject_label(subject), Some(object_name(subject))),
+            Scope::Object(subject) => (subject_label(subject), object_name(subject)),
             Scope::Owner { namespace, owner } => (
                 if namespace.is_empty() {
                     format!("{} {}", owner.kind, owner.name)
@@ -116,6 +119,7 @@ impl Entry {
             ),
             Scope::Namespace(ns) => (format!("Namespace {ns}"), None),
         };
+        let kind = alert_kind(rule.kind);
         let cluster = names.exact(&rule.cluster);
         let text = format!(
             "{cluster} · {target} · {} · {} by {}",
@@ -141,8 +145,8 @@ impl Entry {
                 Scope::Namespace(ns) => Some(ns.clone()),
             },
             object,
-            problem: rule.kind.summary(),
-            severity: Level::from(rule.kind.severity()).heading(),
+            problem: kind.summary(),
+            severity: Level::from(kind.severity()).heading(),
             text: single_line(&text),
             until: format!(
                 "Until {} ({} left)",
@@ -168,18 +172,17 @@ impl Entry {
     }
 }
 
-fn object_name(subject: &ProblemSubject) -> String {
-    match subject {
-        ProblemSubject::Container { pod: name, .. }
-        | ProblemSubject::Pod { name, .. }
-        | ProblemSubject::Node { name, .. }
+fn object_name(subject: &ProblemSubject) -> Option<String> {
+    Some(match subject {
+        ProblemSubject::Container { .. } | ProblemSubject::Pod { .. } => return None,
+        ProblemSubject::Node { name, .. }
         | ProblemSubject::Job { name, .. }
         | ProblemSubject::Workload { name, .. }
         | ProblemSubject::Scaler { name, .. }
         | ProblemSubject::GitOps { name, .. }
         | ProblemSubject::HelmRelease { name, .. } => name.clone(),
         ProblemSubject::ExternalSecrets(subject) => subject.name.clone(),
-    }
+    })
 }
 
 /// Every suppression in force, the first to end first.

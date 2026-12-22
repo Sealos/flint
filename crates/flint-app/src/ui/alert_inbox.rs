@@ -99,6 +99,8 @@ pub(super) struct Row {
     pub text: String,
     pub level: Level,
     pub acknowledged: bool,
+    /// A suppression hides its problem.
+    pub suppressed: bool,
     pub snoozed: bool,
     /// When it was raised.
     pub when: String,
@@ -186,13 +188,18 @@ impl Row {
             },
             level: Level::of(&alert.event),
             acknowledged: alert.acknowledged,
+            suppressed: alert.suppressed,
             snoozed: alert.snoozed_until.is_some(),
             when: if alert.earlier_run {
                 earlier_run_label(alert.at, now, zone)
             } else {
                 raised_label(alert.at, now, zone)
             },
-            unsent: (alert.delivery == super::Delivery::Off).then(|| alert.delivery.text()),
+            unsent: matches!(
+                alert.delivery,
+                super::Delivery::Off | super::Delivery::Suppressed
+            )
+            .then(|| alert.delivery.text()),
             replay: None,
             // A kubeconfig refusal can mask a prompt restriction. Keep only the latter
             // here, since both actions also require the live Open check below.
@@ -210,13 +217,15 @@ impl Row {
 
     /// Counted as new: open, not snoozed, and something to act on.
     fn is_new(&self) -> bool {
-        self.open() && !self.snoozed && self.level.needs_attention()
+        self.open() && !self.suppressed && !self.snoozed && self.level.needs_attention()
     }
 
-    /// The row starts with its state when acknowledged or snoozed.
+    /// The row starts with its state when acknowledged, suppressed or snoozed.
     pub(super) fn label(&self) -> String {
         if self.acknowledged {
             format!("Acknowledged: {}", self.text)
+        } else if self.suppressed {
+            format!("Suppressed: {}", self.text)
         } else if self.snoozed {
             format!("Snoozed: {}", self.text)
         } else {
@@ -679,7 +688,7 @@ impl Filters {
 }
 
 fn acknowledge_label<'a>(rows: impl Iterator<Item = &'a Row>) -> String {
-    match rows.filter(|row| row.snoozed).count() {
+    match rows.filter(|row| row.snoozed && !row.suppressed).count() {
         0 => "Acknowledge All".into(),
         n => format!("Acknowledge All (including {n} snoozed)"),
     }
@@ -748,15 +757,21 @@ pub(in crate::ui) fn render(
                         .collect(),
                 ),
             )
-            .child(filters.picker(
-                FilterField::Workload,
-                rows().filter_map(|r| r.workload.clone()).collect(),
-            ))
+            .child(
+                filters.picker(
+                    FilterField::Workload,
+                    (rows().filter_map(|r| r.workload.clone()))
+                        .chain(suppressed.iter().filter_map(|s| s.object.clone()))
+                        .collect(),
+                ),
+            )
             .child(
                 filters.picker(
                     FilterField::Problem,
                     rows()
-                        .filter_map(|r| r.problem.map(str::to_owned))
+                        .filter_map(|r| r.problem)
+                        .chain(suppressed.iter().map(|s| s.problem))
+                        .map(str::to_owned)
                         .collect(),
                 ),
             )
@@ -769,10 +784,15 @@ pub(in crate::ui) fn render(
                         .collect(),
                 ),
             )
-            .child(filters.picker(
-                FilterField::Severity,
-                rows().map(|r| r.level.heading().to_owned()).collect(),
-            ))
+            .child(
+                filters.picker(
+                    FilterField::Severity,
+                    (rows().map(|r| r.level.heading()))
+                        .chain(suppressed.iter().map(|s| s.severity))
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+            )
             .child(
                 Button::new("alerts-clear")
                     .xsmall()
