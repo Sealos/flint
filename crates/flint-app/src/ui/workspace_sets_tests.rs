@@ -3067,7 +3067,22 @@ fn five_member_plan() -> crate::ui::fleet_plan::Plan {
     )
 }
 
-/// Asserts that each of `controls` is inside the window and that the last of the rows `row`, below
+/// Asserts that each of `controls` is drawn whole: inside the window and, but for the dialog's own
+/// buttons, above them, since the dialog clips what does not fit there.
+fn assert_controls_in_reach(cx: &mut TestAppContext, t: &TestWorkspace, controls: &[&'static str]) {
+    let bottom = gpui_kit::px(crate::ui::workspace::MIN_WINDOW_SIZE.1);
+    let buttons = t.find(cx, "ok").unwrap().bounds().origin.y;
+    for control in controls {
+        let at = t.find(cx, *control).expect("it is drawn").bounds();
+        let limit = match *control {
+            "ok" | "cancel" => bottom,
+            _ => buttons,
+        };
+        assert!(at.bottom() <= limit, "{control}: {at:?} past {limit:?}");
+    }
+}
+
+/// Asserts that each of `controls` is in reach and that the last of the rows `row`, below
 /// the end of `area` at first, scrolls into it by the keyboard.
 fn assert_rows_scroll_beside(
     cx: &mut TestAppContext,
@@ -3079,12 +3094,11 @@ fn assert_rows_scroll_beside(
     let bounds = |cx: &mut TestAppContext, id: gpui_kit::ElementId| {
         t.find(cx, id).expect("it is drawn").bounds()
     };
-    let bottom = gpui_kit::px(crate::ui::workspace::MIN_WINDOW_SIZE.1);
     let all_in_reach = |cx: &mut TestAppContext| {
+        assert_controls_in_reach(cx, t, controls);
         let area = bounds(cx, area.into());
         for control in controls {
             let at = bounds(cx, (*control).into());
-            assert!(at.bottom() <= bottom, "{control}: {at:?}");
             let apart = at.bottom() <= area.origin.y || at.origin.y >= area.bottom();
             assert!(apart, "{control}: {at:?} over {area:?}");
         }
@@ -3149,11 +3163,7 @@ async fn a_fleet_plan_keeps_its_target_and_buttons_at_the_smallest_window(cx: &m
     t.click(cx, "fleet-plan-order-area");
     t.press(cx, "home");
     settle_at(cx, t, crate::ui::workspace::MIN_WINDOW_SIZE);
-    let bottom = gpui_kit::px(crate::ui::workspace::MIN_WINDOW_SIZE.1);
-    for control in controls {
-        let at = t.find(cx, control).unwrap().bounds();
-        assert!(at.bottom() <= bottom, "{control}: {at:?}");
-    }
+    assert_controls_in_reach(cx, t, &controls);
 }
 
 // covers #1442: a cluster's Run First, reached by Tab, is scrolled into view, and keeps the focus
