@@ -5,7 +5,10 @@ use std::sync::Arc;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 
 use super::HiddenChange;
-use crate::alerts::{AlertConfig, AlertEngine, AlertEvent, AlertKey, ClusterSnapshot, key_of};
+use crate::alerts::{
+    AlertConfig, AlertEngine, AlertEvent, AlertKey, ClusterSnapshot, MAX_TRACKED_PER_CLUSTER,
+    key_of,
+};
 use crate::problems::{
     Problem, ProblemId, ProblemKind, ProblemOwner, ProblemSubject, WorkloadKind,
 };
@@ -251,6 +254,49 @@ fn what_shows_beside_a_hidden_pod_keeps_its_own_cooldown() {
     run.pass(1, &["a", "b"], &[]);
     run.pass(2, &["b"], &["a"]);
     assert_eq!(run.pass(3, &[], &["a", "b"]), ["hid told"]);
+}
+
+/// The hidden pod recovers for a check, and fails again as the other one does the opposite.
+#[test]
+fn what_showed_beside_a_hidden_pod_keeps_its_cooldown_when_they_take_turns() {
+    let mut run = Run::calm();
+    run.pass(1, &["a", "b"], &[]);
+    assert_eq!(run.pass(2, &["b"], &["a"]), NOTHING);
+    assert_eq!(run.pass(3, &["b"], &[]), NOTHING);
+    assert_eq!(run.pass(4, &[], &["a"]), NOTHING);
+    assert_eq!(
+        run.pass(5, &["b"], &["a"]),
+        NOTHING,
+        "back within the cooldown"
+    );
+    // Suppressed as well after that: all of it is hidden at once.
+    assert_eq!(run.pass(6, &["b"], &[]), NOTHING);
+    assert_eq!(run.pass(7, &[], &["b"]), ["hid told"]);
+}
+
+/// More marks than hidden groups are followed: each is still told once it shows.
+#[test]
+fn no_mark_is_dropped_after_a_restart_however_many_there_are() {
+    let count = MAX_TRACKED_PER_CLUSTER + 1;
+    let problems: Vec<Problem> = (0..count)
+        .map(|n| Problem {
+            owner: Some(ProblemOwner::workload(
+                WorkloadKind::Deployment,
+                &format!("d{n}"),
+            )),
+            ..crash(&format!("p{n}"))
+        })
+        .collect();
+    let keys: Vec<AlertKey> = problems.iter().map(key_of).collect();
+    let mut run = Run::new();
+    let cluster = Arc::clone(&run.cluster);
+    let marks = keys.iter().map(|key| (key, true));
+    run.engine.recall(&cluster, at(0), marks);
+    let words = run.observe(0, ClusterSnapshot::complete(&problems));
+    let due = words
+        .iter()
+        .filter(|word| ["raised", "summarised"].contains(*word));
+    assert_eq!(due.count(), count);
 }
 
 /// The inbox can lose an entry, to its bounds or to another process.

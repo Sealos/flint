@@ -37,14 +37,21 @@ impl AlertTracker {
         entries
     }
 
-    /// Where the newest entry about `key` is, if that raised it.
+    /// Where the entry about `key` is that is still open: the one marked suppressed, else the newest
+    /// if that raised it. Entries of one instant can be listed in any order after a restart, so a
+    /// marked one counts wherever it is.
     fn open_entry(&self, cluster: &str, server: Option<&str>, key: &AlertKey) -> Option<usize> {
-        let at = self.recent.iter().rposition(|r| {
+        let about = |r: &RecentAlert| {
             r.belongs(cluster, server)
                 && matches!(&r.event, AlertEvent::Raised(alert) | AlertEvent::Resolved(alert)
                     if alert.key == *key)
-        })?;
-        matches!(self.recent[at].event, AlertEvent::Raised(_)).then_some(at)
+        };
+        let raised = |r: &RecentAlert| matches!(r.event, AlertEvent::Raised(_));
+        let marked = |r: &RecentAlert| r.suppressed && raised(r) && about(r);
+        self.recent.iter().rposition(marked).or_else(|| {
+            let newest = self.recent.iter().rposition(about)?;
+            raised(&self.recent[newest]).then_some(newest)
+        })
     }
 
     /// The entry marked suppressed for `key`.
@@ -68,8 +75,10 @@ impl AlertTracker {
     ) {
         let server = of.origin.pin.server.as_deref();
         let quietly = |tracker: &mut Self, event, as_entry: fn(&mut RecentAlert)| {
-            tracker.enter(event, &of.origin, &of.label, false, now);
-            if let Some(entry) = tracker.recent.back_mut() {
+            let tag = tracker.enter(event, &of.origin, &of.label, false, now).tag;
+            // A full inbox may not have kept it.
+            let mut entries = tracker.recent.iter_mut().rev();
+            if let Some(entry) = entries.find(|r| r.notification.tag == tag) {
                 entry.delivery = Delivery::Suppressed;
                 as_entry(entry);
             }
@@ -114,9 +123,18 @@ impl AlertTracker {
                 }
             }
             HiddenChange::Summarised(key) => {
-                if let Some(entry) = self.suppressed_entry(cluster, server, &key) {
-                    entry.suppressed = false;
-                    entry.changed();
+                let Some(entry) = self.suppressed_entry(cluster, server, &key) else {
+                    return;
+                };
+                // Open as a new alert would be. An acknowledgement is never taken back, so an
+                // acknowledged entry gives way to one of its own.
+                let (event, delivery) = (entry.event.clone(), entry.delivery.clone());
+                entry.suppressed = false;
+                entry.snoozed_until = None;
+                entry.changed();
+                if entry.acknowledged {
+                    let tag = self.enter(event, &of.origin, &of.label, false, now).tag;
+                    self.delivered(&tag, delivery);
                 }
             }
         }
