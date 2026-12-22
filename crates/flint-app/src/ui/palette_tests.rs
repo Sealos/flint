@@ -1881,6 +1881,56 @@ fn the_palette_shows_only_rows_that_fit_the_window() {
     assert_eq!(super::rows_that_fit(50.), 3, "a few rows at the least");
 }
 
+/// A keep-watching view with watching saved `on` or not.
+fn watch_view(on: bool) -> flint_core::keep_watching::KeepWatchView {
+    use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+    KeepWatchView {
+        status: if on {
+            KeepWatching::Watching
+        } else {
+            KeepWatching::Off
+        },
+        may_need_browser: false,
+        waiting_turn: false,
+        feed_up: false,
+        connect_failure: None,
+        retry_at: None,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: Some(1),
+        refusal: None,
+        session: None,
+        saved: on,
+        route: None,
+        grant_route: None,
+        credential: None,
+    }
+}
+
+fn watch_views(cx: &mut TestAppContext, t: &TestWorkspace, views: &[(&str, bool)]) {
+    t.model.update(cx, |m, cx| {
+        m.set_keep_watching_for_test(
+            views
+                .iter()
+                .map(|(cluster, on)| ((*cluster).to_owned(), watch_view(*on)))
+                .collect(),
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn saved_watch_commands(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<String> {
+    t.model.read_with(cx, |m, _| {
+        m.sent
+            .iter()
+            .filter(|command| matches!(command, flint_core::Command::SetKeepWatching { .. }))
+            .map(|command| format!("{command:?}"))
+            .collect()
+    })
+}
+
 // The watch is saved for the server that was listed, or not at all.
 #[gpui_kit::test]
 async fn keep_watching_refuses_a_server_that_changed_while_it_was_listed(cx: &mut TestAppContext) {
@@ -1940,4 +1990,55 @@ async fn keep_watching_refuses_a_server_that_changed_while_it_was_listed(cx: &mu
             m.sent
         );
     });
+}
+
+// While an earlier kubeconfig file can't be read, the row shows a fallback server and keeps the
+// confirmed one's endpoint: the watch is not saved for a server that was not listed.
+#[gpui_kit::test]
+async fn keep_watching_refuses_a_fallback_shown_after_it_was_listed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch_views(cx, &t, &[("kind-beta", false)]);
+    open_palette(cx, &t).await;
+    t.type_text(cx, "keep watching cluster");
+    t.press(cx, "enter");
+    t.type_text(cx, "beta");
+    t.model.update(cx, |m, cx| {
+        let beta = m
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.info.server = Some("https://fallback.example:6443".into());
+        beta.confirmed = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(saved_watch_commands(cx, &t), Vec::<String>::new());
+}
+
+// The highlighted cluster leaving the list highlights no other: Enter then does nothing.
+#[gpui_kit::test]
+async fn a_highlighted_cluster_that_leaves_the_list_passes_enter_to_no_other(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch_views(cx, &t, &[("kind-alpha", true), ("kind-beta", true)]);
+    open_palette(cx, &t).await;
+    t.type_text(cx, "stop watching cluster");
+    assert_eq!(selected(&shown(cx, &t)), "Stop Watching Cluster…");
+    t.press(cx, "enter");
+    t.press(cx, "down");
+    let highlighted = selected(&shown(cx, &t)).to_owned();
+    assert!(highlighted.contains("beta"), "{highlighted}");
+    // Another choice stops watching it while the palette is open.
+    watch_views(cx, &t, &[("kind-alpha", true), ("kind-beta", false)]);
+    let state = shown(cx, &t);
+    assert_eq!(state.selected, None, "{state:?}");
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(saved_watch_commands(cx, &t), Vec::<String>::new());
 }

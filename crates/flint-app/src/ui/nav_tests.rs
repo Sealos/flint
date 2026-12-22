@@ -1509,3 +1509,34 @@ fn a_section_is_unknown_only_when_none_of_its_kinds_could_be_checked() {
         None
     );
 }
+
+// All four External Secrets kinds are read, but a target Secret may not be: the entry keeps
+// its mark, as that is not loading.
+#[test]
+fn an_external_secret_with_an_unread_target_is_not_taken_for_loading() {
+    use crate::ui::list::problems::{ClusterProblems, ProblemBadge, nav_badges};
+    use flint_core::external_secrets::{EsKind, Subject};
+    let mut telemetry = flint_core::telemetry::ClusterTelemetry::for_tests(
+        flint_core::telemetry::Availability::Checked,
+        Default::default(),
+        false,
+    );
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    for (_, check) in &mut snapshot.kinds {
+        *check = flint_core::telemetry::KindCheck::Current;
+    }
+    snapshot.counts = flint_core::dashboard::ProblemCounts::from_fn(|_| Some(0));
+    snapshot.unverified = vec![flint_core::alerts::AlertKey::external_secret_target(
+        &Subject {
+            kind: EsKind::ExternalSecret,
+            namespace: Some("default".into()),
+            name: "pending".into(),
+            uid: None,
+        },
+    )];
+    let badges = nav_badges(&[ClusterProblems::read(Some(snapshot))], &[]);
+    let id = EsKind::ExternalSecret.id();
+    let entry =
+        ProblemBadge::combined([("ExternalSecret", badges.get(&id)), ("SecretStore", None)]);
+    assert_eq!(entry.map(|badge| badge.text), Some("partial".to_owned()));
+}
