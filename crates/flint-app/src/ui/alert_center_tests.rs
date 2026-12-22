@@ -1917,6 +1917,10 @@ async fn a_broken_settings_file_keeps_a_missing_clusters_alert(cx: &mut TestAppC
 async fn an_outage_while_settings_are_broken_is_told_after_the_repair(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (t, center) = told_by_hand(cx, dir.path()).await;
+    // Still in its grace when the file breaks.
+    center.update(cx, |center, _| {
+        center.grace = SignedDuration::from_secs(3600);
+    });
     let mut view = keep_view(KeepWatching::Watching);
     (view.session, view.saved) = (Some(true), false);
     let views = [("kind-beta".to_owned(), view)].into();
@@ -1927,10 +1931,8 @@ async fn an_outage_while_settings_are_broken_is_told_after_the_repair(cx: &mut T
         restart_needed: false,
         trust_settled: 0,
     };
-    // Broken before any pass could miss it.
-    center.update(cx, |center, _| {
-        center.grace = SignedDuration::from_secs(3600);
-    });
+    passes(cx, &center);
+    assert!(center.read_with(cx, |center, _| outages(center, "kind-beta").is_empty()));
     t.feed(cx, settings(Some("bad")));
     center.update(cx, |center, _| center.grace = SignedDuration::ZERO);
     passes(cx, &center);
