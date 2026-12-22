@@ -411,3 +411,45 @@ async fn the_item_claims_no_block_it_does_not_know_of(cx: &mut TestAppContext) {
     assert_eq!(summary(cx, &t), None, "stopped, then its context left");
     assert_eq!(t.model.read_with(cx, |model, _| model.blocked_watches()), 0);
 }
+
+// covers UP-12, UP-159: beside a healthy cluster watched for this session, the saved watches that an
+// unreadable settings.toml stopped are not checked, so the item gives no all-clear.
+#[gpui_kit::test]
+async fn watches_stopped_by_settings_are_not_checked(cx: &mut TestAppContext) {
+    use flint_core::keep_watching::{KeepWatching, WatchedCluster};
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.model.update(cx, |model, _| model.stop_core_events());
+    let settings =
+        |watched: Vec<WatchedCluster>, error: Option<&str>| flint_core::Event::SettingsChanged {
+            settings: std::sync::Arc::new(flint_core::Settings {
+                watched_clusters: watched,
+                ..Default::default()
+            }),
+            error: error.map(str::to_owned),
+            restart_needed: false,
+            trust_settled: 0,
+        };
+    let saved = vec![WatchedCluster::new("kind-alpha", t.server.clone())];
+    t.feed(cx, settings(saved, None));
+    let mut on = crate::ui::background_tests::views(&[("kind-beta", KeepWatching::Watching)]);
+    let beta = on.get_mut("kind-beta").unwrap();
+    (beta.session, beta.saved, beta.feed_up) = (Some(true), false, true);
+    t.feed(
+        cx,
+        flint_core::Event::KeepWatchingChanged(std::sync::Arc::new(on)),
+    );
+    t.model.update(cx, |model, _| {
+        model.publish_quiet_read_for_test("kind-beta")
+    });
+    assert_eq!(
+        summary(cx, &t).unwrap(),
+        "Flint · Watching · 0 problems",
+        "all is well before"
+    );
+    t.feed(cx, settings(Vec::new(), Some("bad")));
+    assert_eq!(
+        summary(cx, &t).unwrap(),
+        "Flint · Not checked · 1 cluster not checked · settings.toml can't be read"
+    );
+}

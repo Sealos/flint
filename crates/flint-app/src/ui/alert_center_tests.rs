@@ -2002,6 +2002,38 @@ async fn a_stop_that_could_not_be_saved_ends_the_outage(cx: &mut TestAppContext)
     assert!(open.is_empty(), "{open:?}");
 }
 
+// covers UP-124: a watch that was stopped is known to be, also while the cluster is paused behind a
+// kubeconfig file that can't be read.
+#[gpui_kit::test]
+async fn a_stop_while_paused_ends_the_outage(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    t.feed(cx, saved_watches(&[("kind-beta", t.server.as_str())]));
+    watch_beta(cx, &t, keep_view(KeepWatching::Watching));
+    pass_until(cx, &center, "it is told", |center| {
+        !open_outages(center, "kind-beta").is_empty()
+    });
+    let mut clusters = t.model.read_with(cx, |model, _| model.clusters.clone());
+    let beta = clusters.iter_mut().find(|c| c.info.name == "kind-beta");
+    beta.unwrap().paused = true;
+    let snapshot = flint_core::ClustersSnapshot {
+        clusters,
+        ..Default::default()
+    };
+    t.feed(cx, flint_core::Event::ClustersChanged(Arc::new(snapshot)));
+    watch_beta(cx, &t, keep_view(KeepWatching::Paused));
+    passes(cx, &center);
+    let open = |cx: &mut TestAppContext| {
+        center.read_with(cx, |center, _| open_outages(center, "kind-beta").len())
+    };
+    assert_eq!(open(cx), 1, "paused, it stays");
+
+    t.feed(cx, saved_watches(&[]));
+    watch_beta(cx, &t, keep_view(KeepWatching::Off));
+    passes(cx, &center);
+    assert_eq!(open(cx), 0, "stopped, it is over");
+}
+
 // covers UP-124: a watched context that points at another server is not watched until that is
 // confirmed, and nobody chose that: it is told, also if that server was never checked.
 #[gpui_kit::test]

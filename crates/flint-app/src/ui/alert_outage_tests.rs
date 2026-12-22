@@ -9,9 +9,9 @@ use jiff::tz::TimeZone;
 
 use super::super::tests::{
     AlertTracker, PROD, TrackerInput, at, bad_node, complete, connected, feed_of, input, kept,
-    snapshot, tracker,
+    raised, snapshot, tracker,
 };
-use super::super::{AlertOrigin, Delivery, Reading};
+use super::super::{AlertOrigin, Delivery, MAX_INCIDENTS, Reading};
 use CoverageLoss::{NotInKubeconfig, SignIn, Unreachable};
 
 /// The grace of [`tracker`], in seconds.
@@ -382,6 +382,23 @@ fn an_outage_closed_beside_a_dropped_pass_is_told_again() {
         outage.miss(grace * GRACE + 1, Reading::Lost);
     }
     assert_eq!(outage.state(), (vec![Unreachable], 2, 2));
+}
+
+// A full inbox lets older entries go. The outage is the record that it was told, so it stays.
+#[test]
+fn a_full_inbox_keeps_an_open_outage() {
+    let mut outage = Outage::new(Way::Plain);
+    raised(&mut outage.tracker, &outage.prod, "n1");
+    let problem = outage.tracker.recent().next().unwrap().event.clone();
+    let of = input(&outage.prod.clone(), Reading::Lost);
+    while outage.tracker.recent().count() < MAX_INCIDENTS {
+        outage.tracker.record(problem.clone(), &of, at(610));
+    }
+    for grace in 2..6 {
+        outage.miss(grace * GRACE, Reading::Lost);
+    }
+    assert_eq!(outage.state(), (vec![Unreachable], 1, 1));
+    assert_eq!(outage.tracker.recent().count(), MAX_INCIDENTS);
 }
 
 // The history keeps 30 days. An outage that lasts longer is still the one that was told.

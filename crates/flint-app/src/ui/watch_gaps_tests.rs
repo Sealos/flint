@@ -119,8 +119,10 @@ async fn a_settings_file_that_breaks_says_watching_is_paused(cx: &mut TestAppCon
 
     // What the core reports then: no saved watch in force.
     settings(cx, &t, &[], Some(BROKEN));
+    let mut off = views(&[("kind-alpha", KeepWatching::Off)]);
+    off.get_mut("kind-alpha").unwrap().saved = false;
     t.model.update(cx, |model, cx| {
-        model.set_keep_watching_for_test(views(&[("kind-alpha", KeepWatching::Off)]));
+        model.set_keep_watching_for_test(off);
         cx.notify();
     });
     assert_eq!(
@@ -701,4 +703,25 @@ async fn a_moved_context_that_left_is_not_the_watched_cluster(cx: &mut TestAppCo
     // The saved server but for a trailing slash is the same one.
     report(cx, &t, saved(&format!("{server}/")), None, false);
     assert!(missing(cx).last.is_some());
+}
+
+// covers UP-06, UP-123: a watch the core stopped is stopped, though settings.toml could not be
+// written, so its context leaving kubeconfig is no news.
+#[gpui_kit::test]
+async fn a_stop_that_could_not_be_saved_is_not_missing_later(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = fed(cx, dir.path()).await;
+    settings(cx, &t, &["kind-beta"], None);
+    let stopped = views(&[("kind-beta", KeepWatching::Off)]);
+    assert!(stopped["kind-beta"].saved);
+    t.feed(cx, Event::KeepWatchingChanged(Arc::new(stopped)));
+    without(cx, &t, "kind-beta");
+    let missing = |cx: &mut TestAppContext| {
+        t.model
+            .read_with(cx, |model, _| model.missing_watches().len())
+    };
+    assert_eq!(missing(cx), 0);
+    t.feed(cx, Event::KeepWatchingChanged(Arc::default()));
+    assert_eq!(missing(cx), 0, "once the core lists it no more");
+    assert_eq!(t.model.read_with(cx, |m, _| m.blocked_watches()), 0);
 }

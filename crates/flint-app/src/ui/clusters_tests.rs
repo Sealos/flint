@@ -48,6 +48,20 @@ impl ClustersModel {
         self._events = gpui_kit::Task::ready(());
     }
 
+    /// Gives `cluster` a read of every kind that found no problem.
+    pub(in crate::ui) fn publish_quiet_read_for_test(&mut self, cluster: &str) {
+        self.publish_first_read_for_test(cluster);
+        let feed = self
+            .feed_for_test
+            .get_mut(cluster)
+            .expect("a listed cluster");
+        let snapshot = std::sync::Arc::make_mut(&mut feed.snapshot);
+        for (_, check) in &mut snapshot.kinds {
+            *check = flint_core::telemetry::KindCheck::Current;
+        }
+        snapshot.recount_problems();
+    }
+
     /// A stand-in for the core's store (`manager/presence.rs`) for tests that feed the model
     /// states the core never had: what the core would say of `cluster` from them. The core's
     /// own tests cover the core's rules; this only lets the views be tested from fed states.
