@@ -342,10 +342,11 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   that pod was replaced, is gone or can't be read (my access may not allow it), nothing is sent and the tab says why.
   Restart Shell makes the same check for the pod its tab was opened in, and says to open the shell again from the new
   pod. A pod replaced after that read is not caught, since Kubernetes takes only the pod's name; the read is at most 2
-  seconds old when Flint starts to send the command, and Flint gives up after three checks that take longer. The
-  command also runs only on the connection I confirmed it on: once the context has another server, user or
-  credentials, Open and Restart Shell send nothing and say to open the shell again. The same command in a replacement
-  pod, or on another connection, gets a tab of its own. Flint does not save the command; the cluster's audit log may.
+  seconds old when Flint starts to send the command, counting time the computer slept, and Flint gives up after three
+  checks that take longer. The command also runs only on the connection I confirmed it on: once the context has another
+  server, user or credentials, Open and Restart Shell send nothing and say to open the shell again. The same command in
+  a replacement pod, or on another connection, gets a tab of its own. Flint does not save the command; the cluster's
+  audit log may.
 - Tests: unit (terminal model, session logic, key encoding, colors, grid size), cluster, ui.
 
 ### UP-42 Sessions outlive navigation

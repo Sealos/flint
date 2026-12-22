@@ -749,6 +749,19 @@ pub(crate) enum Request {
     },
 }
 
+impl Request {
+    /// Whether it selects a cluster or opens a cluster set, which may take over a slot connected
+    /// for a fleet action. None of these is answered with a client.
+    pub(crate) fn chooses_clusters(&self) -> bool {
+        matches!(
+            self,
+            Self::ActivatePinned { .. }
+                | Self::AdmitRunningSet { .. }
+                | Self::OpenRunningSet { .. }
+        )
+    }
+}
+
 /// The client for one request of a reviewed write, its context's pin, and its connection's
 /// credential, all read in one step.
 pub(crate) type BoundWriteClient = (GatedClient, ContextPin, WriteCredential, Option<String>);
@@ -1489,6 +1502,15 @@ impl CoreHandle {
     /// Wakes when any cluster's telemetry changes, or a feed starts or stops.
     pub fn telemetry_updates(&self) -> crate::telemetry::TelemetryUpdates {
         self.telemetry.updates()
+    }
+
+    /// Wakes when the telemetry of one of `clusters` changes, or a feed of theirs starts or
+    /// stops, and for no other cluster: what a view of these clusters follows.
+    pub fn telemetry_updates_of<'a>(
+        &self,
+        clusters: impl IntoIterator<Item = &'a str>,
+    ) -> crate::telemetry::TelemetryUpdates {
+        self.telemetry.updates_of(clusters)
     }
 
     /// Has `cluster`'s feed poll `need` while the result lives: Warning events and claims, or pod
@@ -2308,6 +2330,13 @@ impl CoreHandle {
         need: crate::telemetry::SideNeed,
     ) -> bool {
         self.telemetry.side_demand(cluster).borrow().wants(need)
+    }
+
+    /// How many follow `cluster`'s telemetry alone, and how many follow every cluster's, for
+    /// front-end tests of what wakes a view.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn telemetry_followers_for_tests(&self, cluster: &str) -> (usize, usize) {
+        self.telemetry.followers(cluster)
     }
 
     /// How many unattended plugin runs hold a turn in the app's queue, and how many wait for

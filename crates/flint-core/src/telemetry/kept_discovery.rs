@@ -20,6 +20,7 @@ use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
 use super::RequestGate;
+use super::board::ClusterSignal;
 use super::served::{AddOnKind, ExternalSecretsDiscovery, Served, external_secrets_preferred};
 use crate::auth_plugin::HeldTokenOnly;
 use crate::cluster;
@@ -281,17 +282,13 @@ pub(crate) struct KeptDiscovery {
 
 impl KeptDiscovery {
     /// Keeps `found` current until the feed ends. What could not be read vouches for nothing.
-    pub(super) async fn follow(
-        self,
-        found: watch::Sender<KeptCoverage>,
-        version: watch::Sender<u64>,
-    ) {
+    pub(super) async fn follow(self, found: watch::Sender<KeptCoverage>, signal: ClusterSignal) {
         let publish = |coverage: KeptCoverage| {
             let before = found.send_replace(coverage);
             if before.served != coverage.served
                 || before.until.is_some() != coverage.until.is_some()
             {
-                version.send_modify(|count| *count += 1);
+                signal.bump();
             }
         };
         let mut wait = RETRY_MIN;
@@ -727,8 +724,7 @@ mod tests {
             pace: Arc::clone(pace),
         };
         let (sender, found) = watch::channel(KeptCoverage::NONE);
-        let (version, _) = watch::channel(0);
-        let task = tokio::spawn(discovery.follow(sender, version));
+        let task = tokio::spawn(discovery.follow(sender, ClusterSignal::for_tests()));
         Running { found, task }
     }
 
