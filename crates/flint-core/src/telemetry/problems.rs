@@ -206,10 +206,8 @@ fn evaluate(
     }
 
     let hidden = memory.suppressions.filter(&mut problems, now);
-    let mut suppressed: std::collections::BTreeSet<AlertKey> = hidden
-        .iter()
-        .map(|hidden| crate::alerts::key_of(hidden))
-        .collect();
+    let mut suppressed: std::collections::BTreeSet<AlertKey> =
+        hidden.iter().map(crate::alerts::key_of).collect();
     let hidden_parents: std::collections::HashSet<_> = hidden
         .iter()
         .filter_map(|hidden| match &hidden.id.subject {
