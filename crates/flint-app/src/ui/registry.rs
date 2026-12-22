@@ -59,6 +59,7 @@ pub use super::dashboard::set::{OpenSetMember, OpenSetProblem};
 use super::list::combined::{
     SelectCombinedRow, ShowAllCombinedRows, SortCombined, ToggleClusterFilter, ToggleClusterGroup,
     ToggleCombinedOldRevisions, ToggleCombinedProblems, ToggleCombinedWide, ToggleGroupByCluster,
+    ToggleGroupsWorstFirst,
 };
 pub use super::pending_threshold::SetPendingThreshold;
 pub use super::settings_auto_record::EditClusterAutoRecord;
@@ -5289,6 +5290,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ToggleGroupByCluster>(
             "Group Combined List by Cluster",
             "Turn grouping the combined list by cluster on or off.",
+        )
+        .of(C::List, S::CombinedList),
+        Spec::unit::<ToggleGroupsWorstFirst>(
+            "Order Cluster Groups Worst First",
+            "Group the combined list by cluster with the worst problems first, or by name again.",
         )
         .of(C::List, S::CombinedList),
         Spec::unit::<ToggleCombinedWide>(

@@ -1893,6 +1893,9 @@ impl Workspace {
                 .iter()
                 .filter_map(|(cluster, cause)| Some((cluster.clone(), cause.action()?)))
                 .collect(),
+            causes: causes.into_iter().collect(),
+            // Known with the members' kinds, by the caller.
+            unconfirmed: HashSet::new(),
             waits: run
                 .members
                 .iter()
