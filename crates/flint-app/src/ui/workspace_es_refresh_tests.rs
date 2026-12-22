@@ -789,7 +789,8 @@ async fn a_confirmed_refresh_is_remembered_and_runs_alone(cx: &mut TestAppContex
         name: "vault".into(),
     };
 
-    t.click(cx, button);
+    // The row is below the window's edge, so the action is taken as a click there takes it.
+    t.dispatch(cx, STORE, args.clone()).unwrap();
     t.wait_for_element(cx, "external-secrets-refresh-description")
         .await;
     let (hold, held) = Fault::hold();

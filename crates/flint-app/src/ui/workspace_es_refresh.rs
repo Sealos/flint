@@ -108,14 +108,14 @@ impl Workspace {
                 "drawn for another cluster than the External Secrets screen shows now",
             ));
         }
+        if let Some(why) = self.refresh_blocked(&scope.cluster, cx) {
+            return Err(ActionError::rejected::<A>(why));
+        }
         if !guard.holds(cx) {
             return Err(ActionError::rejected::<A>(
                 "this cluster's connection changed since External Secrets opened; open it again \
                  to refresh on the connection as it is now",
             ));
-        }
-        if let Some(why) = self.refresh_blocked(&scope.cluster, cx) {
-            return Err(ActionError::rejected::<A>(why));
         }
         Ok(Asked {
             cluster: scope.cluster.as_str().into(),
