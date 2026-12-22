@@ -1,5 +1,5 @@
 use flint_core::problem_objects::SeverityCounts;
-use gpui_kit::{TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext as _, TestAppContext, VisualTestContext};
 
 use super::{Choice, Icon, SignInRow, State, Stopped, alert_center, rebuild_sign_in_rows};
 use crate::ui::closing::Quits;
@@ -125,8 +125,7 @@ async fn a_sign_in_row_stays_out_from_behind_a_dialog(cx: &mut TestAppContext) {
         t.dispatch(cx, "recordings::ShowRecordings", Value::Null)
             .unwrap();
         if settings {
-            t.dispatch(cx, "flint::OpenSettings", Value::Null)
-                .unwrap();
+            t.dispatch(cx, "flint::OpenSettings", Value::Null).unwrap();
         } else {
             cx.update(|cx| cx.dispatch_action(&crate::ui::registry::Quit));
         }
