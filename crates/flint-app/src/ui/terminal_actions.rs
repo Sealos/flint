@@ -47,7 +47,8 @@ impl TerminalView {
     /// Pastes `text` into the shell: text with no line break at once; text with any line break
     /// (one line ending in one too) at once only if the program takes pastes bracketed when they
     /// reach it (the core checks its live mode), else after asking, naming the pod and showing
-    /// what runs, since each line break is a Return; never when it is larger than
+    /// what runs, since each line break is a Return; text with any other control character only
+    /// after asking, bracketed or not; never when it is larger than
     /// [`terminal_model::MAX_PASTE_BYTES`], nor while the shell is not reading what it was
     /// sent (the tab says so either way).
     pub(super) fn paste(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -61,7 +62,11 @@ impl TerminalView {
                 self.set_note(Tone::Warning, terminal_model::paste_too_large(bytes));
                 cx.notify();
             }
-            PasteCheck::Lines { lines } => {
+            PasteCheck::Controls => {
+                let attempt = self.session.shell_attempt();
+                self.ask_to_paste(text, attempt, window, cx);
+            }
+            PasteCheck::Lines => {
                 let refusal_sequence = self.refusal_sequence;
                 let focus_stint = self.focus_stint;
                 let pasted = match self.session.paste_if_bracketed(text.clone()) {
@@ -81,7 +86,7 @@ impl TerminalView {
                     BracketedPaste::Unbracketed(attempt) => {
                         let _ = this.update_in(cx, |view, window, cx| {
                             if view.focus_stint == focus_stint && view.holds_focus(window, cx) {
-                                view.ask_to_paste(text, lines, attempt, window, cx);
+                                view.ask_to_paste(text, attempt, window, cx);
                             } else if view.is_live() {
                                 view.set_shell_input_note(
                                     NoteKind::PasteDiscarded,
@@ -100,11 +105,11 @@ impl TerminalView {
         }
     }
 
-    /// Asks before pasting `lines` lines that would each run as they arrive. Enter cancels.
+    /// Asks before pasting text that acts as it arrives, showing all of it under where it goes.
+    /// Enter cancels.
     fn ask_to_paste(
         &mut self,
         text: String,
-        lines: usize,
         attempt: ShellAttempt,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -112,11 +117,11 @@ impl TerminalView {
         if !self.is_live() {
             return;
         }
-        let (title, question) = terminal_model::paste_question(&text, lines, &self.request);
+        let question = terminal_model::paste_question(&text, &self.request);
         let dialog = DialogText {
-            title,
-            text: question,
-            ok: "Paste".into(),
+            title: question.title,
+            text: question.text,
+            ok: question.ok.into(),
             cancel: "Cancel".into(),
             id: "paste-description",
             // What it pastes runs at once in the pod: Enter cancels, only Paste sends it.
@@ -130,7 +135,7 @@ impl TerminalView {
                 .and_then(|view| view.read(cx).chip.mark.mark.clone());
             mark.into_iter().collect()
         };
-        confirm::open_marked(window, cx, dialog, marks, move |_, cx| {
+        confirm::open_marked_pinned(window, cx, dialog, question.pinned, marks, move |_, cx| {
             let text = text.clone();
             let _ = view.update(cx, |view, cx| {
                 view.paste_confirmed(text, attempt, cx);

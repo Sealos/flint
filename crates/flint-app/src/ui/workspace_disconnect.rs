@@ -11,6 +11,7 @@ use super::super::confirm::{self, DialogText};
 use super::super::dock_model::LiveSessions;
 use super::super::port_forward_view;
 use super::super::registry::{ActionError, DisconnectCluster};
+use super::super::terminal_model::ShellEnd;
 use super::Workspace;
 use super::forwards::{ANOTHER_QUESTION_OPEN, Confirmed};
 
@@ -191,8 +192,9 @@ impl Workspace {
         let watched = stays_watched(self.model.read(cx).keep_watching(cluster));
         // Counted before the shells end. Log tabs are ended by the core.
         let live = self.dock.read(cx).live_sessions_on(cluster, cx);
-        self.dock
-            .update(cx, |dock, cx| dock.end_shells_on(cluster, SHELL_ENDED, cx));
+        self.dock.update(cx, |dock, cx| {
+            dock.end_shells_on(cluster, ShellEnd::Disconnected, SHELL_ENDED, cx)
+        });
         // Before the core answers, so losing the selection does not close an open set.
         self.sets.mark_disconnected(cluster);
         self.model

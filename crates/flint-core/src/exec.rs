@@ -619,6 +619,12 @@ impl ExecSession {
         Ok(async move { rx.await.unwrap_or(BracketedPaste::Discarded) })
     }
 
+    /// The shell attempt input sent now belongs to, for a paste the front end asks about whatever
+    /// mode the program is in: [`ExecSession::paste_confirmed`] sends it to no other.
+    pub fn shell_attempt(&self) -> ShellAttempt {
+        ShellAttempt(self.attempt.load(Ordering::Acquire))
+    }
+
     /// Pastes `text` only in the shell attempt for which the front end asked. Refused at once
     /// if it exceeds the input budget. The result also covers an attempt changing after the
     /// input was queued.
@@ -777,7 +783,8 @@ impl LaunchError {
     fn new(message: String) -> Self {
         Self {
             message,
-            kind: ExecFailureKind::Connection,
+            // Not `Connection`, which is a command that started and was cut off.
+            kind: ExecFailureKind::Other,
             missing_command: false,
         }
     }
@@ -3484,6 +3491,23 @@ mod tests {
             ExecFailureKind::Protected,
             protected().to_string(),
         ))
+    }
+
+    // covers UP-41: a shell that never started is not one whose connection broke, which the tab
+    // warns may still be running.
+    #[tokio::test]
+    async fn a_launch_that_failed_is_no_broken_connection() {
+        let launcher = ScriptedLauncher::default();
+        let bash = launcher.next();
+        let (mut session, _gate) = open_gated(&launcher);
+        bash.send(Err(LaunchError::new("no terminal".to_owned())))
+            .ok()
+            .unwrap();
+        let snap = wait_for(&mut session, "the failure", |s| s.state.is_finished()).await;
+        let ExecState::Failed(failure) = &snap.state else {
+            panic!("{:?}", snap.state);
+        };
+        assert_eq!(failure.kind, ExecFailureKind::Other);
     }
 
     // covers UP-54: the next shell asks the gate before it is launched.

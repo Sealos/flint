@@ -52,16 +52,16 @@ use super::super::registry::{
     GoToYamlProblem, Guards, Hide, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, MaximizeDock,
     NextMatch, NextTab, NextYamlProblem, OnView, OpenContainerLogs, OpenContainerShell,
     OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs,
-    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellWithCommand, OpenView,
-    PaneName, PasteText, PrevMatch, PrevTab, PreviousYamlProblem, ReconnectLogs, Refresh,
-    RefreshExternalSecret, RefreshExternalSecretsBehindStore, ReloadYamlEdit, RestartShell,
-    RetryConnection, RetryPodStream, ReviewYamlEdit, RunShellCommand, SaveLines, SaveLogs,
-    SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollTabsLeft,
-    ScrollTabsRight, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst,
-    SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow,
-    SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces,
-    SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy,
-    SortByAscending, SortByDescending, ToggleAnnotations, ToggleClusterSidebar,
+    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellLogs,
+    OpenShellWithCommand, OpenView, PaneName, PasteText, PrevMatch, PrevTab, PreviousYamlProblem,
+    ReconnectLogs, Refresh, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
+    ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit, RunShellCommand,
+    SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown,
+    ScrollPageUp, ScrollTabsLeft, ScrollTabsRight, ScrollToBottom, ScrollToTop, SelectAllLines,
+    SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
+    SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince,
+    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml,
+    SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleClusterSidebar,
     ToggleClusterSwitcher, ToggleCommandPalette, ToggleGrouped, ToggleHomeHealthy,
     ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels, ToggleLogRegex,
     ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation,
@@ -422,6 +422,7 @@ impl Workspace {
             shell_dialog::open(ws, action, window, cx)
         })
         .bind::<OpenPodLogs>(Self::open_pod_logs)
+        .bind::<OpenShellLogs>(|ws, _, window, cx| ws.open_shell_logs(window, cx))
         .bind::<RetryPodStream>(Self::retry_pod_stream)
         .bind::<SetDockHeight>(|this, action, window, cx| match check_dock_height(action) {
             Ok(()) => {
@@ -907,6 +908,7 @@ impl Workspace {
                 },
                 |_, a, _| check_pod_logs(a),
             )
+            .when::<OpenShellLogs>(view_open!(shell, TerminalView::offers_logs))
             .add::<RetryPodStream>(
                 |ws, cx| {
                     ws.shown_workload_logs(cx)
@@ -1694,6 +1696,46 @@ impl Workspace {
         let server = match pinned {
             Some(server) => server,
             None => self.shown_server(&tab.cluster, cx),
+        };
+        self.open_logs_bound(request, member, server, true, window, cx);
+    }
+
+    /// Opens the logs of the container the shown shell tab found no shell in, on the server that
+    /// tab was opened on. Refused when its context points at another since.
+    fn open_shell_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dock = self.dock.read(cx);
+        let Some((id, view)) = dock.shown_tab().zip(dock.active_terminal()) else {
+            return;
+        };
+        let view = view.read(cx);
+        if !view.offers_logs() {
+            return;
+        }
+        let shell = view.request().clone();
+        let member = self.sets.tab_pin(id).cloned();
+        let refusal = self
+            .sessions_blocked(&shell.cluster, cx)
+            .or_else(|| self.restart_server_changed(id, &shell.cluster, cx))
+            .or_else(|| {
+                member.as_ref()?;
+                self.set_row_refusal(&shell.cluster, cx)
+            });
+        if let Some(why) = refusal {
+            self.refuse(refused(Opening::Logs, &why), cx);
+            return;
+        }
+        let server = match &member {
+            Some(member) => Some(member.server().to_owned()),
+            None => self.shown_server(&shell.cluster, cx),
+        };
+        let request = LogRequest {
+            cluster: shell.cluster,
+            subject: LogSubject::Pod(flint_core::LogTarget {
+                namespace: shell.namespace,
+                pod: shell.pod,
+                container: shell.container,
+            }),
+            previous: false,
         };
         self.open_logs_bound(request, member, server, true, window, cx);
     }

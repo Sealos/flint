@@ -44,6 +44,7 @@ mod dock;
 mod dock_model;
 #[cfg(test)]
 mod dock_tests;
+mod error_copy;
 mod external_secrets;
 mod external_secrets_rows;
 mod external_secrets_set;

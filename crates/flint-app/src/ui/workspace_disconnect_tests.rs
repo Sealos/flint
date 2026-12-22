@@ -206,7 +206,8 @@ async fn confirming_ends_the_shell_and_keeps_its_tab(cx: &mut TestAppContext) {
     t.workspace.read_with(cx, |ws, cx| {
         let dock = ws.dock_view();
         let dock = dock.read(cx);
-        assert!(dock.tab(tab).is_some(), "the output stays");
+        let item = dock.tab(tab).expect("the output stays").item(cx);
+        assert_eq!(item.tab_status_text(), "disconnected", "no context change");
         assert_eq!(dock.live_sessions_on("kind-alpha", cx).shells, 0);
     });
 }

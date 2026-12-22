@@ -779,10 +779,16 @@ opens in a tab in the bottom dock.
   Ctrl-Shift); Shift-Page Up/Down and Shift-Home/End
   scroll the tab instead of reaching the program; mouse reporting (programs that ask for clicks) is not sent, the
   mouse always selects.
+  Once the shell ended, the context adds `TerminalEnded`, where Tab and Shift-Tab move between the tab's buttons and
+  the panes and Page Up/Down scroll. The other keys stay bound to nothing, so one meant for the program as it ends
+  does not act on the app.
 - **Pasting.** A paste holding any line break (one line ending in Return too) into a program that did not ask for
   bracketed paste (BusyBox `sh` never does) would run each line as it arrives, so the tab asks first ("Paste 3
-  lines?", "Paste and run 1 line?"), naming the pod, container, namespace and cluster and showing the first lines
-  with control characters drawn as symbols. Enter cancels; only Paste sends it. Whether the program has
+  lines?", "Paste and run 1 line?"), keeping the context, namespace, pod and container on show over the whole text
+  (up to 20,000 characters or 1,000 lines, saying what is left out), with control characters drawn as symbols. A
+  control character other than a tab acts as a key even inside a bracketed paste (Ctrl-C), so text holding one is
+  asked about in any mode. Enter cancels; only the paste button sends it, and only to the shell attempt it was asked
+  for (`ExecSession::shell_attempt`, `paste_confirmed`). Whether the program has
   bracketed paste on is the core's call when the paste arrives (`ExecSession::paste_if_bracketed`), not the tab's
   last snapshot: bash turns it off while it runs a command. A clipboard over 256 KB is refused with a note rather
   than queued: the session's input channel is unbounded (#152).
