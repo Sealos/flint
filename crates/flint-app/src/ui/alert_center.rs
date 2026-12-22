@@ -536,7 +536,7 @@ pub fn kept_watching(kept: Option<&KeepWatchView>) -> bool {
 
 /// The watched clusters kubeconfig does not list, each with whether that is not certain: a
 /// kubeconfig file or `settings.toml` can't be read.
-pub(super) fn unlisted_watches(model: &ClustersModel) -> Vec<(MissingWatch, bool)> {
+fn unlisted_watches(model: &ClustersModel) -> Vec<(MissingWatch, bool)> {
     let missing = model.missing_watches().into_iter();
     let missing = missing.map(|missing| {
         let unsure = missing.unreadable();

@@ -1089,8 +1089,9 @@ Deferred until cluster sets are scheduled (#199).
 - Select **Alerts** in the sidebar, choose **Show Alerts** in View or the command palette, use the tray,
   or press Cmd-Shift-A (Ctrl-Shift-A on Linux). The active cluster stays connected.
 - Every screen says the same of whether a cluster alerts. One whose alerts are on and can't work now never reads as
-  plain "on": it says "on, but" with why (sign-in needed, watching paused, still starting, it can't be checked, checks
-  are failing, or the system does not show Flint's notifications). The last answer of the system, to a check, a
+  plain "on": it says "on, but" with why (sign-in needed, watching paused, still starting, it can't be checked, its
+  server or proxy changed, it is not in kubeconfig, checks are failing, or the system does not show Flint's
+  notifications). While `settings.toml` is not in force the header reads "Alerts: paused". The last answer of the system, to a check, a
   notification or a test, says whether it shows them. A cluster that is not watched never reads as alerting.
 - The header's Alerts button says what holds where it is drawn. On Home and in Alerts it counts watched clusters
   ("Alerts on for 8 of 10 watched"), and its menu names the others with why and changes only what holds for every
@@ -1129,7 +1130,7 @@ Deferred until cluster sets are scheduled (#199).
   meanwhile, as when their context was removed, it says how many. Of two running Flints, the later acknowledgement or
   undo of an alert counts.
 - Below the alerts, **Suppressed** lists every suppression in force with its cluster, target, reason, author, local
-  expiry time and the time left, and follows the filters, except Time. **End Suppression** ends one at once: its
+  expiry time and the time left, and follows the filters, except Time and State. **End Suppression** ends one at once: its
   problems are counted again. When I end a suppression and Flint sees that nothing else hid the problem, an alert
   told before is open again as I left it, snoozed or acknowledged, with no new notification. If the cluster or that
   kind of problem cannot be read at that moment, it is told again, once, at the next check that can. When one expires and the problem is still there, it is told again as a new
