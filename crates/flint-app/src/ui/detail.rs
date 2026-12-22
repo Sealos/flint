@@ -113,6 +113,8 @@ pub enum DetailEvent {
     OpenLogs(LogRequest, TakeFocus),
     /// Open (or show) a shell tab in a container of the pod, or of a workload's ready pod.
     OpenShell(ShellRequest, TakeFocus),
+    /// The Logs or Shell that waited for its object can open now.
+    WaitEnded(Opened, TakeFocus),
     /// Logs or Shell was refused, or could not be done once what it waited for loaded: one
     /// sentence saying what and why ([`refused`]), for the window to say.
     Refused(String),
@@ -2515,6 +2517,7 @@ mod usage;
 #[path = "detail_usage_ring.rs"]
 mod ring;
 
+pub use actions::Opened;
 pub(in crate::ui) use actions::{
     Opening, PROTECTED_NOTE, PickedPod, ShellPod, protected_reason, reason, refused,
 };

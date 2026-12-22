@@ -608,7 +608,7 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
     let writes: Vec<WriteEntry> = resource_actions::offered(ws, detail, cx)
         .into_iter()
         .map(|action| {
-            let checked = resource_actions::check(ws, action, cx);
+            let checked = resource_actions::check_on(ws, detail, action, cx);
             WriteEntry {
                 action,
                 protected: checked.as_ref().is_err_and(|refusal| refusal.protected),
@@ -639,7 +639,7 @@ fn row_actions_for(ws: &Workspace, opened: &OpenedOn, cx: &App) -> Option<RowAct
             .any(|(member, _)| member.context() == object.cluster)
     });
     let fleet = fleet_entries(in_set, &object.kind, deletable, |choice| {
-        fleet_view::available(ws, choice, cx)
+        fleet_view::available_on(ws, detail, choice, cx)
     });
     let blocked = ws.sessions_blocked(&object.cluster, cx);
     // An action's own reason can quote a server's error (a pod list refused): one short line.
