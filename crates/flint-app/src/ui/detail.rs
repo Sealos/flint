@@ -49,6 +49,13 @@ use super::shell_command::ShellCommand;
 use super::terminal_model::ShellRequest;
 use super::workspace::recording::RecordButton;
 
+/// What the YAML tab says of a Secret, and while it is edited: how to type a value.
+const SECRET_YAML_NOTICE: &str = "Secret values are hidden here. Reveal them one by one in \
+                                  Overview. In an edit, a value left hidden keeps what the \
+                                  cluster has.";
+const SECRET_EDIT_NOTICE: &str = "A value left hidden keeps what the cluster has. Put plain text \
+                                  under stringData; data takes base64.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetailTab {
     Overview,
@@ -1515,18 +1522,24 @@ impl DetailView {
                 self.render_retry(),
             ));
         }
-        if self.is_secret && self.tab == DetailTab::Yaml {
-            notices.push(notice(
-                "detail-secret-yaml",
-                "Secret values are hidden here. Reveal them one by one in Overview. In an edit, \
-                 a value left hidden keeps what the cluster has.",
-                theme.muted_foreground,
-            ));
-        }
-        notices
+        let mut notices: Vec<AnyElement> = notices
             .into_iter()
             .map(IntoElement::into_any_element)
-            .collect()
+            .collect();
+        if self.is_secret && self.tab == DetailTab::Yaml {
+            let says = match &self.edit {
+                Some(_) => SECRET_EDIT_NOTICE,
+                None => SECRET_YAML_NOTICE,
+            };
+            let hidden = notice("detail-secret-yaml", says, theme.muted_foreground);
+            notices.push(hidden.aria_label(says).test_support().into_any_element());
+            if let Some((text, warns)) = self.edit.as_ref().and_then(|edit| edit.secret_data()) {
+                let color = if warns { theme.warning } else { theme.info };
+                let data = notice("detail-secret-data", text.clone(), color);
+                notices.push(data.aria_label(text).test_support().into_any_element());
+            }
+        }
+        notices
     }
 
     /// The YAML tab's body: the object, the edit, or the edit's diff.

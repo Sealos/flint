@@ -178,9 +178,54 @@ fn looks_masked(text: &str) -> bool {
     text.contains([bullet, bullet].iter().collect::<String>().as_str())
 }
 
-/// Whether the API server decodes `text` as a `data` value: standard base64, padded, line
-/// breaks ignored, and unused trailing bits allowed as Go's decoder allows them (`YR==`).
+/// A `data` value an edit sets, as the server decodes it: what a review says of it. It holds the
+/// key and the size, never the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataTaken {
+    pub key: String,
+    /// How many bytes it decodes to.
+    pub bytes: usize,
+    /// Whether those bytes are text. When they are not, what was typed may have been plain text
+    /// that happens to be base64 too.
+    pub is_text: bool,
+}
+
+/// The `data` values `edited` sets that `live` does not have, in key order. Not one kept by its
+/// mask, nor one `stringData` replaces as it is stored.
+pub(crate) fn data_taken(edited: &Value, live: &Value) -> Vec<DataTaken> {
+    let replaced = |key: &str| live_value(edited, "/stringData", key).is_some();
+    let mut taken: Vec<DataTaken> = edited
+        .get("data")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| !replaced(key) && live_value(live, "/data", key) != Some(*value))
+        .filter_map(|(key, value)| {
+            let text = value.as_str().filter(|text| *text != MASK)?;
+            let decoded = decoded(text)?;
+            Some(DataTaken {
+                key: key.clone(),
+                bytes: decoded.len(),
+                is_text: std::str::from_utf8(&decoded).is_ok_and(|text| {
+                    !text
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                }),
+            })
+        })
+        .collect();
+    taken.sort_by(|a, b| a.key.cmp(&b.key));
+    taken
+}
+
+/// Whether the API server decodes `text` as a `data` value ([`decoded`]).
 fn is_base64(text: &str) -> bool {
+    decoded(text).is_some()
+}
+
+/// `text` as the API server decodes a `data` value: standard base64, padded, line breaks
+/// ignored, and unused trailing bits allowed as Go's decoder allows them (`YR==`).
+fn decoded(text: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
     use base64::engine::general_purpose::{GeneralPurpose, PAD};
     const DECODER: GeneralPurpose = GeneralPurpose::new(
@@ -188,7 +233,7 @@ fn is_base64(text: &str) -> bool {
         PAD.with_decode_allow_trailing_bits(true),
     );
     let joined: String = text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
-    DECODER.decode(joined).is_ok()
+    DECODER.decode(joined).ok()
 }
 
 fn invalid(why: &str) -> WriteError {

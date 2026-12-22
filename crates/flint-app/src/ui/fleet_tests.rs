@@ -30,7 +30,7 @@ fn acts(cluster: &str, change: &str) -> PlanLine {
             change: vec![change.to_owned()],
             warnings: Vec::new(),
             diff: Vec::new(),
-            stops_workload: false,
+            unscaled: None,
         },
     }
 }
@@ -430,7 +430,7 @@ fn the_plan_shows_each_members_diff() {
                 "-a: 1".to_owned(),
                 "+a: 2".to_owned(),
             ],
-            stops_workload: false,
+            unscaled: None,
         },
     };
     let apply = FleetAction::ApplyYaml {
@@ -460,25 +460,6 @@ fn apply_and_delete_are_worded_as_such() {
     assert_eq!(dialog.title, "Delete web on 1 of 1 cluster?");
     assert_eq!(dialog.ok, "Delete on 1 Cluster");
     assert!(dialog.default_cancel, "Enter cancels a delete");
-    let (dialog, _) = plan_dialog(&apply, &object(), &lines);
-    assert!(!dialog.default_cancel);
-    let scale = |to| plan_dialog(&FleetAction::Scale { to }, &object(), &lines).0;
-    assert!(scale(0).default_cancel, "Enter cancels a scale to 0");
-    assert!(!scale(2).default_cancel, "Enter confirms a scale to 2");
-    // An apply reviewed to set the workload's replicas to 0 on any member takes the button.
-    let mut stopping = acts("prod", "Changes it: 1 line added, 1 line removed.");
-    if let Verdict::Acts { stops_workload, .. } = &mut stopping.verdict {
-        *stops_workload = true;
-    }
-    let (dialog, _) = plan_dialog(&apply, &object(), &[lines[0].clone(), stopping.clone()]);
-    assert!(
-        dialog.default_cancel,
-        "Enter cancels an apply to 0 replicas"
-    );
-    // A member left out does not count.
-    stopping.verdict = Verdict::Refused("you left it out".to_owned());
-    let (dialog, _) = plan_dialog(&apply, &object(), &[lines[0].clone(), stopping]);
-    assert!(!dialog.default_cancel);
     assert_eq!(
         run_dialog(&FleetAction::Delete, &object(), 2).title,
         "Deleting web on 2 clusters"
@@ -777,7 +758,7 @@ fn the_plan_cuts_a_large_diff_and_keeps_it_reachable() {
             change: vec!["Changes it: 5000 lines added, 0 lines removed.".to_owned()],
             warnings: Vec::new(),
             diff: diff.clone(),
-            stops_workload: false,
+            unscaled: None,
         },
     };
     let lines = [big, acts("b", "Restarts it.")];
@@ -841,6 +822,78 @@ fn a_fleet_delete_says_what_each_member_takes_with_it() {
         rows[1].says.contains("Could not count ConfigMaps"),
         "{}",
         rows[1].says
+    );
+}
+
+// covers #1404: Enter cancels every fleet plan, whatever it does: it runs on several clusters and
+// opens by itself. With nothing to run there is only Close.
+#[test]
+fn enter_cancels_every_fleet_plan() {
+    let lines = [
+        acts("dev", "Changes it."),
+        left_out("prod", "not connected"),
+    ];
+    let manifest = || flint_core::fleet::FleetManifest::new("kind: Deployment");
+    for action in [
+        FleetAction::RolloutRestart,
+        FleetAction::Scale { to: 0 },
+        FleetAction::Scale { to: 2 },
+        FleetAction::ApplyYaml {
+            manifest: manifest(),
+        },
+        FleetAction::Delete,
+    ] {
+        let (dialog, _) = plan_dialog(&action, &object(), &lines);
+        assert!(dialog.default_cancel, "{action:?}");
+        let (nothing, _) = plan_dialog(&action, &object(), &lines[1..]);
+        assert!(!nothing.default_cancel && nothing.cancel.is_empty());
+    }
+}
+
+// covers #1405: a fleet scale's plan says an autoscaler, or one that could not be read, under its
+// member alone, and says once which members have none.
+#[test]
+fn a_fleet_scale_says_which_members_have_an_autoscaler() {
+    const NONE: &str = "No HorizontalPodAutoscaler or KEDA ScaledObject targets it.";
+    let member = |cluster: &str, blast: &[&str], none: Option<&'static str>| {
+        let mut line = acts(cluster, "Replicas: 2 to 5.");
+        if let Verdict::Acts {
+            blast: lines,
+            unscaled,
+            ..
+        } = &mut line.verdict
+        {
+            *lines = blast.iter().map(|b| (*b).to_owned()).collect();
+            *unscaled = none;
+        }
+        line
+    };
+    let hpa = "HorizontalPodAutoscaler demo/web scales it between 2 to 6 replicas: it will \
+               override this count.";
+    let unread = "Could not read its HorizontalPodAutoscalers (forbidden): one may override this \
+                  count.";
+    let lines = [
+        member("a", &[], Some(NONE)),
+        member("b", &[hpa], None),
+        member("c", &[unread], None),
+        member("d", &[], Some(NONE)),
+        member("e", &[], Some("No HorizontalPodAutoscaler targets it.")),
+    ];
+    let (text, _) = plan_dialog(&FleetAction::Scale { to: 5 }, &object(), &lines);
+    let plan: Vec<&str> = text.text.lines().skip(2).take(9).collect();
+    assert_eq!(
+        plan,
+        [
+            "a: Replicas: 2 to 5.",
+            "b: Replicas: 2 to 5.",
+            &format!("  {hpa}"),
+            "c: Replicas: 2 to 5.",
+            &format!("  {unread}"),
+            "d: Replicas: 2 to 5.",
+            "e: Replicas: 2 to 5.",
+            "No HorizontalPodAutoscaler or KEDA ScaledObject targets it on a, d.",
+            "No HorizontalPodAutoscaler targets it on e.",
+        ]
     );
 }
 
