@@ -555,7 +555,7 @@ adds a `DockTab` and `TabKey` variant; the module documentation lists the steps.
   their own), and its tab stops answering for its request, so Logs or Shell opens on the new server.
 - **Restarting.** Reconnect Logs and Restart Shell (`dock::ReconnectLogs`, Cmd-R in the dock;
   `dock::RestartShell`, Cmd-R, or Ctrl+Shift+R on Linux, where a shell tab hands Ctrl-R to the shell) start the
-  active tab's ended or failed session again, on the server its context points at now, in a new tab right after it
+  active tab's ended or failed session again, on the connection the tab was opened on, in a new tab right after it
   (`Dock::open_beside`), which is shown. The ended tab keeps its lines or scrollback until it is closed, so starting
   again never discards output. A deleted pod's log tab cannot be reconnected (`DockItem::can_restart`). The dock
   emits `DockEvent::Restart` and the workspace builds the session, refusing while the cluster is not connected with a
@@ -564,6 +564,11 @@ adds a `DockTab` and `TabKey` variant; the module documentation lists the steps.
   log and shell tabs carry Reconnect and Restart Shell buttons, and a Copy Error button (`dock::CopyTabError`) that
   copies the failure's full text as the tab shows it, with credentials hidden. A shell the server refused for
   want of permission offers no Restart Shell, which would fail the same way.
+  Each tab remembers the whole connection it was opened on (`ReadOn`: server, user, credentials, TLS settings) and a
+  shell tab its pod's uid (`workspace_restart.rs`). On another connection both are refused; the new session is bound
+  to the one checked. Restart Shell reads the pod by name over the connection the cluster has, and asks before it
+  starts a shell in another pod of that name; the exec is then for that uid, which the core reads again. A log tab
+  that goes on (`log_continue.rs`) keeps the search, filters, range and view, and draws a line above its first row.
 - **Many tabs.** The strip shows whole tabs only (`dock_model::strip_fit`): the tabs are measured while painting and
   fitted from the first one shown. The wheel and the chevrons (`dock::ScrollTabsLeft` and `dock::ScrollTabsRight`)
   scroll one tab at a time without changing the active tab. Each chevron is enabled only when tabs are hidden on

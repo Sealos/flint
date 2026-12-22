@@ -17,10 +17,10 @@ use gpui_kit::*;
 
 use std::rc::Rc;
 
-use super::super::helm_view::{HelmView, Pane as HelmPane};
+use super::super::helm_view::{HelmView, Link as HelmLink, Pane as HelmPane};
 use super::super::registry::{
-    FocusHelmFilter, RefreshHelmReleases, SelectHelmRelease, ShowHelmDetails, ShowHelmHistory,
-    ShowHelmManifest, ShowHelmValues, ToggleHelmProblemsOnly,
+    ConnectHelmCluster, FocusHelmFilter, RefreshHelmReleases, SelectHelmRelease, ShowHelmDetails,
+    ShowHelmHistory, ShowHelmManifest, ShowHelmValues, ToggleHelmProblemsOnly,
 };
 use super::namespace_summary;
 use flint_core::compare::CompareTarget;
@@ -54,8 +54,8 @@ use super::super::registry::{
     FocusNextPane, FocusPreviousPane, FocusSearch, Forward, ForwardCurrent, GoBack, GoForward,
     GoToYamlProblem, Guards, Hide, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, MaximizeDock,
     NextMatch, NextTab, NextYamlProblem, OnView, OpenContainerLogs, OpenContainerShell,
-    OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs,
-    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellLogs,
+    OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenNewLogs, OpenObject,
+    OpenPodLogs, OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellLogs,
     OpenShellWithCommand, OpenView, PaneName, PasteText, PrevMatch, PrevTab, PreviousYamlProblem,
     ReconnectLogs, Refresh, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
     ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit, RunShellCommand,
@@ -264,8 +264,16 @@ impl Workspace {
         .bind::<RefreshHelmReleases>(|ws, _, window, cx| {
             ws.on_helm(cx, |view, cx| {
                 view.refocus_from_find(window, cx);
-                view.refresh(cx);
+                view.read_again(cx);
             });
+        })
+        .bind::<ConnectHelmCluster>(|ws, _, window, cx| {
+            let Some(view) = ws.dock.read(cx).active_helm().cloned() else {
+                return;
+            };
+            let cluster = view.read(cx).cluster().to_owned();
+            view.update(cx, HelmView::read_again);
+            ws.select_cluster(&SelectCluster { cluster }, window, cx);
         })
         .bind::<FocusHelmFilter>(|ws, _, window, cx| {
             ws.on_helm(cx, |view, cx| view.focus_filter(window, cx));
@@ -475,6 +483,7 @@ impl Workspace {
         })
         .bind::<OpenPodLogs>(Self::open_pod_logs)
         .bind::<OpenShellLogs>(|ws, _, window, cx| ws.open_shell_logs(window, cx))
+        .bind::<OpenNewLogs>(|ws, _, window, cx| ws.open_new_logs(window, cx))
         .bind::<RetryPodStream>(Self::retry_pod_stream)
         .bind::<SetDockHeight>(|this, action, window, cx| match check_dock_height(action) {
             Ok(()) => {
@@ -986,6 +995,10 @@ impl Workspace {
                 },
             )
             .when::<RefreshHelmReleases>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
+            .when::<ConnectHelmCluster>(|ws, cx| {
+                let tab = ws.dock.read(cx).active_helm();
+                tab.is_some_and(|view| view.read(cx).offers_connect())
+            })
             .when::<SelectHelmRelease>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
             .when::<FocusHelmFilter>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
             .when::<ToggleHelmProblemsOnly>(|ws, cx| ws.dock.read(cx).active_helm().is_some())
@@ -1062,6 +1075,7 @@ impl Workspace {
                 |_, a, _| check_pod_logs(a),
             )
             .when::<OpenShellLogs>(view_open!(shell, TerminalView::offers_logs))
+            .when::<OpenNewLogs>(view_open!(log, LogView::offers_new_logs))
             .add::<RetryPodStream>(
                 |ws, cx| {
                     ws.shown_workload_logs(cx)
@@ -1850,9 +1864,9 @@ impl Workspace {
             return;
         };
         let opened_on = opened_on.clone();
-        let view = view.read(cx);
+        let view = view.clone();
         if let Some(uid) = &action.uid
-            && !view.reads_pod(&action.pod, uid)
+            && !view.read(cx).reads_pod(&action.pod, uid)
         {
             let why = format!(
                 "{} is no longer the pod listed: it was replaced or removed",
@@ -1861,7 +1875,6 @@ impl Workspace {
             self.refuse(refused(Opening::Logs, &why), cx);
             return;
         }
-        let pinned = view.pinned_server().map(|s| s.map(str::to_owned));
         let request = LogRequest {
             cluster: tab.cluster.clone(),
             subject: LogSubject::Pod(flint_core::LogTarget {
@@ -1871,14 +1884,14 @@ impl Workspace {
             }),
             previous: false,
         };
-        // The context as it is now must be the one the workload tab opened on: same server,
-        // same definition. Else its pods are another cluster's.
-        if repointed || self.tab_cluster(&TabKey::Logs(request.clone()), cx) != opened_on {
+        // The context as it is now must be the one the workload tab opened on, whole. Else its pods
+        // are another cluster's, or read as another user.
+        let Some(on) = self.log_tab_on(repointed, &opened_on, &view, cx) else {
             let shown = self.cluster_names(cx).exact(&tab.cluster);
             let why = format!("{shown} has changed since this log tab opened");
             self.refuse(refused(Opening::Logs, &why), cx);
             return;
-        }
+        };
         let member = self.sets.tab_pin(id).cloned();
         if member.is_some()
             && let Some(why) = self.set_row_refusal(&tab.cluster, cx)
@@ -1886,11 +1899,13 @@ impl Workspace {
             self.refuse(refused(Opening::Logs, &why), cx);
             return;
         }
-        let server = match pinned {
-            Some(server) => server,
-            None => self.shown_server(&tab.cluster, cx),
-        };
-        self.open_logs_bound(request, member, server, true, window, cx);
+        match (&action.uid, request.subject.clone()) {
+            (Some(uid), LogSubject::Pod(target)) => {
+                let on = (on, uid.clone());
+                self.open_pod_logs_read(request.cluster, target, member, on, window, cx);
+            }
+            _ => self.open_logs_read(request, member, on, window, cx),
+        }
     }
 
     /// Opens the logs of the container the shown shell tab found no shell in: on the connection
@@ -1903,9 +1918,13 @@ impl Workspace {
             return;
         };
         let view = view.read(cx);
-        let Some(opened_on) = view.opened_on().filter(|_| view.offers_logs()).cloned() else {
+        let Some(origin) = view.opened_on().filter(|_| view.offers_logs()).cloned() else {
             return;
         };
+        let Some(pod) = origin.pod else {
+            return;
+        };
+        let opened_on = (origin.read_on, pod);
         let shell = view.request().clone();
         let member = self.sets.tab_pin(id).cloned();
         let now = self
@@ -1988,7 +2007,7 @@ impl Workspace {
             self.refuse(refused(Opening::Logs, &why), cx);
             return;
         }
-        if repointed || self.tab_cluster(&TabKey::Logs(tab.clone()), cx) != opened_on {
+        if self.log_tab_on(repointed, &opened_on, &view, cx).is_none() {
             let shown = self.cluster_names(cx).exact(&tab.cluster);
             let why = format!("{shown} has changed since this log tab opened");
             self.refuse(refused(Opening::Logs, &why), cx);
@@ -2439,10 +2458,11 @@ impl Workspace {
             window,
             cx,
         );
+        self.on_helm(cx, HelmView::opened_again);
         // A problem can show an existing tab. A new tab reads when its pin arrives.
         match pin {
             Some(pin) => self.on_helm(cx, |view, cx| view.pin_to(pin, cx)),
-            None => self.on_helm(cx, HelmView::refresh),
+            None => self.on_helm(cx, HelmView::read_again),
         }
         if let (Some(namespace), Some(name)) = (&action.namespace, &action.name) {
             self.on_helm(cx, |view, cx| view.select_when_ready(namespace, name, cx));
@@ -2534,6 +2554,15 @@ impl Workspace {
     fn compare_row_selected(&self, cx: &App) -> bool {
         let shown = self.dock.read(cx).active_compare();
         shown.is_some_and(|view| view.read(cx).has_cursor_row())
+    }
+
+    /// Tells each Helm tab how its cluster's connection is, so it reads once that is up.
+    pub(in crate::ui) fn sync_helm_links(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<_> = self.dock.read(cx).helm_tabs().cloned().collect();
+        for view in views {
+            let link = HelmLink::of(self.cluster_summary(view.read(cx).cluster(), cx));
+            view.update(cx, |view, cx| view.set_link(link, cx));
+        }
     }
 
     /// Tells each open comparison which members one opened now would be kept to.

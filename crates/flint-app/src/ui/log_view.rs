@@ -31,6 +31,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use flint_core::handle::ReadOn;
 use flint_core::{
     ClusterId, CoreHandle, LevelChoice, LineFormat, LineId, LineSelection, LogFilter, LogOptions,
     LogOrder, LogRange, LogSearch, LogSession, LogSnapshot, LogState, LogSubject, SearchQuery,
@@ -55,16 +56,17 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use super::confirm::{self, DialogText};
+use super::detail::{Opening, refused};
 use super::dock::{DockItem, TabKey, TabStatus};
 use super::error_copy::copied_error;
 use super::log_model::{self, ListChange, SourceLabels, Tone};
 use super::menu_record;
-use super::notice::{details_button, error_detail, notice, notice_with_disclosure};
+use super::notice::{details_button, error_detail, notice, notice_with, notice_with_disclosure};
 use super::registry::{
-    self, ChooseLogLevels, CycleLogLevels, DragSelection, JumpToEnd, NextMatch, OpenPodLogs,
-    PrevMatch, ReconnectLogs, RetryPodStream, SaveLines, SaveScope, SelectLine, SetLogContext,
-    ToggleExclude, ToggleGrouped, ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources,
-    ToggleTimestamps, ToggleWrap,
+    self, ChooseLogLevels, CycleLogLevels, DragSelection, JumpToEnd, NextMatch, OpenNewLogs,
+    OpenPodLogs, PrevMatch, ReconnectLogs, RetryPodStream, SaveLines, SaveScope, SelectLine,
+    SetLogContext, ToggleExclude, ToggleGrouped, ToggleLogRegex, ToggleMatchingOnly, TogglePause,
+    ToggleSources, ToggleTimestamps, ToggleWrap,
 };
 use super::theme;
 use crate::ui::text_size::at_base;
@@ -148,6 +150,18 @@ pub struct LogView {
     show_error_details: bool,
     /// Why Reconnect cannot run now (`Workspace::sessions_blocked`): disabled, saying so.
     reconnect_blocked: Option<String>,
+    /// Why Reconnect would read another connection than this tab's: refused, with Open New Logs in
+    /// its place.
+    reconnect_moved: Option<String>,
+    /// Another range was refused for [`Self::reconnect_moved`], which the notice then says of a
+    /// running tab too.
+    reread_refused: bool,
+    /// The connection it was opened on, for a session not bound to one ([`Self::opened_on`]).
+    opened_on: Option<ReadOn>,
+    /// The ended tab it goes on from, if any.
+    continues: Option<continued::Since>,
+    /// The first row and the line above it, as last measured.
+    continued_drawn: Option<(Option<LineId>, String)>,
     list: ListState,
     timestamps: bool,
     /// Show workload lines' `[pod/container]` prefix (on by default; pod sessions have none).
@@ -282,6 +296,78 @@ impl LogView {
         }
     }
 
+    /// Says why Reconnect would read another connection than this tab's, or `None`.
+    pub(super) fn set_reconnect_moved(&mut self, why: Option<String>, cx: &mut Context<Self>) {
+        if self.reconnect_moved != why {
+            self.reread_refused &= why.is_some();
+            self.reconnect_moved = why;
+            cx.notify();
+        }
+    }
+
+    /// Notes the connection the tab was opened on.
+    pub(super) fn set_opened_on(&mut self, on: Option<ReadOn>) {
+        self.opened_on = on;
+    }
+
+    /// The whole connection the tab was opened on, the only one Reconnect reads again: what its
+    /// session is bound to, else what its context was on then. `None` when that was not known.
+    pub(super) fn opened_on(&self) -> Option<&ReadOn> {
+        self.session.read_on().or(self.opened_on.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(super) fn session_options(&self) -> &LogOptions {
+        self.session.options()
+    }
+
+    /// The note in the notice line, if any.
+    #[cfg(test)]
+    pub(super) fn note_text(&self) -> Option<String> {
+        self.note.as_ref().map(|note| note.text.clone())
+    }
+
+    /// What the session is bound to.
+    #[cfg(test)]
+    pub(super) fn session_read_on(&self) -> Option<&ReadOn> {
+        self.session.read_on()
+    }
+
+    /// Whether the tab offers Open New Logs: its context is on another connection, and it ended or
+    /// could not read again. Also where Reconnect cannot help, as another user may read them.
+    pub(super) fn offers_new_logs(&self) -> bool {
+        self.reconnect_moved.is_some() && (self.has_ended() || self.reread_refused)
+    }
+
+    /// Why this tab may not read its logs again: what every new read of an open tab asks first. Its
+    /// context is on another connection, or its session is over and its cluster takes no new one,
+    /// which reading again would connect. A session still running reads on as it does.
+    fn reread_refusal(&self) -> Option<&String> {
+        let over = self.has_ended() || !self.session.can_retry();
+        let blocked = self.reconnect_blocked.as_ref().filter(|_| over);
+        self.reconnect_moved.as_ref().or(blocked)
+    }
+
+    /// What the notice says once the context is on another connection, with the way on beside it.
+    fn moved_notice(&self, theme: &Theme) -> Option<AnyElement> {
+        let why = self.reconnect_moved.as_ref()?;
+        self.offers_new_logs().then(|| {
+            notice_with(
+                "log-moved",
+                refused(Opening::ReconnectLogs, why),
+                theme.warning,
+                theme::retry_button("log-open-new", OpenNewLogs)
+                    .label("Open New Logs")
+                    .tab_stop(false)
+                    .tooltip(
+                        "Read these logs on the connection its context has now, in a tab of its own",
+                    ),
+            )
+            .test_support()
+            .into_any_element()
+        })
+    }
+
     /// What an ended or failed tab offers beside its headline.
     fn error_controls(&self) -> Option<Div> {
         let copy = self.has_error();
@@ -307,7 +393,11 @@ impl LogView {
         let button = theme::retry_button("log-reconnect", ReconnectLogs)
             .label("Reconnect")
             .tab_stop(false);
-        match &self.reconnect_blocked {
+        match self
+            .reconnect_blocked
+            .as_ref()
+            .or(self.reconnect_moved.as_ref())
+        {
             Some(why) => button.disabled(true).tooltip(why.clone()),
             None => button.tooltip(format!(
                 "Open the logs again in a new tab beside this one ({})",
@@ -423,6 +513,11 @@ impl LogView {
         let (tz, tz_name) = log_model::system_zone();
         LogView {
             reconnect_blocked: None,
+            reconnect_moved: None,
+            reread_refused: false,
+            opened_on: None,
+            continues: None,
+            continued_drawn: None,
             request,
             range: LogRange::default(),
             retaining_range: false,
@@ -525,9 +620,20 @@ impl LogView {
         if range == self.range && !(self.retaining_range && self.has_ended()) {
             return;
         }
+        if let Some(why) = self.reread_refusal().cloned() {
+            self.clear_note();
+            self.reread_refused = self.reconnect_moved.is_some();
+            if !self.reread_refused {
+                let why = refused(Opening::ReconnectLogs, &why);
+                self.set_note(Tone::Warning, why, cx);
+            }
+            cx.notify();
+            return;
+        }
         self.range = range;
         let shown = self.session.is_shown();
-        self.session = self.core.reopen_log_range(&self.session, range);
+        let opened_on = self.opened_on.clone();
+        self.session = self.core.reopen_log_range(&self.session, range, opened_on);
         self.session.set_shown(shown);
         self._pump = Self::pump(&self.session, cx);
         self.retaining_range = true;
@@ -991,6 +1097,7 @@ impl LogView {
 
     /// The server the session is pinned to, as it was opened: `None` for a test's tab that
     /// takes the server its context points at.
+    #[cfg(test)]
     pub(in crate::ui) fn pinned_server(&self) -> Option<Option<&str>> {
         self.session.pinned_server()
     }
@@ -1575,27 +1682,32 @@ impl LogView {
                 )
             })
             .test_support();
-        match day {
-            None => row.into_any_element(),
-            Some(day) => v_flex()
-                .w_full()
-                .child(
-                    div()
-                        .id(("log-day", id as usize))
-                        .h(at_base(LINE_HEIGHT))
-                        .px_2()
-                        .flex_none()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .text_color(theme.muted_foreground)
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .child(day)
-                        .test_support(),
-                )
-                .child(row)
-                .into_any_element(),
+        let continued = (ix == 0)
+            .then(|| self.render_continued(cx.theme()))
+            .flatten();
+        if day.is_none() && continued.is_none() {
+            return row.into_any_element();
         }
+        let theme = cx.theme();
+        v_flex()
+            .w_full()
+            .children(continued)
+            .children(day.map(|day| {
+                div()
+                    .id(("log-day", id as usize))
+                    .h(at_base(LINE_HEIGHT))
+                    .px_2()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_color(theme.muted_foreground)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(day)
+                    .test_support()
+            }))
+            .child(row)
+            .into_any_element()
     }
 
     /// The toolbar: one row at any width ([`log_model::toolbar_fit`]). The status has its own
@@ -2296,6 +2408,12 @@ impl LogView {
                 .into_any_element(),
             );
         }
+        // What is selected can be copied unredacted: said before anything that stays.
+        if self.selection.is_none()
+            && let Some(moved) = self.moved_notice(theme)
+        {
+            return Some(moved);
+        }
         if let Some(text) = self.range_notice() {
             return Some(
                 notice("log-note", text, theme.warning)
@@ -2304,7 +2422,8 @@ impl LogView {
             );
         }
         let Some(selection) = self.selection else {
-            return self.snapshot.follow_notice.map(|text| {
+            let follow = self.snapshot.follow_notice.map(str::to_owned);
+            return follow.or_else(|| self.continued_notice()).map(|text| {
                 notice("log-note", text, theme.warning)
                     .test_support()
                     .into_any_element()
@@ -2707,6 +2826,7 @@ impl Render for LogView {
         self.catch_up_search(&mut scan_budget, cx);
         self.catch_up_filter(&mut scan_budget, cx);
         self.scan_whole_lines(cx);
+        self.measure_continued();
         self.highlights.borrow_mut().begin_frame();
         let theme = cx.theme().clone();
         // The toolbar needs the tab's width, known only after layout: when it changed, draw
@@ -2771,6 +2891,11 @@ impl Render for LogView {
             .children(self.render_pattern_error(&theme))
             .children(self.render_banner(&theme))
             .children(self.render_notice(&theme))
+            .children(
+                (self.row_count() == 0)
+                    .then(|| self.render_continued(&theme))
+                    .flatten(),
+            )
             .child(body)
             .test_support()
     }
@@ -2778,6 +2903,9 @@ impl Render for LogView {
 
 #[path = "log_actions.rs"]
 mod actions;
+
+#[path = "log_continue.rs"]
+mod continued;
 
 #[path = "log_exclude.rs"]
 mod exclude;

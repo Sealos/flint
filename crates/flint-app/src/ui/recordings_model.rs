@@ -2,7 +2,6 @@
 //! cluster, and one recording's timeline, its events and CPU and memory tracks on one time axis
 //! over its log lines. Everything here comes from the local store; nothing reaches a cluster.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use flint_core::display::ClusterNames;
@@ -57,7 +56,39 @@ pub fn time_range_text(summary: &RecordingSummary, today: Timestamp, zone: &Time
     }
 }
 
-/// The state a row or header shows next to the time: still recording, paused, starred, or both;
+/// [`state_text`] as shown. `as_of` is when it was read, once it could not be read again: whether
+/// a recording still runs is then not known, so it says when it did.
+pub fn shown_state(
+    summary: &RecordingSummary,
+    as_of: Option<i64>,
+    today: Timestamp,
+    zone: &TimeZone,
+) -> Option<String> {
+    let state = state_text(summary)?;
+    Some(match as_of.filter(|_| summary.running()) {
+        Some(at) => format!("{state} at {}", clock(at, today, zone)),
+        None => state.to_owned(),
+    })
+}
+
+/// [`time_range_text`] as shown: one that ran when it was read, `as_of`, is said up to then.
+pub fn shown_range(
+    summary: &RecordingSummary,
+    as_of: Option<i64>,
+    today: Timestamp,
+    zone: &TimeZone,
+) -> String {
+    match as_of.filter(|_| summary.running()) {
+        Some(at) => format!(
+            "{} – {}, when it was read",
+            clock(summary.started_ms, today, zone),
+            clock(at, today, zone)
+        ),
+        None => time_range_text(summary, today, zone),
+    }
+}
+
+/// The state a row or header shows next to the time: still recording, paused and why, starred, or both;
 /// full, when a starred one stores nothing more though it runs; or interrupted, when the Flint recording it is gone.
 pub fn state_text(summary: &RecordingSummary) -> Option<&'static str> {
     // Ended at the last it stored once a writer opened, it still says so.
@@ -71,9 +102,16 @@ pub fn state_text(summary: &RecordingSummary) -> Option<&'static str> {
     if summary.full() {
         return Some(FULL);
     }
+    let why = summary.uncaptured.open_gap.map(|gap| gap.reason);
     match (summary.ended_ms, summary.paused, summary.starred) {
-        (None, true, true) => Some("Paused · Starred"),
-        (None, true, false) => Some("Paused"),
+        (None, true, starred) => Some(match (why, starred) {
+            (Some(GapReason::SignInNeeded), true) => "Paused: sign-in needed · Starred",
+            (Some(GapReason::SignInNeeded), false) => "Paused: sign-in needed",
+            (Some(GapReason::Disconnected), true) => "Paused: disconnected · Starred",
+            (Some(GapReason::Disconnected), false) => "Paused: disconnected",
+            (None, true) => "Paused · Starred",
+            (None, false) => "Paused",
+        }),
         (None, false, true) => Some("Live · Starred"),
         (None, false, false) => Some("Live"),
         (Some(_), _, true) => Some("Starred"),
@@ -91,18 +129,18 @@ pub fn shown_name(names: &ClusterNames, context: &str) -> String {
     }
 }
 
-/// Put the time first so a long location cannot push it out of the header.
+/// Where and when an open recording ran, its `cluster` first as the header names it.
 pub fn header_detail(
     summary: &RecordingSummary,
-    names: &ClusterNames,
+    cluster: &str,
+    as_of: Option<i64>,
     today: Timestamp,
     zone: &TimeZone,
 ) -> String {
     format!(
-        "{} · {} on {}",
-        time_range_text(summary, today, zone),
+        "{cluster} · {} · {}",
         summary.namespace,
-        shown_name(names, &summary.context)
+        shown_range(summary, as_of, today, zone)
     )
 }
 
@@ -110,6 +148,7 @@ pub fn header_detail(
 pub fn row_label(
     summary: &RecordingSummary,
     names: &ClusterNames,
+    as_of: Option<i64>,
     today: Timestamp,
     zone: &TimeZone,
 ) -> String {
@@ -118,9 +157,9 @@ pub fn row_label(
         target_label(&summary.target),
         summary.namespace,
         shown_name(names, &summary.context),
-        time_range_text(summary, today, zone)
+        shown_range(summary, as_of, today, zone)
     );
-    if let Some(state) = state_text(summary) {
+    if let Some(state) = shown_state(summary, as_of, today, zone) {
         label.push_str(", ");
         label.push_str(&state.to_lowercase());
     }
@@ -129,50 +168,6 @@ pub fn row_label(
         label.push_str(&missing.to_lowercase());
     }
     label
-}
-
-/// A row of the list: a cluster's heading, or one of its recordings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ListRow {
-    Cluster(String),
-    Recording(Box<RecordingSummary>),
-}
-
-/// The recordings under their clusters, clusters by name, each cluster's newest first. A
-/// context re-pointed at another cluster is another connection, so it gets a heading of its own,
-/// numbered after the first.
-pub fn list_rows(recordings: &[RecordingSummary], names: &ClusterNames) -> Vec<ListRow> {
-    let mut by_cluster: BTreeMap<(&str, i64), Vec<&RecordingSummary>> = BTreeMap::new();
-    for recording in recordings {
-        by_cluster
-            .entry((recording.context.as_str(), recording.cluster))
-            .or_default()
-            .push(recording);
-    }
-    let mut rows = Vec::with_capacity(recordings.len() + by_cluster.len());
-    let mut previous: Option<&str> = None;
-    let mut nth = 1;
-    for ((context, _), mut recordings) in by_cluster {
-        nth = if previous == Some(context) {
-            nth + 1
-        } else {
-            1
-        };
-        previous = Some(context);
-        recordings.sort_by_key(|r| (std::cmp::Reverse(r.started_ms), std::cmp::Reverse(r.id)));
-        let shown = shown_name(names, context);
-        rows.push(ListRow::Cluster(if nth == 1 {
-            shown
-        } else {
-            format!("{shown} (connection {nth})")
-        }));
-        rows.extend(
-            recordings
-                .into_iter()
-                .map(|r| ListRow::Recording(Box::new(r.clone()))),
-        );
-    }
-    rows
 }
 
 /// The time a timeline spans, `from_ms` up to `to_ms`, never empty.
@@ -426,6 +421,13 @@ pub fn line_text(line: &StoredLine) -> String {
     )
 }
 
+/// The gaps a timeline names one by one, at most [`MAX_GAP_NOTES`]: the one still open first, as
+/// nothing is recorded now, then the others oldest first.
+pub fn named_gaps(gaps: &[Gap]) -> impl Iterator<Item = &Gap> {
+    let (open, closed): (Vec<_>, Vec<_>) = gaps.iter().partition(|gap| gap.to_ms.is_none());
+    open.into_iter().chain(closed).take(MAX_GAP_NOTES)
+}
+
 /// Why a gap has no data, as the timeline says it.
 pub fn gap_text(gap: &Gap) -> &'static str {
     match gap.reason {
@@ -484,6 +486,8 @@ impl Timeline {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use flint_core::recordings::RecordingId;
 
     use super::*;
@@ -529,46 +533,6 @@ mod tests {
     }
 
     #[test]
-    fn recordings_group_under_their_clusters_newest_first() {
-        let rows = list_rows(
-            &[
-                summary(1, "prod", 10, Some(20)),
-                summary(2, "dev", 5, None),
-                summary(3, "prod", 30, None),
-            ],
-            &ClusterNames::default(),
-        );
-        let shape: Vec<String> = rows
-            .iter()
-            .map(|row| match row {
-                ListRow::Cluster(name) => format!("[{name}]"),
-                ListRow::Recording(r) => r.id.0.to_string(),
-            })
-            .collect();
-        assert_eq!(shape, ["[dev]", "2", "[prod]", "3", "1"]);
-    }
-
-    #[test]
-    fn removed_contexts_with_one_short_name_stay_apart() {
-        let eu = "arn:aws:eks:eu-west-1:123456789012:cluster/payments";
-        let us = "arn:aws:eks:us-east-1:123456789012:cluster/payments";
-        let names = ClusterNames::default();
-        let rows = list_rows(&[summary(1, eu, 0, None), summary(2, us, 0, None)], &names);
-        let headings: Vec<_> = rows
-            .iter()
-            .filter_map(|r| match r {
-                ListRow::Cluster(name) => Some(name.as_str()),
-                ListRow::Recording(_) => None,
-            })
-            .collect();
-        assert_eq!(headings, [eu, us]);
-        let today = Timestamp::from_millisecond(0).unwrap();
-        let zone = TimeZone::UTC;
-        assert!(header_detail(&summary(1, eu, 0, None), &names, today, &zone).ends_with(eu));
-        assert!(row_label(&summary(2, us, 0, None), &names, today, &zone).contains(us));
-    }
-
-    #[test]
     fn recordings_show_cluster_names_but_keep_the_context() {
         let context = "arn:aws:eks:eu-west-1:123456789012:cluster/payments";
         let names = ClusterNames::new(
@@ -578,21 +542,67 @@ mod tests {
         let recording = summary(1, context, 60_000, Some(120_000));
         let today = Timestamp::from_millisecond(0).unwrap();
         let zone = TimeZone::UTC;
-        let rows = list_rows(std::slice::from_ref(&recording), &names);
-        assert_eq!(rows[0], ListRow::Cluster("blue".into()));
-        assert_eq!(rows[1], ListRow::Recording(Box::new(recording.clone())));
         assert_eq!(
-            row_label(&recording, &names, today, &zone),
+            row_label(&recording, &names, None, today, &zone),
             "Deployment web-1 in shop on blue, 00:01:00 – 00:02:00"
         );
+        // A context no longer in kubeconfig is named whole.
+        let removed = shown_name(&ClusterNames::default(), context);
         assert_eq!(
-            header_detail(&recording, &names, today, &zone),
-            "00:01:00 – 00:02:00 · shop on blue"
+            header_detail(&recording, &removed, None, today, &zone),
+            format!("{context} · shop · 00:01:00 – 00:02:00")
         );
+    }
+
+    // covers UP-112: what could not be read again is said as it was when it was read.
+    #[test]
+    fn what_was_read_before_says_when() {
+        let zone = TimeZone::UTC;
+        let today = Timestamp::from_millisecond(0).unwrap();
+        let names = ClusterNames::default();
+        let live = summary(1, "dev", 60_000, None);
+        let as_of = Some(90_000);
         assert_eq!(
-            header_detail(&recording, &ClusterNames::default(), today, &zone),
-            format!("00:01:00 – 00:02:00 · shop on {context}")
+            row_label(&live, &names, as_of, today, &zone),
+            "Deployment web-1 in shop on dev, 00:01:00 – 00:01:30, when it was read, \
+             live at 00:01:30"
         );
+        let ended = summary(2, "dev", 60_000, Some(70_000));
+        assert_eq!(
+            row_label(&ended, &names, as_of, today, &zone),
+            row_label(&ended, &names, None, today, &zone),
+            "an ended one stays as it is"
+        );
+    }
+
+    // covers UP-114
+    #[test]
+    fn a_paused_recording_says_why_and_its_open_gap_comes_first() {
+        let gap = |from_ms, to_ms, reason| Gap {
+            from_ms,
+            to_ms,
+            reason,
+        };
+        let mut paused = summary(1, "dev", 60_000, None);
+        paused.paused = true;
+        for (reason, said) in [
+            (GapReason::SignInNeeded, "Paused: sign-in needed"),
+            (GapReason::Disconnected, "Paused: disconnected"),
+        ] {
+            paused.uncaptured.open_gap = Some(gap(90_000, None, reason));
+            assert_eq!(state_text(&paused), Some(said));
+        }
+        paused.starred = true;
+        assert_eq!(state_text(&paused), Some("Paused: disconnected · Starred"));
+
+        let gaps = [
+            gap(1, Some(2), GapReason::Disconnected),
+            gap(3, Some(4), GapReason::Disconnected),
+            gap(5, Some(6), GapReason::Disconnected),
+            gap(7, None, GapReason::SignInNeeded),
+        ];
+        let named: Vec<i64> = named_gaps(&gaps).map(|gap| gap.from_ms).collect();
+        assert_eq!(named, [7, 1, 3]);
     }
 
     #[test]
@@ -601,7 +611,7 @@ mod tests {
         let today = Timestamp::from_millisecond(0).unwrap();
         let live = summary(1, "dev", 60_000, None);
         assert_eq!(
-            row_label(&live, &ClusterNames::default(), today, &zone),
+            row_label(&live, &ClusterNames::default(), None, today, &zone),
             "Deployment web-1 in shop on dev, since 00:01:00, live"
         );
         let ended = summary(2, "dev", 60_000, Some(120_000));
@@ -618,7 +628,7 @@ mod tests {
         };
         assert_eq!(state_text(&live_starred), Some("Live · Starred"));
         assert_eq!(
-            row_label(&live_starred, &ClusterNames::default(), today, &zone),
+            row_label(&live_starred, &ClusterNames::default(), None, today, &zone),
             "Deployment web-1 in shop on dev, since 00:01:00, live · starred"
         );
         let paused = RecordingSummary {
@@ -655,7 +665,7 @@ mod tests {
         full.uncaptured.dropped_rows = 12;
         assert_eq!(state_text(&full), Some(FULL));
         assert_eq!(
-            row_label(&full, &ClusterNames::default(), today, &zone),
+            row_label(&full, &ClusterNames::default(), None, today, &zone),
             "Deployment web-1 in shop on dev, since 00:01:00, full: no longer recording, \
              capture incomplete: 12 rows lost"
         );
@@ -823,20 +833,6 @@ mod tests {
         assert_eq!(later.zoomed(8., 0, hour), hour);
         assert_eq!(hour.zoomed(0., 50_000, hour).span_ms(), MIN_SPAN_MS);
         assert!(hour.contains(3_600_000) && !hour.contains(-1));
-    }
-
-    #[test]
-    fn a_repointed_context_gets_its_own_heading() {
-        let context = "arn:aws:eks:eu-west-1:123456789012:cluster/payments";
-        let names = ClusterNames::new(
-            [context],
-            &BTreeMap::from([(context.into(), "blue".into())]),
-        );
-        let mut other = summary(2, context, 5, None);
-        other.cluster = 2;
-        let rows = list_rows(&[summary(1, context, 0, None), other], &names);
-        assert_eq!(rows[0], ListRow::Cluster("blue".into()));
-        assert_eq!(rows[2], ListRow::Cluster("blue (connection 2)".into()));
     }
 
     #[test]
