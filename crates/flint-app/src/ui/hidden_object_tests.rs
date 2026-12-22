@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::row_actions_tests::{
     app_state, dock_tabs, draw, focus_list, pod_detail, select_row, show_fetched,
 };
-use crate::ui::support_tests::{TestWorkspace, WAIT, objects, open_workspace};
+use crate::ui::support_tests::{TestWorkspace, WAIT, objects, open_workspace, pods};
 use crate::ui::{alert_center, app_menus, registry};
 
 /// What can stand over the list and the detail pane.
@@ -63,8 +63,8 @@ async fn with_terminal_keys(cx: &mut TestAppContext, dir: &std::path::Path) -> T
 /// `kind-alpha`'s pods `api` and `web`, with `web` selected, loaded and in front.
 async fn web_shown(cx: &mut TestAppContext, dir: &std::path::Path) -> TestWorkspace {
     let t = with_terminal_keys(cx, dir).await;
-    t.open_pods(cx, &[("demo", "api", 0), ("demo", "web", 1)])
-        .await;
+    let rows = pods(&[("demo", "api", 0), ("demo", "web", 1)]);
+    t.open_kind(cx, "pods", rows).await;
     select_row(cx, &t, "web");
     show_fetched(cx, &t, pod_detail("web"));
     focus_list(cx, &t);
