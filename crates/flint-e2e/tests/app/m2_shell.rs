@@ -803,6 +803,49 @@ fn up_41_a_shell_runs_the_command_i_choose() -> Result<()> {
     Ok(())
 }
 
+// covers UP-41: once another pod has the name, Restart Shell of a default shell says so before it
+// opens one. Enter keeps the ended tab alone, and confirming opens the shell in the new pod.
+#[test]
+#[ignore = "app e2e: needs macOS with a GUI session (see docs/TESTING.md)"]
+fn up_41_restarting_in_a_new_pod_asks_first() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    connect(&app, &cluster.context)?;
+    open_live(&app, "pods", 17)?;
+    app.select_row(Some("demo"), WEB)?;
+    app.wait_for("/detail/fetch", Equals("loaded".into()))?;
+    let (shell, i) = open_web_shell(&app)?;
+    run(&app, "exit 0")?;
+    app.wait_for(&at(i, "status/state"), Equals("exited".into()))?;
+    let other = fake.pod("demo", WEB).context("the pod")?.sibling(WEB);
+    fake.replace_pod("demo", WEB, other);
+
+    let question = || -> Result<Value> {
+        app.dispatch("dock::RestartShell", Value::Null)?;
+        Ok(app.wait_for(
+            "/dialog/title",
+            Equals("Open a shell in the new pod?".into()),
+        )?)
+    };
+    let state = question()?;
+    let text = state["dialog"]["text"].as_str().unwrap_or_default();
+    assert!(text.contains(&format!("Pod {WEB} was replaced")), "{text}");
+    app.screenshot_themes("up41-shell-restart-new-pod")?;
+    dismiss(&app, "enter")?;
+    assert_eq!(tab_ids(&app.state()?), [shell]);
+    assert_eq!(fake.exec_requests().len(), 1, "only the first shell");
+
+    question()?;
+    let (_, j) = new_tab(&app, &[shell], || {
+        app.dispatch("ui::Confirm", Value::Null)?;
+        Ok(())
+    })?;
+    app.wait_for(&at(j, "status/state"), Equals("running".into()))?;
+    assert_eq!(fake.exec_requests().len(), 2);
+    Ok(())
+}
+
 /// Opens a shell on [`WEB`] (selected) and waits until it runs: its tab id and index.
 fn open_web_shell(app: &App) -> Result<(u64, usize)> {
     let before = tab_ids(&app.state()?);

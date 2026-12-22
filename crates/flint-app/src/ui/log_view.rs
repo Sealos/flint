@@ -319,15 +319,16 @@ impl LogView {
     }
 
     /// Whether the tab offers Open New Logs: it ended, and its context is on another connection.
+    /// Also after a refusal Reconnect cannot help with, as another user may read them.
     pub(super) fn offers_new_logs(&self) -> bool {
-        self.reconnect_moved.is_some() && self.can_restart()
+        self.reconnect_moved.is_some() && self.has_ended()
     }
 
     /// What an ended or failed tab offers beside its headline.
     fn error_controls(&self) -> Option<Div> {
         let copy = self.has_error();
         let reconnect = self.can_restart();
-        (copy || reconnect).then(|| {
+        (copy || reconnect || self.offers_new_logs()).then(|| {
             h_flex()
                 .flex_none()
                 .gap_1()

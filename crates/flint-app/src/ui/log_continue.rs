@@ -16,6 +16,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use super::{LevelChoice, LogRequest, LogView};
+use crate::ui::dock::DockItem as _;
 
 /// How many of the newest lines are looked at for one with a time.
 const LAST_LINES: usize = 100;
@@ -197,7 +198,12 @@ impl LogView {
             .get(0)
             .and_then(|line| line.timestamp)
             .filter(|_| !self.is_workload());
-        Some(words(since, first, self.session.pod_uid(), &self.tz))
+        let mut text = words(since, first, self.session.pod_uid(), &self.tz);
+        // What a workload's tab does not read is no silence either.
+        if let Some(gap) = self.tab_gap() {
+            text.push_str(&format!(" Not everything is read: {gap}."));
+        }
+        Some(text)
     }
 
     /// Measures the first row again when it, or the line above it, changed since the last frame.

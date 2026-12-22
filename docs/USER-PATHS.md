@@ -321,6 +321,13 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   stays one row in a narrow dock (the toggles and Save move into a "⋯" menu), and one notice line at a time shows
   under it. Esc in the search field clears the search, then returns to the lines; Esc in the lines clears the
   selection and never closes the detail pane. Memory stays bounded on chatty pods.
+  Reconnect goes on in a new tab beside the ended one, with the same search, filters, exclusions, range and view (not
+  the selection, the scroll position or a pause). Its text begins with a line that says when it reconnected, when the
+  ended tab's last line was logged and whether lines after that may be missing, so a gap is not taken for silence. It
+  also says when the pod was replaced by another one with the same name, or when Flint could not check that. Reconnect
+  reads only on the connection the tab was opened on. If the context has another server, user, credentials or
+  certificate authority since, it is refused with the reason, also for a workload's tab, and Open New Logs reads the
+  logs on the current connection in a tab that does not claim to go on.
 - Tests: cluster, ui.
 
 ### UP-41 Shell into a container
@@ -346,7 +353,11 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   stays readable and copyable until I close the tab: Page Up and Page Down scroll it, and Tab moves on to the tab's
   buttons and then to the next pane. Restart Shell
   (Cmd-R on macOS, Ctrl+Shift+R on Linux) starts a new shell in a tab beside it, on the API server the tab was
-  opened on: if the context points at another server since, Restart Shell is refused, naming both. It is not offered,
+  opened on: if the context points at another server since, Restart Shell is refused, naming both. It is refused too
+  if the user, credentials or certificate authority changed. Before it starts, Flint reads the pod: if another pod has
+  the name since, it asks, saying so and when that pod was created; Enter cancels, and the shell opens in that pod
+  only. It also asks when I may not read the pod, or when Flint never knew which pod the shell was in. If the pod is
+  gone, it is refused. It is not offered,
   by button, key or palette, after a failure that would only repeat: no permission, no shell (or not the command I
   chose) in the image, or a pod or connection that is no longer there. With no shell in the image the tab offers the
   container's logs instead, on the connection the shell was opened on and of the same pod: if the context's server,
@@ -371,8 +382,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   closes, opening nothing, if the pod it names is gone or replaced, even by one with the same name, or the connection
   changes. Open lists a workload's pods again, and Flint reads the named pod once more before it sends the command: if
   that pod was replaced, is gone or can't be read (my access may not allow it), nothing is sent and the tab says why.
-  Restart Shell makes the same check for the pod its tab was opened in, and says to open the shell again from the new
-  pod. A pod replaced after that read is not caught, since Kubernetes takes only the pod's name; the read is at most 2
+  Restart Shell of a chosen command makes the same check for the pod its tab was opened in, and says to open the shell
+  again from the new pod. A pod replaced after that read is not caught, since Kubernetes takes only the pod's name; the read is at most 2
   seconds old when Flint starts to send the command, counting time the computer slept, and Flint gives up after three
   checks that take longer. The command also runs only on the connection I confirmed it on: once the context has another
   server, user or credentials, Open and Restart Shell send nothing and say to open the shell again. The same command in
