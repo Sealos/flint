@@ -71,10 +71,12 @@ fn tally_lists_the_running_pods_whether_or_not_they_request_anything() {
     let named = |uid: &str, phase: &str| {
         let mut pod = pod(uid, phase, "0");
         pod.metadata.name = Some(format!("web-{uid}"));
+        pod.metadata.creation_timestamp =
+            Some(serde_json::from_value(json!("1970-01-01T00:01:00Z")).unwrap());
         pod
     };
     let names = |tally: &Tally| {
-        let mut names: Vec<_> = tally.running_in("dev").iter().cloned().collect();
+        let mut names: Vec<_> = tally.running_in("dev").keys().cloned().collect();
         names.sort();
         names
     };
@@ -83,6 +85,7 @@ fn tally_lists_the_running_pods_whether_or_not_they_request_anything() {
     assert!(!tally.apply(named("one", "Running"), false).unwrap());
     assert!(!tally.apply(named("two", "Pending"), false).unwrap());
     assert_eq!(names(&tally), ["web-one".into()]);
+    assert_eq!(tally.running_in("dev")["web-one"], Some(60));
 
     assert!(tally.apply(named("two", "Running"), false).unwrap());
     assert!(tally.apply(named("one", "Succeeded"), false).unwrap());

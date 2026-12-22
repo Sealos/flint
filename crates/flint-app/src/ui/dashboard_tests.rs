@@ -1483,6 +1483,10 @@ async fn capacity_left_leaves_out_nodes_that_take_no_pods(cx: &mut TestAppContex
         card.starts_with("CPU: 2.00 cores left of 6.00 cores,"),
         "{card}"
     );
+    assert!(
+        card.ends_with("; what is left leaves out 4.00 cores on cordoned or NotReady nodes"),
+        "{card}"
+    );
     assert_eq!(
         label(cx, window, "dashboard-unready-note").as_deref(),
         Some(
@@ -1499,6 +1503,37 @@ async fn capacity_left_leaves_out_nodes_that_take_no_pods(cx: &mut TestAppContex
             "{row}"
         );
     }
+}
+
+#[test]
+fn the_note_says_how_many_left_out_nodes_the_table_does_not_show() {
+    // The busiest nodes fill the table, so the idle cordoned one is not in it.
+    let busy = |index: usize| NodeCapacity {
+        requests: flint_core::telemetry::Reserved {
+            cpu: Some(Cpu::from_nanos(1_000_000_000)),
+            memory: Some(Memory::from_bytes(1 << 30)),
+        },
+        ..node_capacity(&format!("busy-{index:02}"), 2_000_000_000)
+    };
+    let mut nodes: Vec<NodeCapacity> = (0..50).map(busy).collect();
+    nodes.push(node_capacity("idle", 2_000_000_000));
+    let snapshot = TelemetrySnapshot {
+        capacity: Some(ClusterCapacity {
+            nodes: nodes.into(),
+        }),
+        unready_nodes: Arc::from([UnreadyNode {
+            name: "idle".into(),
+            cordoned: true,
+            not_ready: false,
+        }]),
+        ..checked()
+    };
+    let model = build(&snapshot, &TrendStore::new(), None, None);
+    let note = model.unready.note.unwrap();
+    assert!(
+        note.ends_with("1 of them is not among the nodes in the table."),
+        "{note}"
+    );
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 // module-tests: pods_tests.rs (the tally it feeds) and ../namespace_request_watch_tests.rs
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,12 +16,12 @@ use super::Reports;
 use super::pods::{Event, Tally, Wire, invalid};
 use crate::cluster::Target;
 use crate::metrics::Usage;
-use crate::namespace_summary::NamespaceRequests;
+use crate::namespace_summary::{NamespaceRequests, RunningNames};
 use crate::table::{EventType, FetchError, Include, as_table_request};
 use crate::telemetry::RequestGate;
 
 /// One namespace lane's requested total and running pods.
-type LaneRead = (Usage, Arc<HashSet<Box<str>>>);
+type LaneRead = (Usage, Arc<RunningNames>);
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const WATCH_TIMEOUT: u32 = 290;

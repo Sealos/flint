@@ -541,6 +541,27 @@ mod tests {
         )
     }
 
+    // Cordoning changes no capacity figure, so only the unready nodes tell the passes apart.
+    #[test]
+    fn a_cordon_alone_changes_what_a_pass_says() {
+        let node = |cordoned: bool| {
+            let node: k8s_openapi::api::core::v1::Node = serde_json::from_value(json!({
+                "metadata": {"name": "a"},
+                "spec": {"unschedulable": cordoned},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            }))
+            .unwrap();
+            let mut stores = checked();
+            stores.nodes.replace([(node, ())]);
+            stores.nodes.check = KindCheck::Current;
+            pass(&stores)
+        };
+        let (open, cordoned) = (node(false), node(true));
+        assert_eq!(open.capacity, cordoned.capacity);
+        assert!(!open.same_as(&cordoned));
+        assert!(open.same_as(&node(false)));
+    }
+
     /// `pod` as a store takes it, untrimmed.
     fn untrimmed(
         pod: k8s_openapi::api::core::v1::Pod,

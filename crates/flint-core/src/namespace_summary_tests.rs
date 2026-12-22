@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use k8s_openapi::jiff::{SignedDuration, Timestamp};
+
 use super::*;
 use crate::metrics::{ContainerMetrics, PodMetrics};
 use crate::problems::{Problem, ProblemId, ProblemSubject, WorkloadKind};
@@ -42,11 +44,16 @@ fn usage(cpu: &str, memory: &str) -> Usage {
 }
 
 fn metrics(namespace: &str, name: &str, usage: Usage) -> (PodKey, PodSample) {
+    metrics_at(namespace, name, usage, 1000)
+}
+
+/// A sample whose window opened at `opened`, in Unix seconds.
+fn metrics_at(namespace: &str, name: &str, usage: Usage, opened: i64) -> (PodKey, PodSample) {
     let pod = PodMetrics {
         namespace: namespace.into(),
         name: name.into(),
-        timestamp: None,
-        window: None,
+        timestamp: Some(Timestamp::from_second(opened + 30).unwrap()),
+        window: Some(SignedDuration::from_secs(30)),
         containers: vec![ContainerMetrics {
             name: "app".into(),
             usage,
@@ -101,7 +108,8 @@ fn limit(listed: &[&str], current: &[bool]) -> Arc<NamespaceLimit> {
 
 #[test]
 fn sums_pods_problems_requests_and_metrics_per_namespace() {
-    let requests = NamespaceRequests::for_tests(true, [("dev", usage("500m", "2Gi"))]);
+    let requests = NamespaceRequests::for_tests(true, [("dev", usage("500m", "2Gi"))])
+        .with_running("dev", &[("one", 0), ("two", 0)]);
     let samples = BTreeMap::from([
         metrics("dev", "one", usage("100m", "10Mi")),
         metrics("dev", "two", usage("20m", "5Mi")),
@@ -267,11 +275,11 @@ fn limited_problems_fill_in_only_when_telemetry_is_unavailable() {
 }
 
 #[test]
-fn usage_is_partial_until_every_running_pod_has_a_sample() {
+fn usage_sums_the_running_pods_and_is_partial_until_each_has_a_sample() {
     let requests = Arc::new(
         NamespaceRequests::for_tests(true, [])
-            .with_running("dev", &["one", "two"])
-            .with_running("idle", &["quiet"]),
+            .with_running("dev", &[("one", 0), ("two", 0)])
+            .with_running("idle", &[("quiet", 0)]),
     );
     let read = |samples: &[(&str, &str)]| {
         let samples = samples
@@ -289,17 +297,20 @@ fn usage_is_partial_until_every_running_pod_has_a_sample() {
         )
     };
 
-    // A finished pod's sample adds to the sum but covers no running pod.
+    // A finished pod's sample is neither in the sum nor covers a running pod.
     let summary = summarise(&read(&[("dev", "one"), ("dev", "finished")]));
     assert_eq!(
         summary.row("dev").usage,
         NamespaceUsage::Partial {
-            used: usage("20m", "2Mi"),
+            used: usage("10m", "1Mi"),
             sampled: 1,
             running: 2,
         }
     );
-    assert_eq!(summary.row("idle").usage, NamespaceUsage::Unknown);
+    assert_eq!(
+        summary.row("idle").usage,
+        NamespaceUsage::Unmeasured { running: 1 }
+    );
     assert!(summary.metrics_current());
 
     let summary = summarise(&read(&[("dev", "one"), ("dev", "two")]));
@@ -308,4 +319,79 @@ fn usage_is_partial_until_every_running_pod_has_a_sample() {
         NamespaceUsage::Current(usage("20m", "2Mi"))
     );
     assert!(!summarise(&UsageRead::Waiting).metrics_current());
+}
+
+#[test]
+fn a_recreated_pod_does_not_take_its_predecessors_sample() {
+    let requests = NamespaceRequests::for_tests(true, []).with_running("dev", &[("web-0", 500)]);
+    let sample = |opened| {
+        let sample = metrics_at("dev", "web-0", usage("10m", "1Mi"), opened);
+        UsageRead::Current(Arc::new(BTreeMap::from([sample])))
+    };
+    let row = |opened| {
+        NamespaceSummary::of(
+            &pods(&[("dev", "web-0")]),
+            &ProblemRead::default(),
+            Arc::new(requests.clone()),
+            &sample(opened),
+        )
+        .row("dev")
+    };
+    assert_eq!(row(100).usage, NamespaceUsage::Unmeasured { running: 1 });
+    assert_eq!(row(500).usage, NamespaceUsage::Current(usage("10m", "1Mi")));
+}
+
+#[test]
+fn the_sum_is_unchecked_while_the_running_pods_are_not_known() {
+    let samples = BTreeMap::from([metrics("dev", "one", usage("10m", "1Mi"))]);
+    let summary = NamespaceSummary::of(
+        &pods(&[("dev", "one"), ("dev", "two")]),
+        &ProblemRead::default(),
+        Arc::default(),
+        &UsageRead::Current(Arc::new(samples)),
+    );
+    assert_eq!(
+        summary.row("dev").usage,
+        NamespaceUsage::Unchecked(usage("10m", "1Mi"))
+    );
+}
+
+#[test]
+fn a_change_of_the_running_pods_alone_recounts_the_sum() {
+    let pods = pods(&[("dev", "one"), ("dev", "two")]);
+    let metrics = UsageRead::Current(Arc::new(BTreeMap::from([metrics(
+        "dev",
+        "one",
+        usage("10m", "1Mi"),
+    )])));
+    let inputs = |running: &[(&str, i64)]| NamespaceInputs {
+        pods: pods.clone(),
+        problems: ProblemRead::default(),
+        limited_problems: Arc::default(),
+        requests: Arc::new(NamespaceRequests::for_tests(true, []).with_running("dev", running)),
+        metrics: metrics.clone(),
+    };
+    let first = inputs(&[("one", 0)]);
+    let summary = first.summarise(None);
+    assert_eq!(
+        summary.row("dev").usage,
+        NamespaceUsage::Current(usage("10m", "1Mi"))
+    );
+
+    // Only the requests watch reported: the second pod came to run.
+    let next = NamespaceInputs {
+        requests: inputs(&[("one", 0), ("two", 0)]).requests,
+        pods: first.pods.clone(),
+        problems: first.problems.clone(),
+        limited_problems: first.limited_problems.clone(),
+        metrics: first.metrics.clone(),
+    };
+    assert_eq!(
+        next.summarise(Some((&first, &summary))).row("dev").usage,
+        NamespaceUsage::Partial {
+            used: usage("10m", "1Mi"),
+            sampled: 1,
+            running: 2,
+        }
+    );
 }

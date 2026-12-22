@@ -16,10 +16,11 @@ use super::list_model::Tone;
 use super::list_usage::{cpu_text, memory_text};
 
 const UNAVAILABLE: &str = "unavailable";
-const REQUESTS_UNREAD: &str =
-    "pod requests are loading or could not be read\nusage may not cover every running pod";
+const REQUESTS_UNREAD: &str = "pod requests are loading or could not be read";
 /// Before a sum that leaves running pods out.
 const AT_LEAST: &str = "≥ ";
+/// Before a sum whose pods are not known.
+const ABOUT: &str = "≈ ";
 
 /// How an aggregate cell is coloured: a count of problems stands out, and a value that is not
 /// known recedes.
@@ -103,7 +104,7 @@ impl NamespaceCell {
         amount: impl Fn(Usage) -> u64,
         display: impl Fn(Usage) -> String,
     ) -> Self {
-        let (used, metrics_hint) = match row.usage {
+        let (used, usage_hint) = match row.usage {
             NamespaceUsage::Current(used) => (Some(display(used)), None),
             NamespaceUsage::Partial {
                 used,
@@ -113,38 +114,47 @@ impl NamespaceCell {
                 Some(format!("{AT_LEAST}{}", display(used))),
                 Some(format!("usage from {sampled} of {running} running pods")),
             ),
+            NamespaceUsage::Unchecked(used) => (
+                Some(format!("{ABOUT}{}", display(used))),
+                Some("may miss running pods or include finished ones".to_owned()),
+            ),
+            NamespaceUsage::Unmeasured { running } => (
+                None,
+                Some(match running {
+                    0 => "no running pod to measure".to_owned(),
+                    1 => "the running pod is not measured yet".to_owned(),
+                    _ => format!("none of the {running} running pods is measured yet"),
+                }),
+            ),
             NamespaceUsage::NotInstalled => {
                 (None, Some("metrics-server is not installed".to_owned()))
             }
             NamespaceUsage::Forbidden => (None, Some("metrics not allowed".to_owned())),
             NamespaceUsage::Unknown => (None, Some("metrics unavailable".to_owned())),
         };
+        let hover = |other: Option<&str>| {
+            let lines: Vec<&str> = usage_hint.as_deref().into_iter().chain(other).collect();
+            (!lines.is_empty()).then(|| lines.join("\n"))
+        };
         let Some(requests) = row.requests else {
-            return match used {
-                Some(used) => Self {
-                    text: format!("{used} / {UNAVAILABLE}"),
-                    hover: Some(REQUESTS_UNREAD.to_owned()),
+            return Self {
+                text: match used {
+                    Some(used) => format!("{used} / {UNAVAILABLE}"),
+                    None => UNAVAILABLE.to_owned(),
                 },
-                None => Self {
-                    text: UNAVAILABLE.to_owned(),
-                    hover: None,
-                },
+                hover: hover(Some(REQUESTS_UNREAD)),
             };
         };
         let used = used.unwrap_or_default();
         if amount(requests) > 0 {
             return Self {
                 text: format!("{used} / {}", display(requests)),
-                hover: metrics_hint,
+                hover: hover(None),
             };
         }
-        let hover = match metrics_hint {
-            Some(hint) => format!("{hint}\nno requests"),
-            None => "no requests".to_owned(),
-        };
         Self {
             text: used,
-            hover: Some(hover),
+            hover: hover(Some("no requests")),
         }
     }
 }
@@ -156,9 +166,9 @@ pub(super) fn sorted(
     role: ColumnRole,
     descending: bool,
 ) -> Arc<[u32]> {
-    // Measured namespaces are ordered by usage, with requests breaking ties. Those without usage
-    // follow, by requests: all of them while the cluster's metrics cannot be read. Unavailable
-    // cells stay at the end.
+    // Measured namespaces are ordered by usage, with requests breaking ties. Sums whose pods are
+    // not known follow, then those without usage, by requests: all of them while the cluster's
+    // metrics cannot be read. Unavailable cells stay at the end.
     let measured = summary.metrics_current();
     let key = |i: u32| {
         let row = summary.row(&all[i as usize].name);
@@ -198,7 +208,8 @@ fn resource_key(
         NamespaceUsage::Current(used) | NamespaceUsage::Partial { used, .. } => {
             Some((0, amount(used), requested.unwrap_or_default()))
         }
-        _ => requested.map(|requested| (u8::from(measured), requested, requested)),
+        NamespaceUsage::Unchecked(used) => Some((1, amount(used), requested.unwrap_or_default())),
+        _ => requested.map(|requested| (2 * u8::from(measured), requested, requested)),
     }
 }
 
@@ -213,7 +224,7 @@ pub(super) fn fit_widths(
             let widest = rows
                 .iter()
                 .filter_map(|row| NamespaceCell::of(column.role, summary.row(&row.name)))
-                .map(|cell| cell.text.len())
+                .map(|cell| cell.text.chars().count())
                 .max()
                 .unwrap_or_default();
             *width = widest.max(*width);

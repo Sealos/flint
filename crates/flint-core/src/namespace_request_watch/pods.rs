@@ -1,13 +1,14 @@
 //! Decoding and summing the Object Table's pod requests.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Pod, PodSpec, PodStatus};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use serde::Deserialize;
 
 use crate::metrics::{Cpu, Memory, Usage};
-use crate::namespace_summary::RunningPods;
+use crate::namespace_summary::{RunningNames, RunningPods};
 use crate::pod_requests;
 use crate::table::{EventType, FetchError};
 
@@ -30,6 +31,7 @@ struct Metadata {
     resource_version: Option<String>,
     namespace: Option<String>,
     name: Option<String>,
+    creation_timestamp: Option<Time>,
     uid: Option<String>,
     #[serde(rename = "continue")]
     next: Option<String>,
@@ -115,6 +117,7 @@ impl Wire {
                 metadata: kube::api::ObjectMeta {
                     namespace: self.metadata.namespace,
                     name: self.metadata.name,
+                    creation_timestamp: self.metadata.creation_timestamp,
                     uid: self.metadata.uid,
                     ..Default::default()
                 },
@@ -155,12 +158,18 @@ impl Tally {
             pod_requests::effective(&pod)
         };
         let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
-        let name = pod
+        let created = pod
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .map(|time| time.0.as_second());
+        let listed = pod
             .metadata
             .name
             .as_deref()
-            .filter(|_| !deleted && phase == Some("Running"));
-        let ran = self.set_running(uid, namespace, name);
+            .filter(|_| !deleted && phase == Some("Running"))
+            .map(|name| (name, created));
+        let ran = self.set_running(uid, namespace, listed);
         if self.previous.get(uid).is_some_and(|(_, old)| *old == usage) {
             return Ok(ran);
         }
@@ -187,17 +196,22 @@ impl Tally {
         Ok(true)
     }
 
-    /// Lists the pod `uid` under `name` as running, or takes it off with `None`. Says whether
-    /// that changed anything.
-    fn set_running(&mut self, uid: &str, namespace: &str, name: Option<&str>) -> bool {
-        match (self.running_uids.contains_key(uid), name) {
-            (false, Some(name)) => {
+    /// Lists the pod `uid` as running under its name and creation time, or takes it off with
+    /// `None`. Says whether that changed anything.
+    fn set_running(
+        &mut self,
+        uid: &str,
+        namespace: &str,
+        listed: Option<(&str, Option<i64>)>,
+    ) -> bool {
+        match (self.running_uids.contains_key(uid), listed) {
+            (false, Some((name, created))) => {
                 let namespace = self
                     .running
                     .get_key_value(namespace)
                     .map_or_else(|| Arc::from(namespace), |(key, _)| key.clone());
                 let pods = self.running.entry(namespace.clone()).or_default();
-                Arc::make_mut(pods).insert(name.into());
+                Arc::make_mut(pods).insert(name.into(), created);
                 self.running_uids
                     .insert(uid.to_owned(), (namespace, name.into()));
                 true
@@ -221,7 +235,7 @@ impl Tally {
         self.running.clone()
     }
 
-    pub(super) fn running_in(&self, namespace: &str) -> Arc<HashSet<Box<str>>> {
+    pub(super) fn running_in(&self, namespace: &str) -> Arc<RunningNames> {
         self.running.get(namespace).cloned().unwrap_or_default()
     }
 
