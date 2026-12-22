@@ -508,7 +508,8 @@ fn thread_name_end(before: &str, tail: &str) -> Option<usize> {
 fn names_no_level(text: &str) -> bool {
     let name = text.trim_end_matches(']').trim_end();
     let name = name.rsplit(['[', ':']).next().unwrap_or(name).trim_start();
-    named_level(name).is_none()
+    // `named_level` would read `error-handler` as slog's `ERROR-1`.
+    name.contains('-') || named_level(name).is_none()
 }
 
 /// Whether `text` starts with a level in capitals.
