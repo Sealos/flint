@@ -33,7 +33,7 @@ impl Workspace {
     /// The forwards whose failure is still announced, latest first.
     pub(super) fn forward_failures(&self, cx: &App) -> Vec<ForwardFailed> {
         let failures = self.forwards(cx).map(|view| view.read(cx).failures());
-        failures.into_iter().flatten().rev().collect()
+        failures.unwrap_or_default()
     }
 
     /// A failure's Show: the panel, on that forward's row.

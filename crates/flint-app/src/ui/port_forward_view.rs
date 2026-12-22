@@ -270,8 +270,9 @@ struct Row {
     /// stopped: then it says what stopped it. Only a move that ends it replaces it, and one that
     /// was refused withdraws it.
     expected: Option<String>,
-    /// It failed by itself, and nobody has dismissed that or gone to its row yet.
-    announced: bool,
+    /// It failed by itself, and nobody has dismissed that or gone to its row yet: a number that
+    /// is higher for a later failure.
+    announced: Option<u64>,
     shown: ForwardSnapshot,
     _updates: Task<()>,
     _focused: Subscription,
@@ -630,9 +631,9 @@ impl PortForwardsView {
                             row.ended_by = row.ended_by.take().or(expected);
                             // One refused as it was started here is on screen already.
                             let seen = snapshot.local_port.is_none() && view.on_screen.get();
-                            row.announced = matches!(snapshot.state, ForwardState::Failed(_))
-                                && row.ended_by.is_none()
-                                && !seen;
+                            let failed = matches!(snapshot.state, ForwardState::Failed(_));
+                            row.announced = (failed && row.ended_by.is_none() && !seen)
+                                .then(|| NEXT_ID.fetch_add(1, Ordering::Relaxed));
                         }
                         row.shown = snapshot;
                         if changed && view.row_menus.open_row() == Some(&id) {
@@ -670,7 +671,7 @@ impl PortForwardsView {
             binding,
             ended_by: None,
             expected: None,
-            announced: false,
+            announced: None,
             shown,
             _updates: task,
             _focused: focused,
@@ -914,12 +915,15 @@ impl PortForwardsView {
         groups
     }
 
-    /// The forwards that failed by themselves and that nobody has looked at since, latest last.
+    /// The forwards that failed by themselves and that nobody has looked at since, latest first.
     pub fn failures(&self) -> Vec<ForwardFailed> {
-        let mut failures: Vec<ForwardFailed> = self
+        let mut rows: Vec<&Row> = self
             .rows
             .iter()
-            .filter(|row| row.announced)
+            .filter(|row| row.announced.is_some())
+            .collect();
+        rows.sort_by_key(|row| std::cmp::Reverse(row.announced));
+        rows.into_iter()
             .map(|row| ForwardFailed {
                 id: row.id,
                 cluster: row.cluster.clone(),
@@ -929,15 +933,13 @@ impl PortForwardsView {
                     _ => row.state_text(),
                 },
             })
-            .collect();
-        failures.sort_by_key(|failure| failure.id);
-        failures
+            .collect()
     }
 
     /// Takes the notices of failed forwards away; their rows stay.
     pub fn dismiss_failures(&mut self, cx: &mut Context<Self>) {
         for row in &mut self.rows {
-            row.announced = false;
+            row.announced = None;
         }
         cx.notify();
     }
@@ -945,7 +947,7 @@ impl PortForwardsView {
     /// Selects and focuses forward `id`'s row, which takes its notice away.
     pub fn show_row(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.rows.iter().position(|row| row.id == id) {
-            self.rows[ix].announced = false;
+            self.rows[ix].announced = None;
             self.focus_row(ix, window, cx);
         }
     }

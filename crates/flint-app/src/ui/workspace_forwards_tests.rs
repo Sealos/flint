@@ -2511,14 +2511,14 @@ async fn many_failures_share_one_notice(cx: &mut TestAppContext) {
     show_web(cx, &t).await;
     let view = open_panel(cx, &t);
     let fakes = adopt_on(cx, &t, &view, "kind-beta", 5);
-    for fake in &fakes {
+    for fake in fakes.iter().rev() {
         fake.end(gone("the connection changed"));
+        cx.run_until_parked();
     }
-    cx.run_until_parked();
     let ids = row_ids(cx, &view);
     let shown = |cx: &mut TestAppContext, id: u64| t.find(cx, ("forward-failed", id)).is_some();
     let shown: Vec<bool> = ids.iter().map(|id| shown(cx, *id)).collect();
-    assert_eq!(shown, [false, false, true, true, true]);
+    assert_eq!(shown, [true, true, true, false, false], "the latest three");
     assert_eq!(
         t.label(cx, "forward-failed-more").as_deref(),
         Some("2 more failed: see Port Forwards.")
