@@ -215,6 +215,8 @@ pub(super) enum Pane {
     ActionLog,
     /// The controls of the write notices and followed rollouts, over the dock.
     WriteStack,
+    /// The controls of the failed port forwards' notice, over the dock.
+    ForwardNotice,
     Dock,
 }
 
@@ -381,9 +383,16 @@ impl Workspace {
             Vec::new()
         };
         let stack = stack.into_iter().map(|stop| (Pane::WriteStack, stop));
+        let notice = if self.forward_failures(cx).is_empty() {
+            Vec::new()
+        } else {
+            tab_stops_within(&self.forward_notice_focus, window, cx)
+        };
+        let notice = notice.into_iter().map(|stop| (Pane::ForwardNotice, stop));
         if let Some(screen) = screen.filter(|_| !self.dock_maximized) {
             panes.push(screen);
             panes.extend(stack);
+            panes.extend(notice);
             if let Some(dock) = self.dock.read(cx).shown_tab_focus(cx) {
                 panes.push((Pane::Dock, dock));
             }
@@ -410,6 +419,9 @@ impl Workspace {
         if let Some((overview, _)) = self.dashboard.as_ref().filter(|_| single) {
             panes.push((Pane::Overview, overview.read(cx).focus_handle(cx)));
         }
+        if let Some(screen) = self.external_secrets_focus(cx).filter(|_| single) {
+            panes.push((Pane::List, screen));
+        }
         if let Some(list) = self.list.as_ref().filter(|_| single) {
             panes.push((Pane::List, list.read(cx).focus_handle().clone()));
         }
@@ -421,6 +433,7 @@ impl Workspace {
             panes.push((Pane::Detail, detail.read(cx).focus_handle().clone()));
         }
         panes.extend(stack);
+        panes.extend(notice);
         if let Some(dock) = self.dock.read(cx).shown_tab_focus(cx) {
             panes.push((Pane::Dock, dock));
         }

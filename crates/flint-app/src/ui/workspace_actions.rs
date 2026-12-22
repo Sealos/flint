@@ -102,8 +102,8 @@ use super::super::registry::{
     ToggleWriteNotices, TriggerCronJob, UncordonNode, UndoRollout, UnprotectNode,
 };
 use super::super::registry::{
-    ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
-    StopAllPortForwards, StopPortForward,
+    DismissForwardFailures, ForwardPort, OpenForwardedPort, RestartPortForward, ShowForwardFailure,
+    ShowPortForward, ShowPortForwards, StartPortForward, StopAllPortForwards, StopPortForward,
 };
 use super::super::registry::{NextProblem, PreviousProblem, SelectProblem, ToggleProblemSwitcher};
 use super::super::registry::{ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
@@ -273,6 +273,9 @@ impl Workspace {
         .bind::<CompareObject>(Self::compare_object)
         .bind::<ForwardPort>(Self::forward_port)
         .bind::<ShowPortForwards>(Self::show_port_forwards)
+        .bind::<ShowPortForward>(Self::show_port_forward)
+        .bind::<ShowForwardFailure>(Self::show_forward_failure)
+        .bind::<DismissForwardFailures>(Self::dismiss_forward_failures)
         .bind::<StartPortForward>(Self::start_port_forward)
         .bind::<StopPortForward>(Self::stop_port_forward)
         .bind::<RestartPortForward>(Self::restart_port_forward)
@@ -756,7 +759,17 @@ impl Workspace {
                 ws.sessions_open_here(cx)
                     && detail(ws, cx).is_some_and(|d| d.forward_check::<ForwardPort>().is_ok())
             })
-            .when::<ShowPortForwards>(|ws, _| ws.cluster.is_some())
+            .when::<ShowPortForwards>(|_, _| true)
+            .when::<ShowForwardFailure>(|ws, cx| !ws.forward_failures(cx).is_empty())
+            .when::<DismissForwardFailures>(|ws, cx| !ws.forward_failures(cx).is_empty())
+            .add::<ShowPortForward>(
+                |_, _| true,
+                |ws, a, cx| {
+                    ws.has_forward(a.id, cx)
+                        .then_some(())
+                        .ok_or_else(ActionError::unavailable::<ShowPortForward>)
+                },
+            )
             .when::<StartPortForward>(Self::can_start_forward)
             .when::<StopAllPortForwards>(Self::any_forward_running)
             .add::<StopPortForward>(
@@ -1334,11 +1347,17 @@ impl Workspace {
         }
         let focus = match &self.list {
             Some(list) => list.read(cx).focus_handle().clone(),
-            None => self.focus.clone(),
+            None => self.focus_without_list(cx),
         };
         window.focus(&focus, cx);
         // A text field that had focus in the closed view (a list's filter, a log tab's search).
         release_unfocused_input(window, cx);
+    }
+
+    /// Where focus goes back to with no list open: the External Secrets screen, or the workspace.
+    fn focus_without_list(&self, cx: &App) -> FocusHandle {
+        self.external_secrets_focus(cx)
+            .unwrap_or_else(|| self.focus.clone())
     }
 
     fn settings_ok(&self, cx: &App) -> bool {
@@ -1378,10 +1397,10 @@ impl Workspace {
     ) {
         self.refuse_held(why, cx);
         if window.focused(cx).is_none() {
-            let focus = self
-                .list
-                .as_ref()
-                .map_or_else(|| self.focus.clone(), |l| l.read(cx).focus_handle().clone());
+            let focus = self.list.as_ref().map_or_else(
+                || self.focus_without_list(cx),
+                |l| l.read(cx).focus_handle().clone(),
+            );
             window.focus(&focus, cx);
         }
     }

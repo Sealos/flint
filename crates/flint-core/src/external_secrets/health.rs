@@ -93,6 +93,9 @@ pub struct Stale {
 pub struct Finding {
     pub subject: Subject,
     pub failures: Vec<Failure>,
+    /// When it started to fail, where the operator says: when its `Ready` condition turned
+    /// `False`, or for a stale resource its last sync. Never after the time it was judged at.
+    pub since: Option<Timestamp>,
     /// What its failures are grouped under: a broken store it reads from, or else the failing
     /// `ClusterExternalSecret` that made it. Its failures are then part of that problem, not a
     /// problem of their own.
@@ -104,6 +107,8 @@ pub struct Finding {
 pub struct EsProblem {
     pub subject: Subject,
     pub failures: Vec<Failure>,
+    /// As [`Finding::since`].
+    pub since: Option<Timestamp>,
     /// How many failing resources are grouped under it ([`Finding::behind`]), each counted
     /// once. Zero for most.
     pub affected: usize,
@@ -190,7 +195,9 @@ impl Inventory {
     pub fn assess(&self, now: Timestamp) -> Assessment {
         let mut findings = Vec::new();
         let mut failing: BTreeMap<EsKind, usize> = BTreeMap::new();
-        let mut found = |finding: Finding| {
+        let mut found = |mut finding: Finding| {
+            // The cluster's clock can be ahead: such a time would rank first until it passed.
+            finding.since = finding.since.map(|since| since.min(now));
             *failing.entry(finding.subject.kind).or_default() += 1;
             findings.push(finding);
         };
@@ -202,7 +209,7 @@ impl Inventory {
             .iter()
             .chain(self.cluster_secret_stores.items())
         {
-            if let Readiness::NotReady { reason } = &store.ready {
+            if let Readiness::NotReady { reason, since } = &store.ready {
                 let subject = store_subject(store);
                 broken_stores.insert(&store.key, subject.clone());
                 found(Finding {
@@ -210,6 +217,7 @@ impl Inventory {
                     failures: vec![Failure::StoreNotReady {
                         reason: reason.clone(),
                     }],
+                    since: *since,
                     behind: None,
                 });
             }
@@ -222,7 +230,7 @@ impl Inventory {
                 failures.push(Failure::NamespacesFailing {
                     namespaces: ces.failed_namespaces.clone(),
                 });
-            } else if let Readiness::NotReady { reason } = &ces.ready {
+            } else if let Readiness::NotReady { reason, .. } = &ces.ready {
                 failures.push(Failure::SyncFailed {
                     reason: reason.clone(),
                 });
@@ -238,6 +246,7 @@ impl Inventory {
                 found(Finding {
                     subject,
                     failures,
+                    since: ces.ready.not_ready_since(),
                     behind: None,
                 });
             }
@@ -248,6 +257,10 @@ impl Inventory {
             if failures.is_empty() {
                 continue;
             }
+            let since = failures.iter().find_map(|failure| match failure {
+                Failure::Stale(stale) => Some(stale.last_synced),
+                _ => es.ready.not_ready_since(),
+            });
             // A broken store is the likelier cause, so it comes first; the first broken store
             // in key order takes a resource that reads from several.
             let behind = es
@@ -268,6 +281,7 @@ impl Inventory {
                     uid: es.uid.clone(),
                 },
                 failures,
+                since,
                 behind,
             });
         }
@@ -285,6 +299,7 @@ impl Inventory {
             .map(|f| EsProblem {
                 subject: f.subject.clone(),
                 failures: f.failures.clone(),
+                since: f.since,
                 affected: grouped.get(&f.subject).copied().unwrap_or(0),
             })
             .collect();
@@ -330,7 +345,7 @@ impl Inventory {
     /// [`Failure`]).
     fn external_secret_failures(&self, es: &ExternalSecret, now: Timestamp) -> Vec<Failure> {
         let sync_failed = match &es.ready {
-            Readiness::NotReady { reason } if !es.target_deleted_on_purpose() => {
+            Readiness::NotReady { reason, .. } if !es.target_deleted_on_purpose() => {
                 Some(Failure::SyncFailed {
                     reason: reason.clone(),
                 })

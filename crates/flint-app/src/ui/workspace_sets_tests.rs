@@ -6666,3 +6666,52 @@ async fn a_shell_beside_a_set_says_where_it_stands(cx: &mut TestAppContext) {
     });
     assert_eq!(says(cx).as_deref(), Some("Not in the open set"));
 }
+
+// covers UP-70: a set that does not open after its question about forwards ended none, so a
+// forward that fails right after is announced.
+#[gpui_kit::test]
+async fn a_set_that_does_not_open_hides_no_forwards_failure(cx: &mut TestAppContext) {
+    use flint_core::port_forward::{
+        FakeForward, ForwardFailure, ForwardFailureKind, ForwardRequest, ForwardState,
+        ForwardTarget,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    let (forward, fake) = FakeForward::new(ForwardRequest {
+        cluster: "kind-alpha".into(),
+        namespace: "demo".into(),
+        target: ForwardTarget::Pod("web".into()),
+        remote_port: 8080,
+        local_port: None,
+        server: None,
+        uid: None,
+        on: None,
+    });
+    fake.listen(18090);
+    t.dispatch(cx, "port_forward::ShowPortForwards", Value::Null)
+        .unwrap();
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| {
+            let view = ws.dock.read(cx).forwards().unwrap().clone();
+            view.update(cx, |view, cx| view.adopt_for_tests(forward, window, cx));
+            let mut mv = ws.open_set_move(Vec::new());
+            mv.ends = Some("kind-alpha".to_owned());
+            ws.expect_forward_ends(&mv, cx);
+            ws.sets.opening = Some(PendingOpen {
+                token: 7,
+                pins: Vec::new(),
+                set_id: None,
+            });
+            ws.finish_open(7, None, Err("a member is gone".into()), window, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    fake.end(ForwardState::Failed(ForwardFailure {
+        kind: ForwardFailureKind::TargetGone,
+        message: "pod/web is gone".into(),
+    }));
+    cx.run_until_parked();
+    assert!(t.find(cx, "forward-failures").is_some());
+}
