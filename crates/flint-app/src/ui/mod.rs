@@ -95,6 +95,7 @@ mod problem_coverage;
 mod quit_flush;
 mod quit_prompt;
 mod recordings;
+mod recordings_list;
 mod recordings_model;
 #[cfg(test)]
 mod recordings_tests;

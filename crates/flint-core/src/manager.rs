@@ -538,6 +538,8 @@ enum Internal {
     },
     /// Time for a pass of automatic recording ([`ClusterManager::sync_auto_recordings`]).
     AutoRecordTick,
+    /// A recording that runs here now waits for a sign-in.
+    RecordingNeedsSignIn(crate::recordings::RecordingId),
     /// An automatic recording's start answered.
     AutoRecordingStarted {
         cluster: ClusterId,
@@ -1389,6 +1391,14 @@ impl ClusterManager {
             }
             Request::HelmPin { cluster, reply } => {
                 let _ = reply.send(self.helm_pin(&cluster));
+            }
+            Request::HelmPinAgain {
+                cluster,
+                old,
+                member,
+                reply,
+            } => {
+                let _ = reply.send(self.helm_pin_again(&cluster, &old, member.as_ref()));
             }
             Request::HelmClient {
                 cluster,
@@ -2458,6 +2468,7 @@ impl ClusterManager {
                 let _ = reply.send(self.recording_client(&cluster, &pin));
             }
             Internal::AutoRecordTick => self.sync_auto_recordings(),
+            Internal::RecordingNeedsSignIn(id) => self.recording_needs_sign_in(id),
             Internal::AutoRecordingStarted {
                 cluster,
                 trouble,

@@ -260,6 +260,14 @@ impl GapReason {
             GapReason::Disconnected => "disconnected",
         }
     }
+
+    pub(super) fn of_column(reason: &str) -> Self {
+        if reason == GapReason::SignInNeeded.column() {
+            GapReason::SignInNeeded
+        } else {
+            GapReason::Disconnected
+        }
+    }
 }
 
 /// How an append went.
@@ -865,7 +873,9 @@ impl Store {
         Ok(())
     }
 
-    /// Opens a gap: appends are refused until [`Self::resume`]. A second pause changes nothing.
+    /// Opens a gap: appends are refused until [`Self::resume`]. A second pause changes nothing,
+    /// unless it is for another reason: then the open gap ends where one with that reason begins,
+    /// so what a list says of the pause stays true.
     pub fn pause(
         &mut self,
         id: RecordingId,
@@ -878,6 +888,11 @@ impl Store {
         self.ensure_wal_room()?;
         let keep = (self.retention.max_recording_bytes / (2 * GAP_COST)).min(MAX_GAPS) as i64;
         let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE gaps SET to_ms = MAX(from_ms, ?2)
+             WHERE recording_id = ?1 AND to_ms IS NULL AND reason <> ?3",
+            params![id.0, now_ms, reason.column()],
+        )?;
         let added = tx.execute(
             "INSERT INTO gaps (recording_id, from_ms, reason) VALUES (?1, ?2, ?3)
              ON CONFLICT (recording_id) WHERE to_ms IS NULL DO NOTHING",
