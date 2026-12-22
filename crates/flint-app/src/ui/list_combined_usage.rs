@@ -11,7 +11,7 @@ use flint_core::{ClusterId, ColumnRole, KindId, KindSnapshot};
 
 use super::dashboard::NO_METRICS_SERVER;
 use super::list_model::combined::CombinedSource;
-use super::list_usage::{self, UsageSource, UsageValues, UsageWidths};
+use super::list_usage::{self, MetricsGap, UsageSource, UsageValues, UsageWidths};
 
 pub(super) type MemberSources = BTreeMap<ClusterId, (UsageSource, Thresholds)>;
 
@@ -54,7 +54,7 @@ impl CombinedUsage {
         let mut missing = Vec::new();
         let mut no_feed = Vec::new();
         // The members of each reason, which one sentence names.
-        let mut unread: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut unread: Vec<(&MetricsGap, Vec<&str>)> = Vec::new();
         for member in members {
             let Some((source, thresholds)) = sources.get(&member.snapshot.cluster) else {
                 continue;
@@ -72,10 +72,13 @@ impl CombinedUsage {
                     missing.push(member.display_name.as_str());
                 }
                 UsageSource::NoFeed => no_feed.push(member.display_name.as_str()),
-                UsageSource::Unread(gap) => unread
-                    .entry(gap.members_text())
-                    .or_default()
-                    .push(member.display_name.as_str()),
+                UsageSource::Unread(gap) => {
+                    let name = member.display_name.as_str();
+                    match unread.iter_mut().find(|(known, _)| *known == gap) {
+                        Some((_, names)) => names.push(name),
+                        None => unread.push((gap, vec![name])),
+                    }
+                }
                 _ => {}
             }
             if source.shows_columns() && !member.snapshot.columns.is_empty() {
@@ -114,10 +117,16 @@ impl CombinedUsage {
                 no_feed.join(", ")
             ));
         }
-        for (reason, mut names) in unread {
-            names.sort();
-            hints.push(format!("{reason} {}.", names.join(", ")));
-        }
+        let mut unread: Vec<String> = unread
+            .into_iter()
+            .map(|(gap, mut names)| {
+                names.sort();
+                gap.members_text(&names.join(", "))
+            })
+            .collect();
+        // Not in the members' order, which changes.
+        unread.sort();
+        hints.extend(unread);
         usage.hint = (!hints.is_empty()).then(|| hints.join(" "));
         usage
     }

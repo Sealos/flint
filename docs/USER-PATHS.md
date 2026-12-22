@@ -913,8 +913,10 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   background: such a member has its Sign In instead. One whose connection was ended until I select it has Select.
 - A short or empty list never looks complete when it is not. A chip whose rows are from an older read says "older
   rows", and a group header says why its cluster was not read in full. When no row matches, the message says on how
-  many of the clusters that holds and names each other one with its reason: still loading, no access, could not be
-  listed, sign-in needed, reconnecting, or only some namespaces listed.
+  many of the clusters that holds and names each other one with its reason: still loading, no access, not confirmed to
+  serve the kind, could not be listed, sign-in needed, reconnecting, or only some namespaces listed. A cluster that
+  does not serve the kind holds no match, so it is not one of them. With Problems on, a cluster whose problems were
+  counted before their rows arrived is named too.
 - While the set is open, Cmd-P lists the kinds any member serves and the objects in every member's memory, each
   object naming its cluster, and Enter on one shows it selected in the set's list of its kind (with Show All to see
   the rest). Open Kind… offers the same kinds, with the `2/3` count where not all serve one. A member that was

@@ -37,7 +37,7 @@ use gpui_kit::*;
 use super::super::cluster_tag::tag_dot;
 use super::super::detail::DetailView;
 use super::super::list_combined_usage::CombinedUsage;
-use super::super::list_coverage::Gap;
+use super::super::list_coverage::{Gap, keeps_older_rows};
 use super::super::list_model::combined::{
     self as model, CombinedSource, EmptyState, MeasuredWidths, RowSeen, TrackedRow,
 };
@@ -61,7 +61,7 @@ use super::{
 #[path = "list_combined_members.rs"]
 mod members;
 
-use members::Tally;
+use members::{Applied, Tally};
 
 const FILTER_TOOLTIP: &str = "Filter by name, cluster, label, managed";
 
@@ -214,9 +214,11 @@ pub struct CombinedResourceList {
     pub(in super::super) show_old_revisions: bool,
     /// While grouping by cluster, the groups with the worst problems come first.
     worst_first: bool,
-    /// Per member of `shown`, how many rows `view` kept. `None` for one the cluster filter
-    /// leaves out.
-    tallies: Vec<Option<Tally>>,
+    /// What `view` was computed with, and what it kept of each member of `shown`.
+    applied: Applied,
+    /// The selected row is being scrolled into view: until the next frame, where it was drawn
+    /// says nothing.
+    revealing: bool,
     /// How many old revisions the drawn view hides.
     old_revisions_hidden: usize,
     /// Keep a revision opened by name or being edited until the selection moves.
@@ -352,7 +354,8 @@ impl CombinedResourceList {
             show_wide: false,
             show_old_revisions: false,
             worst_first: false,
-            tallies: Vec::new(),
+            applied: Applied::default(),
+            revealing: false,
             old_revisions_hidden: 0,
             revealed_revision: false,
             revision_detail: None,
@@ -1217,6 +1220,8 @@ impl CombinedResourceList {
             return None;
         }
         let first_install = !std::mem::replace(&mut self.view_ready, true);
+        let groups_before = self.group_clusters();
+        let was_in_view = self.selected_in_view();
         self.widths
             .update(&source.columns, &computed.measured.widths, restart);
         self.name_markers = if restart {
@@ -1240,7 +1245,7 @@ impl CombinedResourceList {
         self.drawn = self.layout(self.laid_out_width);
         self.problems.set_awaiting(computed.awaiting);
         self.old_revisions_hidden = computed.old_revisions_hidden;
-        self.tallies = computed.tallies;
+        self.applied = computed.applied;
         if self.selected == computed.selected {
             let tracked = computed.tracked.unwrap_or(TrackedRow {
                 line: None,
@@ -1285,6 +1290,14 @@ impl CombinedResourceList {
             && let Some(line) = self.selected_line
         {
             self.scroll.scroll_to_item(line, ScrollStrategy::Center);
+        } else if let Some(line) = self.selected_line
+            && was_in_view
+            && (self.revealing || groups_before != self.group_clusters())
+        {
+            // Groups that change places must not take the selected row out of sight: the keys
+            // act from it.
+            self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
+            self.revealing = true;
         }
         cx.notify();
         if self.dirty {
@@ -1298,6 +1311,26 @@ impl CombinedResourceList {
                 .map(|(_, window)| *window)
                 .or(self.select_first_in.take())
         }
+    }
+
+    /// The clusters of the groups drawn, in order.
+    fn group_clusters(&self) -> Vec<String> {
+        let members = self.shown.list.members();
+        let groups = self.view.groups().iter();
+        groups
+            .map(|group| members[group.member].cluster().to_owned())
+            .collect()
+    }
+
+    /// Whether the selected row is among those on screen, or about to be.
+    fn selected_in_view(&self) -> bool {
+        let Some(line) = self.selected_line else {
+            return false;
+        };
+        let rows = self.scroll.0.borrow().base_handle.clone();
+        let height = px(ROW_HEIGHT * self.zoom);
+        let top = height * line as f32 + rows.offset().y;
+        self.revealing || (top + height > px(0.) && top < rows.bounds().size.height)
     }
 
     fn column_width(&self, column: &flint_core::Column, chars: usize) -> f32 {
@@ -1572,6 +1605,9 @@ impl CombinedResourceList {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.has_problem_filter() {
+            return;
+        }
         self.worst_first = !(self.worst_first && self.query.group_by_cluster);
         self.query.group_by_cluster = true;
         self.recompute(cx);
@@ -1662,7 +1698,7 @@ impl CombinedResourceList {
             if self.problems.is_on() {
                 self.reconcile_problem_selection(cx);
             }
-            if self.problems.is_on() || self.worst_first {
+            if self.problems.is_on() || self.orders_by_problems(&self.latest) {
                 self.recompute(cx);
             }
             cx.notify();
@@ -1704,11 +1740,10 @@ impl CombinedResourceList {
         let tagged = self.shown.any_tag();
         let labels = layout::cluster_labels(&self.member_names(), tagged, cluster_width);
         let gaps = self.gaps();
-        let keep = self.problem_keep(&self.shown);
+        let keep = self.applied.keep.as_ref();
         let unjudged = |at: RowRef| {
             let snapshot = self.shown.list.members()[at.member()].snapshot();
-            keep.as_ref()
-                .zip(snapshot.rows.get(at.row()))
+            keep.zip(snapshot.rows.get(at.row()))
                 .is_some_and(|(keep, row)| keep.awaits_check(at.member(), row))
         };
         let mut elements = Vec::with_capacity(range.len());
@@ -2252,7 +2287,6 @@ impl CombinedResourceList {
     fn render_members(&self, theme: &Theme) -> impl IntoElement {
         let list = &self.shown.list;
         let chosen = &self.query.clusters;
-        let gaps = self.gaps();
         h_flex()
             .id("combined-members")
             .flex_wrap()
@@ -2267,6 +2301,7 @@ impl CombinedResourceList {
                 let cluster = member.cluster().to_owned();
                 let active = chosen.contains(&cluster);
                 let signed_out = self.help.signed_out.contains(&cluster);
+                let count = self.member_count(i);
                 h_flex()
                     .id(SharedString::from(format!("member-{cluster}")))
                     .aria_label(member.display_name().to_owned())
@@ -2290,8 +2325,8 @@ impl CombinedResourceList {
                         div()
                             .text_color(theme.muted_foreground)
                             .font_features(tabular_figures())
-                            .child(self.member_count(i))
-                            .test_text(self.member_count(i)),
+                            .child(count.clone())
+                            .test_text(count),
                     )
                     .children(
                         self.member_problems(&cluster)
@@ -2303,7 +2338,7 @@ impl CombinedResourceList {
                         None => state_chip(member.state(), self.shown.feeds[i], theme),
                     })
                     .when(
-                        member.row_count() > 0 && gaps[i].is_some_and(Gap::is_older),
+                        member.row_count() > 0 && keeps_older_rows(member.state()),
                         |el| el.child(members::older_rows(&cluster, theme)),
                     )
                     .children(self.help.chip_action(&cluster, member.display_name()))
@@ -2412,7 +2447,12 @@ impl CombinedResourceList {
         if !self.view_ready || self.out_of_date() {
             return Some(EmptyState::Loading);
         }
-        model::empty_state(&self.shown, &self.view, &self.query.clusters, &self.gaps())
+        model::empty_state(
+            &self.shown,
+            &self.view,
+            &self.applied.query.clusters,
+            &self.message_gaps(),
+        )
     }
 
     fn placeholder(&self, theme: &Theme) -> Option<AnyElement> {
@@ -2468,7 +2508,7 @@ struct Computed {
     awaiting: usize,
     /// Old ReplicaSet revisions left out of the view.
     old_revisions_hidden: usize,
-    tallies: Vec<Option<Tally>>,
+    applied: Applied,
 }
 
 /// `hide_old`: leave out old ReplicaSet revisions, as a single cluster's list does, all but the
@@ -2567,7 +2607,11 @@ fn compute_view(
         })
         .collect();
     Computed {
-        tallies,
+        applied: Applied {
+            query: query.clone(),
+            keep: keep.cloned(),
+            tallies,
+        },
         view,
         one_namespace: query.namespaces.len() == 1,
         measured,
@@ -2686,6 +2730,7 @@ impl Render for CombinedResourceList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Column widths are laid out at the default text size and drawn scaled with the text.
         self.zoom = text_size::zoom(window);
+        self.revealing = false;
         let available = self.width_probe.available(self.zoom);
         self.laid_out_width = available;
         self.drawn = self.layout(available);

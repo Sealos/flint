@@ -22,6 +22,7 @@ use flint_core::{
 
 use super::list_usage_bar::{self, Bar, NODE_LABELS, POD_LABELS, Scale};
 use super::list_usage_workloads::{OwnerChain, Totals, WorkloadTotals};
+use super::menu_fit::shorten;
 
 /// Detail lines retain their explicit label for an unreported value.
 pub(in crate::ui) const UNKNOWN_TEXT: &str = "unknown";
@@ -240,6 +241,9 @@ impl UsageInterest {
     }
 }
 
+/// The most of a cluster's error a sentence about several clusters quotes. Its cells say it all.
+const MAX_ERROR_CHARS: usize = 80;
+
 /// Why the metrics API, though the cluster serves it, gives no current values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::ui) enum MetricsGap {
@@ -273,13 +277,17 @@ impl MetricsGap {
         }
     }
 
-    /// The same for a list over several clusters, before the names of those it is true of.
-    pub(in crate::ui) fn members_text(&self) -> &'static str {
+    /// The same for a list over several clusters, which `names` are those it is true of.
+    pub(in crate::ui) fn members_text(&self, names: &str) -> String {
         match self {
-            Self::Forbidden => "No permission to read metrics on",
-            Self::Failed(_) => "The last metrics read failed on",
-            Self::TooLarge => "More metrics than Flint reads on",
-            Self::Stopped => "Flint stopped reading metrics on",
+            Self::Forbidden => format!("No permission to read metrics on {names}."),
+            Self::Failed(error) => {
+                let error = shorten(&error.to_string(), MAX_ERROR_CHARS);
+                let error = error.trim_end_matches('.');
+                format!("The last metrics read failed on {names}: {error}.")
+            }
+            Self::TooLarge => format!("More metrics than Flint reads on {names}."),
+            Self::Stopped => format!("Flint stopped reading metrics on {names}."),
         }
     }
 }

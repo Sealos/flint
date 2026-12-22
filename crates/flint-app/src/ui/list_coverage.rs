@@ -1,12 +1,10 @@
 //! Which members of a set's list were not read in full and currently, and why, so that a short
 //! or empty list over several clusters never reads as a complete answer.
 
-use std::collections::HashMap;
-
-use flint_core::{ClusterId, NamespaceLimit, SyncState};
+use flint_core::{NamespaceLimit, SyncState};
 
 use super::list_model::combined::CombinedSource;
-use super::set_members::MemberCause;
+use super::set_members::{MemberCause, MemberHelp};
 
 /// Why a member's rows are not all of its current ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,22 +15,29 @@ pub(in crate::ui) enum Gap {
     CheckingAccess,
     NoAccess,
     Failed,
-    NotServed,
+    /// Its discovery cannot say whether it serves the kind, so nothing is listed.
+    Unconfirmed,
     /// Its account may list only some namespaces, or some were left out.
     SomeNamespaces,
     /// The set knows what keeps the member from being read.
     Member(MemberCause),
+    /// With only problems asked for: they were not checked on it.
+    ProblemsUnchecked,
+    /// With only problems asked for: it has some, and the list does not hold their rows yet.
+    ProblemRowsMissing,
 }
 
 impl Gap {
     /// The gap of a member in `state`, for rows of `namespaces` (all when empty). `cause` is what
     /// the set knows of the member: it says more than the state of a list that is not current,
-    /// and nothing about one that is.
+    /// and nothing about one that is. `unconfirmed`: its discovery cannot vouch for the kind. A
+    /// member that does not serve the kind has no gap: it holds none of its rows.
     pub(in crate::ui) fn of(
         state: &SyncState,
         limit: Option<&NamespaceLimit>,
         namespaces: &[String],
         cause: Option<MemberCause>,
+        unconfirmed: bool,
     ) -> Option<Self> {
         if state.is_current() {
             let limit = limit?;
@@ -44,6 +49,10 @@ impl Gap {
             return Some(Self::Member(cause));
         }
         Some(match state {
+            SyncState::Idle | SyncState::Loading | SyncState::Unavailable if unconfirmed => {
+                Self::Unconfirmed
+            }
+            SyncState::Unavailable => return None,
             SyncState::Loading => Self::Loading,
             SyncState::RetryingRefusal { .. } if state.is_checking_access() => Self::CheckingAccess,
             SyncState::Reconnecting { .. } | SyncState::RetryingRefusal { .. } => {
@@ -51,19 +60,16 @@ impl Gap {
             }
             SyncState::Failed { .. } if state.is_no_access() => Self::NoAccess,
             SyncState::Failed { .. } => Self::Failed,
-            SyncState::Unavailable => Self::NotServed,
             SyncState::Idle | SyncState::Synced => Self::NotRead,
         })
     }
 
-    /// Whether the member's first answer is still on its way.
+    /// Whether the member's rows are still on their way.
     pub(in crate::ui) fn is_loading(self) -> bool {
-        matches!(self, Self::Loading | Self::NotRead)
-    }
-
-    /// Whether any rows the member shows are from an older read.
-    pub(in crate::ui) fn is_older(self) -> bool {
-        self != Self::SomeNamespaces
+        matches!(
+            self,
+            Self::Loading | Self::NotRead | Self::ProblemRowsMissing
+        )
     }
 
     pub(in crate::ui) fn text(self) -> &'static str {
@@ -74,18 +80,31 @@ impl Gap {
             Self::CheckingAccess => "Checking access",
             Self::NoAccess => "No access",
             Self::Failed => "Could not be listed",
-            Self::NotServed => "Does not serve this kind",
+            Self::Unconfirmed => "Not confirmed to serve this kind",
             Self::SomeNamespaces => "Only some namespaces listed",
             Self::Member(cause) => cause.line(),
+            Self::ProblemsUnchecked => "Problems not checked",
+            Self::ProblemRowsMissing => "Has problems whose rows are not in the list yet",
         }
     }
+}
+
+/// Whether a list in `state` keeps the rows of an earlier read. One that is loading does not:
+/// the namespaces it has rows of are current, and others are still to come.
+pub(in crate::ui) fn keeps_older_rows(state: &SyncState) -> bool {
+    matches!(
+        state,
+        SyncState::Reconnecting { .. }
+            | SyncState::RetryingRefusal { .. }
+            | SyncState::Failed { .. }
+    )
 }
 
 /// Each member's gap, in the order of `source`'s members.
 pub(in crate::ui) fn gaps(
     source: &CombinedSource,
     namespaces: &[String],
-    causes: &HashMap<ClusterId, MemberCause>,
+    help: &MemberHelp,
 ) -> Vec<Option<Gap>> {
     source
         .list
@@ -97,7 +116,8 @@ pub(in crate::ui) fn gaps(
                 member.state(),
                 coverage.limit.as_deref(),
                 namespaces,
-                causes.get(member.cluster()).copied(),
+                help.causes.get(member.cluster()).copied(),
+                help.unconfirmed.contains(member.cluster()),
             )
         })
         .collect()
@@ -105,9 +125,9 @@ pub(in crate::ui) fn gaps(
 
 /// Names the members behind each reason: "prod-eu, prod-us: Still loading. dev: No access."
 pub(in crate::ui) fn reasons_text<'a>(
-    members: impl IntoIterator<Item = (&'a str, String)>,
+    members: impl IntoIterator<Item = (&'a str, &'static str)>,
 ) -> Option<String> {
-    let mut by_reason: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut by_reason: Vec<(&str, Vec<&str>)> = Vec::new();
     for (name, reason) in members {
         match by_reason.iter_mut().find(|(known, _)| *known == reason) {
             Some((_, names)) => names.push(name),
@@ -135,7 +155,7 @@ mod tests {
         };
         let gap = |limit: Option<&NamespaceLimit>, namespaces: &[&str]| {
             let namespaces: Vec<String> = namespaces.iter().map(|n| (*n).to_owned()).collect();
-            Gap::of(&SyncState::Synced, limit, &namespaces, None)
+            Gap::of(&SyncState::Synced, limit, &namespaces, None, false)
         };
         assert_eq!(gap(None, &[]), None);
         assert_eq!(gap(Some(&limit), &[]), Some(Gap::SomeNamespaces));
@@ -148,24 +168,43 @@ mod tests {
     #[test]
     fn a_known_cause_explains_a_list_that_is_not_current_and_no_other() {
         let cause = Some(MemberCause::Paused);
-        assert_eq!(Gap::of(&SyncState::Synced, None, &[], cause), None);
+        assert_eq!(Gap::of(&SyncState::Synced, None, &[], cause, false), None);
         assert_eq!(
-            Gap::of(&SyncState::Idle, None, &[], cause),
+            Gap::of(&SyncState::Idle, None, &[], cause, false),
             Some(Gap::Member(MemberCause::Paused))
         );
         assert!(!Gap::Member(MemberCause::Paused).is_loading());
         assert_eq!(
-            Gap::of(&SyncState::Idle, None, &[], None),
+            Gap::of(&SyncState::Idle, None, &[], None, false),
             Some(Gap::NotRead)
         );
     }
 
     #[test]
+    fn a_member_without_the_kind_has_a_gap_only_while_that_is_not_confirmed() {
+        let gap = |state: SyncState, unconfirmed| Gap::of(&state, None, &[], None, unconfirmed);
+        assert_eq!(gap(SyncState::Unavailable, false), None);
+        for state in [SyncState::Unavailable, SyncState::Idle, SyncState::Loading] {
+            assert_eq!(gap(state, true), Some(Gap::Unconfirmed));
+        }
+        assert_eq!(gap(SyncState::Synced, true), None);
+        assert!(!Gap::Unconfirmed.is_loading());
+    }
+
+    #[test]
+    fn only_a_state_that_keeps_an_earlier_read_has_older_rows() {
+        assert!(keeps_older_rows(&SyncState::Reconnecting { error: None }));
+        // Some namespaces of a limited list are current, others still to come.
+        assert!(!keeps_older_rows(&SyncState::Loading));
+        assert!(!keeps_older_rows(&SyncState::Synced));
+    }
+
+    #[test]
     fn members_with_one_reason_are_named_together() {
         let text = reasons_text([
-            ("prod-eu", "Still loading".to_owned()),
-            ("dev", "No access".to_owned()),
-            ("prod-us", "Still loading".to_owned()),
+            ("prod-eu", "Still loading"),
+            ("dev", "No access"),
+            ("prod-us", "Still loading"),
         ]);
         assert_eq!(
             text.as_deref(),

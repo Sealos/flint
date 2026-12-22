@@ -702,6 +702,12 @@ impl MemberFilter {
             .is_none_or(|problems| problems.keeps(self.kind, row))
     }
 
+    /// A member's problems in `namespaces`, as [`ProblemFilter::member_badge`] counts them.
+    pub fn badge(&self, member: usize, namespaces: &[String]) -> Option<ProblemBadge> {
+        let problems = self.members.get(member).cloned().unwrap_or_default();
+        badge(self.kind, &[problems], namespaces)
+    }
+
     /// Whether `row` is kept only because the feed has not judged it yet.
     pub fn awaits_check(&self, member: usize, row: &Row) -> bool {
         self.members

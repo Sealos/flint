@@ -285,7 +285,9 @@ fn unread_metrics_name_the_members_behind_each_reason() {
     let source = CombinedSource::with_usage(members.collect(), &sources).unwrap();
     assert_eq!(
         source.usage.hint.as_deref(),
-        Some("No permission to read metrics on a, b. The last metrics read failed on c.")
+        Some(
+            "No permission to read metrics on a, b. The last metrics read failed on c: timed out."
+        )
     );
     let view = source.list.compute(&CombinedQuery::default(), 0);
     let hovers: Vec<String> = view
@@ -393,4 +395,216 @@ async fn groups_can_come_worst_first(cx: &mut TestAppContext) {
     // By name again.
     click(cx, window, "toggle-groups-worst-first");
     assert_eq!(groups(cx), ["a-healthy", "b-unchecked", "c-failing"]);
+}
+
+// #1454: every state and every cause that keeps a member from being read is named, whatever the
+// other member answered. One that does not serve the kind holds no match, so it leaves no gap.
+#[gpui_kit::test]
+async fn the_message_names_each_state_and_cause(cx: &mut TestAppContext) {
+    use flint_core::handle::FailedNext;
+
+    let (window, list) = open(cx, with_staging(&[], SyncState::Synced));
+    search(cx, &list, "nothing");
+    let checking = SyncState::RetryingRefusal {
+        error: "forbidden".into(),
+        cause: Some(RefusalCause::Denied),
+    };
+    let causes = [
+        MemberCause::Removed,
+        MemberCause::Provisional,
+        MemberCause::Moved,
+        MemberCause::Paused,
+        MemberCause::SignIn,
+        MemberCause::Failed(FailedNext::Retry),
+        MemberCause::Disconnected,
+        MemberCause::Changed,
+    ];
+    let cases = causes
+        .map(|cause| (SyncState::Idle, Some(cause), Some(cause.line())))
+        .into_iter()
+        .chain([
+            (SyncState::Idle, None, Some("Not read")),
+            (checking, None, Some("Checking access")),
+            (SyncState::Unavailable, None, None),
+        ]);
+    for (unread, cause, why) in cases {
+        list.update(cx, |list, cx| {
+            let help = MemberHelp {
+                causes: cause
+                    .map(|cause| ("ctx-staging".to_owned(), cause))
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            };
+            list.set_member_help(help, cx);
+            list.set_source(with_staging(&[], unread), cx);
+        });
+        let hidden = "2 hidden by the namespace or text filter.";
+        let (placeholder, title, detail) = match why {
+            Some(why) => (
+                "no_match_in_part",
+                "No Pods match the filters on 1 of 2 clusters",
+                format!("{hidden} staging: {why}."),
+            ),
+            None => ("no_match", "No Pods match the filters", hidden.to_owned()),
+        };
+        assert_eq!(state(cx, &list).placeholder, Some(placeholder), "{why:?}");
+        assert_eq!(message(cx, window), (title.to_owned(), detail));
+    }
+
+    // A member that lists only some namespaces.
+    let some = member(
+        limited(prod(&[("api", "Running")]), &["default"], 3),
+        "prod",
+        None,
+    );
+    list.update(cx, |list, cx| {
+        list.set_source(CombinedSource::new(vec![some]).unwrap(), cx)
+    });
+    assert_eq!(
+        message(cx, window),
+        (
+            "No Pods match the filters in what was read".to_owned(),
+            "1 hidden by the namespace or text filter. prod: Only some namespaces listed."
+                .to_owned()
+        )
+    );
+}
+
+// The problem feed can be ahead of the list: a problem whose row is not there yet is not "none".
+#[gpui_kit::test]
+async fn a_problem_without_its_row_is_not_called_no_problem(cx: &mut TestAppContext) {
+    let (window, list) = open(cx, with_staging(&[], SyncState::Synced));
+    let healthy = ClusterProblems::read(Some(&super::super::super::problems_tests::healthy()));
+    set_problems(
+        cx,
+        &list,
+        true,
+        vec![
+            (
+                "ctx-prod",
+                checked_with_pod("new", "uid-new", &["uid-api", "uid-web"]),
+            ),
+            ("ctx-staging", healthy),
+        ],
+    );
+    assert_eq!(
+        message(cx, window),
+        (
+            "No problems found in Pods on 1 of 2 clusters".to_owned(),
+            "Turn off Problems to see every row. prod: Has problems whose rows are not in the \
+             list yet."
+                .to_owned()
+        )
+    );
+}
+
+// Until the rows of a changed setting are there, the message is about the rows that are.
+#[gpui_kit::test]
+async fn the_message_keeps_to_the_settings_its_rows_were_computed_with(cx: &mut TestAppContext) {
+    let (_window, list) = open(cx, with_staging(&[], SyncState::Synced));
+    let healthy = || ClusterProblems::read(Some(&super::super::super::problems_tests::healthy()));
+    let judged = checked_with_pod("web", "uid-web", &["uid-api"]);
+    search(cx, &list, "api");
+    set_problems(
+        cx,
+        &list,
+        true,
+        vec![("ctx-prod", judged), ("ctx-staging", healthy())],
+    );
+    let said = |list: &CombinedResourceList| {
+        let empty = list.empty_state().expect("no rows");
+        (empty, list.empty_text(empty), list.member_count(0))
+    };
+    let before = list.read_with(cx, |list, _| said(list));
+    assert_eq!(before.2, "0 of 2");
+    // Read at once, before anything is computed again.
+    list.update(cx, |list, cx| {
+        list.problems.toggle();
+        list.recompute(cx);
+        assert_eq!(said(list), before);
+        list.problems.toggle();
+        list.toggle_cluster_filter("ctx-staging", cx);
+        assert_eq!(said(list), before);
+        list.query.text.clear();
+        assert_eq!(said(list), before);
+    });
+}
+
+// The keys act from the selected row, so groups that change places keep it on screen.
+#[gpui_kit::test]
+async fn the_selected_row_stays_on_screen_when_its_group_moves(cx: &mut TestAppContext) {
+    let names: Vec<String> = (0..40).map(|i| format!("pod-{i:02}")).collect();
+    let rows: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "ok")).collect();
+    let source = CombinedSource::new(
+        ["ctx-a", "ctx-b"]
+            .map(|cluster| {
+                let pods = snapshot(cluster, "Status", &rows, SyncState::Synced);
+                member(pods, cluster, None)
+            })
+            .into(),
+    )
+    .unwrap();
+    let (window, list) = open(cx, source);
+    list.update(cx, |list, cx| list.set_group_by_cluster(true, cx));
+    let healthy = || ClusterProblems::read(Some(&super::super::super::problems_tests::healthy()));
+    let failing = || checked_with_pod("pod-00", "uid-pod-00", &[]);
+    set_problems(
+        cx,
+        &list,
+        false,
+        vec![("ctx-a", failing()), ("ctx-b", healthy())],
+    );
+    click(cx, window, "toggle-groups-worst-first");
+    click(cx, window, "row-ctx-a/uid-pod-03");
+    let on_screen = |cx: &mut TestAppContext| {
+        // The scroll is worked out while one frame is drawn, and the rows follow in the next.
+        label(cx, window, "rows");
+        label(cx, window, "row-ctx-a/uid-pod-03").is_some()
+    };
+    assert!(on_screen(cx));
+    // b is the worse one now, so its 40 rows come above.
+    set_problems(
+        cx,
+        &list,
+        false,
+        vec![("ctx-a", healthy()), ("ctx-b", failing())],
+    );
+    assert!(on_screen(cx), "after a new problem");
+    click(cx, window, "toggle-groups-worst-first");
+    assert!(on_screen(cx), "after ordering by name");
+}
+
+// Worst First says nothing of a kind without problem rules, so it cannot be set there unseen.
+#[gpui_kit::test]
+async fn worst_first_is_not_set_on_a_kind_without_problems(cx: &mut TestAppContext) {
+    let mut shown = (*snapshot("ctx-prod", "Data", &[("a", "1")], SyncState::Synced)).clone();
+    shown.kind = flint_core::KindId::new("", "configmaps");
+    let (window, list) = open(cx, one(Arc::new(shown)));
+    window
+        .update(cx, |_, window, cx| {
+            list.update(cx, |list, cx| {
+                list.on_worst_first(&super::super::ToggleGroupsWorstFirst, window, cx);
+            });
+        })
+        .unwrap();
+    assert!(!list.read_with(cx, |list, _| list.worst_first
+        || list.query.group_by_cluster));
+}
+
+// With Worst First on, new problems filter the rows again only if they can move a group.
+#[gpui_kit::test]
+async fn new_problems_compute_nothing_while_the_list_is_not_grouped(cx: &mut TestAppContext) {
+    let (window, list) = open(cx, with_staging(&[], SyncState::Synced));
+    list.update(cx, |list, cx| list.set_group_by_cluster(true, cx));
+    cx.run_until_parked();
+    click(cx, window, "toggle-groups-worst-first");
+    let failing = || vec![("ctx-prod", checked_with_pod("web", "uid-web", &["uid-api"]))];
+    let grouped = computes(cx, &list);
+    set_problems(cx, &list, false, failing());
+    assert_eq!(computes(cx, &list), grouped + 1);
+    list.update(cx, |list, cx| list.set_group_by_cluster(false, cx));
+    let flat = computes(cx, &list);
+    set_problems(cx, &list, false, Vec::new());
+    assert_eq!(computes(cx, &list), flat);
 }
