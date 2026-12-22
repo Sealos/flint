@@ -65,8 +65,7 @@ impl Segment {
             CoverageFilter::Checked => "fully checked",
             CoverageFilter::Partial => "partly checked",
             CoverageFilter::Starting => "starting",
-            CoverageFilter::SignIn if count == 1 => "needs sign-in",
-            CoverageFilter::SignIn => "need sign-in",
+            CoverageFilter::SignIn => super::keep_watching::SIGN_IN_NEEDED,
             CoverageFilter::Unavailable => "unavailable",
             CoverageFilter::Unchecked => "not checked",
         };
@@ -125,7 +124,7 @@ pub(super) fn health(coverage: &FleetCoverage, problems: &CrossClusterProblems) 
     segments
 }
 
-/// "5 watched · 3 fully checked · 2 need sign-in".
+/// "5 watched · 3 fully checked · 2 sign-in needed".
 pub(super) fn coverage(coverage: &FleetCoverage) -> Vec<Segment> {
     [
         CoverageFilter::All,
@@ -424,7 +423,7 @@ mod tests {
         let segments = coverage(&none_checked);
         assert_eq!(
             line(&segments),
-            "1 watched · 0 fully checked · 1 needs sign-in"
+            "1 watched · 0 fully checked · 1 sign-in needed"
         );
         assert_eq!(segments[1].target, None);
         assert!(segments[2].target.is_some());
@@ -436,7 +435,7 @@ mod tests {
         let warns: Vec<bool> = segments.iter().map(|s| s.severity.is_some()).collect();
         assert_eq!(
             line(&segments),
-            "7 watched · 2 fully checked · 1 partly checked · 1 starting · 2 need sign-in · 1 unavailable"
+            "7 watched · 2 fully checked · 1 partly checked · 1 starting · 2 sign-in needed · 1 unavailable"
         );
         assert_eq!(warns, [false, false, true, false, true, true]);
     }

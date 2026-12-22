@@ -314,7 +314,7 @@ fn names_uncovered_clusters_and_qualifies_an_empty_list(cx: &mut TestAppContext)
         let status = window.try_find("cross-cluster-problem-status").unwrap();
         assert_eq!(
             status.label(),
-            Some("No problems in the parts that could be checked.")
+            Some("No problems in what could be checked.")
         );
     })
     .unwrap();
@@ -450,10 +450,7 @@ fn a_cluster_stays_covered_when_its_last_problem_clears() {
     let list = CrossClusterProblems::build([("east", Some(&cleared))], at(180));
     assert!(list.view_state().not_covered.is_empty());
     let state = list.view_state();
-    assert_eq!(
-        state.status,
-        "No problems in the parts that could be checked."
-    );
+    assert_eq!(state.status, "No problems in what could be checked.");
     assert_eq!(state.partial, ["east"]);
 }
 
@@ -469,10 +466,7 @@ fn no_problems_found_only_when_every_cluster_was_fully_checked() {
     // One cluster with no data: the empty list says what was checked, and names the other.
     let gap = CrossClusterProblems::build([("east", Some(&east)), ("west", None)], at(180));
     let state = gap.view_state();
-    assert_eq!(
-        state.status,
-        "No problems in the parts that could be checked."
-    );
+    assert_eq!(state.status, "No problems in what could be checked.");
     assert_eq!(state.not_covered, ["west"]);
 }
 
@@ -620,10 +614,7 @@ fn a_cluster_with_unverified_alerts_is_not_called_fully_checked() {
     let list = CrossClusterProblems::build([("east", Some(&east))], at(180));
     let state = list.view_state();
     assert_eq!(state.partial, ["east"]);
-    assert_eq!(
-        state.status,
-        "No problems in the parts that could be checked."
-    );
+    assert_eq!(state.status, "No problems in what could be checked.");
 }
 
 // covers UP-103: a workload with problem rows on several clusters is one group, each cluster once,

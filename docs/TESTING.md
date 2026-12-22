@@ -35,7 +35,8 @@ Whole-window tests open the workspace over kubeconfig contexts on 127.0.0.1 (hel
 default there are two: `alpha`, whose server accepts connections and never answers (so its views stay up), and `beta`,
 whose server refuses them. Nothing outside the test process is reached. The tests drive the app through registered
 actions, clicks and keys, and check that the three agree. Every click handler must perform a registered action;
-`scripts/check-click-actions.sh` enforces this in CI, and that every button has an accessible name.
+`scripts/check-click-actions.sh` enforces this in CI, and that every button has an accessible name. `scripts/check-button-labels.sh` fails on a literal
+button label that is not Title Case, apart from the few in `scripts/button-label-exceptions.txt`.
 
 What the silent server cannot send, a test feeds in by hand:
 
@@ -647,6 +648,9 @@ KUBECONFIG=.dev/kubeconfig FLINT_TEST_KUBECONFIG=.dev/kubeconfig FLINT_CONFIG_DI
 The nightly run also sets `FLINT_TEST_SLOW=1`, so the API-server restart test (UP-27) runs there. Under `CI`, the
 live-list latency bound is 5 s instead of 2 s (`FLINT_TEST_LATENCY_MS` overrides it).
 The app load test (UP-26) also bounds the p95 latency of a key press during the burst, apart from the live-list bound: 500 ms, 1.5 s under `CI` (`FLINT_TEST_INPUT_LATENCY_MS` overrides it). The slowest key must stay under the live-list bound. Keys sent after convergence are reported separately and not gated on latency.
+`release_memory::release_build_with_a_large_list` reads a release build's memory from outside, with no automation channel
+(`docs/BENCHMARK.md`, "Release build"). It builds with `--release`, so it skips itself, and says so, unless the command
+line names `release_memory`.
 
 **Pinned versions.** The kind node image (`NODE_IMAGE` in `scripts/dev-cluster.sh`, also used by CI), metrics-server
 and the podinfo chart (top of `scripts/cluster-fixtures.sh`) and the kind version in the workflow are pinned. To bump

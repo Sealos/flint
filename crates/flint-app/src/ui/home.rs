@@ -51,7 +51,8 @@ pub(super) const HOME_PAD_X: f32 = 24.;
 pub(super) struct HomePlan {
     /// Kept watching (in any state but off), with that state.
     pub watched: Vec<(String, KeepWatching)>,
-    pub unwatched: Vec<String>,
+    /// Sidebar positions and the coverage read when partitioning this render.
+    pub unwatched: Vec<(usize, Coverage)>,
 }
 
 /// Splits `clusters` (in sidebar order, with their keep-watching state and their state in the
@@ -61,9 +62,9 @@ pub(super) fn plan<'a>(
     clusters: impl IntoIterator<Item = (&'a str, KeepWatching, Coverage)>,
 ) -> HomePlan {
     let mut plan = HomePlan::default();
-    for (cluster, status, coverage) in clusters {
+    for (index, (cluster, status, coverage)) in clusters.into_iter().enumerate() {
         if status == KeepWatching::Off && !coverage.watching() {
-            plan.unwatched.push(cluster.to_owned());
+            plan.unwatched.push((index, coverage));
         } else {
             plan.watched.push((cluster.to_owned(), status));
         }
@@ -870,7 +871,7 @@ pub(super) fn sign_in_button(target: &CardSignIn, shown: &str, on_sign_in: &OnSi
     )))
     .xsmall()
     .primary()
-    .label("Sign in once")
+    .label("Sign In Once")
     .accessibility_label(format!("Sign in once to {shown}"))
     .tooltip(format!(
         "Run {shown}'s sign-in command once, now. {}",
@@ -888,7 +889,7 @@ pub(super) fn disabled_sign_in_button(cluster: &str, shown: &str, why: &'static 
     Button::new(SharedString::from(format!("home-sign-in-{cluster}")))
         .xsmall()
         .outline()
-        .label("Sign in once")
+        .label("Sign In Once")
         .accessibility_label(format!("Sign in once to {shown}, unavailable"))
         .disabled(true)
         .tooltip(why)
@@ -1754,7 +1755,7 @@ pub(super) fn render(
                     Button::new("home-filter-clear")
                         .xsmall()
                         .ghost()
-                        .label("Clear filters")
+                        .label("Clear Filters")
                         .accessibility_label("Clear Home filters")
                         .tooltip("Reset Home severity, coverage, version and set filters.")
                         .on_click(registry::on_click(ClearHomeFilters)),
@@ -2121,7 +2122,29 @@ mod tests {
                 ("moved".to_owned(), KeepWatching::Paused),
             ]
         );
-        assert_eq!(plan.unwatched, ["pinned", "dev"]);
+        assert_eq!(
+            plan.unwatched
+                .iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>(),
+            [0, 2]
+        );
+    }
+
+    #[test]
+    fn large_home_keeps_sidebar_positions_and_coverage_across_watched_gaps() {
+        let names: Vec<_> = (0..1000).map(|i| format!("ctx-{i}")).collect();
+        let plan = plan(names.iter().enumerate().map(|(i, name)| {
+            let status = if i % 50 == 0 {
+                KeepWatching::Watching
+            } else {
+                KeepWatching::Off
+            };
+            (name.as_str(), status, Coverage::Idle)
+        }));
+        assert_eq!(plan.unwatched.len(), 980);
+        assert_eq!(plan.unwatched[49], (51, Coverage::Idle));
+        assert_eq!(plan.unwatched[979], (999, Coverage::Idle));
     }
 
     #[test]
@@ -2131,7 +2154,10 @@ mod tests {
             ("b", KeepWatching::Off, Coverage::Idle),
         ]);
         assert!(plan.watched.is_empty());
-        assert_eq!(plan.unwatched, ["a", "b"]);
+        assert_eq!(
+            plan.unwatched,
+            [(0, Coverage::NotWatched), (1, Coverage::Idle)]
+        );
     }
 
     // #1261: a cluster turned off for the session but read as the selected cluster or a set's
@@ -2186,7 +2212,7 @@ mod tests {
             ("left", KeepWatching::Off, Coverage::Idle),
         ]);
         assert_eq!(plan.watched, [("selected".to_owned(), KeepWatching::Off)]);
-        assert_eq!(plan.unwatched, ["left"]);
+        assert_eq!(plan.unwatched, [(1, Coverage::Idle)]);
     }
 
     // #1296: the note says what the row's buttons do, and never asks to select the cluster: with
@@ -3455,7 +3481,7 @@ mod tests {
 
         assert_eq!(
             coverage.line(),
-            "8 watched · 2 fully checked · 1 partly checked · 1 starting · 2 need sign-in · 2 unavailable"
+            "8 watched · 2 fully checked · 1 partly checked · 1 starting · 2 sign-in needed · 2 unavailable"
         );
     }
 
@@ -3749,7 +3775,7 @@ mod tests {
         let coverage = FleetCoverage::of(&views(&cards));
         assert_eq!(
             coverage.line(),
-            "2 watched · 1 fully checked · 1 needs sign-in"
+            "2 watched · 1 fully checked · 1 sign-in needed"
         );
     }
 

@@ -670,8 +670,8 @@ impl Filters {
 
 fn acknowledge_label<'a>(rows: impl Iterator<Item = &'a Row>) -> String {
     match rows.filter(|row| row.snoozed).count() {
-        0 => "Acknowledge all".into(),
-        n => format!("Acknowledge all (including {n} snoozed)"),
+        0 => "Acknowledge All".into(),
+        n => format!("Acknowledge All (including {n} snoozed)"),
     }
 }
 
@@ -705,7 +705,7 @@ pub(in crate::ui) fn render(
             Button::new("alerts-back")
                 .xsmall()
                 .tab_stop(true)
-                .label("Back to alerts")
+                .label("Back to Alerts")
                 .on_click(registry::on_click(CloseAlertHistory)),
         );
     } else {
@@ -752,7 +752,7 @@ pub(in crate::ui) fn render(
                     .xsmall()
                     .ghost()
                     .tab_stop(true)
-                    .label("Clear filters")
+                    .label("Clear Filters")
                     .on_click(registry::on_click(ClearAlertFilters)),
             );
         if center.view_count() > 0 {
@@ -850,7 +850,7 @@ pub(in crate::ui) fn render(
                     Button::new(SharedString::from(format!("alert-history-{}", row.tag)))
                         .xsmall()
                         .tab_stop(true)
-                        .label("Incident history")
+                        .label("Incident History")
                         .on_click(registry::on_click(ShowAlertHistory { tag })),
                 );
             }
@@ -883,7 +883,7 @@ pub(in crate::ui) fn render(
             Button::new("alerts-copy-handover")
                 .xsmall()
                 .tab_stop(true)
-                .label("Copy handover")
+                .label("Copy Handover")
                 .tooltip("Copy a sanitized summary of the visible incidents")
                 // not-an-action: only an explicit click copies this selection.
                 .on_click(move |_, _, cx| {

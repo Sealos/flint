@@ -157,6 +157,13 @@ fn jitter_fraction(entropy: u64) -> f64 {
     (z % 1000) as f64 / 4000.0
 }
 
+/// Bound headers and individual list pages separately from an established watch.
+async fn request<T>(future: impl Future<Output = Result<T, FetchError>>) -> Result<T, FetchError> {
+    tokio::time::timeout(Duration::from_secs(30), future)
+        .await
+        .unwrap_or_else(|_| Err(FetchError::Other("the API request timed out".into())))
+}
+
 enum StreamEnd {
     /// The server ended the stream (its timeout). Resume from the last resource version.
     Closed {
@@ -601,17 +608,9 @@ impl Engine {
                 {
                     // Not in all namespaces: list namespace by namespace until the
                     // all-namespaces list works again.
-                    self.merging = true;
-                    let all_again = self.run_namespaced(reason, RefusalCause::Denied).await;
-                    self.merging = false;
-                    if !all_again {
+                    if !self.fallback(reason, Feed::Watch).await {
                         return;
                     }
-                    self.store = Store::new(self.kind.namespaced).with_kind(&self.kind);
-                    self.denials = 0;
-                    // The merged rows go with the lanes; the full list loads afresh.
-                    self.set_state(SyncState::Loading);
-                    self.hub.set_objects(self.epoch, 0);
                     continue 'sync;
                 }
                 Err(e) => {
@@ -623,6 +622,7 @@ impl Engine {
             self.set_synced();
             backoff.reset();
             loop {
+                let from_initial = stream.is_some();
                 let mut events = match stream.take() {
                     Some(s) => s,
                     None => {
@@ -635,7 +635,7 @@ impl Engine {
                                 timeout_secs: self.config.watch_timeout_secs,
                             },
                         );
-                        match self.wait(fut).await {
+                        match self.wait(request(fut)).await {
                             Ok(s) => s,
                             Err(FetchError::Expired(_)) => {
                                 expiries += 1;
@@ -667,13 +667,22 @@ impl Engine {
                     }
                 };
                 // The watch resumed from a known resource version: the rows are current again.
-                retrying_watch = false;
-                self.watch_denials = 0;
-                self.set_feed(Feed::Watch);
-                self.set_synced();
+                // A 200 can still carry an immediate ERROR event. Only progress or a
+                // stable stream clears consecutive watch refusals.
+                if self.watch_denials == 0 {
+                    self.set_feed(Feed::Watch);
+                    self.set_synced();
+                }
                 let started = Instant::now();
                 let end = self.consume(&mut events, &mut rv, false).await;
-                let healthy = started.elapsed() >= Duration::from_secs(30);
+                let stable_secs = (self.config.watch_timeout_secs / 2).clamp(1, 30);
+                let healthy = started.elapsed() >= Duration::from_secs(stable_secs.into());
+                if healthy {
+                    self.watch_denials = 0;
+                }
+                if self.watch_denials == 0 {
+                    retrying_watch = false;
+                }
                 match end {
                     StreamEnd::Closed { events } => {
                         if healthy || events > 0 {
@@ -681,10 +690,16 @@ impl Engine {
                             relist_backoff.reset();
                             backoff.reset();
                             self.watch_retry.reset();
-                        } else if started.elapsed() < Duration::from_secs(1) {
-                            // A server closing streams at once would otherwise spin.
-                            let delay = backoff.next();
-                            self.pause(delay).await;
+                        } else if !from_initial {
+                            // A completed initial list can resume from its bookmark,
+                            // but must not reset backoff for repeatedly empty resumes.
+                            // A proxy can accept every watch and immediately close it.
+                            self.fail(
+                                FetchError::Other("the watch closed without progress".into()),
+                                &mut relist_backoff,
+                            )
+                            .await;
+                            continue 'sync;
                         }
                     }
                     StreamEnd::Expired => {
@@ -696,7 +711,7 @@ impl Engine {
                         continue 'sync;
                     }
                     StreamEnd::Failed(e @ (FetchError::Denied(_) | FetchError::NotFound(_))) => {
-                        match self.watch_refused(e, false).await {
+                        match self.watch_refused(e, retrying_watch).await {
                             Some(Some(polled)) => {
                                 rv = polled;
                                 retrying_watch = true;
@@ -747,7 +762,7 @@ impl Engine {
                 timeout_secs: self.config.watch_timeout_secs,
             },
         );
-        let mut stream = self.wait(fut).await?;
+        let mut stream = self.wait(request(fut)).await?;
         self.store.begin_resync();
         let mut rv = String::new();
         let result = match self.consume(&mut stream, &mut rv, true).await {
@@ -759,7 +774,7 @@ impl Engine {
                     let fut =
                         self.source
                             .list(&self.kind, self.namespace.as_deref(), Some(1), None);
-                    if let Ok(page) = self.wait(fut).await {
+                    if let Ok(page) = self.wait(request(fut)).await {
                         // Nothing is visible yet, so this never asks for a relist.
                         let _ = self.store.learn_columns(&page);
                     }
@@ -787,7 +802,7 @@ impl Engine {
                 Some(self.config.page_size),
                 token.take(),
             );
-            let page = match self.wait(fut).await {
+            let page = match self.wait(request(fut)).await {
                 Ok(p) => p,
                 Err(e) => {
                     self.store.abandon_resync();
@@ -831,7 +846,26 @@ impl Engine {
         let stall = self.config.watch_stall;
         let mut events = 0;
         loop {
-            let item = match self.wait(tokio::time::timeout(stall, stream.next())).await {
+            let next = tokio::time::timeout(stall, stream.next());
+            tokio::pin!(next);
+            // After a refusal, give a 200 response time to deliver an in-band error.
+            // Keep the original read and stall deadline for quiet, permitted watches.
+            let result = if !initial && self.watch_denials > 0 {
+                match self
+                    .wait(tokio::time::timeout(Duration::from_secs(1), &mut next))
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        self.set_feed(Feed::Watch);
+                        self.set_synced();
+                        self.wait(next).await
+                    }
+                }
+            } else {
+                self.wait(next).await
+            };
+            let item = match result {
                 Err(_) => return StreamEnd::Failed(FetchError::Other("the watch stalled".into())),
                 Ok(None) => return StreamEnd::Closed { events },
                 Ok(Some(item)) => item,
@@ -841,7 +875,17 @@ impl Engine {
                 Err(FetchError::Expired(_)) => return StreamEnd::Expired,
                 Err(e) => return StreamEnd::Failed(e),
             };
-            events += 1;
+            if matches!(
+                event.ty,
+                EventType::Added | EventType::Modified | EventType::Deleted | EventType::Bookmark
+            ) {
+                if !initial && self.watch_denials > 0 {
+                    self.set_feed(Feed::Watch);
+                    self.set_synced();
+                }
+                self.watch_denials = 0;
+                events += 1;
+            }
             let event_rv = event
                 .object
                 .metadata
@@ -920,6 +964,15 @@ impl Engine {
                     }
                     self.pause(jittered(self.config.poll_interval)).await;
                 }
+                Err(FetchError::Denied(reason))
+                    if self.denial_is_final() && self.scope.is_some() =>
+                {
+                    // A cluster-wide watch refusal says nothing about a namespace Role.
+                    let lanes = if retry_watch { Feed::Watch } else { Feed::Poll };
+                    if !self.fallback(reason, lanes).await {
+                        return None;
+                    }
+                }
                 Err(e) => self.fail(e, &mut backoff).await,
             }
         }
@@ -927,12 +980,29 @@ impl Engine {
 
     // --- namespace by namespace ----------------------------------------------------------
 
+    /// Keep the original feed mode when access requires one engine per namespace.
+    async fn fallback(&mut self, reason: String, feed: Feed) -> bool {
+        let original_feed = self.feed;
+        self.merging = true;
+        let restored = self.run_namespaced(reason, feed).await;
+        self.merging = false;
+        if restored {
+            self.store = Store::new(self.kind.namespaced).with_kind(&self.kind);
+            self.denials = 0;
+            self.set_feed(original_feed);
+            self.set_state(SyncState::Loading);
+            self.hub.set_objects(self.epoch, 0);
+        }
+        restored
+    }
+
     /// Lists and watches the kind in each namespace of the scope, one lane (an engine of its
     /// own) per namespace, and publishes the lanes' rows merged into one list. Follows the
     /// scope as it changes, and tries the all-namespaces list again now and then (the refusal
     /// may have been transient, or the user got more rights). Returns `true` when that list
     /// works again; lanes stop when this returns or the task stops.
-    async fn run_namespaced(&mut self, reason: String, cause: RefusalCause) -> bool {
+    async fn run_namespaced(&mut self, reason: String, feed: Feed) -> bool {
+        let cause = RefusalCause::Denied;
         let Some(mut scope) = self.scope.clone() else {
             return false;
         };
@@ -953,7 +1023,7 @@ impl Engine {
             lanes.retain(|ns, _| wanted.contains(ns));
             for ns in wanted.iter() {
                 if !lanes.contains_key(ns) {
-                    let lane = self.start_lane(ns.clone(), changed.clone());
+                    let lane = self.start_lane(ns.clone(), changed.clone(), feed);
                     lanes.insert(ns.clone(), lane);
                 }
             }
@@ -1031,7 +1101,7 @@ impl Engine {
                 },
                 _ = sleep_until(recheck_at) => {
                     let fut = self.source.list(&self.kind, None, Some(1), None);
-                    match fut.await {
+                    match request(fut).await {
                         Ok(_) => {
                             tracing::info!(cluster = %self.cluster, kind = %self.id,
                                 "allowed in all namespaces again");
@@ -1129,7 +1199,7 @@ impl Engine {
         });
     }
 
-    fn start_lane(&self, namespace: String, changed: Arc<Notify>) -> Lane {
+    fn start_lane(&self, namespace: String, changed: Arc<Notify>, feed: Feed) -> Lane {
         let hub = Arc::new(super::hub::Hub::child(
             self.cluster.clone(),
             self.id.clone(),
@@ -1139,6 +1209,7 @@ impl Engine {
         let mut loading =
             KindSnapshot::empty(self.cluster.clone(), self.id.clone(), SyncState::Loading);
         loading.namespaced = true;
+        loading.feed = feed;
         let epoch = hub.take_over(loading);
         let engine = Engine::new(
             self.cluster.clone(),
@@ -1151,7 +1222,7 @@ impl Engine {
         )
         .in_namespace(namespace, self.hub.clone());
         Lane {
-            task: tokio::spawn(engine.run(Feed::Watch)),
+            task: tokio::spawn(engine.run(feed)),
             hub,
             rx,
         }
@@ -1389,11 +1460,6 @@ fn merge_lanes(
                 shared_cause(denied.iter().map(|v| &v.state))
             },
         }
-    } else if open
-        .iter()
-        .any(|v| v.state == SyncState::Loading || v.state == SyncState::Idle)
-    {
-        SyncState::Loading
     } else if let Some(state) = most_troubled(open.iter().map(|v| &v.state)) {
         match state {
             // The message of the most useful lane, the cause of them all.
@@ -1403,6 +1469,11 @@ fn merge_lanes(
             },
             other => other.clone(),
         }
+    } else if open
+        .iter()
+        .any(|v| v.state == SyncState::Loading || v.state == SyncState::Idle)
+    {
+        SyncState::Loading
     } else if lagging {
         SyncState::Reconnecting { error: None }
     } else {
@@ -1904,6 +1975,14 @@ mod tests {
             .map(|(state, ns)| (ns.to_owned(), lane(state, &[], &cols, ns)))
             .collect();
         merge_lanes(&lanes, "forbidden", RefusalCause::Denied, true, true, None).state
+    }
+
+    #[tokio::test]
+    async fn a_loading_namespace_does_not_hide_a_disconnect() {
+        let down = SyncState::Reconnecting {
+            error: Some("offline".into()),
+        };
+        assert_eq!(merged_state(vec![SyncState::Loading, down.clone()]), down);
     }
 
     fn cause_of(state: &SyncState) -> Option<RefusalCause> {

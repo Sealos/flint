@@ -883,3 +883,68 @@ fn large_lists_share_their_rows() {
     assert_eq!(Arc::strong_count(&first), before);
     assert_eq!(std::mem::size_of::<RowRef>(), 8);
 }
+
+#[test]
+fn scope_samples_are_bounded_and_count_each_namespace_once() {
+    let list = two_clusters();
+    let (sample, count) = list.sample_scope(&["a".into(), "a".into(), "missing".into()], 10);
+    assert_eq!(count, 2);
+    assert_eq!(sample.len(), 2);
+    assert_ne!(sample[0].member(), sample[1].member());
+    assert!(
+        sample
+            .iter()
+            .all(|&at| list.row_info(at).unwrap().namespace == Some("a"))
+    );
+    let (sample, count) = list.sample_scope(&[], 2);
+    assert_eq!(count, 4);
+    assert_eq!(sample.len(), 2);
+    assert_ne!(sample[0].member(), sample[1].member());
+    assert_eq!(list.sample_scope(&[], 0), (vec![], 4));
+}
+
+#[test]
+fn scope_sample_includes_small_final_member_even_with_a_large_first_member() {
+    let list = list(vec![
+        snapshot(
+            "a",
+            vec![name_col(), ns_col()],
+            (0..100)
+                .map(|i| row("ns", &format!("pod-{i}"), &i.to_string(), &[]))
+                .collect(),
+        ),
+        snapshot(
+            "z",
+            vec![name_col(), ns_col()],
+            vec![row("ns", "long-final-name", "last", &[])],
+        ),
+    ]);
+    let (sample, count) = list.sample_scope(&[], 10);
+    assert_eq!(count, 101);
+    assert_eq!(sample.len(), 10);
+    assert_eq!(sample.iter().filter(|at| at.member() == 1).count(), 1);
+}
+
+#[test]
+fn scope_sample_spans_disjoint_namespaces_and_includes_cluster_scoped_rows() {
+    let pods = snapshot(
+        "pods",
+        vec![name_col(), ns_col()],
+        ["a", "b", "b", "c", "d", "d"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, ns)| row(ns, &format!("p{i}"), &i.to_string(), &[]))
+            .collect(),
+    );
+    let mut nodes = snapshot("nodes", vec![name_col()], vec![row("", "node", "n", &[])]);
+    Arc::make_mut(&mut nodes).namespaced = false;
+    let list = list(vec![pods, nodes]);
+    let (sample, count) = list.sample_scope(&["d".into(), "b".into()], 3);
+    assert_eq!(count, 5);
+    let mut names: Vec<_> = sample
+        .into_iter()
+        .map(|at| list.row_info(at).unwrap().name)
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["node", "p1", "p5"]);
+}

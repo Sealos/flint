@@ -180,7 +180,7 @@ pub fn retry_button<A: Action>(id: impl Into<ElementId>, action: A) -> Button {
 /// Copy error, on a failed shell or log tab: copies the tab's full error text.
 pub fn copy_error_button(id: impl Into<ElementId>) -> Button {
     Button::new(id)
-        .label("Copy error")
+        .label("Copy Error")
         .xsmall()
         .ghost()
         .tab_stop(false)

@@ -268,7 +268,7 @@ async fn filtering_and_snoozing_from_the_sidebar_affects_only_the_chosen_alert(
     assert!(t.find(cx, beta_actions.clone()).is_some());
     assert_eq!(
         t.label(cx, "alerts-ack-all").as_deref(),
-        Some("Acknowledge all")
+        Some("Acknowledge All")
     );
 
     t.click(cx, "alerts-filter-Cluster");
@@ -303,7 +303,7 @@ async fn filtering_and_snoozing_from_the_sidebar_affects_only_the_chosen_alert(
     assert!(t.find(cx, beta_actions).is_some());
     assert_eq!(
         t.label(cx, "alerts-ack-all").as_deref(),
-        Some("Acknowledge all (including 1 snoozed)")
+        Some("Acknowledge All (including 1 snoozed)")
     );
 }
 

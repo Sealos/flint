@@ -1180,8 +1180,7 @@ pub mod combined {
 
     /// Each column's width in characters over the sampled `rows`, for
     /// [`super::ColumnWidths::update`]. The Cluster column leaves room for its dot.
-    pub fn measure(source: &CombinedSource, rows: &[RowRef], now: i64) -> Vec<usize> {
-        let step = (rows.len() / super::SAMPLE_ROWS).max(1);
+    fn measure(source: &CombinedSource, rows: &[RowRef], now: i64) -> Vec<usize> {
         source
             .columns
             .iter()
@@ -1192,7 +1191,6 @@ pub mod combined {
                 }
                 let cells = rows
                     .iter()
-                    .step_by(step)
                     .map(|&at| match source.list.cell(at, col, now) {
                         CombinedCell::Cluster { name, tag } => {
                             name.chars().count() + if tag.is_some() { 2 } else { 0 }
@@ -1302,11 +1300,10 @@ pub mod combined {
     }
 
     /// The widths for `query`'s namespaces. Filters, sorts and collapsing keep them, so only a
-    /// new list or scope measures again, from `view` when it already holds exactly that scope.
+    /// new list or scope measures again.
     pub fn measure_scope(
         source: &CombinedSource,
         query: &CombinedQuery,
-        view: &CombinedView,
         cached: Option<MeasuredWidths>,
         now: i64,
     ) -> MeasuredWidths {
@@ -1316,21 +1313,10 @@ pub mod combined {
         {
             return cached;
         }
-        let whole_scope = query.text.is_empty()
-            && query.clusters.is_empty()
-            && query.objects.is_none()
-            && query.sort.is_none()
-            && !query.group_by_cluster;
-        let (widths, rows) = if whole_scope {
-            (measure(source, view.rows(), now), view.rows().len())
-        } else {
-            let scope = CombinedQuery {
-                namespaces: query.namespaces.clone(),
-                ..CombinedQuery::default()
-            };
-            let view = source.list.compute(&scope, now);
-            (measure(source, view.rows(), now), view.rows().len())
-        };
+        let (sample, rows) = source
+            .list
+            .sample_scope(&query.namespaces, super::SAMPLE_ROWS);
+        let widths = measure(source, &sample, now);
         MeasuredWidths {
             list: source.list.clone(),
             namespaces: query.namespaces.clone(),

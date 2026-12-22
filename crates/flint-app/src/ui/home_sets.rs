@@ -134,8 +134,11 @@ impl UncheckedCounts {
             parts.push(format!("{} starting", self.starting));
         }
         if self.sign_in > 0 {
-            let verb = if self.sign_in == 1 { "needs" } else { "need" };
-            parts.push(format!("{} {verb} sign-in", self.sign_in));
+            parts.push(format!(
+                "{} {}",
+                self.sign_in,
+                super::keep_watching::SIGN_IN_NEEDED
+            ));
         }
         if self.unavailable > 0 {
             parts.push(format!("{} unavailable", self.unavailable));

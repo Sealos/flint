@@ -44,6 +44,7 @@ mod notifications;
 mod pointer;
 mod quit;
 mod recordings;
+mod release_memory;
 mod settings;
 mod sidebar;
 mod site_shots;

@@ -163,7 +163,7 @@ a notification, which needs the signed `Flint.app`. Check both by hand on the cl
 - [ ] Before Flint was ever allowed to notify (a clean Mac, or its entry removed in System Settings > Notifications),
   keep a reachable test cluster watching. macOS asks once whether Flint may send notifications. Allow it, and
   Settings > Alerts shows permission granted.
-- [ ] **Send test notification** in Settings > Alerts shows a notification, and Settings reports it delivered.
+- [ ] **Send Test Notification** in Settings > Alerts shows a notification, and Settings reports it delivered.
 - [ ] Select another cluster, then give the watched cluster a new problem (for example a pod that crash-loops). One
   notification names the watched cluster, and clicking it switches Flint to that cluster and no other.
 - [ ] Turn Flint off in System Settings > Notifications and send a test notification again. Settings > Alerts says the

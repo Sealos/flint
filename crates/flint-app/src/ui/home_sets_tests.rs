@@ -243,7 +243,7 @@ fn a_member_with_carried_values_says_starting() {
 }
 
 #[test]
-fn sign_in_members_say_needs_or_need_sign_in() {
+fn sign_in_members_say_sign_in_needed() {
     let ok = card_of("a", CardState::Live, &[]);
     let blocked = card_of("b", CardState::Blocked("Sign-in needed".into()), &[]);
     let one = rank(&[set("s", &["a", "b"])], |cluster| match cluster {
@@ -259,7 +259,7 @@ fn sign_in_members_say_needs_or_need_sign_in() {
         },
         _ => MemberState::NotWatched,
     });
-    assert_eq!(one[0].line, "2 clusters · 1 needs sign-in");
+    assert_eq!(one[0].line, "2 clusters · 1 sign-in needed");
     assert_eq!(one[0].worry, WORRY_UNKNOWN);
 
     let two = rank(&[set("s", &["a", "b"])], |cluster| match cluster {
@@ -275,7 +275,7 @@ fn sign_in_members_say_needs_or_need_sign_in() {
         },
         _ => MemberState::NotWatched,
     });
-    assert_eq!(two[0].line, "2 clusters · 2 need sign-in");
+    assert_eq!(two[0].line, "2 clusters · 2 sign-in needed");
     assert_eq!(two[0].worry, WORRY_UNKNOWN);
 }
 
@@ -335,7 +335,7 @@ fn mixed_causes_are_listed_in_coverage_order() {
         },
         _ => MemberState::NotWatched,
     });
-    assert_eq!(sets[0].line, "2 clusters · 1 starting · 1 needs sign-in");
+    assert_eq!(sets[0].line, "2 clusters · 1 starting · 1 sign-in needed");
     assert_eq!(sets[0].worry, WORRY_UNKNOWN);
 
     let partial = card_of("p", CardState::Partial("partial".into()), &[]);
@@ -376,7 +376,7 @@ fn mixed_causes_are_listed_in_coverage_order() {
     });
     assert_eq!(
         mixed[0].line,
-        "5 clusters · 1 partly checked · 1 needs sign-in · 1 unavailable · 1 on another server · 1 not watched"
+        "5 clusters · 1 partly checked · 1 sign-in needed · 1 unavailable · 1 on another server · 1 not watched"
     );
     assert_eq!(mixed[0].worry, WORRY_UNKNOWN);
 }

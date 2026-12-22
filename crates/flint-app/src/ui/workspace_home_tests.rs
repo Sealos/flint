@@ -1194,7 +1194,7 @@ async fn home_sign_in_count_shows_the_first_matching_row(cx: &mut TestAppContext
     assert!(t.find(cx, "home-card-kind-alpha").is_none());
     assert_eq!(
         t.label(cx, "home-coverage-sign-in").as_deref(),
-        Some("1 needs sign-in")
+        Some("1 sign-in needed")
     );
     let view = t.find(cx, "home").unwrap().bounds();
     let before = t.find(cx, "home-attention-kind-alpha").unwrap().bounds();
@@ -1244,7 +1244,7 @@ async fn home_states_its_coverage_and_toggles_its_order_and_list(cx: &mut TestAp
     let (coverage, worst_first, problems) = home(cx);
     assert_eq!(
         coverage,
-        "2 watched · 0 fully checked · 1 starting · 1 needs sign-in"
+        "2 watched · 0 fully checked · 1 starting · 1 sign-in needed"
     );
     assert!(worst_first);
     assert!(!problems.expanded);

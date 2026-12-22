@@ -940,7 +940,7 @@ async fn a_refused_watch_being_retried_is_typed_and_keeps_its_rows() {
         fake.script("pods", WatchScript::Fail(error));
         let (task, mut rx) = start_engine(&fake, pods(), Feed::Watch);
         until(&mut rx, |s| s.state == SyncState::Synced).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_secs(31)).await;
         drop(fake.state.lock().unwrap().senders.remove("pods"));
         let snap = until(&mut rx, |s| s.state != SyncState::Synced).await;
         assert!(
@@ -1283,6 +1283,41 @@ async fn new_columns_in_a_bookmark_relist_instead_of_relabelling_old_cells() {
 }
 
 // covers UP-20, UP-21
+#[tokio::test(start_paused = true)]
+async fn a_refused_cluster_watch_can_still_watch_a_namespace() {
+    let fake = Fake::new();
+    for _ in 0..4 {
+        fake.script("pods", WatchScript::Fail(forbidden()));
+    }
+    let (_tx, scope) = watch::channel::<Arc<[String]>>(Arc::from(vec!["demo".into()]));
+    let (task, mut rx, _) = start_engine_with(&fake, pods(), Feed::Watch, Some(scope));
+    until(&mut rx, |s| s.feed == Feed::Poll && s.state.is_current()).await;
+    assert_eq!(fake.watch_requests("pods").len(), 4);
+    for _ in 0..10 {
+        fake.list_error("pods", forbidden());
+    }
+    until(&mut rx, |s| s.state.is_current() && s.limited_to.is_some()).await;
+    assert_eq!(fake.watch_requests("pods/demo").len(), 1);
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn polling_falls_back_to_the_permitted_namespace_without_watching() {
+    let fake = Fake::new();
+    for _ in 0..10 {
+        fake.list_error("pods", forbidden());
+    }
+    fake.list("pods/demo", pod("u", "first", "Running", "2", true));
+    fake.list("pods/demo", pod("v", "second", "Running", "3", true));
+    let (_tx, scope) = watch::channel::<Arc<[String]>>(Arc::from(vec!["demo".into()]));
+    let (task, mut rx, _) = start_engine_with(&fake, pods(), Feed::Poll, Some(scope));
+    let snap = until(&mut rx, |s| s.state.is_current() && names(s) == ["second"]).await;
+    assert_eq!(snap.feed, Feed::Poll);
+    assert!(snap.limited_to.as_ref().unwrap().is_current("demo"));
+    assert!(fake.watch_requests("pods/demo").is_empty());
+    task.abort();
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_namespace_limited_user_gets_the_namespaces_they_may_list_merged() {
     let fake = Fake::new();
@@ -2518,4 +2553,101 @@ async fn deactivating_stops_every_watch_and_reactivating_relists() {
     // A changed connection (new client) also restarts everything.
     w.set_source(None);
     assert!(w.running().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_stream_refusals_fall_back_to_polling() {
+    let fake = Fake::new();
+    let (task, mut rx, hub) = start_engine_with(&fake, pods(), Feed::Watch, None);
+    until(&mut rx, |s| s.state.is_current()).await;
+    for i in 1..=4 {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while fake.watch_requests("pods").len() < i {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap();
+        fake.sender("pods")
+            .unwrap()
+            .send(event(
+                "ERROR",
+                json!({"kind":"Status","code":403,"message":"forbidden"}),
+            ))
+            .unwrap();
+    }
+    until(&mut rx, |s| s.feed == Feed::Poll).await;
+    assert_eq!(hub.feed(), Feed::Poll);
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_empty_watches_force_a_fresh_list() {
+    let fake = Fake::new();
+    fake.list("pods", pod("u1", "old", "Running", "1", true));
+    fake.list("pods", pod("u2", "new", "Running", "2", true));
+    let (task, mut rx) = start_engine(&fake, pods(), Feed::Watch);
+    until(&mut rx, |s| s.state.is_current() && names(s) == ["old"]).await;
+    fake.state.lock().unwrap().senders.clear();
+    until(&mut rx, |s| s.state.is_current() && names(s) == ["new"]).await;
+    assert_eq!(fake.watch_requests("pods")[1].resource_version, "2");
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_poll_stops_being_current() {
+    let fake = Fake::new();
+    let (task, mut rx) = start_engine(&fake, pods(), Feed::Poll);
+    until(&mut rx, |s| s.state.is_current()).await;
+    fake.state.lock().unwrap().list_delay = Duration::from_secs(3600);
+    until_within(&mut rx, Duration::from_secs(40), |s| {
+        matches!(s.state, SyncState::Reconnecting { .. })
+    })
+    .await;
+    assert!(fake.list_calls("pods") >= 2);
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_streaming_list_resumes_without_resetting_empty_watch_backoff() {
+    let fake = Fake::new();
+    fake.streaming.store(true, Ordering::SeqCst);
+    fake.list("pods", pod_table(&[], true, "7"));
+    let (task, _rx) = start_engine(&fake, pods(), Feed::Watch);
+    let fake_ref = &fake;
+    let wait = |n| async move {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fake_ref.watch_requests("pods").len() < n {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait(1).await;
+    for cycle in 0..3 {
+        assert!(fake.watch_requests("pods")[cycle * 2].initial_events);
+        fake.sender("pods")
+            .unwrap()
+            .send(event(
+                "BOOKMARK",
+                json!({
+                    "kind":"Table","metadata":{"resourceVersion":"7"},
+                    "rows":[{"cells":[],"object":{"metadata":{
+                        "annotations":{"k8s.io/initial-events-end":"true"}}}}]
+                }),
+            ))
+            .unwrap();
+        fake.state.lock().unwrap().senders.clear();
+        wait(cycle * 2 + 2).await;
+        assert_eq!(
+            fake.watch_requests("pods")[cycle * 2 + 1].resource_version,
+            "7"
+        );
+        let closed = tokio::time::Instant::now();
+        fake.state.lock().unwrap().senders.clear();
+        wait(cycle * 2 + 3).await;
+        assert!(closed.elapsed() >= Duration::from_millis(10 << cycle));
+    }
+    task.abort();
 }

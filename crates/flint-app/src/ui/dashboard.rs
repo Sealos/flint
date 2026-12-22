@@ -151,6 +151,8 @@ pub const NO_WARNINGS: &str = "No Warning events or rollouts in the last hour.";
 /// Shown until the first cluster read.
 pub const CHECKING_CLUSTER: &str = "Checking this cluster…";
 pub(in crate::ui) const START_FAILED: &str = "Flint could not start reading this cluster.";
+/// What a cluster without metrics-server says where usage would show.
+pub const NO_METRICS_SERVER: &str = "No metrics-server installed.";
 /// What the metrics section says before the first poll has finished.
 pub const METRICS_WAITING: &str = "Waiting for the first metrics sample.";
 

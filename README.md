@@ -46,7 +46,7 @@ writable from the start.
   opens that cluster. Notifications are on once a cluster is kept watching, unless you turned them off. On macOS they
   need `Flint.app`; on Linux they go through `notify-send`, and clicking one does not reopen the window. **Set Cluster Alerts…** overrides that for one cluster. The header's Alerts inbox keeps recent
   incidents across restarts, even with notifications off, with one entry per cluster saying what is new on it. Each alert inside
-  has **Open**, **Acknowledge** and **Snooze**, and **Acknowledge all** clears the inbox at once. **Investigate with agent** on an
+  has **Open**, **Acknowledge** and **Snooze**, and **Acknowledge All** clears the inbox at once. **Investigate with agent** on an
   alert copies a prompt describing it, for the AI agent of your choice. **Settings > Alert webhook** can also send
   each alert to a webhook, Slack or ntfy, off by default and only after you consent to that URL: only the cluster's
   name, the level, Flint's title for the alert and the time are sent.
@@ -107,6 +107,10 @@ proxy connect through it (a kubeconfig `proxy-url`, the
 `[proxy]` setting or `HTTPS_PROXY`). **Disconnect Cluster…** ends what you opened on a cluster (views, shells, log
 follows, port forwards, edits). A cluster saved as kept watching stays watched in the background after a disconnect;
 **Stop Watching** is the way to stop that.
+
+**Stay light on memory.** In [one measured run](docs/BENCHMARK.md#release-build-an-open-live-list) of the bare arm64
+release binary of 0.13.0 (not the download), with one cluster and 10,017 pods listed from a fake API server, the physical
+footprint was 78 MiB and the resident set size 154 MiB after 10 minutes.
 
 **Fit in.** Light and dark themes that follow the system, File, Cluster and Resource menus in the menu bar, cluster
 colour tags and custom cluster names. Flint never writes to your kubeconfig files.
