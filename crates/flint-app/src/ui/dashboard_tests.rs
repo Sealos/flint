@@ -1458,12 +1458,16 @@ async fn draws_capacity_and_inventory_with_usage_unavailable(cx: &mut TestAppCon
 
 #[gpui_kit::test]
 async fn capacity_left_leaves_out_nodes_that_take_no_pods(cx: &mut TestAppContext) {
+    let idle = |name, cpu| NodeCapacity {
+        requests: flint_core::telemetry::Reserved {
+            cpu: Some(Cpu::from_nanos(0)),
+            memory: Some(Memory::from_bytes(0)),
+        },
+        ..node_capacity(name, cpu)
+    };
     let snapshot = TelemetrySnapshot {
         capacity: Some(ClusterCapacity {
-            nodes: Arc::from([
-                node_capacity("cordoned", 4_000_000_000),
-                node_capacity("well", 2_000_000_000),
-            ]),
+            nodes: Arc::from([idle("cordoned", 4_000_000_000), idle("well", 2_000_000_000)]),
         }),
         unready_nodes: Arc::from([UnreadyNode {
             name: "cordoned".into(),
