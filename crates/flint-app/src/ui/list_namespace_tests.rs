@@ -339,6 +339,9 @@ async fn partial_usage_is_marked_and_unmeasured_namespaces_sort_after_measured(
         ..Default::default()
     });
     list.update(cx, |list, cx| {
+        // The list's own follow of the unknown cluster would replace the summary whenever the
+        // core answered it.
+        list._namespace_watch = gpui_kit::Task::ready(());
         list.set_snapshot(snapshot, cx);
         list.set_namespace_summary(summary, cx);
     });
