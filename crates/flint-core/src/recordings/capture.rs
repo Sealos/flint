@@ -14,6 +14,7 @@ use futures::future::BoxFuture;
 use k8s_openapi::api::core::v1::{Event, Pod};
 use kube::api::{Api, ListParams, ObjectList};
 
+use super::markers::{self, EARLIER_LOGS_MISSING};
 use super::store::now_ms;
 use super::uncaptured::{CheckReads, SPAN_STEP_MS, Since};
 use super::{
@@ -208,7 +209,7 @@ impl Logs {
                 error: Some(error), ..
             // Names a tab may show, such as a refused user's, are not stored.
             } => crate::redact::hide_server_values(error),
-            LogState::PodReplaced { .. } => "the pod was replaced".to_owned(),
+            LogState::PodReplaced { .. } => markers::REPLACED.to_owned(),
             _ => return None,
         };
         Some(EventRow {
@@ -217,16 +218,11 @@ impl Logs {
             reason: EARLIER_LOGS_MISSING.to_owned(),
             object_kind: "Pod".to_owned(),
             object_name: pod.clone(),
-            message: format!(
-                "The logs of container {container}'s instance that failed could not be read: {why}"
-            ),
+            message: markers::unread_message(container, &why),
             count: 1,
         })
     }
 }
-
-/// The reason of the marker a recording gets when a failed instance's log could not be read.
-pub(crate) const EARLIER_LOGS_MISSING: &str = "FailedLogsMissing";
 
 /// Lines taken and not yet submitted, with what they weigh.
 #[derive(Default)]
@@ -780,12 +776,7 @@ impl Capture {
             reason: EARLIER_LOGS_MISSING.to_owned(),
             object_kind,
             object_name,
-            message: format!(
-                "The logs of {} more containers' instances that failed are not in this \
-                 recording: they are more than one recording reads, or their pods are gone or \
-                 could not be told to be this workload's",
-                self.earlier_left_out
-            ),
+            message: markers::left_out_message(self.earlier_left_out),
             count: 1,
         })
     }
