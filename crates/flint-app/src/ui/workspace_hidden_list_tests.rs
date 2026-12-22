@@ -4,14 +4,14 @@
 use std::sync::Arc;
 
 use flint_core::{KindSnapshot, SyncState};
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use serde_json::{Value, json};
 
 use super::tests::{connect, open_both, open_quiet_workspace};
 use crate::ui::alert_center;
 use crate::ui::list::ResourceList;
-use crate::ui::support_tests::{TestWorkspace, objects};
+use crate::ui::support_tests::{TestWorkspace, WAIT, objects};
 
 /// What stands over the cluster's list.
 #[derive(Clone, Copy, Debug)]
@@ -107,6 +107,17 @@ fn listed(cx: &mut TestAppContext, list: &Entity<ResourceList>) -> (u64, usize) 
     })
 }
 
+/// Waits until the list, in front, has the rows of `version`: they are computed on the core's
+/// threads, which parking does not wait for.
+async fn has(cx: &mut TestAppContext, t: &TestWorkspace, version: u64, rows: usize) {
+    let list = t.list(cx).unwrap();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let (shown, listed) = list.read(cx).shown();
+        (shown.version, listed) == (version, rows)
+    })
+    .await;
+}
+
 #[gpui_kit::test]
 async fn a_covered_list_computes_nothing_and_once_when_it_is_shown(cx: &mut TestAppContext) {
     for with in COVERS {
@@ -126,8 +137,7 @@ async fn a_covered_list_computes_nothing_and_once_when_it_is_shown(cx: &mut Test
             rows == 0 || version == 11,
             "{with:?}: drew {rows} rows of version {version}"
         );
-        cx.run_until_parked();
-        assert_eq!(listed(cx, &list), (11, 11), "{with:?}");
+        has(cx, &t, 11, 11).await;
         let shown = list.read_with(cx, |list, _| list.costs.computes);
         assert_eq!(shown, before + 1, "{with:?}");
 
@@ -152,8 +162,7 @@ async fn a_covered_large_list_computes_nothing(cx: &mut TestAppContext) {
     let hidden = list.read_with(cx, |list, _| list.costs.computes);
     assert_eq!(hidden, before);
     uncover(cx, &t);
-    cx.run_until_parked();
-    assert_eq!(listed(cx, &list), (6, ROWS));
+    has(cx, &t, 6, ROWS).await;
 }
 
 #[gpui_kit::test]
@@ -209,7 +218,8 @@ async fn a_view_that_takes_the_place_of_the_list_closes_it(cx: &mut TestAppConte
     for set in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (t, list) = open_list(cx, dir.path(), many(3, 0, 1)).await;
-        let list = list.downgrade();
+        let closed = list.downgrade();
+        drop(list);
         if set {
             open_both(cx, &t).await;
         } else {
@@ -218,6 +228,6 @@ async fn a_view_that_takes_the_place_of_the_list_closes_it(cx: &mut TestAppConte
         }
         settle(cx, &t);
         assert!(t.list(cx).is_none(), "set: {set}");
-        assert!(list.upgrade().is_none(), "set: {set}: it works on");
+        assert!(closed.upgrade().is_none(), "set: {set}: it works on");
     }
 }

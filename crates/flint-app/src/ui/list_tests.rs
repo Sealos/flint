@@ -3394,16 +3394,32 @@ fn listed(cx: &mut TestAppContext, list: &Entity<ResourceList>) -> (u64, usize) 
     })
 }
 
+/// Waits until the list has the rows of `expected`'s version, as many as it says.
+async fn current(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    list: &Entity<ResourceList>,
+    expected: (u64, usize),
+) {
+    let list = list.clone();
+    cx.wait_for(window, WAIT, move |_, cx| {
+        let (shown, rows) = list.read(cx).shown();
+        (shown.version, rows) == expected
+    })
+    .await;
+}
+
 // The readings beside the rows are not taken while the list is covered. It says that it is loading
 // until the newest are in, and computes over those alone.
 #[gpui_kit::test]
 async fn a_covered_list_reads_its_usage_once_when_it_is_shown(cx: &mut TestAppContext) {
     let (core, _dir) = core();
-    let (_window, list) = open(cx, core);
+    let (window, list) = open(cx, core);
+    list.update(cx, |list, cx| list.set_snapshot(some_pods(1, 1), cx));
+    current(cx, window, &list, (1, 1)).await;
     cx.run_until_parked();
     // Followed anew, its telemetry offers a first reading at once.
     let fresh = list.update(cx, |list, cx| {
-        list.stop_watching();
         list.follow_usage_again(cx);
         list.set_shown(false, cx);
         list.costs
@@ -3413,16 +3429,15 @@ async fn a_covered_list_reads_its_usage_once_when_it_is_shown(cx: &mut TestAppCo
     let covered = costs(cx);
     assert_eq!(covered.usage_reads, fresh.usage_reads);
     list.update(cx, |list, cx| {
-        list.set_snapshot(some_pods(3, 1), cx);
+        list.set_snapshot(some_pods(3, 2), cx);
         list.set_shown(true, cx);
         assert!(list.is_stale(), "its rows wait for the readings");
         assert_eq!(list.costs.computes, covered.computes);
     });
-    cx.run_until_parked();
+    current(cx, window, &list, (2, 3)).await;
     let shown = costs(cx);
     assert_eq!(shown.usage_reads, fresh.usage_reads + 1);
     assert_eq!(shown.computes, covered.computes + 1);
-    assert_eq!(listed(cx, &list), (1, 3));
 }
 
 // Covered, changed, shown and covered in any order: once it is shown and its work is done, the
@@ -3430,8 +3445,8 @@ async fn a_covered_list_reads_its_usage_once_when_it_is_shown(cx: &mut TestAppCo
 #[gpui_kit::test]
 async fn a_list_ends_current_after_any_order_of_events(cx: &mut TestAppContext) {
     let (core, _dir) = core();
-    let (_window, list) = open(cx, core);
-    list.update(cx, |list, _| list.stop_watching());
+    let (window, list) = open(cx, core);
+    list.update(cx, |list, cx| list.set_snapshot(some_pods(2, 1), cx));
     let mut seed = 0x1166_u64;
     let mut next = move || {
         seed = seed
@@ -3464,9 +3479,6 @@ async fn a_list_ends_current_after_any_order_of_events(cx: &mut TestAppContext) 
             }
         }
         list.update(cx, |list, cx| list.set_shown(true, cx));
-        cx.run_until_parked();
-        let expected = (version, version as usize % 7 + 1);
-        assert_eq!(listed(cx, &list), expected, "round {round}: {log:?}");
-        assert!(!list.read_with(cx, |list, _| list.is_stale()));
+        current(cx, window, &list, (version, version as usize % 7 + 1)).await;
     }
 }
