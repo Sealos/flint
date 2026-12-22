@@ -282,57 +282,75 @@ fn switch_away_and_back(cx: &mut TestAppContext, window: AnyWindowHandle) {
     assert!(is_active(cx));
 }
 
-// covers #1404: a key held down in another application as this window becomes active confirms
-// nothing, however late its first repeat comes within two seconds, marked as one or not, nor do
-// its later repeats and its release; the next press does, at once.
-#[gpui_kit::test]
-async fn a_key_from_another_application_confirms_nothing(cx: &mut TestAppContext) {
+/// covers #1404: a key held down in another application as this window becomes active confirms
+/// nothing, however late its first repeat comes within two seconds, marked as one or not, nor do
+/// its later repeats and its release; the next press does, at once.
+async fn a_key_from_another_application_confirms_nothing(
+    cx: &mut TestAppContext,
+    key: &'static str,
+) {
     let window = window(cx);
     let answers = Rc::default();
-    let mut confirmed = 0;
-    for key in ["enter", "space"] {
-        for (delay, marked) in [(0, false), (900, false), (900, true), (1_900, false)] {
-            let case = format!("{key} after {delay} ms, marked {marked}");
-            open_write(cx, window, "Scale", false, &answers);
-            settle(cx, window);
-            switch_away_and_back(cx, window);
-            wait(cx, window, Duration::from_millis(delay));
-            for _ in 0..30 {
-                down(cx, window, key, marked);
-                wait(cx, window, Duration::from_millis(100));
-            }
-            up(cx, window, key);
-            assert_eq!(answers.borrow().len(), confirmed, "{case}");
-            assert!(is_open(cx, window), "{case}");
-            down(cx, window, key, false);
-            up(cx, window, key);
-            confirmed += 1;
-            assert_eq!(answers.borrow().len(), confirmed, "{case}: pressed again");
-        }
-    }
-}
-
-// covers #1404: two seconds after the window became active, with nothing heard of it, a key is
-// known to be up: its first press confirms.
-#[gpui_kit::test]
-async fn the_first_press_counts_two_seconds_after_a_switch(cx: &mut TestAppContext) {
-    let window = window(cx);
-    let answers = Rc::default();
-    for (n, key) in ["enter", "space"].into_iter().enumerate() {
+    let cases = [(0, false), (900, false), (900, true), (1_900, false)];
+    for (n, (delay, marked)) in cases.into_iter().enumerate() {
+        let case = format!("{key} after {delay} ms, marked {marked}");
         open_write(cx, window, "Scale", false, &answers);
         settle(cx, window);
         switch_away_and_back(cx, window);
-        // One pressed too soon counts for nothing, and is known once it was let go.
-        wait(cx, window, Duration::from_millis(1_999));
+        wait(cx, window, Duration::from_millis(delay));
+        for _ in 0..30 {
+            down(cx, window, key, marked);
+            wait(cx, window, Duration::from_millis(100));
+        }
+        up(cx, window, key);
+        assert_eq!(answers.borrow().len(), n, "{case}");
+        assert!(is_open(cx, window), "{case}");
         down(cx, window, key, false);
         up(cx, window, key);
-        assert_eq!(answers.borrow().len(), n, "{key}: just too soon");
-        switch_away_and_back(cx, window);
-        wait(cx, window, Duration::from_secs(2));
-        down(cx, window, key, false);
-        up(cx, window, key);
-        assert_eq!(answers.borrow().len(), n + 1, "{key}");
+        assert_eq!(answers.borrow().len(), n + 1, "{case}: pressed again");
     }
+}
+
+#[gpui_kit::test]
+async fn a_key_from_another_application_confirms_nothing_enter(cx: &mut TestAppContext) {
+    a_key_from_another_application_confirms_nothing(cx, "enter").await;
+}
+
+#[gpui_kit::test]
+async fn a_key_from_another_application_confirms_nothing_space(cx: &mut TestAppContext) {
+    a_key_from_another_application_confirms_nothing(cx, "space").await;
+}
+
+/// covers #1404: two seconds after the window became active, with nothing heard of it, a key is
+/// known to be up: its first press confirms.
+async fn the_first_press_counts_two_seconds_after_a_switch(
+    cx: &mut TestAppContext,
+    key: &'static str,
+) {
+    let window = window(cx);
+    let answers: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+    open_write(cx, window, "Scale", false, &answers);
+    settle(cx, window);
+    switch_away_and_back(cx, window);
+    wait(cx, window, Duration::from_millis(1_999));
+    down(cx, window, key, false);
+    up(cx, window, key);
+    assert!(answers.borrow().is_empty(), "just too soon");
+    switch_away_and_back(cx, window);
+    wait(cx, window, Duration::from_secs(2));
+    down(cx, window, key, false);
+    up(cx, window, key);
+    assert_eq!(*answers.borrow(), ["Scale"]);
+}
+
+#[gpui_kit::test]
+async fn the_first_press_counts_two_seconds_after_a_switch_enter(cx: &mut TestAppContext) {
+    the_first_press_counts_two_seconds_after_a_switch(cx, "enter").await;
+}
+
+#[gpui_kit::test]
+async fn the_first_press_counts_two_seconds_after_a_switch_space(cx: &mut TestAppContext) {
+    the_first_press_counts_two_seconds_after_a_switch(cx, "space").await;
 }
 
 // covers #1404: the release of an Enter held from another application, or of any key but the one
@@ -355,45 +373,51 @@ async fn another_keys_release_presses_no_button(cx: &mut TestAppContext) {
     assert_eq!(*answers.borrow(), ["Scale"]);
 }
 
-// covers #1404: the half second runs from the first frame that shows the dialog in full, and a key
-// pressed while the app stalls, which is handled only after, does not count as later than it was:
-// a stall right after the first frame, and one near the end of the wait.
-#[gpui_kit::test]
-async fn a_key_pressed_during_a_stall_confirms_nothing(cx: &mut TestAppContext) {
+/// covers #1404: the half second runs from the first frame that shows the dialog in full, and a key
+/// pressed while the app stalls, which is handled only after, does not count as later than it was:
+/// a stall right after the first frame, and one near the end of the wait.
+async fn a_key_pressed_during_a_stall_confirms_nothing(cx: &mut TestAppContext, key: &'static str) {
     let window = window(cx);
-    let answers = Rc::default();
-    for (n, key) in ["enter", "space"].into_iter().enumerate() {
-        for early in [true, false] {
-            open_write(cx, window, "Scale", false, &answers);
-            if !early {
-                // Shown in full, and part of the half second gone.
-                wait(cx, window, Duration::from_millis(250));
-                frame(cx, window);
-                frame(cx, window);
-                wait(cx, window, SETTLE / 2);
-            }
-            // Nothing runs for three seconds, then what was pressed meanwhile is handled.
-            cx.executor().advance_clock(Duration::from_secs(3));
-            if !early {
-                // The wait is over by the clock, and one frame came since.
-                frame(cx, window);
-                frame(cx, window);
-            }
-            down(cx, window, key, false);
-            up(cx, window, key);
-            assert_eq!(answers.borrow().len(), n, "{key}, early {early}");
-            assert!(is_open(cx, window), "{key}, early {early}");
-            if early {
-                down(cx, window, "escape", false);
-                up(cx, window, "escape");
-            } else {
-                settle(cx, window);
-                down(cx, window, key, false);
-                up(cx, window, key);
-                assert_eq!(answers.borrow().len(), n + 1, "{key}");
-            }
+    let answers: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+    for early in [true, false] {
+        open_write(cx, window, "Scale", false, &answers);
+        if !early {
+            // Shown in full, and part of the half second gone.
+            wait(cx, window, Duration::from_millis(250));
+            frame(cx, window);
+            frame(cx, window);
+            wait(cx, window, SETTLE / 2);
+        }
+        // Nothing runs for three seconds, then what was pressed meanwhile is handled.
+        cx.executor().advance_clock(Duration::from_secs(3));
+        if !early {
+            // The wait is over by the clock, and one frame came since.
+            frame(cx, window);
+            frame(cx, window);
+        }
+        down(cx, window, key, false);
+        up(cx, window, key);
+        assert!(answers.borrow().is_empty(), "early {early}");
+        assert!(is_open(cx, window), "early {early}");
+        if early {
+            down(cx, window, "escape", false);
+            up(cx, window, "escape");
         }
     }
+    settle(cx, window);
+    down(cx, window, key, false);
+    up(cx, window, key);
+    assert_eq!(*answers.borrow(), ["Scale"]);
+}
+
+#[gpui_kit::test]
+async fn a_key_pressed_during_a_stall_confirms_nothing_enter(cx: &mut TestAppContext) {
+    a_key_pressed_during_a_stall_confirms_nothing(cx, "enter").await;
+}
+
+#[gpui_kit::test]
+async fn a_key_pressed_during_a_stall_confirms_nothing_space(cx: &mut TestAppContext) {
+    a_key_pressed_during_a_stall_confirms_nothing(cx, "space").await;
 }
 
 // covers #1404: a repeat whose press was never heard counts for no dialog, however late, where
