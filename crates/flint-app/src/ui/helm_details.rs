@@ -5,11 +5,14 @@ use flint_core::helm::HelmRelease;
 use flint_core::problems::{HelmIssue, Problem, ProblemId, ProblemKind, ProblemSubject};
 use flint_core::suppressions::Suppression;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{HelmView, Lines, one_line, read_clock, status_color};
+use super::{HelmView, Lines, Load, Pane, one_line, read_clock, status_color};
+use crate::ui::dashboard::{shell_word, showable};
+use crate::ui::registry;
 
 /// The labels' column.
 const LABEL_WIDTH: f32 = 110.;
@@ -74,7 +77,35 @@ fn status_and_reason(lines: &Lines) -> (&str, &str, Option<&str>, usize) {
     (status, reason, note, 2 + usize::from(note.is_some()))
 }
 
+/// The command that prints the rest of a release's failure reason, on the cluster `context`
+/// names and not on the shell's current one. `helm history` prints it in every Helm version
+/// Flint reads; `helm status` does only in some. `None` for a context's name that cannot be
+/// shown safely.
+fn history_command(name: &str, namespace: &str, context: &str) -> Option<String> {
+    showable(context).then(|| {
+        format!(
+            "helm history {} -n {} --kube-context {}",
+            shell_word(name),
+            shell_word(namespace),
+            shell_word(context)
+        )
+    })
+}
+
 impl HelmView {
+    /// [`history_command`] of the release whose Details say that Helm stored more.
+    pub(super) fn more_command(&self) -> Option<String> {
+        let release = self.selected_release()?;
+        match &self.content {
+            Load::Ready(lines)
+                if self.pane == Pane::Details && status_and_reason(lines).2.is_some() =>
+            {
+                history_command(&release.name, &release.namespace, &self.cluster)
+            }
+            _ => None,
+        }
+    }
+
     /// What the problem feed says of the selected release: how long it has been a problem, and
     /// whether a suppression hides it.
     fn problem_fields(&self) -> Vec<(&'static str, String)> {
@@ -187,14 +218,35 @@ impl HelmView {
                     }),
             )
             .children(note.map(|note| {
-                div()
-                    .id("helm-detail-more")
+                let command = self.more_command();
+                let note = match &command {
+                    Some(command) => format!("{note} Read it with: {command}"),
+                    None => note.to_owned(),
+                };
+                v_flex()
                     .flex_none()
-                    .w_full()
-                    .text_color(theme.muted_foreground)
-                    .aria_label(note.to_owned())
-                    .child(note.to_owned())
-                    .test_support()
+                    .items_start()
+                    .child(
+                        div()
+                            .id("helm-detail-more")
+                            .w_full()
+                            .text_color(theme.muted_foreground)
+                            .aria_label(note.clone())
+                            .child(note)
+                            .test_support(),
+                    )
+                    .when(command.is_some(), |el| {
+                        el.child(
+                            Button::new("helm-copy-command")
+                                .ghost()
+                                .xsmall()
+                                .label("Copy Command")
+                                .on_click(registry::on_click_in(
+                                    self.focus.clone(),
+                                    registry::CopyHelmText,
+                                )),
+                        )
+                    })
             }))
             .children(
                 self.problem_fields()
@@ -219,7 +271,7 @@ mod tests {
     use flint_core::problems::{HelmIssue, ProblemKind, ProblemSubject};
     use flint_core::suppressions::{Scope, Suppression};
 
-    use super::{field, rule_for, span, status_and_reason};
+    use super::{field, history_command, rule_for, span, status_and_reason};
     use crate::ui::helm_view::{Lines, details_text};
 
     #[test]
@@ -253,15 +305,24 @@ mod tests {
         let (status, reason, note, next) = status_and_reason(&lines);
         assert_eq!(status, "failed");
         assert_eq!(reason, "Failed: UPGRADE FAILED:");
-        assert_eq!(
-            note,
-            Some("Helm stored more text. Read it with: helm history web -n shop")
-        );
+        assert_eq!(note, Some("Helm stored more text."));
         assert_eq!(field(lines.line(next)).0, "Name");
 
         details.more_stored = false;
         let lines = Lines::new(details_text(&details));
         assert_eq!(status_and_reason(&lines).2, None);
+    }
+
+    #[test]
+    fn the_history_command_names_the_context_as_one_shell_word() {
+        let command = |context| history_command("web", "shop", context);
+        let with =
+            |context: &str| Some(format!("helm history web -n shop --kube-context {context}"));
+        assert_eq!(command("prod-eu"), with("prod-eu"));
+        let arn = "arn:aws:eks:eu-west-1:000000000000:cluster/example";
+        assert_eq!(command(arn), with(arn));
+        assert_eq!(command("bob's dev"), with("'bob'\\''s dev'"));
+        assert_eq!(command("two\nlines"), None);
     }
 
     #[test]

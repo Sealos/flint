@@ -4278,7 +4278,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<PreviousMatchInHelm>("Previous Helm Match", "Go to the previous occurrence.")
             .of(C::Cluster, S::Helm)
             .keys(&["secondary-shift-g"], Some(HELM_TEXT)),
-        Spec::unit::<CopyHelmText>("Copy Helm Text", "Copy the displayed manifest or values with secrets masked.")
+        Spec::unit::<CopyHelmText>("Copy Helm Text", "Copy the displayed manifest or values with secrets masked, or the command for more of a failure reason.")
             .of(C::Cluster, S::Helm)
             .keys(&["secondary-c"], Some("HelmText && !Input")),
         Spec::unit::<CloseHelmFind>("Close Helm Find", "Close the find field and return to the Helm tab.")

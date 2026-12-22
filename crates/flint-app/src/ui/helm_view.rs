@@ -72,6 +72,8 @@ const CUT_OF_READ_NOTE: &str = "Of those read, only 1000 releases are shown, fai
 /// Under a list cut to [`MAX_ROWS`].
 const CUT_NOTE: &str = "This list is cut to 1000 releases, keeping failed and pending ones first. \
                         The counts are of the releases shown.";
+/// Under a failure reason Helm stored more of than is shown.
+const MORE_STORED: &str = "Helm stored more text.";
 pub const MASK_NOTE: &str = "Secrets are masked by pattern, so one in an unusual format can get \
                              through. Chart notes are not shown.";
 
@@ -201,19 +203,9 @@ pub fn details_text(d: &HelmDetails) -> String {
             .match_indices('\n')
             .nth(1)
             .map_or(text.len(), |(at, _)| at + 1);
-        text.insert_str(at, &format!("  {}\n", more_note(d)));
+        text.insert_str(at, &format!("  {MORE_STORED}\n"));
     }
     text
-}
-
-/// Where to read the rest of a failure reason. `helm history` prints it in every Helm
-/// version Flint reads; `helm status` does only in some.
-fn more_note(d: &HelmDetails) -> String {
-    format!(
-        "Helm stored more text. Read it with: helm history {} -n {}",
-        one_line(&d.name),
-        one_line(&d.namespace)
-    )
 }
 
 /// A release's revisions, newest first, one to a line.
@@ -1153,8 +1145,9 @@ impl HelmView {
     }
 
     fn copy_text(&self, cx: &mut App) {
-        if let Some(text) = self.displayed_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        let text = self.displayed_text().map(str::to_owned);
+        if let Some(text) = text.or_else(|| self.more_command()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
@@ -1761,10 +1754,13 @@ impl Render for HelmView {
             .aria_label("Helm releases")
             .track_focus(&self.focus)
             .key_context(registry::HELM_TAB)
-            .when(self.displayed_text().is_some(), |el| {
-                let el = el.key_context(registry::HELM_TAB_TEXT);
-                Self::bind_text_actions(registry::OnView::new(el, cx)).into_element()
-            })
+            .when(
+                self.displayed_text().is_some() || self.more_command().is_some(),
+                |el| {
+                    let el = el.key_context(registry::HELM_TAB_TEXT);
+                    Self::bind_text_actions(registry::OnView::new(el, cx)).into_element()
+                },
+            )
             .when(self.find.is_some(), |el| {
                 Self::bind_find_actions(registry::OnView::new(el, cx)).into_element()
             })
@@ -3229,6 +3225,32 @@ mod tests {
     }
 
     // How long a release has failed is said only beside the revision it was said of.
+    // The command for the rest of a reason names this cluster's context, and copies.
+    #[gpui_kit::test]
+    async fn the_history_command_names_the_context_and_copies(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        let view = seeded(cx, &t, vec![release_with("web", "failed")]);
+        view.update(cx, |view, cx| {
+            let lines =
+                Lines::new("Status: failed\nDescription: Failed: x\n  Helm stored more text.\n");
+            view.pane_loaded(Ok((Some(2), lines)), cx);
+        });
+        let command = "helm history web -n demo --kube-context kind-beta";
+        t.wait_for_element(cx, "helm-detail-more").await;
+        assert_eq!(
+            t.label(cx, "helm-detail-more"),
+            Some(format!("Helm stored more text. Read it with: {command}"))
+        );
+        t.click(cx, "helm-copy-command");
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(command)
+        );
+    }
+
     #[gpui_kit::test]
     async fn a_newer_revision_read_carries_no_older_problem(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
