@@ -1540,3 +1540,30 @@ fn an_external_secret_with_an_unread_target_is_not_taken_for_loading() {
         ProblemBadge::combined([("ExternalSecret", badges.get(&id)), ("SecretStore", None)]);
     assert_eq!(entry.map(|badge| badge.text), Some("partial".to_owned()));
 }
+
+// A kind that failed is not hidden by another that is still loading.
+#[test]
+fn a_failed_kind_shows_while_another_is_still_loading() {
+    use crate::ui::list::problems::{ClusterProblems, ProblemBadge, nav_badges};
+    use flint_core::telemetry::{KindCheck, WatchedKind};
+    let mut telemetry = flint_core::telemetry::ClusterTelemetry::for_tests(
+        flint_core::telemetry::Availability::Partial,
+        Default::default(),
+        false,
+    );
+    let snapshot = Arc::make_mut(&mut telemetry.snapshot);
+    for (kind, check) in &mut snapshot.kinds {
+        *check = match kind {
+            WatchedKind::Nodes => KindCheck::Failed(flint_core::telemetry::CheckFailure {
+                cause: flint_core::telemetry::FailureCause::Forbidden,
+                detail: flint_core::SafeErrorText::reduced("forbidden"),
+            }),
+            WatchedKind::Jobs => KindCheck::Starting,
+            _ => KindCheck::Current,
+        };
+    }
+    let badges = nav_badges(&[ClusterProblems::read(Some(snapshot))], &[]);
+    let nodes = KindId::new("", "nodes");
+    let section = ProblemBadge::combined([("Nodes", badges.get(&nodes)), ("Pods", None)]);
+    assert_eq!(section.map(|badge| badge.text), Some("partial".to_owned()));
+}

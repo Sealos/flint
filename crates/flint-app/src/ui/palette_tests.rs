@@ -2042,3 +2042,54 @@ async fn a_highlighted_cluster_that_leaves_the_list_passes_enter_to_no_other(
     cx.run_until_parked();
     assert_eq!(saved_watch_commands(cx, &t), Vec::<String>::new());
 }
+
+// The same address through another proxy is not the server that was listed.
+#[gpui_kit::test]
+async fn keep_watching_refuses_a_proxy_that_changed_while_it_was_listed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch_views(cx, &t, &[("kind-beta", false)]);
+    open_palette(cx, &t).await;
+    t.type_text(cx, "keep watching cluster");
+    t.press(cx, "enter");
+    t.type_text(cx, "beta");
+    t.model.update(cx, |m, cx| {
+        let beta = m
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.info.proxy_url = Some("http://proxy.example:3128".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    assert_eq!(saved_watch_commands(cx, &t), Vec::<String>::new());
+}
+
+// Stopping only removes the saved entry, so an unconfirmed cluster can still be stopped.
+#[gpui_kit::test]
+async fn stop_watching_is_offered_for_an_unconfirmed_cluster(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch_views(cx, &t, &[("kind-beta", true)]);
+    t.model.update(cx, |m, cx| {
+        let beta = m
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.confirmed = false;
+        cx.notify();
+    });
+    open_palette(cx, &t).await;
+    t.type_text(cx, "stop watching cluster");
+    t.press(cx, "enter");
+    t.type_text(cx, "beta");
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    let sent = saved_watch_commands(cx, &t);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("definition: None"), "{sent:?}");
+}

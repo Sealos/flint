@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use flint_core::SafeErrorText;
+use flint_core::handle::{MemberReport, MemberStatus};
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use gpui_kit::TestAppContext;
 
@@ -112,4 +113,29 @@ async fn the_close_note_names_only_what_closing_stops_checking(cx: &mut TestAppC
             .is_none_or(|note| !note.contains(other) && !note.contains("2 members")),
         "{note:?}"
     );
+}
+
+// The set's list offers Sign In for this member, so the bar says it needs a sign-in too.
+#[gpui_kit::test]
+async fn a_signed_out_member_reads_the_same_in_the_bar_as_in_the_list(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_set(cx, dir.path()).await;
+    t.workspace.update(cx, |ws, cx| {
+        ws.sets.running.as_mut().unwrap().reports = vec![MemberReport {
+            cluster: "kind-beta".into(),
+            status: MemberStatus::SignInNeeded {
+                reason: SafeErrorText::reduced("expired"),
+            },
+            paused: false,
+        }];
+        cx.notify();
+    });
+    present(
+        cx,
+        &t,
+        "kind-beta",
+        Coverage::Failed(SafeErrorText::reduced("expired")),
+    );
+    let bar = t.label(cx, "set-member-watch-kind-beta").unwrap();
+    assert!(bar.starts_with("kind-beta: sign-in needed · "), "{bar}");
 }
