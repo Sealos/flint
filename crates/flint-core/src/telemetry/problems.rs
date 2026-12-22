@@ -552,7 +552,7 @@ mod tests {
             }))
             .unwrap();
             let mut stores = all_current();
-            stores.nodes.replace([(node, ())]);
+            stores.nodes.replace(vec![(node, ())]);
             stores.nodes.check = KindCheck::Current;
             pass(&stores)
         };
