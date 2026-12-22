@@ -333,8 +333,9 @@ pub(in crate::ui) fn open(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(detail) = ws.detail_view() else {
-        return;
+    let detail = match ws.shown_detail(cx) {
+        Ok(detail) => detail.clone(),
+        Err(why) => return ws.refuse(refused(Opening::Shell, why), cx),
     };
     let cluster = detail.read(cx).object().cluster.clone();
     let target = match Target::of(detail.read(cx), action) {
