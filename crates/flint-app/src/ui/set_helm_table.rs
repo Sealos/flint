@@ -35,8 +35,15 @@ fn release_column() -> Div {
     v_flex().flex_none().w(px(RELEASE_WIDTH)).p_2()
 }
 
+/// One member's share of a row. It has no padding of its own: padding would be added to its
+/// share, and columns would no longer line up between rows.
 fn member_column() -> Div {
-    v_flex().flex_1().min_w(px(MEMBER_MIN_WIDTH)).p_1()
+    div().flex().flex_1().min_w(px(MEMBER_MIN_WIDTH))
+}
+
+/// What a column holds, padded the same whether it is a heading, a button or plain text.
+fn member_content() -> Div {
+    v_flex().w_full().min_w_0().items_start().text_xs()
 }
 
 impl SetDashboardView {
@@ -201,7 +208,9 @@ impl SetDashboardView {
                         let shown = self.helm_member_name(cluster);
                         let note = self.helm_member_note(cluster);
                         member_column().child(
-                            v_flex()
+                            member_content()
+                                .px_2()
+                                .py_1()
                                 .id(SharedString::from(format!("set-helm-member-{cluster}")))
                                 .child(shown.clone())
                                 .when_some(note, |el, (short, full)| {
@@ -236,10 +245,7 @@ impl SetDashboardView {
         cell: &Cell,
         theme: &Theme,
     ) -> (Option<SharedString>, AnyElement) {
-        let lines = v_flex()
-            .w_full()
-            .min_w_0()
-            .items_start()
+        let lines = member_content()
             .whitespace_normal()
             .when(!cell.status.is_empty(), |el| {
                 el.child(
@@ -268,13 +274,8 @@ impl SetDashboardView {
             ]
         });
         let lines = lines.children(versions.clone().into_iter().flatten());
-        let marked =
-            |el: Div| el.when(cell.mark.is_some(), |el| el.bg(theme.warning.opacity(0.12)));
         if !cell.held {
-            return (
-                None,
-                marked(member_column()).child(lines).into_any_element(),
-            );
+            return (None, lines.px_2().py_1().into_any_element());
         }
         let shown = self.helm_member_name(&cell.cluster);
         let said: Vec<String> = [
@@ -302,6 +303,7 @@ impl SetDashboardView {
             .compact()
             .w_full()
             .h_auto()
+            .px_2()
             .py_1()
             .accessibility_label(format!(
                 "Open Helm release {}/{} on {shown}: {}",
@@ -317,10 +319,7 @@ impl SetDashboardView {
                 name: row.name.clone(),
                 drawn: Some(self.drawn_feeds),
             }));
-        (
-            Some(id),
-            marked(member_column()).child(button).into_any_element(),
-        )
+        (Some(id), button.into_any_element())
     }
 
     pub(in super::super) fn render_helm(
@@ -375,21 +374,21 @@ impl SetDashboardView {
             for (at, row) in matrix.rows().iter().enumerate() {
                 let mut strip = self.helm_strip(("set-helm-row", at));
                 for (column, cell) in row.cells.iter().enumerate() {
-                    let (focus, cell) = self.helm_cell(row, cell, theme);
-                    strip = strip.child(match focus {
-                        Some(id) => {
-                            let handle = reveals.handle(id.clone(), cx);
-                            cells.push((handle.clone(), id, column));
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w(px(MEMBER_MIN_WIDTH))
-                                .track_focus(&handle)
-                                .child(cell)
-                                .into_any_element()
-                        }
-                        None => cell,
+                    let marked = cell.mark.is_some();
+                    let (focus, content) = self.helm_cell(row, cell, theme);
+                    let handle = focus.map(|id| {
+                        let handle = reveals.handle(id.clone(), cx);
+                        cells.push((handle.clone(), id, column));
+                        handle
                     });
+                    strip = strip.child(
+                        member_column()
+                            .id(("set-helm-slot", at * row.cells.len() + column))
+                            .when(marked, |el| el.bg(theme.warning.opacity(0.12)))
+                            .when_some(handle, |el, handle| el.track_focus(&handle))
+                            .child(content)
+                            .test_support(),
+                    );
                 }
                 let line = h_flex()
                     .w_full()

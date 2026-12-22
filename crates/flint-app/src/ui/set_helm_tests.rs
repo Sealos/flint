@@ -203,6 +203,25 @@ async fn a_member_that_cannot_be_listed_says_why_and_is_not_counted_as_the_same(
 }
 
 #[gpui_kit::test]
+async fn a_column_lines_up_whether_or_not_its_cells_hold_a_release(cx: &mut TestAppContext) {
+    let (a, b) = servers();
+    let dir = tempfile::tempdir().unwrap();
+    let (t, view) = open_set(cx, dir.path(), &a, &b).await;
+    t.wait_for_element(cx, "set-helm-table").await;
+    let rows = view.read_with(cx, |view, _| view.helm.rows().len());
+    let left = |cx: &mut TestAppContext, row: usize, column: usize| {
+        let slot = t.find(cx, ("set-helm-slot", row * 2 + column));
+        f32::from(slot.expect("a cell").bounds().origin.x)
+    };
+    // `other/shop` is on `a` alone, so one row has no release in the second column.
+    for row in 1..rows {
+        for column in 0..2 {
+            assert_eq!(left(cx, row, column), left(cx, 0, column), "{row} {column}");
+        }
+    }
+}
+
+#[gpui_kit::test]
 async fn the_member_columns_scroll_from_the_keyboard(cx: &mut TestAppContext) {
     let (a, b) = servers();
     let dir = tempfile::tempdir().unwrap();
