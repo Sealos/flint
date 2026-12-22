@@ -123,7 +123,14 @@ impl TerminalView {
             default_cancel: true,
         };
         let view = cx.weak_entity();
-        confirm::open(window, cx, dialog, move |_, cx| {
+        let marked = view.clone();
+        let marks = move |cx: &App| {
+            let mark = marked
+                .upgrade()
+                .and_then(|view| view.read(cx).chip.mark.mark.clone());
+            mark.into_iter().collect()
+        };
+        confirm::open_marked(window, cx, dialog, marks, move |_, cx| {
             let text = text.clone();
             let _ = view.update(cx, |view, cx| {
                 view.paste_confirmed(text, attempt, cx);

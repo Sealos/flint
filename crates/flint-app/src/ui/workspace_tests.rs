@@ -1042,15 +1042,7 @@ async fn the_tab_list_opens_from_the_keyboard(cx: &mut TestAppContext) {
     cx.run_until_parked();
     t.focus_workspace(cx);
     press(cx, &t, "secondary-shift-j");
-    let entries = cx
-        .update_window(t.window, |_, window, _| {
-            let menu = window.within("popup-menu");
-            (0usize..)
-                .map_while(|ix| menu.try_find(ix))
-                .map(|item| item.label().unwrap_or_default().to_owned())
-                .collect::<Vec<_>>()
-        })
-        .unwrap();
+    let entries = super::row_actions_tests::menu(cx, &t);
     assert_eq!(entries.len(), 2, "{entries:?}");
     assert!(
         entries[0].starts_with("Logs: web · app — kind-alpha · "),

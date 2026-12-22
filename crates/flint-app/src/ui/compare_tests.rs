@@ -5,10 +5,14 @@ use std::sync::Arc;
 
 use flint_core::ObjectDetail;
 use flint_core::read::KindId;
+use gpui_kit::test::TestWindowExt as _;
+
+use super::super::support_tests::{kubeconfig_yaml, open_workspace_with};
 use serde_json::{Value, json};
 
 use super::*;
 use core::prelude::v1::test;
+use std::time::Duration;
 
 const EU: &str = "arn:aws:eks:eu-west-1:123456789012:cluster/payments";
 const US: &str = "arn:aws:eks:us-east-1:123456789012:cluster/payments";
@@ -124,7 +128,7 @@ fn an_unreadable_side_says_so_and_is_not_called_missing() {
     assert!(shown.headers[1].status.contains("is not connected"));
     assert_eq!(
         shown.verdict,
-        "Fewer than two clusters have a readable object."
+        "Fewer than two clusters have a readable object · 0 of 2 clusters compared · 1 unavailable"
     );
     assert!(shown.rows.iter().all(|row| row.cells[1] == UNAVAILABLE));
 }
@@ -411,4 +415,809 @@ fn a_paused_cluster_is_not_read_and_the_controls_work(cx: &mut TestAppContext) {
         assert!(view.show_same() && view.include_volatile());
         assert_eq!(view.model().headers[1].status, held);
     });
+}
+
+const C: &str = "gamma";
+const D: &str = "delta";
+const E: &str = "epsilon";
+
+fn detail_of(object: Value) -> Arc<ObjectDetail> {
+    let SideRead::Present(detail) = present(object) else {
+        unreachable!()
+    };
+    detail
+}
+
+/// The comparison of `values`, one `data.mode` per cluster.
+fn model_of(reads: &[SideRead]) -> CompareModel {
+    let target = target(KindId::new("", "configmaps"));
+    let clusters: Vec<String> = [EU, US, C, D, E]
+        .iter()
+        .take(reads.len())
+        .map(|c| (*c).to_owned())
+        .collect();
+    let names = ClusterNames::new(clusters.iter().map(String::as_str), &BTreeMap::new());
+    let comparison = compare(&target, reads, CompareOptions::default());
+    CompareModel::new(&target, &clusters, &names, &comparison, false)
+}
+
+#[test]
+fn an_incomplete_comparison_says_what_it_covers() {
+    let gone = || SideRead::Unavailable("timed out".to_owned());
+    let differs = model_of(&[
+        present(config("a")),
+        present(config("b")),
+        SideRead::Missing,
+        gone(),
+        gone(),
+    ]);
+    assert_eq!(
+        differs.verdict,
+        "1 field differs · 2 of 5 clusters compared · 1 missing · 2 unavailable"
+    );
+    let matching = model_of(&[present(config("a")), present(config("a")), gone()]);
+    assert_eq!(
+        matching.verdict,
+        "The readable objects match · 2 of 3 clusters compared · 1 unavailable"
+    );
+    let alone = model_of(&[present(config("a")), SideRead::Missing]);
+    assert_eq!(
+        alone.verdict,
+        "Fewer than two clusters have a readable object · 0 of 2 clusters compared · 1 missing"
+    );
+    let complete = model_of(&[present(config("a")), present(config("a"))]);
+    assert_eq!(complete.verdict, "No differences.");
+}
+
+#[test]
+fn a_match_beside_an_unread_cluster_still_says_hidden_values_were_not_compared() {
+    let target = target(KindId::new("", "secrets"));
+    let secret = json!({
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": "web", "namespace": "demo"},
+        "data": {"password": "b25l"},
+    });
+    let comparison = compare(
+        &target,
+        &[present(secret.clone()), present(secret), SideRead::Missing],
+        CompareOptions::default(),
+    );
+    assert_eq!(
+        text::verdict_text(&comparison),
+        "No differences found. 1 hidden value was not compared · 2 of 3 clusters compared · \
+         1 missing"
+    );
+}
+
+#[test]
+fn clusters_outside_the_columns_are_counted_in_words() {
+    assert_eq!(text::left_out_text(0), None);
+    assert_eq!(
+        text::left_out_text(1).unwrap(),
+        "1 connected cluster is not in this comparison. \
+         Choose Compare Across Clusters again to add it."
+    );
+    assert!(
+        text::left_out_text(2)
+            .unwrap()
+            .starts_with("2 connected clusters are")
+    );
+}
+
+fn detail_model(reads: &[SideRead], target: &CompareTarget, path: &str) -> DetailModel {
+    let comparison = compare(target, reads, CompareOptions::default());
+    let shown = CompareModel::new(
+        target,
+        &[EU.to_owned(), US.to_owned()],
+        &ClusterNames::new([EU, US], &BTreeMap::new()),
+        &comparison,
+        true,
+    );
+    let row = comparison.rows.iter().find(|row| row.path == path).unwrap();
+    detail::detail(row, &shown.headers, &comparison.sides)
+}
+
+// Alike for more than a cell draws, and of equal length: the opened field tells them apart.
+#[test]
+fn long_values_alike_at_the_start_are_told_apart_when_opened() {
+    let target = target(KindId::new("", "configmaps"));
+    let start = "x".repeat(MAX_VALUE_CHARS + 50);
+    let reads = [
+        present(config(&format!("{start}:v1"))),
+        present(config(&format!("{start}:v2"))),
+    ];
+    let opened = detail_model(&reads, &target, "data.mode");
+    let at = start.len() + 2;
+    assert_eq!(
+        opened.note.as_deref(),
+        Some(format!("First difference at character {}.", at + 1).as_str())
+    );
+    for (side, end) in opened.sides.iter().zip(["v1", "v2"]) {
+        let [line] = side.lines.as_slice() else {
+            panic!("{side:?}")
+        };
+        assert_eq!(line.text, format!("{start}:{end}"));
+        assert_eq!(line.mark, Some(at));
+        assert!(side.copy);
+    }
+}
+
+#[test]
+fn a_value_is_opened_line_by_line_with_a_trailing_newline_shown() {
+    let target = target(KindId::new("", "configmaps"));
+    let reads = [
+        present(config("a: 1\nb: 2")),
+        present(config("a: 1\nb: 2\n")),
+    ];
+    let opened = detail_model(&reads, &target, "data.mode");
+    let texts = |side: usize| -> Vec<&str> {
+        opened.sides[side]
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect()
+    };
+    assert_eq!(texts(0), ["a: 1⏎", "b: 2"]);
+    assert_eq!(texts(1), ["a: 1⏎", "b: 2⏎"]);
+    assert_eq!(opened.sides[1].lines[1].mark, Some("b: 2".len()));
+}
+
+#[test]
+fn a_value_past_the_drawn_length_starts_near_its_first_difference() {
+    let target = target(KindId::new("", "configmaps"));
+    let start = "x".repeat(detail::EXPANDED_CHARS);
+    let reads = [
+        present(config(&format!("{start}a"))),
+        present(config(&format!("{start}b"))),
+    ];
+    let opened = detail_model(&reads, &target, "data.mode");
+    let side = &opened.sides[0];
+    assert!(side.before > 0 && side.after == 0, "{}", side.before);
+    assert!(side.lines[0].text.ends_with('a'));
+}
+
+#[test]
+fn text_and_a_number_that_read_alike_are_told_apart() {
+    let target = target(KindId::new("", "configmaps"));
+    let other = |value: Value| {
+        let mut object = config("unused");
+        object["data"]["mode"] = value;
+        present(object)
+    };
+    let opened = detail_model(&[other(json!("1")), other(json!(1))], &target, "data.mode");
+    assert_eq!(
+        opened.note.as_deref(),
+        Some("These values read alike but differ in type, such as text and a number.")
+    );
+}
+
+fn secret_reads() -> [SideRead; 2] {
+    let secret = |value: &str| {
+        present(json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "web", "namespace": "demo",
+                         "annotations": {"copy": value}},
+            "data": {"password": value},
+            "stringData": {"token": value},
+        }))
+    };
+    [secret("b25lb25l"), secret("dHdvdHdv")]
+}
+
+#[test]
+fn a_secret_stays_masked_in_the_opened_field_and_tooltip() {
+    let target = target(KindId::new("", "secrets"));
+    let comparison = compare(&target, &secret_reads(), CompareOptions::default());
+    assert!(
+        comparison
+            .rows
+            .iter()
+            .any(|row| row.path == "stringData.token")
+    );
+    for (ix, row) in comparison.rows.iter().enumerate() {
+        let opened = detail_model(&secret_reads(), &target, &row.path);
+        let tips: String = (0..2)
+            .map(|side| detail::tooltip_text(&comparison, ix, side, "cluster"))
+            .collect();
+        let text = format!("{opened:?}{tips}{:?}", opened.spoken());
+        assert!(!text.contains("b25l") && !text.contains("dHdv"), "{text}");
+        let hidden = ["data", "stringData", "metadata.annotations"];
+        if hidden.iter().any(|field| row.path.starts_with(field)) {
+            assert!(opened.sides.iter().all(|side| !side.copy));
+            assert_eq!(opened.sides[0].lines[0].text, MASK);
+            assert!(tips.contains(MASK));
+        }
+    }
+}
+
+fn core(dir: &std::path::Path) -> CoreHandle {
+    CoreHandle::start(flint_core::CoreConfig {
+        config_dir: dir.to_owned(),
+        settings: flint_core::Settings::default(),
+        settings_error: None,
+        kubeconfig_base: Vec::new(),
+        home: None,
+        watch_files: false,
+        watch_timing: Default::default(),
+    })
+    .unwrap()
+}
+
+/// A compare view of `columns` alone in a window at the smallest width, its reads held for the
+/// test to answer.
+fn open_view(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    kind: KindId,
+    known: &[&str],
+    columns: &[&str],
+) -> (AnyWindowHandle, Entity<ClustersModel>, Entity<CompareView>) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::text_size::use_default_for_test(cx);
+        registry::init(cx);
+    });
+    let core = core(dir);
+    let source = cx.new(|cx| ClustersModel::new(core, flint_core::Settings::default(), None, cx));
+    // The core's first load would replace the clusters below, were it still on its way.
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if source.read_with(cx, |model, _| model.loaded) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    source.update(cx, |model, _| {
+        assert!(model.loaded, "the core did not load");
+        model.clusters = known.iter().map(|name| connected(name)).collect();
+    });
+    let columns: Vec<String> = columns.iter().map(|c| (*c).to_owned()).collect();
+    let origin = columns[0].clone();
+    let model = source.clone();
+    let (window, view) = cx.update(|cx| {
+        let mut opened = None;
+        let (window, _) = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(px(760.), px(480.)),
+                })),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let view = cx.new(|cx| {
+                    let mut view =
+                        CompareView::new(model, origin, target(kind), columns, false, cx);
+                    drop_reads(&mut view);
+                    view
+                });
+                opened = Some(view.clone());
+                view
+            },
+        )
+        .unwrap();
+        (window, opened.unwrap())
+    });
+    cx.run_until_parked();
+    (window, source, view)
+}
+
+/// Drops the reads the view started, for the test to answer in their place.
+fn drop_reads(view: &mut CompareView) {
+    view.fetches = view.clusters.iter().map(|_| Task::ready(())).collect();
+}
+
+fn answer(cx: &mut TestAppContext, view: &Entity<CompareView>, values: &[&str]) {
+    for (side, value) in values.iter().enumerate() {
+        view.update(cx, |view, cx| {
+            view.answered(side, Ok(detail_of(config(value))), cx)
+        });
+    }
+    cx.run_until_parked();
+}
+
+fn press(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
+    cx.update_window(window, |_, window, cx| {
+        window.press(key, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn wait(cx: &mut TestAppContext, seconds: u64) {
+    cx.executor().advance_clock(Duration::from_secs(seconds));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn the_tab_is_reading_then_read_with_an_age(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (_, _, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.tab_status(), TabStatus::Starting);
+        assert_eq!(view.tab_status_text(), "reading");
+        assert_eq!(view.model().read, None);
+    });
+
+    answer(cx, &view, &["a", "a"]);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.tab_status(), TabStatus::Read);
+        assert_eq!(view.tab_status_text(), "read");
+        assert_eq!(view.model().read.as_deref(), Some("Read just now"));
+    });
+    wait(cx, 185);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.model().read.as_deref(), Some("Read 3 min ago"));
+    });
+    // Opening the same comparison again shows this tab.
+    assert!(super::super::dock_model::reopens(TabStatus::Read, false));
+    assert!(!super::super::dock_model::ends_a_session(
+        TabStatus::Read,
+        false
+    ));
+}
+
+#[gpui_kit::test]
+fn a_column_read_before_a_pause_or_removal_says_so(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (_, source, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    answer(cx, &view, &["a", "a"]);
+
+    source.update(cx, |model, cx| {
+        model.clusters[1].paused = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        let side = &view.model().headers[1];
+        assert_eq!(side.status, "Read before its cluster was paused");
+        assert!(side.problem);
+        assert_eq!(view.model().headers[0].status, "Read");
+        assert_eq!(
+            view.model().read.as_deref(),
+            Some("Read just now · 1 cluster paused, disconnected or removed since")
+        );
+    });
+
+    source.update(cx, |model, cx| {
+        model.clusters.truncate(1);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.model().headers[1].status,
+            "Read before its cluster left kubeconfig"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn opening_again_adds_a_cluster_connected_since(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (_, source, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    answer(cx, &view, &["a", "a"]);
+    let offered = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+
+    source.update(cx, |model, cx| {
+        model.clusters.push(connected(C));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(
+            view.model()
+                .left_out
+                .as_deref()
+                .unwrap()
+                .starts_with("1 connected")
+        );
+    });
+
+    // The same clusters, listed in another order: nothing is read again.
+    view.update(cx, |view, cx| {
+        view.reopen(offered(&[EU, US]), None, false, cx);
+        view.reopen(offered(&[US, EU]), None, false, cx);
+    });
+    view.read_with(cx, |view, _| assert_eq!(view.tab_status(), TabStatus::Read));
+
+    view.update(cx, |view, cx| {
+        view.reopen(offered(&[EU, US, C]), None, false, cx);
+        drop_reads(view);
+        assert_eq!(view.tab_status(), TabStatus::Starting);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.model().headers.len(), 3);
+        assert_eq!(view.model().left_out, None);
+    });
+}
+
+#[gpui_kit::test]
+fn a_field_opens_from_the_keyboard_and_copies_in_full(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (window, _, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    let long = "y".repeat(MAX_VALUE_CHARS * 2);
+    answer(cx, &view, &[&long, "b"]);
+    cx.update_window(window, |_, window, cx| {
+        window.activate_window();
+        window.render_frame(cx);
+        let focus = view.read(cx).focus.clone();
+        focus.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    press(cx, window, "down");
+    press(cx, window, "enter");
+    view.read_with(cx, |view, _| {
+        let opened = view.detail().expect("opened by Enter");
+        assert_eq!(opened.path, "data.mode");
+        assert_eq!(opened.sides[0].lines[0].text, long);
+    });
+    // The opened field takes the table's place, with room for more than the first value.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let opened = window.find("compare-detail").bounds();
+        assert!(opened.size.height > px(200.), "{opened:?}");
+    })
+    .unwrap();
+    view.update(cx, |view, cx| view.copy_value(EU, cx));
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some(long.clone())
+    );
+    view.update(cx, |view, cx| view.copy_path(cx));
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("data.mode".to_owned())
+    );
+    press(cx, window, "escape");
+    view.read_with(cx, |view, _| assert!(view.detail().is_none()));
+}
+
+#[gpui_kit::test]
+fn a_secret_value_cannot_be_copied(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "secrets");
+    let (_, _, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    for (side, read) in secret_reads().into_iter().enumerate() {
+        let SideRead::Present(detail) = read else {
+            unreachable!()
+        };
+        view.update(cx, |view, cx| view.answered(side, Ok(detail), cx));
+    }
+    cx.run_until_parked();
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+    view.update(cx, |view, cx| {
+        view.select_row("data.password", cx);
+        assert!(view.detail().is_some());
+        view.copy_value(EU, cx);
+        view.copy_value(US, cx);
+    });
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("before".to_owned())
+    );
+}
+
+// At the smallest window width five columns keep their width and scroll, headers with rows.
+#[gpui_kit::test]
+fn five_clusters_scroll_sideways_at_a_usable_width(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let all = [EU, US, C, D, E];
+    let (window, _, view) = open_view(cx, dir.path(), kind, &all, &all);
+    answer(cx, &view, &["a", "b", "c", "d", "e"]);
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let header = |ix: usize| window.find(("compare-side", ix)).bounds();
+            let cell = window.find(("compare-cell", 4usize)).bounds();
+            assert_eq!(
+                cell.left(),
+                header(4).left(),
+                "cells stay under their header"
+            );
+            (header(0), header(4))
+        })
+        .unwrap()
+    };
+    let (first, last) = draw(cx);
+    assert!(first.size.width >= px(CELL_WIDTH), "{first:?}");
+    assert!(last.size.width >= px(CELL_WIDTH), "{last:?}");
+    let max = view.read_with(cx, |view, _| view.hscroll.max_offset());
+    assert!(max.x > px(0.), "{max:?}");
+
+    view.update(cx, |view, cx| {
+        view.hscroll.set_offset(point(-max.x, px(0.)));
+        cx.notify();
+    });
+    let (_, scrolled) = draw(cx);
+    assert_eq!(scrolled.left(), last.left() - max.x);
+    assert!(scrolled.right() <= px(760.), "{scrolled:?}");
+}
+
+#[gpui_kit::test]
+fn the_field_column_grows_with_the_text_size(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (window, _, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    answer(cx, &view, &["a", "b"]);
+    let width = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("compare-field-header").bounds().size.width
+        })
+        .unwrap()
+    };
+    let before = width(cx);
+    assert_eq!(before, px(PATH_WIDTH));
+    cx.update(|cx| crate::ui::text_size::show(20, cx));
+    let after = width(cx);
+    assert!(after > before, "{before:?} {after:?}");
+}
+
+fn repoint(cx: &mut TestAppContext, source: &Entity<ClustersModel>, side: usize) {
+    source.update(cx, |model, cx| {
+        model.clusters[side].definition += 1;
+        model.clusters[side].info.server = Some("https://elsewhere.example".into());
+        cx.notify();
+    });
+}
+
+// Before comparing again has run at all.
+#[gpui_kit::test]
+fn a_re_pointed_cluster_loses_its_values_at_once(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (_, source, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    answer(cx, &view, &["here", "there"]);
+    view.update(cx, |view, cx| view.select_row("data.mode", cx));
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+
+    repoint(cx, &source, 1);
+    view.update(cx, |view, cx| {
+        let row = view.model().rows.iter().find(|r| r.path == "data.mode");
+        assert_eq!(row.unwrap().cells, ["here", UNAVAILABLE]);
+        assert_ne!(view.model().headers[1].status, "Read");
+        view.copy_value(US, cx);
+        let shown = format!(
+            "{:?}{}",
+            view.detail(),
+            view.cell_text_in_full("data.mode", 1)
+        );
+        assert!(!shown.contains("there"), "{shown}");
+    });
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("before".to_owned())
+    );
+}
+
+#[gpui_kit::test]
+fn an_open_field_closes_with_its_row_and_stays_through_a_refresh(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (_, _, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    answer(cx, &view, &["a", "b"]);
+    view.update(cx, |view, cx| {
+        view.set_show_same(true, cx);
+        view.select_row("data.same", cx);
+        assert!(view.detail().is_some());
+        view.set_show_same(false, cx);
+        assert!(view.detail().is_none());
+        view.set_show_same(true, cx);
+        assert!(view.detail().is_none(), "it does not reopen by itself");
+        view.step(1, cx);
+        assert!(view.detail().is_none(), "moving does not open a field");
+        view.set_show_same(false, cx);
+        view.select_row("data.mode", cx);
+        view.refresh(cx);
+        drop_reads(view);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        let opened = view.detail().expect("kept while reading");
+        assert_eq!(opened.path, "data.mode");
+        assert_eq!(opened.sides[1].lines[0].text, READING);
+    });
+    answer(cx, &view, &["a", "c"]);
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.detail().unwrap().sides[1].lines[0].text, "c");
+    });
+}
+
+#[gpui_kit::test]
+fn a_column_read_before_a_disconnect_says_so(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (_, source, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    answer(cx, &view, &["a", "a"]);
+    source.update(cx, |model, cx| {
+        model.clusters[1].state = ConnectionState::Disconnected;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        let side = &view.model().headers[1];
+        assert_eq!(side.status, "Read before its cluster disconnected");
+        assert!(side.problem);
+        assert_eq!(
+            view.model().read.as_deref(),
+            Some("Read just now · 1 cluster paused, disconnected or removed since")
+        );
+    });
+}
+
+#[test]
+fn each_side_is_marked_at_its_own_first_difference() {
+    let target = target(KindId::new("", "configmaps"));
+    let clusters = [EU.to_owned(), US.to_owned(), C.to_owned()];
+    let value = |early: char, late: char| {
+        let mut text = "x".repeat(detail::EXPANDED_CHARS * 2);
+        text.replace_range(10..11, &early.to_string());
+        text.replace_range(30_000..30_001, &late.to_string());
+        present(config(&text))
+    };
+    let reads = [value('x', 'x'), value('b', 'x'), value('x', 'c')];
+    let comparison = compare(&target, &reads, CompareOptions::default());
+    let names = ClusterNames::new(clusters.iter().map(String::as_str), &BTreeMap::new());
+    let shown = CompareModel::new(&target, &clusters, &names, &comparison, false);
+    let row = comparison.rows.iter().find(|row| row.path == "data.mode");
+    let opened = detail::detail(row.unwrap(), &shown.headers, &comparison.sides);
+    let marked = |side: usize| {
+        let side = &opened.sides[side];
+        let line = &side.lines[0];
+        (side.before, line.text[line.mark.unwrap()..].chars().next())
+    };
+    assert_eq!(marked(1), (0, Some('b')));
+    let (before, first) = marked(2);
+    assert!(before > 0 && first == Some('c'), "{before} {first:?}");
+}
+
+#[gpui_kit::test]
+fn an_opened_field_scrolls_from_the_keyboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (window, _, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    let long = "line\n".repeat(200);
+    answer(cx, &view, &[&long, "b"]);
+    cx.update_window(window, |_, window, cx| {
+        window.activate_window();
+        let focus = view.read(cx).focus.clone();
+        focus.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    press(cx, window, "down");
+    press(cx, window, "enter");
+    let at = |cx: &mut TestAppContext| view.read_with(cx, |view, _| view.detail_scroll.offset().y);
+    press(cx, window, "pagedown");
+    let paged = at(cx);
+    assert!(paged < px(0.), "{paged:?}");
+    press(cx, window, "end");
+    assert!(at(cx) < paged);
+    press(cx, window, "home");
+    assert_eq!(at(cx), px(0.));
+}
+
+// Comparing the same object again shows the tab that is open, also once it has read.
+#[gpui_kit::test]
+async fn comparing_again_through_the_workspace_reuses_the_tab(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), |dir, servers| {
+        let path = dir.join("kubeconfig");
+        let contexts = [
+            ("kind-alpha", servers.silent.as_str()),
+            ("kind-beta", servers.silent.as_str()),
+        ];
+        std::fs::write(&path, kubeconfig_yaml(&contexts)).unwrap();
+        vec![path]
+    })
+    .await;
+    t.stop_core_events(cx);
+    t.model.update(cx, |model, cx| {
+        let version = flint_core::ServerVersion {
+            git_version: "v1".into(),
+            platform: "linux/arm64".into(),
+        };
+        for cluster in &mut model.clusters {
+            cluster.state = ConnectionState::Connected(version.clone());
+        }
+        cx.notify();
+    });
+    let web = json!({
+        "cluster": "kind-beta",
+        "kind": "pods",
+        "namespace": "default",
+        "name": "web",
+    });
+    t.dispatch(cx, "compare::CompareObject", web.clone())
+        .unwrap();
+    let shown = |cx: &mut TestAppContext| {
+        t.workspace.read_with(cx, |ws, cx| {
+            let dock = ws.dock_view();
+            let dock = dock.read(cx);
+            let view = dock.active_compare().expect("the compare tab").entity_id();
+            (view, dock.tab_count())
+        })
+    };
+    let first = shown(cx);
+    let view = t
+        .workspace
+        .read_with(cx, |ws, cx| {
+            ws.dock_view().read(cx).active_compare().cloned()
+        })
+        .unwrap();
+    view.update(cx, |view, cx| {
+        drop_reads(view);
+        for side in 0..2 {
+            view.answered(side, Ok(detail_of(config("a"))), cx);
+        }
+    });
+    cx.run_until_parked();
+    t.dispatch(cx, "compare::CompareObject", web).unwrap();
+    assert_eq!(shown(cx), first);
+    view.read_with(cx, |view, _| assert_eq!(view.tab_status(), TabStatus::Read));
+}
+
+#[gpui_kit::test]
+fn a_disconnect_while_reading_still_marks_the_column(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let kind = KindId::new("", "configmaps");
+    let (_, source, view) = open_view(cx, dir.path(), kind, &[EU, US], &[EU, US]);
+    source.update(cx, |model, cx| {
+        model.clusters[1].state = ConnectionState::Disconnected;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    answer(cx, &view, &["a", "a"]);
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.model().headers[1].status,
+            "Read before its cluster disconnected"
+        );
+        assert_eq!(
+            view.model().read.as_deref(),
+            Some("Read just now · 1 cluster paused, disconnected or removed since")
+        );
+    });
+}
+
+#[test]
+fn a_value_of_many_lines_is_drawn_around_its_difference() {
+    let target = target(KindId::new("", "configmaps"));
+    let value = |at_2000: &str| {
+        let mut lines = vec!["x"; 5_000];
+        lines[2_000] = at_2000;
+        present(config(&lines.join("\n")))
+    };
+    let opened = detail_model(&[value("a"), value("b")], &target, "data.mode");
+    for (side, changed) in opened.sides.iter().zip(["a⏎", "b⏎"]) {
+        assert_eq!(side.lines.len(), detail::EXPANDED_LINES);
+        assert!(side.before > 0 && side.after > 0, "{side:?}");
+        let marked = side.lines.iter().find(|line| line.mark.is_some());
+        assert_eq!(marked.unwrap().text, changed);
+    }
+    let newlines = "\n".repeat(20_000);
+    let opened = detail_model(
+        &[present(config(&newlines)), present(config("b"))],
+        &target,
+        "data.mode",
+    );
+    let side = &opened.sides[0];
+    assert_eq!(side.lines.len(), detail::EXPANDED_LINES);
+    assert_eq!(side.after, 20_000 - detail::EXPANDED_LINES);
 }

@@ -818,11 +818,17 @@ async fn the_active_tab_stays_in_view(cx: &mut TestAppContext) {
     draw(cx, window);
     let entries = cx
         .update_window(window, |_, window, _| {
-            let menu = window.within("popup-menu");
-            (0usize..)
-                .map_while(|ix| menu.try_find(ix))
-                .map(|item| item.label().unwrap_or_default().to_owned())
-                .collect::<Vec<_>>()
+            let mut menu = window.within("popup-menu");
+            let mut entries = Vec::new();
+            for ix in 0usize.. {
+                if menu.try_find(ix).is_none() {
+                    break;
+                }
+                // Its text names the entry: an entry with a tag's swatch has no label.
+                let text = menu.within(ix).find(super::menu_fit::MENU_NOTE);
+                entries.push(text.value().unwrap_or_default().to_owned());
+            }
+            entries
         })
         .unwrap();
     assert_eq!(entries.len(), 8, "{entries:?}");
@@ -1173,8 +1179,8 @@ const STAGING: &str = "arn:aws:eks:eu-west-1:222222222222:cluster/main";
 fn shell_chip(dock: &Entity<Dock>, id: u64, cx: &mut TestAppContext) -> (String, String, bool) {
     dock.read_with(cx, |d, cx| match d.tab(id).unwrap() {
         DockTab::Shell(view) => {
-            let (label, tooltip, repointed) = view.read(cx).chip().clone();
-            (label.to_string(), tooltip.to_string(), repointed)
+            let chip = view.read(cx).chip();
+            (chip.label.to_string(), chip.tooltip.to_string(), chip.stale)
         }
         _ => panic!("a shell"),
     })
