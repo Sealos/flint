@@ -414,7 +414,8 @@ fn logfmt_level(text: &str) -> Stated {
 /// `FATA` and `PANI` do before `[`. An error wins over a warning. An error key whose whole
 /// value is empty ([`says_none`]) and "no error found" do not count. `info`, `debug`, `trace`
 /// and `notice` state an ordinary line only where they stand as its level: anywhere else they
-/// decide nothing.
+/// decide nothing. The word right after a time and a thread's name stands at the start too
+/// ([`thread_name_end`]).
 fn from_words(text: &str) -> Classification {
     let word_char = |c: char| c.is_alphanumeric() || c == '_';
     let mut severity = Severity::Normal;
@@ -422,12 +423,30 @@ fn from_words(text: &str) -> Classification {
     let mut previous = "";
     // Only timestamps and other numbers came before.
     let mut leading = true;
+    // Where the thread's name after the time ends, until the word after it is read.
+    let mut thread_end: Option<usize> = None;
     let mut rest = text;
     while let Some(start) = rest.find(word_char) {
         let tail = &rest[start..];
         let end = tail.find(|c| !word_char(c)).unwrap_or(tail.len());
         let (word, after) = tail.split_at(end);
         let before = &text[..text.len() - tail.len()];
+        // A thread's name says nothing of the line when the level follows it.
+        if leading
+            && !word.starts_with(|c: char| c.is_ascii_digit())
+            && let Some(end) = thread_name_end(before, tail)
+            && names_no_level(&text[..end])
+            && starts_with_level(&text[end..])
+        {
+            leading = false;
+            thread_end = Some(end);
+            rest = &text[end..];
+            continue;
+        }
+        let after_thread = thread_end
+            .take_if(|end| before.len() >= *end)
+            .is_some_and(|end| !known && before[end..].trim().is_empty());
+        let leads = leading || after_thread;
         let logrus = after.starts_with('[');
         if is_error_word(word) {
             if !says_none(before, word, after) && !denied(previous, word, after) {
@@ -449,7 +468,7 @@ fn from_words(text: &str) -> Classification {
                     "dpanic",
                     "severe",
                 ],
-            ) && stands_as_level(before, word, after, leading))
+            ) && stands_as_level(before, word, after, leads))
         {
             return Classification::stated(Severity::Error);
         } else if is_one_of(word, &["warn", "warning"]) {
@@ -457,15 +476,103 @@ fn from_words(text: &str) -> Classification {
             known = true;
         } else if (is_one_of(word, &["info", "debug", "trace", "notice"])
             || (logrus && matches!(word, "DEBU" | "TRAC")))
-            && stands_as_level(before, word, after, leading)
+            && stands_as_level(before, word, after, leads)
         {
             known = true;
         }
-        leading &= word.starts_with(|c: char| c.is_ascii_digit());
+        if leading && !word.starts_with(|c: char| c.is_ascii_digit()) {
+            leading = false;
+            thread_end = thread_name_end(before, tail);
+        }
         previous = word;
         rest = after;
     }
     Classification { severity, known }
+}
+
+/// Where the thread's name ends in a line such as logback's `12:00:00 [main] INFO …`: one word in
+/// brackets, padded or not, after a time. `before` and `tail` are the line's text on either side
+/// of the first word that is not a number. Without a time the brackets are ordinary text. Called
+/// at most twice for a line, so it may read all of it.
+fn thread_name_end(before: &str, tail: &str) -> Option<usize> {
+    let (time, opened) = before.split_at(before.rfind('[')?);
+    let start = opened[1..].trim_start();
+    let close = tail.find(']')?;
+    let one_word = !start.contains(|c: char| c.is_whitespace() || c == ']')
+        && !tail[..close].trim_end().contains(char::is_whitespace);
+    (one_word && time.split_whitespace().any(is_time)).then(|| before.len() + close + 1)
+}
+
+/// Whether the brackets `text` ends with hold something else than a level (`[crit]`, or Apache's
+/// `[core:crit]`).
+fn names_no_level(text: &str) -> bool {
+    let name = text.trim_end_matches(']').trim_end();
+    let name = name.rsplit(['[', ':']).next().unwrap_or(name).trim_start();
+    // `named_level` would read `error-handler` as slog's `ERROR-1`.
+    name.contains('-') || named_level(name).is_none()
+}
+
+/// Whether `text` starts with a level in capitals.
+fn starts_with_level(text: &str) -> bool {
+    let text = text.trim_start();
+    let end = text
+        .find(|c: char| !c.is_ascii_uppercase())
+        .unwrap_or(text.len());
+    let ends = !text[end..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+    ends && named_level(&text[..end]).is_some()
+}
+
+/// Whether `word` is a time of day such as `12:00`, `12:00:00,123` or `12:00:00.5+02:00`, alone or
+/// with a date joined before it, in brackets or not. An address (`10.0.0.1:8080`) is none.
+fn is_time(word: &str) -> bool {
+    let word = word.trim_matches(['[', ']', '(', ')']);
+    let Some(hour) = word.find(':').and_then(|colon| colon.checked_sub(2)) else {
+        return false;
+    };
+    let Some((date, time)) = word.split_at_checked(hour) else {
+        return false;
+    };
+    let is_date = date.strip_suffix(['T', '-', '_', '/']).is_some_and(|date| {
+        date.contains(['-', '/'])
+            && date
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'/'))
+    });
+    (date.is_empty() || is_date) && is_time_of_day(time)
+}
+
+/// `HH:MM`, then maybe seconds, a fraction and a zone, and nothing else.
+fn is_time_of_day(text: &str) -> bool {
+    /// `text` after two digits that count below `limit`.
+    fn pair(text: &str, limit: u8) -> Option<&str> {
+        let (digits, rest) = text.split_at_checked(2)?;
+        let two = digits.bytes().all(|b| b.is_ascii_digit());
+        (two && digits.parse::<u8>().is_ok_and(|n| n < limit)).then_some(rest)
+    }
+    let Some(mut rest) = pair(text, 24)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .and_then(|rest| pair(rest, 60))
+    else {
+        return false;
+    };
+    if let Some(seconds) = rest.strip_prefix(':') {
+        let Some(after) = pair(seconds, 61) else {
+            return false;
+        };
+        rest = after;
+    }
+    if let Some(fraction) = rest.strip_prefix(['.', ',']) {
+        rest = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.len() == fraction.len() {
+            return false;
+        }
+    }
+    match rest.strip_prefix(['+', '-']) {
+        Some(zone) => pair(zone, 24)
+            .map(|rest| rest.strip_prefix(':').unwrap_or(rest))
+            .is_some_and(|rest| rest.is_empty() || pair(rest, 60) == Some("")),
+        None => rest.is_empty() || rest == "Z",
+    }
 }
 
 /// `[crit]`, or Apache's `[core:crit]`.
@@ -808,26 +915,94 @@ mod tests {
         ]);
     }
 
+    // covers UP-43: logback's usual line names its thread in brackets between the time and the
+    // level.
+    #[test]
+    fn a_thread_name_may_stand_between_the_time_and_the_level() {
+        check(&[
+            ("12:00:00 [main] INFO com.example.App - up", Normal, true),
+            ("12:00:00.123 [main] DEBUG c.e.App - x", Normal, true),
+            (
+                "2024-05-01 12:00:00,123 [http-nio-8080-exec-1] INFO  c.e.App - x",
+                Normal,
+                true,
+            ),
+            (
+                "2024-05-01T12:00:00Z [1-worker] TRACE c.e.App - x",
+                Normal,
+                true,
+            ),
+            ("[12:00:00] [main] INFO ready", Normal, true),
+            ("12:00:00 [main] SEVERE c.e.App - down", Error, true),
+            ("12:00:00 [main] WARN c.e.App - slow", Warning, true),
+            ("12:00:00 [main] ERROR c.e.App - down", Error, true),
+            // A name padded to a fixed width is one word too.
+            ("12:00:00 [      main] INFO  c.e.App - x", Normal, true),
+            ("12:00:00 [main      ] DEBUG c.e.App - x", Normal, true),
+            ("12:00:00 [  1-worker  ] INFO x", Normal, true),
+            ("[2024-05-01 12:00:00,123] [main] INFO x", Normal, true),
+            ("2024-05-01T12:00:00.5+02:00 [main] INFO x", Normal, true),
+            ("12:00:00 [a  b] INFO x", Normal, false),
+            // A level word in the thread's name is not the line's level, which follows it.
+            ("12:00:00 [error-handler] INFO c.e.App - x", Normal, true),
+            ("12:00:00 [warn-pool-1] DEBUG c.e.App - x", Normal, true),
+            ("12:00:00 [error-handler] WARN c.e.App - x", Warning, true),
+            ("12:00:00 [info-pool] ERROR c.e.App - x", Error, true),
+            (
+                "12:00:00 [error-handler] INFO failed: IOException",
+                Error,
+                true,
+            ),
+            ("12:00:00 [error-handler] stopped", Error, true),
+            ("12:00:00 [error] INFO x", Error, true),
+            ("[error-handler] INFO x", Error, true),
+            // An address, a ratio or a count is no time.
+            ("10.0.0.1:8080 [audit] ALERT rule saved", Normal, false),
+            ("10.0.0.10:20 [audit] ALERT rule saved", Normal, false),
+            ("10:8080 [audit] ALERT rule saved", Normal, false),
+            ("99:99 [audit] ALERT rule saved", Normal, false),
+            ("1:23 [audit] ALERT rule saved", Normal, false),
+            // Without a time before it, or with more than one word, the brackets are ordinary text.
+            ("[main] error handling enabled", Error, true),
+            ("[main] INFO page loaded", Normal, false),
+            ("7 [main] INFO page loaded", Normal, false),
+            ("12:00:00 [the main page] INFO x", Normal, false),
+            ("12:00:00 [main INFO x", Normal, false),
+            ("12:00:00 loaded [main] INFO x", Normal, false),
+            // Only the word right after the brackets, in capitals, and nothing inside them.
+            ("12:00:00 [main] the INFO page", Normal, false),
+            ("12:00:00 [main] info page loaded", Normal, false),
+            (r#"12:00:00 [main] "TRACE /api" 200"#, Normal, false),
+            ("12:00:00 [main] [worker] INFO x", Normal, false),
+            ("12:00:00 [pool.ALERT.1] saved", Normal, false),
+            // A level in the brackets is the line's: the word after it is not another.
+            ("12:00:00 [notice] ALERT rule saved", Normal, true),
+            ("12:00:00 [crit] INFO x", Error, true),
+        ]);
+    }
+
     /// The longest lines a buffer keeps, in the shapes that make each lookup read furthest.
-    fn long_lines() -> [String; 4] {
+    fn long_lines() -> [String; 5] {
         let fill = |unit: &str| unit.repeat(super::super::MAX_LINE_BYTES / unit.len());
         [
             format!(r#"{{"a":[{}],"level":"crit"}}"#, fill(r#"{"b":"c\"d"},"#)),
             format!("{} level=err", fill("k=v ")),
             format!("{} error", fill("error=nil ")),
             fill("{\"\\"),
+            format!("12:00:00 {}", fill("[a] ")),
         ]
     }
 
     // covers UP-43
     #[test]
     fn the_longest_lines_are_read_to_the_end() {
-        let [json, logfmt, words, broken] = long_lines();
+        let [json, logfmt, words, broken, threads] = long_lines();
         check(&[
             (&json, Error, true),
             (&logfmt, Error, true),
             (&words, Error, true),
             (&broken, Normal, false),
+            (&threads, Normal, false),
         ]);
     }
 

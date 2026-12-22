@@ -900,8 +900,8 @@ mod tests {
         assert_eq!(search.prev_before(&merged, Some(2)), Some(0));
         let mut filter = LogFilter::new(FilterSpec {
             query: Some(SearchQuery::new("hit b3")),
-            levels: super::super::LevelChoice::All,
             context: 1,
+            ..FilterSpec::default()
         });
         filter.update(&merged);
         let rows: Vec<LineId> = filter.rows().iter().map(|k| k.id()).collect();
