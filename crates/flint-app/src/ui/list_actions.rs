@@ -274,7 +274,7 @@ impl ResourceList {
     /// right-click opens it, wherever focus is. The keys only reach here from the rows (their
     /// binding needs the list alone in focus), so a control that has focus keeps them; a dialog
     /// keeps everything.
-    fn show_selected_row_menu(
+    pub(in crate::ui) fn show_selected_row_menu(
         &mut self,
         _: &ShowRowMenu,
         window: &mut Window,

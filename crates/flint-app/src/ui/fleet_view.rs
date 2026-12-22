@@ -66,7 +66,7 @@ use gpui_kit::*;
 use super::cluster_tag::mark_chip;
 use super::clusters::ClustersModel;
 use super::confirm::{self, ConfirmState, DialogText};
-use super::detail::protected_reason;
+use super::detail::{DetailView, protected_reason};
 use super::fleet_plan::{
     FleetChoice, Outcome, PlanLine, ResultLine, TargetRow, current, cut_diffs, ended, ended_badly,
     leave_out_changed, nothing_to_run, outcome_text, plan_dialog, plan_lines, record, remaining,
@@ -79,7 +79,8 @@ use super::registry::{
     StopFleetRun, ToggleFleetTarget, ViewFleetDiff,
 };
 use super::resource_actions::{
-    ResourceAction, WriteKey, claim, offered_for, parse_replicas, release, scale_field,
+    ResourceAction, WriteKey, claim, offered_for, parse_replicas, release, review_dropped,
+    scale_field,
 };
 use super::row_menu::Availability;
 use super::validated_field::ValidatedField;
@@ -92,16 +93,30 @@ use super::write_notices::{self, Written};
 /// Whether `choice` can run on the selected row now, and why not: what the row menu shows, the
 /// guards check, and the handler checks again.
 pub(in crate::ui) fn available(ws: &Workspace, choice: FleetChoice, cx: &App) -> Availability {
+    free_members(ws, cx)?;
+    let detail = ws.shown_detail(cx)?;
+    available_on(ws, detail.read(cx), choice, cx)
+}
+
+/// The open set's members, with no fleet run going in the window.
+fn free_members(ws: &Workspace, cx: &App) -> Result<Vec<(AdmittedMember, Option<String>)>, String> {
     if ws.fleet_run.as_ref().is_some_and(|run| run.is_running(cx)) {
         return Err("a fleet run is still going in this window".to_owned());
     }
-    let Some(members) = ws.set_members_to_act_on(cx) else {
-        return Err("no cluster set is open".to_owned());
-    };
-    let Some(detail) = ws.detail_view() else {
-        return Err("no object is selected".to_owned());
-    };
-    let object = detail.read(cx).object();
+    ws.set_members_to_act_on(cx)
+        .ok_or_else(|| "no cluster set is open".to_owned())
+}
+
+/// [`available`] for the row whose menu is open, which is on screen
+/// ([`super::resource_actions::check_on`]).
+pub(in crate::ui) fn available_on(
+    ws: &Workspace,
+    detail: &DetailView,
+    choice: FleetChoice,
+    cx: &App,
+) -> Availability {
+    let members = free_members(ws, cx)?;
+    let object = detail.object();
     if !members.iter().any(|(m, _)| m.context() == object.cluster) {
         return Err("the selected row is not from the open cluster set".to_owned());
     }
@@ -117,15 +132,15 @@ pub(in crate::ui) fn available(ws: &Workspace, choice: FleetChoice, cx: &App) ->
         }
         // Its manifest opens from the selected object, so that object must be readable, and
         // still the one shown.
-        None if detail.read(cx).is_gone() || detail.read(cx).edit_moved() => {
+        None if detail.is_gone() || detail.edit_moved() => {
             return Err("the selected object changed; open it again".to_owned());
         }
-        None if detail.read(cx).is_secret() => {
+        None if detail.is_secret() => {
             return Err(
                 "Secret values are hidden, so a Secret cannot be applied across the set".to_owned(),
             );
         }
-        None if !detail.read(cx).has_loaded_object() => {
+        None if !detail.has_loaded_object() => {
             return Err("the object is not loaded".to_owned());
         }
         None => {}
@@ -624,11 +639,50 @@ fn previewed(
         ws.refuse_held(connection_changed_text(), cx);
         return;
     }
+    if dropped_out_of_sight(ws, &planned, &object, cx) {
+        return;
+    }
     if lists_targets(&planned, &preview) {
         choose_targets(ws, planned, object, preview, window, cx);
         return;
     }
     confirm_plan(ws, planned, object, preview, window, cx);
+}
+
+/// Whether what `planned` was asked for on left the screen, so no question opens about it: says
+/// so then. From a set's row, that row must still be the one shown, as for one cluster's review;
+/// from Home, Home must be in front. A Continue is about no row: its strip offers it over any
+/// view, but not from behind Settings.
+fn dropped_out_of_sight(
+    ws: &mut Workspace,
+    planned: &Planned,
+    object: &FleetObject,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    let in_sight = match &planned.origin {
+        _ if planned.continues.is_some() => !ws.settings_open(),
+        Origin::Set(_) => row_in_sight(ws, planned, object, cx),
+        Origin::Home(_) => ws.home_in_front(cx),
+    };
+    if !in_sight {
+        ws.refuse(review_dropped(&object.name), cx);
+    }
+    !in_sight
+}
+
+/// Whether the row a set's action was asked for on is on screen, and still the one selected.
+fn row_in_sight(ws: &Workspace, planned: &Planned, object: &FleetObject, cx: &App) -> bool {
+    let Ok(detail) = ws.shown_detail(cx) else {
+        return false;
+    };
+    let shown = detail.read(cx).object();
+    shown.kind == object.kind
+        && shown.namespace == object.namespace
+        && shown.name == object.name
+        && planned
+            .shown
+            .iter()
+            .all(|(cluster, uid)| *shown.cluster == **cluster && *shown.uid == **uid)
 }
 
 /// Whether the members are listed before the plan, to leave more out: not when they were chosen
@@ -919,6 +973,10 @@ fn confirm_plan(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    // The target list before it was open a while.
+    if dropped_out_of_sight(ws, &planned, &object, cx) {
+        return;
+    }
     let names = ws.cluster_names(cx);
     let lines = plan_lines(&planned.order, &planned.refused, Some(&preview), |c| {
         names.exact(c)
