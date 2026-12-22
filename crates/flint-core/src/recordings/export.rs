@@ -126,7 +126,7 @@ pub fn export(
     // the writer stores nothing while a reader holds back its log.
     let ran = ran(&summary, range, exported_ms, before);
     let whole = match ran {
-        Some(_) => ReadWhole { events: true, usage: true },
+        Some((from_ms, to_ms)) => read_whole(reader, id, from_ms, to_ms)?,
         None => ReadWhole::default(),
     };
 
@@ -459,7 +459,7 @@ impl Files {
         };
         // Of an event Flint wrote itself, the reason and not the technical detail behind it.
         let message = if event.reason == EARLIER_LOGS_MISSING {
-            Cow::Borrowed(event.message.as_str())
+            Cow::Owned(Missing::read(&event.message).message())
         } else {
             Cow::Borrowed(event.message.as_str())
         };
@@ -616,7 +616,7 @@ impl Coverage {
 
         // However little it was: nothing else says so.
         if let Some(upto) = self.summary.uncaptured.logs_evicted_ms
-            && upto >= from && upto < from
+            && upto >= from
         {
             missing.push(format!(
                 "The storage limits removed the logs up to {}.",
@@ -931,7 +931,7 @@ fn is_host(text: &str) -> bool {
         |port: &str| (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit());
     let domain = |end: &str| {
         (end.len() >= 2 && end.bytes().all(|b| b.is_ascii_alphabetic()))
-            || end.to_ascii_lowercase().starts_with("not this")
+            || end.to_ascii_lowercase().starts_with("xn--")
     };
     if text.parse::<IpAddr>().is_ok() || text.rsplit_once(':').is_some_and(|(_, end)| port(end)) {
         return true;

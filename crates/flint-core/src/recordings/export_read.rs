@@ -21,7 +21,7 @@ pub(super) const MAX_NAMED: usize = 100;
 const MAX_STREAMS: usize = 500;
 const RESTART_ROWS: i64 = 1000;
 /// Most loss markers looked at on each side of the range: one container can have any number.
-const MAX_MARKERS: usize = 1_000_000;
+const MAX_MARKERS: usize = 1000;
 
 pub(super) struct Page<T> {
     pub rows: Vec<T>,
