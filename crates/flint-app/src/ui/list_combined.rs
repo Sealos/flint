@@ -9,7 +9,6 @@
 
 // module-tests: list_combined_tests.rs
 
-use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -173,12 +172,9 @@ pub struct CombinedResourceList {
     pub(in super::super) label: String,
     /// Which members lack this kind, or can't be confirmed to serve it.
     kind_note: Option<String>,
-    /// Members that need a sign-in: their chip says so, and a click signs in through this.
-    signed_out: HashSet<ClusterId>,
-    member_sign_in: Option<set_members::MemberSignIn>,
-    /// Members whose Sign in click waits for the sign-in slot, with what it waits for: their
-    /// chip says so, with a Cancel that withdraws the click.
-    sign_in_waits: std::collections::HashMap<ClusterId, String>,
+    /// The members that need the person: their chips say so, with a Sign In, a Cancel of one
+    /// that waits for the sign-in slot, or a Retry.
+    help: set_members::MemberHelp,
     latest: CombinedSource,
     /// The source being drawn and its view. Always replaced together: a [`RowRef`] means
     /// nothing in any other list.
@@ -213,6 +209,8 @@ pub struct CombinedResourceList {
     selected_gone: bool,
     pub(in super::super) problems: ProblemFilter,
     widths: ColumnWidths,
+    /// The most markers a row drew beside its name while these columns are shown.
+    name_markers: usize,
     /// The widths last saved or reported to be: the newest measurement, not the grown ones.
     saved_widths: SavedColumnWidths,
     pub(in super::super) selected: Option<CombinedRowId>,
@@ -319,9 +317,7 @@ impl CombinedResourceList {
         let mut list = Self {
             label,
             kind_note: None,
-            signed_out: HashSet::new(),
-            member_sign_in: None,
-            sign_in_waits: std::collections::HashMap::new(),
+            help: Default::default(),
             node_pools: source.fills_node_pools(),
             shown: source.clone(),
             latest: source,
@@ -343,6 +339,7 @@ impl CombinedResourceList {
             revision_detail: None,
             selected_gone: false,
             problems: ProblemFilter::default(),
+            name_markers: 0,
             widths: ColumnWidths::seeded(saved_widths.clone(), &columns),
             saved_widths,
             selected: None,
@@ -1192,6 +1189,11 @@ impl CombinedResourceList {
         let first_install = !std::mem::replace(&mut self.view_ready, true);
         self.widths
             .update(&source.columns, &computed.measured.widths, restart);
+        self.name_markers = if restart {
+            computed.measured.markers
+        } else {
+            self.name_markers.max(computed.measured.markers)
+        };
         self.remember_widths(&source, &computed.measured, cx);
         self.measured = Some(computed.measured);
         self.node_pools = source.fills_node_pools();
@@ -1267,6 +1269,14 @@ impl CombinedResourceList {
         }
     }
 
+    fn column_width(&self, column: &flint_core::Column, chars: usize) -> f32 {
+        if column.role == flint_core::ColumnRole::Name {
+            layout::name_width(column, chars, self.name_markers)
+        } else {
+            super::column_width(column, chars)
+        }
+    }
+
     /// The members' names, in the order rows number them.
     fn member_names(&self) -> Vec<&str> {
         let members = self.shown.list.members();
@@ -1283,7 +1293,7 @@ impl CombinedResourceList {
                 .map(|i| {
                     (
                         i,
-                        super::column_width(&columns[i], self.widths.chars(i, &columns[i])),
+                        self.column_width(&columns[i], self.widths.chars(i, &columns[i])),
                     )
                 })
                 .collect();
@@ -1312,6 +1322,7 @@ impl CombinedResourceList {
                 one_namespace: self.rows_in_one_namespace,
             },
             usage: self.shown.usage.widths,
+            name_markers: self.name_markers,
         }
         .apply(&mut drawn, |i| sorted == Some(i));
         let room = room - super::SCROLLBAR_TRACK;
@@ -1731,6 +1742,7 @@ impl CombinedResourceList {
         let Some(info) = list.row_info(at) else {
             return div().h(at_base(ROW_HEIGHT)).into_any_element();
         };
+        let row = &member.snapshot().rows[at.row()];
         let ready = ready_col.and_then(|col| list.ready_facts(at, col));
         let ready_health = ready.map(ReplicaFacts::health);
         let muted = !member.state().is_current() || ready_health == Some(Health::Grey);
@@ -1844,6 +1856,12 @@ impl CombinedResourceList {
                 CombinedCell::Value(text) => SharedString::from(text.into_owned()),
                 CombinedCell::Blank | CombinedCell::Masked => SharedString::default(),
             };
+            let is_name = role == flint_core::ColumnRole::Name;
+            let hold_room = if is_name {
+                list_model::hold_chars(row) as f32 * CHAR_WIDTH
+            } else {
+                0.
+            };
             let list_model::CellStyle {
                 shown,
                 tooltip,
@@ -1853,7 +1871,7 @@ impl CombinedResourceList {
             } = list_model::CellStyle::of(
                 &columns[col],
                 raw,
-                width - ready_room(health_dot) - bar_room,
+                width - ready_room(health_dot) - bar_room - hold_room,
                 list_model::RowFlags {
                     stale: muted,
                     health: health && col != CLUSTER_COLUMN,
@@ -1873,7 +1891,7 @@ impl CombinedResourceList {
                 (shown, tooltip)
             };
             let tooltip = match info.namespace {
-                Some(namespace) if namespace_hidden && role == flint_core::ColumnRole::Name => {
+                Some(namespace) if namespace_hidden && is_name => {
                     Some(SharedString::from(format!("{namespace}/{}", info.name)))
                 }
                 _ => tooltip,
@@ -1926,6 +1944,10 @@ impl CombinedResourceList {
                         bar,
                         theme,
                     ))
+                    .when(is_name, |el| {
+                        let id = format!("{}/{}", member.cluster(), info.uid);
+                        el.children(super::super::held::marker(&id, row, theme))
+                    })
                     .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text)))
                     .into_any_element(),
             );
@@ -2132,7 +2154,7 @@ impl CombinedResourceList {
             .children(list.members().iter().enumerate().map(|(i, member)| {
                 let cluster = member.cluster().to_owned();
                 let active = chosen.contains(&cluster);
-                let signed_out = self.signed_out.contains(&cluster);
+                let signed_out = self.help.signed_out.contains(&cluster);
                 h_flex()
                     .id(SharedString::from(format!("member-{cluster}")))
                     .aria_label(member.display_name().to_owned())
@@ -2158,11 +2180,12 @@ impl CombinedResourceList {
                             .font_features(tabular_figures())
                             .child(member.row_count().to_string()),
                     )
-                    .child(match self.sign_in_waits.get(&cluster) {
+                    .child(match self.help.waits.get(&cluster) {
                         Some(wait) => render_member_wait(&cluster, wait, theme),
                         None if signed_out => self.render_member_sign_in(&cluster, theme),
                         None => state_chip(member.state(), self.shown.feeds[i], theme),
                     })
+                    .children(self.help.chip_action(&cluster, member.display_name()))
                     .when_some(self.shown.coverage[i].limit.as_ref(), |el, limit| {
                         let note = SharedString::from(model::limited_note(limit));
                         let detail = limit_detail(&self.label, limit);
@@ -2189,7 +2212,7 @@ impl CombinedResourceList {
     /// (A member whose click waits for the sign-in slot shows [`render_member_wait`] instead.)
     fn render_member_sign_in(&self, cluster: &str, theme: &Theme) -> AnyElement {
         let chip = sign_in_chip(theme);
-        match &self.member_sign_in {
+        match &self.help.sign_in {
             Some(sign_in) => div()
                 .id(SharedString::from(format!("member-sign-in-{cluster}")))
                 .cursor_pointer()
@@ -2203,19 +2226,15 @@ impl CombinedResourceList {
         }
     }
 
-    /// Marks the members that need a sign-in on their chips, whose Sign in runs `sign_in`, and
-    /// those whose Sign in waits for the sign-in slot (`waits`, with what each waits for).
-    pub(in super::super) fn set_signed_out(
+    /// Marks the members that need the person on their chips, with what `help` offers each.
+    pub(in super::super) fn set_member_help(
         &mut self,
-        members: HashSet<ClusterId>,
-        sign_in: set_members::MemberSignIn,
-        waits: std::collections::HashMap<ClusterId, String>,
+        help: set_members::MemberHelp,
         cx: &mut Context<Self>,
     ) {
-        self.member_sign_in = Some(sign_in);
-        if self.signed_out != members || self.sign_in_waits != waits {
-            self.signed_out = members;
-            self.sign_in_waits = waits;
+        let same = self.help.shows_same(&help);
+        self.help = help;
+        if !same {
             cx.notify();
         }
     }
@@ -2431,7 +2450,7 @@ fn problems_hide(source: &CombinedSource, keep: &MemberFilter, id: &CombinedRowI
 /// A member whose Sign in click waits for the sign-in slot: what it waits for (`wait`, "waiting
 /// for the sign-in of …"), and a Cancel that withdraws the click. The Cancel stops its click
 /// there, so it never also toggles the chip's filter.
-fn render_member_wait(cluster: &str, wait: &str, theme: &Theme) -> AnyElement {
+pub(in super::super) fn render_member_wait(cluster: &str, wait: &str, theme: &Theme) -> AnyElement {
     let action = CancelSignIn {
         cluster: cluster.to_owned(),
     };

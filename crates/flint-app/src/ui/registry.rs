@@ -140,9 +140,11 @@ actions!(
         CycleHomeSeverityFilter,
         /// Cycle the home screen's coverage filter.
         CycleHomeCoverageFilter,
+        /// Show only the clusters with something held on the home screen, or all of them.
+        ToggleHomeHeldFilter,
         /// Cycle the home screen's cluster set filter.
         CycleHomeSetFilter,
-        /// Clear the home screen's severity, coverage, version and set filters.
+        /// Clear the home screen's severity, coverage, held, version and set filters.
         ClearHomeFilters,
         /// Collapse the cluster sidebar to its status markers or expand it.
         ToggleClusterSidebar,
@@ -1311,6 +1313,18 @@ pub struct OpenClusterSet {
 #[serde(deny_unknown_fields)]
 pub struct EditClusterSet {
     pub name: String,
+}
+
+/// Connect a member of the open set again now, after its connection failed. It stays in the set.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = cluster_sets, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RetrySetMember {
+    pub cluster: String,
+    /// The definition of its context the button was drawn with, which the core holds it to. By
+    /// name alone, the one shown now.
+    #[serde(skip)]
+    pub(in crate::ui) definition: Option<u64>,
 }
 
 /// Ask for a new name for a saved set.
@@ -3214,21 +3228,21 @@ const HOME_PROBLEM: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
     arg(
         "category",
-        "which problem count",
-        ArgKind::Choice(&super::dashboard::CATEGORY_NAMES),
+        "which count",
+        ArgKind::Choice(&super::dashboard::held::COUNT_NAMES),
     ),
     Arg {
         name: "kind",
-        description: "which kind of short workload",
+        description: "which kind of short workload or held object",
         required: false,
-        kind: ArgKind::Choice(&super::dashboard::SHORT_WORKLOAD_KINDS),
+        kind: ArgKind::Choice(&super::dashboard::held::COUNT_KINDS),
     },
 ];
 const SET_PROBLEM: &[Arg] = &[
     arg(
         "category",
-        "which problem count",
-        ArgKind::Choice(&super::dashboard::CATEGORY_NAMES),
+        "which count",
+        ArgKind::Choice(&super::dashboard::held::COUNT_NAMES),
     ),
     Arg {
         name: "cluster",
@@ -3238,9 +3252,9 @@ const SET_PROBLEM: &[Arg] = &[
     },
     Arg {
         name: "kind",
-        description: "which kind of short workload",
+        description: "which kind of short workload or held object",
         required: false,
-        kind: ArgKind::Choice(&super::dashboard::SHORT_WORKLOAD_KINDS),
+        kind: ArgKind::Choice(&super::dashboard::held::COUNT_KINDS),
     },
 ];
 const COMBINED_ROW: &[Arg] = &[
@@ -3278,6 +3292,11 @@ const PROBLEM_CATEGORY: &[Arg] = &[arg(
     "category",
     "which problem tile",
     ArgKind::Choice(&super::dashboard::CATEGORY_NAMES),
+)];
+const HELD_KIND: &[Arg] = &[arg(
+    "kind",
+    "which kind of held object",
+    ArgKind::Choice(&super::dashboard::held::HELD_KINDS),
 )];
 const HISTORY_RANGE: &[Arg] = &[arg(
     "range",
@@ -4165,6 +4184,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Cycle the home screen's coverage filter.",
         )
         .of(C::Cluster, S::Workspace),
+        Spec::unit::<ToggleHomeHeldFilter>(
+            "Toggle Home Held Filter",
+            "Show only the clusters with something paused, held or protected on the home screen, \
+             or all of them.",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::unit::<CycleHomeSetFilter>(
             "Cycle Home Set Filter",
             "Cycle the home screen's cluster set filter.",
@@ -4659,6 +4684,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Dashboard)
         .hidden(),
+        Spec::with_args::<super::dashboard::held::OpenHeldObjects>(
+            "Open Held Objects…",
+            "Open the paused, held or protected objects of one kind the cluster overview counts.",
+            HELD_KIND,
+        )
+        .of(C::View, S::Dashboard)
+        .hidden(),
         Spec::with_args::<super::dashboard::SetHistoryRange>(
             "Set History Range…",
             "Choose the time window for CPU and memory on the cluster overview.",
@@ -5131,6 +5163,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::ClusterSets)
         .hidden(),
+        Spec::with_args::<RetrySetMember>(
+            "Retry Set Member…",
+            "Connect a member of the open set again now, after its connection failed.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::ClusterSets),
         Spec::with_args::<OpenSetProblem>(
             "Open Set Problem…",
             "Open the combined list filtered to what a dashboard count counted.",

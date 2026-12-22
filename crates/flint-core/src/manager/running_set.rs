@@ -1031,6 +1031,7 @@ impl ClusterManager {
                     },
                     MemberState::Failed { error, .. } => MemberStatus::Failed {
                         error: error.clone(),
+                        next: self.failed_next(&slot.info.name),
                     },
                 };
                 Some(MemberReport {

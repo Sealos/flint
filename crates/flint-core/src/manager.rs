@@ -45,6 +45,7 @@ mod history;
 mod keep_watching;
 mod keep_watching_lists;
 mod keep_watching_set;
+mod member_retry;
 mod member_sign_in;
 mod presence;
 mod proxy_change;
@@ -1284,6 +1285,13 @@ impl ClusterManager {
                     revoked,
                     reply,
                 });
+            }
+            Request::RetryMember {
+                member,
+                definition,
+                reply,
+            } => {
+                let _ = reply.send(self.retry_member(&member, definition));
             }
             Request::SignInMember {
                 member,
