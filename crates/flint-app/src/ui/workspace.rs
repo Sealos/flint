@@ -476,6 +476,8 @@ impl Workspace {
     ) -> Self {
         // Flint Light or Flint Dark, per the `appearance` setting, following macOS live when it
         // is `system`, and re-applied whenever the settings change.
+        // A set's members can change while a comparison of it is open.
+        cx.observe_self(Self::sync_compare_members).detach();
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.show_appearance(window, cx);
         });

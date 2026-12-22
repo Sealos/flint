@@ -1168,6 +1168,10 @@ pub struct CompareTabState {
     pub sides: Vec<CompareSideState>,
     /// Each row shown, as `path: value, value`.
     pub rows: Vec<String>,
+    /// How old the read is, as the tab says it.
+    pub read: Option<String>,
+    /// The row opened in full, as its path and each cluster's lines.
+    pub expanded: Option<Vec<String>>,
 }
 
 /// One cluster's column in a compare tab.
@@ -1229,9 +1233,10 @@ pub enum TabStatusState {
     Exited { code: Option<i32> },
     /// The shell's session was closed.
     Closed,
-    /// A tab with no session that shows what it lists as it changes (port-forwards, a
-    /// comparison).
+    /// A tab with no session that shows what it lists as it changes (port-forwards).
     Watching,
+    /// A tab that read once and does not follow changes (a comparison).
+    Read,
 }
 
 /// A log tab.

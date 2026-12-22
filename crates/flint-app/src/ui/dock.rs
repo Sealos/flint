@@ -469,6 +469,14 @@ impl Dock {
         }
     }
 
+    /// Every compare tab, shown or not.
+    pub fn compare_tabs(&self) -> impl Iterator<Item = &Entity<CompareView>> {
+        self.tabs.iter().filter_map(|t| match &t.tab {
+            DockTab::Compare(view) => Some(view),
+            _ => None,
+        })
+    }
+
     pub fn active_terminal(&self) -> Option<&Entity<TerminalView>> {
         match self.active_tab().filter(|_| self.visible)? {
             DockTab::Shell(view) => Some(view),
@@ -1246,7 +1254,7 @@ impl Dock {
             tooltip.push_str(&format!("\n{REMOVED}"));
         }
         let dot = match item.tab_status() {
-            TabStatus::Starting | TabStatus::Ended => theme.muted_foreground,
+            TabStatus::Starting | TabStatus::Read | TabStatus::Ended => theme.muted_foreground,
             TabStatus::Live => theme.success,
             TabStatus::Retrying => theme.warning,
             TabStatus::Failed => theme.danger,

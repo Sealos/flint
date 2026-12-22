@@ -87,7 +87,10 @@ use super::super::registry::{
     StopHomeSignIns,
 };
 use super::super::registry::{
-    CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
+    PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
+    ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
+    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
 };
 use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
@@ -844,6 +847,44 @@ impl Workspace {
             .when::<RefreshCompare>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareSame>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareVolatile>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<SelectNextCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<SelectPreviousCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<ToggleCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<CollapseCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<PageUpCompareField>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<PageDownCompareField>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<ScrollToCompareFieldStart>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<ScrollToCompareFieldEnd>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<CopyComparePath>(|ws, cx| ws.compare_row_selected(cx))
+            .add::<SelectCompareRow>(
+                |ws, cx| ws.dock.read(cx).active_compare().is_some(),
+                |ws, a, cx| {
+                    let shown = ws.dock.read(cx).active_compare();
+                    match shown.is_some_and(|view| view.read(cx).shows_row(&a.path)) {
+                        true => Ok(()),
+                        false => Err(ActionError::rejected::<SelectCompareRow>(format!(
+                            "no field {:?} is shown",
+                            a.path
+                        ))),
+                    }
+                },
+            )
+            .add::<CopyCompareValue>(
+                |ws, cx| {
+                    let shown = ws.dock.read(cx).active_compare();
+                    shown.is_some_and(|view| view.read(cx).has_open_field())
+                },
+                |ws, a, cx| {
+                    let shown = ws.dock.read(cx).active_compare();
+                    match shown.is_some_and(|view| view.read(cx).can_copy_value(&a.cluster)) {
+                        true => Ok(()),
+                        false => Err(ActionError::rejected::<CopyCompareValue>(format!(
+                            "no value to copy from {:?} in the opened field",
+                            a.cluster
+                        ))),
+                    }
+                },
+            )
             .add::<OpenSelectorLogs>(
                 |ws, cx| ws.cluster.is_some() && ws.sessions_open_here(cx),
                 |_, a, _| check_selector(a),
@@ -2157,6 +2198,22 @@ impl Workspace {
             view.update(cx, |view, cx| {
                 view.reopen(clusters, scope, problem_pair, cx)
             });
+        }
+    }
+
+    /// Whether the compare tab shown has a field selected.
+    fn compare_row_selected(&self, cx: &App) -> bool {
+        let shown = self.dock.read(cx).active_compare();
+        shown.is_some_and(|view| view.read(cx).has_cursor_row())
+    }
+
+    /// Tells each open comparison which members one opened now would be kept to.
+    pub(in crate::ui) fn sync_compare_members(&mut self, cx: &mut Context<Self>) {
+        let views: Vec<_> = self.dock.read(cx).compare_tabs().cloned().collect();
+        for view in views {
+            let origin = view.read(cx).origin().to_owned();
+            let members = self.compare_candidates(&origin, cx).scope;
+            view.update(cx, |view, cx| view.set_members(members, cx));
         }
     }
 
