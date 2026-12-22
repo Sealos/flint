@@ -32,6 +32,7 @@ use crate::recheck::ContextPin;
 use crate::redact;
 
 mod mask;
+mod reason;
 mod storage;
 
 use mask::HiddenValues;
@@ -705,9 +706,11 @@ fn status_text(status: &str, description: &str, hidden: Option<&HiddenValues>) -
 /// Helm's stored reason for a failed release, held to the rules for a server's error text
 /// ([`redact::hide_server_values`]): credentials, bearer values and every quoted value are
 /// hidden, then the revision's own values (`hidden`), and only then is it cut
-/// ([`bounded_lines`]). A reason redaction changed ends with [`REASON_MASKED`].
+/// ([`bounded_lines`]). The reason ends at a credential key whose value is on the next line
+/// ([`reason::shown_end`]). A reason redaction changed ends with [`REASON_MASKED`].
 fn failure_reason(description: &str, hidden: &HiddenValues) -> String {
-    let shown = hidden.scrub_text(&redact::hide_server_values(description));
+    let end = hidden.end_outside_values(description, reason::shown_end(description));
+    let shown = hidden.scrub_text(&redact::hide_server_values(&description[..end]));
     let reason = bounded_lines(&shown);
     if reason.is_empty() {
         "Failed. Helm stored no reason.".to_owned()

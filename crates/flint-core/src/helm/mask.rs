@@ -171,6 +171,24 @@ impl HiddenValues {
         }
     }
 
+    /// `end`, a cut through `text`, moved back before any hidden value it would split: a part
+    /// of one would no longer be found. All of `text` when it is one value itself.
+    pub(super) fn end_outside_values(&self, text: &str, mut end: usize) -> usize {
+        if self.whole.contains(text) {
+            return text.len();
+        }
+        // Longest first, so a cut moved back is checked against the shorter ones too.
+        for needle in &self.needles {
+            let split = text
+                .match_indices(needle.as_str())
+                .find(|(at, found)| *at < end && at + found.len() > end);
+            if let Some((at, _)) = split {
+                end = at;
+            }
+        }
+        end
+    }
+
     /// `text` with every hidden value in it masked.
     pub(super) fn scrub_text(&self, text: &str) -> String {
         if self.whole.contains(text) {
