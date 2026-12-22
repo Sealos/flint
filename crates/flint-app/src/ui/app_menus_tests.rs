@@ -13,7 +13,7 @@ use super::alert_center::{self, ShowAlerts};
 use super::all_menus;
 use super::app_menus::{
     Given, MenuInputs, PaneMenu, Unavailable, build_with, cluster_menu, file_menu, installed,
-    probe_states, resource_menu, set_probing, sets, update_for,
+    probe_states, resource_menu, set_probing, sets, update_for, walks,
 };
 use super::registry::{
     self, CloseActiveTab, CloseWindow, DeleteAcrossSet, DeleteObject, DrainNode,
@@ -389,6 +389,18 @@ async fn an_unchanged_redraw_builds_no_names_and_no_menus(cx: &mut TestAppContex
     redraw(cx, &t);
     assert_eq!(t.model.read_with(cx, |m, _| m.names_built()), names);
     assert_eq!(sets(), menus, "the menu bar was set for nothing");
+}
+
+// #1166: a redraw that changes no item asks the items' guards again and walks no menu.
+#[gpui_kit::test]
+async fn an_unchanged_redraw_walks_no_menu(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    redraw(cx, &t);
+    let before = walks();
+    assert!(before > 0, "the first draw walks them");
+    redraw(cx, &t);
+    assert_eq!(walks(), before);
 }
 
 #[gpui_kit::test]

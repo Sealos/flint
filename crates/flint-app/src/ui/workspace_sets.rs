@@ -3100,5 +3100,9 @@ mod usage;
 mod watch;
 
 #[cfg(test)]
+#[path = "workspace_hidden_list_tests.rs"]
+mod hidden_list_tests;
+
+#[cfg(test)]
 #[path = "workspace_sets_tests.rs"]
 mod tests;

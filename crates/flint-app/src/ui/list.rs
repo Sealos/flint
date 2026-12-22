@@ -361,6 +361,18 @@ impl CountedObjects {
     }
 }
 
+/// How often a list did each kind of work.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::ui) struct Costs {
+    /// Filter-and-sort jobs started.
+    pub computes: usize,
+    /// Times the usage readings were taken from the telemetry, adding pods up for workloads.
+    pub usage_reads: usize,
+    /// Redraws asked for so that ages count on.
+    pub age_ticks: usize,
+}
+
 pub struct ResourceList {
     core: CoreHandle,
     cluster: ClusterId,
@@ -478,6 +490,9 @@ pub struct ResourceList {
     /// Tests: how many filter-and-sort jobs have come back (applied or dropped).
     #[cfg(test)]
     computes_done: usize,
+    /// Tests: what the list cost so far, for what a covered one costs.
+    #[cfg(test)]
+    pub(in crate::ui) costs: Costs,
     focus: FocusHandle,
     filter: Entity<InputState>,
     /// A row's context menu (UP-47), and the one now open.
@@ -546,6 +561,8 @@ impl ResourceList {
                             .await;
                         drop(previous);
                         last = Some(source.clone());
+                        #[cfg(test)]
+                        let _ = this.update(cx, |list, _| list.costs.usage_reads += 1);
                         if this
                             .update(cx, |list, cx| list.set_usage_source(source, cx))
                             .is_err()
@@ -567,6 +584,10 @@ impl ResourceList {
                         && !list.rows.is_empty()
                         && list_model::has_ticking_columns(&list.shown_columns)
                     {
+                        #[cfg(test)]
+                        {
+                            list.costs.age_ticks += 1;
+                        }
                         cx.notify();
                     }
                 });
@@ -663,6 +684,8 @@ impl ResourceList {
             compute_gate: None,
             #[cfg(test)]
             computes_done: 0,
+            #[cfg(test)]
+            costs: Costs::default(),
             focus: cx.focus_handle(),
             filter,
             row_menus: RowMenus::default(),
@@ -1096,6 +1119,10 @@ impl ResourceList {
         }
         self.computing = true;
         self.dirty = false;
+        #[cfg(test)]
+        {
+            self.costs.computes += 1;
+        }
         let snapshot = self.latest.clone();
         let revision_columns = OldRevisionColumns::for_list(self.kind.as_str(), &snapshot.columns);
         let revealed_revision = self.revealed_revision.clone();

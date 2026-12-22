@@ -170,6 +170,9 @@ thread_local! {
     /// How many times the menu bar was handed to the app, for tests of what a redraw costs.
     #[cfg(test)]
     static SETS: Cell<usize> = const { Cell::new(0) };
+    /// How many times the menu functions ran, building or not.
+    #[cfg(test)]
+    static WALKS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Sets whether a probe is running on this thread, and returns whether one was.
@@ -183,6 +186,12 @@ pub(super) fn set_probing(on: bool) -> bool {
 #[cfg(test)]
 pub(super) fn sets() -> usize {
     SETS.get()
+}
+
+/// How many times the menu functions ran on this thread.
+#[cfg(test)]
+pub(super) fn walks() -> usize {
+    WALKS.get()
 }
 
 /// Whether an action would do something now.
@@ -402,6 +411,8 @@ fn update_given(cx: &mut App, given: Option<Given>, change: impl FnOnce(&mut Men
 
 /// The enabled state of every item built by `build`, in menu order, with the menus.
 pub(super) fn build_with(inputs: &MenuInputs, cx: &mut App) -> (Vec<Menu>, Vec<bool>) {
+    #[cfg(test)]
+    WALKS.set(WALKS.get() + 1);
     // Asked of the window, which the registry's guards cannot see.
     let alerts = alert_center::can_show(cx);
     let mut states = Vec::new();
