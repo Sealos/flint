@@ -618,7 +618,7 @@ impl CommandPalette {
         };
         let mut fresh = (self.choices)(spec, &spec.args[*arg], cx);
         if let (ArgInput::Choices { items, .. }, ArgInput::Choices { items: old, .. }) =
-            (&mut fresh, &*input)
+            (&mut fresh, input)
         {
             for item in items {
                 if let Some(listed) = old.iter().find(|o| o.value == item.value) {
