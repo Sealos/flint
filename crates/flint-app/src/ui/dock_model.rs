@@ -566,6 +566,50 @@ pub fn restart_server_changed(context: &str, was: Option<&str>, now: Option<&str
     )
 }
 
+/// Why Restart Shell refuses a tab whose context changed since it was opened though it points at
+/// the same server `now`: another user, credentials or certificate authority, or moved and back.
+pub fn restart_connection_changed(context: &str, now: Option<&str>) -> String {
+    connection_changed(
+        context,
+        now,
+        "this shell was opened",
+        "Open a new shell from the pod to use the current connection.",
+    )
+}
+
+/// Why Reconnect refuses a log tab opened on server `was` of `context`, which points at `now`
+/// instead: its lines would read as if they went on.
+pub fn reconnect_server_changed(context: &str, was: Option<&str>, now: Option<&str>) -> String {
+    restart_moved(context, was, now, "these logs were opened", NEW_LOGS)
+}
+
+/// [`restart_connection_changed`] for a log tab.
+pub fn reconnect_connection_changed(context: &str, now: Option<&str>) -> String {
+    connection_changed(context, now, "these logs were opened", NEW_LOGS)
+}
+
+const NEW_LOGS: &str = "Open New Logs reads the current connection in a tab of its own.";
+
+/// Why a session (`what`) does not start again on `context`, whose connection changed though it
+/// points at the same server `now`; `open_new` says what to do instead.
+fn connection_changed(context: &str, now: Option<&str>, what: &str, open_new: &str) -> String {
+    format!(
+        "the connection of the context {} changed since {what} (its user, credentials or another \
+         part of its definition), even if it still shows {}. {open_new}",
+        display::single_line(context),
+        server_origin_text(now)
+    )
+}
+
+/// Why neither starts again when Flint did not know the whole connection the tab was opened on:
+/// `what` is "this shell" or "these logs".
+pub fn origin_unknown(context: &str, what: &str) -> String {
+    format!(
+        "Flint does not know which connection of the context {} {what} opened on",
+        display::single_line(context)
+    )
+}
+
 /// Why Restart refuses a port forward started on server `was` of `context`, which points at
 /// `now` instead: [`restart_server_changed`] for a forward.
 pub fn forward_restart_server_changed(

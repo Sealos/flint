@@ -535,7 +535,10 @@ async fn a_failed_shell_says_why_once_in_plain_words(cx: &mut TestAppContext) {
         fingerprint: 1,
     };
     shell.view.update(cx, |view, _| {
-        view.set_opened_on(Some((read_on, "uid-1".into())))
+        view.set_opened_on(Some(crate::ui::terminal_model::ShellOrigin {
+            read_on,
+            pod: Some("uid-1".into()),
+        }))
     });
     let forbidden = format!(
         "Forbidden: pods \"web-1\" is forbidden: User \"system:serviceaccount:{}:viewer\" \

@@ -34,7 +34,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use flint_core::exec::InputRefused;
-use flint_core::handle::ReadOn;
 use flint_core::terminal::{Cell, CursorShape, SelectionKind, Side, TermMode, TerminalSize};
 use flint_core::{ExecFailure, ExecSession, ExecSnapshot};
 use gpui_kit::base::TestSupportExt as _;
@@ -61,8 +60,8 @@ use super::registry::{
 };
 use super::terminal_keys::{self, ALT_IS_META};
 use super::terminal_model::{
-    self, CellSize, CursorLook, PADDING, PasteCheck, Segment, ShellEnd, ShellRequest, WheelLines,
-    cell_at, cursor_look, row_segments, spans,
+    self, CellSize, CursorLook, PADDING, PasteCheck, Segment, ShellEnd, ShellOrigin, ShellRequest,
+    WheelLines, cell_at, cursor_look, row_segments, spans,
 };
 use super::terminal_palette::{CellStyle, TerminalPalette, cell_style};
 
@@ -163,8 +162,10 @@ pub struct TerminalView {
     dock_shown: Rc<StdCell<bool>>,
     /// Why the tab ended the session itself, and how its banner says it ([`TerminalView::end`]).
     ended: Option<(ShellEnd, String)>,
-    /// The connection and the pod it was opened in, when both are known ([`Self::set_opened_on`]).
-    opened_on: Option<(ReadOn, String)>,
+    /// What it was opened on ([`Self::set_opened_on`]); `None` when its connection is not known.
+    opened_on: Option<ShellOrigin>,
+    /// Restart Shell reads the pod before it starts another: the tab says so meanwhile.
+    checking_pod: bool,
     /// When the state shown began: when a failed shell failed, for its copied error.
     state_since: Timestamp,
     /// Why Restart Shell cannot run, as the workspace says it: the tab's cluster is protected
@@ -235,6 +236,7 @@ impl TerminalView {
             dock_shown: Rc::new(StdCell::new(true)),
             ended: None,
             opened_on: None,
+            checking_pod: false,
             state_since: Timestamp::now(),
             protected: None,
             chip,
@@ -249,6 +251,12 @@ impl TerminalView {
     /// What the tab runs: the cluster, namespace, pod and container.
     pub fn request(&self) -> &ShellRequest {
         &self.request
+    }
+
+    /// What the tab asked the core to run.
+    #[cfg(test)]
+    pub fn exec_request(&self) -> &flint_core::ExecRequest {
+        self.session.request()
     }
 
     #[cfg(test)]
@@ -356,21 +364,29 @@ impl TerminalView {
         }
     }
 
-    /// Notes the connection the shell was opened on and the uid of its pod: what its logs are held
-    /// to.
-    pub(super) fn set_opened_on(&mut self, opened_on: Option<(ReadOn, String)>) {
+    /// Notes what the shell was opened on: what starting it again and its logs are held to.
+    pub(super) fn set_opened_on(&mut self, opened_on: Option<ShellOrigin>) {
         self.opened_on = opened_on;
     }
 
     /// What [`Self::set_opened_on`] was told.
-    pub(super) fn opened_on(&self) -> Option<&(ReadOn, String)> {
+    pub(super) fn opened_on(&self) -> Option<&ShellOrigin> {
         self.opened_on.as_ref()
+    }
+
+    /// Says that Restart Shell is reading the pod, or that it no longer is.
+    pub(super) fn set_checking_pod(&mut self, checking: bool, cx: &mut Context<Self>) {
+        if self.checking_pod != checking {
+            self.checking_pod = checking;
+            cx.notify();
+        }
     }
 
     /// Whether the tab offers its container's logs in place of another try: no shell, or not the
     /// chosen command, is in it. Not when Flint cannot tell that pod from a replacement.
     pub(super) fn offers_logs(&self) -> bool {
-        self.opened_on.is_some() && self.failure().is_some_and(terminal_model::is_missing)
+        let pod_known = self.opened_on.as_ref().is_some_and(|on| on.pod.is_some());
+        pod_known && self.failure().is_some_and(terminal_model::is_missing)
     }
 
     pub fn has_selection(&self) -> bool {
@@ -908,6 +924,17 @@ impl TerminalView {
                 notice(
                     "terminal-protected",
                     refused(Opening::RestartShell, &blocked.why),
+                    theme.muted_foreground,
+                )
+                .test_support()
+                .into_any_element(),
+            );
+        }
+        if self.checking_pod {
+            notes.push(
+                notice(
+                    "terminal-checking-pod",
+                    "Checking that it is still the same pod…",
                     theme.muted_foreground,
                 )
                 .test_support()

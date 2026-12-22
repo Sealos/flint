@@ -356,6 +356,15 @@ pub fn open_fake_shell_for(
         let alpha = clusters.find(|c| c.info.name == "kind-alpha");
         alpha.map_or(0, |c| c.definition)
     });
+    // What it was opened on too: the pod the lists of the tests show, as `uid-<name>`.
+    let origin = t.model.read_with(cx, |model, _| {
+        let mut clusters = model.clusters.iter();
+        let read_on = clusters.find(|c| c.info.name == "kind-alpha")?.read_on()?;
+        Some(crate::ui::terminal_model::ShellOrigin {
+            read_on,
+            pod: Some(format!("uid-{}", request.pod)),
+        })
+    });
     let cluster = TabCluster::new("kind-alpha", Some(&t.server)).defined_by(definition);
     let id = cx
         .update_window(t.window, |_, window, cx| {
@@ -365,9 +374,11 @@ pub fn open_fake_shell_for(
                     crate::ui::dock::TabKey::Shell(request.clone()),
                     cluster,
                     |window, cx| {
-                        crate::ui::dock::DockTab::Shell(
-                            cx.new(|cx| TerminalView::new(session, request, window, cx)),
-                        )
+                        crate::ui::dock::DockTab::Shell(cx.new(|cx| {
+                            let mut view = TerminalView::new(session, request, window, cx);
+                            view.set_opened_on(origin);
+                            view
+                        }))
                     },
                     window,
                     cx,

@@ -427,6 +427,8 @@ pub struct Workspace {
     /// that change, and the list reopening after it, must not take it away.
     action_error_held: bool,
     _action_error: Task<()>,
+    /// Restart Shell reading the pod of the tab it acts on. Another press starts over.
+    restart: Task<()>,
     /// The searched kubeconfig path last copied from the sidebar (its button says "Copied"), and
     /// the timer that takes the mark away.
     pub(super) copied_path: Option<PathBuf>,
@@ -696,6 +698,7 @@ impl Workspace {
             action_error: None,
             action_error_held: false,
             _action_error: Task::ready(()),
+            restart: Task::ready(()),
             copied_path: None,
             _copied_path: Task::ready(()),
             recording_actions: Default::default(),
@@ -955,34 +958,6 @@ impl Workspace {
         );
     }
 
-    /// What a shell of `request` opened now is on: its cluster's connection, and the uid of its
-    /// pod as its dialog or the detail pane it was asked for in has it. `None` when either is not
-    /// known.
-    fn shell_opens_on(
-        &self,
-        request: &ShellRequest,
-        cx: &App,
-    ) -> Option<(flint_core::handle::ReadOn, String)> {
-        let read_on = self.cluster_summary(&request.cluster, cx)?.read_on()?;
-        let shown = || {
-            let detail = self.detail.as_ref()?.read(cx);
-            let object = detail.object();
-            if object.cluster != request.cluster
-                || object.namespace.as_deref() != Some(request.namespace.as_str())
-            {
-                return None;
-            }
-            detail
-                .shell_pods()
-                .into_iter()
-                .chain(detail.shell_pod())
-                .find(|pod| pod.pod == request.pod)?
-                .uid
-        };
-        let uid = request.uid.clone().or_else(shown)?;
-        (!uid.is_empty()).then_some((read_on, uid))
-    }
-
     /// Opens (or shows) the log tab for `request`, its session bound to `member` (a set row's
     /// admitted definition) if any and pinned to `server`.
     pub(in crate::ui) fn open_logs_bound(
@@ -1084,122 +1059,6 @@ impl Workspace {
         id
     }
 
-    /// Starts tab `id`'s ended session again (Reconnect Logs, Restart Shell) in a new tab beside
-    /// it, keeping the ended one's output. A tab opened from a cluster set's row goes back only
-    /// to the server it was admitted on, once the core confirms the context never left it.
-    fn restart_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(member) = self.sets.tab_pin(id).cloned() else {
-            self.restart_tab_on(id, None, window, cx);
-            return;
-        };
-        let Some(key) = self.dock.read(cx).tab(id).map(|t| t.item(cx).tab_key()) else {
-            return;
-        };
-        let opening = match &key {
-            TabKey::Logs(_) => Opening::ReconnectLogs,
-            TabKey::Shell(_) => Opening::RestartShell,
-            TabKey::Compare(..) | TabKey::Forwards | TabKey::Helm(_) | TabKey::SetLogs(_) => {
-                return;
-            }
-        };
-        let check = self.model.read(cx).core().check_member(&member);
-        self.sets.restart = cx.spawn_in(window, async move |this, cx| {
-            let changed = check.await;
-            let _ = this.update_in(cx, |ws, window, cx| match changed {
-                Some(why) => ws.refuse(refused(opening, &why), cx),
-                None => ws.restart_tab_on(id, Some(member), window, cx),
-            });
-        });
-    }
-
-    /// [`Self::restart_tab`] once checked: on `member`'s server if it has one, else on the server
-    /// its context points at now. Refused, saying why, while the cluster is not connected, and
-    /// for a shell whose context points at another server than the tab was opened on, or, with a
-    /// chosen command, is on another connection.
-    fn restart_tab_on(
-        &mut self,
-        id: u64,
-        member: Option<flint_core::handle::AdmittedMember>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(key) = self.dock.read(cx).tab(id).map(|t| t.item(cx).tab_key()) else {
-            return;
-        };
-        let opening = match &key {
-            TabKey::Logs(_) => Opening::ReconnectLogs,
-            TabKey::Shell(_) => Opening::RestartShell,
-            // Runs no session to start again, or (merged logs) one per cluster, each retrying.
-            TabKey::Compare(..) | TabKey::Forwards | TabKey::Helm(_) | TabKey::SetLogs(_) => {
-                return;
-            }
-        };
-        if let Some(reason) = self.sessions_blocked(key.context(), cx) {
-            self.refuse(refused(opening, &reason), cx);
-            return;
-        }
-        if matches!(key, TabKey::Shell(_))
-            && let Some(why) = self.writes_paused_why(key.context(), cx)
-        {
-            self.refuse(refused(opening, &why), cx);
-            return;
-        }
-        if matches!(key, TabKey::Shell(_)) && self.is_protected(key.context(), cx) {
-            let shown = self.cluster_names(cx).exact(key.context());
-            self.refuse(refused(opening, &protected_reason(&shown)), cx);
-            return;
-        }
-        // A shell starts again only on the server its tab was opened on: a context re-pointed
-        // since would put the new shell, under the same tab and title, on another cluster.
-        if matches!(key, TabKey::Shell(_))
-            && let Some(why) = self.restart_server_changed(id, key.context(), cx)
-        {
-            self.refuse(refused(opening, &why), cx);
-            return;
-        }
-        if let TabKey::Shell(request) = &key
-            && let Some(why) = self.command_context_changed(request, cx)
-        {
-            self.refuse(refused(opening, &why), cx);
-            return;
-        }
-        self.clear_action_error(cx);
-        let cluster = self.tab_cluster(&key, cx);
-        let server = match &member {
-            Some(member) => Some(member.server().to_owned()),
-            None => self.shown_server(key.context(), cx),
-        };
-        let core = self.session_core(member.as_ref(), cx);
-        let opened = self.dock.update(cx, |dock, cx| {
-            dock.open_beside(
-                id,
-                cluster,
-                move |window, cx| match key {
-                    TabKey::Logs(request) => {
-                        DockTab::Logs(cx.new(|cx| LogView::at(core, request, server, window, cx)))
-                    }
-                    TabKey::Shell(request) => {
-                        let session =
-                            core.exec(request.exec_request(Default::default()).at(server));
-                        DockTab::Shell(cx.new(|cx| TerminalView::new(session, request, window, cx)))
-                    }
-                    // It returned above: these tabs have no session to start again.
-                    TabKey::Compare(..)
-                    | TabKey::Forwards
-                    | TabKey::Helm(_)
-                    | TabKey::SetLogs(_) => {
-                        unreachable!("these tabs do not restart")
-                    }
-                },
-                window,
-                cx,
-            )
-        });
-        if let Some(opened) = opened {
-            self.sets.keep_tab_pin(opened, member);
-        }
-    }
-
     /// Says why Logs or Shell did not open, over the dock, for [`ACTION_ERROR_SHOWN`].
     pub(in crate::ui) fn refuse(&mut self, why: String, cx: &mut Context<Self>) {
         self.show_action_error(why, false, cx);
@@ -1284,7 +1143,7 @@ impl Workspace {
             Some(member) => Some(member.server().to_owned()),
             None => self.shown_server(&request.cluster, cx),
         };
-        let opened_on = self.shell_opens_on(&request, cx);
+        let opened_on = self.shell_origin(&request, cx);
         let id = self.open_tab(
             key,
             cluster,
@@ -5698,6 +5557,9 @@ mod settings_network;
 
 #[path = "workspace_settings_webhook.rs"]
 mod settings_webhook;
+
+#[path = "workspace_restart.rs"]
+mod restart;
 
 #[path = "workspace_row_actions.rs"]
 mod row_actions;

@@ -1763,9 +1763,13 @@ impl Workspace {
             return;
         };
         let view = view.read(cx);
-        let Some(opened_on) = view.opened_on().filter(|_| view.offers_logs()).cloned() else {
+        let Some(origin) = view.opened_on().filter(|_| view.offers_logs()).cloned() else {
             return;
         };
+        let Some(pod) = origin.pod else {
+            return;
+        };
+        let opened_on = (origin.read_on, pod);
         let shell = view.request().clone();
         let member = self.sets.tab_pin(id).cloned();
         let now = self
