@@ -259,15 +259,19 @@ fn up_04_hanging_exec_plugin_times_out_and_retries() -> Result<()> {
     let children = until("its new child", || plugin.children(), |c| c.len() == 2)?;
     let child = children[1];
     assert!(app.actions()?["actions"].as_array().is_some());
+    // From five seconds on the screen names the command it waits for.
+    std::thread::sleep(Duration::from_secs(7).saturating_sub(started.elapsed()));
+    app.screenshot_themes("up04-slow-sign-in")?;
     let left = HANG_REPORTED.saturating_sub(started.elapsed());
     let state = app.wait_for_within("/main/view", Equals("failed".into()), left)?;
     assert!(two.a.requests().is_empty(), "{:?}", two.a.requests());
     let error = main_error(&state);
     assert!(error.contains("1m0s"), "{error}");
     assert!(
-        error.contains(&format!("exec plugin `{PLUGIN}`")),
+        error.contains(&format!("waiting for the exec plugin `{PLUGIN}`")),
         "{error}"
     );
+    app.screenshot_themes("up04-sign-in-timeout")?;
     assert!(
         !error.contains(&plugin.dir.display().to_string()),
         "the plugin's directory is hidden: {error}"

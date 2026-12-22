@@ -57,6 +57,7 @@ mod recordings;
 mod recordings_tests;
 mod running_set;
 mod selected_retry;
+mod sign_in_command;
 mod sign_in_queue;
 mod telemetry;
 
@@ -100,6 +101,8 @@ pub(crate) struct Cluster {
     /// Id of the latest connection attempt, from the manager-wide counter, so a late result of an
     /// older attempt (even one made before the context was removed and re-added) is ignored.
     attempt: u64,
+    /// The attempt whose sign-in command runs now ([`Internal::SignInCommand`]).
+    sign_in_command: Option<u64>,
     /// Stops the latest attempt, so one that a newer attempt or a new slot replaced ends rather
     /// than run on. Its result, if already sent, is still discarded by `attempt`.
     connect_task: Option<AbortHandle>,
@@ -197,6 +200,7 @@ impl Cluster {
             write_credential: None,
             schema_scope: None,
             attempt: 0,
+            sign_in_command: None,
             connect_task: None,
             access: CredentialAccess::new(Arc::new(ForegroundOnly), Role::Foreground),
             attempt_lease: None,
@@ -412,6 +416,12 @@ enum Internal {
     AttemptTransient {
         cluster: ClusterId,
         attempt: u64,
+    },
+    /// The sign-in command of attempt `attempt` started, or ended.
+    SignInCommand {
+        cluster: ClusterId,
+        attempt: u64,
+        running: bool,
     },
     /// The selected cluster's retry timer `timer` ran out.
     SelectedRetryDue {
@@ -2263,6 +2273,11 @@ impl ClusterManager {
                     slot.transient_attempt = Some(attempt);
                 }
             }
+            Internal::SignInCommand {
+                cluster,
+                attempt,
+                running,
+            } => self.sign_in_command_changed(&cluster, attempt, running),
             Internal::SelectedRetryDue { timer } => self.selected_retry_due(timer).await,
             Internal::MemberTick => self.tick_members(Instant::now()),
             Internal::KeepWatchConnected {
@@ -3404,7 +3419,7 @@ impl ClusterManager {
             let merged = no_prompt.as_ref().unwrap_or(&kubeconfig.merged);
             // Under the proxy setting this load chose its routes with, whatever is put in use
             // while it runs.
-            let result = crate::connection::proxy::pinned_to(
+            let connecting = crate::connection::proxy::pinned_to(
                 kubeconfig.proxy_generation,
                 cluster::connect_gated_and_check_with_policy(
                     merged,
@@ -3412,7 +3427,14 @@ impl ClusterManager {
                     CONNECT_TIMEOUT,
                     &access,
                 ),
-            )
+            );
+            let result = sign_in_command::telling(access.program_runs(), connecting, |running| {
+                let _ = rejections.send(Internal::SignInCommand {
+                    cluster: name.clone(),
+                    attempt,
+                    running,
+                });
+            })
             .await;
             result.map_err(|e| {
                 if running_set::needs_sign_in(&e) {
@@ -4119,6 +4141,7 @@ mod tests {
             namespace: namespace.map(str::to_owned),
             server: Some("https://dev".into()),
             proxy_url: None,
+            proxy_source: None,
             source: PathBuf::from("/k"),
         }
     }

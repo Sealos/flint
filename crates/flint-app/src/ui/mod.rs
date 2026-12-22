@@ -34,7 +34,9 @@ mod cluster_tag;
 mod clusters;
 mod compare;
 mod confirm;
+mod connection_failure;
 mod connection_progress;
+mod connection_route;
 mod dashboard;
 #[cfg(test)]
 #[path = "dashboard_wiring_tests.rs"]
@@ -60,6 +62,7 @@ mod home_table;
 mod icons;
 mod keep_watching;
 mod keymap;
+mod kubeconfig_unreadable;
 mod list;
 mod list_combined_usage;
 mod list_model;

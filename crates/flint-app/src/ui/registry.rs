@@ -201,6 +201,8 @@ actions!(
         RetryConnection,
         /// Stop the active cluster's connection attempt and its automatic retries.
         CancelConnection,
+        /// Copy the active cluster's connection error, with its context and server.
+        CopyConnectionError,
         /// Clear the namespace filter.
         ShowAllNamespaces,
         /// Open the namespace filter's picker, with focus inside it.
@@ -4616,6 +4618,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<CancelConnection>(
             "Cancel Connection",
             "Stop connecting to the active cluster and stop retrying it.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<CopyConnectionError>(
+            "Copy Connection Error",
+            "Copy why the active cluster's connection failed, with its context, server and proxy \
+             (credentials stay hidden).",
         )
         .of(C::Cluster, S::Workspace),
         Spec::unit::<WatchAllKinds>("Watch All Kinds", "Watch every kind on the active cluster.")

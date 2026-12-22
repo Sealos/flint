@@ -1,0 +1,215 @@
+//! Tests for the failed connection's words, its screen and its copied error.
+
+use flint_core::api_error::{ProxyFailure, Transport};
+use flint_core::cluster::ClusterError;
+use flint_core::kubeconfig::ContextInfo;
+use flint_core::{ConnectionState, Event, FailureKind, ProxySource};
+use gpui_kit::{ClipboardItem, TestAppContext, px};
+
+use super::super::settings_view::Section;
+use super::super::support_tests::{TestWorkspace, open_workspace};
+use super::{copied_error, label, settings_section, title, word};
+
+fn info(proxy_source: Option<ProxySource>) -> ContextInfo {
+    ContextInfo {
+        name: "prod\nEU".into(),
+        cluster: None,
+        user: None,
+        namespace: None,
+        server: Some("https://jane:hunter2@prod.example:6443/path".into()),
+        proxy_url: proxy_source.map(|_| "http://proxy.example:3128#00ff".into()),
+        proxy_source,
+        source: "/kubeconfig".into(),
+    }
+}
+
+fn missing_program() -> ClusterError {
+    ClusterError::ExecPluginNotFound {
+        command: Some("flint-no-such-plugin".into()),
+    }
+}
+
+/// kind-beta selected and failed with `error`, as the core would say it, whatever its own
+/// connection does.
+async fn failed_with(cx: &mut TestAppContext, t: &TestWorkspace, error: &ClusterError) {
+    t.activate(cx, "kind-beta").await;
+    t.wait_for_state(cx, "kind-beta", |s| matches!(s, ConnectionState::Failed(_)))
+        .await;
+    t.stop_core_events(cx);
+    t.feed(
+        cx,
+        Event::ConnectionChanged {
+            cluster: "kind-beta".into(),
+            state: ConnectionState::Failed(error.summary()),
+        },
+    );
+}
+
+fn shown_section(cx: &mut TestAppContext, t: &TestWorkspace) -> Section {
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| ws.view_state(window, cx).settings.section)
+    })
+    .unwrap()
+}
+
+// covers UP-04: a local sign-in problem never reads as a cluster that can't be reached.
+#[test]
+fn every_kind_has_its_own_words() {
+    for kind in [FailureKind::SignInProgramMissing, FailureKind::SignIn] {
+        assert_eq!(title(kind), "Sign-in failed");
+        assert_eq!(word(kind), "sign-in failed");
+    }
+    assert_eq!(title(FailureKind::Unreachable), "Can't reach the cluster");
+    assert_eq!(word(FailureKind::Unreachable), "can't reach");
+    assert_eq!(title(FailureKind::Other), "Connection failed");
+    for kind in [
+        FailureKind::SignIn,
+        FailureKind::Unreachable,
+        FailureKind::Proxy,
+        FailureKind::Tls,
+        FailureKind::Other,
+    ] {
+        assert_eq!(label(kind).to_lowercase(), word(kind).to_lowercase());
+    }
+}
+
+// covers UP-04: Settings is offered only where it can help. The kubeconfig's own proxy-url wins
+// over the proxy setting, so changing that setting would change nothing.
+#[test]
+fn settings_are_offered_only_where_they_can_help() {
+    let section = |kind, source| settings_section(kind, &info(source));
+    assert_eq!(
+        section(FailureKind::SignInProgramMissing, None),
+        Some(Section::Paths)
+    );
+    for source in [ProxySource::Settings, ProxySource::Environment] {
+        assert_eq!(
+            section(FailureKind::Proxy, Some(source)),
+            Some(Section::Network)
+        );
+    }
+    assert_eq!(
+        section(FailureKind::Proxy, Some(ProxySource::Kubeconfig)),
+        None
+    );
+    for kind in [
+        FailureKind::SignIn,
+        FailureKind::Unreachable,
+        FailureKind::Tls,
+        FailureKind::Other,
+    ] {
+        assert_eq!(section(kind, Some(ProxySource::Settings)), None);
+    }
+}
+
+// covers UP-04: a copied error says for which context, on which server and how it was reached, and
+// holds no credential of the server's URL or of the error's text.
+#[test]
+fn a_copied_error_holds_no_credentials() {
+    let refused = ClusterError::Transport {
+        problem: Transport::Proxy(ProxyFailure::AuthRequired),
+        server: Some("https://prod.example:6443".into()),
+    };
+    let copied = copied_error(&info(Some(ProxySource::Settings)), &refused.summary());
+    let lines: Vec<&str> = copied.lines().collect();
+    assert_eq!(lines.len(), 4, "{copied}");
+    assert_eq!(
+        lines[0], "Can't connect through the proxy: prod\\u{a}EU",
+        "{copied}"
+    );
+    assert_eq!(lines[1], "Server: https://prod.example:6443");
+    assert_eq!(
+        lines[2],
+        "Via http://proxy.example:3128 (from Flint's settings)"
+    );
+    assert!(lines[3].starts_with("the proxy for https://prod.example:6443 asks"));
+
+    let leaky =
+        flint_core::SafeErrorText::reduced("denied, Authorization: Bearer abcdef0123456789");
+    let copied = copied_error(&info(None), &leaky);
+    for secret in ["jane", "hunter2", "abcdef0123456789"] {
+        assert!(!copied.contains(secret), "{copied}");
+    }
+}
+
+// covers UP-04: a refused connection reads as unreachable on the screen and in the row's badge; the
+// buttons keep their own width, and Copy Error copies what the screen says.
+#[gpui_kit::test]
+async fn an_unreachable_cluster_says_so_and_its_error_can_be_copied(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    assert!(!t.available(cx).contains(&"workspace::CopyConnectionError"));
+    t.activate(cx, "kind-beta").await;
+    t.wait_for_state(cx, "kind-beta", |s| matches!(s, ConnectionState::Failed(_)))
+        .await;
+    t.wait_for_element(cx, "connection-retry").await;
+    assert_eq!(
+        t.label(cx, "connection-failed").as_deref(),
+        Some("Can't reach the cluster")
+    );
+    assert_eq!(
+        t.label(cx, "cluster-watching-kind-beta").as_deref(),
+        Some("can't reach")
+    );
+    assert_eq!(
+        t.label(cx, "connection-route").as_deref(),
+        Some("Direct connection, no proxy")
+    );
+    assert!(t.find(cx, "connection-open-settings").is_none());
+    let retry = t.find(cx, "connection-retry").unwrap().bounds();
+    assert!(retry.size.width < px(120.), "Retry is stretched: {retry:?}");
+
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+    t.click(cx, "connection-copy-error");
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert!(
+        copied.starts_with("Can't reach the cluster: kind-beta\nServer: "),
+        "{copied}"
+    );
+    assert!(copied.contains(&t.refused_server), "{copied}");
+    let error = t.label(cx, "connection-error").unwrap();
+    assert!(copied.ends_with(&error), "{copied}");
+}
+
+// covers UP-04: a missing sign-in program reads as a failed sign-in, says a new PATH needs a restart,
+// and leads to that setting in one click.
+#[gpui_kit::test]
+async fn a_missing_sign_in_program_leads_to_the_path_setting(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    failed_with(cx, &t, &missing_program()).await;
+    assert_eq!(
+        t.label(cx, "connection-failed").as_deref(),
+        Some("Sign-in failed")
+    );
+    assert_eq!(
+        t.label(cx, "cluster-watching-kind-beta").as_deref(),
+        Some("sign-in failed")
+    );
+    let error = t.label(cx, "connection-error").unwrap();
+    assert!(error.contains("applies after Flint restarts"), "{error}");
+    t.click(cx, "connection-open-settings");
+    assert_eq!(shown_section(cx, &t), Section::Paths);
+}
+
+// covers UP-04: a proxy failure leads to the proxy setting in one click.
+#[gpui_kit::test]
+async fn a_proxy_failure_leads_to_the_network_setting(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let error = ClusterError::Transport {
+        problem: Transport::Proxy(ProxyFailure::Unreachable),
+        server: None,
+    };
+    failed_with(cx, &t, &error).await;
+    assert_eq!(
+        t.label(cx, "connection-failed").as_deref(),
+        Some("Can't connect through the proxy")
+    );
+    t.click(cx, "connection-open-settings");
+    assert_eq!(shown_section(cx, &t), Section::Network);
+}

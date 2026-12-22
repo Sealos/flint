@@ -931,6 +931,7 @@ mod availability_tests {
                 namespace: None,
                 server: Some("https://prod.example".into()),
                 proxy_url: None,
+                proxy_source: None,
                 source: "kubeconfig".into(),
             },
             state: ConnectionState::Disconnected,

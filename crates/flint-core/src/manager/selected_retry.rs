@@ -10,6 +10,7 @@ use tokio::task::AbortHandle;
 use super::running_set::SetJitter;
 use super::{ClusterManager, Internal};
 use crate::SafeErrorText;
+use crate::connection::failure::FailureKind;
 use crate::connection::member::{AttemptOutcome, MemberEvent};
 use crate::connection::policy::Role;
 use crate::connection::retry::{RetryPhase, RetryTarget, SelectedRetry};
@@ -84,7 +85,13 @@ impl ClusterManager {
     pub(super) fn sync_selected_retry(&mut self) {
         self.end_invalid_retry();
         self.observe_retry();
-        let progress = self.retries.retry.progress();
+        let progress = self.retries.retry.progress().map(|progress| {
+            let sign_in = self.running_sign_in(&progress.cluster);
+            ConnectionProgress {
+                sign_in,
+                ..progress
+            }
+        });
         if progress == self.retries.shown {
             return;
         }
@@ -225,11 +232,12 @@ impl ClusterManager {
             return;
         }
         self.retries.under_way = None;
-        let reason = SafeErrorText::reduced(if overdue {
-            OUT_OF_TIME
+        let reason = if overdue {
+            // Only a connection that runs no sign-in command is retried, so the server was slow.
+            SafeErrorText::reduced(OUT_OF_TIME).of_kind(FailureKind::Unreachable)
         } else {
-            NO_LONGER_VALID
-        });
+            SafeErrorText::reduced(NO_LONGER_VALID)
+        };
         let member_attempt = self.stop_attempt(&id, reason.clone());
         if selected {
             if let Some(slot) = self.cluster_mut(&id) {

@@ -1123,7 +1123,9 @@ impl From<PathError> for ActionError {
 /// [`redact::safe_server_error`] whole, before anything shortens it.
 fn error_text(error: kube::Error) -> String {
     match ClusterError::kube(error) {
-        ClusterError::Api(text) | ClusterError::Kube(text) => redact::safe_server_error(&text),
+        ClusterError::Api(text) | ClusterError::Kube(text) | ClusterError::SignIn(text) => {
+            redact::safe_server_error(&text)
+        }
         other => other.summary().to_string(),
     }
 }

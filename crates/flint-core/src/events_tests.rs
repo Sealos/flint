@@ -164,6 +164,7 @@ fn snapshot(contexts: &[String]) -> Event {
                 namespace: None,
                 server: None,
                 proxy_url: None,
+                proxy_source: None,
                 source: std::path::PathBuf::new(),
             },
             state: ConnectionState::Disconnected,

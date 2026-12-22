@@ -137,6 +137,13 @@ fn up_02_launch_with_no_usable_kubeconfig() -> Result<()> {
     app.screenshot_themes("up02-no-kubeconfig")?;
     drop(app);
 
+    // Only a file that can't be read: it may hold contexts, so the main area names it and its error.
+    let app = App::launch(AppOptions::new(&broken))?;
+    let state = app.wait_for("/kubeconfig/loaded", Equals(true.into()))?;
+    assert_eq!(state["clusters"], json!([]));
+    app.screenshot_themes("up02-unreadable-kubeconfig")?;
+    drop(app);
+
     // A broken file names itself and the first line of its error; the valid file still loads.
     let list = format!(
         "{}:{}:{}",

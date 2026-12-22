@@ -638,6 +638,43 @@ async fn plugin_proxy_env_child() {
     );
 }
 
+// covers UP-04: a connection that runs out of time while its plugin still runs is a failed
+// sign-in, not a server that can't be reached; once the plugin has answered, it is the server.
+#[tokio::test]
+async fn a_timeout_says_whether_the_plugin_or_the_server_was_slow() {
+    use crate::connection::failure::FailureKind;
+    let connect = async |plugin: &FakePlugin, server: &str, timeout| {
+        let connecting = cluster::connect_gated_and_check_with_policy(
+            &plugin.kubeconfig(server),
+            "ctx",
+            timeout,
+            &CredentialAccess::always(),
+        )
+        .await;
+        let Err(error) = connecting else {
+            panic!("nothing answers");
+        };
+        error
+    };
+    // Accepts connections and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", silent.local_addr().unwrap());
+
+    let error = connect(&FakePlugin::hanging(), &server, Duration::from_secs(2)).await;
+    assert_eq!(error.summary().kind(), FailureKind::SignIn, "{error}");
+    let text = error.to_string();
+    assert!(
+        text.starts_with("timed out after 2s waiting for the exec plugin `plugin`;"),
+        "{text}"
+    );
+    assert!(!text.contains(&server), "the server was not asked: {text}");
+
+    let answers = printing(r#"{"token":"t"}"#);
+    let error = connect(&answers, &server, Duration::from_secs(4)).await;
+    assert_eq!(error.summary().kind(), FailureKind::Unreachable, "{error}");
+    assert!(error.to_string().contains(&server), "{error}");
+}
+
 // covers UP-04: a plugin that prints more than a credential takes is killed and said so.
 #[tokio::test]
 async fn output_past_the_cap_is_refused() {

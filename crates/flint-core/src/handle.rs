@@ -847,6 +847,16 @@ pub struct ConnectionProgress {
     pub retries: u32,
     /// When the next automatic retry starts, if one is waiting.
     pub next_retry: Option<std::time::Instant>,
+    /// The sign-in command the attempt waits for now, before the server is asked anything.
+    pub sign_in: Option<RunningSignIn>,
+}
+
+/// A sign-in command that runs now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningSignIn {
+    /// Its program's file name ([`crate::redact::command_name`]), never its arguments. None if
+    /// the kubeconfig's command does not tell them apart.
+    pub program: Option<String>,
 }
 
 /// A cluster as the sidebar shows it.

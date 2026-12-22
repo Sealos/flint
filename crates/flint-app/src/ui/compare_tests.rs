@@ -176,6 +176,7 @@ fn summary(name: &str, state: ConnectionState, paused: bool) -> ClusterSummary {
             namespace: None,
             server: None,
             proxy_url: None,
+            proxy_source: None,
             source: "/k".into(),
         },
         state,

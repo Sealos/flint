@@ -25,6 +25,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 
 use super::cluster_tag;
+use super::connection_failure;
+use super::connection_route::route_text;
 use super::nav::NavPanel;
 use super::tooltip_text::{cap_width, shorten_path};
 use super::workspace::{WRITES_PAUSED_TIP, protection_text, server_text};
@@ -1378,7 +1380,7 @@ impl CoverageView for Coverage {
             Self::NeedsSignIn { .. } => "sign-in needed",
             Self::Paused { .. } => "paused",
             Self::NotWatched | Self::Idle => "not watched",
-            Self::Failed(_) => "unavailable",
+            Self::Failed(why) => connection_failure::word(why.kind()),
         }
     }
 
@@ -1392,7 +1394,7 @@ impl CoverageView for Coverage {
             Self::NeedsSignIn { .. } => "Sign-in needed",
             Self::Paused { .. } => "Paused",
             Self::NotWatched | Self::Idle => "Not watched",
-            Self::Failed(_) => "Unavailable",
+            Self::Failed(why) => connection_failure::label(why.kind()),
         }
     }
 
@@ -1402,7 +1404,7 @@ impl CoverageView for Coverage {
             Self::Reconnecting { .. } => Some(("reconnecting…", true)),
             Self::Unreachable { .. } => Some(("can't reach · retrying", true)),
             Self::NeedsSignIn { .. } => Some(("sign-in needed", true)),
-            Self::Failed(_) => Some(("unavailable", true)),
+            Self::Failed(_) => Some((self.word(), true)),
             Self::WaitingTurn => Some(("waiting to connect", false)),
             Self::Watching { .. } => Some(("connected", false)),
             Self::Paused { .. } => Some(("paused", false)),
@@ -1538,7 +1540,9 @@ fn cluster_details_without_source(
     // The connection's own details (its server's version), beside the state the store names.
     let state = match (coverage, &cluster.state) {
         (Coverage::Reconnecting { error }, _) => reconnecting_text(error),
-        (Coverage::Failed(message), _) => format!("Connection failed: {message}"),
+        (Coverage::Failed(why), _) => {
+            format!("{}: {why}", connection_failure::title(why.kind()))
+        }
         (_, ConnectionState::Connected(v)) => format!("Connected, Kubernetes {}", v.git_version),
         (_, other) => state_label(other).to_owned(),
     };
@@ -1571,8 +1575,9 @@ fn cluster_details_without_source(
     let tag_line = model
         .cluster_tag(cluster)
         .map_or_else(String::new, |t| format!("\n{}", cluster_tag::tag_text(t)));
+    let route = route_text(&cluster.info).map_or_else(String::new, |route| format!("\n{route}"));
     format!(
-        "{name}\n{}\n{state}\n{}{tag_line}",
+        "{name}\n{}{route}\n{state}\n{}{tag_line}",
         server_text(cluster.info.server.as_deref()),
         if model.writes_paused(cluster) {
             WRITES_PAUSED_TIP.to_owned()
@@ -1702,6 +1707,7 @@ mod tests {
                 namespace: None,
                 server: None,
                 proxy_url: None,
+                proxy_source: None,
                 source: PathBuf::from("/k"),
             },
             state: ConnectionState::Disconnected,

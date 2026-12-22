@@ -4,6 +4,7 @@ fn environment(https_proxy: Option<&str>, no_proxy: Option<&str>) -> ProxyEnviro
     ProxyEnvironment {
         https_proxy: https_proxy.map(str::to_owned),
         no_proxy: no_proxy.map(str::to_owned),
+        ..Default::default()
     }
 }
 
@@ -27,6 +28,41 @@ fn no_proxy_exempts_only_the_environment_proxy() {
     assert_eq!(
         chosen(Some(" "), Some(SERVER), &other),
         Some("http://env:1")
+    );
+}
+
+// covers UP-04: whichever proxy wins, the place it was set is told with it; an exempt server is
+// reached directly.
+#[test]
+fn the_chosen_proxy_says_where_it_is_set() {
+    let setting = ProxySetting {
+        url: Some("http://user:s3cret@set:3128".into()),
+        no_proxy: vec!["exempt.example.test".into()],
+    };
+    let env = environment(Some("http://env:1"), None);
+    let source = |entry, server, env: &ProxyEnvironment| {
+        chosen_from(entry, Some(server), env).map(|(_, source)| source)
+    };
+    assert_eq!(source(None, SERVER, &env), Some(ProxySource::Environment));
+    let set = env.clone().under(Some(&setting));
+    assert_eq!(source(None, SERVER, &set), Some(ProxySource::Settings));
+    assert_eq!(
+        source(Some("http://entry:2"), SERVER, &set),
+        Some(ProxySource::Kubeconfig)
+    );
+    assert_eq!(source(None, "https://exempt.example.test", &set), None);
+    // A setting that only exempts servers leaves the environment's proxy where it is.
+    let exempting = ProxySetting {
+        url: None,
+        no_proxy: vec!["other.test".into()],
+    };
+    assert_eq!(
+        source(None, SERVER, &env.under(Some(&exempting))),
+        Some(ProxySource::Environment)
+    );
+    assert_eq!(
+        source(None, SERVER, &ProxyEnvironment::unreadable_setting()),
+        Some(ProxySource::UnreadableSettings)
     );
 }
 

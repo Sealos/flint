@@ -1325,6 +1325,7 @@ fn a_member_is_refused_unless_it_is_the_pinned_confirmed_cluster() {
             namespace: None,
             server: Some(server.into()),
             proxy_url: None,
+            proxy_source: None,
             source: "kubeconfig".into(),
         },
         state: ConnectionState::Disconnected,

@@ -629,6 +629,7 @@ mod tests {
                 namespace: None,
                 server: Some("https://elsewhere".into()),
                 proxy_url: None,
+                proxy_source: None,
                 source: "/k".into(),
             },
             state: flint_core::ConnectionState::Disconnected,

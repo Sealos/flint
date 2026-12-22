@@ -8,6 +8,7 @@ use kube::Client;
 use kube::config::{KubeConfigOptions, Kubeconfig};
 
 use crate::api_error::{self, ApiError, Transport};
+use crate::connection::failure::FailureKind;
 use crate::connection::policy::{CredentialAccess, CredentialGrant};
 use crate::connection::proxy;
 use crate::credential::{self, CredentialSource, WriteCredential};
@@ -38,6 +39,10 @@ pub enum ClusterError {
     UnknownContext(String),
     #[error("invalid kubeconfig for context \"{context}\": {message}")]
     Config { context: String, message: String },
+    /// The kubeconfig entry's route through its proxy is one Flint refuses, before anything is sent
+    /// ([`proxy::ProxyRefused`]). Worded as [`ClusterError::Config`], since the entry is at fault.
+    #[error("invalid kubeconfig for context \"{context}\": {message}")]
+    ProxyRoute { context: String, message: String },
     /// The cluster would take the proxy setting, but `settings.toml` could not be read when
     /// Flint started, so the route is refused rather than sent without that proxy.
     /// Says so without quoting the file.
@@ -46,6 +51,10 @@ pub enum ClusterError {
     /// Text from kube or below it (an error chain, a client error), which can quote anything.
     #[error("{0}")]
     Kube(String),
+    /// The sign-in gave no credential: an auth error of kube's or of the exec plugin's own (an exit
+    /// status, unreadable output), in words that quote neither ([`auth_error_message`]).
+    #[error("{0}")]
+    SignIn(String),
     /// A `Status` the API server sent that explains itself (`"NotFound: pods \"x\" not
     /// found"`, RBAC's `"forbidden: User \"jane\" cannot …"`), or, when launching an exec, a
     /// known kubelet refusal sent as a plain-text 500 (`container not found ("job")`). The
@@ -57,12 +66,14 @@ pub enum ClusterError {
     /// connection timeout inside kube does not say). Build it with [`ClusterError::timeout`] or
     /// [`ClusterError::kube`]; [`ClusterError::for_target`] names the server and the plugin.
     /// Both are already safe to show ([`Target`]).
-    #[error("{}", timeout_message(*after, server.as_deref(), *has_exec_plugin, exec_command.as_deref()))]
+    /// `signing_in`: its exec plugin was still running, so the server was not asked yet.
+    #[error("{}", timeout_message(*after, server.as_deref(), *has_exec_plugin, exec_command.as_deref(), *signing_in))]
     Timeout {
         after: Option<Duration>,
         server: Option<String>,
         has_exec_plugin: bool,
         exec_command: Option<String>,
+        signing_in: bool,
     },
     /// The exec auth plugin's program is not on `PATH`. `command` is its file name only
     /// ([`redact::command_name`]), filled in by [`ClusterError::for_target`].
@@ -90,16 +101,29 @@ pub enum ClusterError {
     Http { code: u16, server: Option<String> },
 }
 
-/// `timed out after 10s reaching https://host:6443 (including exec plugin `aws`)`.
+/// `timed out after 10s reaching https://host:6443 (including exec plugin `aws`)`, or, while
+/// `signing_in`, that the plugin did not finish.
 fn timeout_message(
     after: Option<Duration>,
     server: Option<&str>,
     has_exec_plugin: bool,
     exec_command: Option<&str>,
+    signing_in: bool,
 ) -> String {
     let mut out = "timed out".to_owned();
     if let Some(after) = after {
         out.push_str(&format!(" after {}", go_duration(after)));
+    }
+    if signing_in {
+        let plugin = match exec_command {
+            Some(exec) => format!("exec plugin `{exec}`"),
+            None => "exec plugin".to_owned(),
+        };
+        out.push_str(&format!(
+            " waiting for the {plugin}; it may be waiting for a login. Run it in a terminal (for \
+             example, log in again) and retry"
+        ));
+        return out;
     }
     match server {
         Some(server) => out.push_str(&format!(" reaching {server}")),
@@ -120,7 +144,8 @@ fn exec_not_found_message(command: Option<&str>) -> String {
         None => "exec auth plugin".to_owned(),
     };
     format!(
-        "{plugin} not found on PATH ({}); install it, or set `path` in Flint's settings.toml",
+        "{plugin} not found on PATH ({}); install it, or set `path` in Flint's settings.toml, \
+         which applies after Flint restarts",
         crate::env_path::process_path_origin()
     )
 }
@@ -280,10 +305,11 @@ impl ClusterError {
                 server: None,
                 has_exec_plugin: false,
                 exec_command: None,
+                signing_in: false,
             },
             // An auth provider's failure can hold a refused or reset connection of its own (a
             // token endpoint): it is not the API server's.
-            None if find_auth_error(err).is_some() => ClusterError::Kube(error_chain(err)),
+            None if find_auth_error(err).is_some() => ClusterError::SignIn(error_chain(err)),
             None => match api_error::classify_transport(err) {
                 Some(problem) => ClusterError::Transport {
                     problem,
@@ -312,16 +338,23 @@ impl ClusterError {
     /// kubeconfig text reduced to one line with quoted values hidden
     /// ([`redact::safe_error_summary`]). For display only: classify on the raw error.
     pub fn summary(&self) -> SafeErrorText {
-        SafeErrorText(match self {
-            ClusterError::Kube(message) | ClusterError::Api(message) => {
+        let text = match self {
+            ClusterError::Kube(message)
+            | ClusterError::SignIn(message)
+            | ClusterError::Api(message) => {
                 redact::first_line(&redact::hide_server_values(message), SHOWN_CHARS)
             }
-            ClusterError::Config { context, message } => format!(
+            ClusterError::Config { context, message }
+            | ClusterError::ProxyRoute { context, message } => format!(
                 "invalid kubeconfig for context \"{context}\": {}",
                 redact::safe_error_summary(message)
             ),
             other => other.to_string(),
-        })
+        };
+        SafeErrorText {
+            text,
+            kind: FailureKind::of(self),
+        }
     }
 
     /// A timeout while reaching `server` (a kubeconfig `server` URL, shown through
@@ -332,6 +365,7 @@ impl ClusterError {
             server: server.map(redact::server_url),
             has_exec_plugin: false,
             exec_command: None,
+            signing_in: false,
         }
     }
 
@@ -349,11 +383,13 @@ impl ClusterError {
                 server,
                 has_exec_plugin,
                 exec_command,
+                signing_in,
             } => ClusterError::Timeout {
                 after,
                 server: server.or_else(|| target.server.clone()),
                 has_exec_plugin: has_exec_plugin || target.has_exec_plugin,
                 exec_command: exec_command.or_else(|| target.exec_command.clone()),
+                signing_in,
             },
             ClusterError::ExecPluginNotFound { command: None } => {
                 ClusterError::ExecPluginNotFound {
@@ -380,36 +416,56 @@ const SHOWN_CHARS: usize = 200;
 /// flint-core builds it ([`ClusterError::summary`]), so nothing unsanitized can be rendered as
 /// one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SafeErrorText(String);
+pub struct SafeErrorText {
+    text: String,
+    kind: FailureKind,
+}
 
 impl SafeErrorText {
     /// Text Flint wrote itself, with nothing from outside in it.
     #[cfg(test)]
     pub(crate) fn fixed(text: impl Into<String>) -> Self {
-        SafeErrorText(text.into())
+        Self::other(text.into())
     }
 
     /// Any text, reduced as [`redact::safe_error_summary`] does: safe whatever its source, so
     /// public (the app's tests build failed states with it).
     pub fn reduced(text: &str) -> Self {
-        SafeErrorText(redact::safe_error_summary(text))
+        Self::other(redact::safe_error_summary(text))
     }
 
     /// An API server's own text, such as a condition's message, reduced as
     /// [`redact::safe_server_error`] does: credentials, bearer values and quoted values hidden,
     /// cut to one short line.
     pub fn server(text: &str) -> Self {
-        SafeErrorText(redact::safe_server_error(text))
+        Self::other(redact::safe_server_error(text))
+    }
+
+    fn other(text: String) -> Self {
+        SafeErrorText {
+            text,
+            kind: FailureKind::Other,
+        }
+    }
+
+    /// This text, for a failure whose kind its caller knows.
+    pub fn of_kind(self, kind: FailureKind) -> Self {
+        SafeErrorText { kind, ..self }
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.text
+    }
+
+    /// What kind of failure it tells of, from the error it was made from ([`FailureKind::of`]).
+    pub fn kind(&self) -> FailureKind {
+        self.kind
     }
 }
 
 impl std::fmt::Display for SafeErrorText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 
@@ -765,7 +821,7 @@ fn route_preflight(kubeconfig: &Kubeconfig, context: &str) -> Result<(), Cluster
 fn refused_route(context: &str, refused: proxy::ProxyRefused) -> ClusterError {
     match refused {
         proxy::ProxyRefused::SettingsUnreadable => ClusterError::ProxySettingUnknown,
-        refused => ClusterError::Config {
+        refused => ClusterError::ProxyRoute {
             context: context.to_owned(),
             message: refused.to_string(),
         },
@@ -1218,7 +1274,15 @@ async fn bounded<T>(
         }
     };
     ended
-        .unwrap_or_else(|| Err(ClusterError::timeout(timeout, None)))
+        .unwrap_or_else(|| {
+            Err(ClusterError::Timeout {
+                after: Some(timeout),
+                server: None,
+                has_exec_plugin: false,
+                exec_command: None,
+                signing_in: access.is_some_and(CredentialAccess::program_running),
+            })
+        })
         .map_err(|e| e.for_target(&target))
 }
 
@@ -1682,7 +1746,7 @@ mod tests {
         assert_eq!(
             message,
             "exec auth plugin `aws` not found on PATH (inherited PATH); install it, or set \
-             `path` in Flint's settings.toml"
+             `path` in Flint's settings.toml, which applies after Flint restarts"
         );
         for secret in ["s3cr3t", "secret-arg", "someone", "pw", "token"] {
             assert!(!message.contains(secret), "{message}");
@@ -1709,7 +1773,7 @@ mod tests {
         // Without a target, and in strings built from the chain (watch errors), the wording is
         // the same, without the command.
         let anonymous = "exec auth plugin not found on PATH (inherited PATH); install it, or set \
-                         `path` in Flint's settings.toml";
+                         `path` in Flint's settings.toml, which applies after Flint restarts";
         assert_eq!(ClusterError::kube(exec_not_found()).to_string(), anonymous);
         assert_eq!(error_chain(&exec_not_found()), anonymous);
     }

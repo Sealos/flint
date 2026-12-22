@@ -389,9 +389,12 @@ impl ExecFailureKind {
             }
             ClusterError::UnknownContext(_)
             | ClusterError::Config { .. }
+            | ClusterError::ProxyRoute { .. }
             | ClusterError::ExecPluginNotFound { .. }
             | ClusterError::ExecPlugin { .. } => ExecFailureKind::SignIn,
-            ClusterError::Kube(_) | ClusterError::ProxySettingUnknown => ExecFailureKind::Other,
+            ClusterError::Kube(_) | ClusterError::SignIn(_) | ClusterError::ProxySettingUnknown => {
+                ExecFailureKind::Other
+            }
         }
     }
 }
@@ -2243,6 +2246,7 @@ mod tests {
                     namespace: None,
                     server: Some(server.to_owned()),
                     proxy_url: None,
+                    proxy_source: None,
                     source: file.clone(),
                 })
                 .into_iter()

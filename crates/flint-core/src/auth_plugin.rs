@@ -46,7 +46,9 @@ use tower::BoxError;
 use tower::filter::{AsyncFilterLayer, AsyncPredicate};
 
 use crate::cluster::{CONNECT_TIMEOUT, PluginProblem};
-use crate::connection::policy::{CredentialGrant, CredentialLease, DeadlineEnd, SignInSlot};
+use crate::connection::policy::{
+    CredentialGrant, CredentialLease, DeadlineEnd, ProgramRun, SignInSlot,
+};
 use crate::connection::proxy::PluginVariable;
 use crate::redact;
 
@@ -165,11 +167,15 @@ pub(crate) async fn resolve_with_grant(
     // On the heap: the deadline below holds it, and connecting futures are already deep.
     let running = Box::pin(run(&exec, &proxy, &lease, deadline, terminal, || {
         started.store(true, Ordering::Relaxed);
+        lease.note_program(ProgramRun::Running);
     }));
     let credential = tokio::select! {
         biased;
         () = lease.revoked() => return Err(not_allowed()),
-        credential = within_deadline(&lease, &exec, deadline, &started, running) => credential?,
+        credential = within_deadline(&lease, &exec, deadline, &started, running) => {
+            lease.note_program(ProgramRun::Ended);
+            credential?
+        }
     };
     if !lease.holds() {
         return Err(not_allowed());

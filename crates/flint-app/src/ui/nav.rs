@@ -228,6 +228,8 @@ pub struct NavPanel {
     scroll_to_selected: bool,
     /// The cluster's connection failed, so no discovery is coming.
     connection_failed: bool,
+    /// The cluster's connection is made, so discovery runs.
+    connected: bool,
     /// The cluster waits for its kubeconfig to be confirmed, so no discovery is coming yet.
     awaiting_confirmation: bool,
     focus: FocusHandle,
@@ -310,6 +312,7 @@ impl NavPanel {
             scroll: ScrollHandle::new(),
             scroll_to_selected: false,
             connection_failed: false,
+            connected: false,
             awaiting_confirmation: false,
         }
     }
@@ -549,6 +552,13 @@ impl NavPanel {
                 self.kinds_in_use.reset();
             }
             self.connection_failed = failed;
+            cx.notify();
+        }
+    }
+
+    pub fn set_connected(&mut self, connected: bool, cx: &mut Context<Self>) {
+        if self.connected != connected {
+            self.connected = connected;
             cx.notify();
         }
     }
@@ -1357,27 +1367,33 @@ impl Render for NavPanel {
                     && !self.connection_failed
                     && !self.awaiting_confirmation
                     && self.error.is_some();
+                let status = if own && self.awaiting_confirmation {
+                    "Waiting for kubeconfig to be confirmed."
+                } else if own && self.connection_failed {
+                    "Connection failed."
+                } else if own && self.error.is_some() {
+                    "Discovery failed. Flint retries on its own."
+                } else if own && !self.connected {
+                    "Connecting…"
+                } else {
+                    "Discovering resources…"
+                };
                 rows.push(
-                    (v_flex()
+                    v_flex()
+                        .id("nav-status")
+                        .aria_label(status)
                         .flex_none()
                         .px_2()
                         .gap_2()
                         .items_start()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(if own && self.awaiting_confirmation {
-                            "Waiting for kubeconfig to be confirmed."
-                        } else if own && self.connection_failed {
-                            "Connection failed."
-                        } else if own && self.error.is_some() {
-                            "Discovery failed. Flint retries on its own."
-                        } else {
-                            "Discovering resources…"
-                        })
+                        .child(status)
                         .when(retry, |el| {
                             el.child(super::theme::retry_button("nav-retry", RetryConnection))
-                        }))
-                    .into_any_element(),
+                        })
+                        .test_support()
+                        .into_any_element(),
                 );
             }
             (Some((cluster, discovery)), _) => {

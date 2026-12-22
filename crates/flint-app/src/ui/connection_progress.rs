@@ -2,12 +2,14 @@
 
 use std::time::{Duration, Instant};
 
-use flint_core::{ClusterSummary, ConnectionProgress, SignInWait, display};
+use flint_core::kubeconfig::ContextInfo;
+use flint_core::{ClusterSummary, ConnectionProgress, RunningSignIn, SignInWait, display};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::*;
 
+use super::connection_route::route_text;
 use super::registry::{self, CancelConnection};
 use super::workspace::server_text;
 
@@ -50,16 +52,45 @@ fn connecting_label(server: Option<&str>, elapsed: Option<Duration>) -> String {
         })
 }
 
-/// The line on the connecting screen: the sign-in wait if one is holding it up, else
-/// [`connecting_label`].
-fn connecting_screen_text(
-    server: Option<&str>,
+/// What the connecting screen says, a line each.
+#[derive(Debug, PartialEq, Eq)]
+struct ConnectingLines {
+    /// [`connecting_label`], whatever holds the attempt up.
+    status: String,
+    /// What it waits for before the server is asked: another sign-in, at once, or its own sign-in
+    /// command, from [`DETAIL_AFTER`] on.
+    wait: Option<String>,
+    /// The way to the server ([`route_text`]), from [`DETAIL_AFTER`] on.
+    route: Option<String>,
+}
+
+fn connecting_lines(
+    info: &ContextInfo,
     progress: Option<&ConnectionProgress>,
     waiting: Option<&str>,
-) -> String {
-    match waiting {
-        Some(phrase) => sign_in_wait_text(phrase),
-        None => connecting_label(server, progress.map(|p| p.since.elapsed())),
+    elapsed: Option<Duration>,
+) -> ConnectingLines {
+    let slow = elapsed.is_some_and(|elapsed| elapsed >= DETAIL_AFTER);
+    let command = progress
+        .and_then(|progress| progress.sign_in.as_ref())
+        .filter(|_| slow)
+        .map(sign_in_command_phrase);
+    ConnectingLines {
+        status: connecting_label(info.server.as_deref(), elapsed),
+        wait: waiting.or(command.as_deref()).map(sign_in_wait_text),
+        route: slow.then(|| route_text(info)).flatten(),
+    }
+}
+
+/// What an attempt says while its own sign-in command runs, lowercase. The command is named by its
+/// program alone, which comes from a kubeconfig, so it is kept on one line.
+fn sign_in_command_phrase(command: &RunningSignIn) -> String {
+    match &command.program {
+        Some(program) => format!(
+            "waiting for the sign-in command {} to finish",
+            display::single_line(program)
+        ),
+        None => "waiting for the sign-in command to finish".to_owned(),
     }
 }
 
@@ -90,17 +121,25 @@ pub(super) fn sign_in_wait_text(phrase: &str) -> String {
     }
 }
 
-/// The line for an attempt under way: at once while its sign-in waits (`waiting`, a
-/// [`sign_in_wait_phrase`]), else once it has run for [`DETAIL_AFTER`].
+/// The one line for an attempt under way over an open view: at once while its sign-in waits
+/// (`waiting`, a [`sign_in_wait_phrase`]), and once it has run for [`DETAIL_AFTER`] its server and
+/// time, with what it waits for.
 fn attempt_text(
     server: Option<&str>,
     progress: Option<&ConnectionProgress>,
     waiting: Option<&str>,
+    elapsed: Option<Duration>,
 ) -> Option<String> {
-    match waiting {
-        Some(phrase) => Some(sign_in_wait_text(phrase)),
-        None => connecting_text(server, progress?.since.elapsed()),
-    }
+    let Some(connecting) = elapsed.and_then(|elapsed| connecting_text(server, elapsed)) else {
+        return waiting.map(sign_in_wait_text);
+    };
+    let command = progress
+        .and_then(|progress| progress.sign_in.as_ref())
+        .map(sign_in_command_phrase);
+    Some(match waiting.or(command.as_deref()) {
+        Some(phrase) => format!("{connecting} · {phrase}"),
+        None => connecting,
+    })
 }
 
 /// The line for a failure with an automatic retry waiting. Rounded up, so it never reads 0s
@@ -117,8 +156,8 @@ fn retry_text(progress: &ConnectionProgress, now: Instant) -> Option<String> {
 
 fn cancel_button() -> impl IntoElement {
     Button::new("connection-cancel")
-        .small()
-        .ghost()
+        .xsmall()
+        .outline()
         .label("Cancel")
         .on_click(registry::on_click(CancelConnection))
 }
@@ -131,7 +170,17 @@ pub(super) fn connecting(
     waiting_for: Option<&str>,
     theme: &Theme,
 ) -> AnyElement {
-    let detail = connecting_screen_text(cluster.info.server.as_deref(), progress, waiting_for);
+    let elapsed = progress.map(|progress| progress.since.elapsed());
+    let lines = connecting_lines(&cluster.info, progress, waiting_for, elapsed);
+    let more = |id: &'static str, text: String| {
+        div()
+            .id(id)
+            .aria_label(text.clone())
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child(text)
+            .test_support()
+    };
     v_flex()
         .gap_2()
         .items_center()
@@ -139,15 +188,17 @@ pub(super) fn connecting(
         .child(
             h_flex()
                 .id("connection-status")
-                .aria_label(detail.clone())
+                .aria_label(lines.status.clone())
                 .gap_2()
                 .items_center()
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .child(Spinner::new().small())
-                .child(detail)
+                .child(lines.status)
                 .test_support(),
         )
+        .children(lines.wait.map(|wait| more("connection-wait", wait)))
+        .children(lines.route.map(|route| more("connection-route", route)))
         .child(cancel_button())
         .into_any_element()
 }
@@ -160,7 +211,9 @@ pub(super) fn connecting_notice(
     waiting_for: Option<&str>,
     theme: &Theme,
 ) -> Option<AnyElement> {
-    let text = attempt_text(cluster.info.server.as_deref(), progress, waiting_for)?;
+    let elapsed = progress.map(|progress| progress.since.elapsed());
+    let server = cluster.info.server.as_deref();
+    let text = attempt_text(server, progress, waiting_for, elapsed)?;
     Some(
         h_flex()
             .px_3()
@@ -204,12 +257,13 @@ pub(super) fn retry_notice(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use flint_core::{ConnectionProgress, ConnectionState, SignInWait};
+    use flint_core::kubeconfig::ContextInfo;
+    use flint_core::{ConnectionProgress, ConnectionState, ProxySource, RunningSignIn, SignInWait};
     use gpui_kit::TestAppContext;
 
     use super::super::support_tests::open_workspace;
     use super::{
-        attempt_text, connecting_label, connecting_screen_text, connecting_text, elapsed_text,
+        attempt_text, connecting_label, connecting_lines, connecting_text, elapsed_text,
         retry_text, sign_in_wait_phrase,
     };
 
@@ -220,6 +274,7 @@ mod tests {
             since: now,
             retries: 3,
             next_retry: next_retry.map(|wait| now + wait),
+            sign_in: None,
         }
     }
 
@@ -239,15 +294,23 @@ mod tests {
         let started = progress(now, None);
         let server = Some("https://example.test:6443");
         let phrase = |wait| sign_in_wait_phrase("sel", &wait);
-        assert_eq!(attempt_text(server, Some(&started), None), None);
+        let at = |seconds| Some(Duration::from_secs(seconds));
+        assert_eq!(attempt_text(server, Some(&started), None, at(0)), None);
         let other = phrase(SignInWait::Behind("eks\nprod".into()));
         assert_eq!(
-            attempt_text(server, Some(&started), Some(&other)).as_deref(),
+            attempt_text(server, Some(&started), Some(&other), at(0)).as_deref(),
             Some("Waiting for the sign-in of eks\\u{a}prod")
+        );
+        assert_eq!(
+            attempt_text(server, Some(&started), Some(&other), at(12)).as_deref(),
+            Some(
+                "Connecting to https://example.test:6443 · 12s · waiting for the sign-in of \
+                 eks\\u{a}prod"
+            )
         );
         let background = phrase(SignInWait::Background);
         assert_eq!(
-            attempt_text(server, None, Some(&background)).as_deref(),
+            attempt_text(server, None, Some(&background), None).as_deref(),
             Some("Waiting for background sign-ins to finish")
         );
         assert_eq!(
@@ -297,17 +360,72 @@ mod tests {
             connecting_label(server, Some(Duration::from_secs(5))),
             "Connecting to https://example.test:6443 · 5s"
         );
+    }
 
+    fn proxied() -> ContextInfo {
+        ContextInfo {
+            name: "sel".into(),
+            cluster: None,
+            user: None,
+            namespace: None,
+            server: Some("https://user:secret@example.test:6443/".into()),
+            proxy_url: Some("http://proxy.example:3128#00ff".into()),
+            proxy_source: Some(ProxySource::Settings),
+            source: "/kubeconfig".into(),
+        }
+    }
+
+    // covers UP-03: a connection queued behind another sign-in still names its own server at once,
+    // and its time and the way there after five seconds, beside what it waits for.
+    #[test]
+    fn a_queued_connection_keeps_its_server_and_time() {
         let started = progress(Instant::now(), None);
-        assert_eq!(
-            connecting_screen_text(server, Some(&started), None),
-            "Connecting to https://example.test:6443…"
-        );
         let other = sign_in_wait_phrase("sel", &SignInWait::Behind("eks\nprod".into()));
+        let lines = |seconds| {
+            let elapsed = Some(Duration::from_secs(seconds));
+            connecting_lines(&proxied(), Some(&started), Some(&other), elapsed)
+        };
+        let first = lines(0);
+        assert_eq!(first.status, "Connecting to https://example.test:6443…");
+        let wait = "Waiting for the sign-in of eks\\u{a}prod";
+        assert_eq!(first.wait.as_deref(), Some(wait));
+        assert_eq!(first.route, None);
+        let later = lines(65);
         assert_eq!(
-            connecting_screen_text(server, Some(&started), Some(&other)),
-            "Waiting for the sign-in of eks\\u{a}prod"
+            later.status,
+            "Connecting to https://example.test:6443 · 1m 05s"
         );
+        assert_eq!(later.wait.as_deref(), Some(wait));
+        assert_eq!(
+            later.route.as_deref(),
+            Some("Via http://proxy.example:3128 (from Flint's settings)")
+        );
+    }
+
+    // covers UP-03, UP-04: a sign-in command that takes long is named as what the attempt waits
+    // for, so the server is not taken for slow.
+    #[test]
+    fn a_slow_sign_in_command_is_named() {
+        let mut signing_in = progress(Instant::now(), None);
+        signing_in.sign_in = Some(RunningSignIn {
+            program: Some("aws\nx".into()),
+        });
+        let wait = |progress: &ConnectionProgress, seconds| {
+            let elapsed = Some(Duration::from_secs(seconds));
+            connecting_lines(&proxied(), Some(progress), None, elapsed).wait
+        };
+        // Most answer at once: naming it then would only flicker.
+        assert_eq!(wait(&signing_in, 4), None);
+        assert_eq!(
+            wait(&signing_in, 5).as_deref(),
+            Some("Waiting for the sign-in command aws\\u{a}x to finish")
+        );
+        signing_in.sign_in = Some(RunningSignIn { program: None });
+        assert_eq!(
+            wait(&signing_in, 5).as_deref(),
+            Some("Waiting for the sign-in command to finish")
+        );
+        assert_eq!(wait(&progress(Instant::now(), None), 5), None);
     }
 
     // #1335: Cancel and the target server are on the connecting screen as soon as Connect starts,
@@ -327,6 +445,8 @@ mod tests {
             Some(format!("Connecting to {}…", t.server).as_str()),
         );
         assert_eq!(t.label(cx, "connection-cancel").as_deref(), Some("Cancel"));
+        // Nothing is discovered before the server answered.
+        assert_eq!(t.label(cx, "nav-status").as_deref(), Some("Connecting…"));
 
         t.click(cx, "connection-cancel");
         t.wait_for_state(cx, "kind-alpha", |s| {

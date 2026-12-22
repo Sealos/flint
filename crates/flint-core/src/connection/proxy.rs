@@ -190,6 +190,23 @@ pub(crate) fn with_proxy_note(reason: String, unreadable: bool) -> String {
 pub(crate) struct ProxyEnvironment {
     pub(crate) https_proxy: Option<String>,
     pub(crate) no_proxy: Option<String>,
+    /// Where `https_proxy` was set.
+    pub(crate) source: ProxySource,
+}
+
+/// Where the proxy of a connection is set, so the right place is edited to change it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProxySource {
+    /// The cluster entry's `proxy-url`.
+    Kubeconfig,
+    /// The `[proxy]` of `settings.toml`.
+    Settings,
+    /// The `[proxy]` of a `settings.toml` that could not be read at startup: which proxy it names is
+    /// not known, and nothing is sent.
+    UnreadableSettings,
+    /// `HTTPS_PROXY` (or `https_proxy`) in the environment Flint started with.
+    #[default]
+    Environment,
 }
 
 impl ProxyEnvironment {
@@ -218,6 +235,7 @@ impl ProxyEnvironment {
         ProxyEnvironment {
             https_proxy: Some(SETTINGS_UNREADABLE.to_owned()),
             no_proxy: None,
+            source: ProxySource::UnreadableSettings,
         }
     }
 
@@ -236,6 +254,7 @@ impl ProxyEnvironment {
         ProxyEnvironment {
             https_proxy: first(["HTTPS_PROXY", "https_proxy"]),
             no_proxy: first(["NO_PROXY", "no_proxy"]),
+            source: ProxySource::Environment,
         }
     }
 
@@ -256,6 +275,7 @@ impl ProxyEnvironment {
             Some(url) => ProxyEnvironment {
                 https_proxy: Some(url.to_owned()),
                 no_proxy,
+                source: ProxySource::Settings,
             },
             None => ProxyEnvironment {
                 no_proxy: no_proxy.or(self.no_proxy),
@@ -368,11 +388,20 @@ pub(crate) fn chosen<'a>(
     server: Option<&str>,
     environment: &'a ProxyEnvironment,
 ) -> Option<&'a str> {
+    chosen_from(entry, server, environment).map(|(proxy, _)| proxy)
+}
+
+/// [`chosen`], with where it is set.
+pub(crate) fn chosen_from<'a>(
+    entry: Option<&'a str>,
+    server: Option<&str>,
+    environment: &'a ProxyEnvironment,
+) -> Option<(&'a str, ProxySource)> {
     if let Some(entry) = entry.filter(|e| !e.trim().is_empty()) {
-        return Some(entry);
+        return Some((entry, ProxySource::Kubeconfig));
     }
     let proxy = environment.https_proxy.as_deref()?;
-    (!server.is_some_and(|s| environment.exempts(s))).then_some(proxy)
+    (!server.is_some_and(|s| environment.exempts(s))).then_some((proxy, environment.source))
 }
 
 /// `proxy` as it may be shown, logged and saved: scheme, host and port, with no credentials.

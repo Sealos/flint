@@ -1419,6 +1419,7 @@ mod tests {
                 namespace: None,
                 server: server.map(str::to_owned),
                 proxy_url: None,
+                proxy_source: None,
                 source: PathBuf::from(file),
             })
             .collect();

@@ -74,15 +74,21 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Given** a missing `~/.kube`, a `KUBECONFIG` pointing at files that don't exist, or a file with broken YAML. (An
   empty `KUBECONFIG` falls back to `~/.kube/config`, as with kubectl.)
 - **When** I open Flint.
-- **Then** an empty state names the paths that were searched and the value of `KUBECONFIG`. Broken files show their file
-  name and the first line of the error, with details in a tooltip. Valid files still load. Missing configured files are
-  shown with their path, Copy Path, and Open Settings alongside loaded clusters as well. Nothing crashes.
+- **Then** an empty state names the paths that were searched and the value of `KUBECONFIG`. When a file could not be
+  read and no cluster is listed, the main area says so instead: it names each such file with its error, and never says
+  that no context exists. Broken files show their file name in the sidebar and the first line of the error, with details
+  in a tooltip. Valid files still load. Missing configured files are shown with their path, Copy Path, and Open Settings
+  alongside loaded clusters as well. Nothing crashes.
 - Tests: unit, ui.
 
 ### UP-03 Connect to a cluster
 - **When** I select a cluster.
 - **Then** it becomes active, shows "connecting", then "connected" with the server version. The UI stays responsive
   throughout. Selecting it from a home screen card or its Open button does the same.
+- While it connects, the main area names the server at once and, from five seconds on, the elapsed time and the way
+  there: the proxy and where it is set (the kubeconfig's `proxy-url`, Flint's settings or `HTTPS_PROXY`), or a direct
+  connection. A sign-in that waits for another one says whose on a second line, at once; a sign-in command still running
+  after five seconds is named there, by its program only. The navigation says "Connecting…" until the connection is made.
 - The sidebar's **Home** entry (or Go Home in the palette) shows the home screen again at any time. The active cluster
   stays connected meanwhile, and selecting it again returns to the view it was on.
 - Tests: cluster, ui (`FLINT_CLUSTER=kind-flint-dev`, `ui/workspace_home_tests.rs`).
@@ -92,9 +98,16 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   directory, or uses a plugin that hangs.
 - **When** I select it.
 - **Then** within the timeout I see an error stating the cause in plain words, and I can retry. Other clusters and the
-  rest of the UI keep working. A plugin that hangs is killed at the timeout, with anything it started; retrying while
-  an attempt runs does not start a second plugin.
-- Tests: unit (timeouts, hanging plugin processes), cluster (unreachable), ui.
+  rest of the UI keep working. The title and the sidebar's badge tell a failed sign-in, a cluster that can't be reached,
+  a proxy failure and a failed TLS connection apart, by the kind of error. A plugin that is missing, that fails or that
+  still runs at the timeout, and a refused credential, are a failed sign-in. The screen and the row's tooltip say
+  through which proxy the connection goes and where it is set, or that it is direct; a proxy's user name and password
+  are never shown. **Copy Error** copies the context, its server, that line and the error, with credentials hidden.
+  **Open Settings** opens Paths for a missing plugin (a new `PATH` applies after a restart) and Network for a proxy
+  failure, unless the proxy comes from the kubeconfig, which that setting does not change. A plugin that hangs is killed
+  at the timeout, with anything it started; retrying while an attempt runs does not start a second plugin.
+- Tests: unit (timeouts, hanging plugin processes, the kind of each error, proxy sources), cluster (unreachable), ui
+  (`ui/connection_failure_tests.rs`).
 
 ### UP-05 Exec-plugin auth when launched from Finder
 - **Given** an EKS, GKE or kubelogin context whose plugin is only on the `PATH` set in my shell rc files.

@@ -1640,7 +1640,9 @@ impl PageError {
     /// kube stays whole, so that whatever displays it can hide values before shortening it.
     pub fn into_fetch(self, target: &cluster::Target) -> FetchError {
         let message = match self.error {
-            ClusterError::Api(message) | ClusterError::Kube(message) => message,
+            ClusterError::Api(message)
+            | ClusterError::Kube(message)
+            | ClusterError::SignIn(message) => message,
             other => other.for_target(target).summary().to_string(),
         };
         FetchError::from_kind(self.kind, message)

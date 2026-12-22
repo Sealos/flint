@@ -39,6 +39,7 @@ use super::clusters::{
     connection_stopped, state_label,
 };
 use super::confirm::{self, DialogText};
+use super::connection_failure;
 use super::connection_progress;
 use super::dashboard::{DashboardEvent, DashboardView, HistoryRange};
 use super::detail::{
@@ -50,6 +51,7 @@ use super::external_secrets::ExternalSecretsView;
 use super::focus::{RevealBlocks, Reveals, cycle_focus_within, release_unfocused_input};
 use super::icons::FlintIcon;
 use super::keep_watching;
+use super::kubeconfig_unreadable::unreadable_text;
 use super::list::combined::SelectCombinedRow;
 use super::list::{ListEvent, Remembered, ResourceList};
 use super::log_view::{LogRequest, LogView};
@@ -61,10 +63,10 @@ use super::registry::{
     self, AddNamespace, BackToList, CancelYamlEdit, CopyKubeconfigPath, DefaultWatchAllKinds,
     DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, FocusFilter, GoToYamlProblem,
     LockCluster, NextYamlProblem, OnView, OpenClusterOverview, OpenExternalSecrets, OpenObject,
-    OpenView, PreviousYamlProblem, RenameCluster, RetryConnection, SelectCluster, SelectRow,
-    ShowAllNamespaces, ShowHelmReleases, ShowOverview, ShowRowMenu, ShowSettingsSection, ShowYaml,
-    ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster, UntrustCluster,
-    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    OpenView, PreviousYamlProblem, RenameCluster, SelectCluster, SelectRow, ShowAllNamespaces,
+    ShowHelmReleases, ShowOverview, ShowRowMenu, ShowSettingsSection, ShowYaml, ToggleKeepWatching,
+    ToggleNamespace, TrustCluster, UnlockCluster, UntrustCluster, UseDefaultWatchMode,
+    WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::registry::{KeepWatchingForSession, StopWatchingForSession, UseSavedKeepWatching};
 use super::resource_actions;
@@ -1557,6 +1559,9 @@ impl Workspace {
         let waiting = model
             .active_cluster()
             .is_some_and(|c| c.state == ConnectionState::AwaitingConfirmation);
+        let connected = model
+            .active_cluster()
+            .is_some_and(|c| matches!(c.state, ConnectionState::Connected(_)));
         let discovered = active
             .as_ref()
             .and_then(|c| model.discovered(c))
@@ -1625,6 +1630,7 @@ impl Workspace {
             let model = model.read(cx);
             nav.retain_sections(|cluster| model.discovered(cluster));
             nav.set_connection_failed(failed, cx);
+            nav.set_connected(connected, cx);
             nav.set_awaiting_confirmation(waiting, cx);
             nav.set_cluster(
                 active.clone(),
@@ -3942,21 +3948,26 @@ impl Workspace {
         }
         let model = self.model.read(cx);
         if model.loaded && model.clusters.is_empty() {
-            let text = no_contexts_text(
-                model.kubeconfig_env.as_deref(),
-                !model.kubeconfig_errors.is_empty(),
-            );
+            let text = if model.kubeconfig_errors.is_empty() {
+                no_contexts_text(model.kubeconfig_env.as_deref())
+            } else {
+                unreadable_text(&model.kubeconfig_errors, std::env::home_dir().as_deref())
+            };
             return centered(
                 v_flex()
                     .id("main-no-contexts")
+                    .aria_label(text.title)
                     .gap_2()
                     .max_w(px(520.))
                     .child(div().text_lg().child(text.title))
-                    .children(text.lines.into_iter().map(|line| {
+                    .children(text.lines.into_iter().enumerate().map(|(i, line)| {
                         div()
+                            .id(("main-no-contexts-line", i))
+                            .aria_label(line.clone())
                             .text_sm()
                             .text_color(theme.muted_foreground)
                             .child(line)
+                            .test_support()
                     }))
                     .child(
                         Button::new("main-kubeconfig-paths")
@@ -4091,27 +4102,12 @@ impl Workspace {
                                  Flint connects once it can.",
                     )),
             ),
-            (_, Coverage::Failed(message)) => centered(
-                v_flex()
-                    .gap_1()
-                    .max_w(px(640.))
-                    .child(div().text_color(theme.danger).child("Connection failed"))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(message.to_string()),
-                    )
-                    .children(connection_progress::retry_notice(
-                        model.active_progress(),
-                        theme,
-                    ))
-                    .child(
-                        div()
-                            .pt_2()
-                            .child(theme::retry_button("connection-retry", RetryConnection)),
-                    ),
-            ),
+            (_, Coverage::Failed(error)) => centered(connection_failure::failed(
+                &cluster,
+                error,
+                model.active_progress(),
+                theme,
+            )),
             _ => centered(connection_progress::connecting(
                 &cluster,
                 model.active_progress(),
@@ -4859,31 +4855,23 @@ fn searched_path_text(path: &std::path::Path, exists: bool) -> String {
 
 /// What the main area says when no kubeconfig file had a context.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct NoContextsText {
-    title: &'static str,
-    lines: Vec<String>,
+pub(super) struct NoContextsText {
+    pub(super) title: &'static str,
+    pub(super) lines: Vec<String>,
 }
 
 /// Where Flint looked for contexts and what to do about it, given `KUBECONFIG` as Flint saw it.
 /// Paths are named the way the user sets them (`~`, `KUBECONFIG`, `kubeconfig_paths`), never
-/// as full local paths: the sidebar lists the files themselves. When a file could not be
-/// read (`unreadable`), that is the likely cause, so it is said first.
-fn no_contexts_text(kubeconfig_env: Option<&std::ffi::OsStr>, unreadable: bool) -> NoContextsText {
+/// as full local paths: the sidebar lists the files themselves. With a file that could not be
+/// read, [`unreadable_text`] is shown instead.
+fn no_contexts_text(kubeconfig_env: Option<&std::ffi::OsStr>) -> NoContextsText {
     let searched = match kubeconfig_env {
         Some(v) if !v.is_empty() => "the files KUBECONFIG names".to_owned(),
         // An empty KUBECONFIG falls back to the default file, as with kubectl.
         Some(_) => "~/.kube/config (KUBECONFIG is empty)".to_owned(),
         None => "~/.kube/config (KUBECONFIG is not set)".to_owned(),
     };
-    let mut lines = Vec::new();
-    if unreadable {
-        lines.push(
-            "A kubeconfig file could not be read: the sidebar names it and the error. Fix the \
-             file, and Flint reloads it."
-                .to_owned(),
-        );
-    }
-    lines.extend([
+    let lines = vec![
         format!(
             "Flint looked in {searched}, and in any kubeconfig_paths in settings.toml. No contexts could be loaded."
         ),
@@ -4893,7 +4881,7 @@ fn no_contexts_text(kubeconfig_env: Option<&std::ffi::OsStr>, unreadable: bool) 
              restarts."
             .to_owned(),
         "The sidebar lists every file searched.".to_owned(),
-    ]);
+    ];
     NoContextsText {
         title: "No clusters found",
         lines,
@@ -6024,11 +6012,10 @@ mod tests {
     // paths beyond `~` (the sidebar lists the files).
     #[test]
     fn no_contexts_names_the_sources_and_the_fix() {
-        let unset = no_contexts_text(None, false);
-        let set = no_contexts_text(
-            Some(std::ffi::OsStr::new("/Users/someone/private/kube.yaml")),
-            false,
-        );
+        let unset = no_contexts_text(None);
+        let set = no_contexts_text(Some(std::ffi::OsStr::new(
+            "/Users/someone/private/kube.yaml",
+        )));
         for text in [&unset, &set] {
             let all = text.lines.join(" ");
             assert_eq!(text.title, "No clusters found");
@@ -6046,21 +6033,13 @@ mod tests {
         );
         assert!(unset.lines[0].contains("KUBECONFIG is not set"));
         assert!(set.lines[0].contains("the files KUBECONFIG names"));
-        let empty = no_contexts_text(Some(std::ffi::OsStr::new("")), false);
+        let empty = no_contexts_text(Some(std::ffi::OsStr::new("")));
         assert!(
             empty.lines[0].contains("~/.kube/config (KUBECONFIG is empty)"),
             "an empty KUBECONFIG falls back to ~/.kube/config, as with kubectl: {:?}",
             empty.lines
         );
-        // A file that failed to parse is the likely cause: said first.
-        let broken = no_contexts_text(None, true);
-        assert!(
-            broken.lines[0].contains("could not be read"),
-            "{:?}",
-            broken.lines
-        );
-        assert_eq!(broken.lines[1..], unset.lines[..]);
-        assert!(broken.lines[1].contains("No contexts could be loaded"));
+        assert!(unset.lines[0].contains("No contexts could be loaded"));
     }
 
     #[test]
