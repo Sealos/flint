@@ -1272,7 +1272,7 @@ impl Workspace {
         }
         // Answered for this opening: carried past the core's preview below.
         let confirmed = confirmed.leaving_set(self.sets.leave_confirmed());
-        if self.dock.read(cx).forward_groups(None, cx).is_empty() {
+        if self.dock.read(cx).forward_groups(cx).is_empty() {
             self.start_open_set(pins, saved, window, cx);
             return;
         }

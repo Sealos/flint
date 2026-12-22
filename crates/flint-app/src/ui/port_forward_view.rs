@@ -1,11 +1,12 @@
-//! The port-forward panel (UP-70, UP-73, UP-74): a dock tab per cluster with a form for the
-//! selected pod or service and the list of its forwards, each with its local address, state and
-//! Stop and Open in Browser actions in buttons and a context menu.
+//! The port-forward panel (UP-70, UP-73, UP-74): one dock tab per window with a form for the
+//! selected pod or service and every forward of the window, under its cluster, each with its
+//! local address, state and Stop and Open in Browser actions in buttons and a context menu.
 //!
 //! The core owns the forwarding and its gate ([`flint_core::port_forward`]). A row holds its
 //! forward, so closing the tab or the window, or quitting, stops it. The core ends a forward
 //! when a change of cluster, connection or keep watching calls for it, and its row says so.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,9 +27,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::cluster_chip::{ClusterChip, cluster_chip};
+use super::cluster_tag::ClusterMark;
 use super::confirm::DialogText;
 use super::dock::{DockItem, TabKey, TabStatus};
-use super::dock_model;
+use super::dock_model::{self, TabCluster};
 use super::registry::{
     self, OpenForwardedPort, RestartPortForward, SelectFirst, SelectLast, SelectNext, SelectPrev,
     ShowRowMenu, StartPortForward, StopPortForward,
@@ -38,7 +40,7 @@ use super::row_menu::{self, RowMenu, RowMenuHost, RowMenus};
 /// What the panel says before anything is forwarded.
 pub const EMPTY: &str =
     "No port forwards. Select a pod or service and choose Forward Port from its menu.";
-/// The most rows a panel keeps, so a long session's ended forwards stay bounded.
+/// The most rows the panel keeps of one context, so a long session's ended forwards stay bounded.
 const MAX_ROWS: usize = 32;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -124,9 +126,90 @@ pub fn ending_dialog(
     }
 }
 
+/// How many of some forwards are in each state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Tally {
+    starting: usize,
+    listening: usize,
+    /// Of those listening, the ones whose last connection dropped.
+    warned: usize,
+    stopping: usize,
+    failed: usize,
+    stopped: usize,
+}
+
+impl Tally {
+    fn of<'a>(forwards: impl Iterator<Item = &'a ForwardSnapshot>) -> Self {
+        let mut tally = Tally::default();
+        for shown in forwards {
+            match shown.state {
+                ForwardState::Starting => tally.starting += 1,
+                ForwardState::Listening => {
+                    tally.listening += 1;
+                    tally.warned += usize::from(shown.warning.is_some());
+                }
+                ForwardState::Stopping => tally.stopping += 1,
+                ForwardState::Failed(_) => tally.failed += 1,
+                ForwardState::Stopped => tally.stopped += 1,
+            }
+        }
+        tally
+    }
+
+    /// The worst of them first: a running forward never hides one that failed or dropped.
+    fn status(self) -> TabStatus {
+        if self.failed > 0 {
+            TabStatus::Failed
+        } else if self.warned > 0 {
+            TabStatus::Retrying
+        } else if self.listening > 0 {
+            TabStatus::Live
+        } else if self.starting + self.stopping > 0 {
+            TabStatus::Starting
+        } else {
+            TabStatus::Ended
+        }
+    }
+
+    /// `2 listening (1 with a warning), 1 failed`.
+    fn text(self) -> String {
+        let listening = match self.warned {
+            0 => "listening".to_owned(),
+            n => format!("listening ({n} with a warning)"),
+        };
+        let parts: Vec<String> = [
+            (self.listening, listening.as_str()),
+            (self.starting, "starting"),
+            (self.stopping, "stopping"),
+            (self.failed, "failed"),
+            (self.stopped, "stopped"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+        if parts.is_empty() {
+            "no forwards".to_owned()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+/// A forward that failed by itself and was not looked at yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardFailed {
+    pub id: u64,
+    pub cluster: TabCluster,
+    /// Its target, local address and remote port, as a question names it.
+    pub line: String,
+    pub why: String,
+}
+
 /// What the form forwards to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormTarget {
+    pub cluster: ClusterId,
     pub namespace: String,
     pub target: ForwardTarget,
     /// For a pod, the uid of the one selected.
@@ -173,6 +256,8 @@ enum EndedBy {
 struct Row {
     id: u64,
     focus: FocusHandle,
+    /// The context and server it was started on: what it is listed under.
+    cluster: TabCluster,
     forward: PortForward,
     declared: Option<DeclaredPort>,
     /// The connection the forward started on, which a restart starts through again.
@@ -185,6 +270,8 @@ struct Row {
     /// stopped: then it says what stopped it. Only a move that ends it replaces it, and one that
     /// was refused withdraws it.
     expected: Option<String>,
+    /// It failed by itself, and nobody has dismissed that or gone to its row yet.
+    announced: bool,
     shown: ForwardSnapshot,
     _updates: Task<()>,
     _focused: Subscription,
@@ -234,7 +321,25 @@ impl Row {
         self.shown.state.is_finished() && self.binding.is_some()
     }
 
-    /// Target, ports and state, as one line for the row's accessible name.
+    fn is_running(&self) -> bool {
+        !self.shown.state.is_finished()
+    }
+
+    /// Target, local address and remote port, as questions and notices name it.
+    fn line(&self) -> String {
+        let request = self.forward.request();
+        let local = self
+            .shown
+            .local_port
+            .or(request.local_port)
+            .map_or("a free port".to_owned(), |p| format!("127.0.0.1:{p}"));
+        format!(
+            "{}/{} ({local} → {})",
+            request.namespace, request.target, request.remote_port
+        )
+    }
+
+    /// Target, ports, cluster and state, as one line for the row's accessible name.
     fn label(&self) -> String {
         let request = self.forward.request();
         let local = self
@@ -242,10 +347,11 @@ impl Row {
             .local_port
             .map_or("…".to_owned(), |p| format!("127.0.0.1:{p}"));
         format!(
-            "{}/{} {local} to {}: {}",
+            "{}/{} {local} to {} on {}: {}",
             request.namespace,
             request.target,
             request.remote_port,
+            self.cluster.context,
             self.state_text()
         )
     }
@@ -260,9 +366,10 @@ impl Row {
 }
 
 pub struct PortForwardsView {
-    cluster: ClusterId,
-    /// The form's cluster chip, as the dock names the tab's cluster.
-    chip: ClusterChip,
+    /// The chip of each cluster listed or in the form, as the dock names them.
+    chips: Vec<(TabCluster, ClusterChip)>,
+    /// The dock shows this panel now ([`Self::set_on_screen`]).
+    on_screen: Cell<bool>,
     focus: FocusHandle,
     form: Option<FormTarget>,
     /// Set and cleared with `form`.
@@ -270,6 +377,7 @@ pub struct PortForwardsView {
     remote: Entity<InputState>,
     local: Entity<InputState>,
     error: Option<String>,
+    /// Those of one cluster stand together, in the order the clusters were first used.
     rows: Vec<Row>,
     selected: Option<u64>,
     scroll: ScrollHandle,
@@ -279,7 +387,7 @@ pub struct PortForwardsView {
 }
 
 impl PortForwardsView {
-    pub fn new(cluster: ClusterId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let remote = cx.new(|cx| InputState::new(window, cx).placeholder("Port"));
         let local = cx.new(|cx| InputState::new(window, cx).placeholder("Any free port"));
         // Through the action, so Enter takes the workspace's checks as the button does.
@@ -302,17 +410,9 @@ impl PortForwardsView {
                 row_menu::dismiss_open_menu(view, cx);
             }),
         ];
-        let chip = ClusterChip {
-            label: dock_model::chip_labels(std::slice::from_ref(&cluster))
-                .remove(&cluster)
-                .unwrap_or_default()
-                .into(),
-            tooltip: format!("Context {cluster}").into(),
-            ..ClusterChip::default()
-        };
         PortForwardsView {
-            cluster,
-            chip,
+            chips: Vec::new(),
+            on_screen: Cell::new(false),
             focus,
             form: None,
             binding: None,
@@ -328,12 +428,54 @@ impl PortForwardsView {
         }
     }
 
-    /// Sets the form's cluster chip (the dock calls it as the tab's cluster changes).
-    pub fn set_cluster(&mut self, chip: ClusterChip, cx: &mut Context<Self>) {
-        if chip != self.chip {
-            self.chip = chip;
+    /// The clusters the panel names: those of its forwards, in order, then the form's.
+    pub fn clusters(&self) -> Vec<TabCluster> {
+        let mut clusters: Vec<TabCluster> = Vec::new();
+        let rows = self.rows.iter().map(|row| row.cluster.clone());
+        for cluster in rows.chain(self.form_cluster()) {
+            if !clusters.contains(&cluster) {
+                clusters.push(cluster);
+            }
+        }
+        clusters
+    }
+
+    /// Sets the chips of [`Self::clusters`] (the dock calls it as their clusters change).
+    pub fn set_chips(&mut self, chips: Vec<(TabCluster, ClusterChip)>, cx: &mut Context<Self>) {
+        if chips != self.chips {
+            self.chips = chips;
             cx.notify();
         }
+    }
+
+    /// `cluster`'s chip, by its context alone until the dock has said more.
+    pub fn chip(&self, cluster: &TabCluster) -> ClusterChip {
+        if let Some((_, chip)) = self.chips.iter().find(|(of, _)| of == cluster) {
+            return chip.clone();
+        }
+        let context = &cluster.context;
+        ClusterChip {
+            label: dock_model::chip_labels(std::slice::from_ref(context))
+                .remove(context)
+                .unwrap_or_default()
+                .into(),
+            tooltip: dock_model::chip_tooltip(cluster).into(),
+            ..ClusterChip::default()
+        }
+    }
+
+    /// What each of `clusters` shows in a question about its forwards.
+    pub fn marks(&self, clusters: &[TabCluster]) -> Vec<ClusterMark> {
+        clusters
+            .iter()
+            .filter_map(|cluster| self.chip(cluster).mark.mark)
+            .collect()
+    }
+
+    /// Whether the dock shows this panel: a forward that fails as it starts then says so in
+    /// its row alone.
+    pub fn set_on_screen(&self, on_screen: bool) {
+        self.on_screen.set(on_screen);
     }
 
     /// Points the form at `target`, selected on `binding`, with its first declared port filled
@@ -372,9 +514,19 @@ impl PortForwardsView {
         cx.notify();
     }
 
-    /// The context this panel's forwards run on.
-    pub fn tab_cluster(&self) -> &ClusterId {
-        &self.cluster
+    /// The cluster the form's target was selected on.
+    pub fn form_cluster(&self) -> Option<TabCluster> {
+        let (form, binding) = (self.form.as_ref()?, self.binding.as_ref()?);
+        Some(TabCluster::new(
+            form.cluster.clone(),
+            binding.server.as_deref(),
+        ))
+    }
+
+    /// The context forward `id` was started on.
+    pub fn row_context(&self, id: u64) -> Option<&ClusterId> {
+        let row = self.rows.iter().find(|row| row.id == id)?;
+        Some(&row.cluster.context)
     }
 
     pub fn can_start(&self) -> bool {
@@ -398,15 +550,15 @@ impl PortForwardsView {
                 return;
             }
         };
-        if !self.make_room(window, cx) {
-            self.error = Some("too many forwards: stop one first".to_owned());
+        if !self.make_room(&form.cluster, window, cx) {
+            self.error = Some("too many forwards on this cluster: stop one first".to_owned());
             cx.notify();
             return;
         }
         self.error = None;
         let declared = form.ports.iter().find(|p| p.port == remote_port).cloned();
         let forward = binding.core.port_forward(ForwardRequest {
-            cluster: self.cluster.clone(),
+            cluster: form.cluster,
             namespace: form.namespace,
             target: form.target,
             remote_port,
@@ -415,15 +567,22 @@ impl PortForwardsView {
             uid: form.uid,
             on: binding.on,
         });
-        self.add_row(forward, declared, Some(binding), window, cx);
+        self.add_row(forward, declared, Some(binding), None, window, cx);
     }
 
-    /// Forgets the oldest ended row if the panel is full; `false` if all are running.
-    fn make_room(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.rows.len() < MAX_ROWS {
+    /// Forgets `context`'s oldest ended row if it has all it may; `false` if all are running.
+    fn make_room(
+        &mut self,
+        context: &ClusterId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let on_it = |row: &Row| row.cluster.context == *context;
+        if self.rows.iter().filter(|row| on_it(row)).count() < MAX_ROWS {
             return true;
         }
-        match self.rows.iter().position(|r| r.shown.state.is_finished()) {
+        let ended = |row: &Row| on_it(row) && !row.is_running();
+        match self.rows.iter().position(ended) {
             Some(ix) => {
                 self.remove_row(ix, window, cx);
                 true
@@ -437,14 +596,17 @@ impl PortForwardsView {
         row_menu::dismiss_open_menu(self, cx);
     }
 
+    /// Adds `forward` as a row at `at`, else after the others of its cluster, and brings it
+    /// into view; focus stays where it is. Its id.
     fn add_row(
         &mut self,
         forward: PortForward,
         declared: Option<DeclaredPort>,
         binding: Option<FormBinding>,
+        at: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> u64 {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let mut updates = forward.updates();
         let shown = forward.snapshot();
@@ -463,9 +625,14 @@ impl PortForwardsView {
                             )
                         };
                         let changed = offers(&row.shown) != offers(&snapshot);
-                        if !row.shown.state.is_finished() && snapshot.state.is_finished() {
+                        if row.is_running() && snapshot.state.is_finished() {
                             let expected = row.expected.take().map(EndedBy::Move);
                             row.ended_by = row.ended_by.take().or(expected);
+                            // One refused as it was started here is on screen already.
+                            let seen = snapshot.local_port.is_none() && view.on_screen.get();
+                            row.announced = matches!(snapshot.state, ForwardState::Failed(_))
+                                && row.ended_by.is_none()
+                                && !seen;
                         }
                         row.shown = snapshot;
                         if changed && view.row_menus.open_row() == Some(&id) {
@@ -485,19 +652,33 @@ impl PortForwardsView {
                 view.select_index(ix, cx);
             }
         });
-        self.rows.push(Row {
+        let request = forward.request();
+        let cluster = TabCluster::new(
+            request.cluster.clone(),
+            request.server.as_ref().and_then(|server| server.as_deref()),
+        );
+        let ix = at.unwrap_or_else(|| {
+            let last = self.rows.iter().rposition(|row| row.cluster == cluster);
+            last.map_or(self.rows.len(), |last| last + 1)
+        });
+        let row = Row {
             id,
             focus,
+            cluster,
             forward,
             declared,
             binding,
             ended_by: None,
             expected: None,
+            announced: false,
             shown,
             _updates: task,
             _focused: focused,
-        });
+        };
+        self.rows.insert(ix, row);
+        self.scroll.scroll_to_item(ix);
         cx.notify();
+        id
     }
 
     pub fn has_row(&self, id: u64) -> bool {
@@ -647,8 +828,7 @@ impl PortForwardsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
-        self.add_row(forward, None, None, window, cx);
-        self.rows.last().expect("just added").id
+        self.add_row(forward, None, None, None, window, cx)
     }
 
     /// What the form forwards to, as it shows it.
@@ -696,14 +876,14 @@ impl PortForwardsView {
         cx.notify();
     }
 
-    /// Says on each running row that `doing` (`switching to "prod"`), going ahead now, ends it:
-    /// once the core reports it stopped, the row says so. A move that does not end a row leaves
-    /// what an earlier one said on it.
-    pub fn expect_end(&mut self, doing: &str) {
+    /// Says on each running row whose context `ends` says so that `doing` (`switching to
+    /// "prod"`), going ahead now, ends it: once the core reports it stopped, the row says so. A
+    /// move that does not end a row leaves what an earlier one said on it.
+    pub fn expect_end(&mut self, doing: &str, ends: impl Fn(&str) -> bool) {
         for row in self
             .rows
             .iter_mut()
-            .filter(|r| !r.shown.state.is_finished())
+            .filter(|r| r.is_running() && ends(&r.cluster.context))
         {
             row.expected = Some(doing.to_owned());
         }
@@ -720,43 +900,66 @@ impl PortForwardsView {
         }
     }
 
-    /// One line per running forward, for the question that precedes ending them: target, local
-    /// address and remote port.
-    pub fn running_lines(&self) -> Vec<String> {
-        self.running_rows()
-            .into_iter()
-            .map(|(_, line)| line)
-            .collect()
+    /// The running forwards by cluster, each with its id and line ([`Row::line`]): what a
+    /// question names, and what its answer covers.
+    pub fn running_groups(&self) -> Vec<(TabCluster, Vec<(u64, String)>)> {
+        let mut groups: Vec<(TabCluster, Vec<(u64, String)>)> = Vec::new();
+        for row in self.rows.iter().filter(|row| row.is_running()) {
+            let line = (row.id, row.line());
+            match groups.last_mut() {
+                Some((cluster, lines)) if *cluster == row.cluster => lines.push(line),
+                _ => groups.push((row.cluster.clone(), vec![line])),
+            }
+        }
+        groups
     }
 
-    /// Each running forward's id and line ([`Self::running_lines`]): what a question names, and
-    /// what its answer covers.
-    pub fn running_rows(&self) -> Vec<(u64, String)> {
-        self.rows
+    /// The forwards that failed by themselves and that nobody has looked at since, latest last.
+    pub fn failures(&self) -> Vec<ForwardFailed> {
+        let mut failures: Vec<ForwardFailed> = self
+            .rows
             .iter()
-            .filter(|r| !r.shown.state.is_finished())
-            .map(|r| {
-                let request = r.forward.request();
-                let local = r
-                    .shown
-                    .local_port
-                    .or(request.local_port)
-                    .map_or("a free port".to_owned(), |p| format!("127.0.0.1:{p}"));
-                let line = format!(
-                    "{}/{} ({local} → {})",
-                    request.namespace, request.target, request.remote_port
-                );
-                (r.id, line)
+            .filter(|row| row.announced)
+            .map(|row| ForwardFailed {
+                id: row.id,
+                cluster: row.cluster.clone(),
+                line: row.line(),
+                why: match &row.shown.state {
+                    ForwardState::Failed(failure) => failure.to_string(),
+                    _ => row.state_text(),
+                },
             })
-            .collect()
+            .collect();
+        failures.sort_by_key(|failure| failure.id);
+        failures
     }
 
-    /// Each running forward's id and the server it is for; `None` for whatever its context showed.
-    pub fn running_servers(&self) -> impl Iterator<Item = (u64, Option<Option<String>>)> {
-        self.rows
-            .iter()
-            .filter(|r| !r.shown.state.is_finished())
-            .map(|r| (r.id, r.forward.request().server.clone()))
+    /// Takes the notices of failed forwards away; their rows stay.
+    pub fn dismiss_failures(&mut self, cx: &mut Context<Self>) {
+        for row in &mut self.rows {
+            row.announced = false;
+        }
+        cx.notify();
+    }
+
+    /// Selects and focuses forward `id`'s row, which takes its notice away.
+    pub fn show_row(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.rows.iter().position(|row| row.id == id) {
+            self.rows[ix].announced = false;
+            self.focus_row(ix, window, cx);
+        }
+    }
+
+    /// How many forwards on `context` have not ended, and how many failed.
+    pub fn counts_on(&self, context: &str) -> (usize, usize) {
+        let tally = Tally::of(
+            self.rows
+                .iter()
+                .filter(|row| row.cluster.context == context)
+                .map(|row| &row.shown),
+        );
+        let running = tally.starting + tally.listening + tally.stopping;
+        (running, tally.failed)
     }
 
     /// The connection forward `id` started on, if known.
@@ -798,27 +1001,17 @@ impl PortForwardsView {
         let forward = binding.core.port_forward(request);
         let was_selected = self.selected == Some(self.rows[ix].id);
         self.remove_row(ix, window, cx);
-        self.add_row(forward, declared, Some(binding), window, cx);
         // In the old row's place, selected if it was.
-        if let Some(row) = self.rows.pop() {
-            if was_selected {
-                self.selected = Some(row.id);
-            }
-            self.rows.insert(ix, row);
+        let started = self.add_row(forward, declared, Some(binding), Some(ix), window, cx);
+        if was_selected {
+            self.selected = Some(started);
         }
         Ok(())
     }
 
-    pub fn has_running(&self) -> bool {
-        self.running() > 0
-    }
-
     /// How many forwards have not ended.
     pub fn running(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|r| !r.shown.state.is_finished())
-            .count()
+        self.rows.iter().filter(|r| r.is_running()).count()
     }
 
     /// The address of forward `id`, while it listens.
@@ -844,8 +1037,7 @@ impl PortForwardsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
-        self.add_row(forward, None, Some(binding), window, cx);
-        self.rows.last().expect("just added").id
+        self.add_row(forward, None, Some(binding), None, window, cx)
     }
 
     /// Takes `forward` as a row for `declared`, as Start would; its id.
@@ -857,8 +1049,33 @@ impl PortForwardsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> u64 {
-        self.add_row(forward, Some(declared), None, window, cx);
-        self.rows.last().expect("just added").id
+        self.add_row(forward, Some(declared), None, None, window, cx)
+    }
+
+    /// The forwards' ids, as listed.
+    #[cfg(test)]
+    pub fn row_ids(&self) -> Vec<u64> {
+        self.rows.iter().map(|row| row.id).collect()
+    }
+
+    /// Where forward `id`'s row is drawn, and the part of the list that shows.
+    #[cfg(test)]
+    pub fn row_and_list_bounds(&self, id: u64) -> (Bounds<Pixels>, Bounds<Pixels>) {
+        let ix = self
+            .rows
+            .iter()
+            .position(|row| row.id == id)
+            .expect("listed");
+        let mut row = self.scroll.bounds_for_item(ix).expect("laid out");
+        row.origin.y += self.scroll.offset().y;
+        (row, self.scroll.bounds())
+    }
+
+    #[cfg(test)]
+    pub fn form_has_focus(&self, window: &Window, cx: &App) -> bool {
+        window
+            .focused(cx)
+            .is_some_and(|focus| self.is_form_input(&focus, window, cx))
     }
 
     /// Each row's line, as the window's state reports it.
@@ -878,8 +1095,11 @@ impl PortForwardsView {
             .border_b_1()
             .border_color(theme.border)
             .text_xs()
-            // The tab, which names the cluster too, may be scrolled out of the strip.
-            .child(cluster_chip("forward-cluster", &self.chip, true, &theme))
+            // The list holds several clusters, so the form names its own.
+            .when_some(self.form_cluster(), |el, cluster| {
+                let chip = self.chip(&cluster);
+                el.child(cluster_chip("forward-cluster", &chip, true, &theme))
+            })
             .child(
                 div()
                     .id("forward-target")
@@ -929,6 +1149,37 @@ impl PortForwardsView {
                         .test_support(),
                 )
             })
+    }
+
+    /// The heading over the forwards of `row`'s cluster: its chip, and how they are doing.
+    fn render_group(&self, row: &Row, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let chip = self.chip(&row.cluster);
+        let of_cluster = self.rows.iter().filter(|r| r.cluster == row.cluster);
+        let counts = Tally::of(of_cluster.map(|r| &r.shown)).text();
+        let mut label = format!("{}: {counts}", row.cluster.context);
+        if let Some(tag) = chip.mark.tag() {
+            label.push_str(&format!(", colour tag {}", tag.label()));
+        }
+        h_flex()
+            .id(("forward-group", row.id))
+            .role(Role::Heading)
+            .aria_label(label)
+            .flex_none()
+            .px_3()
+            .pt_1p5()
+            .pb_0p5()
+            .gap_2()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(cluster_chip(
+                ("forward-group-cluster", row.id),
+                &chip,
+                true,
+                &theme,
+            ))
+            .child(counts)
+            .test_support()
     }
 
     fn render_row(&self, row: &Row, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1032,7 +1283,7 @@ impl PortForwardsView {
 
 impl DockItem for PortForwardsView {
     fn tab_key(&self) -> TabKey {
-        TabKey::Forwards(self.cluster.clone())
+        TabKey::Forwards
     }
 
     fn tab_title(&self) -> SharedString {
@@ -1040,25 +1291,17 @@ impl DockItem for PortForwardsView {
     }
 
     fn tab_tooltip(&self) -> SharedString {
-        format!(
-            "Port forwards on {}. They listen on 127.0.0.1 only. Closing this tab stops them.",
-            self.cluster
-        )
-        .into()
+        "Every port forward of this window. They listen on 127.0.0.1 only. Closing this tab stops \
+         them."
+            .into()
     }
 
     fn tab_status(&self) -> TabStatus {
-        if self.has_running() {
-            TabStatus::Live
-        } else if self
-            .rows
-            .iter()
-            .any(|r| matches!(r.shown.state, ForwardState::Failed(_)))
-        {
-            TabStatus::Failed
-        } else {
-            TabStatus::Ended
-        }
+        Tally::of(self.rows.iter().map(|row| &row.shown)).status()
+    }
+
+    fn tab_status_text(&self) -> String {
+        Tally::of(self.rows.iter().map(|row| &row.shown)).text()
     }
 
     fn tab_focus(&self) -> FocusHandle {
@@ -1118,7 +1361,19 @@ impl Render for PortForwardsView {
         let rows: Vec<AnyElement> = self
             .rows
             .iter()
-            .map(|row| self.render_row(row, cx).into_any_element())
+            .enumerate()
+            .map(|(ix, row)| {
+                let drawn = self.render_row(row, cx).into_any_element();
+                if ix > 0 && self.rows[ix - 1].cluster == row.cluster {
+                    return drawn;
+                }
+                // One child with its heading, so a row's place in the list is its index.
+                v_flex()
+                    .flex_none()
+                    .child(self.render_group(row, cx))
+                    .child(drawn)
+                    .into_any_element()
+            })
             .collect();
         v_flex()
             .id("port-forwards")
@@ -1171,7 +1426,10 @@ impl Render for PortForwardsView {
 mod tests {
     use flint_core::port_forward::{DeclaredPort, ForwardSnapshot, ForwardState};
 
-    use super::{count_forwards, ending_dialog, parse_port, ports_hint, refused, state_text};
+    use super::{
+        TabStatus, Tally, count_forwards, ending_dialog, parse_port, ports_hint, refused,
+        state_text,
+    };
 
     fn snapshot(state: ForwardState) -> ForwardSnapshot {
         ForwardSnapshot {
@@ -1207,6 +1465,46 @@ mod tests {
             "Listening, but a connection to port 80 dropped"
         );
         assert_eq!(state_text(&snapshot(ForwardState::Stopped)), "Stopped");
+    }
+
+    // covers UP-70: one running forward never makes the tab read as live over another that
+    // failed or dropped.
+    #[test]
+    fn the_tab_says_its_worst_forward_and_counts_each_state() {
+        use flint_core::port_forward::{ForwardFailure, ForwardFailureKind};
+        let failed = snapshot(ForwardState::Failed(ForwardFailure {
+            kind: ForwardFailureKind::TargetGone,
+            message: "pod/web is gone".into(),
+        }));
+        let live = snapshot(ForwardState::Listening);
+        let mut warned = live.clone();
+        warned.warning = Some("a connection to port 80 dropped".into());
+        let starting = snapshot(ForwardState::Starting);
+        let stopped = snapshot(ForwardState::Stopped);
+        for (forwards, status, text) in [
+            (vec![], TabStatus::Ended, "no forwards"),
+            (vec![&live], TabStatus::Live, "1 listening"),
+            (
+                vec![&live, &failed],
+                TabStatus::Failed,
+                "1 listening, 1 failed",
+            ),
+            (
+                vec![&live, &warned],
+                TabStatus::Retrying,
+                "2 listening (1 with a warning)",
+            ),
+            (
+                vec![&warned, &failed],
+                TabStatus::Failed,
+                "1 listening (1 with a warning), 1 failed",
+            ),
+            (vec![&starting], TabStatus::Starting, "1 starting"),
+            (vec![&stopped], TabStatus::Ended, "1 stopped"),
+        ] {
+            let tally = Tally::of(forwards.into_iter());
+            assert_eq!((tally.status(), tally.text().as_str()), (status, text));
+        }
     }
 
     #[test]

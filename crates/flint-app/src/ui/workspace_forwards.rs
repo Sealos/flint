@@ -19,7 +19,7 @@ use gpui_kit::*;
 use super::super::clusters::ClustersModel;
 use super::super::confirm;
 use super::super::dock::{DockTab, TabKey};
-use super::super::dock_model;
+use super::super::dock_model::{self, TabCluster};
 use super::super::port_forward_view::{self, FormBinding, FormTarget, PortForwardsView};
 use super::super::registry::{
     ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
@@ -523,13 +523,13 @@ impl Workspace {
 
     /// The running forwards `mv` would end, by cluster, with their rows.
     fn forward_ends(&self, mv: &ForwardMove, cx: &App) -> Ends {
-        self.forward_views(cx)
-            .into_iter()
-            .map(|view| {
-                let view = view.read(cx);
-                (view.tab_cluster().to_string(), view.running_rows())
-            })
-            .filter(|(cluster, rows)| !rows.is_empty() && self.move_ends(mv, cluster, cx))
+        let Some(view) = self.forwards(cx) else {
+            return Ends::new();
+        };
+        let groups = view.read(cx).running_groups().into_iter();
+        groups
+            .map(|(cluster, rows)| (cluster.context, rows))
+            .filter(|(cluster, _)| self.move_ends(mv, cluster, cx))
             .collect()
     }
 
@@ -559,20 +559,20 @@ impl Workspace {
     /// `mv` goes ahead now: the rows it ends say so once the core stops them. Rows it does not
     /// end keep what an earlier move said.
     pub(in crate::ui) fn expect_forward_ends(&self, mv: &ForwardMove, cx: &mut App) {
-        for view in self.forward_views(cx) {
-            let cluster = view.read(cx).tab_cluster().to_string();
-            if self.move_ends(mv, &cluster, cx) {
-                view.update(cx, |view, cx| {
-                    view.expect_end(&mv.doing);
-                    cx.notify();
+        let ends = self.forward_ends(mv, cx);
+        if let Some(view) = self.forwards(cx) {
+            view.update(cx, |view, cx| {
+                view.expect_end(&mv.doing, |context| {
+                    ends.iter().any(|(ended, _)| ended == context)
                 });
-            }
+                cx.notify();
+            });
         }
     }
 
     /// The move `doing` was refused: its rows no longer expect it.
     pub(in crate::ui) fn withdraw_forward_ends(&self, doing: &str, cx: &mut App) {
-        for view in self.forward_views(cx) {
+        if let Some(view) = self.forwards(cx) {
             view.update(cx, |view, _| view.withdraw_end(doing));
         }
     }
@@ -677,37 +677,30 @@ impl Workspace {
         Ok(true)
     }
 
-    /// Every forwards tab's view.
-    fn forward_views(&self, cx: &App) -> Vec<Entity<PortForwardsView>> {
-        self.dock.read(cx).forward_views().cloned().collect()
+    /// The window's forwards panel, once it was opened.
+    pub(super) fn forwards(&self, cx: &App) -> Option<Entity<PortForwardsView>> {
+        self.dock.read(cx).forwards().cloned()
     }
 
-    /// The view holding forward `id`.
+    /// The panel, if it holds forward `id`.
     fn forward_view(&self, id: u64, cx: &App) -> Option<Entity<PortForwardsView>> {
-        self.forward_views(cx)
-            .into_iter()
-            .find(|view| view.read(cx).has_row(id))
+        self.forwards(cx).filter(|view| view.read(cx).has_row(id))
     }
 
     /// Stops every forward in this window.
     pub(super) fn stop_forwards(&mut self, cx: &mut Context<Self>) {
-        for view in self.forward_views(cx) {
+        if let Some(view) = self.forwards(cx) {
             view.update(cx, |view, cx| view.stop_all(cx));
         }
     }
 
     /// How many forwards in this window have not ended: what closing it would stop.
     pub fn running_forwards(&self, cx: &App) -> usize {
-        self.forward_views(cx)
-            .iter()
-            .map(|view| view.read(cx).running())
-            .sum()
+        self.forwards(cx).map_or(0, |view| view.read(cx).running())
     }
 
     pub(super) fn any_forward_running(&self, cx: &App) -> bool {
-        self.forward_views(cx)
-            .iter()
-            .any(|view| view.read(cx).has_running())
+        self.running_forwards(cx) > 0
     }
 
     pub(super) fn has_forward(&self, id: u64, cx: &App) -> bool {
@@ -796,32 +789,27 @@ impl Workspace {
         })
     }
 
-    /// Opens (or shows) `cluster`'s forwards tab.
-    fn open_forwards(
+    /// Opens (or shows) the forwards panel. It only lists: nothing connects, signs in or starts.
+    pub(super) fn open_forwards(
         &mut self,
-        cluster: ClusterId,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<PortForwardsView>> {
-        let member = self.session_member(&cluster, cx).ok()?;
-        let key = TabKey::Forwards(cluster.clone());
-        let tab_cluster = self.tab_cluster(&key, cx);
-        let id = self.open_tab(
-            key,
-            tab_cluster,
-            move |window, cx| {
-                DockTab::Forwards(cx.new(|cx| PortForwardsView::new(cluster, window, cx)))
-            },
+        self.open_tab(
+            TabKey::Forwards,
+            // Each forward names its own cluster.
+            TabCluster::new("", None),
+            |window, cx| DockTab::Forwards(cx.new(|cx| PortForwardsView::new(window, cx))),
             focus,
             window,
             cx,
         );
-        self.sets.keep_tab_pin(id, member);
-        match self.dock.read(cx).tab(id) {
-            Some(DockTab::Forwards(view)) => Some(view.clone()),
-            _ => None,
-        }
+        let view = self.forwards(cx)?;
+        // With the dock hidden the panel is not drawn, but the sidebar's count and a failure's
+        // notice are.
+        self._forwards = Some(cx.observe(&view, |_, _, cx| cx.notify()));
+        Some(view)
     }
 
     /// Forward Port: the panel, its form on the selected pod or service.
@@ -864,8 +852,9 @@ impl Workspace {
             }
         };
         let binding = self.forward_binding(&cluster, member, cx);
-        if let Some(view) = self.open_forwards(cluster, true, window, cx) {
+        if let Some(view) = self.open_forwards(true, window, cx) {
             let form = FormTarget {
+                cluster,
                 namespace,
                 target,
                 uid,
@@ -875,16 +864,14 @@ impl Workspace {
         }
     }
 
-    /// Show Port Forwards: the active cluster's panel.
+    /// Show Port Forwards: the window's panel, with a cluster selected or on Home.
     pub(super) fn show_port_forwards(
         &mut self,
         _: &ShowPortForwards,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(cluster) = self.cluster.clone() {
-            self.open_forwards(cluster, true, window, cx);
-        }
+        self.open_forwards(true, window, cx);
     }
 
     pub(super) fn start_port_forward(
@@ -896,7 +883,12 @@ impl Workspace {
         let Some(view) = self.dock.read(cx).active_forwards().cloned() else {
             return;
         };
-        let cluster = view.read(cx).tab_cluster().clone();
+        let Some(TabCluster {
+            context: cluster, ..
+        }) = view.read(cx).form_cluster()
+        else {
+            return;
+        };
         if let Some(why) = self.forward_blocked(&cluster, cx) {
             self.refuse(port_forward_view::refused(&why), cx);
             return;
@@ -931,7 +923,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let groups = self.dock.read(cx).forward_groups(None, cx);
+        let groups = self.dock.read(cx).forward_groups(cx);
         if groups.is_empty() {
             return;
         }
@@ -947,9 +939,10 @@ impl Workspace {
         );
         let view = cx.weak_entity();
         let running: BTreeSet<u64> = self
-            .forward_views(cx)
-            .iter()
-            .flat_map(|view| view.read(cx).running_rows())
+            .forwards(cx)
+            .into_iter()
+            .flat_map(|view| view.read(cx).running_groups())
+            .flat_map(|(_, rows)| rows)
             .map(|(id, _)| id)
             .collect();
         let marks = self.forward_marks(&running, cx);
@@ -974,7 +967,9 @@ impl Workspace {
         let Some(view) = self.forward_view(action.id, cx) else {
             return;
         };
-        let cluster = view.read(cx).tab_cluster().clone();
+        let Some(cluster) = view.read(cx).row_context(action.id).cloned() else {
+            return;
+        };
         if let Some(why) = self.forward_blocked(&cluster, cx) {
             self.refuse(port_forward_view::refused(&why), cx);
             return;

@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use flint_core::access::Access;
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::port_forward::{
-    DeclaredPort, FakeForward, ForwardRequest, ForwardState, ForwardTarget, PortForward,
+    DeclaredPort, FakeForward, ForwardFailure, ForwardFailureKind, ForwardRequest, ForwardState,
+    ForwardTarget, PortForward,
 };
 use flint_core::{Command, ObjectDetail};
 use gpui_kit::component::WindowExt as _;
@@ -85,14 +86,17 @@ fn keep_alpha_watched(cx: &mut TestAppContext, t: &TestWorkspace) {
 }
 
 fn panel(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<Entity<PortForwardsView>> {
-    t.workspace.read_with(cx, |ws, cx| {
-        ws.dock.read(cx).forward_views().next().cloned()
-    })
+    t.workspace
+        .read_with(cx, |ws, cx| ws.dock.read(cx).forwards().cloned())
 }
 
 fn request() -> ForwardRequest {
+    request_on("kind-alpha")
+}
+
+fn request_on(cluster: &str) -> ForwardRequest {
     ForwardRequest {
-        cluster: "kind-alpha".into(),
+        cluster: cluster.into(),
         namespace: "demo".into(),
         target: ForwardTarget::Pod("web".into()),
         remote_port: 8080,
@@ -472,9 +476,25 @@ fn adopt(
     view: &Entity<PortForwardsView>,
     count: u16,
 ) -> Vec<FakeForward> {
+    adopt_on(cx, t, view, "kind-alpha", count)
+}
+
+/// [`adopt`], started on `cluster` at the server it is on now.
+fn adopt_on(
+    cx: &mut TestAppContext,
+    t: &TestWorkspace,
+    view: &Entity<PortForwardsView>,
+    cluster: &str,
+    count: u16,
+) -> Vec<FakeForward> {
+    let server = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.shown_server(cluster, cx));
     (0..count)
         .map(|n| {
-            let (forward, fake) = FakeForward::new(request());
+            let mut request = request_on(cluster);
+            request.server = Some(server.clone());
+            let (forward, fake) = FakeForward::new(request);
             fake.listen(18090 + n);
             adopt_forward(cx, t, view, forward);
             fake
@@ -805,16 +825,14 @@ async fn switching_cluster_asks_when_it_would_end_a_forward(cx: &mut TestAppCont
     );
 }
 
-/// Opens (or shows) kind-beta's forwards tab, behind the one shown.
-fn beta_panel(cx: &mut TestAppContext, t: &TestWorkspace) -> Entity<PortForwardsView> {
+/// Opens (or shows) the forwards panel, leaving focus where it is.
+fn open_panel(cx: &mut TestAppContext, t: &TestWorkspace) -> Entity<PortForwardsView> {
     let workspace = t.workspace.clone();
     cx.update_window(t.window, |_, window, cx| {
-        workspace.update(cx, |ws, cx| {
-            ws.open_forwards("kind-beta".into(), false, window, cx)
-        })
+        workspace.update(cx, |ws, cx| ws.open_forwards(false, window, cx))
     })
     .unwrap()
-    .expect("kind-beta's forwards tab")
+    .expect("the forwards panel")
 }
 
 /// Whether a confirmation is open.
@@ -838,8 +856,8 @@ async fn disconnect_and_a_first_pick_ask_for_other_clusters_forwards(cx: &mut Te
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     show_web(cx, &t).await;
-    let beta = beta_panel(cx, &t);
-    adopt(cx, &t, &beta, 1);
+    let view = open_panel(cx, &t);
+    adopt_on(cx, &t, &view, "kind-beta", 1);
 
     t.dispatch(
         cx,
@@ -876,7 +894,7 @@ async fn disconnect_and_a_first_pick_ask_for_other_clusters_forwards(cx: &mut Te
 
     // A forward running with no cluster selected (a fresh one, as on a kept cluster): the first
     // pick ends it.
-    let fresh = adopt(cx, &t, &beta, 1);
+    let fresh = adopt_on(cx, &t, &view, "kind-beta", 1);
     t.dispatch(
         cx,
         "workspace::SelectCluster",
@@ -990,8 +1008,8 @@ async fn leaving_a_set_asks_when_it_would_end_a_members_forward(cx: &mut TestApp
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     show_web(cx, &t).await;
-    let beta = beta_panel(cx, &t);
-    adopt(cx, &t, &beta, 1);
+    let view = open_panel(cx, &t);
+    adopt_on(cx, &t, &view, "kind-beta", 1);
     open_alpha_beta_set(cx, &t).await;
 
     for confirm in [false, true] {
@@ -1468,8 +1486,8 @@ async fn deleting_the_open_set_asks_about_forwards_before_deleting(cx: &mut Test
     let t = open_workspace(cx, dir.path()).await;
     cx.update(|cx| cx.set_global(super::super::sets::SettingsDir(dir.path().to_owned())));
     show_web(cx, &t).await;
-    let beta = beta_panel(cx, &t);
-    let fakes = adopt(cx, &t, &beta, 1);
+    let view = open_panel(cx, &t);
+    let fakes = adopt_on(cx, &t, &view, "kind-beta", 1);
     t.dispatch(cx, "cluster_sets::ToggleClusterPicking", Value::Null)
         .unwrap();
     for cluster in ["kind-alpha", "kind-beta"] {
@@ -2113,15 +2131,7 @@ async fn stop_all_marks_only_the_servers_of_its_forwards(cx: &mut TestAppContext
     });
     cx.run_until_parked();
     tag(cx, &t, "kind-alpha", "blue").await;
-    let workspace = t.workspace.clone();
-    let view = cx
-        .update_window(t.window, |_, window, cx| {
-            workspace.update(cx, |ws, cx| {
-                ws.open_forwards("kind-alpha".into(), false, window, cx)
-            })
-        })
-        .unwrap()
-        .expect("the forwards tab");
+    let view = open_panel(cx, &t);
     adopt(cx, &t, &view, 1);
 
     t.dispatch(cx, "port_forward::StopAllPortForwards", Value::Null)
@@ -2142,8 +2152,8 @@ async fn disconnect_leads_with_the_cluster_it_disconnects(cx: &mut TestAppContex
     let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
     show_web(cx, &t).await;
     tag(cx, &t, "kind-alpha", "red").await;
-    let beta = beta_panel(cx, &t);
-    adopt(cx, &t, &beta, 1);
+    let view = open_panel(cx, &t);
+    adopt_on(cx, &t, &view, "kind-beta", 1);
     t.dispatch(
         cx,
         "workspace::DisconnectCluster",
@@ -2168,8 +2178,8 @@ async fn disconnect_marks_a_cluster_with_only_a_merged_log(cx: &mut TestAppConte
     let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
     show_web(cx, &t).await;
     tag(cx, &t, "kind-alpha", "red").await;
-    let beta = beta_panel(cx, &t);
-    adopt(cx, &t, &beta, 1);
+    let view = open_panel(cx, &t);
+    adopt_on(cx, &t, &view, "kind-beta", 1);
     open_alpha_beta_set(cx, &t).await;
     let request = SetLogRequest {
         origin: "kind-beta".into(),
@@ -2213,5 +2223,361 @@ async fn disconnect_marks_a_cluster_with_only_a_merged_log(cx: &mut TestAppConte
     assert_eq!(
         asked_marks(cx, &t).await,
         ["kind-alpha: colour tag Red", "kind-beta: no colour tag"]
+    );
+}
+
+/// Whether the elements with these ids are drawn from the top in this order.
+fn drawn_in_order(cx: &mut TestAppContext, t: &TestWorkspace, ids: &[ElementId]) -> bool {
+    let tops: Vec<_> = ids
+        .iter()
+        .map(|id| t.find(cx, id.clone()).expect("drawn").bounds().top())
+        .collect();
+    tops.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+/// The forwards' ids, as listed.
+fn row_ids(cx: &mut TestAppContext, view: &Entity<PortForwardsView>) -> Vec<u64> {
+    view.read_with(cx, |v, _| v.row_ids())
+}
+
+fn gone(message: &str) -> ForwardState {
+    ForwardState::Failed(ForwardFailure {
+        kind: ForwardFailureKind::TargetGone,
+        message: message.into(),
+    })
+}
+
+fn badge(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str) -> Option<String> {
+    let id = ElementId::from(SharedString::from(format!("cluster-live-{cluster}")));
+    t.find(cx, id.clone())?;
+    t.label(cx, id)
+}
+
+fn dock_visible(cx: &mut TestAppContext, t: &TestWorkspace) -> bool {
+    t.workspace
+        .read_with(cx, |ws, cx| ws.dock.read(cx).is_visible())
+}
+
+// covers UP-70 (#1447): one tab lists the forwards of two clusters, each group under its cluster
+// with its colour, a later forward joining its own; the list says it all in one status.
+#[gpui_kit::test]
+async fn one_panel_lists_the_forwards_of_every_cluster(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
+    show_web(cx, &t).await;
+    tag(cx, &t, "kind-beta", "red").await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let _alpha = adopt_on(cx, &t, &view, "kind-alpha", 1);
+    let beta = adopt_on(cx, &t, &view, "kind-beta", 1);
+    let _later = adopt_on(cx, &t, &view, "kind-alpha", 1);
+    cx.run_until_parked();
+    t.dispatch(cx, "port_forward::ShowPortForwards", Value::Null)
+        .unwrap();
+    assert_eq!(open_tabs(cx, &t), 1, "one tab for both");
+
+    let rows = view.read_with(cx, |v, _| v.row_labels());
+    let on: Vec<bool> = rows.iter().map(|r| r.contains("on kind-beta:")).collect();
+    assert_eq!(on, [false, false, true], "{rows:?}");
+    let ids = row_ids(cx, &view);
+    let group = |id: u64| ElementId::from(("forward-group", id));
+    let row = |id: u64| ElementId::from(("forward-row", id));
+    assert_eq!(
+        t.label(cx, group(ids[0])).as_deref(),
+        Some("kind-alpha: 2 listening")
+    );
+    assert!(t.find(cx, group(ids[1])).is_none(), "one heading a cluster");
+    assert_eq!(
+        t.label(cx, group(ids[2])).as_deref(),
+        Some("kind-beta: 1 listening, colour tag Red")
+    );
+    let order = [
+        group(ids[0]),
+        row(ids[0]),
+        row(ids[1]),
+        group(ids[2]),
+        row(ids[2]),
+    ];
+    assert!(drawn_in_order(cx, &t, &order));
+
+    beta[0].end(gone("pod/web is gone"));
+    cx.run_until_parked();
+    let tab = tab_of_panel(cx, &t);
+    let entry = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.dock.read(cx).list_entry(tab, cx));
+    assert_eq!(
+        entry.as_deref(),
+        Some("Port Forwards · 2 listening, 1 failed")
+    );
+    // Every forward ended: the same tab is shown again, not a second one.
+    t.dispatch(cx, "port_forward::StopAllPortForwards", Value::Null)
+        .unwrap();
+    shown_dialog(cx, &t).await;
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    cx.run_until_parked();
+    t.dispatch(cx, "port_forward::ShowPortForwards", Value::Null)
+        .unwrap();
+    assert_eq!(open_tabs(cx, &t), 1);
+}
+
+// covers UP-70 (#1447): with no cluster selected (Home) the panel opens, and opening it connects
+// to nothing.
+#[gpui_kit::test]
+async fn show_port_forwards_works_with_no_cluster_selected(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
+    assert!(t.workspace.read_with(cx, |ws, _| ws.cluster.is_none()));
+    let attempts = |t: &TestWorkspace| {
+        ["kind-alpha", "kind-beta"].map(|cluster| t.connection_attempts(cluster))
+    };
+    let before = attempts(&t);
+    assert!(
+        t.available(cx).contains(&"port_forward::ShowPortForwards"),
+        "the palette offers it"
+    );
+    t.dispatch(cx, "port_forward::ShowPortForwards", Value::Null)
+        .unwrap();
+    t.wait_for_element(cx, "forwards-empty").await;
+    let view = panel(cx, &t).expect("the panel");
+    adopt_on(cx, &t, &view, "kind-beta", 1);
+    cx.run_until_parked();
+    let id = row_ids(cx, &view)[0];
+    assert!(t.find(cx, ("forward-row", id)).is_some());
+    assert!(t.workspace.read_with(cx, |ws, _| ws.cluster.is_none()));
+    assert_eq!(attempts(&t), before, "showing the list connects nothing");
+}
+
+// covers UP-70, UP-54 (#1447): Restart asks the checks of the row's own cluster, not of the one
+// selected: refused on kind-beta, which is not connected, while kind-alpha is; and Stop ends the
+// row's own forward.
+#[gpui_kit::test]
+async fn a_rows_actions_check_its_own_cluster(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let alpha = adopt_on(cx, &t, &view, "kind-alpha", 1);
+    let binding = t
+        .workspace
+        .read_with(cx, |ws, cx| ws.forward_binding("kind-beta", None, cx));
+    let (forward, beta) = FakeForward::new(request_on("kind-beta"));
+    let id = cx
+        .update_window(t.window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.adopt_bound_for_tests(forward, binding, window, cx)
+            })
+        })
+        .unwrap();
+    beta.end(ForwardState::Stopped);
+    cx.run_until_parked();
+    t.dispatch(cx, "port_forward::RestartPortForward", json!({"id": id}))
+        .unwrap();
+    let why = action_error(cx, &t).expect("Restart says why it refused");
+    assert!(why.contains("kind-beta"), "{why}");
+    assert!(!why.contains("kind-alpha"), "{why}");
+    assert!(view.read_with(cx, |v, _| v.has_row(id)), "the row stays");
+
+    t.dispatch(cx, "port_forward::StopPortForward", json!({"id": id}))
+        .unwrap();
+    assert!(!view.read_with(cx, |v, _| v.has_row(id)));
+    assert!(!alpha[0].is_stopped(), "the other cluster's goes on");
+}
+
+// covers UP-70 (#1447): a forward that fails on a cluster that is not selected, with the dock
+// hidden, is announced once with its cluster, colour, target and port, takes no focus, and is
+// counted in the sidebar; Show opens its row.
+#[gpui_kit::test]
+async fn a_failure_behind_a_hidden_dock_is_announced_once(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
+    show_web(cx, &t).await;
+    tag(cx, &t, "kind-beta", "red").await;
+    let view = open_panel(cx, &t);
+    let fakes = adopt_on(cx, &t, &view, "kind-beta", 2);
+    let ids = row_ids(cx, &view);
+    t.dispatch(cx, "dock::ToggleDock", Value::Null).unwrap();
+    t.focus_workspace(cx);
+    cx.run_until_parked();
+    assert!(!dock_visible(cx, &t));
+    let label = badge(cx, &t, "kind-beta").expect("its badge");
+    assert!(label.starts_with("2 live:"), "{label}");
+    assert!(t.find(cx, "forward-failures").is_none());
+
+    let focus = |cx: &mut TestAppContext| {
+        cx.update_window(t.window, |_, window, cx| window.focused(cx))
+            .unwrap()
+    };
+    let before = focus(cx);
+    fakes[0].end(gone("pod/web is gone"));
+    cx.run_until_parked();
+    assert_eq!(
+        t.label(cx, ("forward-failed", ids[0])).as_deref(),
+        Some(
+            "Port forward failed on kind-beta: demo/pod/web (127.0.0.1:18090 → 8080): pod/web is \
+             gone, colour tag Red"
+        )
+    );
+    assert!(t.find(cx, ("forward-failed", ids[1])).is_none());
+    assert!(!dock_visible(cx, &t), "the dock stays hidden");
+    assert!(focus(cx) == before, "focus stays");
+    let label = badge(cx, &t, "kind-beta").expect("its badge");
+    assert!(label.starts_with("1 live, 1 failed:"), "{label}");
+
+    t.click(cx, ("forward-failed-show", ids[0]));
+    cx.run_until_parked();
+    assert!(dock_visible(cx, &t));
+    let row = t.find(cx, ("forward-row", ids[0])).expect("its row");
+    assert_eq!((row.selected(), row.focused()), (Some(true), Some(true)));
+    assert!(t.find(cx, "forward-failures").is_none(), "said once");
+    let selected = t.model.read_with(cx, |m, _| m.active.clone());
+    assert_eq!(selected.as_deref(), Some("kind-alpha"), "no switch");
+
+    // Another failure is announced on its own, and Dismiss takes it away; the row stays.
+    fakes[1].end(gone("pod/web is gone"));
+    cx.run_until_parked();
+    assert!(t.find(cx, ("forward-failed", ids[1])).is_some());
+    assert!(t.find(cx, ("forward-failed", ids[0])).is_none());
+    t.click(cx, "forward-failed-dismiss");
+    cx.run_until_parked();
+    assert!(t.find(cx, "forward-failures").is_none());
+    assert!(view.read_with(cx, |v, _| v.has_row(ids[1])));
+}
+
+// covers UP-70 (#1447): nothing is announced for what somebody asked for, whatever state the
+// core reports for it, nor for a dropped connection, nor for a start refused in plain sight.
+#[gpui_kit::test]
+async fn only_a_failure_nobody_asked_for_is_announced(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let quiet = |cx: &mut TestAppContext, what: &str| {
+        cx.run_until_parked();
+        assert!(t.find(cx, "forward-failures").is_none(), "{what}");
+    };
+
+    // Stop All.
+    let stopped = adopt(cx, &t, &view, 1);
+    t.dispatch(cx, "port_forward::StopAllPortForwards", Value::Null)
+        .unwrap();
+    shown_dialog(cx, &t).await;
+    t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+    cx.run_until_parked();
+    stopped[0].end(gone("the connection ended"));
+    quiet(cx, "Stop All");
+
+    // Stop.
+    let one = adopt(cx, &t, &view, 1);
+    let id = *row_ids(cx, &view).last().unwrap();
+    t.dispatch(cx, "port_forward::StopPortForward", json!({"id": id}))
+        .unwrap();
+    one[0].end(gone("the connection ended"));
+    quiet(cx, "Stop");
+
+    // A start refused while its row is on screen; one refused behind a hidden dock is said.
+    let (refused, fake) = FakeForward::new(request());
+    adopt_forward(cx, &t, &view, refused);
+    fake.end(gone("port 80 is already in use"));
+    quiet(cx, "a start refused on screen");
+
+    // A switch, confirmed, then a disconnect.
+    for (action, cluster) in [
+        ("workspace::SelectCluster", "kind-beta"),
+        ("workspace::DisconnectCluster", "kind-beta"),
+    ] {
+        let ended = adopt(cx, &t, &view, 1);
+        t.dispatch(cx, action, json!({"cluster": cluster})).unwrap();
+        shown_dialog(cx, &t).await;
+        t.dispatch(cx, "ui::Confirm", Value::Null).unwrap();
+        cx.run_until_parked();
+        ended[0].end(gone("the connection changed"));
+        quiet(cx, action);
+    }
+
+    t.dispatch(cx, "dock::ToggleDock", Value::Null).unwrap();
+    let (refused, fake) = FakeForward::new(request());
+    adopt_forward(cx, &t, &view, refused);
+    fake.end(gone("port 80 is already in use"));
+    cx.run_until_parked();
+    assert!(t.find(cx, "forward-failures").is_some());
+}
+
+// covers UP-70: many failures at once name the latest three and count the rest.
+#[gpui_kit::test]
+async fn many_failures_share_one_notice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let fakes = adopt_on(cx, &t, &view, "kind-beta", 5);
+    for fake in &fakes {
+        fake.end(gone("the connection changed"));
+    }
+    cx.run_until_parked();
+    let ids = row_ids(cx, &view);
+    let shown = |cx: &mut TestAppContext, id: u64| t.find(cx, ("forward-failed", id)).is_some();
+    let shown: Vec<bool> = ids.iter().map(|id| shown(cx, *id)).collect();
+    assert_eq!(shown, [false, false, true, true, true]);
+    assert_eq!(
+        t.label(cx, "forward-failed-more").as_deref(),
+        Some("2 more failed: see Port Forwards.")
+    );
+}
+
+// covers UP-73 (#1459): a forward added below a full list is brought into view, and the form
+// keeps the keyboard.
+#[gpui_kit::test]
+async fn a_new_forward_scrolls_into_view_and_keeps_the_form_focused(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    t.dispatch(cx, "detail::ForwardPort", Value::Null).unwrap();
+    let view = panel(cx, &t).unwrap();
+    let _first = adopt(cx, &t, &view, 20);
+    t.click(cx, "forward-remote");
+    let _last = adopt(cx, &t, &view, 1);
+    for _ in 0..2 {
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+    let id = *row_ids(cx, &view).last().unwrap();
+    let (row, list) = view.read_with(cx, |v, _| v.row_and_list_bounds(id));
+    assert!(row.top() >= list.top(), "{row:?} in {list:?}");
+    assert!(row.bottom() <= list.bottom(), "{row:?} in {list:?}");
+    let focused = view.read_with(cx, |v, _| v.tab_focus());
+    cx.update_window(t.window, |_, window, cx| {
+        assert!(focused.contains_focused(window, cx));
+        assert!(
+            view.read(cx).form_has_focus(window, cx),
+            "still in the form"
+        );
+    })
+    .unwrap();
+}
+
+// covers UP-42 (#1447): closing the panel names the forwards of both clusters, each with its
+// mark, and nothing else.
+#[gpui_kit::test]
+async fn closing_the_panel_marks_each_cluster_it_ends_forwards_on(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
+    show_web(cx, &t).await;
+    tag(cx, &t, "kind-beta", "red").await;
+    let view = open_panel(cx, &t);
+    let _alpha = adopt_on(cx, &t, &view, "kind-alpha", 1);
+    let _beta = adopt_on(cx, &t, &view, "kind-beta", 1);
+    cx.run_until_parked();
+    let tab = tab_of_panel(cx, &t);
+    t.dispatch(cx, "dock::CloseTab", json!({ "tab": tab }))
+        .unwrap();
+    let asked = shown_dialog(cx, &t).await;
+    for cluster in ["on \"kind-alpha\"", "on \"kind-beta\""] {
+        assert!(asked.text.contains(cluster), "{}", asked.text);
+    }
+    assert_eq!(
+        asked_marks(cx, &t).await,
+        ["kind-alpha: no colour tag", "kind-beta: colour tag Red"]
     );
 }
