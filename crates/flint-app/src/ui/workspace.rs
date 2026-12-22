@@ -66,7 +66,9 @@ use super::registry::{
     ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster, UntrustCluster,
     UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
-use super::registry::{KeepWatchingForSession, StopWatchingForSession, UseSavedKeepWatching};
+use super::registry::{
+    KeepWatchingForSession, ShowClusterSessions, StopWatchingForSession, UseSavedKeepWatching,
+};
 use super::resource_actions;
 use super::row_menu;
 use super::startup::StartupView;
@@ -765,6 +767,7 @@ impl Workspace {
         super::dock_model::live_badge(
             dock.open_sessions_on(cluster, cx),
             dock.forward_counts_on(&now, cx),
+            self.forwards_stay(cluster, cx),
         )
     }
 
@@ -2883,20 +2886,25 @@ impl Workspace {
                     // The sessions open on this cluster: what disconnecting it would end.
                     .when_some(live, |col, LiveBadge { label, tip, failed }| {
                         col.child(
+                            // Enter and Space press it, not the row under the sidebar's cursor.
                             div()
-                                .id(SharedString::from(format!("cluster-live-{name}")))
-                                .aria_label(format!("{label}: {tip}"))
+                                .key_context(registry::SIDEBAR_BUTTON)
                                 .pt_0p5()
                                 .flex()
-                                .child(if failed {
-                                    Tag::danger().outline().xsmall().child(label)
-                                } else {
-                                    Tag::secondary().outline().xsmall().child(label)
-                                })
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(tip.clone()).build(window, cx)
-                                })
-                                .test_support(),
+                                .child(
+                                    Button::new(SharedString::from(format!("cluster-live-{name}")))
+                                        .accessibility_label(format!("{label}: {tip}"))
+                                        .outline()
+                                        .xsmall()
+                                        .when(failed, |button| button.text_color(theme.danger))
+                                        .label(label)
+                                        .tooltip(tip)
+                                        .on_click(registry::on_click_contained(
+                                            ShowClusterSessions {
+                                                cluster: name.to_string(),
+                                            },
+                                        )),
+                                ),
                         )
                     }),
             )
@@ -5195,6 +5203,9 @@ impl Render for Workspace {
         self.follow_set_list(cx);
         self.follow_screen(cx);
         self.follow_dock_clusters(cx);
+        let maximized = self.dock_maximized;
+        self.dock
+            .update(cx, |dock, cx| dock.set_maximized(maximized, cx));
         self.two_row_header = self.header_has_two_rows(window_width, cx);
         let names = self.cluster_names(cx);
         self.sync_menus(&names, cx);
