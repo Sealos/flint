@@ -1,4 +1,4 @@
-//! The menu of a problem row on Home and the set dashboard (#1332): Open, Logs, Previous Logs,
+//! The menu of a problem row on Home, the set dashboard and a cluster's Overview (#1332): Open, Logs, Previous Logs,
 //! Record, Replay, Compare, Investigate and Snooze, from the row's menu button or the row-menu key
 //! (Shift-F10, the Menu key) while the row has focus. It opens beside the row and gives focus
 //! back to it when it closes.
@@ -132,13 +132,17 @@ impl Workspace {
         });
     }
 
-    /// The problem list drawn now: Home's, else the open set dashboard's.
+    /// The problem list drawn now: Home's, else the open set dashboard's, else the cluster
+    /// Overview's.
     pub(super) fn shown_problems(&self, cx: &App) -> Option<CrossClusterProblems> {
         if self.home_shown(cx) {
             Some(self.home_problems(cx))
+        } else if let Some(set) = self.set_dashboard() {
+            Some(set.read(cx).model.problems.clone())
         } else {
-            self.set_dashboard()
-                .map(|view| view.read(cx).model.problems.clone())
+            self.dashboard
+                .as_ref()
+                .map(|(view, _)| view.read(cx).actions().clone())
         }
     }
 
@@ -148,6 +152,13 @@ impl Workspace {
         id: &str,
         cx: &App,
     ) -> Result<ProblemRowTarget, ActionError> {
+        if !self.home_shown(cx)
+            && self.set_dashboard().is_none()
+            && let Some((view, _)) = &self.dashboard
+            && let Some(why) = view.read(cx).rows_off(cx)
+        {
+            return Err(ActionError::rejected::<A>(why));
+        }
         self.shown_problems(cx)
             .and_then(|problems| problems.row_target(id))
             .ok_or_else(|| ActionError::rejected::<A>("this problem is no longer on the dashboard"))
@@ -502,6 +513,7 @@ impl Workspace {
         });
         MenuEntries {
             object: format!("{} on {}", row.object, row.shown),
+            here: !self.home_shown(cx) && self.set_dashboard().is_none(),
             open: row.open.clone(),
             needs_open,
             logs: row
@@ -537,6 +549,8 @@ struct MenuEntries {
     object: String,
     row: String,
     open: registry::OpenCrossClusterProblem,
+    /// The row is on its cluster's own Overview, which opens the object as a click there does.
+    here: bool,
     /// The cluster must be opened for its logs: Open says so.
     needs_open: bool,
     logs: Result<(), String>,
@@ -603,9 +617,13 @@ fn problem_menu(entries: MenuEntries) -> RowMenu {
         } else {
             "Open"
         };
-        let menu = menu
-            .label(e.object.clone())
-            .item(PopupMenuItem::new(open).on_click(registry::on_click(e.open.clone())));
+        let open = PopupMenuItem::new(open);
+        let open = if e.here {
+            open.on_click(registry::on_click(e.open.object.clone()))
+        } else {
+            open.on_click(registry::on_click(e.open.clone()))
+        };
+        let menu = menu.label(e.object.clone()).item(open);
         let mut menu = live_actions(menu, e);
         if let Some(action) = &e.replay {
             menu = menu

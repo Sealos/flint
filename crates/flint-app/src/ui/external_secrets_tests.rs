@@ -1810,6 +1810,12 @@ async fn the_header_names_the_screen_and_no_namespace(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = crate::ui::support_tests::open_workspace(cx, dir.path()).await;
     t.connect_alpha(cx, sections_with_operator()).await;
+    t.open_kind(
+        cx,
+        "pods",
+        crate::ui::support_tests::pods(&[("demo", "web-1", 0)]),
+    )
+    .await;
     t.dispatch(
         cx,
         "workspace::SetNamespaces",

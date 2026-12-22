@@ -1438,15 +1438,16 @@ async fn draws_capacity_and_inventory_with_usage_unavailable(cx: &mut TestAppCon
     assert_eq!(
         label(cx, window, ("dashboard-capacity", 0usize)).as_deref(),
         Some(
-            "CPU: 3.00 cores left of 4.00 cores, requested 1.00 cores (25%), used unavailable, \
+            "CPU: 3.00 cores unrequested of 4.00 cores, requested 1.00 cores (25%), used unavailable, \
              limits unknown"
         )
     );
     assert_eq!(
-        label(cx, window, ("dashboard-node", 0usize)).as_deref(),
+        label(cx, window, "dashboard-node-node-1").as_deref(),
         Some(
             "node-1: CPU requested 1.00 cores (25%), memory requested 2.0 GiB (25%), pods 11 / \
-             110, CPU used unavailable, memory used unavailable"
+             110, CPU used unavailable, memory used unavailable, CPU limits unknown, memory limits \
+             unknown"
         )
     );
     assert_eq!(
@@ -1483,7 +1484,7 @@ async fn capacity_left_leaves_out_nodes_that_take_no_pods(cx: &mut TestAppContex
     let (window, _) = open(cx, model);
     let card = label(cx, window, ("dashboard-capacity", 0usize)).unwrap();
     assert!(
-        card.starts_with("CPU: 2.00 cores left of 6.00 cores,"),
+        card.starts_with("CPU: 2.00 cores unrequested of 6.00 cores,"),
         "{card}"
     );
     assert!(
@@ -1496,9 +1497,8 @@ async fn capacity_left_leaves_out_nodes_that_take_no_pods(cx: &mut TestAppContex
             "What is left excludes 1 cordoned or NotReady node. The other figures count every node."
         )
     );
-    let rows: Vec<String> = (0..2usize)
-        .map(|index| label(cx, window, ("dashboard-node", index)).unwrap())
-        .collect();
+    let rows =
+        ["dashboard-node-cordoned", "dashboard-node-well"].map(|id| label(cx, window, id).unwrap());
     for row in rows {
         assert_eq!(
             row.ends_with(", Cordoned"),
@@ -2089,4 +2089,251 @@ fn a_card_tile_names_only_the_reason() {
             .unwrap();
         assert_eq!(tile.description(), expected);
     }
+}
+
+#[test]
+fn warnings_of_one_object_take_one_row_and_never_push_out_a_live_rollout() {
+    let mut events: Vec<KubeEvent> = (0..50)
+        .map(|index| warning(&format!("web-{index}"), ago(10 + index)))
+        .collect();
+    // web-0 also fails to pull, later than its back-off.
+    let mut pull = warning("web-0", ago(5));
+    pull.reason = Some("ErrImagePull".into());
+    pull.count = Some(4);
+    pull.metadata.name = Some("web-0.2".into());
+    events.push(pull);
+    let snapshot = with_rollouts(vec![
+        rollout("api", RolloutState::Stalled, Some(ago(3000))),
+        rollout("done", RolloutState::Complete, Some(ago(3000))),
+    ]);
+    let model = build(&snapshot, &TrendStore::new(), Some(&events), None);
+    let (rows, total) = rows_of(&model);
+    assert_eq!(total, 52, "50 objects and two rollouts");
+    assert_eq!(rows.len(), MAX_WARNING_ROWS);
+    assert_eq!(rows[0].object, "Pod shop/web-0");
+    assert_eq!(rows[0].reason, "ErrImagePull +1");
+    assert_eq!(rows[0].occurrences, 5);
+    let last = rows.last().unwrap();
+    assert_eq!(
+        last.object, "Deployment shop/api",
+        "kept, and in time order"
+    );
+    assert!(rows.iter().all(|row| row.object != "Deployment shop/done"));
+}
+
+#[gpui_kit::test]
+async fn capacity_says_what_is_unrequested_and_marks_live_usage(cx: &mut TestAppContext) {
+    let capacity = ClusterCapacity {
+        nodes: Arc::from([node_capacity("node-1", 4_000_000_000)]),
+    };
+    let usage = |nodes: &[&str]| {
+        UsageRead::Current(Arc::new(
+            nodes
+                .iter()
+                .map(|name| {
+                    let used = Usage {
+                        cpu: Cpu::from_nanos(3_800_000_000),
+                        memory: Memory::from_bytes(1 << 30),
+                    };
+                    ((*name).to_owned(), used)
+                })
+                .collect(),
+        ))
+    };
+    let cards = |read: &UsageRead<String>| match capacity_panel(Some(&capacity), read) {
+        CapacityPanel::Known { cards, .. } => cards,
+        CapacityPanel::Unknown => panic!("unknown"),
+    };
+    let [cpu, _, pods] = *cards(&usage(&["node-1"]));
+    assert_eq!((cpu.word, pods.word), ("unrequested", "left"));
+    assert_eq!(cpu.used_percent, Some(95));
+    let [cpu, ..] = *cards(&usage(&[]));
+    assert_eq!(cpu.used_percent, None, "no mark for usage not read");
+
+    let snapshot = TelemetrySnapshot {
+        capacity: Some(capacity.clone()),
+        ..checked()
+    };
+    let model = build(&snapshot, &TrendStore::new(), None, None);
+    let (window, _) = open(cx, model);
+    let card = label(cx, window, ("dashboard-capacity", 0usize)).unwrap();
+    assert!(card.starts_with("CPU: unknown unrequested of"), "{card}");
+}
+
+#[gpui_kit::test]
+async fn the_node_table_shows_the_top_rows_and_those_that_take_no_pods(cx: &mut TestAppContext) {
+    let nodes: Vec<NodeCapacity> = (0..9)
+        .map(|index| node_capacity(&format!("node-{index}"), 2_000_000_000))
+        .collect();
+    let snapshot = TelemetrySnapshot {
+        capacity: Some(ClusterCapacity {
+            nodes: nodes.into(),
+        }),
+        unready_nodes: Arc::from([UnreadyNode {
+            name: "node-8".into(),
+            cordoned: true,
+            not_ready: false,
+        }]),
+        ..checked()
+    };
+    let model = build(&snapshot, &TrendStore::new(), None, None);
+    let CapacityPanel::Known { rows, .. } = &model.capacity else {
+        panic!("unknown");
+    };
+    let opens = rows[0].open.clone().expect("a row opens its node");
+    assert_eq!(
+        (opens.kind.as_str(), opens.name.as_str()),
+        ("nodes", "node-0")
+    );
+    assert!(model.links_object(&opens));
+    let (window, view) = open(cx, model);
+    let drawn = |cx: &mut TestAppContext| {
+        (0..9usize)
+            .filter(|&index| {
+                let id = ElementId::Name(format!("dashboard-node-node-{index}").into());
+                label(cx, window, id).is_some()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(drawn(cx), [0, 1, 2, 3, 4, 8]);
+    cx.update_window(window, |_, window, cx| {
+        view.focus_handle(cx).focus(window, cx);
+        window.dispatch_action(Box::new(ToggleOverviewNodes), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(drawn(cx), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[gpui_kit::test]
+async fn the_install_command_can_be_copied(cx: &mut TestAppContext) {
+    let model = no_metrics_model();
+    let MetricsPanel::NotInstalled {
+        install_command: Some(command),
+    } = model.metrics.clone()
+    else {
+        panic!("{:?}", model.metrics);
+    };
+    let (window, view) = open(cx, model);
+    let copied = Rc::new(RefCell::new(Vec::new()));
+    let seen = copied.clone();
+    let _events = cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &DashboardEvent, _| {
+            seen.borrow_mut().push(event.clone());
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.click("dashboard-install-copy", cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(*copied.borrow(), [DashboardEvent::Copy(command)]);
+}
+
+// Usage from a feed that is not being read, or that stopped sampling, is not shown as current.
+#[test]
+fn old_usage_is_neither_said_nor_marked() {
+    let capacity = ClusterCapacity {
+        nodes: Arc::from([node_capacity("node-1", 4_000_000_000)]),
+    };
+    let used = Usage {
+        cpu: Cpu::from_nanos(3_800_000_000),
+        memory: Memory::from_bytes(1 << 30),
+    };
+    let read = UsageRead::Current(Arc::new([("node-1".to_owned(), used)].into()));
+    let snapshot = TelemetrySnapshot {
+        capacity: Some(capacity),
+        ..checked()
+    };
+    // The newest sample of the history is far older than the poll that may still be running.
+    let mut stale = TrendStore::new();
+    stale.record(
+        CLUSTER,
+        ago(3600),
+        &Ok(node_metrics_of(&["node-1"], 3_800_000_000)),
+    );
+    let model = DashboardModel::build(&DashboardInput {
+        snapshot: &snapshot,
+        trends: &stale,
+        thresholds: &Thresholds::default(),
+        warning_events: None,
+        pending_claims: None,
+        events_missing: Missing::Loading,
+        claims_missing: Missing::Loading,
+        node_usage: &read,
+        server: None,
+        now: now(),
+    });
+    let CapacityPanel::Known { cards, rows, .. } = &model.capacity else {
+        panic!("unknown");
+    };
+    assert_eq!(cards[0].used_percent, None);
+    assert_eq!(cards[0].used.as_deref(), Some("unavailable"));
+    assert_eq!(rows[0].cpu_used, "unavailable");
+}
+
+#[test]
+fn a_warning_row_keeps_its_key_as_events_age_out() {
+    let mut older = warning("web-0", ago(3000));
+    older.metadata.uid = Some("older".into());
+    let mut newer = warning("web-0", ago(10));
+    newer.metadata.uid = Some("newer".into());
+    newer.reason = Some("ErrImagePull".into());
+    let key = |events: &[KubeEvent]| {
+        let model = build(&checked(), &TrendStore::new(), Some(events), None);
+        rows_of(&model).0[0].key.clone()
+    };
+    assert_eq!(key(&[older, newer.clone()]), key(&[newer]));
+}
+
+#[gpui_kit::test]
+async fn a_focused_node_keeps_the_focus_as_it_moves_and_hands_it_on_when_it_goes(
+    cx: &mut TestAppContext,
+) {
+    let with = |nodes: &[(&str, u64)]| {
+        let nodes: Vec<NodeCapacity> = nodes
+            .iter()
+            .map(|&(name, cores)| NodeCapacity {
+                requests: flint_core::telemetry::Reserved {
+                    cpu: Some(Cpu::from_nanos(cores * 1_000_000_000)),
+                    memory: Some(Memory::from_bytes(0)),
+                },
+                ..node_capacity(name, 8_000_000_000)
+            })
+            .collect();
+        let snapshot = TelemetrySnapshot {
+            capacity: Some(ClusterCapacity {
+                nodes: nodes.into(),
+            }),
+            ..checked()
+        };
+        build(&snapshot, &TrendStore::new(), None, None)
+    };
+    let (window, view) = open(cx, with(&[]));
+    let show = |cx: &mut TestAppContext, model: DashboardModel| {
+        view.update(cx, |view, cx| view.set_model(model, cx));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    };
+    show(cx, with(&[("a", 3), ("b", 2), ("c", 1)]));
+    let handle = view
+        .read_with(cx, |view, _| view.row_focus_for_test("a"))
+        .expect("a node row has a handle");
+    cx.update_window(window, |_, window, cx| window.focus(&handle, cx))
+        .unwrap();
+    cx.run_until_parked();
+    let focused = |cx: &mut TestAppContext, node: &str| {
+        let handle = view.read_with(cx, |view, _| view.row_focus_for_test(node));
+        cx.update_window(window, |_, window, _| {
+            handle.is_some_and(|handle| handle.is_focused(window))
+        })
+        .unwrap()
+    };
+    // "b" ranks above it.
+    show(cx, with(&[("a", 1), ("b", 3), ("c", 2)]));
+    assert!(focused(cx, "a"));
+    // It goes: the row now in its place, the last, takes the focus.
+    show(cx, with(&[("b", 3), ("c", 2)]));
+    assert!(focused(cx, "c"));
 }
