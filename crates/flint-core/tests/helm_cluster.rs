@@ -95,7 +95,7 @@ async fn read(core: &Core, context: &str, query: HelmQuery) -> Result<HelmOutput
 }
 
 fn text(output: HelmOutput) -> String {
-    let HelmOutput::Text(text) = output else {
+    let HelmOutput::Text { text, .. } = output else {
         panic!("not text");
     };
     text.to_string()

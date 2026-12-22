@@ -755,6 +755,8 @@ impl Stream {
         }
         let mut notice = LogLine::parse(RESUME_GAP_NOTICE, false);
         notice.severity = Severity::Warning;
+        notice.leveled = true;
+        notice.notice = true;
         self.emit(notice, out);
         for line in resume.held {
             self.emit(line, out);
@@ -1138,6 +1140,10 @@ mod tests {
         tokio::time::advance(Duration::from_millis(1)).await;
         let released = drain(&mut s).await;
         assert_eq!(texts(&released), [RESUME_GAP_NOTICE, "new", "newer"]);
+        // Flint's own notice: a severity filter keeps it.
+        assert!(released[0].notice && released[0].leveled);
+        assert_eq!(released[0].severity, Severity::Warning);
+        assert!(!released[1].notice);
         assert!(s.resume.is_none());
     }
 

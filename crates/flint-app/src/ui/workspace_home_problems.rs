@@ -821,7 +821,8 @@ impl Workspace {
             Destination::List(list) => self.open_problem_list(list, window, cx),
             Destination::Overview => self.open_dashboard(window, cx),
             Destination::Helm => {
-                self.show_helm_releases(&ShowHelmReleases::of(pending.cluster), window, cx)
+                self.show_helm_releases(&ShowHelmReleases::of(pending.cluster), window, cx);
+                self.on_helm(cx, |view, cx| view.show_problems(window, cx));
             }
         }
         if pending.keyboard {

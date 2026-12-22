@@ -1475,6 +1475,16 @@ impl CoreHandle {
         self.telemetry.get_on(member.context(), &member.at)
     }
 
+    /// [`Self::telemetry`] for a Helm view, only from a feed on the endpoint the view's `pin`
+    /// reads, so a context pointed elsewhere says nothing of the releases listed before.
+    pub fn helm_telemetry(
+        &self,
+        cluster: &str,
+        pin: &HelmPin,
+    ) -> Option<crate::telemetry::ClusterTelemetry> {
+        self.telemetry.get_on(cluster, &pin.pin)
+    }
+
     /// [`Self::telemetry`] of every cluster with a running feed, by cluster name.
     pub fn all_telemetry(&self) -> Vec<crate::telemetry::ClusterTelemetry> {
         self.telemetry.all()
