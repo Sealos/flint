@@ -954,7 +954,9 @@ async fn a_replaced_review_is_not_under_way(cx: &mut TestAppContext) {
     t.workspace.update(cx, |ws, cx| ws.replace_review(cx));
     assert_eq!(under_way(cx), 0);
     assert_eq!(
-        t.label(cx, "action-error").as_deref(),
+        t.workspace
+            .read_with(cx, |ws, _| ws.action_error().map(str::to_owned))
+            .as_deref(),
         Some("Nothing behind SecretStore shop/vault was refreshed: another review took its place.")
     );
     drop(alive);
