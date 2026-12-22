@@ -112,13 +112,17 @@ impl FakeExec {
                     self.model().scroll_to_bottom();
                 }
                 Input::Paste(text, sent, reply)
-                    if !finished && (reply.is_none() || sent.attempt == attempt) =>
+                    if !finished
+                        && reply.as_ref().is_none_or(|asked| {
+                            sent.attempt == attempt
+                                && asked.bracketed == self.channels.model.bracketed_paste()
+                        }) =>
                 {
                     let bytes = self.channels.model.paste_bytes(&text);
                     self.written.extend(bytes);
                     self.model().scroll_to_bottom();
-                    if let Some(reply) = reply {
-                        let _ = reply.send(());
+                    if let Some(asked) = reply {
+                        let _ = asked.sent.send(());
                     }
                 }
                 Input::PasteIfBracketed(text, _, reply) => {
@@ -130,11 +134,20 @@ impl FakeExec {
                         self.model().scroll_to_bottom();
                         BracketedPaste::Pasted
                     } else {
-                        BracketedPaste::Unbracketed(ShellAttempt(attempt))
+                        BracketedPaste::Unbracketed(ShellAttempt {
+                            id: attempt,
+                            bracketed: false,
+                        })
                     };
                     let _ = reply.send(result);
                 }
-                Input::Write(..) | Input::Paste(..) => {}
+                Input::AskPaste(reply) if !finished => {
+                    let _ = reply.send(ShellAttempt {
+                        id: attempt,
+                        bracketed: self.channels.model.bracketed_paste(),
+                    });
+                }
+                Input::Write(..) | Input::Paste(..) | Input::AskPaste(_) => {}
                 Input::Resize(size) => {
                     self.resizes.push(size);
                     self.model().resize(size);

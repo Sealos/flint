@@ -537,6 +537,8 @@ pub fn content_row(stop: Stop, kubeconfigs: usize) -> Option<usize> {
         | Stop::WatchMode(_)
         | Stop::ProtectLocalClusters => Some(0),
         Stop::Close
+        | Stop::RevealFile
+        | Stop::CopyPath
         | Stop::Reload
         | Stop::Revert
         | Stop::SaveAnyway

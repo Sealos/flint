@@ -38,6 +38,7 @@ fn incident(cluster: &str, minute: i64, event: AlertEvent) -> Incident {
         body: format!("Node is not ready: n{minute}"),
         delivery: IncidentDelivery::Off,
         acknowledged: false,
+        suppressed: false,
         snoozed_until: None,
         event,
     }
@@ -331,6 +332,27 @@ fn the_whole_history_is_bounded_and_oldest_first() {
     assert!(kept.is_sorted_by_key(|i| i.at));
 }
 
+// A full history lets older entries go, but not one that is still needed.
+#[test]
+fn a_full_history_keeps_open_outages_and_suppressed_entries() {
+    let outage = AlertEvent::ClusterUnavailable {
+        cluster: Arc::from("prod"),
+        open: 0,
+        reason: Some(crate::alerts::CoverageLoss::SignIn),
+    };
+    let outage = incident("prod", 0, outage);
+    let mut hidden = plain("prod", 1);
+    hidden.suppressed = true;
+    let newer = (2..MAX_INCIDENTS as i64 + 10).map(|minute| plain("c", minute));
+    let mut all = vec![outage.clone(), hidden.clone()];
+    all.extend(newer);
+    let last = all.last().unwrap().id.clone();
+    let kept = bounded_at(all, at(MAX_INCIDENTS as i64 + 10), DEFAULT_MAX_AGE);
+    assert_eq!(kept.len(), MAX_INCIDENTS);
+    assert_eq!(kept[..2], [outage, hidden]);
+    assert_eq!(kept.last().unwrap().id, last, "the oldest of the others go");
+}
+
 #[test]
 fn a_late_older_save_does_not_replace_a_newer_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -469,6 +491,93 @@ fn the_copy_changed_more_often_wins_and_an_acknowledgement_stays() {
     theirs.acknowledged = false;
     theirs.revision = 4;
     assert_eq!(newer(ours, theirs.clone()), theirs);
+}
+
+#[test]
+fn a_suppressed_entry_outlives_the_age_limit() {
+    let mut hidden = plain("prod", 0);
+    hidden.suppressed = true;
+    let old = plain("prod", 1);
+    let kept = bounded_at(vec![hidden.clone(), old], at(60 * 24 * 40), DEFAULT_MAX_AGE);
+    assert_eq!(kept, [hidden]);
+}
+
+#[test]
+fn an_open_outage_outlives_the_age_limit_until_it_is_over() {
+    let outage = |minute, reason| {
+        let event = AlertEvent::ClusterUnavailable {
+            cluster: Arc::from("prod"),
+            open: 0,
+            reason,
+        };
+        incident("prod", minute, event)
+    };
+    let open = outage(0, Some(crate::alerts::CoverageLoss::SignIn));
+    let mut over = outage(1, Some(crate::alerts::CoverageLoss::SignIn));
+    over.history.resolved_at = Some(at(2));
+    // Of a cluster only looked at: nothing goes on from it.
+    let looked_at = outage(3, None);
+    let all = vec![open.clone(), over, looked_at];
+    assert_eq!(bounded_at(all, at(60 * 24 * 40), DEFAULT_MAX_AGE), [open]);
+}
+
+/// As the version before entries could be suppressed wrote it.
+#[test]
+fn a_file_without_the_mark_loads_with_nothing_suppressed() {
+    let dir = tempfile::tempdir().unwrap();
+    let raised = at(0);
+    let text = r#"version = 1
+
+[[incidents]]
+id = "run-1"
+revision = 2
+cluster = "prod"
+server = "https://prod.example"
+raised_at = "RAISED"
+first_seen = "RAISED"
+last_seen = "RAISED"
+recurrence_count = 0
+title = "Critical alert: prod"
+body = "Node is not ready: n1"
+delivery = "accepted"
+acknowledged = true
+
+[incidents.event]
+type = "raised"
+affected = 1
+summary = "Node is not ready"
+
+[incidents.event.key]
+kind = "NodeNotReady"
+
+[incidents.event.key.subject.Node]
+name = "n1"
+"#;
+    let text = text.replace("RAISED", &raised.to_string());
+    std::fs::write(dir.path().join(INCIDENTS_FILE), text).unwrap();
+    let found = load(dir.path());
+    assert_eq!(found.len(), 1);
+    assert!(found[0].acknowledged && !found[0].suppressed);
+    // An entry that is not suppressed is still written without the mark.
+    let store = IncidentStore::new(dir.path());
+    store.save(1, vec![plain("prod", 0)]).unwrap();
+    let saved = std::fs::read_to_string(dir.path().join(INCIDENTS_FILE)).unwrap();
+    assert!(!saved.contains("suppressed"), "{saved}");
+}
+
+#[test]
+fn an_entry_keeps_that_it_is_suppressed_until_a_newer_copy_says_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = IncidentStore::new(dir.path());
+    let mut hidden = plain("prod", 0);
+    (hidden.suppressed, hidden.revision) = (true, 1);
+    (hidden.snoozed_until, hidden.delivery) = (Some(at(60)), IncidentDelivery::Suppressed);
+    store.save(1, vec![hidden.clone()]).unwrap();
+    assert_eq!(load(dir.path()), [hidden.clone()]);
+    let mut open = hidden.clone();
+    (open.suppressed, open.revision) = (false, 2);
+    store.save(2, vec![open.clone()]).unwrap();
+    assert_eq!(load(dir.path()), [open]);
 }
 
 #[test]

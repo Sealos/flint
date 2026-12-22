@@ -100,6 +100,8 @@ pub(super) fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) ->
     let counts = ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), now);
     let mut snapshot = TelemetrySnapshot {
         suppressed: Vec::new(),
+        hidden: Default::default(),
+        suppressed_count: 0,
         cluster: Arc::from(cluster),
         at: now,
         availability: Availability::Checked,
@@ -137,6 +139,9 @@ pub(super) struct TrackerInput<'a> {
     pub(super) origin: AlertOrigin,
     pub(super) label: String,
     pub(super) reading: Reading<'a>,
+    pub(super) unsure: bool,
+    pub(super) untold: bool,
+    pub(super) provisional: bool,
     pub(super) left: bool,
     pub(super) watching: bool,
     pub(super) deliver: bool,
@@ -151,6 +156,9 @@ impl TrackerInput<'_> {
             cluster: Arc::clone(&self.cluster),
             origin: self.origin.clone(),
             label: self.label.clone(),
+            unsure: self.unsure,
+            untold: self.untold,
+            provisional: self.provisional,
             left: self.left,
             watching: self.watching,
             deliver: self.deliver,
@@ -208,6 +216,22 @@ impl AlertTracker {
             grace: config.coverage_loss_after,
             earlier: Vec::new(),
         }
+    }
+
+    /// A person ends `rule`, with `others` in force and `seen` of its cluster.
+    pub(super) fn end(
+        &mut self,
+        rule: &Suppression,
+        others: &[Suppression],
+        seen: Option<&[Problem]>,
+        now: Timestamp,
+    ) {
+        let tags = self.inbox.hidden_by_alone(rule, others, seen, now);
+        let judge = Arc::clone(&self.judge);
+        let followed = |key: &flint_core::alerts::AlertKey| judge.hides(&rule.cluster, key);
+        let opened = self.inbox.open_again(&tags, followed, now);
+        drop(judge);
+        Arc::make_mut(&mut self.judge).open_again(&rule.cluster, &opened);
     }
 
     /// Applies one pass and returns what to send.
@@ -278,6 +302,9 @@ pub(super) fn input<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> Track
         origin: AlertOrigin::of(cluster),
         label: cluster.info.name.clone(),
         reading,
+        unsure: false,
+        untold: false,
+        provisional: false,
         left: false,
         watching: false,
         deliver: true,
@@ -388,27 +415,28 @@ fn a_new_problem_notifies_once_and_names_the_cluster() {
 fn suppressing_an_open_group_clears_the_badge_without_notifying_recovery() {
     let prod = connected(PROD);
     let mut tracker = tracker();
-    let first = raised(&mut tracker, &prod, "n1");
+    raised(&mut tracker, &prod, "n1");
+    let n1 = bad_node(PROD, "n1");
     let mut hidden = snapshot(PROD, vec![], at(615));
-    let AlertEvent::Raised(alert) = &tracker.find(&first.tag).unwrap().event else {
-        panic!("expected a raised alert")
-    };
-    hidden.suppressed.push(alert.key.clone());
+    hidden.hidden = [n1.clone()].into();
     let discovery = complete();
-    let reading = Reading::Feed {
-        snapshot: &hidden,
-        discovery: Some(&discovery),
+    let with_rule = TrackerInput {
+        rules: vec![Suppression {
+            cluster: PROD.into(),
+            server: prod.info.server.clone().unwrap(),
+            kind: n1.kind(),
+            scope: flint_core::suppressions::Scope::Object(n1.id.subject.clone()),
+            reason: "planned".into(),
+            who: "operator".into(),
+            expires_at: at(100_000),
+        }],
+        ..input(&prod, feed_of(&hidden, &discovery))
     };
-    assert!(
-        tracker
-            .observe(&[input(&prod, reading)], at(615))
-            .is_empty()
-    );
+    assert!(tracker.observe(&[with_rule], at(615)).is_empty());
     assert_eq!(tracker.unacknowledged_count(), 0);
-    assert_eq!(
-        feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(630)).len(),
-        1
-    );
+    // It expired.
+    assert_eq!(feed(&mut tracker, &prod, vec![n1], at(630)).len(), 1);
+    assert_eq!(tracker.unacknowledged_count(), 1);
 }
 
 #[test]
@@ -1489,8 +1517,10 @@ fn a_paused_status_keeps_a_live_feed_but_drops_a_lost_one() {
     ));
 }
 
+// Paused behind a kubeconfig file that can't be read, nothing is told, and the grace of an outage
+// that ran before stands still. A disconnected foreground read in the background is checked.
 #[test]
-fn a_pause_or_disconnected_foreground_does_not_count_toward_loss() {
+fn a_pause_tells_nothing_and_holds_the_grace() {
     let prod = connected(PROD);
     let mut tracker = tracker();
     feed(&mut tracker, &prod, Vec::new(), at(0));
@@ -1498,27 +1528,25 @@ fn a_pause_or_disconnected_foreground_does_not_count_toward_loss() {
     let mut paused = prod.clone();
     paused.paused = true;
     for second in [500, 700] {
-        assert!(
-            tracker
-                .observe(&[input(&paused, reading(&paused, None, None))], at(second))
-                .is_empty()
-        );
+        let input = TrackerInput {
+            unsure: true,
+            left: true,
+            ..input(&paused, reading(&paused, None, None))
+        };
+        assert!(tracker.observe(&[input], at(second)).is_empty());
     }
     let disconnected = summary(PROD, ConnectionState::Disconnected);
+    // The 201 seconds of the pause do not count.
+    for (second, told) in [(701, 0), (801, 0), (802, 1)] {
+        let sent = tracker.observe(&[kept(&disconnected, Reading::Lost)], at(second));
+        assert_eq!(sent.len(), told, "{second}: {sent:?}");
+    }
     let discovery = complete();
-    let healthy = snapshot(PROD, Vec::new(), at(701));
+    let healthy = snapshot(PROD, Vec::new(), at(803));
     let background = reading(&disconnected, Some(&healthy), Some(&discovery));
-    assert!(
-        tracker
-            .observe(&[kept(&disconnected, Reading::Lost)], at(701))
-            .is_empty()
-    );
-    assert!(
-        tracker
-            .observe(&[kept(&disconnected, background)], at(1400))
-            .is_empty()
-    );
-    assert!(tracker.incidents().is_empty());
+    let back = tracker.observe(&[kept(&disconnected, background)], at(803));
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert_eq!(tracker.incidents().len(), 2);
 }
 
 #[test]
@@ -1677,6 +1705,405 @@ fn a_cluster_not_kept_watching_that_never_connects_reports_nothing() {
             input(&idle, reading(&idle, None, None)),
         ];
         assert!(tracker.observe(&inputs, at(second)).is_empty());
+    }
+}
+
+/// A center over `kind-alpha` and `kind-beta` that only the test tells anything, with no grace
+/// and its history in `dir`.
+async fn told_by_hand(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+) -> (
+    crate::ui::support_tests::TestWorkspace,
+    gpui_kit::Entity<AlertCenter>,
+) {
+    let t = crate::ui::support_tests::open_workspace(cx, dir).await;
+    t.model.update(cx, |model, _| model.stop_core_events());
+    let center = center_with_history(cx, &t, dir);
+    (t, center)
+}
+
+fn center_with_history(
+    cx: &mut TestAppContext,
+    t: &crate::ui::support_tests::TestWorkspace,
+    dir: &std::path::Path,
+) -> gpui_kit::Entity<AlertCenter> {
+    let model = t.model.clone();
+    let store = flint_core::incident_history::IncidentStore::new(dir.to_owned());
+    let sender = Arc::new(CountingSender::default());
+    let center =
+        cx.update(|cx| cx.new(|cx| AlertCenter::with_history(model, sender, Some(store), cx)));
+    center.update(cx, |center, _| center.grace = SignedDuration::ZERO);
+    center
+}
+
+/// The core's settings event with `watched` (context and grant route) saved.
+fn saved_watches(watched: &[(&str, &str)]) -> flint_core::Event {
+    let watched_clusters = (watched.iter())
+        .map(|(context, server)| flint_core::keep_watching::WatchedCluster::new(*context, *server))
+        .collect();
+    flint_core::Event::SettingsChanged {
+        settings: Arc::new(flint_core::Settings {
+            watched_clusters,
+            ..Default::default()
+        }),
+        error: None,
+        restart_needed: false,
+        trust_settled: 0,
+    }
+}
+
+/// The core's list without `gone`, with `broken` files that can't be read.
+fn list_without(
+    cx: &mut TestAppContext,
+    t: &crate::ui::support_tests::TestWorkspace,
+    gone: &str,
+    broken: &[&str],
+) {
+    let mut clusters = t.model.read_with(cx, |model, _| model.clusters.clone());
+    clusters.retain(|c| c.info.name != gone);
+    let snapshot = flint_core::ClustersSnapshot {
+        clusters,
+        errors: (broken.iter())
+            .map(|path| (std::path::PathBuf::from(path), "bad".to_owned()))
+            .collect(),
+        ..Default::default()
+    };
+    t.feed(cx, flint_core::Event::ClustersChanged(Arc::new(snapshot)));
+}
+
+/// The tags of the alerts that say `cluster` can't be checked.
+fn outages(center: &AlertCenter, cluster: &str) -> Vec<String> {
+    (center.tracker.recent())
+        .filter(|r| {
+            &*r.notification.cluster == cluster
+                && matches!(r.event, AlertEvent::ClusterUnavailable { .. })
+        })
+        .map(|r| r.id.clone())
+        .collect()
+}
+
+// covers UP-124: a watched cluster whose context leaves kubeconfig is told as a coverage loss. The
+// alert stays listed whatever else changes in the model, and after a restart, until its watch is
+// stopped.
+#[gpui_kit::test]
+async fn a_watched_context_that_leaves_kubeconfig_is_told(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    t.feed(cx, saved_watches(&[("kind-beta", t.server.as_str())]));
+    list_without(cx, &t, "kind-beta", &[]);
+    pass_until(cx, &center, "the missing cluster is told", |center| {
+        !outages(center, "kind-beta").is_empty()
+    });
+    let first = center.read_with(cx, |center, _| outages(center, "kind-beta").remove(0));
+    let lost = |center: &AlertCenter| outages(center, "kind-beta").contains(&first);
+
+    // The model changes, and no pass has run since.
+    t.feed(
+        cx,
+        flint_core::Event::ActiveChanged(Some("kind-alpha".into())),
+    );
+    assert!(center.read_with(cx, |center, _| lost(center)), "still told");
+
+    center
+        .update(cx, |center, cx| center.save_on_quit(cx))
+        .await;
+    drop(center);
+    let center = center_with_history(cx, &t, dir.path());
+    t.model.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(center.read_with(cx, |center, _| lost(center)), "restarted");
+
+    t.feed(cx, saved_watches(&[]));
+    assert!(!center.read_with(cx, |center, _| lost(center)), "stopped");
+}
+
+// covers UP-124: a cluster behind a proxy that was gone before this run is known by its API server
+// alone, so its own alert choice holds.
+#[gpui_kit::test]
+async fn a_missing_cluster_behind_a_proxy_keeps_its_own_alert_choice(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    let route = "https://prod.example:6443 via http://proxy.example:3128";
+    let flint_core::Event::SettingsChanged { settings, .. } = saved_watches(&[("prod", route)])
+    else {
+        unreachable!()
+    };
+    let mut settings = (*settings).clone();
+    settings.cluster_alerts = vec![flint_core::settings::ClusterAlerts {
+        context: "prod".into(),
+        server: "https://prod.example:6443".into(),
+        enabled: false,
+    }];
+    t.feed(
+        cx,
+        flint_core::Event::SettingsChanged {
+            settings: Arc::new(settings),
+            error: None,
+            restart_needed: false,
+            trust_settled: 0,
+        },
+    );
+    pass_until(cx, &center, "it is recorded", |center| {
+        !outages(center, "prod").is_empty()
+    });
+    center.read_with(cx, |center, _| {
+        let alert = center.tracker.recent().next().unwrap();
+        assert_eq!(alert.server(), Some("https://prod.example:6443"));
+        assert_eq!(alert.delivery, super::Delivery::Off, "it is muted");
+    });
+}
+
+fn passes(cx: &mut TestAppContext, center: &gpui_kit::Entity<AlertCenter>) {
+    for _ in 0..3 {
+        center.update(cx, |center, cx| center.pass(cx));
+        cx.executor().advance_clock(super::PASS_GAP);
+        cx.run_until_parked();
+    }
+}
+
+/// The outages of `cluster` that nobody closed.
+fn open_outages(center: &AlertCenter, cluster: &str) -> Vec<String> {
+    (center.tracker.recent())
+        .filter(|r| &*r.notification.cluster == cluster && r.is_open_outage())
+        .map(|r| r.id.clone())
+        .collect()
+}
+
+// covers UP-124: after a restart with a kubeconfig file that can't be read, nothing is known of a
+// cluster that was gone: its alert stays open.
+#[gpui_kit::test]
+async fn a_restart_behind_a_broken_file_closes_no_outage(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    t.feed(cx, saved_watches(&[("prod", "https://prod.example")]));
+    pass_until(cx, &center, "it is told", |center| {
+        !outages(center, "prod").is_empty()
+    });
+    let first = center.read_with(cx, |center, _| outages(center, "prod"));
+    center
+        .update(cx, |center, cx| center.save_on_quit(cx))
+        .await;
+    drop(center);
+
+    list_without(cx, &t, "none", &["/k/broken.yaml"]);
+    let center = center_with_history(cx, &t, dir.path());
+    passes(cx, &center);
+    let open = |cx: &mut TestAppContext| {
+        center.read_with(cx, |center, _| {
+            (outages(center, "prod"), open_outages(center, "prod"))
+        })
+    };
+    assert_eq!(open(cx), (first.clone(), first.clone()));
+    // Repaired, it is still gone, and still told.
+    list_without(cx, &t, "none", &[]);
+    passes(cx, &center);
+    assert_eq!(open(cx), (first.clone(), first));
+}
+
+// covers UP-12, UP-124: while settings.toml can't be read nobody knows what is watched, so what was
+// told of a missing cluster stays, and the repair tells nothing twice.
+#[gpui_kit::test]
+async fn a_broken_settings_file_keeps_a_missing_clusters_alert(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    t.feed(cx, saved_watches(&[("kind-beta", t.server.as_str())]));
+    list_without(cx, &t, "kind-beta", &[]);
+    pass_until(cx, &center, "it is told", |center| {
+        !outages(center, "kind-beta").is_empty()
+    });
+    let first = center.read_with(cx, |center, _| outages(center, "kind-beta"));
+    let flint_core::Event::SettingsChanged { settings, .. } = saved_watches(&[]) else {
+        unreachable!()
+    };
+    let broken = flint_core::Event::SettingsChanged {
+        settings,
+        error: Some("bad".into()),
+        restart_needed: false,
+        trust_settled: 0,
+    };
+    for event in [broken, saved_watches(&[("kind-beta", t.server.as_str())])] {
+        t.feed(cx, event);
+        passes(cx, &center);
+        let now = center.read_with(cx, |center, _| {
+            (
+                outages(center, "kind-beta"),
+                open_outages(center, "kind-beta"),
+            )
+        });
+        assert_eq!(now, (first.clone(), first.clone()));
+    }
+}
+
+// covers UP-12, UP-124: a watch for this session goes on while settings.toml can't be read. Whether
+// to notify is in that file, so an outage waits for it, and is told after the repair if it lasts.
+#[gpui_kit::test]
+async fn an_outage_while_settings_are_broken_is_told_after_the_repair(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    // Still in its grace when the file breaks.
+    center.update(cx, |center, _| {
+        center.grace = SignedDuration::from_secs(3600);
+    });
+    let mut view = keep_view(KeepWatching::Watching);
+    (view.session, view.saved) = (Some(true), false);
+    let views = [("kind-beta".to_owned(), view)].into();
+    t.feed(cx, flint_core::Event::KeepWatchingChanged(Arc::new(views)));
+    let settings = |error: Option<&str>| flint_core::Event::SettingsChanged {
+        settings: Arc::default(),
+        error: error.map(str::to_owned),
+        restart_needed: false,
+        trust_settled: 0,
+    };
+    passes(cx, &center);
+    assert!(center.read_with(cx, |center, _| outages(center, "kind-beta").is_empty()));
+    t.feed(cx, settings(Some("bad")));
+    center.update(cx, |center, _| center.grace = SignedDuration::ZERO);
+    passes(cx, &center);
+    let while_broken = center.read_with(cx, |center, _| outages(center, "kind-beta").len());
+
+    t.feed(cx, settings(None));
+    passes(cx, &center);
+    center.read_with(cx, |center, _| {
+        let told: Vec<_> = (center.tracker.recent())
+            .filter(|r| &*r.notification.cluster == "kind-beta")
+            .map(|r| r.delivery.clone())
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_ne!(told[0], super::Delivery::Off, "it notifies");
+    });
+    assert_eq!(while_broken, 0, "it waited");
+}
+
+/// `kind-beta` saved as watched on its server, with `view` as the core says it.
+fn watch_beta(
+    cx: &mut TestAppContext,
+    t: &crate::ui::support_tests::TestWorkspace,
+    view: KeepWatchView,
+) {
+    let views = [("kind-beta".to_owned(), view)].into();
+    t.feed(cx, flint_core::Event::KeepWatchingChanged(Arc::new(views)));
+}
+
+// covers UP-124: Stop Watching takes effect in the core before it is saved. A save that fails leaves
+// the entry in settings.toml, and the outage is over all the same.
+#[gpui_kit::test]
+async fn a_stop_that_could_not_be_saved_ends_the_outage(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    t.feed(cx, saved_watches(&[("kind-beta", t.server.as_str())]));
+    let view = |status| KeepWatchView {
+        saved: true,
+        ..keep_view(status)
+    };
+    watch_beta(cx, &t, view(KeepWatching::Watching));
+    pass_until(cx, &center, "it is told", |center| {
+        !open_outages(center, "kind-beta").is_empty()
+    });
+    watch_beta(cx, &t, view(KeepWatching::Off));
+    passes(cx, &center);
+    let open = center.read_with(cx, |center, _| open_outages(center, "kind-beta"));
+    assert!(open.is_empty(), "{open:?}");
+}
+
+// covers UP-124: a watch that was stopped is known to be, also while the cluster is paused behind a
+// kubeconfig file that can't be read.
+#[gpui_kit::test]
+async fn a_stop_while_paused_ends_the_outage(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    t.feed(cx, saved_watches(&[("kind-beta", t.server.as_str())]));
+    watch_beta(cx, &t, keep_view(KeepWatching::Watching));
+    pass_until(cx, &center, "it is told", |center| {
+        !open_outages(center, "kind-beta").is_empty()
+    });
+    let mut clusters = t.model.read_with(cx, |model, _| model.clusters.clone());
+    let beta = clusters.iter_mut().find(|c| c.info.name == "kind-beta");
+    beta.unwrap().paused = true;
+    let snapshot = flint_core::ClustersSnapshot {
+        clusters,
+        ..Default::default()
+    };
+    t.feed(cx, flint_core::Event::ClustersChanged(Arc::new(snapshot)));
+    watch_beta(cx, &t, keep_view(KeepWatching::Paused));
+    passes(cx, &center);
+    let open = |cx: &mut TestAppContext| {
+        center.read_with(cx, |center, _| open_outages(center, "kind-beta").len())
+    };
+    assert_eq!(open(cx), 1, "paused, it stays");
+
+    t.feed(cx, saved_watches(&[]));
+    watch_beta(cx, &t, keep_view(KeepWatching::Off));
+    passes(cx, &center);
+    assert_eq!(open(cx), 0, "stopped, it is over");
+}
+
+// covers UP-124: a watched context that points at another server is not watched until that is
+// confirmed, and nobody chose that: it is told, also if that server was never checked.
+#[gpui_kit::test]
+async fn a_moved_watch_that_waits_to_be_confirmed_is_told(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    t.feed(
+        cx,
+        saved_watches(&[("kind-beta", "https://before.example")]),
+    );
+    let view = KeepWatchView {
+        saved: true,
+        route: Some("https://before.example".into()),
+        grant_route: Some(t.server.clone()),
+        ..keep_view(KeepWatching::NeedsConfirming)
+    };
+    watch_beta(cx, &t, view);
+    passes(cx, &center);
+    let told: Vec<String> = center.read_with(cx, |center, _| {
+        (center.tracker.recent())
+            .filter(|r| r.is_open_outage())
+            .map(|r| r.notification.body.clone())
+            .collect()
+    });
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("server or proxy changed"), "{told:?}");
+
+    // One an unreadable file only seems to have moved is not.
+    let (dir, mut fallback) = (
+        tempfile::tempdir().unwrap(),
+        t.model.read_with(cx, |model, _| model.clusters.clone()),
+    );
+    for cluster in &mut fallback {
+        (cluster.confirmed, cluster.paused) = (false, true);
+    }
+    let snapshot = flint_core::ClustersSnapshot {
+        clusters: fallback,
+        ..Default::default()
+    };
+    t.feed(cx, flint_core::Event::ClustersChanged(Arc::new(snapshot)));
+    let center = center_with_history(cx, &t, dir.path());
+    passes(cx, &center);
+    assert!(center.read_with(cx, |center, _| outages(center, "kind-beta").is_empty()));
+}
+
+// covers UP-124: while an unrelated file can't be read, what was told of a missing cluster stays,
+// and its repair tells nothing twice.
+#[gpui_kit::test]
+async fn an_unrelated_broken_file_keeps_a_missing_clusters_alert(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, center) = told_by_hand(cx, dir.path()).await;
+    // Gone before this run, so a broken file may still define it.
+    t.feed(cx, saved_watches(&[("prod", "https://prod.example")]));
+    pass_until(cx, &center, "it is told", |center| {
+        !outages(center, "prod").is_empty()
+    });
+    let first = center.read_with(cx, |center, _| outages(center, "prod"));
+    for broken in [&["/k/broken.yaml"][..], &[]] {
+        list_without(cx, &t, "none", broken);
+        for _ in 0..3 {
+            center.update(cx, |center, cx| center.pass(cx));
+            cx.executor().advance_clock(super::PASS_GAP);
+            cx.run_until_parked();
+        }
+        let now = center.read_with(cx, |center, _| outages(center, "prod"));
+        assert_eq!(now, first, "broken: {broken:?}");
     }
 }
 
@@ -1890,6 +2317,9 @@ async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppConte
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            unsure: false,
+            untold: false,
+            provisional: false,
             left: false,
             turned_off: 0,
             rules: Vec::new(),
@@ -2204,6 +2634,9 @@ async fn a_stale_alert_click_does_not_override_a_later_navigation(cx: &mut TestA
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            unsure: false,
+            untold: false,
+            provisional: false,
             left: false,
             turned_off: 0,
             rules: Vec::new(),
@@ -2318,6 +2751,9 @@ async fn a_cancelled_alert_click_does_not_close_the_open_set(cx: &mut TestAppCon
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            unsure: false,
+            untold: false,
+            provisional: false,
             left: false,
             turned_off: 0,
             rules: Vec::new(),
@@ -3508,7 +3944,7 @@ async fn header_distinguishes_overrides_from_global_default(cx: &mut TestAppCont
     cx.update(|cx| super::install_with(&t.model, Arc::new(CountingSender::default()), cx));
     for (global, choice, readable, want) in [
         (false, Some(true), true, "Alerts: default off · 1 on"),
-        (false, Some(true), false, "Alerts: off"),
+        (false, Some(true), false, "Alerts: paused"),
         (true, Some(false), true, "Alerts: default on · 1 off"),
         (true, None, true, "Alerts: on"),
         (false, None, true, "Alerts: off"),

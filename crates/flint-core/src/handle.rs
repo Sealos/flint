@@ -901,6 +901,16 @@ impl ClusterSummary {
         }
     }
 
+    /// What a session opened on this cluster now is on ([`ReadOn`]); `None` without a server or a
+    /// whole definition.
+    pub fn read_on(&self) -> Option<ReadOn> {
+        Some(ReadOn {
+            server: self.info.server.clone()?,
+            definition: self.definition,
+            fingerprint: self.fingerprint?,
+        })
+    }
+
     /// What a manual recording start of the object with `uid` (`None` for a label selector)
     /// read on this cluster now is bound to; `None` without a server or a whole definition, on
     /// which nothing is recorded.
@@ -1145,6 +1155,8 @@ pub enum Event {
     /// stopped or dismissed.
     SignInQueueChanged(Option<Arc<crate::keep_watching::SignInQueueView>>),
     ActiveChanged(Option<ClusterId>),
+    /// The active cluster left the kubeconfig files, so nothing is active any more.
+    ActiveRemoved(ClusterId),
     /// Some cluster's state changed ([`CoreHandle::cluster_status`]).
     ClusterStatusChanged,
     ConnectionChanged {
@@ -1168,6 +1180,9 @@ pub enum Event {
     SettingsChanged {
         settings: Arc<Settings>,
         error: Option<String>,
+        /// The file reads again, and only a restart applies it: `error` then says so, and nothing
+        /// in the file needs fixing.
+        restart_needed: bool,
         /// The newest Trust or Stop Trusting request whose write has finished: settings events
         /// can be merged, so a front end tells by this that one it asked for is done.
         trust_settled: u64,
@@ -1349,6 +1364,13 @@ impl CoreHandle {
         self.telemetry
             .suppressions
             .add(&self.config_dir, rule, jiff::Timestamp::now())
+    }
+
+    /// Ends the suppression [`Suppression::id`](crate::suppressions::Suppression::id) names before
+    /// it expires. `false` if it is not in force any more. Blocks on the config lock. Running
+    /// feeds wake after the atomic write, and count its problems again.
+    pub fn end_suppression(&self, id: &str) -> Result<bool, crate::settings::SettingsError> {
+        self.telemetry.suppressions.remove(&self.config_dir, id)
     }
 
     /// [`Command::RevokeBackgroundSignIn`], and the consent saved for `cluster` (#1016) removed
@@ -2520,6 +2542,25 @@ impl CoreHandle {
             Some(read_on),
             subject.into(),
             options.into(),
+        )
+    }
+
+    /// As [`CoreHandle::open_logs_read`], of the pod with `uid` only: once another has its name
+    /// the session ends, reading nothing of it.
+    pub fn open_pod_logs_read(
+        &self,
+        cluster: &str,
+        read_on: ReadOn,
+        target: crate::logs::LogTarget,
+        uid: String,
+        options: LogOptions,
+    ) -> LogSession {
+        self.open_logs_on(
+            cluster,
+            Some(Some(read_on.server.clone())),
+            Some(read_on),
+            target.into(),
+            crate::logs::SessionRead::of_pod(options, uid),
         )
     }
 

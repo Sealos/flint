@@ -67,6 +67,7 @@ fn card_with(cluster: &str, state: CardState, failing: Option<u32>, feed: &str) 
         short_kinds: vec!["deployments"],
         feed: counting.then(|| FeedId::for_test(feed)),
         problems: counting.then(|| Arc::from([])),
+        suppressed: 0,
         badge: counting.then(Default::default),
         complete: counting,
         carried: false,

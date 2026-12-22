@@ -45,7 +45,7 @@ pub use session::{
     ContainerWait, FailedHop, LogOptions, LogSince, LogSnapshot, LogState, LogSubject, LogTarget,
     MAX_STREAMS, NETWORK_FAILURES, PREVIOUS_NOT_AVAILABLE,
 };
-pub use workload::{PodSetStatus, StreamStatus};
+pub use workload::{PodSetStatus, Reading, StreamStatus};
 
 pub(crate) use pods::{KubePodSource, latest_cronjob_job, list_workload_pods};
 #[cfg(test)]

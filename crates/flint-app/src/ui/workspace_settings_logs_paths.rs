@@ -347,7 +347,7 @@ impl Workspace {
     /// or not a file, is left out and the list says why.
     /// Puts a searched kubeconfig file's path on the clipboard and marks its button "Copied" for
     /// a moment.
-    fn copy_kubeconfig_path(&mut self, path: &str, cx: &mut Context<Self>) {
+    pub(super) fn copy_kubeconfig_path(&mut self, path: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(path.to_owned()));
         self.copied_path = Some(PathBuf::from(path));
         let shown = cx.background_executor().timer(COPIED_SHOWN);
