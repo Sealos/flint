@@ -203,14 +203,18 @@ fn evaluate(
         problems.extend(classifier.helm_releases(&records));
     }
 
-    let mut suppressed = std::collections::BTreeSet::new();
-    let mut hidden_parents = std::collections::HashSet::new();
-    memory.suppressions.filter(&mut problems, now, |p| {
-        suppressed.insert(crate::alerts::key_of(p));
-        if let crate::problems::ProblemSubject::ExternalSecrets(parent) = &p.id.subject {
-            hidden_parents.insert(parent.clone());
-        }
-    });
+    let hidden = memory.suppressions.filter(&mut problems, now);
+    let mut suppressed: std::collections::BTreeSet<AlertKey> = hidden
+        .iter()
+        .map(|hidden| crate::alerts::key_of(&hidden.problem))
+        .collect();
+    let hidden_parents: std::collections::HashSet<_> = hidden
+        .iter()
+        .filter_map(|hidden| match &hidden.problem.id.subject {
+            crate::problems::ProblemSubject::ExternalSecrets(parent) => Some(parent.clone()),
+            _ => None,
+        })
+        .collect();
     let grouped_external_secrets: Vec<_> = grouped_external_secrets
         .into_iter()
         .filter_map(|(child, parent)| (!hidden_parents.contains(&parent)).then_some(child))
@@ -319,6 +323,7 @@ fn evaluate(
         kinds,
         problems: problems.into(),
         suppressed: suppressed.into_iter().collect(),
+        hidden: hidden.into(),
         partial: partial
             .into_iter()
             .filter(|kind| unchecked.contains(kind))
@@ -720,13 +725,18 @@ mod tests {
                 at,
                 ProblemWaits::default(),
             );
-            engine.suppress(&cluster, &snapshot.suppressed);
+            engine.suppress(&cluster, at, &snapshot.suppressed, snapshot.hidden_until());
             let events = engine
                 .observe(&cluster, at, snapshot.alert_snapshot())
                 .unwrap();
             assert_eq!(
                 snapshot.problem_badge().unwrap().total(),
                 snapshot.counts.known_total()
+            );
+            assert_eq!(
+                snapshot.counts.known_total() as usize + snapshot.hidden.len(),
+                1,
+                "a hidden problem is counted as hidden"
             );
             (snapshot.counts.known_total(), events)
         };
@@ -849,7 +859,8 @@ mod tests {
         assert_eq!(after.suppressed, vec![open[0].key.clone()]);
         // covers #1309: suppressed is not healthy, so Compare does not offer this cluster.
         assert!(!healthy(&after));
-        engine.suppress(&cluster, &after.suppressed);
+        assert_eq!(after.hidden.len(), 3, "each hidden pod counts");
+        engine.suppress(&cluster, now(), &after.suppressed, after.hidden_until());
         assert!(engine.open(&cluster).is_empty());
         stores.pods.replace(Vec::new());
         assert!(healthy(&pass(&stores)), "healthy once its pods recovered");

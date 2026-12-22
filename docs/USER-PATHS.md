@@ -641,6 +641,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **Then** the dashboard shows counts of failing pods, not-ready nodes, recent Warning events, pending PVCs, failed Jobs
   and workloads short of replicas, plus separate counts for HPA, KEDA, Karpenter and External Secrets problems when
   present (UP-133, UP-136, UP-137, UP-141). Clicking a count opens a list filtered to the relevant objects. Counts update live.
+- Under the counts, the problems are listed most severe first, those of one controller as one row with their number.
+  The top 20 rows show, and View all shows the rest. Suppressed problems are in neither, so the list says how many
+  there are and **Show Suppressed** opens them (UP-124).
 - Tests: unit (problem rules), ui, e2e (fake API server).
 
 ### UP-66 See how full the cluster is
@@ -964,6 +967,11 @@ Deferred until cluster sets are scheduled (#199).
   When the alert matches a live problem, its menu also offers the problem row's Logs, Previous Logs and Record actions where supported.
   Snoozing removes only that entry from the badge until the snooze ends. New problems still notify.
   **Acknowledge All** applies across clusters, including alerts hidden by filters.
+- Below the alerts, **Suppressed** lists every suppression in force with its cluster, target, reason, author, local
+  expiry time and the time left, and follows the filters, except Time. **End Suppression** ends one at once: its
+  problems are counted again, and an alert already told before is listed as open again with no new notification,
+  unless I had acknowledged it myself. A problem that started while suppressed is told, and so is one still there
+  when its suppression expires.
 - Alert history includes clusters with alerts off and lasts up to 30 days, subject to limits of 4096 events
   and 4 MiB on disk. A problem that returns on the same object after resolution counts as a recurrence.
   Each entry says when it was raised. One from an earlier run says so too, keeps its acknowledgement and
@@ -1080,6 +1088,8 @@ Deferred until cluster sets are scheduled (#199).
 - On Home, View all shows the rows past the top 20, and Show only the top 20 goes back. An empty list says "No
   problems found." only when every watched cluster was fully checked; otherwise it says "No problems in the parts
   that could be checked." and names the clusters without data or read in part.
+- Suppressed problems are in no row or count. Home's health line and the list's status say how many there are, and
+  open the Suppressed list in Alerts (UP-124). A cluster with any is never folded among the healthy ones.
 - I can press Up and Down to reach problem rows and Enter to open the object in its cluster. A group opens its
   owner. A problem disappears when it clears.
 - Each row has a menu, from its button beside the row's text or Shift-F10 (the Menu key) on the focused row: Open,

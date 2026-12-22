@@ -18,6 +18,8 @@ With an empty search, recent picks come first, followed by the remaining cluster
 
 Cmd-Shift-M (Ctrl-Shift-M on Linux) opens Go to Problem across watched clusters. Critical problems come before
 warnings, newest first within each severity. Type to filter and press Enter to open the selected object or Helm release.
+Below the rows it says how many watched clusters were checked and how many problems are suppressed, and names the
+clusters that could not be checked in full. Each of those has a row too, which opens the cluster.
 
 Cmd-Alt-] and Cmd-Alt-[ (Ctrl-Alt-] and Ctrl-Alt-[ on Linux) open the next and previous problem in that order.
 Both wrap around and return focus to the workspace. Separate container problems in one Pod are separate stops.

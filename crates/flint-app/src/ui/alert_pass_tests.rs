@@ -8,7 +8,7 @@ use flint_core::handle::{ClusterSummary, ConnectionState};
 use flint_core::incident_history::{self, IncidentDelivery, IncidentStore};
 use flint_core::problems::{Problem, ProblemSubject};
 use flint_core::settings::SETTINGS_FILE;
-use flint_core::suppressions::{Scope, Suppression};
+use flint_core::suppressions::{HiddenProblem, Scope, Suppression};
 use flint_core::telemetry::{Availability, TelemetrySnapshot};
 use flint_core::thresholds::{ThresholdMetric, ThresholdOverrides, Thresholds};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
@@ -314,6 +314,107 @@ fn a_problem_suppressed_while_a_pass_runs_is_not_told_until_the_rule_goes() {
     let pass = [input(&prod, feed_of(&both, &discovery))];
     assert_eq!(tracker.observe(&pass, at(660)).len(), 1);
     assert_eq!(raises(&tracker), 2);
+}
+
+/// `rule` in force until `until`, with its feed hiding `problem`.
+fn hiding(problem: &Problem, until: i64, now: i64) -> (Suppression, TelemetrySnapshot) {
+    let rule = Suppression {
+        expires_at: at(until),
+        ..rule(problem)
+    };
+    let mut hidden = snapshot(PROD, Vec::new(), at(now));
+    hidden.suppressed.push(key(problem));
+    hidden.hidden = [HiddenProblem {
+        problem: problem.clone(),
+        until: at(until),
+    }]
+    .into();
+    (rule, hidden)
+}
+
+#[test]
+fn ending_a_suppression_early_opens_the_alert_again_and_sends_nothing() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let n1 = bad_node(PROD, "n1");
+    let shown = snapshot(PROD, vec![n1.clone()], at(700));
+    let (rule, hidden) = hiding(&n1, 5000, 620);
+    // Its feed hides it, or has yet to follow the rule.
+    for reading in [&hidden, &shown] {
+        for by_person in [false, true] {
+            let mut tracker = tracker();
+            let first = raised(&mut tracker, &prod, "n1");
+            if by_person {
+                tracker.acknowledge(&first.tag);
+            }
+            let with_rule = TrackerInput {
+                rules: vec![rule.clone()],
+                ..input(&prod, feed_of(reading, &discovery))
+            };
+            assert!(tracker.observe(&[with_rule], at(620)).is_empty());
+            assert_eq!(tracker.unacknowledged_count(), 0);
+
+            // The rule goes first, and the feed follows a moment later.
+            let lagging = [input(&prod, feed_of(&hidden, &discovery))];
+            assert!(tracker.observe(&lagging, at(690)).is_empty());
+            assert_eq!(tracker.unacknowledged_count(), 0);
+            let ended = [input(&prod, feed_of(&shown, &discovery))];
+            assert!(
+                tracker.observe(&ended, at(700)).is_empty(),
+                "nothing is told"
+            );
+            assert_eq!(raises(&tracker), 1, "it is the same incident");
+            // What a person acknowledged stays so.
+            assert_eq!(tracker.unacknowledged_count(), usize::from(!by_person));
+
+            // Its recovery is still told.
+            let calm = snapshot(PROD, Vec::new(), at(720));
+            let calm = [input(&prod, feed_of(&calm, &discovery))];
+            assert!(tracker.observe(&calm, at(720)).is_empty());
+            assert_eq!(tracker.observe(&calm, at(1400)).len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_problem_that_outlasts_its_suppression_is_told_again() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let n1 = bad_node(PROD, "n1");
+    let (rule, hidden) = hiding(&n1, 700, 620);
+    let mut tracker = tracker();
+    raised(&mut tracker, &prod, "n1");
+    let with_rule = TrackerInput {
+        rules: vec![rule],
+        ..input(&prod, feed_of(&hidden, &discovery))
+    };
+    assert!(tracker.observe(&[with_rule], at(620)).is_empty());
+    let shown = snapshot(PROD, vec![n1], at(700));
+    let expired = [input(&prod, feed_of(&shown, &discovery))];
+    assert_eq!(tracker.observe(&expired, at(700)).len(), 1);
+    assert_eq!((raises(&tracker), tracker.unacknowledged_count()), (2, 1));
+}
+
+#[test]
+fn a_suppression_ended_while_a_pass_runs_leaves_the_alert_open() {
+    let prod = connected(PROD);
+    let discovery = complete();
+    let n1 = bad_node(PROD, "n1");
+    let (rule, hidden) = hiding(&n1, 5000, 620);
+    let mut tracker = tracker();
+    let first = raised(&mut tracker, &prod, "n1");
+    let with_rule = || TrackerInput {
+        rules: vec![rule.clone()],
+        ..input(&prod, feed_of(&hidden, &discovery))
+    };
+    assert!(tracker.observe(&[with_rule()], at(620)).is_empty());
+    assert!(tracker.find(&first.tag).unwrap().acknowledged);
+    let judged = tracker.start(&[with_rule()], at(640));
+    let shown = snapshot(PROD, vec![n1.clone()], at(641));
+    let ended = [input(&prod, feed_of(&shown, &discovery))];
+    assert!(tracker.finish(judged, &ended).is_none());
+    assert!(tracker.observe(&ended, at(641)).is_empty());
+    assert_eq!((raises(&tracker), tracker.unacknowledged_count()), (1, 1));
 }
 
 #[test]

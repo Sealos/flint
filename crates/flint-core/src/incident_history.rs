@@ -99,6 +99,8 @@ pub struct Incident {
     pub body: String,
     pub delivery: IncidentDelivery,
     pub acknowledged: bool,
+    /// Acknowledged by a suppression and not by a person: ending it takes that back.
+    pub suppressed: bool,
     pub snoozed_until: Option<Timestamp>,
     /// Its `cluster` (a fleet summary's `first`) is [`Self::cluster`].
     pub event: AlertEvent,
@@ -131,6 +133,8 @@ struct Record {
     body: String,
     delivery: IncidentDelivery,
     acknowledged: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    suppressed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     snoozed_until: Option<String>,
     event: EventRecord,
@@ -215,6 +219,7 @@ impl Record {
             body: incident.body.clone(),
             delivery: incident.delivery,
             acknowledged: incident.acknowledged,
+            suppressed: incident.suppressed,
             snoozed_until: incident.snoozed_until.map(|until| until.to_string()),
             event,
         }
@@ -324,6 +329,7 @@ impl Record {
             body: self.body,
             delivery: self.delivery,
             acknowledged: self.acknowledged,
+            suppressed: self.suppressed,
             snoozed_until,
             event,
         })
@@ -623,19 +629,21 @@ fn merged(held: &HashSet<String>, ours: Vec<Incident>, theirs: Vec<Incident>) ->
     merged
 }
 
-/// Of two copies of one incident, the one changed more often. An acknowledgement is never
-/// taken back, so either copy's counts.
+/// Of two copies of one incident, the one changed more often. A person's acknowledgement is never
+/// taken back, so either copy's counts. A suppression's is, when it is ended early.
 fn newer(ours: Incident, theirs: Incident) -> Incident {
-    let acknowledged = ours.acknowledged || theirs.acknowledged;
+    let by_person = |i: &Incident| i.acknowledged && !i.suppressed;
+    let by_person = by_person(&ours) || by_person(&theirs);
     let recording = ours.recording.or(theirs.recording);
     let mut newer = if theirs.revision > ours.revision {
         theirs
     } else {
         ours
     };
-    newer.acknowledged = acknowledged;
+    newer.acknowledged |= by_person;
+    newer.suppressed &= !by_person;
     newer.recording = newer.recording.or(recording);
-    if acknowledged {
+    if newer.acknowledged {
         newer.snoozed_until = None;
     }
     newer

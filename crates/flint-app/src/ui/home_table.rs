@@ -274,7 +274,9 @@ pub(super) fn partition_healthy(watched: &[WatchedCard<'_>]) -> (Vec<usize>, Vec
     let mut attention = Vec::new();
     let mut healthy = Vec::new();
     for (index, item) in watched.iter().enumerate() {
-        if is_healthy_checked(item) {
+        // One with suppressed problems stays in view: the fold would call it healthy.
+        let suppressed = item.card.is_some_and(|home| home.card.suppressed > 0);
+        if is_healthy_checked(item) && !suppressed {
             healthy.push(index);
         } else {
             attention.push(index);
@@ -1565,6 +1567,19 @@ mod tests {
         assert!(matches_name("kind-alpha", "kind-alpha", "ka"));
         assert!(!matches_name("staging", "Staging", "prd"));
         assert!(matches_name("staging", "Staging", "   "));
+    }
+
+    #[test]
+    fn a_cluster_with_suppressed_problems_is_not_folded_as_healthy() {
+        let healthy = make_card("a", CardState::Live, Some(Vec::new()));
+        let mut hidden = make_card("b", CardState::Live, Some(Vec::new()));
+        hidden.card.suppressed = 2;
+        assert_eq!(hidden.card.note().as_deref(), Some("2 suppressed."));
+        let items = vec![
+            watched("a", "a", watching(), Some(&healthy)),
+            watched("b", "b", watching(), Some(&hidden)),
+        ];
+        assert_eq!(partition_healthy(&items), (vec![1], vec![0]));
     }
 
     #[test]

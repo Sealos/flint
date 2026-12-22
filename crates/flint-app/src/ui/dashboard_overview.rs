@@ -8,12 +8,14 @@ use std::cmp::Reverse;
 
 use flint_core::metrics::{Share, Usage, share};
 pub use flint_core::problem_list::MAX_PROBLEM_ROWS;
+use flint_core::problem_list::{self, ClusterInput};
 use flint_core::problems::{
-    Problem, ProblemDetail, ProblemSeverity, ProblemSubject, WorkloadKind, describe,
+    Problem, ProblemDetail, ProblemKind, ProblemSeverity, ProblemSubject, WorkloadKind, describe,
 };
 use flint_core::telemetry::{ClusterCapacity, Inventory, NodeCapacity, UsageRead, VersionCheck};
 
 use super::super::registry::{OpenObject, OpenView};
+use super::cross_cluster::problem_target;
 use super::{NO_VALUE, cleaned, format_cpu, format_memory};
 
 /// The most nodes in the allocation table.
@@ -45,27 +47,32 @@ pub enum ProblemsPanel {
     /// Nothing could be read.
     Unknown,
     Rows {
-        /// Most severe first, at most [`MAX_PROBLEM_ROWS`], out of `total`.
+        /// Every row, most severe first. The view shows the top [`MAX_PROBLEM_ROWS`] until asked
+        /// for all.
         rows: Vec<ProblemRow>,
-        total: usize,
         /// Problems left out because they may still settle by themselves.
         settling: usize,
+        /// Problems left out because a suppression hides them.
+        suppressed: usize,
         /// Some problem kinds could not be read.
         incomplete: bool,
     },
 }
 
-/// One problem and the object it opens.
+/// The problems of one kind under one controller, or on one object, and what the row opens.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProblemRow {
     pub severity: ProblemSeverity,
     pub summary: &'static str,
     /// The limit or condition message the summary is shown with.
     pub detail: Option<ProblemDetail>,
-    /// `Pod shop/web-0 (app)`.
+    /// `Pod shop/web-0 (app)`, or `Deployment shop/web` for several of its pods.
     pub object: String,
     pub open: OpenObject,
+    /// ExternalSecrets behind an External Secrets problem.
     pub affected: usize,
+    /// How many problems the row stands for.
+    pub problems: usize,
 }
 
 impl ProblemRow {
@@ -78,7 +85,8 @@ impl ProblemRow {
         format!("{severity}: {} on {}", self.description(), self.object)
     }
 
-    /// The summary with its detail, cleaned for display, and the count of affected objects.
+    /// The summary with its detail, cleaned for display, and the count of affected objects or of
+    /// the problems grouped.
     pub fn description(&self) -> std::borrow::Cow<'static, str> {
         let described = match describe(self.summary, self.detail.as_ref()) {
             std::borrow::Cow::Owned(text) => cleaned(&text).into(),
@@ -86,6 +94,8 @@ impl ProblemRow {
         };
         if self.affected > 0 {
             format!("{described} ({} affected)", self.affected).into()
+        } else if self.problems > 1 {
+            format!("{described} ({} problems)", self.problems).into()
         } else {
             described
         }
@@ -174,26 +184,16 @@ impl OpenScope {
     }
 }
 
-fn problem_row(problem: &Problem, scope: &OpenScope) -> ProblemRow {
-    let (kind, _, namespace, name) = subject_parts(&problem.id.subject);
-    ProblemRow {
-        severity: problem.severity(),
-        summary: problem.summary(),
-        detail: problem.detail.clone(),
-        object: subject_label(&problem.id.subject),
-        open: scope.object(kind.to_owned(), namespace, name),
-        affected: problem.affected,
-    }
-}
-
-/// The problems to list: most severe, then newest, then by name. `problems` are those the tiles
-/// count ([`TelemetrySnapshot::counted_problems`]); the `settling` ones still in their hold-down
-/// are only counted apart.
+/// The problems to list: one row per controller and kind of problem, or per object with no known
+/// controller, as Home groups them. Most severe first, then newest, then by name. `problems` are
+/// those the tiles count ([`TelemetrySnapshot::counted_problems`]); the `settling` ones still in
+/// their hold-down and the `suppressed` ones are only counted apart.
 ///
 /// [`TelemetrySnapshot::counted_problems`]: flint_core::telemetry::TelemetrySnapshot::counted_problems
-pub fn problems_panel<'a>(
-    problems: impl IntoIterator<Item = &'a Problem>,
+pub fn problems_panel(
+    problems: &[Problem],
     settling: usize,
+    suppressed: usize,
     readable: bool,
     incomplete: bool,
     scope: &OpenScope,
@@ -202,27 +202,43 @@ pub fn problems_panel<'a>(
     if !readable {
         return ProblemsPanel::Unknown;
     }
-    let mut listed: Vec<&Problem> = problems.into_iter().collect();
-    let total = listed.len();
-    listed.sort_by_cached_key(|problem| {
-        let (kind, _, namespace, name) = subject_parts(&problem.id.subject);
-        (
-            flint_core::problem_list::rank(problem, now),
-            kind,
-            namespace.to_owned(),
-            name.to_owned(),
-            problem.id.kind,
-        )
-    });
+    let cluster = &scope.cluster;
+    let input = ClusterInput::Covered { cluster, problems };
     ProblemsPanel::Rows {
-        rows: listed
+        rows: problem_list::build_capped([input], now, usize::MAX)
+            .rows
             .into_iter()
-            .take(MAX_PROBLEM_ROWS)
-            .map(|problem| problem_row(problem, scope))
+            .map(|row| {
+                let (object, open) = problem_target(&row, scope.server.clone());
+                let external_secrets = matches!(row.kind, ProblemKind::ExternalSecrets(..));
+                ProblemRow {
+                    severity: row.severity,
+                    summary: row.summary,
+                    detail: row.detail,
+                    object,
+                    open,
+                    affected: if external_secrets { row.count } else { 0 },
+                    problems: if external_secrets { 1 } else { row.count },
+                }
+            })
             .collect(),
-        total,
         settling,
+        suppressed,
         incomplete,
+    }
+}
+
+/// "2 suppressed.": what a view says beside counts that leave suppressed problems out.
+pub(in crate::ui) fn suppressed_note(suppressed: usize) -> String {
+    format!("{suppressed} suppressed.")
+}
+
+/// `text`, a sentence about the problems found, with how many more are suppressed: "No problems
+/// found (2 suppressed).", so it never reads as an all-clear.
+pub(in crate::ui) fn with_suppressed(text: &str, suppressed: usize) -> String {
+    match suppressed {
+        0 => text.to_owned(),
+        n => format!("{} ({n} suppressed).", text.trim_end_matches('.')),
     }
 }
 
@@ -922,3 +938,7 @@ mod tests {
         assert_eq!(panel.version, "Unknown");
     }
 }
+
+#[cfg(test)]
+#[path = "dashboard_overview_tests.rs"]
+mod problem_tests;

@@ -601,7 +601,7 @@ async fn problem_keys_follow_severity_across_watched_clusters_and_wrap(cx: &mut 
             );
             assert_eq!(
                 ws.home.cursor.as_ref(),
-                Some(&ws.problem_choices(cx)[index].value)
+                Some(&ws.problem_choices(cx).0[index].value)
             );
             if cluster == "kind-beta" {
                 assert_eq!(ws.list.as_ref().unwrap().read(cx).kind().plural(), "pods");
@@ -619,7 +619,108 @@ async fn problem_keys_follow_severity_across_watched_clusters_and_wrap(cx: &mut 
         assert!(ws.palette_view().is_none());
         assert_eq!(
             ws.home.cursor.as_ref(),
-            Some(&ws.problem_choices(cx)[1].value)
+            Some(&ws.problem_choices(cx).0[1].value)
         );
     });
+}
+
+/// The keep-watching state of `clusters`, each as its status says.
+fn watch(cx: &mut TestAppContext, t: &TestWorkspace, clusters: &[(&str, KeepWatching)]) {
+    t.model.update(cx, |model, cx| {
+        let of = |status| KeepWatchView {
+            status,
+            sign_in: BackgroundSignIn::NotNeeded,
+            command: None,
+            shown_sign_in: None,
+            definition: Some(1),
+            refusal: None,
+            may_need_browser: false,
+            waiting_turn: false,
+            feed_up: status == KeepWatching::Watching,
+            connect_failure: None,
+            retry_at: None,
+            session: None,
+            saved: true,
+            route: None,
+            grant_route: None,
+            credential: None,
+        };
+        let views = clusters
+            .iter()
+            .map(|(name, status)| ((*name).to_owned(), of(*status)));
+        model.set_keep_watching_for_test(views.collect());
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn picker(cx: &mut TestAppContext, t: &TestWorkspace) -> crate::ui::view_state::PaletteState {
+    t.press(cx, "secondary-shift-m");
+    let state = t.workspace.read_with(cx, |ws, cx| {
+        ws.palette_view().unwrap().read(cx).view_state()
+    });
+    t.press(cx, "escape");
+    state
+}
+
+/// What Next Problem says when it opens nothing.
+fn next_refusal(cx: &mut TestAppContext, t: &TestWorkspace) -> String {
+    t.press(cx, "secondary-alt-]");
+    t.workspace
+        .read_with(cx, |ws, _| ws.action_error.clone())
+        .expect("it says why")
+}
+
+#[gpui_kit::test]
+async fn go_to_problem_says_when_no_cluster_is_watched(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch(cx, &t, &[]);
+    let state = picker(cx, &t);
+    assert!(state.rows.is_empty());
+    let footer = state.footer.unwrap();
+    assert!(footer.starts_with("No clusters are watched."), "{footer}");
+    assert_eq!(next_refusal(cx, &t), footer);
+}
+
+#[gpui_kit::test]
+async fn go_to_problem_names_a_cluster_it_could_not_check(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = home_with_a_row(cx, dir.path()).await;
+    let both = [
+        ("kind-alpha", KeepWatching::Watching),
+        ("kind-beta", KeepWatching::SignInNeeded),
+    ];
+    watch(cx, &t, &both);
+    let state = picker(cx, &t);
+    assert_eq!(
+        state.footer.as_deref(),
+        Some("Checked 1 of 2 watched clusters. Not checked: kind-beta (sign-in needed).")
+    );
+    assert_eq!(state.rows.len(), 2, "{:?}", state.rows);
+    assert!(state.rows[0].label.contains("demo/web"));
+    assert_eq!(state.rows[1].label, "kind-beta · Not checked");
+
+    // With no problem elsewhere, neither reads as an all-clear.
+    let server = row(cx, &t).object.server.unwrap();
+    let mut calm = problem_card("kind-alpha", server, Vec::new());
+    calm.card.suppressed = 1;
+    t.workspace
+        .update(cx, |ws, cx| ws.show_home_cards_for_test(vec![calm], cx));
+    let text = "No problems in what could be checked. Checked 1 of 2 watched clusters. \
+                Not checked: kind-beta (sign-in needed). 1 suppressed.";
+    let state = picker(cx, &t);
+    assert_eq!(state.footer.as_deref(), Some(text));
+    assert_eq!(state.rows.len(), 1);
+    assert_eq!(next_refusal(cx, &t), text);
+
+    // Its row opens the cluster, as the sidebar does.
+    t.press(cx, "secondary-shift-m");
+    t.type_text(cx, "beta");
+    t.press(cx, "enter");
+    let workspace = t.workspace.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        workspace.read(cx).shown_cluster() == Some("kind-beta")
+    })
+    .await;
 }

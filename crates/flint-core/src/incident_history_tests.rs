@@ -38,6 +38,7 @@ fn incident(cluster: &str, minute: i64, event: AlertEvent) -> Incident {
         body: format!("Node is not ready: n{minute}"),
         delivery: IncidentDelivery::Off,
         acknowledged: false,
+        suppressed: false,
         snoozed_until: None,
         event,
     }
@@ -469,6 +470,30 @@ fn the_copy_changed_more_often_wins_and_an_acknowledgement_stays() {
     theirs.acknowledged = false;
     theirs.revision = 4;
     assert_eq!(newer(ours, theirs.clone()), theirs);
+}
+
+#[test]
+fn an_acknowledgement_by_a_suppression_ends_with_it_and_a_persons_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut closed = plain("prod", 0);
+    (closed.acknowledged, closed.suppressed, closed.revision) = (true, true, 1);
+    IncidentStore::new(dir.path())
+        .save(1, vec![closed.clone()])
+        .unwrap();
+    assert_eq!(load(dir.path()), [closed.clone()]);
+    let mut open = plain("prod", 0);
+    open.revision = 2;
+    IncidentStore::new(dir.path())
+        .save(1, vec![open.clone()])
+        .unwrap();
+    assert_eq!(load(dir.path()), [open.clone()]);
+
+    let mut person = plain("prod", 0);
+    (person.acknowledged, person.revision) = (true, 1);
+    assert!(newer(open, person.clone()).acknowledged);
+    closed.revision = 3;
+    let kept = newer(person, closed);
+    assert!(kept.acknowledged && !kept.suppressed);
 }
 
 #[test]

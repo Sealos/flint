@@ -289,7 +289,7 @@ pub(crate) fn evaluate<'a>(
             )
         })
         .collect();
-    suppressions.filter(&mut problems, now, |_| {});
+    suppressions.filter(&mut problems, now);
     let mut found = summariser
         .tally(
             &ProblemSnapshot {

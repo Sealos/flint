@@ -37,7 +37,7 @@ use flint_core::alerts::{
 };
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::problems::{Problem, ProblemKind};
-use flint_core::suppressions::Suppression;
+use flint_core::suppressions::{Suppression, hidden_until};
 use flint_core::telemetry::{Availability, KeptCoverage, TelemetrySnapshot};
 use flint_core::thresholds::Thresholds;
 use gpui_kit::Task;
@@ -268,6 +268,9 @@ struct Found {
     checked: BTreeSet<Arc<str>>,
     /// The tag of each alert in the inbox whose problem is suppressed.
     suppressed: Vec<String>,
+    /// The alerts whose suppression was ended early while their problem goes on: the inbox lists
+    /// them as open again, and nothing is sent.
+    reopened: Vec<(Arc<str>, AlertKey)>,
 }
 
 /// A pass under way.
@@ -436,6 +439,9 @@ impl AlertJudge {
                 // Its expected outage ended unreported, or it was never admitted.
                 self.origins.remove(&input.cluster);
             }
+            let returned = self.engine_of(&input.cluster).take_returned(&input.cluster);
+            let returned = returned.into_iter();
+            (found.reopened).extend(returned.map(|key| (Arc::clone(&input.cluster), key)));
             let events = events.into_iter();
             found
                 .events
@@ -490,7 +496,12 @@ impl AlertJudge {
             checked.insert(Arc::clone(&input.cluster));
         }
         let engine = self.engine_of(&input.cluster);
-        engine.suppress(&input.cluster, &shown.suppressed);
+        engine.suppress(
+            &input.cluster,
+            now,
+            &shown.suppressed,
+            shown.hidden.iter().copied(),
+        );
         if matches!(snapshot.alert_snapshot(), ClusterSnapshot::Unavailable) {
             return self.unavailable(input, reading, now);
         }
@@ -575,6 +586,8 @@ impl AlertJudge {
 struct Shown<'a> {
     problems: Cow<'a, [Problem]>,
     suppressed: Cow<'a, [AlertKey]>,
+    /// The problems hidden, and when each counts again.
+    hidden: Vec<(&'a Problem, Timestamp)>,
     unverified: Cow<'a, [AlertKey]>,
 }
 
@@ -591,28 +604,38 @@ impl<'a> Shown<'a> {
         let mut shown = Self {
             problems: Cow::Borrowed(&snapshot.problems),
             suppressed: Cow::Borrowed(&snapshot.suppressed),
+            hidden: snapshot.hidden_until().collect(),
             unverified: Cow::Borrowed(&snapshot.unverified),
         };
         if rules_changed && !snapshot.suppressed.is_empty() {
+            shown.hidden.clear();
             let hidden = std::mem::take(&mut shown.suppressed);
             shown.unverified.to_mut().extend_from_slice(&hidden);
         }
         let server = input.origin.pin.server.as_deref();
-        let hides = |problem: &Problem| {
-            server.is_some_and(|server| {
-                (input.rules.iter()).any(|rule| rule.matches(server, problem, now))
-            })
-        };
-        if input.rules.is_empty() || !snapshot.problems.iter().any(hides) {
+        let hides = |problem: &Problem| hidden_until(&input.rules, server?, problem, now);
+        if input.rules.is_empty() || !snapshot.problems.iter().any(|p| hides(p).is_some()) {
             return shown;
         }
-        let (hidden, open): (Vec<_>, Vec<_>) = snapshot.problems.iter().cloned().partition(hides);
+        let (mut hidden, mut open) = (Vec::new(), Vec::new());
+        for problem in snapshot.problems.iter() {
+            match hides(problem) {
+                Some(until) => {
+                    shown.hidden.push((problem, until));
+                    hidden.push(problem);
+                }
+                None => open.push(problem.clone()),
+            }
+        }
         let key = |problem: &Problem| {
             AlertKey::of(problem.kind(), &problem.id.subject, problem.owner.as_ref())
         };
         // Several problems can share one alert. It stays open while any of them shows.
         let keys: HashSet<AlertKey> = open.iter().map(key).collect();
-        let hidden = hidden.iter().map(key).filter(|key| !keys.contains(key));
+        let hidden = hidden
+            .into_iter()
+            .map(key)
+            .filter(|key| !keys.contains(key));
         shown.suppressed.to_mut().extend(hidden);
         shown.problems = Cow::Owned(open);
         shown
@@ -631,6 +654,9 @@ impl Found {
             return;
         }
         let keys: HashSet<&AlertKey> = suppressed.iter().collect();
+        // Suppressed again since an earlier reading of the same pass.
+        self.reopened
+            .retain(|(cluster, key)| *cluster != input.cluster || !keys.contains(key));
         let server = input.origin.pin.server.as_deref();
         self.suppressed.extend(
             unacknowledged
@@ -696,7 +722,7 @@ impl AlertTracker {
         let found = std::mem::take(&mut judged.found);
         self.checked = found.checked;
         for tag in found.suppressed {
-            self.acknowledge(&tag);
+            self.close_suppressed(&tag);
             if self
                 .find(&tag)
                 .is_some_and(|entry| entry.delivery == Delivery::AwaitingPermission)
@@ -705,6 +731,11 @@ impl AlertTracker {
             }
         }
         let clusters = judged.seen.view.by_cluster();
+        for (cluster, key) in found.reopened {
+            if let Some(of) = clusters.get(&*cluster) {
+                self.reopen_suppressed(&cluster, of.origin.pin.server.as_deref(), &key);
+            }
+        }
         let mut sent = Vec::new();
         for (cluster, event, now) in found.events {
             let Some(of) = clusters.get(&*cluster) else {

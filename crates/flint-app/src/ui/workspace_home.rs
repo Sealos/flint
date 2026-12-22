@@ -496,6 +496,12 @@ impl Workspace {
         }
     }
 
+    pub(in crate::ui) fn alert_filters_mut(
+        &mut self,
+    ) -> Option<&mut crate::ui::alert_center::inbox::Filters> {
+        self.home.alerts.as_mut()
+    }
+
     /// Initializes the "Since you last looked" cutoff from `state.toml` and current window focus.
     pub(super) fn init_home_last_looked(&mut self, window: &Window) {
         self.home.since_last_looked = self.ui_state.last_looked_at();
@@ -787,6 +793,7 @@ impl Workspace {
             self.refresh_home_recordings(cx);
         }
         self.show_home_target(window, cx);
+        self.reveal_suppressed(window, cx);
     }
 
     /// Whether the main area shows the home screen: opened from the Home entry, or in place of

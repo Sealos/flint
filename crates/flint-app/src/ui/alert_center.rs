@@ -611,6 +611,8 @@ pub struct RecentAlert {
     /// and notification delivery are independent, so each new event notifies with a fresh,
     /// unacknowledged tag.
     pub acknowledged: bool,
+    /// A suppression acknowledged it, not a person.
+    suppressed: bool,
     pub snoozed_until: Option<Timestamp>,
     /// When it was raised.
     pub at: Timestamp,
@@ -667,6 +669,7 @@ impl RecentAlert {
             body: self.notification.body.clone(),
             delivery: self.delivery.stored(),
             acknowledged: self.acknowledged,
+            suppressed: self.suppressed,
             snoozed_until: self.snoozed_until,
             event: self.event.clone(),
         })
@@ -689,6 +692,7 @@ impl RecentAlert {
             origin,
             delivery,
             acknowledged,
+            suppressed: false,
             snoozed_until: None,
             at,
             history: IncidentHistory::new(at),
@@ -837,6 +841,7 @@ impl AlertTracker {
                 Delivery::Off
             },
             acknowledged: false,
+            suppressed: false,
             snoozed_until: None,
             at: now,
             history: IncidentHistory::new(now),
@@ -915,6 +920,7 @@ impl AlertTracker {
                 origin,
                 delivery: Delivery::restored(incident.delivery),
                 acknowledged: incident.acknowledged,
+                suppressed: incident.suppressed,
                 snoozed_until: incident.snoozed_until,
                 at: incident.at,
                 history: incident.history,
@@ -984,6 +990,28 @@ impl AlertTracker {
         alert.acknowledged = true;
         alert.snoozed_until = None;
         changed
+    }
+
+    /// Acknowledges an entry whose problem is suppressed.
+    fn close_suppressed(&mut self, tag: &str) {
+        if self.acknowledge(tag)
+            && let Some(alert) = self.recent.iter_mut().find(|r| r.notification.tag == tag)
+        {
+            alert.suppressed = true;
+        }
+    }
+
+    /// Lists the newest raise of `key` as open again if a suppression closed it: that was ended
+    /// early, and the problem goes on. One a person acknowledged stays acknowledged.
+    fn reopen_suppressed(&mut self, cluster: &str, server: Option<&str>, key: &AlertKey) {
+        let newest = self.recent.iter_mut().rev().find(|r| {
+            r.belongs(cluster, server)
+                && matches!(&r.event, AlertEvent::Raised(alert) if alert.key == *key)
+        });
+        if let Some(alert) = newest.filter(|alert| alert.suppressed) {
+            (alert.acknowledged, alert.suppressed) = (false, false);
+            alert.changed();
+        }
     }
 
     fn bulk_action(&self) -> AcknowledgeAllAlerts {

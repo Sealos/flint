@@ -83,6 +83,8 @@ use std::sync::Arc;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
+mod hidden;
+
 use crate::external_secrets::EsKind;
 use crate::problems::{
     ExternalSecretsIssue, HelmIssue, Problem, ProblemId, ProblemKind, ProblemOwner,
@@ -878,6 +880,8 @@ impl RateWindow {
 #[derive(Clone, Debug)]
 struct ClusterState {
     tracked: HashMap<Arc<AlertKey>, Tracked>,
+    /// What was known of the groups a suppression hides.
+    hidden: hidden::HiddenAlerts,
     /// The kinds of problem that have had their first check.
     baselined: HashSet<ProblemKind>,
     /// Targets that could not be verified when their kind had its first check: a problem found
@@ -1094,6 +1098,7 @@ impl ClusterState {
     fn new(now: Timestamp) -> Self {
         Self {
             tracked: HashMap::new(),
+            hidden: hidden::HiddenAlerts::default(),
             baselined: HashSet::new(),
             baseline_pending: HashSet::new(),
             baseline_partial: HashSet::new(),
@@ -1178,16 +1183,6 @@ impl AlertEngine {
         self.config.coverage_loss_after = delay;
     }
 
-    /// Suppression is not a recovery. Forget these groups without sending a resolution,
-    /// so the next observation after expiry can raise a fresh alert.
-    pub fn suppress(&mut self, cluster: &str, keys: &[AlertKey]) {
-        if let Some(state) = self.clusters.get_mut(cluster) {
-            for key in keys {
-                state.tracked.remove(key);
-            }
-        }
-    }
-
     /// Whether `cluster` has history here.
     pub fn tracks(&self, cluster: &str) -> bool {
         self.clusters.contains_key(cluster)
@@ -1198,6 +1193,7 @@ impl AlertEngine {
     pub fn mark_unknown(&mut self, cluster: &str) {
         if let Some(state) = self.clusters.get_mut(cluster) {
             state.unavailable_since = None;
+            state.hidden.mark_unknown();
             for entry in state.tracked.values_mut() {
                 entry.status = Status::Unknown;
             }
@@ -1388,6 +1384,7 @@ impl AlertEngine {
         state.clamp_times(now);
         state.window.roll(now, self.config.burst_window);
         self.fleet.roll(now, &self.config);
+        state.hidden.mark_unknown();
         for entry in state.tracked.values_mut() {
             entry.status = Status::Unknown;
         }
@@ -1451,6 +1448,7 @@ impl AlertEngine {
             });
         }
 
+        hidden::settle(state, cluster, pass, &coverage, &unverified, now, &config);
         let waiting = update_hold_downs(state, cluster, problems, &coverage, now, &config);
         let (seen, mut untracked) = group(cluster, problems, unchecked, &waiting);
         let resolved = update_tracked(state, &seen, &coverage, &unverified, now, config.cooldown);

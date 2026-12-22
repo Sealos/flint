@@ -82,6 +82,7 @@ use crate::metrics_trend::TrendStore;
 use crate::problem_objects::{KindTally, ObjectKind, ProblemObjects, SeverityCounts};
 use crate::problems::{Problem, ProblemId, ProblemKind, ProblemWaits};
 use crate::rollout::Rollout;
+use crate::suppressions::HiddenProblem;
 
 pub(crate) use board::CarryAs;
 pub(crate) use board::TelemetryBoard;
@@ -309,6 +310,9 @@ pub struct TelemetrySnapshot {
     pub problems: Arc<[Problem]>,
     /// Fully suppressed groups to retire silently from alert tracking.
     pub suppressed: Vec<AlertKey>,
+    /// Every current problem a suppression hides: in none of [`Self::problems`], the counts and
+    /// the alerts. A view that shows few or no problems says how many of these there are.
+    pub hidden: Arc<[HiddenProblem]>,
     /// Problem kinds this pass could not fully determine.
     pub unchecked: Vec<ProblemKind>,
     /// Of [`Self::unchecked`], the kinds whose problems found are certain though others may be
@@ -373,6 +377,7 @@ impl TelemetrySnapshot {
             kinds: WatchedKind::ALL.map(|kind| (kind, KindCheck::Starting)),
             problems: Arc::from([]),
             suppressed: Vec::new(),
+            hidden: Arc::default(),
             unchecked: problems::ALL_PROBLEM_KINDS.to_vec(),
             unverified: Vec::new(),
             partial: Vec::new(),
@@ -462,6 +467,12 @@ impl TelemetrySnapshot {
         known.then(|| self.objects.of_kind(kind))
     }
 
+    /// The problems hidden and when each counts again, as [`crate::alerts::AlertEngine::suppress`]
+    /// takes them.
+    pub fn hidden_until(&self) -> impl Iterator<Item = (&Problem, Timestamp)> {
+        self.hidden.iter().map(|h| (&h.problem, h.until))
+    }
+
     /// This pass as the alert engine takes it.
     pub fn alert_snapshot(&self) -> ClusterSnapshot<'_> {
         match self.availability {
@@ -483,6 +494,7 @@ impl TelemetrySnapshot {
             && self.kinds == other.kinds
             && self.problems == other.problems
             && self.suppressed == other.suppressed
+            && self.hidden == other.hidden
             && self.unchecked == other.unchecked
             && self.unverified == other.unverified
             && self.partial == other.partial

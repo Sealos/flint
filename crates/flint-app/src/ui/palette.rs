@@ -96,7 +96,12 @@ impl Choice {
 pub enum ArgInput {
     /// Pick one of these; with `free`, a value typed that is not among them is offered too (a
     /// namespace the user may not list).
-    Choices { items: Vec<Choice>, free: bool },
+    Choices {
+        items: Vec<Choice>,
+        free: bool,
+        /// Always said under the rows: what the list covers, and what it could not.
+        covers: Option<String>,
+    },
     /// Type it (a label selector, a number).
     Text,
 }
@@ -683,7 +688,7 @@ impl CommandPalette {
                 let typed = query.trim();
                 let offer_typed = !typed.is_empty()
                     && match input {
-                        ArgInput::Choices { items, free } => {
+                        ArgInput::Choices { items, free, .. } => {
                             *free
                                 && !items
                                     .iter()
@@ -1212,6 +1217,23 @@ impl CommandPalette {
         if let (Step::Resources, Some(resources)) = (&self.step, &self.resources) {
             return Some((resources_footer(resources, self.rows.len()), false));
         }
+        if let Step::Argument {
+            input:
+                ArgInput::Choices {
+                    items,
+                    covers: Some(covers),
+                    ..
+                },
+            ..
+        } = &self.step
+        {
+            let text = if self.rows.is_empty() && !items.is_empty() {
+                format!("Nothing matches. {covers}")
+            } else {
+                covers.clone()
+            };
+            return Some((text.into(), false));
+        }
         match (&self.step, self.rows.get(self.selected)) {
             (Step::Actions, Some(_)) if self.nothing_selected() => {
                 Some(("Press an arrow key to select it, then Enter".into(), false))
@@ -1224,14 +1246,12 @@ impl CommandPalette {
                 Step::Argument {
                     spec,
                     arg,
-                    input: ArgInput::Choices { items, free },
+                    input: ArgInput::Choices { items, free, .. },
                     ..
                 },
                 None,
             ) => Some((
-                if items.is_empty() && self.mode == Mode::Problems {
-                    "No known problems on watched clusters".into()
-                } else if items.is_empty() {
+                if items.is_empty() {
                     nothing_to_pick(spec.args[*arg].kind, *free)
                 } else {
                     "Nothing matches".into()

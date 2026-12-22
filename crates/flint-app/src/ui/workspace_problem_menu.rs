@@ -21,6 +21,7 @@
 
 use std::rc::Rc;
 
+use crate::ui::alert_center::inbox::suppressions::SAVE_FAILED;
 use crate::ui::confirm::{self, DialogText};
 use crate::ui::registry::SuppressProblem;
 use flint_core::ConnectionState;
@@ -808,11 +809,7 @@ impl Workspace {
             let result = save.await;
             let _ = ws.update(cx, |ws, cx| {
                 if result.is_err() {
-                    ws.refuse(
-                        "Could not save suppressions.toml. Check the file and its permissions."
-                            .into(),
-                        cx,
-                    );
+                    ws.refuse(SAVE_FAILED.into(), cx);
                 }
                 cx.notify();
             });
