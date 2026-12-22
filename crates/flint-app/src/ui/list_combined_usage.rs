@@ -11,7 +11,7 @@ use flint_core::{ClusterId, ColumnRole, KindSnapshot};
 
 use super::dashboard::NO_METRICS_SERVER;
 use super::list_model::combined::CombinedSource;
-use super::list_usage::{self, UsageSource, UsageValues};
+use super::list_usage::{self, UsageSource, UsageValues, UsageWidths};
 
 pub(super) type MemberSources = BTreeMap<ClusterId, (UsageSource, Thresholds)>;
 
@@ -28,7 +28,8 @@ pub(super) struct CombinedUsage {
     values: HashMap<ClusterId, MemberUsage>,
     not_installed: HashSet<ClusterId>,
     pub hint: Option<String>,
-    widest: [usize; 2],
+    /// What the usage columns have to hold over every member.
+    pub widths: UsageWidths,
 }
 
 impl CombinedUsage {
@@ -64,12 +65,7 @@ impl CombinedUsage {
                         || Arc::new(source.values(&member.snapshot.rows)),
                         |kept| kept.shown.0.clone(),
                     );
-                for (i, role) in [ColumnRole::CpuUsage, ColumnRole::MemoryUsage]
-                    .into_iter()
-                    .enumerate()
-                {
-                    usage.widest[i] = usage.widest[i].max(values.chars(role));
-                }
+                usage.widths.merge(values.widths());
                 usage.values.insert(
                     member.snapshot.cluster.clone(),
                     MemberUsage {
@@ -98,10 +94,6 @@ impl CombinedUsage {
 
     pub fn visible(&self) -> bool {
         !self.values.is_empty()
-    }
-
-    pub fn chars(&self, role: ColumnRole) -> usize {
-        self.widest[usize::from(role == ColumnRole::MemoryUsage)]
     }
 
     pub fn forget(&mut self, cluster: &str) {

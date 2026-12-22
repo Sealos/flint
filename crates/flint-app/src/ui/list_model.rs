@@ -681,21 +681,22 @@ pub fn shed_columns(
     }
 }
 
-/// Narrows the Namespace column, then the Name column, down to their minimums when the columns
-/// that must fit at first (up to and including Status, or up to the last identity column when
-/// there is no Status) are wider than `room`, so the status columns to their right stay in view
-/// instead of scrolling off. Columns after those scroll sideways and never cost a name its
-/// width. Namespaces go first: they repeat down the list and the namespace filter names
-/// them, while the name is what tells rows apart. Long names truncate in the middle and show in
-/// full in a tooltip.
-pub fn squeeze_identity(
-    drawn: &mut [(usize, f32)],
-    columns: &[Column],
-    room: f32,
-    name_min: f32,
-    namespace_min: f32,
-) {
-    let fixed = drawn
+/// Columns that give way together when the list is tight.
+#[derive(Debug, Clone)]
+pub struct Give {
+    /// Their indexes in the list's columns.
+    pub columns: Vec<usize>,
+    /// How much narrower each may get.
+    pub by: f32,
+}
+
+/// Narrows the columns of `gives`, the first of them first, so that as many default columns as
+/// can fit `room` are in view, and at least those up to and including Status (up to the last
+/// identity column when there is no Status). A column that does not fit even with every give
+/// scrolls sideways, and so do the wide columns and what follows them: they never cost a name
+/// its width. Long names truncate in the middle and show in full in a tooltip.
+pub fn squeeze_identity(drawn: &mut [(usize, f32)], columns: &[Column], room: f32, gives: &[Give]) {
+    let must = drawn
         .iter()
         .position(|&(i, _)| {
             columns[i].role == ColumnRole::Value && columns[i].name.eq_ignore_ascii_case("Status")
@@ -706,18 +707,34 @@ pub fn squeeze_identity(
             })
         })
         .map_or(0, |last| last + 1);
-    for (role, min) in [
-        (ColumnRole::Namespace, namespace_min),
-        (ColumnRole::Name, name_min),
-    ] {
-        let total: f32 = drawn[..fixed].iter().map(|(_, w)| w).sum();
-        if total <= room {
+    let default = drawn
+        .iter()
+        .take_while(|&&(i, _)| columns[i].priority == 0)
+        .count();
+    let gives_way = |i: usize| -> f32 {
+        gives
+            .iter()
+            .filter(|give| give.columns.contains(&i))
+            .map(|give| give.by)
+            .sum()
+    };
+    let fitting = (must..=default)
+        .rev()
+        .find(|&count| {
+            let least: f32 = drawn[..count].iter().map(|&(i, w)| w - gives_way(i)).sum();
+            least <= room
+        })
+        .unwrap_or(must);
+    let in_view = &mut drawn[..fitting];
+    for give in gives {
+        let over = in_view.iter().map(|(_, w)| w).sum::<f32>() - room;
+        if over <= 0. {
             return;
         }
-        if let Some((_, width)) = drawn.iter_mut().find(|(i, _)| columns[*i].role == role)
-            && *width > min
-        {
-            *width = (*width - (total - room)).max(min);
+        let giving = |i: &usize| give.columns.contains(i);
+        let count = in_view.iter().filter(|(i, _)| giving(i)).count();
+        for (_, width) in in_view.iter_mut().filter(|(i, _)| giving(i)) {
+            *width -= (over / count as f32).min(give.by);
         }
     }
 }
@@ -1187,7 +1204,7 @@ pub mod combined {
             .enumerate()
             .map(|(col, column)| {
                 if list_usage::is_usage(column.role) {
-                    return source.usage.chars(column.role) + list_usage::BAR_ROOM_CHARS;
+                    return source.usage.widths.column_chars(column);
                 }
                 let cells = rows
                     .iter()
@@ -2004,6 +2021,14 @@ mod tests {
         assert!(!row_finished(&columns, row("Error")));
     }
 
+    /// Namespace (column 1, 170 wide), then Name (column 0, 400 wide), down to their minimums.
+    fn identity_gives(name_min: f32, namespace_min: f32) -> [Give; 2] {
+        [(1, 170. - namespace_min), (0, 400. - name_min)].map(|(at, by)| Give {
+            columns: vec![at],
+            by,
+        })
+    }
+
     // covers UP-20, UP-23: a long pod name must not push Status out of the list beside an open
     // detail pane.
     #[test]
@@ -2018,50 +2043,57 @@ mod tests {
             col("Age", 0, ColumnRole::Age, ColumnType::String),
         ];
         let (name_min, namespace_min) = (118., 84.);
+        let squeeze = |drawn: &mut [(usize, f32)], columns: &[Column], room: f32| {
+            squeeze_identity(
+                drawn,
+                columns,
+                room,
+                &identity_gives(name_min, namespace_min),
+            );
+        };
         // Name 400, Namespace 170 (local-path-storage), Ready 60, Status 152, Restarts 80, Age 76.
         let widths = [400., 170., 60., 152., 80., 76.];
         let drawn = || -> Vec<(usize, f32)> { widths.iter().copied().enumerate().collect() };
         let status_x = |d: &[(usize, f32)]| d[0].1 + d[1].1 + d[2].1;
 
         let mut roomy = drawn();
-        squeeze_identity(&mut roomy, &columns, 1000., name_min, namespace_min);
+        squeeze(&mut roomy, &columns, 1000.);
         assert_eq!(roomy, drawn(), "nothing changes when everything fits");
 
-        // The columns through Status need 782 px (400 + 170 + 60 + 152). A little short: only
-        // Namespace gives way, and the names stay whole.
+        // A little short of the 938 px of every column: only Namespace gives way, and the names
+        // stay whole.
         let mut close = drawn();
-        squeeze_identity(&mut close, &columns, 700., name_min, namespace_min);
+        squeeze(&mut close, &columns, 900.);
         assert_eq!(
             (close[0].1, close[1].1),
-            (400., 88.),
-            "Name and Namespace widths at 700 px"
+            (400., 132.),
+            "Name and Namespace widths at 900 px"
         );
 
-        // Mid-size: Namespace is at its minimum, then Name gives way.
+        // Mid-size: Namespace is at its minimum, then Name gives way, so that Age still shows.
         let mut mid = drawn();
-        squeeze_identity(&mut mid, &columns, 650., name_min, namespace_min);
+        squeeze(&mut mid, &columns, 650.);
         assert_eq!(
             (mid[0].1, mid[1].1),
-            (354., 84.),
+            (198., 84.),
             "Name and Namespace widths at 650 px"
         );
 
-        // Columns after Status overflow into the scroll instead of shrinking the names: the
-        // columns through Status fit in 800 px, the whole row does not.
+        // A column that cannot be in view even with the names at their minimum overflows into
+        // the scroll instead of shrinking them.
+        let mut without = drawn();
+        squeeze(&mut without, &columns, 800.);
         let mut tail = drawn();
         tail.push((6, 300.));
         let mut columns_tail = columns.clone();
         columns_tail.push(col("CPU", 0, ColumnRole::CpuUsage, ColumnType::Number));
-        squeeze_identity(&mut tail, &columns_tail, 800., name_min, namespace_min);
-        assert_eq!(
-            (tail[0].1, tail[1].1),
-            (400., 170.),
-            "a trailing column does not truncate names"
-        );
+        squeeze(&mut tail, &columns_tail, 800.);
+        assert_eq!(tail[..6], without[..], "a trailing column cuts no name");
+        assert_eq!(tail[0].1, 348.);
 
         // The list's 360 px minimum beside a detail pane: Status starts well inside the list.
         let mut tight = drawn();
-        squeeze_identity(&mut tight, &columns, 360., name_min, namespace_min);
+        squeeze(&mut tight, &columns, 360.);
         assert_eq!((tight[0].1, tight[1].1), (name_min, namespace_min));
         assert!(
             360. - status_x(&tight) >= 90.,
@@ -2155,7 +2187,11 @@ mod tests {
             one_namespace: true,
         };
         shed_columns(&mut drawn, &columns, 100., 152., 110., rules, |_| false);
-        squeeze_identity(&mut drawn, &columns, 100., 152., 110.);
+        let name = Give {
+            columns: vec![0],
+            by: 48.,
+        };
+        squeeze_identity(&mut drawn, &columns, 100., &[name]);
         let kept: Vec<_> = drawn
             .iter()
             .map(|&(i, w)| (columns[i].name.as_ref(), w))

@@ -2223,3 +2223,139 @@ async fn a_shown_list_stays_usable_through_every_update(cx: &mut TestAppContext)
         assert!(list.selected_object().is_some());
     });
 }
+
+/// A pods list of two clusters that hold a pod of the same 48-character name.
+fn long_pods() -> CombinedSource {
+    let name = "payments-frontend-canary-7b9c8d5f4d-abcde-worker";
+    assert_eq!(name.len(), 48);
+    let pods = |cluster: &str, shown: &str| {
+        let mut pods = super::super::tests::pod_like("pods", name, "CrashLoopBackOff");
+        Arc::make_mut(&mut pods).cluster = cluster.into();
+        member(pods, shown, None)
+    };
+    CombinedSource::new(vec![
+        pods("ctx-prod", "prod"),
+        pods("ctx-staging", "staging"),
+    ])
+    .unwrap()
+}
+
+fn header_right(cx: &mut TestAppContext, window: AnyWindowHandle, id: &str) -> f32 {
+    let id = id.to_owned();
+    cx.update_window(window, |_, window, _| {
+        f32::from(window.find(id).bounds().right())
+    })
+    .unwrap()
+}
+
+/// The drawn columns, by header, in the order drawn.
+fn drawn_headers(cx: &mut TestAppContext, list: &Entity<CombinedResourceList>) -> Vec<String> {
+    list.read_with(cx, |list, _| {
+        let name = |&(i, _): &(usize, f32)| list.shown.columns[i].name.to_string();
+        list.drawn.iter().map(name).collect()
+    })
+}
+
+// #1422: a long pod name cuts neither Status nor Restarts at 1280 px, with the cluster sidebar
+// and the navigation open.
+#[gpui_kit::test]
+async fn a_long_pod_name_keeps_status_and_restarts_in_view(cx: &mut TestAppContext) {
+    let room = 1280. - 200. - 220.;
+    let (window, list) = open_sized(cx, long_pods(), SavedColumnWidths::new(), room);
+    let ids: Vec<(String, String)> = list.read_with(cx, |list, _| {
+        let columns = list.shown.list.columns();
+        let id = |c: &flint_core::combined::CombinedColumn| {
+            (c.name.to_string(), super::header_id(&c.key))
+        };
+        columns.iter().map(id).collect()
+    });
+    for name in ["Status", "Restarts", "Age"] {
+        let id = &ids.iter().find(|(n, _)| n == name).unwrap().1;
+        let end = header_right(cx, window, id);
+        assert!(end <= room, "{name} ends at {end}");
+    }
+    let status = list.read_with(cx, |list, _| {
+        let at = |&&(i, _): &&(usize, f32)| &*list.shown.columns[i].name == "Status";
+        list.drawn.iter().find(at).unwrap().1
+    });
+    assert!(status >= 16. * super::CHAR_WIDTH + super::CELL_PADDING);
+}
+
+// #1422: beside an open detail the list fits its pane and still says which object each row is
+// and how it is doing.
+#[gpui_kit::test]
+async fn beside_a_detail_cluster_name_and_status_stay(cx: &mut TestAppContext) {
+    let (window, list) = open_sized(cx, long_pods(), SavedColumnWidths::new(), 400.);
+    click(cx, window, "row-ctx-prod/uid-api");
+    cx.run_until_parked();
+    let headers = drawn_headers(cx, &list);
+    for name in ["Cluster", "Name", "Status"] {
+        assert!(headers.iter().any(|h| h == name), "{name}: {headers:?}");
+    }
+    let (total, sideways) = list.read_with(cx, |list, _| {
+        let total: f32 = list.drawn.iter().map(|(_, width)| width).sum();
+        (total, list.hscroll.max_offset().x)
+    });
+    assert!(total <= 400., "{total}");
+    assert_eq!(sideways, px(0.), "it scrolls sideways");
+}
+
+// #1422: rows of one name on two clusters are told apart wherever the table is scrolled to.
+#[gpui_kit::test]
+async fn cluster_and_name_stay_in_view_when_scrolled_sideways(cx: &mut TestAppContext) {
+    let source = {
+        let pods = |cluster: &str, shown: &str| {
+            let mut pods = super::super::tests::pod_like("pods", "api", "CrashLoopBackOff");
+            Arc::make_mut(&mut pods).cluster = cluster.into();
+            member(pods, shown, None)
+        };
+        CombinedSource::new(vec![
+            pods("ctx-prod", "prod"),
+            pods("ctx-staging", "staging"),
+        ])
+        .unwrap()
+    };
+    let (window, list) = open_sized(cx, source, SavedColumnWidths::new(), 420.);
+    let table = list.read_with(cx, |list, _| list.hscroll.clone());
+    let id = |cx: &mut TestAppContext, name: &str| {
+        list.read_with(cx, |list, _| {
+            let columns = list.shown.list.columns();
+            super::header_id(&columns.iter().find(|c| &*c.name == name).unwrap().key)
+        })
+    };
+    let (cluster, name, restarts) = (id(cx, "Cluster"), id(cx, "Name"), id(cx, "Restarts"));
+    super::super::tests::check_kept_when_scrolled(
+        cx,
+        window,
+        &table,
+        &[(&cluster, "staging"), (&name, "api")],
+        (&restarts, "12"),
+    );
+    // Left and Right scroll it from the keyboard, as in a single cluster's list.
+    cx.update_window(window, |_, window, cx| window.press("left", cx))
+        .unwrap();
+    assert!(table.offset().x > -table.max_offset().x);
+}
+
+// Two clusters' names that differ at the end alone stay apart in a narrow column.
+#[gpui_kit::test]
+async fn a_cut_cluster_name_keeps_its_end(cx: &mut TestAppContext) {
+    let pods = |cluster: &str, shown: &str| {
+        let mut pods = super::super::tests::pod_like("pods", "api", "Running");
+        Arc::make_mut(&mut pods).cluster = cluster.into();
+        member(pods, shown, None)
+    };
+    let source = CombinedSource::new(vec![
+        pods("ctx-1", "production-europe-west-blue"),
+        pods("ctx-2", "production-europe-west-green"),
+    ])
+    .unwrap();
+    let (window, _list) = open_sized(cx, source, SavedColumnWidths::new(), 500.);
+    let texts = super::super::tests::painted_texts(cx, window);
+    for end in ["blue", "green"] {
+        assert!(
+            texts.iter().any(|t| t.contains('…') && t.ends_with(end)),
+            "{texts:?}"
+        );
+    }
+}

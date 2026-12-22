@@ -53,9 +53,9 @@ use super::super::text_size::{self, at_base};
 use super::super::ui_state::set_key;
 use super::problems::{self, ClusterProblems, MemberFilter, ProblemFilter, ProblemListKind};
 use super::{
-    CONTEXT, NamespacePick, ROW_HEIGHT, limited_text, list_tooltip, long_press_area, notice,
-    ready_dot, ready_room, ready_tooltip, row_menu_anchor, sign_in_chip, state_chip,
-    tabular_figures, unlisted_text,
+    CONTEXT, NamespacePick, ROW_HEIGHT, layout, limited_text, list_tooltip, long_press_area,
+    notice, pinned, ready_dot, ready_room, ready_tooltip, row_menu_anchor, sign_in_chip,
+    state_chip, tabular_figures, unlisted_text,
 };
 
 const FILTER_TOOLTIP: &str = "Filter by name, cluster, label, managed";
@@ -185,6 +185,8 @@ pub struct CombinedResourceList {
     pub(in super::super) shown: CombinedSource,
     /// Some member row of `shown` has a NodePool, so its column is drawn.
     pub(in super::super) node_pools: bool,
+    /// The rows of `view` are all of one namespace, by the list's own namespace filter.
+    rows_in_one_namespace: bool,
     pub(in super::super) view: Arc<CombinedView>,
     /// The filters, and the sort asked for.
     pub(in super::super) query: CombinedQuery,
@@ -321,6 +323,7 @@ impl CombinedResourceList {
             node_pools: source.fills_node_pools(),
             shown: source.clone(),
             latest: source,
+            rows_in_one_namespace: false,
             view: Arc::new(CombinedView::default()),
             query: CombinedQuery {
                 namespaces,
@@ -1191,6 +1194,7 @@ impl CombinedResourceList {
         self.node_pools = source.fills_node_pools();
         self.shown = source;
         self.view = Arc::new(computed.view);
+        self.rows_in_one_namespace = computed.one_namespace;
         // Current if it started after the list was shown again, over a source that was not owed
         // a newer merge. What changed since is an ordinary update.
         if self.computing_epoch == self.shown_epoch && self.computing_counts {
@@ -1260,23 +1264,55 @@ impl CombinedResourceList {
         }
     }
 
-    /// The columns to draw and their widths. The table scrolls sideways when they do not fit;
-    /// spare width goes to the Name column.
+    /// The columns to draw and their widths, by the rules of a single cluster's list
+    /// ([`layout::Fit`]). Spare width goes to the Name column.
     fn layout(&self, available: Option<f32>) -> Vec<(usize, f32)> {
         let columns = &self.shown.columns;
-        let width = |chars: usize| chars as f32 * CHAR_WIDTH + CELL_PADDING;
         let mut drawn: Vec<(usize, f32)> =
             list_model::drawn_columns(columns, self.show_wide, self.node_pools)
                 .into_iter()
-                .map(|i| (i, width(self.widths.chars(i, &columns[i]))))
+                .map(|i| {
+                    (
+                        i,
+                        super::column_width(&columns[i], self.widths.chars(i, &columns[i])),
+                    )
+                })
                 .collect();
-        if let Some(room) = available
-            && let Some(name) = columns
-                .iter()
-                .position(|c| c.role == flint_core::ColumnRole::Name)
+        let Some(room) = available else {
+            return drawn;
+        };
+        let beside_detail = self.selected.is_some();
+        let sorted = self
+            .applied_sort
+            .as_ref()
+            .and_then(|sort| self.shown.list.column_index(&sort.column));
+        layout::Fit {
+            columns,
+            cluster: Some(CLUSTER_COLUMN),
+            room,
+            beside_detail,
+            rules: list_model::ShedRules {
+                ready_repeats_status: self
+                    .shown
+                    .kind
+                    .as_ref()
+                    .is_some_and(|kind| list_model::ready_repeats_status(kind.as_str())),
+                one_namespace: self.rows_in_one_namespace,
+            },
+            usage: self.shown.usage.widths,
+        }
+        .apply(&mut drawn, |i| sorted == Some(i));
+        let room = room - super::SCROLLBAR_TRACK;
+        if let Some(name) = columns
+            .iter()
+            .position(|c| c.role == flint_core::ColumnRole::Name)
         {
-            let wanted = width(self.widths.wanted(name, &columns[name]));
+            let wanted = self.widths.wanted(name, &columns[name]);
+            let wanted = wanted as f32 * CHAR_WIDTH + CELL_PADDING;
             list_model::widen_name(&mut drawn, columns, room, wanted);
+        }
+        if beside_detail {
+            super::stretch_to_room(&mut drawn, room);
         }
         drawn
     }
@@ -1426,6 +1462,19 @@ impl CombinedResourceList {
             self.select_first_if_none(window, cx);
         }
         cx.notify();
+    }
+
+    /// Left and Right scroll the table sideways, as in a single cluster's list.
+    fn scroll_sideways(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus.is_focused(window) && super::scroll_by_key(&self.hscroll, &event.keystroke) {
+            cx.stop_propagation();
+            cx.notify();
+        }
     }
 
     fn on_close(&mut self, _: &CloseDetail, _: &mut Window, cx: &mut Context<Self>) {
@@ -1614,24 +1663,30 @@ impl CombinedResourceList {
                     cluster: cluster.clone(),
                 },
             ))
-            .child(
-                Icon::new(if group.collapsed {
-                    IconName::ChevronRight
-                } else {
-                    IconName::ChevronDown
-                })
-                .xsmall(),
-            )
-            .when_some(member.tag(), |el, tag| {
-                el.child(tag_dot(&cluster, tag, theme))
-            })
-            .child(member.display_name().to_owned())
-            .child(
-                div()
-                    .text_color(theme.muted_foreground)
-                    .font_features(tabular_figures())
-                    .child(group.count.to_string()),
-            )
+            .child(pinned::keep(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Icon::new(if group.collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .xsmall(),
+                    )
+                    .when_some(member.tag(), |el, tag| {
+                        el.child(tag_dot(&cluster, tag, theme))
+                    })
+                    .child(member.display_name().to_owned())
+                    .child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .font_features(tabular_figures())
+                            .child(group.count.to_string()),
+                    ),
+                &self.hscroll,
+                false,
+            ))
             .test_support()
             .into_any_element()
     }
@@ -1670,6 +1725,10 @@ impl CombinedResourceList {
             _ => String::new(),
         };
         let finished = health && list_model::row_finished(columns, text_of);
+        let namespace_hidden = !self
+            .drawn
+            .iter()
+            .any(|&(col, _)| columns[col].role == flint_core::ColumnRole::Namespace);
         let ncols = columns.len().max(1);
         let mut el = h_flex()
             .id(SharedString::from(row_id(member.cluster(), info.uid)))
@@ -1680,10 +1739,14 @@ impl CombinedResourceList {
                 let style = super::super::theme::selected_row_style(theme, focused);
                 el.bg(style.fill)
                     .hover(move |el| el.bg(style.hover_fill))
-                    .child(super::super::theme::selection_edge_with_width(
-                        style.edge_color,
-                        px(0.),
-                        style.edge_width,
+                    .child(pinned::keep(
+                        super::super::theme::selection_edge_with_width(
+                            style.edge_color,
+                            px(0.),
+                            style.edge_width,
+                        ),
+                        &self.hscroll,
+                        false,
                     ))
                     .when_some(style.focus_ring, |el, ring| {
                         el.child(super::super::theme::selected_row_focus_ring(ring))
@@ -1732,6 +1795,7 @@ impl CombinedResourceList {
                 cx.stop_propagation();
             });
         }
+        let mut cells = Vec::with_capacity(self.drawn.len());
         for &(col, width) in &self.drawn {
             let cell = self.shown.cell(at, col, now);
             let ready = ready.filter(|_| ready_col == Some(col));
@@ -1747,11 +1811,10 @@ impl CombinedResourceList {
             let hover = usage_column
                 .then(|| self.shown.usage_hover(at, role))
                 .flatten();
-            let bar_room = if usage_column {
-                list_usage::BAR_ROOM_CHARS as f32 * CHAR_WIDTH
-            } else {
-                0.
-            };
+            let usage_widths = self.shown.usage.widths;
+            let slot_chars = usage_widths.slot_chars(role);
+            let bar_width = super::usage_bar_width(role, width, slot_chars);
+            let bar_room = super::bar_room(role, bar_width, usage_widths);
             let masked = matches!(cell, CombinedCell::Masked);
             let raw = move || match cell {
                 CombinedCell::Cluster { name, .. } => SharedString::from(name.to_owned()),
@@ -1778,7 +1841,23 @@ impl CombinedResourceList {
             let tooltip = hover
                 .map(SharedString::from)
                 .or_else(|| ready_tooltip(ready, &shown, tooltip));
-            el = el.child(
+            // Two clusters' names often differ at the end alone, which must stay in view.
+            let shown = match &tooltip {
+                Some(full) if col == CLUSTER_COLUMN => {
+                    let tag = if dot.is_some() { 2 } else { 0 };
+                    let room = ((width - CELL_PADDING) / CHAR_WIDTH) as usize;
+                    list_model::fit_name(full, room.saturating_sub(tag))
+                        .map_or(shown, SharedString::from)
+                }
+                _ => shown,
+            };
+            let tooltip = match info.namespace {
+                Some(namespace) if namespace_hidden && role == flint_core::ColumnRole::Name => {
+                    Some(SharedString::from(format!("{namespace}/{}", info.name)))
+                }
+                _ => tooltip,
+            };
+            cells.push(
                 div()
                     .id(("cell", ix * ncols + col))
                     .h_full()
@@ -1815,28 +1894,31 @@ impl CombinedResourceList {
                     .when_some(bar, |el, bar| {
                         el.gap(px(super::USAGE_BAR_GAP)).child(super::usage_bar(
                             bar,
+                            bar_width,
                             theme,
                             format!("usage-bar-{}-{}-{role:?}", member.cluster(), info.uid),
                         ))
                     })
                     .child(super::value_slot(
                         shown,
-                        usage_column
-                            .then(|| self.shown.usage.chars(role) + list_usage::MARKER_CHARS),
+                        usage_column.then_some(slot_chars),
                         bar,
                         theme,
                     ))
-                    .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text))),
+                    .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text)))
+                    .into_any_element(),
             );
         }
-        el.child(div().flex_1())
+        let kept = layout::pinned(&self.drawn, columns, Some(CLUSTER_COLUMN));
+        el.children(pinned::cells(cells, kept, &self.hscroll))
+            .child(div().flex_1())
             .children(long_press.map(long_press_area))
             .test_support()
             .into_any_element()
     }
 
     fn render_header(&self, theme: &Theme) -> impl IntoElement {
-        let mut header = h_flex()
+        let header = h_flex()
             .h(at_base(super::COLUMN_HEADER_HEIGHT))
             .w_full()
             .flex_none()
@@ -1844,6 +1926,7 @@ impl CombinedResourceList {
             .text_color(theme.table_head_foreground)
             .text_xs();
         let combined = self.shown.list.columns();
+        let mut cells = Vec::with_capacity(self.drawn.len());
         for &(col, width) in &self.drawn {
             let column = &combined[col];
             let sorted = self
@@ -1864,7 +1947,7 @@ impl CombinedResourceList {
                 occurrence: column.key.occurrence,
             };
             let focus = self.focus.clone();
-            header = header.child(
+            cells.push(
                 super::HeaderCell {
                     id: header_id(&column.key),
                     name,
@@ -1875,10 +1958,14 @@ impl CombinedResourceList {
                     numeric,
                     centered: false,
                 }
-                .render(theme, Some(focus), click),
+                .render(theme, Some(focus), click)
+                .into_any_element(),
             );
         }
-        header.child(div().flex_1())
+        let kept = layout::pinned(&self.drawn, &self.shown.columns, Some(CLUSTER_COLUMN));
+        header
+            .children(pinned::cells(cells, kept, &self.hscroll))
+            .child(div().flex_1())
     }
 
     fn namespaced(&self) -> bool {
@@ -2211,6 +2298,8 @@ impl CombinedResourceList {
 /// One background computation's result, for [`CombinedResourceList::install`].
 struct Computed {
     view: CombinedView,
+    /// The namespace filter left the rows of one namespace.
+    one_namespace: bool,
     measured: MeasuredWidths,
     selected: Option<CombinedRowId>,
     tracked: Option<TrackedRow>,
@@ -2299,6 +2388,7 @@ fn compute_view(
         .map(|id| model::track_selection(source, &view, id, seen.as_ref(), now));
     Computed {
         view,
+        one_namespace: query.namespaces.len() == 1,
         measured,
         selected,
         tracked,
@@ -2441,7 +2531,7 @@ impl Render for CombinedResourceList {
                             v_flex()
                                 .h_full()
                                 .w_full()
-                                .min_w(at_base(total_width))
+                                .min_w(at_base(total_width + super::SCROLLBAR_TRACK))
                                 .child(self.render_header(theme))
                                 .child(
                                     uniform_list("rows", lines, processor)
@@ -2481,6 +2571,7 @@ impl Render for CombinedResourceList {
             .on_action(cx.listener(Self::on_problems))
             .on_action(cx.listener(Self::on_show_all))
             .on_action(cx.listener(Self::show_selected_row_menu))
+            .on_key_down(cx.listener(Self::scroll_sideways))
             .size_full()
             .min_w_0()
             .relative()
