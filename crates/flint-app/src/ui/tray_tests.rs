@@ -49,19 +49,29 @@ fn blocked_watches_keep_the_item_and_say_why() {
     );
     let missing = Stopped {
         missing: 1,
-        settings: None,
+        ..Stopped::default()
     };
     assert_eq!(
         blocked(&["alpha"], missing).unwrap(),
         "Flint · Monitoring blocked · 1 cluster needs sign-in · 1 cluster not in kubeconfig"
     );
+    // What Home calls "not listed" is not said to be gone here.
+    let unlisted = Stopped {
+        unlisted: 2,
+        ..Stopped::default()
+    };
+    assert_eq!(
+        blocked(&[], unlisted).unwrap(),
+        "Flint · Monitoring blocked · 2 clusters not listed"
+    );
     let settings = |problem| Stopped {
-        missing: 0,
         settings: Some(problem),
+        settings_known: true,
+        ..Stopped::default()
     };
     assert_eq!(
         blocked(&[], settings(SettingsProblem::Invalid)).unwrap(),
-        "Flint · Monitoring blocked · settings.toml is invalid"
+        "Flint · Monitoring blocked · settings.toml can't be read"
     );
     assert!(
         blocked(&[], settings(SettingsProblem::RestartNeeded))

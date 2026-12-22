@@ -653,6 +653,8 @@ impl Workspace {
         let model = self.model.read(cx);
         let keep = KeepWatchingColumn {
             views: model.keep_watching_views(),
+            any_watching: model.any_kept_watching(),
+            settings: model.settings_problem(),
             // The switch's handler alone records consent.
             on_consent: Rc::new(move |context: &str, shown: Option<u64>, cx: &mut App| {
                 let _ = workspace.update(cx, |ws, cx| {
@@ -669,6 +671,12 @@ impl Workspace {
             AlertsNotes::from_center(cx),
             theme,
         ))
+    }
+
+    /// Puts the keyboard cursor on `stop`, as Tab would.
+    #[cfg(test)]
+    pub(in crate::ui) fn set_settings_cursor_for_test(&mut self, stop: Stop) {
+        self.settings_page.cursor = Some(stop);
     }
 
     /// The sidebar's Settings entry.
@@ -824,7 +832,8 @@ impl Workspace {
         }
         if invalid || rejected {
             let why = if invalid {
-                "settings.toml is invalid"
+                (self.model.read(cx).settings_problem())
+                    .map_or("settings.toml is invalid", |problem| problem.refusal())
             } else {
                 "Some values in Settings are not accepted"
             };

@@ -468,15 +468,10 @@ impl Workspace {
                 |_, _| true,
                 |ws, a, cx| ws.check_cluster::<SelectCluster>(&a.cluster, cx),
             )
-            .add::<StopWatchingMissingCluster>(Self::settings_ok, |ws, a, cx| {
-                if ws.is_missing_watch(&a.cluster, cx) {
-                    Ok(())
-                } else {
-                    Err(ActionError::rejected::<StopWatchingMissingCluster>(
-                        "the cluster is in kubeconfig or not kept watching",
-                    ))
-                }
-            })
+            .add::<StopWatchingMissingCluster>(
+                |_, _| true,
+                |ws, a, cx| ws.check_missing_watch(&a.cluster, cx),
+            )
             .when::<DismissKubeconfigNotice>(|ws, cx| {
                 !ws.model.read(cx).unread_files_to_show().is_empty()
             })
@@ -1386,10 +1381,8 @@ impl Workspace {
         action: &TrustCluster,
         cx: &App,
     ) -> Result<(String, Option<String>), ActionError> {
-        if !self.settings_ok(cx) {
-            return Err(ActionError::rejected::<TrustCluster>(
-                "settings.toml is invalid",
-            ));
+        if let Some(problem) = self.model.read(cx).settings_problem() {
+            return Err(ActionError::rejected::<TrustCluster>(problem.refusal()));
         }
         let server = self.pinnable::<TrustCluster>(&action.cluster, cx)?;
         let model = self.model.read(cx);
@@ -1412,10 +1405,8 @@ impl Workspace {
 
     /// [`UntrustCluster`]: a trusted context (or a stale trust).
     fn check_untrust(&self, action: &UntrustCluster, cx: &App) -> Result<(), ActionError> {
-        if !self.settings_ok(cx) {
-            return Err(ActionError::rejected::<UntrustCluster>(
-                "settings.toml is invalid",
-            ));
+        if let Some(problem) = self.model.read(cx).settings_problem() {
+            return Err(ActionError::rejected::<UntrustCluster>(problem.refusal()));
         }
         self.check_cluster::<UntrustCluster>(&action.cluster, cx)?;
         let summary = self.cluster_summary(&action.cluster, cx).expect("checked");
@@ -2402,8 +2393,8 @@ impl Workspace {
     /// The watch-mode menu: the active cluster's own mode (`None`: follow the default), or the
     /// default for all clusters.
     fn set_watch_mode(&mut self, own: bool, mode: Option<WatchMode>, cx: &mut Context<Self>) {
-        if !self.settings_ok(cx) {
-            tracing::warn!("watch mode: settings.toml is invalid");
+        if let Some(problem) = self.model.read(cx).settings_problem() {
+            tracing::warn!("watch mode: {}", problem.refusal());
             return;
         }
         let Some((target, mode)) = watch_mode_change(own, mode, self.cluster.as_deref()) else {

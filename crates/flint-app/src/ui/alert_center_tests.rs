@@ -135,6 +135,8 @@ pub(super) struct TrackerInput<'a> {
     pub(super) origin: AlertOrigin,
     pub(super) label: String,
     pub(super) reading: Reading<'a>,
+    /// By `reading` when not given.
+    pub(super) presence: Option<super::Presence>,
     pub(super) left: bool,
     pub(super) watching: bool,
     pub(super) deliver: bool,
@@ -149,6 +151,10 @@ impl TrackerInput<'_> {
             cluster: Arc::clone(&self.cluster),
             origin: self.origin.clone(),
             label: self.label.clone(),
+            presence: self.presence.unwrap_or(match self.reading {
+                Reading::Missing => super::Presence::Missing,
+                _ => super::Presence::Listed,
+            }),
             left: self.left,
             watching: self.watching,
             deliver: self.deliver,
@@ -276,6 +282,7 @@ pub(super) fn input<'a>(cluster: &ClusterSummary, reading: Reading<'a>) -> Track
         origin: AlertOrigin::of(cluster),
         label: cluster.info.name.clone(),
         reading,
+        presence: None,
         left: false,
         watching: false,
         deliver: true,

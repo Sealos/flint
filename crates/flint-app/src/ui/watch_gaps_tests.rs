@@ -125,7 +125,7 @@ async fn a_settings_file_that_breaks_says_watching_is_paused(cx: &mut TestAppCon
     });
     assert_eq!(
         label(cx, &t, "home-settings-paused").unwrap(),
-        "Watching and alerts are paused: settings.toml is invalid"
+        "Saved watches and alerts are paused: settings.toml is invalid"
     );
     assert!(t.find(cx, "home-no-watched").is_none());
     assert_eq!(label(cx, &t, "alerts-menu").unwrap(), "Alerts: paused");
@@ -133,11 +133,11 @@ async fn a_settings_file_that_breaks_says_watching_is_paused(cx: &mut TestAppCon
     assert!(
         card.label()
             .unwrap()
-            .contains("background watching and alerts are stopped")
+            .contains("saved watches and alerts are paused")
     );
     t.model.read_with(cx, |model, _| {
         assert_eq!(model.blocked_watches(), 1, "Flint runs on for it");
-        assert!(model.settings_stop_watches());
+        assert_eq!(model.stopped_by_settings(), Some(1));
         assert!(model.settings.watched_clusters.is_empty(), "none in force");
     });
 
@@ -173,18 +173,23 @@ async fn a_fixed_file_that_waits_for_a_restart_is_not_called_invalid(cx: &mut Te
 fn watches_stopped_by_a_file_unreadable_at_launch_are_unknown() {
     let mut gaps = WatchGaps::default();
     // The first report of a run finds it broken: how many were saved is not known.
-    gaps.settings_changed(0, true, false);
+    let saved = |count: usize| (0..count).map(|i| format!("c{i}")).collect::<Vec<_>>();
+    gaps.settings_changed(saved(0), true, false);
     assert_eq!(gaps.watched_before, None);
     // Broken again in another way, still unknown.
-    gaps.settings_changed(0, false, false);
+    gaps.settings_changed(saved(0), false, false);
     assert_eq!(gaps.watched_before, None);
 
-    gaps.settings_changed(0, false, true);
-    gaps.settings_changed(4, true, false);
-    assert_eq!(gaps.watched_before, Some(4));
-    gaps.settings_changed(0, false, false);
-    assert_eq!(gaps.watched_before, Some(4), "kept while it is broken");
-    gaps.settings_changed(0, false, true);
+    gaps.settings_changed(saved(0), false, true);
+    gaps.settings_changed(saved(4), true, false);
+    assert_eq!(gaps.watched_before, Some(saved(4)));
+    gaps.settings_changed(saved(0), false, false);
+    assert_eq!(
+        gaps.watched_before,
+        Some(saved(4)),
+        "kept while it is broken"
+    );
+    gaps.settings_changed(saved(0), false, true);
     assert_eq!(gaps.watched_before, None);
 }
 
@@ -205,7 +210,7 @@ async fn the_settings_banner_locates_the_file_and_opens_it(cx: &mut TestAppConte
         banner
             .label()
             .unwrap()
-            .contains("background watching and alerts are stopped")
+            .contains("saved watches and alerts are paused")
     );
     let detail = banner.description().unwrap();
     assert!(detail.contains("line 3, column 7"), "{detail}");
@@ -328,11 +333,12 @@ async fn stop_watching_forgets_a_missing_cluster(cx: &mut TestAppContext) {
 
 #[test]
 fn a_missing_watch_says_when_it_left_and_what_was_known() {
-    let missing = |since, unreadable, counts| MissingWatch {
+    let missing = |since, unread: &[&str], counts| MissingWatch {
         cluster: "prod".into(),
         server: "https://prod".into(),
         since,
-        unreadable,
+        unread: unread.iter().map(|file| (*file).to_owned()).collect(),
+        session: false,
         last: None,
         counts,
     };
@@ -346,19 +352,22 @@ fn a_missing_watch_says_when_it_left_and_what_was_known() {
     let at: Timestamp = "2026-12-22T14:02:00Z".parse().unwrap();
     let note = |watch: MissingWatch| watch.note(at, &jiff::tz::TimeZone::UTC);
     assert_eq!(
-        note(missing(Some(at), false, counts(1, 2, false))),
+        note(missing(Some(at), &[], counts(1, 2, false))),
         "Not in kubeconfig since 14:02. Last known: 1 critical, 2 warnings."
     );
     assert_eq!(
-        note(missing(Some(at), false, counts(0, 1, true))),
+        note(missing(Some(at), &[], counts(0, 1, true))),
         "Not in kubeconfig since 14:02. Last known: at least 1 warning."
     );
     // Gone before this run: no time is claimed.
-    assert_eq!(note(missing(None, false, None)), "Not in kubeconfig.");
+    assert_eq!(note(missing(None, &[], None)), "Not in kubeconfig.");
     // Not known to be gone.
-    let unknown = missing(None, true, None);
+    let unknown = missing(None, &["broken.yaml"], None);
     assert_eq!(unknown.word(), "not listed");
-    assert!(note(unknown).contains("can't be read"));
+    assert_eq!(
+        note(unknown),
+        "Not listed: it may be defined in broken.yaml, which can't be read."
+    );
 }
 
 // covers UP-06: with 30 clusters and one broken file, a notice above Home names the file, and it
@@ -509,4 +518,137 @@ async fn a_cluster_that_may_be_in_a_broken_file_names_it(cx: &mut TestAppContext
     list(cx, &t, snapshot);
     let note = home(cx, &t).1[0].note.clone().unwrap();
     assert!(note.contains("broken.yaml"), "{note}");
+}
+
+// covers UP-06, UP-139: a cluster watched for this session only keeps a row too when it leaves,
+// marked so. Stopping it asks the core for nothing, as nothing is saved.
+#[gpui_kit::test]
+async fn a_session_watch_that_left_kubeconfig_stays_on_home(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = fed(cx, dir.path()).await;
+    watch_for_session(cx, &t, "kind-beta");
+    without(cx, &t, "kind-beta");
+    t.feed(cx, Event::KeepWatchingChanged(Arc::default()));
+    let row = home(cx, &t).1.remove(0);
+    assert_eq!(row.status, NOT_IN_KUBECONFIG);
+    assert!(row.note.unwrap().contains("for this session only"));
+    assert_eq!(
+        label(cx, &t, "home-status-kind-beta").unwrap(),
+        "not in kubeconfig · this session"
+    );
+    t.click(cx, "home-stop-missing-kind-beta");
+    assert!(home(cx, &t).1.is_empty());
+    assert!(t.model.read_with(cx, |model, _| model.sent.is_empty()));
+}
+
+// covers UP-06: each file is dismissed as it is. One that is repaired does not bring the others
+// back, and one that breaks again is news.
+#[gpui_kit::test]
+async fn a_kubeconfig_notice_is_dismissed_file_by_file(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = fed(cx, dir.path()).await;
+    let clusters = clusters(cx, &t);
+    let broken = |cx: &mut TestAppContext, files: &[(&str, &str)]| {
+        let snapshot = ClustersSnapshot {
+            clusters: clusters.clone(),
+            errors: (files.iter())
+                .map(|(path, why)| (PathBuf::from(path), (*why).to_owned()))
+                .collect(),
+            ..Default::default()
+        };
+        list(cx, &t, snapshot);
+        label(cx, &t, "kubeconfig-notice")
+    };
+    assert_eq!(
+        broken(cx, &[("/k/a", "bad"), ("/k/b", "bad")]).unwrap(),
+        "a, b can't be read"
+    );
+    t.click(cx, "kubeconfig-notice-dismiss");
+    assert_eq!(broken(cx, &[("/k/b", "bad")]), None, "a was repaired");
+    assert_eq!(
+        broken(cx, &[("/k/a", "bad"), ("/k/b", "bad")]).unwrap(),
+        "a can't be read",
+        "a broke again"
+    );
+    assert_eq!(
+        broken(cx, &[("/k/b", "worse")]).unwrap(),
+        "b can't be read",
+        "for another reason"
+    );
+}
+
+// covers UP-06: the default kubeconfig file that never was there is no news beside other files. One
+// that was there, or that KUBECONFIG names, is.
+#[gpui_kit::test]
+async fn a_default_kubeconfig_that_never_existed_is_not_announced(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = fed(cx, dir.path()).await;
+    let clusters = clusters(cx, &t);
+    let default = std::env::home_dir().unwrap().join(".kube").join("config");
+    let looked = |cx: &mut TestAppContext, env: Option<&str>, exists| {
+        t.model
+            .update(cx, |model, _| model.kubeconfig_env = env.map(Into::into));
+        let snapshot = ClustersSnapshot {
+            clusters: clusters.clone(),
+            paths: vec![(default.clone(), exists)],
+            ..Default::default()
+        };
+        list(cx, &t, snapshot);
+        t.find(cx, "kubeconfig-notice").is_some()
+    };
+    assert!(!looked(cx, None, false));
+    assert!(looked(cx, Some("/k/config"), false), "asked for");
+    assert!(!looked(cx, None, true));
+    assert!(looked(cx, None, false), "it was there");
+}
+
+// covers UP-124: with only a missing cluster watched, Settings shows the alerts that are on, as the
+// header does, and a click and Enter turn them off alike.
+#[gpui_kit::test]
+async fn settings_and_the_header_agree_on_alerts_for_a_missing_cluster(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = fed(cx, dir.path()).await;
+    settings(cx, &t, &["kind-beta"], None);
+    without(cx, &t, "kind-beta");
+    t.dispatch(
+        cx,
+        "settings::ShowSettingsSection",
+        json!({"section": "alerts"}),
+    )
+    .unwrap();
+    let checked = |cx: &mut TestAppContext| {
+        t.find(cx, "settings-desktop-notifications")
+            .unwrap()
+            .checked()
+    };
+    assert_eq!(checked(cx), Some(true));
+    t.click(cx, "settings-desktop-notifications");
+    assert_eq!(checked(cx), Some(false), "a click turns them off");
+    t.dispatch(cx, "settings::RevertSettings", Value::Null)
+        .unwrap();
+    assert_eq!(checked(cx), Some(true));
+    let stop = super::super::settings_view::Stop::DesktopNotifications;
+    t.workspace
+        .update(cx, |ws, _| ws.set_settings_cursor_for_test(stop));
+    t.press(cx, "enter");
+    assert_eq!(checked(cx), Some(false), "and so does Enter");
+}
+
+// covers UP-12: while only a restart is needed, nothing that is refused calls the file invalid.
+#[gpui_kit::test]
+async fn a_refusal_before_a_restart_says_to_restart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = fed(cx, dir.path()).await;
+    report(cx, &t, Vec::new(), Some("read again"), true);
+    let why = t
+        .dispatch(
+            cx,
+            "workspace::UntrustCluster",
+            json!({"cluster": "kind-beta"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!why.contains("invalid"), "{why}");
+    let keep = super::super::home::keep_button(None, Some(SettingsProblem::RestartNeeded));
+    assert!(keep.tip.contains("restarts"), "{}", keep.tip);
 }

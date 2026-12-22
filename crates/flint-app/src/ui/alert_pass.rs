@@ -37,6 +37,7 @@ use flint_core::alerts::{
 };
 use flint_core::discovery::ClusterDiscovery;
 use flint_core::problems::{Problem, ProblemKind};
+use flint_core::settings::server_identity;
 use flint_core::suppressions::Suppression;
 use flint_core::telemetry::{Availability, KeptCoverage, TelemetrySnapshot};
 use flint_core::thresholds::Thresholds;
@@ -44,10 +45,20 @@ use gpui_kit::Task;
 use jiff::{SignedDuration, Timestamp};
 
 use super::{
-    ALL_KINDS, AlertOrigin, AlertTracker, Delivery, Reading, UNWATCHED_GRACE, coverage_loss,
-    out_of_scope_kinds,
+    ALL_KINDS, AlertOrigin, AlertTracker, Delivery, Reading, RecentAlert, UNWATCHED_GRACE,
+    coverage_loss, out_of_scope_kinds,
 };
 use crate::notifications::Notification;
+
+/// Whether kubeconfig lists a cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Presence {
+    Listed,
+    /// A kubeconfig file that can't be read could still define or change it: nothing new is known.
+    Paused,
+    /// It is kept watching, and its context is gone.
+    Missing,
+}
 
 /// What decides a pass for one cluster, besides what its feed holds.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +67,8 @@ pub(super) struct Standing {
     pub(super) origin: AlertOrigin,
     /// What a notification calls it ([`flint_core::display::ClusterNames::with_real`]).
     pub(super) label: String,
+    /// Whether kubeconfig lists it.
+    pub(super) presence: Presence,
     /// It was paused or disconnected, and nothing of it is told until it is back. A feed that only
     /// restarts does not count.
     pub(super) left: bool,
@@ -271,6 +284,8 @@ struct Found {
     checked: BTreeSet<Arc<str>>,
     /// The tag of each alert in the inbox whose problem is suppressed.
     suppressed: Vec<String>,
+    /// Clusters no longer missing from kubeconfig whose alert saying so is over.
+    back: BTreeSet<Arc<str>>,
 }
 
 /// A pass under way.
@@ -291,8 +306,11 @@ pub struct AlertJudge {
     /// The clusters [`Self::quiet_engine`] follows.
     pub(super) quiet: HashSet<Arc<str>>,
     pub(super) origins: HashMap<Arc<str>, AlertOrigin>,
-    /// The clusters whose context was not in kubeconfig in their last pass.
+    /// The clusters whose context was gone when kubeconfig was last known.
     missing: HashSet<Arc<str>>,
+    /// The clusters back on the server they left, and since when, until a full check or until
+    /// their outage is told again for what keeps it going now.
+    returned: HashMap<Arc<str>, Timestamp>,
     unwatched_since: HashMap<Arc<str>, Timestamp>,
     /// [`Standing::turned_off`] of each cluster in its last pass.
     turned_off: HashMap<Arc<str>, u64>,
@@ -309,6 +327,7 @@ impl AlertJudge {
             quiet: HashSet::new(),
             origins: HashMap::new(),
             missing: HashSet::new(),
+            returned: HashMap::new(),
             unwatched_since: HashMap::new(),
             turned_off: HashMap::new(),
             #[cfg(test)]
@@ -326,6 +345,7 @@ impl AlertJudge {
         self.quiet_engine.forget(cluster);
         self.origins.remove(cluster);
         self.missing.remove(cluster);
+        self.returned.remove(cluster);
         self.unwatched_since.remove(cluster);
     }
 
@@ -391,15 +411,20 @@ impl AlertJudge {
                 input.to_mut().watching = false;
             }
             let input = &*input;
-            // Back in kubeconfig on the same server, it goes on with its history in a new slot, so
-            // the outage reported meanwhile ends with its next full check.
-            if matches!(reading, Reading::Missing) {
-                self.missing.insert(Arc::clone(&input.cluster));
-            } else if self.missing.remove(&input.cluster)
-                && let Some(origin) = self.origins.get_mut(&input.cluster)
-                && origin.pin.server == input.origin.pin.server
-            {
-                *origin = input.origin.clone();
+            match input.presence {
+                Presence::Missing => {
+                    self.missing.insert(Arc::clone(&input.cluster));
+                }
+                // It may be back or still gone: what was told of it stands until that is known.
+                Presence::Paused if self.missing.contains(&input.cluster) => {
+                    self.engine_of(&input.cluster).mark_unknown(&input.cluster);
+                    continue;
+                }
+                Presence::Paused => {}
+                Presence::Listed if self.missing.remove(&input.cluster) => {
+                    self.returned(input, now, found);
+                }
+                Presence::Listed => {}
             }
             // A context that now means another cluster shares no history with the old one.
             if self
@@ -421,10 +446,14 @@ impl AlertJudge {
             let events = match reading {
                 Reading::NotWatched if !input.watching => {
                     self.note_unwatched(&input.cluster, now);
+                    if !self.origins.contains_key(&input.cluster) {
+                        found.back.insert(Arc::clone(&input.cluster));
+                    }
                     continue;
                 }
                 Reading::Lost | Reading::NotWatched | Reading::SignIn | Reading::Missing => {
                     self.unwatched_since.remove(&input.cluster);
+                    self.retell_overdue(&input.cluster, view.grace, now, found);
                     self.unavailable(input, reading, now)
                 }
                 Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. } => {
@@ -435,7 +464,7 @@ impl AlertJudge {
                     }
                     let shown = Shown::of(input, snapshot, input.rules != then.rules, now);
                     found.note_suppressed(input, &shown.suppressed, unacknowledged);
-                    self.read(input, reading, snapshot, &shown, &mut found.checked, now)
+                    self.read(input, reading, snapshot, &shown, view.grace, found, now)
                 }
             };
             let events = match events {
@@ -480,7 +509,8 @@ impl AlertJudge {
         reading: Reading<'_>,
         snapshot: &TelemetrySnapshot,
         shown: &Shown<'_>,
-        checked: &mut BTreeSet<Arc<str>>,
+        grace: SignedDuration,
+        found: &mut Found,
         now: Timestamp,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
         let out_of_scope = match reading {
@@ -505,7 +535,10 @@ impl AlertJudge {
             && unchecked.is_empty()
             && shown.unverified.is_empty();
         if full {
-            checked.insert(Arc::clone(&input.cluster));
+            found.checked.insert(Arc::clone(&input.cluster));
+            self.returned.remove(&input.cluster);
+        } else {
+            self.retell_overdue(&input.cluster, grace, now, found);
         }
         let engine = self.engine_of(&input.cluster);
         engine.suppress(&input.cluster, &shown.suppressed);
@@ -524,6 +557,44 @@ impl AlertJudge {
             engine.observe_full_check(&input.cluster, now, pass)
         } else {
             engine.observe_coverage_loss(&input.cluster, now, pass, coverage_loss(snapshot))
+        }
+    }
+
+    /// `input`'s cluster is in kubeconfig again. On the server it left, in a new slot, it goes on
+    /// with its history, so the outage told meanwhile ends with its next full check. On another
+    /// server nothing of it carries over.
+    fn returned(&mut self, input: &Standing, now: Timestamp, found: &mut Found) {
+        let cluster = &input.cluster;
+        // One gone before this run is known by its saved entry, which may lack a trailing slash.
+        let identity = |origin: &AlertOrigin| {
+            let server = origin.pin.server.as_deref();
+            server.map(|server| server_identity(server).to_owned())
+        };
+        match self.origins.get_mut(cluster) {
+            Some(origin) if identity(origin) == identity(&input.origin) => {
+                *origin = input.origin.clone();
+                self.returned.insert(Arc::clone(cluster), now);
+            }
+            _ => {
+                self.forget(cluster);
+                found.back.insert(Arc::clone(cluster));
+            }
+        }
+    }
+
+    /// Ends the report that `cluster` left kubeconfig once it is back for `grace` with no full
+    /// check, so what keeps it from being checked now is told instead.
+    fn retell_overdue(
+        &mut self,
+        cluster: &Arc<str>,
+        grace: SignedDuration,
+        now: Timestamp,
+        found: &mut Found,
+    ) {
+        if (self.returned.get(cluster)).is_some_and(|back| now.duration_since(*back) >= grace) {
+            self.returned.remove(cluster);
+            self.engine_of(cluster).retell_outage(cluster);
+            found.back.insert(Arc::clone(cluster));
         }
     }
 
@@ -709,10 +780,33 @@ impl AlertTracker {
             .collect()
     }
 
+    /// Closes what says that `cluster` is not in kubeconfig.
+    fn close_missing(&mut self, cluster: &str) {
+        let missing = |alert: &&mut RecentAlert| {
+            &*alert.notification.cluster == cluster
+                && !alert.acknowledged
+                && matches!(
+                    alert.event,
+                    AlertEvent::ClusterUnavailable {
+                        reason: Some(CoverageLoss::NotInKubeconfig),
+                        ..
+                    }
+                )
+        };
+        for alert in self.recent.iter_mut().filter(missing) {
+            alert.acknowledged = true;
+            alert.snoozed_until = None;
+            alert.changed();
+        }
+    }
+
     /// Enters the answer of a pass that still [holds](Judged::holds), and returns what to send.
     /// [`Judged::judge`] is the judge to go on with.
     pub(super) fn apply(&mut self, judged: &mut Judged) -> Vec<Notification> {
         let found = std::mem::take(&mut judged.found);
+        for cluster in found.checked.union(&found.back) {
+            self.close_missing(cluster);
+        }
         self.checked = found.checked;
         for tag in found.suppressed {
             self.acknowledge(&tag);

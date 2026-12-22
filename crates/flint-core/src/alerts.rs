@@ -1199,6 +1199,15 @@ impl AlertEngine {
         self.clusters.contains_key(cluster)
     }
 
+    /// Forgets that `cluster`'s outage was reported, so it is reported again if it goes on: why it
+    /// can't be checked changed.
+    pub fn retell_outage(&mut self, cluster: &str) {
+        if let Some(state) = self.clusters.get_mut(cluster) {
+            state.unavailable_reported = false;
+            state.unavailable_announced = None;
+        }
+    }
+
     /// Marks every group of `cluster` unknown because its data cannot be read for a moment. Sends
     /// nothing, cancels any pending outage and restarts cooldowns on the next real check.
     pub fn mark_unknown(&mut self, cluster: &str) {

@@ -44,6 +44,7 @@ use super::registry::{
 use super::settings_view::{Section, ShowSettingsSection};
 use super::since_last_looked::SinceLastLooked;
 use super::version_skew::{Skew, VersionFilter};
+use super::watch_gaps::SettingsProblem;
 
 /// Horizontal padding on each side of the Home scroll area (`px_6` = 24 px).
 pub(super) const HOME_PAD_X: f32 = 24.;
@@ -254,15 +255,18 @@ pub(super) struct KeepButton {
 
 /// The Keep Watching button of a cluster not kept watching. Enabled only where the row menu's
 /// toggle would turn watching on: a sign-in command still needs its own consent after that.
-pub(super) fn keep_button(view: Option<&KeepWatchView>, settings_ok: bool) -> KeepButton {
+pub(super) fn keep_button(
+    view: Option<&KeepWatchView>,
+    settings: Option<SettingsProblem>,
+) -> KeepButton {
     let label = keep_watching::button_label(view);
     let disabled = |tip: &str| KeepButton {
         enabled: false,
         label,
         tip: tip.to_owned(),
     };
-    if !settings_ok {
-        return disabled("settings.toml is invalid.");
+    if let Some(problem) = settings {
+        return disabled(&format!("{}.", problem.refusal()));
     }
     let Some(view) = view else {
         return disabled("Flint is still reading this cluster's sign-in.");
@@ -797,7 +801,7 @@ pub(super) struct HomeView<'a> {
     /// Why the last Sign in was refused.
     pub error: Option<String>,
     /// Why saved watches and alerts are stopped, if `settings.toml` is not in force.
-    pub paused: Option<&'static str>,
+    pub paused: Option<String>,
     /// The sign-ins of several clusters at once (#1306).
     pub sign_ins: HomeSignIns,
 }
@@ -959,7 +963,7 @@ pub(super) fn card_column() -> Div {
 /// A watched cluster's state word, or what its sign-in waits for, with its tooltip.
 fn status_of(watched: &WatchedCard<'_>) -> (SharedString, String) {
     let text = SharedString::from(match (watched.missing, &watched.waiting_for) {
-        (Some(word), _) => word.to_owned(),
+        (Some(word), _) => keep_watching::for_session(word, watched.session),
         (None, Some(wait)) => keep_watching::for_session(wait, watched.session),
         (None, None) => watched.read_phase().word().map_or_else(
             || state_word(&watched.coverage, watched.session),
@@ -1627,13 +1631,13 @@ pub(super) fn render(
                 cx,
             ),
         )
-        .when_some(view.paused, |el, why| {
+        .when_some(view.paused.clone(), |el, why| {
             el.child(
                 reveals.block(
                     "settings-paused",
                     div()
                         .id("home-settings-paused")
-                        .aria_label(why)
+                        .aria_label(why.clone())
                         .text_sm()
                         .text_color(theme.danger)
                         .child(why)
@@ -2294,18 +2298,24 @@ mod tests {
 
     #[test]
     fn keep_watching_is_offered_only_where_the_toggle_would_turn_it_on() {
-        let on = keep_button(Some(&view(KeepWatching::Off, Some(7))), true);
+        let on = keep_button(Some(&view(KeepWatching::Off, Some(7))), None);
         assert!(on.enabled);
         // Not reported yet, no definition, already on, refused, or settings invalid.
-        assert!(!keep_button(None, true).enabled);
-        assert!(!keep_button(Some(&view(KeepWatching::Off, None)), true).enabled);
-        assert!(!keep_button(Some(&view(KeepWatching::Watching, Some(7))), true).enabled);
+        assert!(!keep_button(None, None).enabled);
+        assert!(!keep_button(Some(&view(KeepWatching::Off, None)), None).enabled);
+        assert!(!keep_button(Some(&view(KeepWatching::Watching, Some(7))), None).enabled);
         let mut refused = view(KeepWatching::Off, Some(7));
         refused.refusal = Some("Five clusters are kept watching already.".to_owned());
-        let button = keep_button(Some(&refused), true);
+        let button = keep_button(Some(&refused), None);
         assert!(!button.enabled);
         assert_eq!(button.tip, "Five clusters are kept watching already.");
-        assert!(!keep_button(Some(&view(KeepWatching::Off, Some(7))), false).enabled);
+        assert!(
+            !keep_button(
+                Some(&view(KeepWatching::Off, Some(7))),
+                Some(SettingsProblem::Invalid)
+            )
+            .enabled
+        );
     }
 
     // covers UP-139: a row off for the session over a saved on offers what its click does, saving
@@ -2315,16 +2325,16 @@ mod tests {
         let mut paused = view(KeepWatching::Off, Some(7));
         paused.session = Some(false);
         paused.saved = true;
-        let button = keep_button(Some(&paused), true);
+        let button = keep_button(Some(&paused), None);
         assert!(button.enabled);
         assert_eq!(button.label, "Stop Watching");
         assert!(button.tip.contains("After a restart"), "{}", button.tip);
         paused.saved = false;
-        let button = keep_button(Some(&paused), true);
+        let button = keep_button(Some(&paused), None);
         assert!(button.enabled);
         assert_eq!(button.label, "Keep Watching");
         assert_eq!(
-            keep_button(Some(&view(KeepWatching::Off, Some(7))), true).label,
+            keep_button(Some(&view(KeepWatching::Off, Some(7))), None).label,
             "Keep Watching"
         );
     }

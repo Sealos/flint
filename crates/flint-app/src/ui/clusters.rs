@@ -289,10 +289,15 @@ impl ClustersModel {
         match event {
             Event::ClustersChanged(snapshot) => {
                 let counted = self.problem_counts.get_mut();
+                let keep = &self.keep_watching;
+                self.gaps.files_seen(&snapshot.paths);
                 self.gaps.clusters_changed(
                     &self.clusters,
                     &snapshot.clusters,
-                    |name| counted.get(name).and_then(|(_, counts)| *counts),
+                    |name| {
+                        let counts = counted.get(name).and_then(|(_, counts)| *counts);
+                        (counts, keep.get(name).and_then(|view| view.session))
+                    },
                     jiff::Timestamp::now(),
                 );
                 replace_clusters(
@@ -310,7 +315,7 @@ impl ClustersModel {
                 self.kubeconfig_errors = snapshot.errors.clone();
                 self.kubeconfig_paths = snapshot.paths.clone();
                 self.loaded = true;
-                self.forget_dismissal_once_read();
+                self.forget_changed_dismissals();
                 if let Some(requested) = self.startup_cluster.take() {
                     match startup_cluster(&requested, &self.clusters) {
                         Some(id) => {
@@ -360,11 +365,7 @@ impl ClustersModel {
                 restart_needed,
                 trust_settled,
             } => {
-                self.gaps.settings_changed(
-                    self.settings.watched_clusters.len(),
-                    self.settings_error.is_none(),
-                    error.is_none(),
-                );
+                self.note_settings(error.is_none());
                 self.settings_restart_needed = restart_needed;
                 self.settings = settings;
                 self.settings_error = error;
@@ -540,8 +541,8 @@ impl ClustersModel {
         self.keep_watching.clone()
     }
 
-    /// Whether any cluster is meant to be kept watching: a session-only watch, and a saved one
-    /// that kubeconfig no longer lists, included.
+    /// Whether any cluster is meant to be kept watching: a session-only watch, and one that
+    /// kubeconfig no longer lists, included. What every screen says of alerts never chosen.
     pub fn any_kept_watching(&self) -> bool {
         any_watching(&self.keep_watching) || !self.missing_watches().is_empty()
     }

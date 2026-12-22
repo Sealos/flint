@@ -1093,7 +1093,7 @@ impl Workspace {
         let plan = self.home_plan(cx);
         let model = self.model.read(cx);
         let names = model.names();
-        let settings_ok = model.settings_error.is_none();
+        let settings = model.settings_problem();
         let mut watched: Vec<_> = plan
             .watched
             .into_iter()
@@ -1110,8 +1110,7 @@ impl Workspace {
                     summary.and_then(|summary| model.waiting_phrase(summary, &coverage));
                 let unreachable = home::unreachable_text(&coverage, std::time::Instant::now());
                 // Read only as the selected cluster: it may be kept watching from here.
-                let keep =
-                    (status == KeepWatching::Off).then(|| home::keep_button(view, settings_ok));
+                let keep = (status == KeepWatching::Off).then(|| home::keep_button(view, settings));
                 // The button can change before the background card read catches up.
                 let blocked = home::blocked_text(&coverage, view, sign_in.as_ref());
                 // With no feed to read, it has no values to show: why stands in their place.
@@ -1246,7 +1245,7 @@ impl Workspace {
                 Some(HomeRow {
                     label,
                     tag: model.cluster_tag(summary),
-                    keep: home::keep_button(view, settings_ok),
+                    keep: home::keep_button(view, settings),
                     state,
                     state_tip,
                     cluster,
@@ -1271,7 +1270,10 @@ impl Workspace {
             problems,
             since_last_looked,
             error: self.home.sign_in_error.clone(),
-            paused: model.settings_problem().map(|problem| problem.paused()),
+            paused: settings.map(|problem| match model.still_watched_note() {
+                Some(still) => format!("{}. {still}", problem.paused()),
+                None => problem.paused().to_owned(),
+            }),
             sign_ins,
             unwatched,
         }

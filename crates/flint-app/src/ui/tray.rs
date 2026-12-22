@@ -60,10 +60,23 @@ fn rebuild_sign_in_rows(previous: &[SignInRow], next: &State) -> bool {
 /// What stops watches until someone acts, besides sign-ins.
 #[derive(Clone, Copy, Debug, Default)]
 struct Stopped {
-    /// Saved watches whose context kubeconfig does not list.
+    /// Watches whose context left kubeconfig.
     missing: usize,
-    /// Why no saved watch is in force, if `settings.toml` is not.
+    /// Those not listed while a kubeconfig file that may define them can't be read.
+    unlisted: usize,
+    /// Why no saved watch is in force, if `settings.toml` is not and there were some, or nobody
+    /// knows.
     settings: Option<SettingsProblem>,
+    /// [`Self::settings`] stopped watches for certain.
+    settings_known: bool,
+}
+
+/// What `settings.toml` does to the watches, in a few words.
+fn settings_words(problem: SettingsProblem) -> &'static str {
+    match problem {
+        SettingsProblem::Invalid => "settings.toml can't be read",
+        SettingsProblem::RestartNeeded => "restart Flint to apply settings.toml",
+    }
 }
 
 fn clusters(count: usize) -> String {
@@ -75,14 +88,25 @@ fn clusters(count: usize) -> String {
 
 /// The item while nothing is watched and something is meant to be. `None` when nothing is.
 fn blocked(sign_in: Vec<SignInRow>, stopped: Stopped) -> Option<State> {
-    let mut why = Vec::new();
-    match stopped.settings {
-        Some(SettingsProblem::Invalid) => why.push("settings.toml is invalid".to_owned()),
-        Some(SettingsProblem::RestartNeeded) => {
-            why.push("restart Flint to apply settings.toml".to_owned());
-        }
-        None => {}
+    let waits = stopped.missing + stopped.unlisted + sign_in.len();
+    if waits == 0
+        && !stopped.settings_known
+        && let Some(problem) = stopped.settings
+    {
+        // Whether anything was meant to be watched is in the file that can't be read.
+        return Some(State {
+            icon: Icon::NotChecked,
+            count: "?".to_owned(),
+            summary: format!("Flint · {}", settings_words(problem)),
+            sign_in,
+        });
     }
+    let mut why = Vec::new();
+    why.extend(
+        stopped
+            .settings
+            .map(|problem| settings_words(problem).to_owned()),
+    );
     match sign_in.len() {
         0 => {}
         1 => why.push("1 cluster needs sign-in".to_owned()),
@@ -90,6 +114,9 @@ fn blocked(sign_in: Vec<SignInRow>, stopped: Stopped) -> Option<State> {
     }
     if stopped.missing > 0 {
         why.push(format!("{} not in kubeconfig", clusters(stopped.missing)));
+    }
+    if stopped.unlisted > 0 {
+        why.push(format!("{} not listed", clusters(stopped.unlisted)));
     }
     (!why.is_empty()).then(|| State {
         icon: Icon::Blocked,
@@ -112,7 +139,7 @@ fn state(
         return blocked(sign_in, stopped);
     }
     // A saved watch that is not listed is checked by nothing either.
-    let watching = watching + stopped.missing;
+    let watching = watching + stopped.missing + stopped.unlisted;
     let mut total = ProblemBadge::default();
     let mut read = 0;
     for counts in checked {
@@ -143,6 +170,10 @@ fn state(
     }
     if not_checked > 0 {
         summary.push_str(&format!(" · {} not checked", clusters(not_checked)));
+    }
+    // Only watches for this session are left.
+    if let Some(problem) = stopped.settings {
+        summary.push_str(&format!(" · {}", settings_words(problem)));
     }
     let count = if total.count() == 0 && not_checked > 0 {
         "?".to_owned()
@@ -186,9 +217,17 @@ fn snapshot(model: &ClustersModel) -> Option<State> {
             label,
         })
         .collect();
+    let missing = model.missing_watches();
+    let unlisted = missing
+        .iter()
+        .filter(|missing| missing.unreadable())
+        .count();
+    let by_settings = model.stopped_by_settings();
     let stopped = Stopped {
-        missing: model.missing_watches().len(),
-        settings: (model.settings_problem()).filter(|_| model.settings_stop_watches()),
+        missing: missing.len() - unlisted,
+        unlisted,
+        settings: (model.settings_problem()).filter(|_| by_settings != Some(0)),
+        settings_known: by_settings.is_some(),
     };
     state(watching, checked, sign_in, stopped)
 }

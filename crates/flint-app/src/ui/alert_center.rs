@@ -1413,14 +1413,22 @@ impl AlertCenter {
         );
         let observe = cx.observe(&model, |this, model, cx| {
             // At once, and with alerts off too: no pass may come to clear a removed context.
-            let clusters = &model.read(cx).clusters;
-            let purged = this.tracker.purge_removed(|id| {
-                let summary = clusters.iter().find(|c| c.info.name == id)?;
-                Some(summary.info.server.as_deref())
-            });
-            // Nothing is sent for a context that left kubeconfig.
-            this.held
-                .retain(|n| clusters.iter().any(|c| *c.info.name == *n.cluster));
+            let model = model.read(cx);
+            let (clusters, missing) = (&model.clusters, model.missing_watches());
+            let known = |id: &str| {
+                let listed = clusters.iter().find(|c| c.info.name == id);
+                // One still meant to be watched keeps its alerts: they say that it is gone.
+                listed.map_or_else(
+                    || {
+                        let missing = missing.iter().find(|m| m.cluster == id)?;
+                        Some(Some(missing.server.as_str()))
+                    },
+                    |summary| Some(summary.info.server.as_deref()),
+                )
+            };
+            let purged = this.tracker.purge_removed(known);
+            // Nothing is sent for a context that left kubeconfig unnoticed.
+            this.held.retain(|n| known(&n.cluster).is_some());
             let listed = this.resume(cx);
             if listed {
                 this.link_recordings(cx);
@@ -1499,10 +1507,14 @@ impl AlertCenter {
 
     /// Lists what the history holds for the contexts the model shows now.
     fn resume(&mut self, cx: &mut Context<Self>) -> bool {
-        let clusters = &self.model.read(cx).clusters;
+        let model = self.model.read(cx);
+        let (clusters, missing) = (&model.clusters, model.missing_watches());
         self.tracker.resume(Timestamp::now(), |id| {
-            let summary = clusters.iter().find(|c| c.info.name == id)?;
-            Some(AlertOrigin::of(summary))
+            let listed = clusters.iter().find(|c| c.info.name == id);
+            listed.map(AlertOrigin::of).or_else(|| {
+                let missing = missing.iter().find(|m| m.cluster == id)?;
+                Some(AlertOrigin::of_missing(missing))
+            })
         })
     }
 
@@ -1724,10 +1736,7 @@ impl AlertCenter {
         let rules = core.problem_suppressions();
         let any_watching = model.any_kept_watching();
         let turned_off = &self.muted.lock().expect("the muted set").turned_off;
-        // One an unreadable file may still define is paused, as a listed one is: no outage.
-        let missing: Vec<MissingWatch> = (model.missing_watches().into_iter())
-            .filter(|missing| !missing.unreadable)
-            .collect();
+        let missing = model.missing_watches();
         let labels: Vec<(&str, String)> = (model.clusters.iter())
             .map(|summary| summary.info.name.as_str())
             .map(|id| (id, names.with_real(id)))
@@ -1767,6 +1776,11 @@ impl AlertCenter {
                     cluster: Arc::from(id),
                     origin: AlertOrigin::of(summary),
                     label,
+                    presence: if summary.paused {
+                        Presence::Paused
+                    } else {
+                        Presence::Listed
+                    },
                     left: !watching
                         && (summary.paused
                             || matches!(summary.state, ConnectionState::Disconnected)),
@@ -1786,14 +1800,24 @@ impl AlertCenter {
                 cluster: Arc::from(id),
                 origin: AlertOrigin::of_missing(missing),
                 label,
-                left: false,
-                watching: true,
+                // One an unreadable file may still define is paused, as a listed one is: no outage.
+                presence: if missing.unreadable() {
+                    Presence::Paused
+                } else {
+                    Presence::Missing
+                },
+                left: missing.unreadable(),
+                watching: !missing.unreadable(),
                 deliver: model.settings.alerts_on_while(id, server, any_watching) && self.enabled,
                 turned_off: turned_off.get(id).copied().unwrap_or_default(),
                 rules: rules_of(id),
                 thresholds: model.settings.thresholds_for(id, server),
             });
-            held.push(Held::Missing);
+            held.push(if missing.unreadable() {
+                Held::NotWatched
+            } else {
+                Held::Missing
+            });
         }
         let grace = self.grace;
         (View { grace, clusters }, held)
@@ -3023,7 +3047,7 @@ pub(super) mod inbox;
 
 #[path = "alert_pass.rs"]
 mod pass;
-use pass::{AlertJudge, Held, Judged, PassInput, Running, Seen, Standing, View};
+use pass::{AlertJudge, Held, Judged, PassInput, Presence, Running, Seen, Standing, View};
 
 #[cfg(test)]
 #[path = "alert_center_tests.rs"]

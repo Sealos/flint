@@ -513,6 +513,8 @@ pub struct InvalidFile {
     pub reason: String,
     /// Where it is, if known.
     pub path: Option<std::path::PathBuf>,
+    /// Which clusters are watched all the same, if any.
+    pub still: Option<String>,
     /// Its path was just copied.
     pub copied: bool,
 }
@@ -532,12 +534,16 @@ impl InvalidFile {
 
     /// The banner's lines.
     fn lines(&self) -> [String; 2] {
+        let still = (self.still.as_ref()).map_or_else(String::new, |still| format!(" {still}"));
         let heading = self.problem.heading();
         match self.problem {
-            SettingsProblem::Invalid => {
-                [format!("{heading} {FIX_TO_SAVE}"), self.reason_with_path()]
+            SettingsProblem::Invalid => [
+                format!("{heading}{still} {FIX_TO_SAVE}"),
+                self.reason_with_path(),
+            ],
+            SettingsProblem::RestartNeeded => {
+                [heading.to_owned(), format!("{UNTIL_RESTART}{still}")]
             }
-            SettingsProblem::RestartNeeded => [heading.to_owned(), UNTIL_RESTART.to_owned()],
         }
     }
 }
@@ -896,7 +902,7 @@ fn section_body(
         )
         .into_any_element()),
         Section::Alerts => {
-            let alerts = shown.global_alerts_while(super::clusters::any_watching(&keep.views));
+            let alerts = shown.global_alerts_while(keep.any_watching);
             let refusal = notes.refusal.clone().filter(|_| alerts.is_on() && !invalid);
             let controls = group(
                 "Desktop notifications",
@@ -924,10 +930,14 @@ fn section_body(
                 div()
                     .id("settings-alerts-state")
                     .text_xs()
-                    .child(if invalid {
-                        "Alerts: paused until settings.toml is readable".to_owned()
-                    } else {
-                        format!("Alerts: {}", alerts.label())
+                    .child(match keep.settings {
+                        Some(SettingsProblem::Invalid) => {
+                            "Alerts: paused until settings.toml is readable".to_owned()
+                        }
+                        Some(SettingsProblem::RestartNeeded) => {
+                            "Alerts: paused until Flint restarts".to_owned()
+                        }
+                        None => format!("Alerts: {}", alerts.label()),
                     }),
             )
             .children(refusal.clone().map(|why| {

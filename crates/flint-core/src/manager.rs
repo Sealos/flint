@@ -1699,6 +1699,17 @@ impl ClusterManager {
         let _ = self.try_write_settings(what, write).await;
     }
 
+    /// Why `what` can't change while `settings.toml` is not in force, as `error` says.
+    fn settings_block(&self, what: &str, error: &str) -> String {
+        if self.settings_restart_needed {
+            return format!("Restart Flint before {what} can change: settings.toml waits for it.");
+        }
+        format!(
+            "settings.toml must be fixed before {what} can change: {}",
+            crate::redact::safe_error_summary(error)
+        )
+    }
+
     /// [`Self::write_settings`], saying why it failed (as also emitted).
     async fn try_write_settings(
         &mut self,
@@ -1706,10 +1717,7 @@ impl ClusterManager {
         write: impl FnOnce(&Path) -> Result<Settings, settings::SettingsError> + Send + 'static,
     ) -> Result<(), String> {
         if let Some(error) = &self.settings_error {
-            let why = format!(
-                "settings.toml must be fixed before {what} can change: {}",
-                crate::redact::safe_error_summary(error)
-            );
+            let why = self.settings_block(what, error);
             self.emit(Event::Error(why.clone()));
             return Err(why);
         }
@@ -1784,10 +1792,7 @@ impl ClusterManager {
         }
         if let Some(error) = &self.settings_error {
             // Rewriting a file that does not parse would fail anyway; say why.
-            self.emit(Event::Error(format!(
-                "settings.toml must be fixed before trust can change: {}",
-                crate::redact::safe_error_summary(error)
-            )));
+            self.emit(Event::Error(self.settings_block("trust", error)));
             return false;
         }
         if let Some(at) = &address

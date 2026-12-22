@@ -2377,7 +2377,8 @@ impl Workspace {
 
         let open_members = sets::sidebar_set_members(self.sets.running.as_ref());
         if let (Some(problem), Some(error)) = (model.settings_problem(), &model.settings_error) {
-            list = list.child(settings_error_card(problem, error, theme));
+            let still = model.still_watched_note();
+            list = list.child(settings_error_card(problem, error, still.as_deref(), theme));
         }
         if !model.loaded {
             list = list.child(
@@ -4550,8 +4551,13 @@ fn trust_dialog(shown: &str, context: &str, server: &str, previous: Option<&str>
 /// The settings error card at the top of the sidebar. Only a sanitized summary of `error` is
 /// shown, in the card and its tooltip: parse errors can quote the file, which may hold
 /// credentials. What to do, and what holds until then, is never cut.
-fn settings_error_card(problem: SettingsProblem, error: &str, theme: &Theme) -> AnyElement {
-    let (message, detail) = watch_gaps::settings_text(problem, error);
+fn settings_error_card(
+    problem: SettingsProblem,
+    error: &str,
+    still: Option<&str>,
+    theme: &Theme,
+) -> AnyElement {
+    let (message, detail) = watch_gaps::settings_text(problem, error, still);
     let shown = match problem {
         SettingsProblem::Invalid => div()
             .line_clamp(2)
@@ -4561,7 +4567,7 @@ fn settings_error_card(problem: SettingsProblem, error: &str, theme: &Theme) -> 
     let tip = detail.clone();
     div()
         .id("settings-error")
-        .aria_label(message)
+        .aria_label(message.clone())
         .aria_description(detail)
         .mx_1()
         .mb_2()

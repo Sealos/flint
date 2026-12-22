@@ -20,12 +20,13 @@ use super::{SettingsDir, Workspace};
 use crate::ui::clusters::{ClustersModel, Coverage};
 use crate::ui::home::WatchedCard;
 use crate::ui::notice::notice_detail;
-use crate::ui::registry::{self, DismissKubeconfigNotice, DismissRemovedCluster};
+use crate::ui::registry::{
+    self, ActionError, DismissKubeconfigNotice, DismissRemovedCluster, StopWatchingMissingCluster,
+};
 use crate::ui::settings_view::{InvalidFile, Section, ShowSettingsSection};
-use crate::ui::watch_gaps::{MissingWatch, SettingsProblem, UNTIL_RESTART, UnreadFile};
-
-/// The most files a notice's headline names.
-const NAMED_FILES: usize = 3;
+use crate::ui::watch_gaps::{
+    MissingWatch, SettingsProblem, UNTIL_RESTART, UnreadFile, named, shown_file,
+};
 
 /// What the notice about `files` says: a headline naming them, then what it means and why.
 /// `held`: how many clusters Keep Watching waits on them for. Only a sanitized summary of each
@@ -34,12 +35,7 @@ fn files_text(files: &[UnreadFile], held: usize) -> Option<(String, String)> {
     if files.is_empty() {
         return None;
     }
-    let mut names: Vec<String> = (files.iter().take(NAMED_FILES))
-        .map(|file| display::file_name(&file.path))
-        .collect();
-    if files.len() > NAMED_FILES {
-        names.push(format!("{} more", files.len() - NAMED_FILES));
-    }
+    let names: Vec<String> = files.iter().map(|file| shown_file(&file.path)).collect();
     let unreadable = files.iter().filter(|file| file.error.is_some()).count();
     let what = match unreadable {
         0 if files.len() == 1 => "was not found",
@@ -47,7 +43,7 @@ fn files_text(files: &[UnreadFile], held: usize) -> Option<(String, String)> {
         n if n == files.len() => "can't be read",
         _ => "can't be read or were not found",
     };
-    let headline = format!("{} {what}", names.join(", "));
+    let headline = format!("{} {what}", named(&names));
     let from = if files.len() == 1 { "it" } else { "them" };
     let mut detail = if held == 0 {
         format!("Clusters from {from} are not listed.")
@@ -74,7 +70,7 @@ fn files_text(files: &[UnreadFile], held: usize) -> Option<(String, String)> {
 fn removed_text(shown: &str) -> (String, &'static str) {
     (
         format!("\"{shown}\" was removed from your kubeconfig files"),
-        "It was the selected cluster, so none is selected now and Flint no longer reads it.",
+        "It was the selected cluster. Flint no longer reads it.",
     )
 }
 
@@ -84,7 +80,7 @@ fn held_back(model: &ClustersModel) -> usize {
         .filter(|view| view.status == KeepWatching::Paused)
         .count();
     let unlisted = (model.missing_watches().iter())
-        .filter(|missing| missing.unreadable)
+        .filter(|missing| missing.unreadable())
         .count();
     paused + unlisted
 }
@@ -103,12 +99,22 @@ pub(super) fn removed_notice(model: &ClustersModel) -> Option<(String, &'static 
 }
 
 /// What the sidebar says of `settings.toml`: its heading, then why, or what holds until a restart.
-pub(super) fn settings_text(problem: SettingsProblem, error: &str) -> (&'static str, String) {
-    let detail = match problem {
-        SettingsProblem::Invalid => safe_error_summary(error),
-        SettingsProblem::RestartNeeded => UNTIL_RESTART.to_owned(),
+/// `still` names the clusters watched all the same ([`ClustersModel::still_watched_note`]).
+pub(super) fn settings_text(
+    problem: SettingsProblem,
+    error: &str,
+    still: Option<&str>,
+) -> (String, String) {
+    let heading = match (problem, still) {
+        (SettingsProblem::Invalid, Some(still)) => format!("{} {still}", problem.heading()),
+        _ => problem.heading().to_owned(),
     };
-    (problem.heading(), detail)
+    let detail = match (problem, still) {
+        (SettingsProblem::Invalid, _) => safe_error_summary(error),
+        (SettingsProblem::RestartNeeded, Some(still)) => format!("{UNTIL_RESTART} {still}"),
+        (SettingsProblem::RestartNeeded, None) => UNTIL_RESTART.to_owned(),
+    };
+    (heading, detail)
 }
 
 /// The collapsed sidebar's stand-in for a card: a marker with the same text in its tooltip and
@@ -147,10 +153,11 @@ fn marker(
 pub(super) fn collapsed_markers(model: &ClustersModel, theme: &Theme) -> Vec<AnyElement> {
     let mut markers = Vec::new();
     if let (Some(problem), Some(error)) = (model.settings_problem(), &model.settings_error) {
-        let (message, detail) = settings_text(problem, error);
+        let still = model.still_watched_note();
+        let (message, detail) = settings_text(problem, error, still.as_deref());
         markers.push(marker(
             "settings-error",
-            message.to_owned(),
+            message,
             detail,
             theme.danger,
             theme,
@@ -302,6 +309,7 @@ impl Workspace {
         Some(InvalidFile {
             problem: model.settings_problem()?,
             reason: safe_error_summary(model.settings_error.as_ref()?),
+            still: model.still_watched_note(),
             copied: path.is_some() && self.copied_path == path,
             path,
         })
@@ -324,19 +332,40 @@ impl Workspace {
         }
     }
 
-    /// Whether `cluster` is a saved watch that is not listed.
-    pub(super) fn is_missing_watch(&self, cluster: &str, cx: &App) -> bool {
-        (self.model.read(cx).missing_watches().iter()).any(|missing| missing.cluster == cluster)
+    /// Whether `cluster` is a watch that is not listed and can be forgotten now.
+    pub(super) fn check_missing_watch(&self, cluster: &str, cx: &App) -> Result<(), ActionError> {
+        let model = self.model.read(cx);
+        let missing = model.missing_watches();
+        let Some(missing) = missing.iter().find(|missing| missing.cluster == cluster) else {
+            return Err(ActionError::rejected::<StopWatchingMissingCluster>(
+                "the cluster is in kubeconfig or not kept watching",
+            ));
+        };
+        // One watched for this session is saved nowhere.
+        match model.settings_problem().filter(|_| !missing.session) {
+            Some(problem) => Err(ActionError::rejected::<StopWatchingMissingCluster>(
+                problem.refusal(),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Forgets the saved watch of a cluster kubeconfig does not list. One listed again meanwhile
     /// is left alone: its own toggle stops it.
     pub(super) fn stop_missing_watch(&mut self, cluster: &str, cx: &mut Context<Self>) {
-        if self.is_missing_watch(cluster, cx) {
-            let cluster = cluster.to_owned();
-            self.model
-                .update(cx, |model, _| model.set_keep_watching(cluster, None));
-        }
+        let missing = self.model.read(cx).missing_watches();
+        let Some(missing) = missing.into_iter().find(|m| m.cluster == cluster) else {
+            return;
+        };
+        self.model.update(cx, |model, cx| {
+            model.forget_session_watch(cluster);
+            if missing.session {
+                // Nothing is saved, and the core ended it with the context.
+                cx.notify();
+            } else {
+                model.set_keep_watching(missing.cluster, None);
+            }
+        });
     }
 
     /// Home's rows for `missing`, counted as unavailable.
@@ -354,7 +383,7 @@ impl Workspace {
                     shown: names.exact(&missing.cluster),
                     coverage: Coverage::Failed(flint_core::SafeErrorText::reduced(&note)),
                     keep: None,
-                    session: None,
+                    session: missing.session.then_some(true),
                     session_tip: None,
                     card: None,
                     sign_in: None,

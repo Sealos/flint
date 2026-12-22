@@ -109,19 +109,24 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   clusters flicker away.
 - A kubeconfig file that is missing or can't be read is named in a notice above the main area, with Open Settings and
   Dismiss; it says that its clusters are not listed and whether Keep Watching is held back. A dismissed notice returns
-  when the set of such files or their errors change. The collapsed sidebar marks both.
+  when that file fails in another way, or breaks again after it was read. A default `~/.kube/config` that never was
+  there is not announced. The collapsed sidebar marks both.
 - A cluster kept watching whose context leaves kubeconfig keeps a row on Home, "Not in kubeconfig since 14:02" with its
   last known counts, and counts as unavailable. Nothing reads or connects it. After the usual grace period it raises a
   coverage alert, which closes with its first full check once the context is back on the same server. Stop Watching on
-  the row forgets it. A sign-in command still has to be allowed again after the context returns.
+  the row forgets it. A sign-in command still has to be allowed again after the context returns. One back but still not
+  checked, or back on another server, is told as that instead. A cluster watched for this session only keeps a row too,
+  marked so, until it is back or I stop it; it is not watched again by itself.
+- While a kubeconfig file can't be read, a cluster already gone when Flint started reads "not listed" with that file's
+  name, and raises no alert.
 - Tests: unit (watcher, `flint-core/src/manager/missing_watch_tests.rs`), ui (`ui/watch_gaps_tests.rs`), cluster.
 
 ### UP-12 Settings change outside the app
 - **When** `settings.toml` is edited by hand or by another Flint process, or is malformed.
 - **Then** the app picks up the change without a restart. A key it does not know, such as the retired AI exposure
   list, is ignored. A malformed file shows a banner in the app, and Flint trusts no cluster until it parses
-  again. Background watching and alerts stop until then too: Home, the sidebar, Settings and the menu bar say so, and
-  the header reads "Alerts: paused". Settings shows the line, the column and the path, with Reveal File and Copy Path.
+  again. Saved watches and alerts are paused until then too: Home, the sidebar, Settings and the menu bar say so, and
+  the header reads "Alerts: paused". Clusters watched for this session go on and are named. Settings shows the line, the column and the path, with Reveal File and Copy Path.
 - A file that was malformed when Flint started and is fixed later applies after a restart. The app then says to restart,
   and no longer calls the file invalid.
 - Tests: unit, ui (`ui/watch_gaps_tests.rs`, `app/m0.rs::up_12_settings_change_outside_the_app`).
@@ -1019,7 +1024,9 @@ Deferred until cluster sets are scheduled (#199).
   nothing meant to be kept watching, closing the last window quits, as before.
 - With none of them watched, the notification says monitoring is blocked instead. The menu bar item stays, with its own
   icon and "Monitoring blocked" with the reason, until no cluster is meant to be kept watching. Choosing a
-  "Sign in needed" row opens Flint at that cluster's row on Home; nothing signs in until I click there.
+  "Sign in needed" row opens Flint at that cluster's row on Home; nothing signs in until I click there. A watch stopped
+  for this session does not count. With `settings.toml` unreadable since launch Flint does not know what was watched:
+  the item then only says that the file can't be read, and closing the last window quits.
 - Tests: unit and view (`ui/background_tests.rs`, `ui/single_instance.rs`,
   `ui/closing_tests.rs::the_quit_dialog_says_watching_stops`), app e2e
   (`flint-e2e/tests/app/background.rs::up_159_watching_goes_on_with_no_window`).
