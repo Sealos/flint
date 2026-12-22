@@ -13,7 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use flint_core::external_secrets::{self, Detection};
+use flint_core::external_secrets::{self, Detection, EsKind};
 use flint_core::settings::EMPTY_GROUPS_KEY;
 use flint_core::{
     ClusterDiscovery, ClusterId, KindId, KindUse, NavEntry, NavSection, ObjectCount, SectionKind,
