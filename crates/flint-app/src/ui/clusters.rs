@@ -786,6 +786,8 @@ impl ClustersModel {
         };
         let mut feed =
             ClusterTelemetry::for_tests(Availability::Checked, Default::default(), false);
+        // The stand-in starts as a feed that has checked no kind yet.
+        Arc::make_mut(&mut feed.snapshot).unchecked.clear();
         feed.generation = generation;
         self.feed_for_test.insert(cluster.to_owned(), feed);
     }
