@@ -15,6 +15,7 @@ use super::session::{ContainerWait, FailedHop, LogSince, LogTarget};
 use crate::api_error::{ApiError, ApiErrorKind};
 use crate::api_path::{self, PathError};
 use crate::cluster::{ClusterError, Target};
+use crate::redact;
 
 /// One request to the log endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,7 +69,8 @@ pub(crate) type RawLines = BoxStream<'static, Result<RawLine, LogError>>;
 
 /// A failure to read logs. The message is safe to show: kube errors go through
 /// [`ClusterError::kube`] and [`crate::cluster::error_chain`], which summarise exec auth plugin errors instead of
-/// quoting their command, environment, or output.
+/// quoting their command, environment, or output. A refused permission keeps the names it quotes
+/// ([`LogError::from_kube`]); any other server text has its quoted values hidden.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LogError {
     pub message: String,
@@ -76,6 +78,10 @@ pub(crate) struct LogError {
     /// Read from the full error: [`LogError::message`] has its values hidden.
     pub hop: FailedHop,
 }
+
+/// The most of a refused permission's text a [`LogError`] keeps. Longer than other errors get:
+/// the namespace comes last, after a pod's and a user's name of up to a few hundred characters.
+const REFUSAL_CHARS: usize = 1_000;
 
 /// What a [`LogError`] means for the stream and the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +175,11 @@ impl LogError {
         self.kind == ErrorKind::Cluster
     }
 
+    /// What `err` means for the stream. A refused permission (403) says who was refused what and
+    /// where, which is what fixing the access needs, so only credentials are hidden in it.
     pub fn from_kube(err: kube::Error) -> Self {
+        let forbidden =
+            ApiError::from_kube(&err).is_some_and(|api| api.kind() == ApiErrorKind::Forbidden);
         let not_found =
             ApiError::from_kube(&err).is_some_and(|api| api.kind() == ApiErrorKind::NotFound);
         let fatal = ApiError::from_kube(&err).is_some_and(|api| match api.kind() {
@@ -186,7 +196,12 @@ impl LogError {
         });
         let error = ClusterError::kube(err);
         let hop = FailedHop::of(&error.to_string());
-        let message = error.summary().to_string();
+        let message = match &error {
+            ClusterError::Api(message) if forbidden => {
+                redact::first_line(&redact::hide_server_credentials(message), REFUSAL_CHARS)
+            }
+            _ => error.summary().to_string(),
+        };
         let classified = if not_started {
             LogError::not_started(message)
         } else if not_found {
@@ -679,6 +694,41 @@ mod tests {
         ));
         assert_eq!(error.hop, FailedHop::Node);
         assert!(!error.message.contains(url), "{}", error.message);
+    }
+
+    // covers UP-40: a refused permission names the user, the resource and the namespace, however
+    // long the names before it are, and never a credential.
+    #[test]
+    fn a_refusal_keeps_the_names_and_hides_credentials() {
+        let user = format!("system:serviceaccount:{}:viewer", "n".repeat(63));
+        let pod = "p".repeat(253);
+        let error = LogError::from_kube(status(
+            403,
+            "Forbidden",
+            &format!(
+                "pods \"{pod}\" is forbidden: User \"{user}\" cannot get resource \"pods/log\" in \
+                 API group \"\" in the namespace \"demo\""
+            ),
+        ));
+        for name in [&pod, &user, "\"pods/log\"", "in the namespace \"demo\""] {
+            assert!(error.message.contains(name), "{name}: {}", error.message);
+        }
+        assert!(error.is_fatal());
+
+        let token = "abcdefghijklmnop0123456789";
+        let error = LogError::from_kube(status(
+            403,
+            "Forbidden",
+            &format!("User \"viewer\" is refused, sent Authorization: Bearer {token}"),
+        ));
+        assert!(error.message.contains("\"viewer\""), "{}", error.message);
+        assert!(!error.message.contains(token), "{}", error.message);
+
+        let endless = LogError::from_kube(status(403, "Forbidden", &"x ".repeat(5_000)));
+        assert!(endless.message.chars().count() <= REFUSAL_CHARS + 1);
+        // Other server errors keep their quoted values hidden.
+        let other = LogError::from_kube(status(500, "InternalError", "object \"abc\" failed"));
+        assert!(!other.message.contains("abc"), "{}", other.message);
     }
 
     // covers UP-40

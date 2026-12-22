@@ -206,7 +206,7 @@ impl Logs {
         let why = match self.tap.state() {
             LogState::Ended {
                 error: Some(error), ..
-            } => error.clone(),
+            } => crate::redact::hide_server_values(error),
             LogState::PodReplaced { .. } => "the pod was replaced".to_owned(),
             _ => return None,
         };
