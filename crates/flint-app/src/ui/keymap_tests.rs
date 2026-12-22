@@ -182,6 +182,9 @@ async fn saving_the_setting_switches_the_keys_at_runtime(cx: &mut TestAppContext
         .await;
         assert!(t.settings_toml().contains(&format!("keymap = \"{name}\"")));
         dispatch(cx, &t, "settings::CloseSettings", Value::Null).unwrap();
+        // The new setting can arrive before the Save's own answer, and Settings then closes
+        // only once that does.
+        t.wait_for_closed_dialog(cx, 0).await;
         show_pod(cx, &t, "web");
         t.press(cx, "k");
         let moved = selected(cx, &t).as_deref() == Some("api");
