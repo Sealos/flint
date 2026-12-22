@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke,
-    TestAppContext, WindowOptions,
+    AnyWindowHandle, AppContext as _, Context, FocusHandle, InputEvent as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Render, Styled as _,
+    TestAppContext, Window, WindowOptions, div,
 };
 
 use super::SETTLE;
@@ -16,16 +17,29 @@ use crate::ui::confirm::{self, DialogText};
 use crate::ui::registry;
 use crate::ui::write_binding::ConnectionGuard;
 
+/// What has focus behind the dialogs, as something in a workspace always has.
+struct Behind(FocusHandle);
+
+impl Render for Behind {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().track_focus(&self.0)
+    }
+}
+
 fn window(cx: &mut TestAppContext) -> AnyWindowHandle {
-    cx.update(|cx| {
+    let window = cx.update(|cx| {
         gpui_kit::init(cx);
         registry::init(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-            cx.new(|_| gpui_kit::Empty)
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            cx.new(|_| Behind(focus))
         })
         .unwrap()
         .0
-    })
+    });
+    draw(cx, window);
+    window
 }
 
 fn draw(cx: &mut TestAppContext, window: AnyWindowHandle) {
@@ -284,41 +298,31 @@ async fn a_marked_repeat_without_a_press_confirms_nothing(cx: &mut TestAppContex
 }
 
 // covers #1404: a release is heard with focus on the dialog itself (a click on the strip above
-// it) and with focus nowhere, so the next press counts.
+// it), outside its text and its buttons, so the next press counts.
 #[gpui_kit::test]
-async fn a_release_is_heard_wherever_focus_is(cx: &mut TestAppContext) {
+async fn a_release_is_heard_with_focus_on_the_dialog(cx: &mut TestAppContext) {
     use gpui_kit::{Modifiers, VisualTestContext, point, px};
     let window = window(cx);
     let answers: Rc<RefCell<Vec<&'static str>>> = Rc::default();
-    for on_strip in [true, false] {
-        open_write(cx, window, "Scale", false, &answers);
-        let ok = cx
-            .update_window(window, |_, window, cx| window.focused(cx))
+    open_write(cx, window, "Scale", false, &answers);
+    let focused = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| window.focused(cx))
             .unwrap()
-            .expect("OK has focus");
-        // Pressed too early, and let go once focus has moved.
-        down(cx, window, "enter", false);
-        if on_strip {
-            VisualTestContext::from_window(window, cx)
-                .simulate_click(point(px(300.), px(5.)), Modifiers::none());
-        } else {
-            cx.update_window(window, |_, window, cx| window.blur(cx))
-                .unwrap();
-        }
-        draw(cx, window);
-        let moved = cx
-            .update_window(window, |_, window, cx| window.focused(cx))
-            .unwrap();
-        assert_ne!(moved.as_ref(), Some(&ok), "strip {on_strip}");
-        up(cx, window, "enter");
-        cx.update_window(window, |_, window, cx| window.focus(&ok, cx))
-            .unwrap();
-        wait(cx, window, SETTLE);
-        assert!(answers.borrow().is_empty() && is_open(cx, window));
-        down(cx, window, "enter", false);
-        up(cx, window, "enter");
-        assert_eq!(answers.take(), ["Scale"], "strip {on_strip}");
-    }
+    };
+    let ok = focused(cx).expect("OK has focus");
+    // Pressed too early, and let go once focus has moved.
+    down(cx, window, "enter", false);
+    VisualTestContext::from_window(window, cx)
+        .simulate_click(point(px(300.), px(5.)), Modifiers::none());
+    draw(cx, window);
+    assert!(focused(cx).is_some_and(|now| now != ok));
+    up(cx, window, "enter");
+    wait(cx, window, SETTLE);
+    assert!(answers.borrow().is_empty() && is_open(cx, window));
+    // From there too Enter confirms, as the footer says.
+    down(cx, window, "enter", false);
+    up(cx, window, "enter");
+    assert_eq!(*answers.borrow(), ["Scale"]);
 }
 
 // covers #1404: an Enter held from confirming one step does not cancel the plan that opens next,

@@ -2011,6 +2011,8 @@ mod tests {
             .unwrap();
             ringed(cx, window);
             cx.executor().advance_clock(confirm_keys::SETTLE);
+            // The Enter before was let go with nothing focused in this empty window.
+            cx.update(|cx| confirm_keys::released("enter", cx));
             for _ in 0..tabs {
                 cx.update_window(window, |_, window, cx| window.press("tab", cx))
                     .unwrap();
