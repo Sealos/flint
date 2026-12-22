@@ -1,0 +1,284 @@
+//! View tests for what a log tab says it does not show: a workload's streams that failed or are
+//! not read, the scope of a save, and lines kept from an earlier range.
+
+use super::*;
+use crate::ui::log_model;
+
+fn failed(reason: &str) -> LogState {
+    LogState::Ended {
+        error: Some(reason.into()),
+        hop: Default::default(),
+        pod_deleted: false,
+    }
+}
+
+/// Snapshot of a workload tab reading `streams`, `capped` more containers not read.
+fn workload(streams: Vec<(&str, LogState)>, capped: usize) -> Arc<LogSnapshot> {
+    let mut snapshot = (*Feed::new(10).push(0, 3).streaming()).clone();
+    snapshot.pods = Some(Arc::new(PodSetStatus {
+        pods: streams.len(),
+        streams: streams
+            .into_iter()
+            .map(|(pod, state)| StreamStatus {
+                source: Arc::new(LineSource::new(pod, "app")),
+                uid: format!("uid-{pod}"),
+                state,
+                queued: false,
+            })
+            .collect(),
+        capped,
+        max_streams: 32,
+        ..Default::default()
+    }));
+    Arc::new(snapshot)
+}
+
+// covers UP-45: a workload tab is not live while some of its streams failed or are not read, and
+// says how many; it is again once they are read.
+#[gpui_kit::test]
+async fn a_tab_with_unread_streams_is_live_only_in_part(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (_window, view) = open_request(cx, core, workload_request());
+    for (snapshot, status, text) in [
+        (
+            workload(
+                vec![("web-1", LogState::Streaming), ("web-2", failed("no"))],
+                0,
+            ),
+            TabStatus::Partial,
+            "Streaming, 1 stream failed",
+        ),
+        (
+            workload(vec![("web-1", LogState::Streaming)], 2),
+            TabStatus::Partial,
+            "Streaming, 2 not read",
+        ),
+        (
+            workload(
+                vec![
+                    ("web-1", LogState::Streaming),
+                    ("web-2", failed("no")),
+                    ("web-3", failed("no")),
+                ],
+                1,
+            ),
+            TabStatus::Partial,
+            "Streaming, 2 streams failed, 1 not read",
+        ),
+        (
+            workload(
+                vec![
+                    ("web-1", LogState::Streaming),
+                    ("web-2", LogState::Streaming),
+                ],
+                0,
+            ),
+            TabStatus::Live,
+            "Streaming",
+        ),
+    ] {
+        feed(cx, &view, snapshot);
+        view.read_with(cx, |v, _| {
+            assert_eq!((v.tab_status(), v.tab_status_text()), (status, text.into()));
+        });
+    }
+}
+
+// covers UP-45: a dock too narrow for the streams' counts still says how many are not read, and
+// lists every stream, with Retry, behind that count and in the "⋯" menu.
+#[gpui_kit::test]
+async fn a_narrow_tab_keeps_failed_streams_and_their_retry(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open_sized(cx, core, workload_request(), 480.);
+    let healthy = workload(vec![("web-1", LogState::Streaming)], 0);
+    feed(cx, &view, healthy);
+    // The toolbar learns its width from the first frame.
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("log-more").is_some() && window.try_find("log-streams").is_none()
+    })
+    .await;
+
+    feed(
+        cx,
+        &view,
+        workload(
+            vec![("web-1", LogState::Streaming), ("web-2", failed("no"))],
+            0,
+        ),
+    );
+    draw(cx, window);
+    cx.update_window(window, |_, window, _| {
+        let count = window.find("log-streams");
+        assert_eq!(count.label(), Some("Streams: 1 stream failed"));
+        let b = count.bounds();
+        assert!(f32::from(b.size.width) > 0. && f32::from(b.origin.x + b.size.width) <= 480.);
+        let more = window.find("log-more").bounds();
+        assert!(f32::from(more.origin.x + more.size.width) <= 480.);
+    })
+    .unwrap();
+    for button in ["log-streams", "log-more"] {
+        cx.update_window(window, |_, window, cx| window.click(button, cx))
+            .unwrap();
+        let entries = menu_entries(cx, window);
+        for entry in ["Retry web-2/app", "web-1/app · Streaming"] {
+            assert!(entries.iter().any(|e| e == entry), "{button}: {entries:?}");
+        }
+        press(cx, window, "escape");
+    }
+
+    // With no stream left, the message names a control that is there.
+    feed(cx, &view, workload(vec![("web-2", failed("no"))], 0));
+    draw(cx, window);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.tab_status_text()),
+        "Stream failed: no · See Streams in the More menu for details."
+    );
+}
+
+/// The text of the confirmation that saving `scope` opens; it is closed again.
+async fn confirmation(cx: &mut TestAppContext, window: AnyWindowHandle, scope: &str) -> String {
+    run(
+        cx,
+        window,
+        "logs::SaveLines",
+        serde_json::json!({ "lines": scope }),
+    );
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("save-logs-description").is_some()
+    })
+    .await;
+    let text = cx
+        .update_window(window, |_, window, _| {
+            let dialog = window.find("save-logs-description");
+            dialog.label().unwrap_or_default().to_owned()
+        })
+        .unwrap();
+    press(cx, window, "escape");
+    cx.wait_for(window, WAIT, |window, cx| !window.has_active_dialog(cx))
+        .await;
+    text
+}
+
+// covers UP-46: the confirmation says whether every line, the matches or the selection is
+// written, and the selection's notice names the shortcut that saves the selection alone.
+#[gpui_kit::test]
+async fn a_save_names_what_it_writes(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open(cx, core);
+    feed(cx, &view, Feed::new(100).push(0, 10).streaming());
+    view.update(cx, |v, cx| v.set_query("error".into(), cx));
+    cx.wait_for(window, WAIT, |_, cx| {
+        let v = view.read(cx);
+        !v.searching && v.search.count() == 2
+    })
+    .await;
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.select(LineSelection::new(1, 3), false, window, cx)
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let notice = view.read_with(cx, |v, _| v.selection_text(v.selection.unwrap()));
+    assert!(notice.starts_with("3 lines selected"), "{notice}");
+    let key = registry::key_hint("secondary-alt-s");
+    assert!(notice.contains(&format!("{key} saves them")), "{notice}");
+
+    for (scope, start) in [
+        ("all", "All 10 lines shown will be written"),
+        ("matches", "2 matching lines will be written"),
+        ("selection", "3 selected lines will be written"),
+    ] {
+        let text = confirmation(cx, window, scope).await;
+        assert!(text.starts_with(start), "{scope}: {text}");
+        assert!(text.contains("not redacted"), "{text}");
+        assert!(!text.contains("earlier read"), "{text}");
+    }
+    // A filtered tab writes the rows it shows, and still says which.
+    run(cx, window, "logs::CycleLogLevels", serde_json::Value::Null);
+    until_rows(cx, window, &view, 2).await;
+    let text = confirmation(cx, window, "all").await;
+    assert!(text.starts_with("All 2 lines shown will be"), "{text}");
+    assert_eq!(
+        log_model::save_scope_text(SaveScope::All, 1),
+        "The 1 line shown"
+    );
+}
+
+// covers UP-46: while a new range has delivered nothing, a save says its lines are from the
+// earlier read, and the range button is marked.
+#[gpui_kit::test]
+async fn a_save_after_a_failed_range_says_the_lines_are_older(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, view) = open(cx, core);
+    feed(cx, &view, Feed::new(10).push(0, 5).streaming());
+    draw(cx, window);
+    let button = |cx: &mut TestAppContext| {
+        draw(cx, window);
+        cx.update_window(window, |_, window, _| {
+            window.find("log-range").label().map(str::to_owned)
+        })
+        .unwrap()
+    };
+    assert_eq!(button(cx).as_deref(), Some("All lines"));
+    view.update(cx, |v, cx| {
+        v.set_range(flint_core::LogRange::Last(300), cx);
+        v.stop_streaming();
+    });
+    let refused = Feed::new(10).snapshot(failed("Forbidden"), false, 0);
+    feed(cx, &view, refused);
+    assert_eq!(button(cx).as_deref(), Some("Last 5 min, not applied yet"));
+    let text = confirmation(cx, window, "all").await;
+    assert!(
+        text.contains("from an earlier read: the range now chosen (Last 5 min)"),
+        "{text}"
+    );
+
+    feed(cx, &view, Feed::new(10).push(50, 52).streaming());
+    assert_eq!(button(cx).as_deref(), Some("Last 5 min"));
+    let text = confirmation(cx, window, "all").await;
+    assert!(!text.contains("earlier read"), "{text}");
+}
+
+// covers UP-40: the details and the copied error of a refused log name the user and the
+// namespace, as the API server sent them.
+#[gpui_kit::test]
+async fn a_refused_log_names_who_was_refused_where(cx: &mut TestAppContext) {
+    use flint_e2e::fake_api::{Fault, Gvr};
+    let pod = LogSubject::Pod(LogTarget {
+        namespace: "demo".into(),
+        pod: "talker".into(),
+        container: Some("app".into()),
+    });
+    let (_server, _dir, window, view) = on_fake_api_with(cx, pod, |server| {
+        server.inject(
+            Fault::forbidden()
+                .on(&Gvr::new("", "v1", "pods"))
+                .named("talker")
+                .subresource("log"),
+        );
+    });
+    let deadline = std::time::Instant::now() + WAIT;
+    while !view.read_with(cx, |v, _| v.session.peek().state.has_ended()) {
+        assert!(std::time::Instant::now() < deadline, "never refused");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let ended = view.read_with(cx, |v, _| v.session.peek());
+    feed(cx, &view, ended);
+    draw(cx, window);
+    view.update(cx, |v, cx| {
+        v.toggle_error_details(cx);
+        v.copy_error(cx);
+    });
+    draw(cx, window);
+    let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    let details = drawn_texts(cx, window);
+    assert!(details.contains(&copied), "{details:?}");
+    for name in [
+        "User \"flint-e2e\"",
+        "resource \"pods/log\"",
+        "in the namespace \"demo\"",
+    ] {
+        assert!(copied.contains(name), "{name}: {copied}");
+    }
+}

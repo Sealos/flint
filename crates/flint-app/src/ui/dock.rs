@@ -150,6 +150,11 @@ pub trait DockItem {
     fn tab_status_text(&self) -> String {
         self.tab_status().word().to_owned()
     }
+    /// What the tab should read and does not, in a few words, while it is at work: said on the
+    /// tab itself, so a tab that is not shown does not pass for complete.
+    fn tab_gap(&self) -> Option<String> {
+        None
+    }
     /// Focused when the tab is shown.
     fn tab_focus(&self) -> FocusHandle;
     /// Whether the tab still answers for its key beyond its status: a merged log tab whose
@@ -212,9 +217,9 @@ struct Tab {
     /// Which copy of its session this is: 1 for the first, one more than the highest copy beside
     /// it for a restarted or reconnected one ([`dock_model::copy_title`]).
     copy: u32,
-    /// The title and status drawn, so the tab bar redraws only when they change, not for every
-    /// snapshot of a chatty session.
-    shown: (SharedString, TabStatus),
+    /// The title, status and gap drawn, so the tab bar redraws only when they change, not for
+    /// every snapshot of a chatty session.
+    shown: TabShown,
     _observe: Subscription,
 }
 
@@ -230,10 +235,13 @@ fn observe(tab: &DockTab, id: u64, cx: &mut Context<Dock>) -> Subscription {
     }
 }
 
+/// A tab's title, its status and what it does not read ([`DockItem::tab_gap`]).
+type TabShown = (SharedString, TabStatus, Option<String>);
+
 /// What the tab bar shows of a tab.
-fn tab_shown(tab: &DockTab, cx: &App) -> (SharedString, TabStatus) {
+fn tab_shown(tab: &DockTab, cx: &App) -> TabShown {
     let item = tab.item(cx);
-    (item.tab_title(), item.tab_status())
+    (item.tab_title(), item.tab_status(), item.tab_gap())
 }
 
 pub enum DockEvent {
@@ -1358,6 +1366,11 @@ impl Dock {
             Some(tag) => format!("{label}, colour tag {}", tag.label()),
             None => label,
         };
+        let gap = item.tab_gap();
+        let label = match &gap {
+            Some(gap) => format!("{label}, {gap}"),
+            None => label,
+        };
         let mut tooltip = item.tab_tooltip().to_string();
         if let Some(server) = &tab.cluster.server {
             tooltip.push_str(&format!(" ({})", flint_core::redact::server_origin(server)));
@@ -1372,10 +1385,13 @@ impl Dock {
         if let Some(tag) = tag {
             tooltip.push_str(&format!("\n{}", tag_text(tag)));
         }
+        if let Some(gap) = gap {
+            tooltip.push_str(&format!("\nNot everything is read: {gap}"));
+        }
         let dot = match item.tab_status() {
             TabStatus::Starting | TabStatus::Read | TabStatus::Ended => theme.muted_foreground,
             TabStatus::Live => theme.success,
-            TabStatus::Retrying => theme.warning,
+            TabStatus::Partial | TabStatus::Retrying => theme.warning,
             TabStatus::Failed => theme.danger,
         };
         let id = tab.id;

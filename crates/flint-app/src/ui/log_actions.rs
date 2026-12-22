@@ -13,8 +13,8 @@ use super::super::registry::{
     DragSelection, ExtendSelectionDown, ExtendSelectionUp, FocusSearch, JumpToEnd, JumpToStart,
     LeaveSearch, NextMatch, OnView, PrevMatch, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
     SaveSelectedLines, SelectAllLines, SelectLine, SelectNextLine, SelectPrevLine, SetLogContext,
-    SetLogRange, SetLogSince, ToggleGrouped, ToggleLogRegex, ToggleMatchingOnly, TogglePause,
-    ToggleSources, ToggleTimestamps, ToggleWrap,
+    SetLogRange, SetLogSince, ToggleExclude, ToggleGrouped, ToggleLogRegex, ToggleMatchingOnly,
+    TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
 };
 use super::{LogView, log_model};
 use crate::ui::log_model::Tone;
@@ -75,8 +75,9 @@ impl LogView {
                 if view.wrap {
                     view.list.remeasure();
                 }
-                // The search covers sources only while they are shown.
+                // The search covers sources only while they are shown, and so does Exclude.
                 view.requery(cx);
+                view.reread_exclude(cx);
             })
             .bind::<ToggleGrouped>(|view, _, _, cx| {
                 let grouped = !view.grouped;
@@ -85,6 +86,7 @@ impl LogView {
             .bind::<ToggleLogRegex>(|view, _, _, cx| {
                 view.regex = !view.regex;
                 view.requery(cx);
+                view.reread_exclude(cx);
             })
             .bind::<ToggleWrap>(|view, _, _, cx| {
                 view.wrap = !view.wrap;
@@ -95,6 +97,7 @@ impl LogView {
                 view.matching_only = !view.matching_only;
                 view.refilter(None, cx);
             })
+            .bind::<ToggleExclude>(Self::toggle_exclude)
             .bind::<CycleLogLevels>(|view, _, _, cx| {
                 view.levels = view.levels.next();
                 view.refilter(None, cx);
@@ -516,8 +519,12 @@ impl LogView {
     }
 
     /// Esc in the search field: the first clears the search, the next moves focus back to the
-    /// lines.
+    /// lines. In the Exclude field it does the same for that ([`LogView::leave_exclude`]).
     fn leave_search(&mut self, _: &LeaveSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exclude.is_focused(window, cx) {
+            self.leave_exclude(window, cx);
+            return;
+        }
         let text = self.search_input.read(cx).value().to_string();
         if text.is_empty() {
             window.focus(&self.focus, cx);

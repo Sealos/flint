@@ -492,6 +492,8 @@ actions!(
         ToggleGrouped,
         /// Show only the lines matching the search (with context), or every line.
         ToggleMatchingOnly,
+        /// Hide the lines matching the text to exclude, or show them again.
+        ToggleExclude,
         /// Step through all levels, Warn+ (warnings and errors) and errors only.
         CycleLogLevels,
         /// Read the log search as a regular expression, or as plain text.
@@ -5775,6 +5777,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Logs, S::Logs)
         .keys(&["m"], Some(LOG_PLAIN)),
+        Spec::unit::<ToggleExclude>(
+            "Toggle Exclude Lines",
+            "Open the field for a text to exclude and hide the lines containing it, or show them \
+             again.",
+        )
+        .of(C::Logs, S::Logs)
+        .keys(&["x"], Some(LOG_PLAIN)),
         Spec::unit::<CycleLogLevels>(
             "Cycle Log Levels",
             "Step through All Levels, Warn+ (warnings and errors) and Errors Only.",
@@ -5789,7 +5798,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Logs, S::Logs),
         Spec::unit::<ToggleLogRegex>(
             "Toggle Regex Search",
-            "Read the log search as a regular expression, or as plain text.",
+            "Read the log search and the text to exclude as regular expressions, or as plain text.",
         )
         .of(C::Logs, S::Logs)
         .keys(&["secondary-alt-r"], Some(LOG_VIEW)),
@@ -5878,7 +5887,8 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .keys(&["escape"], Some(LOG_PLAIN)),
         Spec::unit::<LeaveSearch>(
             "Leave Log Search",
-            "Clear the log search; when it is empty, move focus back to the lines.",
+            "Clear the log search, or the text to exclude; when it is empty, move focus back to \
+             the lines.",
         )
         .of(C::Logs, S::Logs)
         .keys(&["escape"], Some(LOG_SEARCH))

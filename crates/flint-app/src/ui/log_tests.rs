@@ -3342,8 +3342,7 @@ async fn new_rows_with_the_same_ends_count_their_own_matches(cx: &mut TestAppCon
     view.update(cx, |v, _| {
         let spec = flint_core::FilterSpec {
             query: Some(flint_core::SearchQuery::new("x")),
-            levels: flint_core::LevelChoice::All,
-            context: 0,
+            ..Default::default()
         };
         let mut filter = flint_core::LogFilter::new(spec);
         filter.update(&v.snapshot.lines);
@@ -3600,7 +3599,7 @@ async fn a_workload_with_no_remaining_reader_shows_the_stream_failure(cx: &mut T
     let mut partial = (*failed).clone();
     Arc::make_mut(partial.pods.as_mut().unwrap()).streams[1].state = LogState::Streaming;
     feed(cx, &view, Arc::new(partial));
-    view.read_with(cx, |v, _| assert_eq!(v.tab_status(), TabStatus::Live));
+    view.read_with(cx, |v, _| assert_eq!(v.tab_status(), TabStatus::Partial));
 
     feed(cx, &view, Feed::new(10).push(0, 3).streaming());
     view.update(cx, |v, cx| {
@@ -4758,3 +4757,9 @@ async fn a_selection_ends_when_a_line_lands_inside_it_in_merged_order(cx: &mut T
     feed(cx, &view, lines.streaming());
     assert_eq!(view.read_with(cx, |v, _| v.selection), None);
 }
+
+#[path = "log_exclude_tests.rs"]
+mod exclude;
+
+#[path = "log_gaps_tests.rs"]
+mod gaps;

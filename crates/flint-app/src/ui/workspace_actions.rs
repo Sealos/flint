@@ -62,7 +62,7 @@ use super::super::registry::{
     SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces,
     SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy,
     SortByAscending, SortByDescending, ToggleAnnotations, ToggleClusterSidebar,
-    ToggleClusterSwitcher, ToggleCommandPalette, ToggleGrouped, ToggleHomeHealthy,
+    ToggleClusterSwitcher, ToggleCommandPalette, ToggleExclude, ToggleGrouped, ToggleHomeHealthy,
     ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels, ToggleLogRegex,
     ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation,
     ToggleOldRevisions, TogglePause, ToggleProblemGroup, ToggleProblemsOnly,
@@ -973,6 +973,7 @@ impl Workspace {
             .when::<ToggleSources>(view_open!(log, LogView::is_workload))
             .when::<ToggleGrouped>(view_open!(log, LogView::is_workload))
             .when::<ToggleMatchingOnly>(view_open!(log))
+            .when::<ToggleExclude>(view_open!(log))
             .when::<CycleLogLevels>(view_open!(log))
             .add::<ChooseLogLevels>(view_open!(log), |_, a, _| {
                 LogView::check_levels(a).map(|_| ())

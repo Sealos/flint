@@ -61,7 +61,7 @@ use super::notice::{details_button, error_detail, notice, notice_with_disclosure
 use super::registry::{
     self, ChooseLogLevels, CycleLogLevels, DragSelection, JumpToEnd, NextMatch, OpenPodLogs,
     PrevMatch, ReconnectLogs, RetryPodStream, SaveLines, SaveScope, SelectLine, SetLogContext,
-    ToggleGrouped, ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources,
+    ToggleExclude, ToggleGrouped, ToggleLogRegex, ToggleMatchingOnly, TogglePause, ToggleSources,
     ToggleTimestamps, ToggleWrap,
 };
 use super::theme;
@@ -192,6 +192,8 @@ pub struct LogView {
     current_match: Option<LineId>,
     /// Show only the lines matching the search, with `context` lines around each (UP-48).
     matching_only: bool,
+    /// The text whose lines are hidden, and its field.
+    exclude: exclude::Exclude,
     /// Which severities are shown.
     levels: LevelChoice,
     /// Lines shown before and after each line a filter shows.
@@ -398,6 +400,7 @@ impl LogView {
                     _ => {}
                 },
             );
+        let (exclude, on_exclude) = exclude::Exclude::new(window, cx);
         let snapshot = session.peek();
         let (tz, tz_name) = log_model::system_zone();
         LogView {
@@ -437,6 +440,7 @@ impl LogView {
             pattern_error: None,
             current_match: None,
             matching_only: false,
+            exclude,
             levels: LevelChoice::All,
             context: 0,
             filter: None,
@@ -459,7 +463,7 @@ impl LogView {
             focus: cx.focus_handle(),
             _pump: pump,
             _search: Task::ready(()),
-            _subscriptions: vec![on_search],
+            _subscriptions: vec![on_search, on_exclude],
             #[cfg(test)]
             test_trim_cutoff: None,
             #[cfg(test)]
@@ -950,8 +954,10 @@ impl LogView {
             levels: self.levels,
             regex: self.regex,
             matching_only: self.matching_only,
-            context: self.filter_spec().is_active().then_some(self.context),
+            excluding: self.exclude.on,
+            context: self.filter_spec().picks_lines().then_some(self.context),
             range: self.range,
+            range_pending: self.retaining_range,
         }
     }
 
@@ -1086,6 +1092,7 @@ impl LogView {
             cx.notify();
             return;
         };
+        let asked = scope;
         // A filtered tab writes the rows it shows: all of them, the selected ones, or the
         // matches among them, as a list of lines.
         let (scope, matches) = match (self.filter_rows(), scope) {
@@ -1136,11 +1143,11 @@ impl LogView {
             save.scope,
             &save.held.matches,
             save.selection,
-        ) as u64;
+        );
         let mut description = format!(
-            "{} will be written as shown{}. The file is not redacted: it holds whatever the \
+            "{} will be written as on screen{}. The file is not redacted: it holds whatever the \
              pod logged, secrets included.",
-            log_model::line_count(count),
+            log_model::save_scope_text(asked, count),
             if save.format.timestamps {
                 ", with full timestamps (UTC)"
             } else {
@@ -1149,6 +1156,13 @@ impl LogView {
         );
         if let Some(retention) = log_model::retention_text(&save.held.lines, &self.tz) {
             description.push_str(&format!("\n{retention}."));
+        }
+        if self.retaining_range {
+            description.push_str(&format!(
+                "\nThese lines are from an earlier read: the range now chosen ({}) has not \
+                 delivered any.",
+                self.range_text()
+            ));
         }
         let view = cx.weak_entity();
         let dialog = DialogText {
@@ -1721,6 +1735,7 @@ impl LogView {
                                 el.child(Self::streams_button(
                                     &pods,
                                     self.session.can_retry(),
+                                    false,
                                     theme,
                                 ))
                             },
@@ -1802,6 +1817,20 @@ impl LogView {
                                 .test_support(),
                         )
                     })
+                    // Too narrow for the streams' counts: how many are not read still shows.
+                    .when_some(
+                        self.snapshot.pods.as_ref().filter(|_| !fit.counts),
+                        |el, pods| {
+                            el.when(log_model::unread_text(pods).is_some(), |el| {
+                                el.child(Self::streams_button(
+                                    pods,
+                                    self.session.can_retry(),
+                                    true,
+                                    theme,
+                                ))
+                            })
+                        },
+                    )
                     // How the search reads, and whether it filters: never cut, and in the "⋯"
                     // menu when the tab is too narrow.
                     .when(fit.toggles, |el| {
@@ -1812,7 +1841,8 @@ impl LogView {
                                 .label("Regex")
                                 .selected(self.regex)
                                 .tooltip(format!(
-                                    "Read the search as a regular expression ({})",
+                                    "Read the search and the text to exclude as regular \
+                                     expressions ({})",
                                     registry::key_hint("secondary-alt-r")
                                 ))
                                 .on_click(registry::on_click(ToggleLogRegex)),
@@ -1826,7 +1856,8 @@ impl LogView {
                                 .tooltip("Show only the lines matching the search (M)")
                                 .on_click(registry::on_click(ToggleMatchingOnly)),
                         )
-                        .when(self.filter_spec().is_active(), |el| {
+                        .child(self.exclude_button())
+                        .when(self.filter_spec().picks_lines(), |el| {
                             let context = self.context;
                             el.child(
                                 Button::new("log-context")
@@ -1858,7 +1889,7 @@ impl LogView {
                     .when(has_query && !show_match_count, |el| {
                         el.children(Self::match_buttons(has_matches))
                     })
-                    .when(fit.toggles, |el| el.child(self.range_button()))
+                    .when(fit.toggles, |el| el.child(self.range_button(theme)))
                     .when(fit.toggles, |el| {
                         el.child(
                             Button::new("log-timestamps")
@@ -1983,6 +2014,9 @@ impl LogView {
                         )
                     })
                     .when(!fit.toggles, |el| {
+                        // The streams, in a tab too narrow for their button.
+                        let streams = self.snapshot.pods.clone().filter(|_| !fit.counts);
+                        let can_retry = self.session.can_retry();
                         el.child(
                             Button::new("log-more")
                                 .icon(IconName::Ellipsis)
@@ -1997,20 +2031,16 @@ impl LogView {
                                 .dropdown_menu_with_anchor(
                                     Anchor::TopRight,
                                     move |menu, window, cx| {
-                                        fill_menu(
-                                            menu,
-                                            log_model::more_menu(&facts, fit),
-                                            facts.timestamps,
-                                            "log-more",
-                                            cx,
-                                        )
-                                        // Every entry stays reachable in a short window.
-                                        .scrollable(true)
-                                        .max_h(
-                                            log_model::menu_max_height(
+                                        let mut rows = log_model::more_menu(&facts, fit);
+                                        if let Some(pods) = &streams {
+                                            rows.extend(log_model::stream_section(pods, can_retry));
+                                        }
+                                        fill_menu(menu, rows, facts.timestamps, "log-more", cx)
+                                            // Every entry stays reachable in a short window.
+                                            .scrollable(true)
+                                            .max_h(log_model::menu_max_height(
                                                 window.viewport_size().height,
-                                            ),
-                                        )
+                                            ))
                                     },
                                 ),
                         )
@@ -2023,99 +2053,62 @@ impl LogView {
     /// The streams of a workload tab in a few words, opening the list of them: each pod's
     /// container with its state (and the error of one that failed), the ones that need a look
     /// first. Choosing one opens that pod's logs in a tab of its own. A failed one can be read
-    /// again while the session can take it (`session_open`).
+    /// again while the session can take it (`session_open`). `compact`: only a warning sign and
+    /// how many are not read, for a narrow toolbar.
     fn streams_button(
         pods: &Arc<flint_core::PodSetStatus>,
         session_open: bool,
+        compact: bool,
         theme: &Theme,
     ) -> impl IntoElement {
-        let rows = log_model::stream_rows(pods);
-        let mut notes = log_model::stream_notes(pods);
-        if !session_open
-            && rows
-                .iter()
-                .any(|row| row.error.is_some() && !row.pod_deleted)
-        {
-            notes.push(log_model::RETRY_ENDED_NOTE.to_owned());
-        }
-        let color = if pods.failed() > 0 {
+        let unread = log_model::unread_text(pods);
+        let color = if unread.is_some() {
             theme.warning
         } else {
             theme.muted_foreground
         };
-        Button::new("log-streams")
+        let button = Button::new("log-streams")
             .xsmall()
             .ghost()
-            .min_w_0()
-            .flex_shrink(1.)
-            .text_color(color)
-            .label(log_model::streams_text(pods))
-            .tooltip("Each pod's stream, and why one failed")
-            .dropdown_menu(move |menu, window, cx| {
-                menu_record::record(cx, "log-streams", || {
-                    rows.iter()
-                        .flat_map(|row| {
-                            let error = row
-                                .error_shown()
-                                .map(|error| menu_record::Entry::new(error, false));
-                            let retry = row.retry_entry(session_open).map(|entry| match entry {
-                                log_model::RetryEntry::Offer(label) => {
-                                    menu_record::Entry::new(label, true)
-                                }
-                                log_model::RetryEntry::Note(note) => {
-                                    menu_record::Entry::new(note, false)
-                                }
-                            });
-                            std::iter::once(menu_record::Entry::new(row.entry(), true))
-                                .chain(error)
-                                .chain(retry)
-                        })
-                        .chain(
-                            notes
-                                .iter()
-                                .map(|note| menu_record::Entry::new(note.clone(), false)),
-                        )
-                        .collect()
-                });
-                // Each row opens that container's logs; a failed one also says what the server
-                // said, and offers to read it again.
-                let menu = rows.iter().fold(menu, |menu, row| {
-                    let menu = menu.item(PopupMenuItem::new(row.entry()).on_click(
-                        registry::on_click(OpenPodLogs {
-                            pod: row.pod.clone(),
-                            container: row.container.clone(),
-                            uid: Some(row.uid.clone()),
-                        }),
-                    ));
-                    let menu = match row.error_shown() {
-                        Some(error) => menu.label(error),
-                        None => menu,
-                    };
-                    match row.retry_entry(session_open) {
-                        Some(log_model::RetryEntry::Offer(label)) => {
-                            menu.item(PopupMenuItem::new(label).on_click(registry::on_click(
-                                RetryPodStream {
-                                    pod: row.pod.clone(),
-                                    container: row.container.clone(),
-                                    uid: row.uid.clone(),
-                                },
-                            )))
-                        }
-                        Some(log_model::RetryEntry::Note(note)) => menu.label(note),
-                        None => menu,
-                    }
-                });
-                let menu = notes
-                    .iter()
-                    .fold(menu.separator(), |menu, note| menu.label(note.clone()));
-                // Every pod stays reachable in a short window.
-                menu.scrollable(true)
-                    .max_h(log_model::menu_max_height(window.viewport_size().height))
-            })
+            .text_color(color);
+        let button = if compact {
+            let unread = unread.unwrap_or_default();
+            button
+                .flex_none()
+                .icon(IconName::TriangleAlert)
+                .label(log_model::thousands((pods.failed() + pods.capped) as u64))
+                .accessibility_label(format!("Streams: {unread}"))
+                .tooltip(format!("Streams: {unread}. Click for each pod's stream."))
+        } else {
+            button
+                .min_w_0()
+                .flex_shrink(1.)
+                .label(log_model::streams_text(pods))
+                .tooltip("Each pod's stream, and why one failed")
+        };
+        let pods = pods.clone();
+        let anchor = if compact {
+            Anchor::TopRight
+        } else {
+            Anchor::TopLeft
+        };
+        button.dropdown_menu_with_anchor(anchor, move |menu, window, cx| {
+            fill_menu(
+                menu,
+                log_model::stream_menu(&pods, session_open),
+                false,
+                "log-streams",
+                cx,
+            )
+            // Every pod stays reachable in a short window.
+            .scrollable(true)
+            .max_h(log_model::menu_max_height(window.viewport_size().height))
+        })
     }
 
-    /// How far back the tab reads, opening the menu to choose it.
-    fn range_button(&self) -> impl IntoElement {
+    /// How far back the tab reads, opening the menu to choose it. Marked while the lines shown
+    /// are from an earlier read, which a copy or save note can hide the notice of.
+    fn range_button(&self, theme: &Theme) -> impl IntoElement {
         let current = self.range;
         let workload = self.is_workload();
         Button::new("log-range")
@@ -2123,7 +2116,23 @@ impl LogView {
             .ghost()
             .label(self.range_text())
             .selected(current != LogRange::default())
-            .tooltip("How far back to read. Earlier lines stay until the new range delivers lines.")
+            .map(|button| {
+                if self.retaining_range {
+                    button
+                        .icon(IconName::TriangleAlert)
+                        .text_color(theme.warning)
+                        .accessibility_label(format!("{}, not applied yet", self.range_text()))
+                        .tooltip(
+                            "Not applied yet: the lines shown are from an earlier read, and stay \
+                             until this range delivers lines.",
+                        )
+                } else {
+                    button.tooltip(
+                        "How far back to read. Earlier lines stay until the new range delivers \
+                         lines.",
+                    )
+                }
+            })
             .dropdown_menu(move |menu, _, cx| {
                 fill_menu(
                     menu,
@@ -2178,8 +2187,13 @@ impl LogView {
         let error = self.snapshot.workload_stream_error()?;
         let reason = flint_core::redact::hide_server_credentials(error);
         Some(format!(
-            "Stream failed: {} · See Streams for details.",
-            flint_core::redact::first_line(&reason, 200)
+            "Stream failed: {} · See {} for details.",
+            flint_core::redact::first_line(&reason, 200),
+            if log_model::toolbar_fit(self.laid_out_width).counts {
+                "Streams"
+            } else {
+                "Streams in the More menu"
+            }
         ))
     }
 
@@ -2214,6 +2228,23 @@ impl LogView {
         })
     }
 
+    /// What the notice says while `selection` is selected: the keys act on it alone, which Save
+    /// (Cmd-S) does not.
+    fn selection_text(&self, selection: LineSelection) -> String {
+        let lines = &self.snapshot.lines;
+        let count = self.selected_rows();
+        let mut text = format!(
+            "{} selected. {} copies and {} saves them as shown, not redacted. Esc clears.",
+            log_model::line_count(count),
+            registry::key_hint("secondary-c"),
+            registry::key_hint("secondary-alt-s")
+        );
+        if selection.is_cut(lines) {
+            text.push_str(" Some selected lines left the buffer.");
+        }
+        text
+    }
+
     /// The strip under the toolbar: the last transient thing said (a copy or save note, else
     /// the selection), one at a time.
     fn render_notice(&self, theme: &Theme) -> Option<AnyElement> {
@@ -2242,16 +2273,7 @@ impl LogView {
                     .into_any_element()
             });
         };
-        let lines = &self.snapshot.lines;
-        let count = self.selected_rows();
-        let mut text = format!(
-            "{} selected. {} copies and Save writes them as shown, not redacted. Esc clears.",
-            log_model::line_count(count),
-            registry::key_hint("secondary-c")
-        );
-        if selection.is_cut(lines) {
-            text.push_str(" Some selected lines left the buffer.");
-        }
+        let text = self.selection_text(selection);
         Some(
             notice("log-selection", text, theme.muted_foreground)
                 .test_support()
@@ -2495,6 +2517,29 @@ fn fill_menu(
     rows.into_iter().fold(menu, |menu, row| match row {
         MenuRow::Label(text) => menu.label(text),
         MenuRow::Separator => menu.separator(),
+        MenuRow::StreamNote(note) => menu.label(note),
+        MenuRow::Stream {
+            label,
+            pod,
+            container,
+            uid,
+            retry,
+        } => {
+            let item = PopupMenuItem::new(label);
+            menu.item(if retry {
+                item.on_click(registry::on_click(RetryPodStream {
+                    pod,
+                    container,
+                    uid,
+                }))
+            } else {
+                item.on_click(registry::on_click(OpenPodLogs {
+                    pod,
+                    container,
+                    uid: Some(uid),
+                }))
+            })
+        }
         MenuRow::Toggle { label, on, toggle } => {
             let item = PopupMenuItem::new(label).checked(on);
             menu.item(match toggle {
@@ -2507,6 +2552,7 @@ fn fill_menu(
                 })),
                 Toggle::Regex => item.on_click(registry::on_click(ToggleLogRegex)),
                 Toggle::MatchingOnly => item.on_click(registry::on_click(ToggleMatchingOnly)),
+                Toggle::Exclude => item.on_click(registry::on_click(ToggleExclude)),
                 Toggle::Context(lines) => item.on_click(registry::on_click(SetLogContext {
                     lines: lines as u32,
                 })),
@@ -2572,6 +2618,7 @@ impl DockItem for LogView {
         match &self.snapshot.state {
             _ if self.snapshot.workload_stream_error().is_some() => TabStatus::Failed,
             LogState::Connecting => TabStatus::Starting,
+            LogState::Streaming if self.tab_gap().is_some() => TabStatus::Partial,
             LogState::Streaming => TabStatus::Live,
             LogState::Reconnecting { .. } | LogState::Waiting { .. } => TabStatus::Retrying,
             LogState::Ended { error: Some(_), .. } => TabStatus::Failed,
@@ -2580,7 +2627,19 @@ impl DockItem for LogView {
     }
 
     fn tab_status_text(&self) -> String {
-        self.status_text().text
+        let text = self.status_text().text;
+        match self.tab_gap() {
+            Some(gap) => format!("{text}, {gap}"),
+            None => text,
+        }
+    }
+
+    fn tab_gap(&self) -> Option<String> {
+        // Once it ended or failed as a whole, its status says so.
+        if self.has_ended() || self.snapshot.workload_stream_error().is_some() {
+            return None;
+        }
+        log_model::unread_text(self.snapshot.pods.as_ref()?)
     }
 
     fn tab_focus(&self) -> FocusHandle {
@@ -2669,6 +2728,7 @@ impl Render for LogView {
             .bg(theme.background)
             .track_scroll(&self.bounds)
             .child(self.render_toolbar(&theme))
+            .children(self.render_exclude(&theme))
             .children(self.render_pattern_error(&theme))
             .children(self.render_banner(&theme))
             .children(self.render_notice(&theme))
@@ -2679,6 +2739,9 @@ impl Render for LogView {
 
 #[path = "log_actions.rs"]
 mod actions;
+
+#[path = "log_exclude.rs"]
+mod exclude;
 
 #[path = "log_filter.rs"]
 mod filter;

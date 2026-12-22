@@ -966,6 +966,75 @@ fn dispatch(cx: &mut TestAppContext, window: AnyWindowHandle, name: &str) {
     draw(cx, window);
 }
 
+// covers UP-45: a workload tab whose stream failed says so on the tab and in the tab list, also
+// while another tab is shown, and stops saying it once the stream is read again.
+#[gpui_kit::test]
+async fn a_tab_says_which_streams_it_does_not_read(cx: &mut TestAppContext) {
+    use flint_core::{LineSource, LogSnapshot, LogState, PodSetStatus, StreamStatus};
+    let (core, _dir) = core();
+    let (window, dock) = open_dock(cx);
+    let request = LogRequest {
+        subject: LogSubject::Workload(WorkloadTarget {
+            namespace: "demo".into(),
+            pods: PodSet::Workload {
+                kind: WorkloadKind::Deployment,
+                name: "web".into(),
+            },
+            container: None,
+        }),
+        ..log_request()
+    };
+    let id = open_logs_for(cx, window, &dock, &core, request);
+    let Some(DockTab::Logs(view)) = dock.read_with(cx, |d, _| d.tab(id).cloned()) else {
+        panic!("a log tab");
+    };
+    let failed = LogState::Ended {
+        error: Some("no".into()),
+        hop: Default::default(),
+        pod_deleted: false,
+    };
+    let read = |cx: &mut TestAppContext, states: [LogState; 3]| {
+        let streams = states
+            .into_iter()
+            .enumerate()
+            .map(|(n, state)| StreamStatus {
+                source: std::sync::Arc::new(LineSource::new(&format!("web-{n}"), "app")),
+                uid: format!("uid-{n}"),
+                state,
+                queued: false,
+            });
+        let pods = PodSetStatus {
+            pods: 3,
+            streams: streams.collect(),
+            ..Default::default()
+        };
+        view.update(cx, |v, cx| {
+            v.stop_streaming();
+            let snapshot = LogSnapshot {
+                state: LogState::Streaming,
+                pods: Some(std::sync::Arc::new(pods)),
+                ..(**v.snapshot()).clone()
+            };
+            v.set_snapshot(std::sync::Arc::new(snapshot), cx);
+        });
+        draw(cx, window);
+        let entry = dock.read_with(cx, |d, cx| d.list_entry(id, cx).unwrap());
+        (tab_label(cx, window, id).unwrap(), entry)
+    };
+    open_shell(cx, window, &dock);
+
+    let live = LogState::Streaming;
+    let (label, entry) = read(cx, [live.clone(), live.clone(), failed.clone()]);
+    assert!(label.ends_with("on test, 1 stream failed"), "{label}");
+    assert!(entry.ends_with("Streaming, 1 stream failed"), "{entry}");
+    // The count alone changes: the tab is drawn again.
+    let (label, _) = read(cx, [live.clone(), failed.clone(), failed]);
+    assert!(label.ends_with(", 2 streams failed"), "{label}");
+    let (label, entry) = read(cx, [live.clone(), live.clone(), live]);
+    assert!(label.ends_with("on test"), "{label}");
+    assert!(entry.ends_with("Streaming"), "{entry}");
+}
+
 // covers UP-42, UP-45: a failed log tab no longer answers for its request (opening the logs
 // again opens a fresh tab), offers Reconnect, and Reconnect starts the stream again in a new
 // tab beside it, which is shown; the failed tab keeps its lines until it is closed.

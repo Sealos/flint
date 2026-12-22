@@ -80,7 +80,7 @@ metrics-server, lists show CPU and memory as bars against the row's request and 
 and overviews show sparklines over 1 to 24 hours of history kept in memory.
 
 **Logs and shells.** A bottom dock with pod and workload logs (follow, search, regex, timestamps, previous logs, a
-time range, Matching Lines Only and severity (Warn+, Errors Only) filters, save to a file) and interactive shells into containers.
+time range, Matching Lines Only, Exclude Lines and severity (Warn+, Errors Only) filters, save to a file) and interactive shells into containers.
 
 **Recordings.** Choose **Record** on a workload or pod from its row menu, its detail pane or the command palette
 (**Record Selected Object**) to keep every pod's logs, the workload's events and its pods' CPU and memory on this
@@ -307,7 +307,7 @@ choosing a row opens that pod's logs in a tab of its own.
 | ⌘J, ⇧⌘J | Toggle Dock, Show Dock Tabs | anywhere |
 | ⌃⇥, ⌃⇧⇥ | Next, Previous Dock Tab | the dock |
 | ⌘W, ⇧⌘W | Close Dock Tab (the window when no tab is shown), Close Window | anywhere |
-| ␣, T, P, W, M, E | Toggle Pause, Timestamps, Pod Prefix, Line Wrap, Matching Lines Only, Cycle Log Levels | a log tab outside the search field |
+| ␣, T, P, W, M, X, E | Toggle Pause, Timestamps, Pod Prefix, Line Wrap, Matching Lines Only, Exclude Lines, Cycle Log Levels | a log tab outside its fields |
 | ⌘F, ⌘G, ⇧⌘G | Search Logs, Next Match, Previous Match | a log tab |
 | ⌥⌘R | Toggle Regex Search | a log tab |
 | ⌘S, ⇧⌘S, ⌥⌘S | Save Logs, Save Matching Lines, Save Selected Lines | a log tab |

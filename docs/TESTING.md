@@ -155,7 +155,7 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     test can read the order of its exit after the socket is gone.
   - `state`: the visible view tree: `focus` (`workspace`, `sidebar`, `navigation`, `list`, `list_filter`,
     `namespace_input`, `detail`, `detail_yaml`,
-    `dock`, `log`, `log_search`, `shell`, `dialog`, `menu`, `palette`, `other` or `none`), `dialog` (`{title, text,
+    `dock`, `log`, `log_search`, `log_exclude`, `shell`, `dialog`, `menu`, `palette`, `other` or `none`), `dialog` (`{title, text,
     buttons}` while one is open: Save logs, a multi-line paste, About Flint with only `OK`), `appearance`,
     `kubeconfig` (`{loaded, paths, env}`), `clusters` (with each one's `label`, `connection`, and `presence`: `live`
     only for the watched cluster, `idle` for one connected but not watched, and `cursor` on the one under the
