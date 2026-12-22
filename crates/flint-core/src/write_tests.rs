@@ -694,8 +694,8 @@ fn no_keda_is_claimed_only_when_discovery_vouches_for_it() {
         let incomplete = incomplete.iter().map(|group| (*group).to_owned()).collect();
         ClusterDiscovery::with_incomplete_groups(vec![kind()], incomplete)
     };
-    assert_eq!(scaled_objects_in(Some(&missing(&[]))), None);
-    assert_eq!(scaled_objects_in(Some(&missing(&["metrics.k8s.io"]))), None);
+    assert!(scaled_objects_in(Some(&missing(&[]))).is_none());
+    assert!(scaled_objects_in(Some(&missing(&["metrics.k8s.io"]))).is_none());
     for unknown in [
         scaled_objects_in(Some(&missing(&["keda.sh"]))),
         scaled_objects_in(None),

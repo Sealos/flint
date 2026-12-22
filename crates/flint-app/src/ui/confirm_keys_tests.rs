@@ -34,7 +34,7 @@ fn draw(cx: &mut TestAppContext, window: AnyWindowHandle) {
         .unwrap();
 }
 
-fn down(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str, is_held: bool) {
+fn down(cx: &mut TestAppContext, window: AnyWindowHandle, key: &'static str, is_held: bool) {
     let event = KeyDownEvent {
         keystroke: Keystroke::parse(key).unwrap(),
         is_held,
@@ -47,7 +47,7 @@ fn down(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str, is_held: bo
     draw(cx, window);
 }
 
-fn up(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
+fn up(cx: &mut TestAppContext, window: AnyWindowHandle, key: &'static str) {
     let keystroke = Keystroke::parse(key).unwrap();
     cx.update_window(window, |_, window, cx| {
         window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx)

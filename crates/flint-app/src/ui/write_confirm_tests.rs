@@ -1048,7 +1048,7 @@ async fn plain_text_under_a_secrets_data_is_warned_about(cx: &mut TestAppContext
 }
 
 /// Sends one key event: pressed, repeated while held, or let go.
-fn key_event(cx: &mut TestAppContext, t: &TestWorkspace, key: &str, what: &str) {
+fn key_event(cx: &mut TestAppContext, t: &TestWorkspace, key: &'static str, what: &str) {
     use gpui_kit::{InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke};
     let keystroke = Keystroke::parse(key).unwrap();
     let event = match what {
