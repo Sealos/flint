@@ -63,7 +63,6 @@ fn summary(name: &str, state: ConnectionState) -> ClusterSummary {
         fingerprint: Some(1),
         write_epoch: 0,
         confirmed: true,
-        untold: false,
         provisional: false,
         paused: false,
     }
