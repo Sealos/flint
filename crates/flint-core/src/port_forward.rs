@@ -1302,6 +1302,11 @@ impl FakeForward {
         });
     }
 
+    /// Says its last connection dropped for `why`, while it keeps listening.
+    pub fn warn(&self, why: &str) {
+        self.0.out.send_modify(|s| s.warning = Some(why.to_owned()));
+    }
+
     /// Says it ended in `state`, as the core does when a switch or a failure ends it.
     pub fn end(&self, state: ForwardState) {
         self.0.out.send_modify(|s| s.state = state);

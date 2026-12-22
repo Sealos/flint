@@ -15,8 +15,8 @@ use k8s_openapi::api::autoscaling::v2::{
 };
 use k8s_openapi::api::batch::v1::{Job, JobStatus};
 use k8s_openapi::api::core::v1::{
-    ConfigMap, Container, ContainerState, ContainerStatus, Node, NodeStatus, Pod, PodSpec,
-    PodStatus, Secret,
+    ConfigMap, Container, ContainerState, ContainerStatus, Node, NodeSpec, NodeStatus, Pod,
+    PodSpec, PodStatus, Secret,
 };
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::core::PartialObjectMeta;
@@ -585,7 +585,14 @@ impl Tracked for Node {
         trim_meta(&mut self.metadata);
         self.metadata.labels = pool;
         self.metadata.annotations = protection;
-        self.spec = None;
+        self.spec = self
+            .spec
+            .take()
+            .filter(|spec| spec.unschedulable == Some(true))
+            .map(|_| NodeSpec {
+                unschedulable: Some(true),
+                ..NodeSpec::default()
+            });
         self.status = self.status.take().map(|status| {
             let mut conditions = status.conditions;
             for condition in conditions.iter_mut().flatten() {
@@ -1097,5 +1104,30 @@ mod tests {
         assert_eq!(store.current().map(Items::len), Some(1));
         store.invalidate(KindCheck::TooLarge);
         assert!(store.current().is_none());
+    }
+
+    // Two counts read a trimmed node: held objects its label and annotation, capacity left its
+    // cordon. Neither may trim away what the other keeps.
+    #[test]
+    fn a_trimmed_node_keeps_its_cordon_and_what_holds_it() {
+        let mut node: Node = serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "name": "a",
+                "labels": {NODE_POOL_LABEL: "general", "other": "dropped"},
+                "annotations": {DO_NOT_DISRUPT: "true", "other": "dropped"},
+            },
+            "spec": {"unschedulable": true, "podCIDR": "10.0.0.0/24"},
+        }))
+        .unwrap();
+        node.trim();
+        let spec = node.spec.unwrap();
+        assert_eq!(spec.unschedulable, Some(true));
+        assert_eq!(spec.pod_cidr, None);
+        let labels = node.metadata.labels.unwrap();
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        assert_eq!(labels[NODE_POOL_LABEL], "general");
+        let annotations = node.metadata.annotations.unwrap();
+        assert_eq!(annotations.len(), 1, "{annotations:?}");
+        assert_eq!(annotations[DO_NOT_DISRUPT], "true");
     }
 }

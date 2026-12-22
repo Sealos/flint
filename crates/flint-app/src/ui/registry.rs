@@ -54,6 +54,7 @@ pub use super::compare::{
     ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
 };
 pub use super::confirm::ConfirmAlternative;
+pub use super::dashboard::set::helm::OpenSetHelmRelease;
 pub use super::dashboard::set::{OpenSetMember, OpenSetProblem};
 use super::list::combined::{
     SelectCombinedRow, ShowAllCombinedRows, SortCombined, ToggleClusterFilter, ToggleClusterGroup,
@@ -351,8 +352,12 @@ actions!(
 actions!(
     port_forward,
     [
-        /// Show the active cluster's port-forward panel.
+        /// Show the window's port forwards, on every cluster.
         ShowPortForwards,
+        /// Show the row of the port forward that failed last, while its notice shows.
+        ShowForwardFailure,
+        /// Take the notices of failed port forwards away; their rows stay in the panel.
+        DismissForwardFailures,
         /// Start the forward the panel's form describes.
         StartPortForward,
         /// Stop every port-forward in this window.
@@ -365,6 +370,14 @@ actions!(
 #[action(namespace = port_forward, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct StopPortForward {
+    pub id: u64,
+}
+
+/// Show one port-forward's row in the panel.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = port_forward, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowPortForward {
     pub id: u64,
 }
 
@@ -1260,6 +1273,12 @@ actions!(
         PreviousSetHelmPage,
         /// Show the next page of the set's Helm matrix.
         NextSetHelmPage,
+        /// Show only the releases of the set's Helm matrix known to differ, or all again.
+        ToggleSetHelmDifferences,
+        /// Scroll the member columns of the set's Helm matrix left.
+        ScrollSetHelmLeft,
+        /// Scroll the member columns of the set's Helm matrix right.
+        ScrollSetHelmRight,
         /// Turn Keep Watching on for every member of the running set that can be, each with its
         /// own sign-in consent.
         WatchClusterSet
@@ -2796,6 +2815,8 @@ pub const HELM_TEXT: &str = "HelmText";
 pub const HELM_TAB: &str = "HelmReleases";
 pub const HELM_TAB_TEXT: &str = "HelmReleases HelmText";
 const HELM_LIST: &str = "HelmReleases && !Input";
+/// The set dashboard's Helm matrix.
+const SET_HELM: &str = "SetHelm";
 const HELM_FIND_INPUT: &str = "HelmText > Input";
 /// A log tab's key context.
 pub const LOG_VIEW: &str = "LogView";
@@ -3242,6 +3263,11 @@ const HOME_PROBLEM: &[Arg] = &[
         required: false,
         kind: ArgKind::Choice(&super::dashboard::held::COUNT_KINDS),
     },
+];
+const SET_HELM_RELEASE: &[Arg] = &[
+    arg("cluster", "the member", ArgKind::Text),
+    arg("namespace", "the release's namespace", ArgKind::Text),
+    arg("name", "the release's name", ArgKind::Text),
 ];
 const SET_PROBLEM: &[Arg] = &[
     arg(
@@ -5181,6 +5207,32 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::ClusterSets)
         .hidden(),
+        Spec::with_args::<OpenSetHelmRelease>(
+            "Open Set Helm Release…",
+            "Open one member's Helm releases tab on a release of the set's matrix.",
+            SET_HELM_RELEASE,
+        )
+        .of(C::Cluster, S::ClusterSets)
+        .hidden(),
+        Spec::unit::<ToggleSetHelmDifferences>(
+            "Show Only Set Helm Differences",
+            "Show only the releases of the set's Helm matrix known to differ, or all again.",
+        )
+        .of(C::Cluster, S::ClusterSets),
+        Spec::unit::<ScrollSetHelmLeft>(
+            "Scroll Set Helm Columns Left",
+            "Scroll the member columns of the set's Helm matrix left.",
+        )
+        .of(C::Cluster, S::ClusterSets)
+        .keys(&["shift-left"], Some(SET_HELM))
+        .hidden(),
+        Spec::unit::<ScrollSetHelmRight>(
+            "Scroll Set Helm Columns Right",
+            "Scroll the member columns of the set's Helm matrix right.",
+        )
+        .of(C::Cluster, S::ClusterSets)
+        .keys(&["shift-right"], Some(SET_HELM))
+        .hidden(),
         Spec::unit::<RefreshSetHelm>(
             "Refresh Set Helm Matrix",
             "Reload Helm releases across the running set.",
@@ -5379,7 +5431,24 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Detail, S::Workspace),
         Spec::unit::<ShowPortForwards>(
             "Show Port Forwards",
-            "Show the active cluster's port forwards in the dock.",
+            "Show this window's port forwards, on every cluster, in the dock.",
+        )
+        .of(C::View, S::Workspace),
+        Spec::with_args::<ShowPortForward>(
+            "Show Port Forward…",
+            "Show one port forward's row in the port forward panel.",
+            FORWARD_ID,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::unit::<ShowForwardFailure>(
+            "Show Failed Port Forward",
+            "Show the row of the port forward that failed last, while its notice shows.",
+        )
+        .of(C::View, S::Workspace),
+        Spec::unit::<DismissForwardFailures>(
+            "Dismiss Port Forward Failures",
+            "Take the notices of failed port forwards away. Their rows stay in the panel.",
         )
         .of(C::View, S::Workspace),
         Spec::unit::<StopAllPortForwards>(

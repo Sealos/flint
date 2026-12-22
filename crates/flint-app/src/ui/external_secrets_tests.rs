@@ -127,6 +127,7 @@ fn build_with<'a>(loaded: Option<&'a Loaded>, change: impl FnOnce(&mut Input<'a>
         read_error: None,
         refused: None,
         targets_pending: false,
+        batches: Box::leak(Box::default()),
         targets_error: None,
         opened: &OPENED,
         connected: true,
@@ -1704,4 +1705,239 @@ fn the_view_state_counts_the_rows_a_closed_group_hides() {
     let model = build(Some(&read(broken_store(8))), None, true);
     let state = serde_json::to_value(model.view_state()).unwrap();
     assert_eq!(state["attention"][0]["hidden_behind"], json!(8));
+}
+
+// covers UP-129: nothing is read from the cluster now, so no count passes for a current one; a
+// kind that cannot be read and one that is old do not look healthy.
+#[test]
+fn a_count_that_is_not_current_or_not_read_does_not_look_healthy() {
+    let count = |model: &ScreenModel, kind: EsKind| {
+        let found = model.counts.iter().find(|count| count.kind == kind);
+        found.unwrap().tile()
+    };
+    let healthy = || inventory(vec![es("db", json!({}), json!({}))], Vec::new());
+    let mut partial = healthy();
+    partial.secret_stores = KindRead::Unreadable(ReadGap::Forbidden);
+
+    let model = build(Some(&read(partial)), None, true);
+    let stores = count(&model, EsKind::SecretStore);
+    assert_eq!(
+        (stores.value.as_str(), stores.tone),
+        ("No access", Tone::Unsure)
+    );
+    assert_eq!(count(&model, EsKind::ExternalSecret).tone, Tone::Plain);
+
+    for model in [
+        build(Some(&read(healthy())), None, false),
+        build(Some(&read(healthy())), Some("boom"), true),
+    ] {
+        let secrets = count(&model, EsKind::ExternalSecret);
+        assert_eq!((secrets.value.as_str(), secrets.tone), ("1", Tone::Unsure));
+        assert!(secrets.out_of_date);
+        assert_eq!(secrets.description, "External Secrets: 1 (out of date)");
+    }
+    let failing = build(Some(&read(mixed())), None, false);
+    let secrets = count(&failing, EsKind::ExternalSecret);
+    assert_eq!(secrets.tone, Tone::Failing);
+    assert!(secrets.out_of_date, "and still says it is old");
+}
+
+// covers UP-129: a tile says in words that its number is old, below the number.
+#[gpui_kit::test]
+async fn an_old_count_says_so_below_its_number(cx: &mut TestAppContext) {
+    const OLD: &str = "external-secrets-count-externalsecrets-out-of-date";
+    let (window, view) = open(cx, Some(Ok(mixed())), true);
+    assert_eq!(label(cx, window, OLD), None);
+    view.update(cx, |view, cx| view.set_connected(false, cx));
+    cx.run_until_parked();
+    assert_eq!(label(cx, window, OLD).as_deref(), Some("Out of date"));
+}
+
+// covers UP-129, UP-130: how long a store has not been ready and a sync has failed, where the
+// operator says; never a time ahead of now.
+#[test]
+fn rows_say_since_when_they_fail() {
+    let since = |seconds: i64| {
+        json!({"conditions": [{"type": "Ready", "status": "False",
+            "reason": "SecretSyncedError", "lastTransitionTime": ago(seconds)}]})
+    };
+    let model = |seconds: i64| {
+        let store = SecretStore::from_object(
+            &json!({"metadata": {"name": "vault", "namespace": "shop"}, "status": since(seconds)}),
+            false,
+        )
+        .unwrap();
+        let external = es(
+            "db",
+            json!({"secretStoreRef": {"name": "other"}}),
+            since(seconds),
+        );
+        build(
+            Some(&read(inventory(vec![external], vec![store]))),
+            None,
+            true,
+        )
+    };
+    let dated = model(300);
+    assert_eq!(dated.stores[0].status_text(), "Not ready 5m");
+    assert_eq!(
+        dated
+            .attention
+            .iter()
+            .map(|row| row.message.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "The store is not ready (SecretSyncedError). Failing for 5m.",
+            "The last sync failed (SecretSyncedError). Failing for 5m.",
+        ]
+    );
+    // The cluster's clock is ahead: it started now.
+    let ahead = model(-300);
+    assert_eq!(ahead.stores[0].status_text(), "Not ready 0s");
+    assert!(
+        ahead
+            .attention
+            .iter()
+            .all(|row| row.message.ends_with("Failing for 0s."))
+    );
+}
+
+// covers UP-129: the screen shows every namespace, so the header names the screen and does not
+// offer, or show, the filter saved for the lists.
+#[gpui_kit::test]
+async fn the_header_names_the_screen_and_no_namespace(cx: &mut TestAppContext) {
+    const FILTER: &str = "namespace-filter-button";
+    let dir = tempfile::tempdir().unwrap();
+    let t = crate::ui::support_tests::open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, sections_with_operator()).await;
+    t.dispatch(
+        cx,
+        "workspace::SetNamespaces",
+        json!({"namespaces": ["payments"]}),
+    )
+    .unwrap();
+    assert_eq!(t.label(cx, FILTER).as_deref(), Some("payments"));
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    let filter = t.find(cx, FILTER).unwrap();
+    assert_eq!(filter.label(), Some("All namespaces"));
+    assert_eq!(filter.disabled(), Some(true));
+    assert!(!t.available(cx).contains(&"workspace::OpenNamespaceFilter"));
+    let crumb = |cx: &mut TestAppContext, n: usize| t.label(cx, ("crumb", n));
+    assert_eq!(crumb(cx, 0).as_deref(), Some("kind-alpha"));
+    assert_eq!(crumb(cx, 1).as_deref(), Some("External Secrets"));
+    // The lists keep the filter.
+    t.workspace.read_with(cx, |ws, _| {
+        assert_eq!(ws.saved_namespace_filter("kind-alpha"), ["payments"]);
+    });
+}
+
+// covers UP-129: right after a reconnect every count is from before it, also beside a kind that
+// could not be read earlier; once the lists are read again, only what that read did not cover is.
+#[gpui_kit::test]
+async fn after_a_reconnect_every_count_is_old_until_its_kind_is_read(cx: &mut TestAppContext) {
+    let mut partial = mixed();
+    partial.secret_stores = KindRead::Unreadable(ReadGap::Forbidden);
+    let (_, view) = open(cx, Some(Ok(mixed())), true);
+    view.update(cx, |view, cx| view.apply(Ok(partial.clone()), now(), cx));
+    let old = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, _| {
+            let model = view.model_at(now());
+            assert!(model.stale.is_some());
+            model
+                .counts
+                .iter()
+                .filter(|count| count.out_of_date)
+                .map(|count| count.kind)
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(old(cx), [EsKind::SecretStore]);
+    view.update(cx, |view, cx| view.set_connected(false, cx));
+    view.update(cx, |view, cx| view.set_connected(true, cx));
+    assert_eq!(old(cx).len(), 4, "nothing was read since");
+    view.update(cx, |view, cx| view.apply(Ok(partial), now(), cx));
+    assert!(old(cx).contains(&EsKind::SecretStore));
+    assert!(!old(cx).contains(&EsKind::ClusterSecretStore));
+}
+
+// covers UP-129: that there is nothing is not said from an old answer.
+#[gpui_kit::test]
+async fn an_old_empty_answer_is_said_in_the_past(cx: &mut TestAppContext) {
+    let empty = inventory(Vec::new(), Vec::new());
+    let (window, view) = open(cx, Some(Ok(empty)), true);
+    assert_eq!(
+        label(cx, window, "external-secrets-status").as_deref(),
+        Some(EMPTY)
+    );
+    view.update(cx, |view, cx| view.set_connected(false, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        label(cx, window, "external-secrets-status").as_deref(),
+        Some(WAS_EMPTY)
+    );
+}
+
+// covers UP-129: a target Secret not checked yet, or whose check failed, may be missing: the tile
+// says so, not only the note.
+#[test]
+fn a_tile_says_when_target_secrets_were_not_checked() {
+    let healthy = || inventory(vec![es("db", json!({}), json!({}))], Vec::new());
+    let tile = |model: ScreenModel| {
+        let count = model.counts.into_iter();
+        count
+            .filter(|count| count.kind == EsKind::ExternalSecret)
+            .map(|count| count.tile())
+            .next()
+            .unwrap()
+    };
+    let checked = tile(build(Some(&read(healthy())), None, true));
+    assert_eq!(
+        (checked.targets_unchecked, checked.tone),
+        (false, Tone::Plain)
+    );
+    let mut pending = healthy();
+    pending.secrets = SecretPresence::default();
+    let pending = read(pending);
+    let done = read(healthy());
+    for model in [
+        build_with(Some(&pending), |input| input.targets_pending = true),
+        build_with(Some(&done), |input| input.targets_error = Some("boom")),
+    ] {
+        let tile = tile(model);
+        assert_eq!((tile.targets_unchecked, tile.tone), (true, Tone::Unsure));
+    }
+}
+
+// covers UP-129: after a reconnect the old answers about target Secrets count as old until they are
+// asked for again, also when the list they came with failed first. The other kinds are current.
+#[gpui_kit::test]
+async fn old_target_checks_stay_old_until_asked_again(cx: &mut TestAppContext) {
+    let (_, view) = open(cx, Some(Ok(mixed())), true);
+    view.update(cx, |view, cx| view.set_connected(false, cx));
+    view.update(cx, |view, cx| view.set_connected(true, cx));
+    let mut failed = mixed();
+    failed.external_secrets = KindRead::Unreadable(ReadGap::TimedOut);
+    failed.secrets = SecretPresence::default();
+    // As the lists arrive: no target Secret checked with them.
+    let mut listed = mixed();
+    listed.secrets = SecretPresence::default();
+    view.update(cx, |view, cx| {
+        view.take_lists(Ok(failed), now(), cx);
+        view.take_lists(Ok(listed), now(), cx);
+    });
+    let old = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, _| {
+            let model = view.model_at(now());
+            let counts = model.counts.iter().filter(|count| count.out_of_date);
+            (
+                model.stale.is_some(),
+                counts.map(|count| count.kind).collect::<Vec<_>>(),
+            )
+        })
+    };
+    assert_eq!(old(cx), (true, vec![EsKind::ExternalSecret]));
+    view.update(cx, |view, cx| {
+        view.take_targets(Ok(mixed().secrets), cx);
+    });
+    assert_eq!(old(cx), (false, Vec::new()));
 }

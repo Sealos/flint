@@ -171,7 +171,8 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     if hidden); `active` is the shown tab's id, which `dock::ActivateTab` and `dock::CloseTab` take. Each tab:
     - `id`, `kind` (`pod_logs`, `workload_logs`, `previous_logs`, `shell`, `compare`,
       `port_forwards`, `helm_releases`), `title` (in full), `active`, `focused`.
-    - `cluster`: `{context, server, chip, repointed, removed}`, the server without credentials;
+    - `cluster`: `{context, server, chip, repointed, removed}`, the server without credentials; `context` and `chip`
+      are empty for `port_forwards`, which holds every cluster's: each of its `listing.rows` names its own;
     - `status`, by `state`: `connecting`; `streaming`; `reconnecting {attempt, back_off, reason}`; `ended {reason,
       pod_deleted}` (all read, the pod deleted, or a shell the tab ended); `failed {reason}`; `running {command}`;
       `exited {code}`; `closed`. Reasons are the words the tab shows (an error it has no words for as its
