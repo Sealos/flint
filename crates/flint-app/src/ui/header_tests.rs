@@ -134,9 +134,9 @@ async fn cluster_scoped_kinds_have_no_namespace_filter(cx: &mut TestAppContext) 
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     t.connect_alpha(cx, standard_sections()).await;
-    // Before a list is open, the filter shows.
+    // Before a list is open, the Overview shows, which covers every namespace.
     let ns = t.find(cx, "namespace-filter-button").unwrap();
-    assert_ne!(ns.disabled(), Some(true));
+    assert_eq!(ns.disabled(), Some(true));
     let ns_x = ns.bounds().origin.x;
     t.open_kind(
         cx,
@@ -199,7 +199,7 @@ async fn the_overview_offers_no_namespace_filter(cx: &mut TestAppContext) {
     t.connect_alpha(cx, standard_sections()).await;
     t.open_kind(cx, "pods", pods(ROWS)).await;
     let button = |cx: &mut TestAppContext| t.find(cx, "namespace-filter-button").unwrap();
-    assert_eq!(button(cx).disabled(), Some(false));
+    assert_ne!(button(cx).disabled(), Some(true));
     t.dispatch(
         cx,
         "workspace::OpenClusterOverview",

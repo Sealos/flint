@@ -88,8 +88,9 @@ impl ProblemRow {
             ProblemSeverity::Warning => "Warning",
         };
         match &self.since {
+            // The object stays last: it is what a row is found by.
             Some(since) => format!(
-                "{severity}: {} on {}, {since}",
+                "{severity}: {}, {since}, on {}",
                 self.description(),
                 self.object
             ),

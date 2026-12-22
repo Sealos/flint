@@ -1688,9 +1688,16 @@ async fn an_overview_problem_row_has_the_menu_and_keeps_its_focus(cx: &mut TestA
     let t = open_workspace(cx, dir.path()).await;
     let view = open_held(cx, &t).await;
     let labels = show_crash_loops(cx, &t, &view, &[("web-1", 190)]);
-    assert!(labels[0].ends_with(", last exit 3m ago"), "{labels:?}");
+    assert!(labels[0].contains(", last exit 3m ago, on "), "{labels:?}");
 
-    let row = view.read_with(cx, |view, _| view.actions().row_ids()[0].clone());
+    let row = view.read_with(cx, |view, _| {
+        eprintln!(
+            "STEP {:?} {:?}",
+            view.model().status,
+            view.actions().problem_counts()
+        );
+        view.actions().row_ids()[0].clone()
+    });
     let handle = view
         .read_with(cx, |view, _| view.actions().focus_of(&row))
         .expect("rows have handles");
