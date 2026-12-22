@@ -3602,6 +3602,13 @@ impl LogSession {
         &self.read.options
     }
 
+    /// The uid of the pod a pod session reads, once it was looked up: `Some(None)` when it could
+    /// not be, so the pod goes by its name alone. `None` before that, and for a workload session.
+    pub fn pod_uid(&self) -> Option<Option<&str>> {
+        self.target()?;
+        self.read.pod_pin.get().map(Option::as_deref)
+    }
+
     /// Waits until a snapshot newer than the last one read with [`LogSession::latest`] is
     /// published. The first call resolves at once. Returns `false` once the core has stopped.
     /// Works on any executor.

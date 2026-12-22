@@ -14,11 +14,9 @@
 
 // module-tests: workspace_restart_tests.rs
 
-use std::sync::Arc;
-
-use flint_core::compare::{CompareTarget, SideRead};
+use flint_core::KindId;
+use flint_core::compare::{CompareTarget, ReadThrough, SideRead};
 use flint_core::handle::{AdmittedMember, ReadOn, ReadPin};
-use flint_core::{KindId, ObjectDetail};
 use gpui_kit::*;
 
 use super::super::confirm::{self, DialogText};
@@ -34,7 +32,9 @@ use super::forwards::ANOTHER_QUESTION_OPEN;
 /// Answers the pod read of Restart Shell in place of the core, in tests: `(namespace, pod)`.
 #[cfg(test)]
 pub(in crate::ui) struct TestPodReader(
-    pub std::rc::Rc<dyn Fn(&str, &str) -> Result<Arc<ObjectDetail>, String>>,
+    #[allow(clippy::type_complexity, reason = "one test seam")]
+    pub 
+        std::rc::Rc<dyn Fn(&str, &str) -> Result<std::sync::Arc<flint_core::ObjectDetail>, String>>,
 );
 
 #[cfg(test)]
@@ -54,7 +54,7 @@ impl Workspace {
     /// it, keeping the ended one's output. A tab opened from a cluster set's row goes back only
     /// to the server it was admitted on, once the core confirms the context never left it.
     pub(super) fn restart_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        self.when_member_holds(id, window, cx, |ws, member, window, cx| {
+        self.when_member_holds(id, window, cx, move |ws, member, window, cx| {
             match ws.dock.read(cx).tab(id).map(|t| t.item(cx).tab_key()) {
                 Some(TabKey::Shell(_)) => ws.restart_shell(id, member, window, cx),
                 Some(TabKey::Logs(_)) => ws.reconnect_logs(id, member, window, cx),
@@ -205,7 +205,7 @@ impl Workspace {
         }
     }
 
-    /// Reads `request`'s pod by name, over the connection its cluster has.
+    /// Reads `request`'s pod by name, over the connection its cluster has, if that is still `on`.
     fn read_pod(
         &self,
         request: &ShellRequest,
@@ -222,13 +222,7 @@ impl Workspace {
             definition: on.definition,
             server: Some(on.server.clone()),
         };
-        let fetch = self.session_core(member, cx).fetch_pinned_object(
-            &request.cluster,
-            &pin,
-            &target.kind,
-            target.namespace.as_deref(),
-            &target.name,
-        );
+        let (core, cluster) = (self.session_core(member, cx), request.cluster.clone());
         #[cfg(test)]
         let faked = cx
             .try_global::<TestPodReader>()
@@ -238,7 +232,8 @@ impl Workspace {
             if let Some(faked) = faked {
                 return SideRead::from_fetch(&target, faked);
             }
-            SideRead::from_fetch(&target, fetch.await)
+            let read = core.fetch_compare_object(&cluster, &pin, target.clone(), ReadThrough::Slot);
+            SideRead::from_fetch(&target, read.await)
         }
     }
 
@@ -313,7 +308,7 @@ impl Workspace {
             let pod = pod.clone();
             let _ = view.update(cx, |_, cx| {
                 cx.defer_in(window, move |ws, window, cx| {
-                    ws.when_member_holds(id, window, cx, |ws, member, window, cx| {
+                    ws.when_member_holds(id, window, cx, move |ws, member, window, cx| {
                         ws.start_shell_beside(id, member, pod, window, cx);
                     });
                 });
