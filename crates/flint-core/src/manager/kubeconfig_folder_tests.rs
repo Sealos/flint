@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 use super::file_watch::{Watched, classify};
-use super::keep_watching::tests::allow;
+use super::keep_watching::tests::{allow, consent};
 use super::{Changed, ClusterManager, Internal};
 use crate::auth_plugin::tests::FakePlugin;
 use crate::handle::CoreConfig;
@@ -291,15 +291,14 @@ async fn a_new_file_voids_the_sign_in_consent_it_takes_over() {
     let mut manager = setup.manager(false);
     manager.reload_kubeconfig().await;
     allow(&mut manager).await;
-    let consent = manager.keep.consents["dev"].clone();
-    let check = manager.launch_check("dev", consent);
+    let check = manager.launch_check("dev", consent(&manager).unwrap());
     assert!(check.refusal().await.is_ok());
 
     setup.put("a.yaml", &config_as("dev", local, &new.user_yaml()));
     assert!(check.refusal().await.is_err());
     files_changed(&mut manager).await;
     manager.sync_keep_watching();
-    assert!(!manager.keep.consents.contains_key("dev"));
+    assert!(consent(&manager).is_none());
     assert_eq!(manager.keep_status("dev"), KeepWatching::NeedsConfirming);
     assert_eq!((starts(&old), starts(&new)), (0, 0));
 }
@@ -315,7 +314,7 @@ async fn a_launch_waits_for_a_folder_it_cannot_read_in_full() {
     let mut manager = setup.manager(false);
     manager.reload_kubeconfig().await;
     allow(&mut manager).await;
-    let check = manager.launch_check("dev", manager.keep.consents["dev"].clone());
+    let check = manager.launch_check("dev", consent(&manager).unwrap());
 
     for broken in ["clusters: [oops", "nothing of the kind"] {
         setup.put("a.yaml", broken);

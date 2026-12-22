@@ -594,6 +594,11 @@ pub(in crate::manager) async fn allow(manager: &mut ClusterManager) {
     manager.approve_keep_watching(offer.approve()).await;
 }
 
+/// The consent given for `dev`, if it stands.
+pub(in crate::manager) fn consent(manager: &ClusterManager) -> Option<Arc<PluginConsent>> {
+    manager.keep.consents.get("dev").cloned()
+}
+
 // A file event ends a running plugin before the reload, and an unrelated edit is no failure.
 #[tokio::test]
 async fn a_detected_edit_ends_a_running_plugin_without_calling_it_a_failure() {
