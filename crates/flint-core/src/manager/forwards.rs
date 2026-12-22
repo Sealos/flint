@@ -406,8 +406,15 @@ impl ClusterManager {
             };
             self.note_forward(live.outcome(Some(why)));
         }
+        // What ended it first is why it ended: a disconnect says so before the connection goes.
         if let Some(end) = end {
-            live.ended.send_replace(Some(end));
+            live.ended.send_if_modified(|ended| {
+                let first = ended.is_none();
+                if first {
+                    *ended = Some(end);
+                }
+                first
+            });
         }
         self.release_background_slots();
     }
@@ -729,6 +736,26 @@ impl ClusterManager {
         )
     }
 
+    /// How a forward ends that nothing keeps running any more: stopped by what a person did (a
+    /// switch, the set left, keep watching turned off), or failed, saying why, when Flint stopped
+    /// watching a cluster still set to be kept watching.
+    fn unneeded_end(&self, live: &LiveForward, switched: bool) -> ForwardState {
+        let cluster = live.cluster.as_str();
+        if switched || self.left_its_set(live) || self.kept_route(cluster).is_none() {
+            return ForwardState::Stopped;
+        }
+        let why = match self.keep_status(cluster) {
+            KeepWatching::NeedsConfirming => "keep watching must be confirmed again",
+            KeepWatching::SignInNeeded => "it needs a sign-in to be watched in the background",
+            KeepWatching::Paused => "a kubeconfig file can't be read",
+            KeepWatching::Off | KeepWatching::Watching => "too many clusters are kept watching",
+        };
+        ForwardState::Failed(ForwardFailure::new(
+            ForwardFailureKind::Refused,
+            format!("Flint stopped watching {cluster} in the background: {why}"),
+        ))
+    }
+
     /// Binds forward `id` to `pin` and `connection`, and reports it reconnected.
     fn bind_forward(&mut self, id: u64, pin: ContextPin, connection: CredentialId) {
         self.forwards.signals.rebound(id, &connection);
@@ -802,7 +829,7 @@ impl ClusterManager {
                 over.push((*id, Some(ForwardState::Failed(gate_failure(&refusal)))));
                 continue;
             } else if unneeded {
-                over.push((*id, Some(ForwardState::Stopped)));
+                over.push((*id, Some(self.unneeded_end(live, switched))));
                 continue;
             }
             if kept && !live.kept {

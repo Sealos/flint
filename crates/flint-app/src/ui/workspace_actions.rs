@@ -102,8 +102,8 @@ use super::super::registry::{
     UnprotectNode,
 };
 use super::super::registry::{
-    ForwardPort, OpenForwardedPort, RestartPortForward, ShowPortForwards, StartPortForward,
-    StopAllPortForwards, StopPortForward,
+    DismissForwardFailures, ForwardPort, OpenForwardedPort, RestartPortForward, ShowForwardFailure,
+    ShowPortForward, ShowPortForwards, StartPortForward, StopAllPortForwards, StopPortForward,
 };
 use super::super::registry::{NextProblem, PreviousProblem, SelectProblem, ToggleProblemSwitcher};
 use super::super::registry::{ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
@@ -273,6 +273,9 @@ impl Workspace {
         .bind::<CompareObject>(Self::compare_object)
         .bind::<ForwardPort>(Self::forward_port)
         .bind::<ShowPortForwards>(Self::show_port_forwards)
+        .bind::<ShowPortForward>(Self::show_port_forward)
+        .bind::<ShowForwardFailure>(Self::show_forward_failure)
+        .bind::<DismissForwardFailures>(Self::dismiss_forward_failures)
         .bind::<StartPortForward>(Self::start_port_forward)
         .bind::<StopPortForward>(Self::stop_port_forward)
         .bind::<RestartPortForward>(Self::restart_port_forward)
@@ -750,7 +753,17 @@ impl Workspace {
                 ws.sessions_open_here(cx)
                     && detail(ws, cx).is_some_and(|d| d.forward_check::<ForwardPort>().is_ok())
             })
-            .when::<ShowPortForwards>(|ws, _| ws.cluster.is_some())
+            .when::<ShowPortForwards>(|_, _| true)
+            .when::<ShowForwardFailure>(|ws, cx| !ws.forward_failures(cx).is_empty())
+            .when::<DismissForwardFailures>(|ws, cx| !ws.forward_failures(cx).is_empty())
+            .add::<ShowPortForward>(
+                |_, _| true,
+                |ws, a, cx| {
+                    ws.has_forward(a.id, cx)
+                        .then_some(())
+                        .ok_or_else(ActionError::unavailable::<ShowPortForward>)
+                },
+            )
             .when::<StartPortForward>(Self::can_start_forward)
             .when::<StopAllPortForwards>(Self::any_forward_running)
             .add::<StopPortForward>(
