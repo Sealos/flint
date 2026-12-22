@@ -1970,7 +1970,7 @@ impl Workspace {
 
     /// [`Self::toggle_keep_watching`] in one direction only: nothing happens if the toggle would
     /// now do the opposite of what was asked, or the cluster moved since it was listed.
-    pub(super) fn set_saved_watch(
+    pub(in crate::ui) fn set_saved_watch(
         &mut self,
         cluster: &str,
         on: bool,

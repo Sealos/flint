@@ -23,7 +23,7 @@ use gpui_kit::*;
 use jiff::Timestamp;
 
 use super::cluster_tag::tag_dot;
-use super::clusters::{Coverage, CoverageView as _};
+use super::clusters::{Coverage, CoverageView as _, state_words};
 use super::dashboard::cluster_card::{
     self, CARD_WIDTH, CardActions, CardLayout, ClusterCard, ClusterRead, ReadPhase, render_card,
 };

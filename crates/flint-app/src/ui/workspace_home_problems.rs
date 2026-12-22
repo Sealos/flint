@@ -229,6 +229,7 @@ impl Workspace {
                         "{} {label} {severity} {}",
                         row.cluster, row.summary
                     )],
+                    bound: None,
                 };
                 WatchedProblem { choice, object }
             })

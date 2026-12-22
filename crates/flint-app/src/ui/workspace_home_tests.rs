@@ -188,7 +188,10 @@ async fn watched_clusters_get_cards(cx: &mut TestAppContext) {
         attention,
         ..
     } = &watched[0];
-    assert_eq!((cluster.as_str(), *status), ("kind-beta", "sign-in needed"));
+    assert_eq!(
+        (cluster.as_str(), status.as_str()),
+        ("kind-beta", "sign-in needed")
+    );
     // #1296: a compact row under Needs attention, not a card.
     assert!(*attention);
     assert!(shown(cx, &t, "home-attention-kind-beta"));
@@ -393,7 +396,7 @@ async fn the_selected_cluster_is_watching_on_home_as_in_the_sidebar(cx: &mut Tes
     assert_eq!(
         watched
             .iter()
-            .map(|card| (card.cluster.as_str(), card.status))
+            .map(|card| (card.cluster.as_str(), card.status.as_str()))
             .collect::<Vec<_>>(),
         [("kind-alpha", "starting")]
     );
@@ -1506,7 +1509,7 @@ async fn a_selected_cluster_needing_confirmation_is_watching_with_its_counts(
     assert_eq!(
         watched
             .iter()
-            .map(|card| (card.cluster.as_str(), card.status))
+            .map(|card| (card.cluster.as_str(), card.status.as_str()))
             .collect::<Vec<_>>(),
         [("b", "watching")]
     );
