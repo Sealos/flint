@@ -149,7 +149,7 @@ async fn an_unreachable_cluster_says_so_and_its_error_can_be_copied(cx: &mut Tes
         Some("Can't reach the cluster")
     );
     assert_eq!(
-        t.label(cx, "cluster-watching-kind-beta").as_deref(),
+        t.label(cx, "cluster-state-kind-beta").as_deref(),
         Some("can't reach")
     );
     assert_eq!(
@@ -187,7 +187,7 @@ async fn a_missing_sign_in_program_leads_to_the_path_setting(cx: &mut TestAppCon
         Some("Sign-in failed")
     );
     assert_eq!(
-        t.label(cx, "cluster-watching-kind-beta").as_deref(),
+        t.label(cx, "cluster-state-kind-beta").as_deref(),
         Some("sign-in failed")
     );
     let error = t.label(cx, "connection-error").unwrap();
