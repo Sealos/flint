@@ -434,7 +434,7 @@ impl Files {
         };
         // Of an event Flint wrote itself, the reason and not the technical detail behind it.
         let message = if event.reason == EARLIER_LOGS_MISSING {
-            Cow::Borrowed(event.message.as_str())
+            Cow::Owned(Missing::read(&event.message).message())
         } else {
             Cow::Borrowed(event.message.as_str())
         };
