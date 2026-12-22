@@ -210,6 +210,9 @@ struct Record {
     /// can't be read. A running session survives that, but the write gate does not let
     /// anything new start on a pin from before it, even once the file is back.
     gate: u64,
+    /// The last [`Self::gate`] a fallback set, so a pin from before one is told from a pin only a
+    /// disconnect ended ([`ContextHistory::end_writes`]). Never asked by the write gate.
+    fallback_gate: u64,
     /// The hash of the context, cluster and user entries the last load showed
     /// ([`context_fingerprint`]), confirmed or not.
     definition: Option<u64>,
@@ -364,6 +367,7 @@ impl ContextHistory {
                     {
                         self.last += 1;
                         r.gate = self.last;
+                        r.fallback_gate = self.last;
                     }
                     // The context entry itself is certain: its file is what masks its removal.
                     if !context_masked {
@@ -399,6 +403,7 @@ impl ContextHistory {
                         generation: self.last,
                         endpoint,
                         gate: r.gate,
+                        fallback_gate: r.fallback_gate,
                         definition,
                         provisional: false,
                     };
@@ -416,6 +421,7 @@ impl ContextHistory {
                             generation: self.last,
                             endpoint: self.last,
                             gate: 0,
+                            fallback_gate: 0,
                             definition,
                             provisional: false,
                         },
@@ -542,6 +548,14 @@ impl ContextHistory {
         self.records
             .get(context)
             .is_some_and(|r| r.gate != pin.gate)
+    }
+
+    /// Whether the gate moved since `pin` was taken by disconnects alone, with no fallback shown
+    /// since. Only says why a pin is refused: [`Self::gate_moved`] refuses it either way.
+    pub fn only_disconnected(&self, context: &str, pin: &ContextPin) -> bool {
+        self.records
+            .get(context)
+            .is_some_and(|r| r.gate != pin.gate && r.fallback_gate <= pin.gate)
     }
 
     /// Whether a write may go out on `pin`: the context's definition is the pinned one, and no
@@ -1475,6 +1489,35 @@ mod tests {
         assert!(!h.on_pinned_server("dev", &fallback), "this one did move");
         let fresh = h.pin("dev", STAGING);
         assert!(!h.gate_moved("dev", &fresh));
+    }
+
+    // A pin only a disconnect ended is told from one a fallback also refuses, before or after.
+    #[test]
+    fn a_disconnect_is_told_from_a_fallback() {
+        let on_b = || on_cluster(load(&[("dev", STAGING, "a")], &[]), "b");
+        let fall_back = |h: &mut ContextHistory| {
+            h.record(&on_cluster(load(&[("dev", PROD, "a")], &["b"]), "c"));
+            h.record(&on_b());
+        };
+        let mut h = ContextHistory::default();
+        h.record(&on_b());
+        fall_back(&mut h);
+        let pin = h.pin("dev", STAGING);
+        assert!(!h.only_disconnected("dev", &pin), "nothing ended it");
+
+        h.end_writes("dev");
+        assert!(h.gate_moved("dev", &pin), "the gate stays as strict");
+        assert!(h.only_disconnected("dev", &pin));
+        h.end_writes("dev");
+        assert!(h.only_disconnected("dev", &pin));
+
+        fall_back(&mut h);
+        assert!(!h.only_disconnected("dev", &pin), "a fallback since");
+        h.end_writes("dev");
+        assert!(!h.only_disconnected("dev", &pin), "and before the last");
+        let fresh = h.pin("dev", STAGING);
+        h.end_writes("dev");
+        assert!(h.only_disconnected("dev", &fresh));
     }
 
     // covers UP-06: `a` defines the cluster, `b` the context, `c` a fallback cluster. With `a`
