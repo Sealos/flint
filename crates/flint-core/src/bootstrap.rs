@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use tracing_subscriber::EnvFilter;
 
-use crate::env_path::{self, PathSource, ResolvedPath};
+use crate::env_path;
 use crate::handle::CoreConfig;
 use crate::kubeconfig;
 use crate::logging;
@@ -17,7 +17,6 @@ pub struct Bootstrap {
     pub settings: Settings,
     /// Set when `settings.toml` exists but could not be read; defaults are used instead.
     pub settings_error: Option<String>,
-    pub path: ResolvedPath,
     /// Kubeconfig files from `KUBECONFIG` or `~/.kube/config`, before the settings' extra paths.
     pub kubeconfig_base: Vec<PathBuf>,
     pub home: Option<PathBuf>,
@@ -41,17 +40,17 @@ impl Bootstrap {
         kubeconfig::paths_for_settings(&self.kubeconfig_base, &self.settings, self.home.as_deref())
     }
 
-    /// Logs where `PATH`, the config directory and the settings came from. Call it once logging
-    /// is set up ([`init_logging`]).
+    /// Starts asking the login shell for `PATH`, unless the settings set one. Call it once
+    /// logging is set up, and before the core starts: what needs the `PATH` waits until then, so
+    /// nothing that runs a program works without this call. [`stop_path_lookup`] ends it.
+    pub fn start_path_lookup(&self) {
+        env_path::start_lookup();
+    }
+
+    /// Logs where the config directory, the settings and a `PATH` set in them came from. Call it
+    /// once logging is set up ([`init_logging`]).
     pub fn log_summary(&self) {
-        match &self.path.source {
-            PathSource::Settings => tracing::info!("PATH from settings.toml"),
-            PathSource::LoginShell => tracing::info!("PATH from login shell"),
-            PathSource::Fallback(reason) => {
-                tracing::warn!(reason, "PATH from fallback (login shell not used)")
-            }
-        }
-        tracing::debug!(path = %self.path.value, "resolved PATH");
+        env_path::log_known_source();
         tracing::info!(config_dir = %self.config_dir.display(), "config directory");
         if let Some(e) = &self.settings_error {
             tracing::warn!("using default settings: {}", safe_error_summary(e));
@@ -72,6 +71,12 @@ pub fn init_logging(verbose: bool) {
         log_filter(flint_log.as_deref(), rust_log.as_deref(), verbose),
         log_filter(flint_log.as_deref(), rust_log.as_deref(), true),
     );
+}
+
+/// Ends the login shell asked by [`Bootstrap::start_path_lookup`], if it still runs. Call it when
+/// the app quits: no program waiting for the `PATH` starts after it.
+pub fn stop_path_lookup() {
+    env_path::stop_lookup();
 }
 
 /// Waits briefly (at most half a second) for queued events to reach the log file. Call it on
@@ -108,13 +113,13 @@ pub fn log_filter(flint_log: Option<&str>, rust_log: Option<&str>, verbose: bool
         .unwrap_or_else(|| EnvFilter::new(if verbose { "info" } else { "warn" }))
 }
 
-/// Loads settings, resolves and installs `PATH` and the proxy setting, and computes the
-/// kubeconfig files.
+/// Loads settings, installs the proxy setting and a `PATH` set in them, and computes the
+/// kubeconfig files. Without a `path` setting, [`Bootstrap::start_path_lookup`] must follow.
 ///
 /// # Safety
 ///
 /// Must run while the process is single-threaded, before any runtime or UI starts, because it
-/// changes the process environment. See [`env_path::apply_process_path`].
+/// may change the process environment. See `env_path::install_settings_path`.
 pub unsafe fn bootstrap() -> Result<Bootstrap, SettingsError> {
     let config_dir = settings::config_dir()?;
     crate::connection::proxy::use_route_key_in(&config_dir);
@@ -137,12 +142,11 @@ pub unsafe fn bootstrap() -> Result<Bootstrap, SettingsError> {
         }
     };
     // SAFETY: forwarded to the caller.
-    let path = unsafe { env_path::apply_process_path(settings.path.as_deref()) };
+    unsafe { env_path::install_settings_path(settings.path.as_deref()) };
     Ok(Bootstrap {
         config_dir,
         settings,
         settings_error,
-        path,
         kubeconfig_base: kubeconfig::default_base_paths(),
         home: std::env::home_dir(),
     })
@@ -162,10 +166,6 @@ mod tests {
                 ..Default::default()
             },
             settings_error: Some("bad".into()),
-            path: ResolvedPath {
-                value: "/bin".into(),
-                source: PathSource::Settings,
-            },
             kubeconfig_base: vec![PathBuf::from("/home/u/.kube/config")],
             home: Some(PathBuf::from("/home/u")),
         }
@@ -245,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_names_the_path_source_and_a_settings_error() {
+    fn the_summary_names_the_config_directory_and_a_settings_error() {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
         let writer = buf.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -256,7 +256,6 @@ mod tests {
         boot.settings_error = Some("bad\nquoted settings content".into());
         tracing::subscriber::with_default(subscriber, || boot.log_summary());
         let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-        assert!(text.contains("PATH from settings.toml"), "{text}");
         assert!(text.contains("config_dir=/cfg"), "{text}");
         assert!(text.contains("using default settings: bad"), "{text}");
         assert!(!text.contains("quoted settings content"), "{text}");

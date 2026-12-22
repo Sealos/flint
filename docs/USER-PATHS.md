@@ -100,7 +100,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Given** an EKS, GKE or kubelogin context whose plugin is only on the `PATH` set in my shell rc files.
 - **When** I launch Flint from Finder or the Dock and select the cluster.
 - **Then** the plugin is found and the cluster connects.
-- Tests: unit (PATH parsing, fallback), manual (real cloud cluster).
+- **And** the window lists my clusters, and those without a plugin connect, while my shell still starts. A cluster with
+  a plugin waits for the shell, at most 3 seconds, and then searches the fallback `PATH`.
+- Tests: unit (PATH parsing, fallback, programs waiting for the PATH), ui (`flint-e2e/tests/app/exec_plugins.rs`),
+  manual (real cloud cluster).
 
 ### UP-06 Kubeconfig changes on disk
 - **When** a context is added, removed or re-pointed (for example by `aws eks update-kubeconfig`) while Flint runs.

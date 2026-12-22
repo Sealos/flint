@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt as _;
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 
@@ -25,9 +26,9 @@ use crate::credential::CredentialSource;
 use crate::handle::{ConnectionState, Event};
 use crate::keep_watching::{
     ApprovalOrigin, BackgroundSignIn, KeepWatchView, KeepWatching, KeepWatchingOn,
-    MAX_WATCHED_CLUSTERS, OfferTicket, PluginApproval, PluginConsent, PluginOffer, ProgramProblem,
-    SavedSignIn, SessionKeepWatching, SignIn, ViewKey, WatchedCluster, sign_in_of,
-    too_many_watched,
+    MAX_WATCHED_CLUSTERS, OfferTicket, PluginApproval, PluginConsent, PluginDefinition,
+    PluginOffer, ProgramProblem, SavedSignIn, SessionKeepWatching, SignIn, ViewKey, WatchedCluster,
+    sign_in_of, too_many_watched,
 };
 use crate::kubeconfig::LoadedKubeconfig;
 use crate::settings::SettingsWrite;
@@ -581,6 +582,32 @@ fn selected_verdict(
         SignIn::Plugin(definition) if seal.verify(definition) => LaunchVerdict::Same,
         _ => LaunchVerdict::Changed,
     }
+}
+
+/// The refusal of a selected cluster's start when its program could not be sealed.
+const UNCHECKED: &str = "Flint could not check its sign-in command before running it";
+
+/// A seal over `definition` and its program for a selected cluster's start, or why it must not
+/// start. With nothing to seal nothing would start, and the refusal says why, naming the plugin.
+/// A retry makes a new check, so one installed or made executable since then is sealed and run.
+fn launch_seal(definition: &PluginDefinition) -> Result<Arc<PluginConsent>, String> {
+    match definition.program_problem() {
+        Some(ProgramProblem::Missing) => {
+            return Err(crate::auth_plugin::PROGRAM_MISSING.to_owned());
+        }
+        Some(ProgramProblem::NotExecutable) => {
+            let command = definition.program_command();
+            return Err(crate::auth_plugin::not_executable(command));
+        }
+        Some(ProgramProblem::Directory) => {
+            let command = definition.program_command();
+            return Err(crate::auth_plugin::directory(command));
+        }
+        None => {}
+    }
+    PluginConsent::seal(definition)
+        .map(Arc::new)
+        .ok_or_else(|| UNCHECKED.to_owned())
 }
 
 /// Where a launch check reads the current definition from.
@@ -1297,47 +1324,34 @@ impl ClusterManager {
     /// (`fingerprint`) its attempt started on, and the same plugin definition and program
     /// ([`selected_verdict`]). A slot wait can be long, and the definition may change during it.
     /// Files that define something else do not matter. `None` for a cluster whose credential
-    /// runs no plugin; anything that can't be confirmed refuses the start.
+    /// runs no plugin; anything that can't be confirmed refuses the start. While Flint's `PATH` is
+    /// not known yet, the program is sealed the moment it is, before anything could start it.
     pub(super) fn selected_launch_check(&self, id: &str) -> Option<cluster::SendCheck> {
-        let SignIn::Plugin(definition) = &*self.sign_in(id) else {
+        let sign_in = self.sign_in(id);
+        let SignIn::Plugin(definition) = &*sign_in else {
             return None;
         };
-        let refuse = |why: String| {
-            cluster::SendCheck::new(move || {
-                let why = why.clone();
-                Box::pin(async move { Err(why) })
-            })
-        };
-        // Nothing to seal, and nothing would start: the error says why, naming the plugin. A
-        // retry makes a new check, so one installed or made executable since then is sealed and
-        // run.
-        match definition.program_problem() {
-            Some(ProgramProblem::Missing) => {
-                return Some(refuse(crate::auth_plugin::PROGRAM_MISSING.to_owned()));
-            }
-            Some(ProgramProblem::NotExecutable) => {
-                let command = definition.program_command();
-                return Some(refuse(crate::auth_plugin::not_executable(command)));
-            }
-            Some(ProgramProblem::Directory) => {
-                let command = definition.program_command();
-                return Some(refuse(crate::auth_plugin::directory(command)));
-            }
-            None => {}
+        let seal = if crate::env_path::pending() {
+            let sign_in = Arc::clone(&sign_in);
+            let sealing = tokio::spawn(async move {
+                crate::env_path::settled().await;
+                match &*sign_in {
+                    SignIn::Plugin(definition) => launch_seal(definition),
+                    _ => Err(UNCHECKED.to_owned()),
+                }
+            });
+            async move { sealing.await.unwrap_or_else(|_| Err(UNCHECKED.to_owned())) }.boxed()
+        } else {
+            std::future::ready(launch_seal(definition)).boxed()
         }
-        let (Some(seal), Some(fingerprint)) = (
-            PluginConsent::seal(definition),
-            self.cluster(id).and_then(|slot| slot.fingerprint),
-        ) else {
-            return Some(refuse(
-                "Flint could not check its sign-in command before running it".to_owned(),
-            ));
-        };
-        let (files, seal) = (self.launch_files(), Arc::new(seal));
-        let context = id.to_owned();
+        .shared();
+        let fingerprint = self.cluster(id).and_then(|slot| slot.fingerprint);
+        let (files, context) = (self.launch_files(), id.to_owned());
         Some(cluster::SendCheck::new(move || {
-            let (files, context, seal) = (files.clone(), context.clone(), Arc::clone(&seal));
+            let (files, context, seal) = (files.clone(), context.clone(), seal.clone());
             Box::pin(async move {
+                let seal = seal.await?;
+                let fingerprint = fingerprint.ok_or(UNCHECKED)?;
                 let verdict = tokio::task::spawn_blocking(move || {
                     selected_verdict(&files, &context, fingerprint, &seal)
                 })
