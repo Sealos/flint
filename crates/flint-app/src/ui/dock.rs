@@ -1246,7 +1246,7 @@ impl Dock {
             tooltip.push_str(&format!("\n{REMOVED}"));
         }
         let dot = match item.tab_status() {
-            TabStatus::Starting | TabStatus::Ended => theme.muted_foreground,
+            TabStatus::Starting | TabStatus::Read | TabStatus::Ended => theme.muted_foreground,
             TabStatus::Live => theme.success,
             TabStatus::Retrying => theme.warning,
             TabStatus::Failed => theme.danger,

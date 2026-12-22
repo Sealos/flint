@@ -86,7 +86,9 @@ use super::super::registry::{
     StopHomeSignIns,
 };
 use super::super::registry::{
-    CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
+    RefreshCompare, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
+    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
 };
 use super::super::registry::{
     CordonNode, DeleteObject, DrainNode, HoldReplicas, NamespacePickerNext,
@@ -835,6 +837,19 @@ impl Workspace {
             .when::<RefreshCompare>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareSame>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
             .when::<ToggleCompareVolatile>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<SelectNextCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<SelectPreviousCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<ToggleCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<CollapseCompareRow>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .when::<CopyComparePath>(|ws, cx| ws.dock.read(cx).active_compare().is_some())
+            .add::<SelectCompareRow>(
+                |ws, cx| ws.dock.read(cx).active_compare().is_some(),
+                |_, _, _| Ok(()),
+            )
+            .add::<CopyCompareValue>(
+                |ws, cx| ws.dock.read(cx).active_compare().is_some(),
+                |_, _, _| Ok(()),
+            )
             .add::<OpenSelectorLogs>(
                 |ws, cx| ws.cluster.is_some() && ws.sessions_open_here(cx),
                 |_, a, _| check_selector(a),
