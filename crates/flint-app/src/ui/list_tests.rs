@@ -2484,6 +2484,39 @@ async fn a_text_filter_with_no_matches_explains_the_empty_list_with_problems_on(
     );
 }
 
+// #1454: a row kept only because nothing judged it yet is told from a reported problem.
+#[gpui_kit::test]
+async fn a_row_not_judged_yet_is_marked_with_problems_on(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open(cx, core);
+    show_pod_with_problems_on(cx, &list, "web");
+    list.update(cx, |list, cx| {
+        let rows = [("default", "fresh", 0), ("default", "web", 0)];
+        list.set_snapshot(pods(&rows, SyncState::Synced, 2), cx);
+    });
+    cx.wait_for(window, WAIT, |window, _| {
+        window.try_find("row-uid-fresh").is_some() && window.try_find("row-uid-web").is_some()
+    })
+    .await;
+    let marks = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            ["unjudged-uid-fresh", "unjudged-uid-web"].map(|id| window.try_find(id).is_some())
+        })
+        .unwrap()
+    };
+    assert_eq!(marks(cx), [true, false]);
+    list.update(cx, |list, cx| {
+        list.problems.toggle();
+        cx.notify();
+    });
+    assert_eq!(
+        marks(cx),
+        [false, false],
+        "nothing is hidden, so nothing is marked"
+    );
+}
+
 #[gpui_kit::test]
 async fn a_missing_namespace_keeps_its_way_out_with_problems_on(cx: &mut TestAppContext) {
     let (core, _dir) = core();

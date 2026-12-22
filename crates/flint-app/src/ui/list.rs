@@ -1906,6 +1906,7 @@ impl ResourceList {
             .iter()
             .any(|&(col, _)| self.shown_columns[col].role == ColumnRole::Namespace);
         let pins = layout::pins(&self.drawn, &self.shown_columns, None, self.laid_out_width);
+        let problems = self.problems.row_filter(&self.kind, &self.cluster);
         let mut elements = Vec::with_capacity(range.len());
         for ix in range {
             let Some(&row_ix) = self.rows.get(ix) else {
@@ -1916,6 +1917,7 @@ impl ResourceList {
             let ready_health = ready.map(ReplicaFacts::health);
             let muted = stale || self.old_revisions.dims(row) || ready_health == Some(Health::Grey);
             let is_selected = selected_uid == Some(&*row.uid);
+            let unjudged = problems.as_ref().is_some_and(|p| p.awaits_check(row));
             let select = SelectRow {
                 namespace: row.namespace.as_deref().map(str::to_owned),
                 name: row.name.to_string(),
@@ -1988,7 +1990,10 @@ impl ResourceList {
                         column,
                         row,
                         secrets,
-                        width - bar_room - ready_room(dot),
+                        width
+                            - bar_room
+                            - ready_room(dot)
+                            - problems::unjudged_room(unjudged, column.role),
                     ),
                     list_model::RowFlags {
                         masked: is_masked_column(secrets, &self.shown_columns, col),
@@ -2065,11 +2070,15 @@ impl ResourceList {
                         theme,
                     ))
                     .when(column.role == ColumnRole::Name, |el| {
-                        el.children(managed::marker(row, secrets, theme)).children(
-                            (!secrets)
-                                .then(|| super::held::marker(&row.uid, row, theme))
-                                .flatten(),
-                        )
+                        el.children(managed::marker(&row.uid, row, secrets, theme))
+                            .children(
+                                (!secrets)
+                                    .then(|| super::held::marker(&row.uid, row, theme))
+                                    .flatten(),
+                            )
+                            .when(unjudged, |el| {
+                                el.child(problems::unjudged_marker(&row.uid, theme))
+                            })
                     })
                     .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text)));
                 cells.push(cell.into_any_element());
@@ -2525,8 +2534,9 @@ impl ResourceList {
             );
         }
         if let Some(hint) = self.usage.hint().filter(|_| !self.usage.no_feed()) {
+            let hint = SharedString::from(hint.into_owned());
             banners.push(
-                notice("list-usage-hint", hint, theme.muted_foreground)
+                notice("list-usage-hint", hint.clone(), theme.muted_foreground)
                     .aria_label(hint)
                     .test_support()
                     .into_any_element(),

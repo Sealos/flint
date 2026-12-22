@@ -45,8 +45,10 @@ mod dock_model;
 #[cfg(test)]
 mod dock_tests;
 mod external_secrets;
+mod external_secrets_batches;
 mod external_secrets_rows;
 mod external_secrets_set;
+mod external_secrets_tiles;
 mod fleet_plan;
 mod fleet_view;
 mod focus;
@@ -62,6 +64,7 @@ mod keep_watching;
 mod keymap;
 mod list;
 mod list_combined_usage;
+mod list_coverage;
 mod list_model;
 mod list_namespaces;
 #[cfg(test)]

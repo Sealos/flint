@@ -359,7 +359,7 @@ fn mark_color(status: &str, mark: Mark, theme: &gpui_kit::component::Theme) -> H
 }
 
 /// The colour a release's status reads in: red when failed, amber while something is under way.
-fn status_color(status: &str, theme: &gpui_kit::component::Theme) -> Hsla {
+pub(super) fn status_color(status: &str, theme: &gpui_kit::component::Theme) -> Hsla {
     match status {
         "deployed" | "superseded" | "uninstalled" => theme.muted_foreground,
         "failed" => theme.danger,
@@ -368,7 +368,7 @@ fn status_color(status: &str, theme: &gpui_kit::component::Theme) -> Hsla {
 }
 
 /// A time of day in the local zone, with the date when it is not today.
-fn read_clock(at: jiff::Timestamp) -> String {
+pub(super) fn read_clock(at: jiff::Timestamp) -> String {
     let tz = jiff::tz::TimeZone::system();
     let local = at.to_zoned(tz.clone());
     if local.date() == jiff::Timestamp::now().to_zoned(tz).date() {
@@ -660,6 +660,27 @@ impl HelmView {
             Load::Ready(releases) => releases.get(self.selected?),
             _ => None,
         }
+    }
+
+    /// Reads with `pin` from here on, the definition the set's matrix was read on: a tab on
+    /// another one drops what it showed, and every read is refused once `pin` no longer holds.
+    pub(in crate::ui) fn pin_to(&mut self, pin: HelmPin, cx: &mut Context<Self>) {
+        // The pin asked for as the tab opened must not take this one's place.
+        self._pinning = Task::ready(());
+        let pin = Ok(pin);
+        if self.pin.as_ref() != Some(&pin) {
+            self.pin = Some(pin);
+            self.releases = Load::Loading;
+            self.read_at = None;
+            self.read_error = None;
+            self.limited = None;
+            self.refreshing = false;
+            self.selected = None;
+            self.list_task = None;
+            self.load_pane(cx);
+            self.feed = self.feed.next(self.telemetry().as_deref());
+        }
+        self.refresh(cx);
     }
 
     /// Reads the list again, then the pane shown.

@@ -109,12 +109,18 @@ impl Workspace {
             MemberInput {
                 cluster: cluster.to_owned(),
                 shown: names.exact(cluster),
+                tag: self
+                    .cluster_summary(cluster, cx)
+                    .and_then(|summary| model.cluster_tag(summary)),
                 access,
             }
         });
         let left_out = run.left_out.iter().map(|member| MemberInput {
             cluster: member.context.clone(),
             shown: names.exact(&member.context),
+            tag: self
+                .cluster_summary(&member.context, cx)
+                .and_then(|summary| model.cluster_tag(summary)),
             access: Access::Closed(Closed::Blocked(format!(
                 "{}, left out of this set.",
                 member.reason.label()

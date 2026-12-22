@@ -4,9 +4,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use k8s_openapi::api::core::v1::{Pod, PodSpec, PodStatus};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use serde::Deserialize;
 
 use crate::metrics::{Cpu, Memory, Usage};
+use crate::namespace_summary::{RunningNames, RunningPods};
 use crate::pod_requests;
 use crate::table::{EventType, FetchError};
 
@@ -28,6 +30,8 @@ pub(super) struct Event {
 struct Metadata {
     resource_version: Option<String>,
     namespace: Option<String>,
+    name: Option<String>,
+    creation_timestamp: Option<Time>,
     uid: Option<String>,
     #[serde(rename = "continue")]
     next: Option<String>,
@@ -112,6 +116,8 @@ impl Wire {
             "Pod" => Ok(vec![Pod {
                 metadata: kube::api::ObjectMeta {
                     namespace: self.metadata.namespace,
+                    name: self.metadata.name,
+                    creation_timestamp: self.metadata.creation_timestamp,
                     uid: self.metadata.uid,
                     ..Default::default()
                 },
@@ -132,6 +138,10 @@ impl Wire {
 pub(super) struct Tally {
     totals: HashMap<Arc<str>, (u128, u128)>,
     previous: HashMap<String, (Arc<str>, Usage)>,
+    /// Each namespace's `Running` pods, shared with what is published until one comes or goes.
+    running: RunningPods,
+    /// Where each running pod is listed, by uid.
+    running_uids: HashMap<String, (Arc<str>, Box<str>)>,
 }
 
 impl Tally {
@@ -147,8 +157,21 @@ impl Tally {
             }
             pod_requests::effective(&pod)
         };
+        let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+        let created = pod
+            .metadata
+            .creation_timestamp
+            .as_ref()
+            .map(|time| time.0.as_second());
+        let listed = pod
+            .metadata
+            .name
+            .as_deref()
+            .filter(|_| !deleted && phase == Some("Running"))
+            .map(|name| (name, created));
+        let ran = self.set_running(uid, namespace, listed);
         if self.previous.get(uid).is_some_and(|(_, old)| *old == usage) {
-            return Ok(false);
+            return Ok(ran);
         }
         let previous = self.previous.remove(uid);
         if let Some((namespace, old)) = &previous {
@@ -160,7 +183,7 @@ impl Tally {
             }
         }
         if usage == Usage::default() {
-            return Ok(previous.is_some());
+            return Ok(ran || previous.is_some());
         }
         let namespace = self
             .totals
@@ -171,6 +194,49 @@ impl Tally {
         total.1 += u128::from(usage.memory.bytes());
         self.previous.insert(uid.clone(), (namespace, usage));
         Ok(true)
+    }
+
+    /// Lists the pod `uid` as running under its name and creation time, or takes it off with
+    /// `None`. Says whether that changed anything.
+    fn set_running(
+        &mut self,
+        uid: &str,
+        namespace: &str,
+        listed: Option<(&str, Option<i64>)>,
+    ) -> bool {
+        match (self.running_uids.contains_key(uid), listed) {
+            (false, Some((name, created))) => {
+                let namespace = self
+                    .running
+                    .get_key_value(namespace)
+                    .map_or_else(|| Arc::from(namespace), |(key, _)| key.clone());
+                let pods = self.running.entry(namespace.clone()).or_default();
+                Arc::make_mut(pods).insert(name.into(), created);
+                self.running_uids
+                    .insert(uid.to_owned(), (namespace, name.into()));
+                true
+            }
+            (true, None) => {
+                if let Some((namespace, name)) = self.running_uids.remove(uid)
+                    && let Some(pods) = self.running.get_mut(&namespace)
+                {
+                    Arc::make_mut(pods).remove(&name);
+                    if pods.is_empty() {
+                        self.running.remove(&namespace);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn running(&self) -> RunningPods {
+        self.running.clone()
+    }
+
+    pub(super) fn running_in(&self, namespace: &str) -> Arc<RunningNames> {
+        self.running.get(namespace).cloned().unwrap_or_default()
     }
 
     pub(super) fn total(&self, namespace: &str) -> Usage {
