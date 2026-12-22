@@ -21,6 +21,7 @@
 
 use std::rc::Rc;
 
+use crate::ui::alert_center::inbox::suppressions::SAVE_FAILED;
 use crate::ui::confirm::{self, DialogText};
 use crate::ui::registry::SuppressProblem;
 use flint_core::ConnectionState;
@@ -470,10 +471,10 @@ impl Workspace {
         };
         // Auto-record follows the owner. A manual recording can follow the pod itself.
         find(&row.alert.key.subject).or_else(|| {
-            if row.count != 1 || row.owner.is_none() {
+            let direct = flint_core::alerts::AlertKey::of(row.kind, &row.subject, None);
+            if row.count != 1 || direct == row.alert.key {
                 return None;
             }
-            let direct = flint_core::alerts::AlertKey::of(row.kind, &row.subject, None);
             find(&direct.subject)
         })
     }
@@ -808,11 +809,7 @@ impl Workspace {
             let result = save.await;
             let _ = ws.update(cx, |ws, cx| {
                 if result.is_err() {
-                    ws.refuse(
-                        "Could not save suppressions.toml. Check the file and its permissions."
-                            .into(),
-                        cx,
-                    );
+                    ws.refuse(SAVE_FAILED.into(), cx);
                 }
                 cx.notify();
             });

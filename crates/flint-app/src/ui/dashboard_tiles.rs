@@ -10,19 +10,21 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::cluster_card::{level_color, sparkline_color};
+use super::cross_cluster::{showing, view_all_label};
 use super::overview::{
     CAPACITY_UNKNOWN, CapacityCard, CapacityPanel, InventoryCount, InventoryPanel, MAX_NODE_ROWS,
     MAX_PROBLEM_ROWS, NO_PROBLEMS, NO_PROBLEMS_SO_FAR, NodeRow, PROBLEMS_UNKNOWN, ProblemRow,
-    ProblemsPanel,
+    ProblemsPanel, suppressed_note, with_suppressed,
 };
 use super::sparkline::sparkline_keyboard;
 use super::unready::{UnreadyNodes, WHAT_IS_LEFT_OUT};
 use super::{
     DashboardModel, DashboardStatus, DrawnLinks, HistoryRange, INSTALL_HINT, INSTALL_NEEDS_RENAME,
     MAX_WARNING_ROWS, METRICS_WAITING, MetricTile, MetricsPanel, NO_WARNINGS, OpenProblemList,
-    OpenShortWorkloads, ProblemList, ProblemLists, ProblemTile, SetHistoryRange, WarningRow,
-    WarningsPanel, history_note,
+    OpenShortWorkloads, ProblemList, ProblemLists, ProblemTile, SetHistoryRange,
+    ToggleOverviewProblems, WarningRow, WarningsPanel, history_note,
 };
+use crate::ui::alert_center::inbox::suppressions::show_button;
 use crate::ui::focus::Reveals;
 use crate::ui::list_usage_bar::BarLevel;
 use crate::ui::registry;
@@ -406,6 +408,7 @@ fn metric_tile(
 /// The individual problems, each opening its object on this cluster.
 pub fn problems_section(
     panel: &ProblemsPanel,
+    expanded: bool,
     links: &DrawnLinks,
     starting: bool,
     theme: &Theme,
@@ -427,30 +430,48 @@ pub fn problems_section(
         .into_any_element(),
         ProblemsPanel::Rows {
             rows,
-            total,
             settling,
+            suppressed,
             incomplete,
         } => {
-            let empty = incomplete_or_clear(*incomplete);
+            let empty = with_suppressed(incomplete_or_clear(*incomplete), *suppressed);
+            let shown = if expanded {
+                rows.len()
+            } else {
+                rows.len().min(MAX_PROBLEM_ROWS)
+            };
             v_flex()
                 .w_full()
                 .min_w_0()
                 .when(rows.is_empty(), |el| {
-                    el.child(note("dashboard-problems-empty", empty.to_owned(), muted))
+                    el.child(note("dashboard-problems-empty", empty, muted))
                 })
-                .children(rows.iter().enumerate().map(|(index, row)| {
+                .children(rows[..shown].iter().enumerate().map(|(index, row)| {
                     reveals.block(
                         format!("problem-{index}"),
                         problem_row(index, row, links, theme),
                         cx,
                     )
                 }))
-                .when(*total > MAX_PROBLEM_ROWS, |el| {
-                    el.child(note(
-                        "dashboard-problems-more",
-                        format!("Showing the {MAX_PROBLEM_ROWS} most urgent of {total}."),
-                        muted,
-                    ))
+                .when(shown < rows.len(), |el| {
+                    let text = showing(shown, rows.len());
+                    el.child(note("dashboard-problems-more", text, muted))
+                })
+                .when(rows.len() > MAX_PROBLEM_ROWS, |el| {
+                    let focus = links.focus.clone();
+                    el.child(
+                        reveals.block(
+                            "problems-view-all",
+                            h_flex().text_color(muted).child(
+                                Button::new("dashboard-problems-view-all")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(view_all_label(expanded, rows.len()))
+                                    .on_click(registry::on_click_in(focus, ToggleOverviewProblems)),
+                            ),
+                            cx,
+                        ),
+                    )
                 })
                 .when(*settling > 0, |el| {
                     el.child(note(
@@ -458,6 +479,18 @@ pub fn problems_section(
                         format!("{settling} more may still settle by themselves."),
                         muted,
                     ))
+                })
+                .when(*suppressed > 0, |el| {
+                    let button = show_button("dashboard-problems-show-suppressed");
+                    let line = h_flex()
+                        .gap_2()
+                        // An empty list has said how many already.
+                        .when(!rows.is_empty(), |el| {
+                            let text = suppressed_note(*suppressed);
+                            el.child(note("dashboard-problems-suppressed", text, muted))
+                        })
+                        .child(button);
+                    el.child(reveals.block("problems-suppressed", line, cx))
                 })
                 .when(*incomplete && !rows.is_empty(), |el| {
                     el.child(note(

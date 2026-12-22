@@ -40,6 +40,7 @@ use serde_json::Value;
 
 use super::alert_center::inbox::{
     ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory,
+    suppressions::{EndSuppression, ShowSuppressed, ToggleSuppressed},
 };
 pub use super::alert_center::{
     AcknowledgeAlert, AcknowledgeAlerts, AcknowledgeAllAlerts, InvestigateAlert, OpenAlert,
@@ -3223,6 +3224,7 @@ const HOME_FLEET: &[Arg] = &[
         ArgKind::List,
     ),
 ];
+const SUPPRESSION: &[Arg] = &[arg("suppression", "the suppression's id", ArgKind::Text)];
 const EXTERNAL_SECRETS_ROW: &[Arg] =
     &[arg("row", "the root cause row's element id", ArgKind::Text)];
 const EXTERNAL_SECRETS_LIST: &[Arg] = &[arg(
@@ -3751,6 +3753,24 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<CloseAlertHistory>(
             "Close Alert History",
             "Return to the filtered alerts list.",
+        )
+        .of(C::Flint, S::Workspace)
+        .hidden(),
+        Spec::unit::<ShowSuppressed>(
+            "Show Suppressed Problems",
+            "Open Alerts at the list of what is suppressed, until when, and by whom.",
+        )
+        .of(C::View, S::Workspace),
+        Spec::unit::<ToggleSuppressed>(
+            "Toggle All Suppressed",
+            "Show every suppression in Alerts, or only the first ones.",
+        )
+        .of(C::Flint, S::Workspace)
+        .hidden(),
+        Spec::with_args::<EndSuppression>(
+            "End Suppression…",
+            "End a suppression before it expires, so its problems count and alert again.",
+            SUPPRESSION,
         )
         .of(C::Flint, S::Workspace)
         .hidden(),
@@ -4728,6 +4748,11 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::View, S::Dashboard)
         .hidden(),
+        Spec::unit::<super::dashboard::ToggleOverviewProblems>(
+            "Toggle All Overview Problems",
+            "Show every problem row of the cluster overview, or only its top rows.",
+        )
+        .of(C::View, S::Dashboard),
         // Tab moves between panes, so the arrows move between the overview's links.
         Spec::unit::<super::dashboard::FocusNextLink>(
             "Focus Next Overview Link",
@@ -6345,6 +6370,8 @@ pub mod tests {
             "workspace::ClearAlertFilters",
             "workspace::ShowAlertHistory",
             "workspace::CloseAlertHistory",
+            "workspace::ToggleSuppressed",
+            "workspace::EndSuppression",
             "workspace::SetPaneWidth",
             "workspace::SetClusterPinned",
             "resource_list::SelectRow",

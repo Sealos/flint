@@ -28,6 +28,7 @@ use flint_core::keep_watching::SessionKeepWatching;
 
 use super::super::alert_center::inbox::{
     ClearAlertFilters, CloseAlertHistory, SetAlertFilter, ShowAlertHistory,
+    suppressions::{EndSuppression, ShowSuppressed, ToggleSuppressed},
 };
 use super::super::compare::{self, CompareView};
 use super::super::confirm::{self, DialogText};
@@ -490,6 +491,11 @@ impl Workspace {
             .when::<ClearAlertFilters>(alerts_open)
             .when::<ShowAlertHistory>(alerts_open)
             .when::<CloseAlertHistory>(alerts_open)
+            .when::<ToggleSuppressed>(alerts_open)
+            .when::<EndSuppression>(alerts_open)
+            .when::<ShowSuppressed>(|ws, cx| {
+                ws.can_open_alerts() && cx.has_global::<super::super::alert_center::Alerts>()
+            })
             // macOS has these in its app menu; Linux desktops have nothing they would do.
             .when::<BackToList>(|ws, cx| ws.main_panes(cx) == MainPanes::DetailAlone)
             .when::<Hide>(|_, _| cfg!(target_os = "macos"))
@@ -1177,10 +1183,19 @@ impl Workspace {
         cx: &App,
     ) -> ArgInput {
         let model = self.model.read(cx);
-        let choices = |items: Vec<Choice>| ArgInput::Choices { items, free: false };
+        let choices = |items: Vec<Choice>| ArgInput::Choices {
+            items,
+            free: false,
+            covers: None,
+        };
         match arg.kind {
             ArgKind::Text if spec.name == SelectProblem::name_for_type() => {
-                choices(self.problem_choices(cx))
+                let (items, covers) = self.problem_choices(cx);
+                ArgInput::Choices {
+                    items,
+                    free: false,
+                    covers: Some(covers),
+                }
             }
             ArgKind::Cluster => choices({
                 let names = model.names();
@@ -1224,6 +1239,7 @@ impl Workspace {
                 ArgInput::Choices {
                     items: names.into_iter().map(Choice::plain).collect(),
                     free: true,
+                    covers: None,
                 }
             }
             ArgKind::Kind if self.sets.is_open() && spec.name == OpenView::name_for_type() => {
@@ -1888,7 +1904,7 @@ impl Workspace {
     }
 
     /// Goes ahead with a pick of a cluster, once its questions are answered.
-    fn pick_cluster(
+    pub(super) fn pick_cluster(
         &mut self,
         action: &SelectCluster,
         window: &mut Window,
