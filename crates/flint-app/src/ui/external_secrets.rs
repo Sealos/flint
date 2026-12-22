@@ -310,6 +310,7 @@ impl Group {
 
 impl AttentionRow {
     /// The rows behind this root cause that are not drawn.
+    #[cfg(any(test, feature = "automation"))]
     pub(super) fn hidden_behind(&self) -> usize {
         self.group
             .map_or(0, |group| if group.open { group.more } else { group.total })
@@ -1196,6 +1197,7 @@ impl ExternalSecretsView {
     /// What the cluster answered at `now`. A failed read keeps what was read before, which then
     /// shows as out of date, and so does a kind the read could not list. Nothing lands while the
     /// cluster is not connected.
+    #[cfg(test)]
     pub fn apply(
         &mut self,
         result: Result<Inventory, PinnedReadError>,
