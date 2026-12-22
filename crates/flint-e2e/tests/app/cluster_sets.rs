@@ -985,6 +985,20 @@ fn up_85_set_dashboard() -> Result<()> {
         dashboard(&state)["partial"]
     );
 
+    // The set's Helm releases are under the cards. A cell opens that member's release in the
+    // dock, and the dashboard stays.
+    app.wait_for("/sets/open/dashboard/helm", Test::at_least(1))?;
+    app.scroll_into_view("set-dashboard", "set-helm-table")?;
+    app.screenshot("up85-set-helm")?;
+    app.dispatch(
+        "cluster_sets::OpenSetHelmRelease",
+        json!({"cluster": B, "namespace": "demo", "name": "podinfo"}),
+    )?;
+    let state = app.wait_for("/dock/tabs/0/helm/release", Equals("demo/podinfo".into()))?;
+    assert_eq!(state["dock"]["tabs"][0]["kind"], "helm_releases");
+    assert!(state["sets"]["open"]["dashboard"].is_object(), "{state}");
+    app.screenshot("up85-set-helm-release")?;
+
     // A count on a card opens the combined list of what it counted, on that cluster only.
     app.dispatch(
         "cluster_sets::OpenSetProblem",
