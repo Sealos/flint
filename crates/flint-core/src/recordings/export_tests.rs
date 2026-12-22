@@ -759,6 +759,13 @@ fn a_context_that_can_be_the_servers_address_is_hidden() {
         "admin@k8s.example.com",
         "k8s.example.xn--p1ai",
         "10.1.2.3",
+        "10.1.2.3-admin",
+        "admin-10.1.2.3",
+        "k8s.example.com-admin",
+        "admin:k8s.example.com:x9",
+        "api-prod-example-com:6443-admin",
+        "admin-fe80::1-prod",
+        "prod_v1.31",
         "prod\nx",
     ] {
         let f = with_retention(Retention::default(), context);
@@ -772,7 +779,7 @@ fn a_context_that_can_be_the_servers_address_is_hidden() {
         }
     }
     let arn = "arn:aws:eks:eu-west-1:000000000000:cluster/prod";
-    for context in ["kind-dev", arn, "team-a/prod_v1.31"] {
+    for context in ["kind-dev", arn, "team-a/prod_v1"] {
         let f = with_retention(Retention::default(), context);
         f.export(range(0, 1));
         assert!(
@@ -1326,4 +1333,83 @@ fn the_search_for_losses_can_be_cancelled() {
     let reader = Reader::open(f.data.path()).unwrap().unwrap();
     let found = reader.losses(f.id, range(2_000, 3_000), &|| true).unwrap();
     assert!(found.is_none());
+}
+
+// Its end is the last it stored, so nothing else in the range tells that more may have followed.
+#[test]
+fn an_interrupted_recording_says_so_up_to_its_end() {
+    let mut f = fixture();
+    let source = LogSource::new("web-1", "app");
+    f.lines(
+        &source,
+        [(1_000, "one".to_owned()), (200_000, "last".to_owned())],
+    );
+    let Fixture {
+        data,
+        out,
+        store,
+        id,
+    } = f;
+    drop(store);
+    let store = Store::open(data.path(), Retention::default()).unwrap();
+    let f = Fixture {
+        data,
+        out,
+        store,
+        id,
+    };
+    for (to, said) in [
+        (300_000, true),
+        (200_001, true),
+        (200_000, true),
+        (199_000, true),
+        (100_000, false),
+    ] {
+        let exported = f.export(range(0, to));
+        assert_eq!(
+            says(&exported, "was interrupted"),
+            said,
+            "{to}: {:?}",
+            exported.missing
+        );
+        std::fs::remove_dir_all(f.folder()).unwrap();
+    }
+}
+
+// The clock can be behind the end of a recording: all of an ended one is still looked at.
+#[test]
+fn a_clock_set_back_does_not_shorten_an_ended_recording() {
+    let start = now_ms() - 10_000;
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Store::open(data.path(), Retention::default()).unwrap();
+    store.set_enabled(&identity(), "dev", true, start).unwrap();
+    let web = RecordingTarget::Pod { name: "web".into() };
+    let id = store.start(&identity(), "shop", &web, start).unwrap();
+    // Read well past now, and not up to the end.
+    let reads = CheckReads {
+        at_ms: start + 3_600_000,
+        events: Some(Ok(())),
+        usage: Some(Ok(())),
+        events_since: Some(Since::Start(start)),
+        usage_since: Some(Since::Start(start)),
+        pods_left_out: None,
+    };
+    store
+        .append_check(id, &identity(), Batch::default(), reads)
+        .unwrap();
+    store.stop(id, start + 7_200_000).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let reader = Reader::open(data.path()).unwrap().unwrap();
+    let whole = ExportRange {
+        from_ms: start,
+        to_ms: start + 7_200_000,
+    };
+
+    let exported = export(&reader, id, whole, &out.path().join("web"), || false).unwrap();
+
+    assert!(
+        says(&exported, "The events are not known to have been read"),
+        "{:?}",
+        exported.missing
+    );
 }
