@@ -53,14 +53,6 @@ pub(super) struct Sideways {
     part: Part,
 }
 
-impl IntoElement for Sideways {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Sideways {
     type RequestLayoutState = ();
     /// How far the table is scrolled, never negative.
