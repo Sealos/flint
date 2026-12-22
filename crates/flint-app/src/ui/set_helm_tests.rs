@@ -91,7 +91,7 @@ fn cell(cluster: &str, namespace: &str, name: &str) -> gpui_kit::SharedString {
 /// The release the Helm tab shown has selected.
 fn selected(cx: &mut TestAppContext, t: &TestWorkspace) -> Option<String> {
     t.workspace.read_with(cx, |ws, cx| {
-        let helm = ws.dock.read(cx).active_helm()?;
+        let helm = ws.dock_view().read(cx).active_helm()?;
         helm.read(cx).view_state().release
     })
 }
@@ -144,7 +144,7 @@ async fn a_cell_opens_its_release_on_that_member_and_leaves_the_dashboard(cx: &m
     .await;
     assert_eq!(selected(cx, &t).as_deref(), Some("demo/shop"));
     let title = t.workspace.read_with(cx, |ws, cx| {
-        let dock = ws.dock.read(cx);
+        let dock = ws.dock_view().read(cx);
         let id = dock.tab_ids().into_iter().next().expect("a tab");
         dock.tab_cluster(id)
             .map(|(cluster, _)| cluster.context.clone())
