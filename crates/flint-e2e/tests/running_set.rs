@@ -482,7 +482,15 @@ async fn a_failed_member_recovers_in_the_set_when_retried() {
     until_status(&core.handle, "a", |s| *s == MemberStatus::Live).await;
     assert_eq!(core.handle.running_set().await.len(), 2);
 
-    // Outside the set there is no member to retry.
+    // Outside the set there is no member to retry. The command and the request below travel
+    // apart, so the set is seen empty first.
     set(&core.handle, &[]);
+    tokio::time::timeout(WAIT, async {
+        while !core.handle.running_set().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the set should have emptied");
     assert!(core.handle.retry_member(member, definition).await.is_err());
 }
