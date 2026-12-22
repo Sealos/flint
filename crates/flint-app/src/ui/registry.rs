@@ -318,7 +318,13 @@ actions!(
         /// Go back from the diff to the editor.
         BackToYamlEdit,
         /// Discard the edit, asking first if it has changes.
-        CancelYamlEdit
+        CancelYamlEdit,
+        /// Put the cursor on the problem the YAML editor's bar names.
+        GoToYamlProblem,
+        /// Name the next problem in the edited YAML and put the cursor on it.
+        NextYamlProblem,
+        /// Name the previous problem in the edited YAML and put the cursor on it.
+        PreviousYamlProblem
     ]
 );
 
@@ -5320,6 +5326,21 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<CancelYamlEdit>(
             "Cancel YAML Edit",
             "Discard the edit, asking first if it has changes.",
+        )
+        .of(C::Detail, S::Detail),
+        Spec::unit::<GoToYamlProblem>(
+            "Go to YAML Problem",
+            "Put the cursor on the line of the problem named above the editor.",
+        )
+        .of(C::Detail, S::Detail),
+        Spec::unit::<NextYamlProblem>(
+            "Next YAML Problem",
+            "Go to the next problem in the edited YAML.",
+        )
+        .of(C::Detail, S::Detail),
+        Spec::unit::<PreviousYamlProblem>(
+            "Previous YAML Problem",
+            "Go to the previous problem in the edited YAML.",
         )
         .of(C::Detail, S::Detail),
         Spec::unit::<ToggleLabels>("Toggle Labels", "Expand or collapse the labels.")

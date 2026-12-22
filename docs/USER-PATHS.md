@@ -478,14 +478,21 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **When** I edit an object's YAML.
 - **Then** a syntax error is underlined as I type, at its line and column, and so are schema errors from the
   cluster's OpenAPI v3 schema for the object's kind: unknown fields, wrong types, missing required fields and values
-  outside a field's list. Hovering shows the message; the bar under the toolbar names the first problem and how many
-  more there are. Messages name fields and types, never a value. The check is advisory: the schema is read once per
-  edit by `GET`, Review still runs the server's dry run, which decides, and nothing is written while I type. Without
-  the schema (the cluster does not serve it, or it is over 16 MiB) only the syntax is checked. The text is checked
-  once typing pauses, and underlines below an edit move with their lines until then. YAML that parses but that the
-  checker reads more strictly than the server (a duplicate key, a second document) is a warning, not an error, and
-  numbers as keys are taken as the server takes them. Incremental tree-sitter parsing and a schema
-  cached per cluster stay in #31.
+  outside a field's list. Hovering shows the message. The bar under the toolbar says Error or Warning and names a
+  problem; clicking it, or Enter on it, puts the cursor on that line, opening a fold over it. With several, Next and
+  Previous (also Next YAML Problem and Previous YAML Problem in the palette) step through them. Messages name fields
+  and types, never a value. The check is advisory: Review still runs the server's dry run, which decides, and nothing
+  is written while I type.
+- **And** whenever fields are not checked, the edit bar says that only the syntax is, with why on hover: the schema is
+  still being read or could not be read (a document over 16 MiB is not), it has none for the kind or names no fields
+  for it, a field is named only by one of its alternatives, the text does not parse, the checker refuses it (a
+  duplicate key, a second document), or the text names another `apiVersion` or `kind` than the object opened.
+- **And** each edit reads the cluster's schema index by `GET`. The document it names is kept for that cluster's
+  connection and read again only when the index names other content, or on a new connection. An edit kept open while
+  its cluster reconnects to the same server reads the schema again, saying so until it has, and keeps its text.
+- The text is checked once typing pauses, and underlines below an edit move with their lines until then. YAML that
+  parses but that the checker reads more strictly than the server (a duplicate key, a second document) is a warning,
+  not an error, and numbers as keys are taken as the server takes them. Incremental tree-sitter parsing stays in #31.
 - Tests: unit (validator), cluster (the dev cluster's schema), ui.
 
 ### UP-51 Review and apply
@@ -639,8 +646,9 @@ M3 used every number in the 5x block, so its later paths continue at UP-121.
 - **Given** an identity whose RBAC allows it to work in namespace `demo` only, on a cluster that is not protected.
 - **When** I select an object and open its row menu or the detail pane.
 - **Then** each action the cluster clearly forbids (Edit, Delete, Scale, Rollout Restart, Cordon, Uncordon, Drain, Logs,
-  Shell) is disabled and names the missing permission, for example "your access does not allow delete on deployments
-  in demo". A check that fails or times out does not disable an action by itself, and the API server decides
+  Shell) is disabled and names the missing permission, with the resource's API group and the object's name when the
+  check had one, for example "your access does not allow delete on deployments.apps named web in demo". A workload's Logs refused for
+  several pods name none of them. A check that fails or times out does not disable an action by itself, and the API server decides
   any action left enabled. An answer never outlives the connection it came from: after a re-pointed context or a
   changed definition the actions are enabled until the cluster answers again. Port-forward joins this list when it is
   built (UP-70).
