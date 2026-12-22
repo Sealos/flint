@@ -35,6 +35,15 @@ pub(super) fn unreadable_text(errors: &[(PathBuf, String)], home: Option<&Path>)
     }
 }
 
+/// The sidebar's line above the files searched, when no cluster is listed.
+pub(super) fn none_listed_text(errors: &[(PathBuf, String)]) -> &'static str {
+    if errors.is_empty() {
+        "No contexts found in your kubeconfig files."
+    } else {
+        "No clusters listed: a kubeconfig file could not be read."
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
@@ -91,6 +100,10 @@ mod tests {
             let first = first.label().unwrap();
             assert!(first.contains("broken.yaml: "), "{first}");
             assert!(window.try_find("main-kubeconfig-paths").is_some());
+            assert_eq!(
+                window.find("kubeconfig-empty").label(),
+                Some("No clusters listed: a kubeconfig file could not be read.")
+            );
         })
         .unwrap();
     }

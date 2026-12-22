@@ -51,7 +51,7 @@ use super::external_secrets::ExternalSecretsView;
 use super::focus::{RevealBlocks, Reveals, cycle_focus_within, release_unfocused_input};
 use super::icons::FlintIcon;
 use super::keep_watching;
-use super::kubeconfig_unreadable::unreadable_text;
+use super::kubeconfig_unreadable::{none_listed_text, unreadable_text};
 use super::list::combined::SelectCombinedRow;
 use super::list::{ListEvent, Remembered, ResourceList};
 use super::log_view::{LogRequest, LogView};
@@ -4723,6 +4723,7 @@ fn empty_state(
         Some(_) => "(set but empty)".to_owned(),
         None => "(not set)".to_owned(),
     };
+    let none_listed = none_listed_text(&model.kubeconfig_errors);
     v_flex()
         .key_context(registry::SIDEBAR_BUTTON)
         .px_2()
@@ -4732,8 +4733,8 @@ fn empty_state(
         .child(
             div()
                 .id("kubeconfig-empty")
-                .aria_label("No contexts found in your kubeconfig files.")
-                .child("No contexts found in your kubeconfig files.")
+                .aria_label(none_listed)
+                .child(none_listed)
                 .test_support(),
         )
         .child({
