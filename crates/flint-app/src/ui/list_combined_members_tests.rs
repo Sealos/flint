@@ -608,3 +608,35 @@ async fn new_problems_compute_nothing_while_the_list_is_not_grouped(cx: &mut Tes
     set_problems(cx, &list, false, Vec::new());
     assert_eq!(computes(cx, &list), flat);
 }
+
+// With a text filter the message is about matches: the problem a chip counts may be on a row
+// the list does not hold yet, so it never says that there are none.
+#[gpui_kit::test]
+async fn a_text_filter_never_says_there_are_no_problems(cx: &mut TestAppContext) {
+    let (window, list) = open(cx, with_staging(&[], SyncState::Synced));
+    // Every row passes the text, and Problems hides them all.
+    search(cx, &list, "prod");
+    set_problems(
+        cx,
+        &list,
+        true,
+        vec![
+            (
+                "ctx-prod",
+                checked_with_pod("new", "uid-new", &["uid-api", "uid-web"]),
+            ),
+            ("ctx-staging", no_problems(&[])),
+        ],
+    );
+    assert_eq!(
+        label(cx, window, "member-problems-ctx-prod").as_deref(),
+        Some("1 problem, the worst critical")
+    );
+    assert_eq!(
+        message(cx, window),
+        (
+            "No Pods match the filters".to_owned(),
+            "2 hidden by Problems.".to_owned()
+        )
+    );
+}

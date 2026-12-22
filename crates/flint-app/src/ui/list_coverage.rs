@@ -165,6 +165,28 @@ mod tests {
         assert_eq!(gap(Some(&limit), &["shop", "x"]), Some(Gap::SomeNamespaces));
     }
 
+    // Another namespace that is behind says nothing of the ones chosen.
+    #[test]
+    fn current_chosen_namespaces_have_no_gap_while_another_reconnects() {
+        let limit = NamespaceLimit {
+            listed: vec!["shop".into(), "web".into()],
+            revisions: vec![3, 4],
+            current: vec![true, false],
+            ..Default::default()
+        };
+        let state = SyncState::Reconnecting { error: None };
+        let gap = |names: &[&str], cause| {
+            let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+            Gap::of(&state, Some(&limit), &names, cause, false)
+        };
+        assert_eq!(gap(&["shop"], None), None);
+        assert_eq!(gap(&["shop", "web"], None), Some(Gap::Reconnecting));
+        assert_eq!(gap(&[], None), Some(Gap::Reconnecting));
+        // What the set knows of the member itself still counts.
+        let paused = MemberCause::Paused;
+        assert_eq!(gap(&["shop"], Some(paused)), Some(Gap::Member(paused)));
+    }
+
     #[test]
     fn a_known_cause_explains_a_list_that_is_not_current_and_no_other() {
         let cause = Some(MemberCause::Paused);
