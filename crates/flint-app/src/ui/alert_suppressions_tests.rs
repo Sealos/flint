@@ -4,6 +4,7 @@ use flint_core::display::ClusterNames;
 use flint_core::problems::{ProblemKind, ProblemOwner, ProblemSubject, WorkloadKind};
 use flint_core::suppressions::{Scope, Suppression};
 use gpui_kit::TestAppContext;
+use gpui_kit::test::TestAppContextExt as _;
 use jiff::Timestamp;
 use jiff::tz::{TimeZone, offset};
 use serde_json::{Value, json};

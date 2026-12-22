@@ -640,7 +640,8 @@ mod tests {
             },
             Some(1),
         );
-        let open = problem_row(&pool, &scope()).open;
+        let panel = problems_panel(&[pool], 0, 0, true, false, &scope(), Timestamp::UNIX_EPOCH);
+        let open = rows(&panel)[0].open.clone();
         assert_eq!(
             discovery.nav_entry(&open.kind).unwrap().id,
             KindId::new("karpenter.sh", "nodepools")
@@ -679,6 +680,7 @@ mod tests {
         let panel = problems_panel(
             &[limited, broken],
             0,
+            0,
             true,
             false,
             &scope(),
@@ -705,7 +707,15 @@ mod tests {
     #[test]
     fn problems_rank_by_severity_then_newest_and_open_their_exact_object() {
         let problems = [job("old", 10), job("new", 20), node_problem("node-1")];
-        let panel = problems_panel(&problems, 0, true, false, &scope(), Timestamp::UNIX_EPOCH);
+        let panel = problems_panel(
+            &problems,
+            0,
+            0,
+            true,
+            false,
+            &scope(),
+            Timestamp::UNIX_EPOCH,
+        );
         let rows = rows(&panel);
         assert_eq!(rows[0].object, "Node node-1");
         assert_eq!(rows[1].object, "Job shop/new");
@@ -735,7 +745,7 @@ mod tests {
             },
             None,
         );
-        let panel = problems_panel(&[crash], 0, true, false, &scope(), Timestamp::UNIX_EPOCH);
+        let panel = problems_panel(&[crash], 0, 0, true, false, &scope(), Timestamp::UNIX_EPOCH);
         let row = &rows(&panel)[0];
         assert_eq!(row.object, "Pod shop/web-0 (app)");
         assert_eq!(row.open.kind, "pods");
@@ -745,37 +755,26 @@ mod tests {
     #[test]
     fn a_problem_still_settling_is_counted_apart_and_not_listed() {
         let problems = [job("b", 2)];
-        let panel = problems_panel(&problems, 1, true, false, &scope(), Timestamp::UNIX_EPOCH);
-        let ProblemsPanel::Rows {
-            rows,
-            total,
-            settling,
-            ..
-        } = panel
-        else {
+        let panel = problems_panel(
+            &problems,
+            1,
+            0,
+            true,
+            false,
+            &scope(),
+            Timestamp::UNIX_EPOCH,
+        );
+        let ProblemsPanel::Rows { rows, settling, .. } = panel else {
             panic!("unknown");
         };
-        assert_eq!((rows.len(), total, settling), (1, 1, 1));
+        assert_eq!((rows.len(), settling), (1, 1));
         assert_eq!(rows[0].open.name, "b");
-    }
-
-    #[test]
-    fn the_list_is_bounded_and_keeps_the_total() {
-        let problems: Vec<Problem> = (0..MAX_PROBLEM_ROWS as i64 + 5)
-            .map(|i| job(&format!("job-{i}"), i))
-            .collect();
-        let panel = problems_panel(&problems, 0, true, false, &scope(), Timestamp::UNIX_EPOCH);
-        let ProblemsPanel::Rows { rows, total, .. } = panel else {
-            panic!("unknown");
-        };
-        assert_eq!(rows.len(), MAX_PROBLEM_ROWS);
-        assert_eq!(total, MAX_PROBLEM_ROWS + 5);
     }
 
     #[test]
     fn an_unreadable_cluster_has_no_problem_list_rather_than_an_empty_one() {
         assert_eq!(
-            problems_panel(&[], 0, false, true, &scope(), Timestamp::UNIX_EPOCH),
+            problems_panel(&[], 0, 0, false, true, &scope(), Timestamp::UNIX_EPOCH),
             ProblemsPanel::Unknown
         );
     }

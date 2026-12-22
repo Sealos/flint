@@ -60,7 +60,7 @@ impl Level {
                 s.highest.map_or(Self::Warning, Self::from)
             }
             AlertEvent::FleetSummary(s) if s.new > 0 || s.untracked > 0 => {
-                s.highest.map_or(Self::Warning, severity)
+                s.highest.map_or(Self::Warning, Self::from)
             }
             AlertEvent::Summary(_)
             | AlertEvent::FleetSummary(_)

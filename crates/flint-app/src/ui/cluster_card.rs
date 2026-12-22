@@ -377,7 +377,7 @@ impl ClusterCard {
         }
     }
 
-    pub(super) fn note(&self) -> Option<String> {
+    pub(in crate::ui) fn note(&self) -> Option<String> {
         let metrics = self.metrics_notice.as_ref().map(MetricsNotice::text);
         let note = match (self.state.note(), metrics) {
             (Some(state), Some(metrics)) => Some(format!("{state} {metrics}")),
