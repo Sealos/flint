@@ -190,6 +190,7 @@ impl CombinedResourceList {
                         list_model::combined::EmptyState::NoRows
                         | list_model::combined::EmptyState::NoRowsListed => "empty",
                         list_model::combined::EmptyState::NoMatch => "no_match",
+                        list_model::combined::EmptyState::NoMatchInPart => "no_match_in_part",
                         list_model::combined::EmptyState::Unresolved => "failed",
                     })
                 },

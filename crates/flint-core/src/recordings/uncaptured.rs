@@ -4,6 +4,7 @@
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 
+use super::schema;
 use super::store::{RecordingError, RecordingId};
 use crate::api_error::{ApiError, ApiErrorKind};
 use crate::metrics::MetricsError;
@@ -154,6 +155,8 @@ pub struct Uncaptured {
     pub full_ms: Option<i64>,
     /// The most pods left out at once at an automatic recording's pod limit.
     pub pods_left_out: u64,
+    /// Log lines up to here were removed since, for their age or to make room.
+    pub logs_evicted_ms: Option<i64>,
     /// How reading its events went; `None` when that is not known, as before the first check or
     /// in a recording an older Flint made.
     pub events: Option<TrackReads>,
@@ -281,8 +284,8 @@ fn save_span(
     Ok(())
 }
 
-/// Rows of `table` up to `upto_ms` were removed from a recording: of a track, nothing can be said
-/// of that time any more.
+/// Rows of `table` up to `upto_ms` were removed from a recording: of its logs or a track, nothing
+/// can be said of that time any more.
 pub(super) fn note_evicted(
     conn: &Connection,
     recording: i64,
@@ -292,6 +295,7 @@ pub(super) fn note_evicted(
     let track = match table {
         "events" => "events",
         "metric_samples" => "usage",
+        "log_lines" => "logs",
         _ => return Ok(()),
     };
     conn.prepare_cached(&format!(
@@ -358,17 +362,20 @@ pub(super) fn save_reads(
     Ok(more > 0)
 }
 
-/// What recording `id` did not capture. `known` says whether the store keeps more than the
-/// dropped rows ([`super::schema::UNCAPTURED_VERSION`]).
+/// What recording `id` did not capture, as far as a store of schema `version` keeps it: before
+/// [`schema::UNCAPTURED_VERSION`], only the dropped rows.
 pub(super) fn uncaptured(
     conn: &Connection,
     id: RecordingId,
-    known: bool,
+    version: i64,
 ) -> Result<Uncaptured, RecordingError> {
-    let columns = if known {
-        "full_ms, pods_left_out"
+    let known = version >= schema::UNCAPTURED_VERSION;
+    let columns = if version >= schema::LOSSES_VERSION {
+        "full_ms, pods_left_out, logs_evicted_ms"
+    } else if known {
+        "full_ms, pods_left_out, NULL"
     } else {
-        "NULL, 0"
+        "NULL, 0, NULL"
     };
     let mut found = conn
         .prepare_cached(&format!(
@@ -379,6 +386,7 @@ pub(super) fn uncaptured(
                 dropped_rows: row.get::<_, i64>(0)?.max(0) as u64,
                 full_ms: row.get(1)?,
                 pods_left_out: row.get::<_, i64>(2)?.max(0) as u64,
+                logs_evicted_ms: row.get(3)?,
                 ..Uncaptured::default()
             })
         })

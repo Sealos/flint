@@ -644,6 +644,10 @@ impl Workspace {
                 ws.reachable_set_list(cx)
                     .is_some_and(|list| list.read(cx).has_problem_filter())
             })
+            .when::<super::super::list::combined::ToggleGroupsWorstFirst>(|ws, cx| {
+                ws.reachable_set_list(cx)
+                    .is_some_and(|list| list.read(cx).has_problem_filter())
+            })
             .add::<SelectRow>(view_open!(list_wide), |ws, a, cx| match &ws.list {
                 Some(l) => l.read(cx).check_select_row(a),
                 None => Err(ActionError::unavailable::<SelectRow>()),

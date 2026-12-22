@@ -670,6 +670,29 @@ fn a_descending_cluster_sort_reverses_the_groups() {
     assert_eq!(view.line(1), Some(CombinedLine::Row(view.rows()[0])));
 }
 
+// #1463: groups follow a given order; the rest keep theirs, and a sort by cluster wins.
+#[test]
+fn groups_come_in_the_order_given() {
+    let list = two_clusters();
+    let order = |query: &CombinedQuery| -> Vec<String> {
+        let view = list.compute(query, NOW);
+        let groups = view.groups().iter();
+        groups
+            .map(|g| list.members()[g.member].cluster().to_owned())
+            .collect()
+    };
+    let mut query = CombinedQuery {
+        group_by_cluster: true,
+        group_order: vec!["prod".into()],
+        ..Default::default()
+    };
+    assert_eq!(order(&query), ["prod", "dev"]);
+    let view = list.compute(&query, NOW);
+    assert_eq!(view.line(1), Some(CombinedLine::Row(view.rows()[0])));
+    query.sort = sorted(list.columns()[CLUSTER_COLUMN].key.clone(), false).sort;
+    assert_eq!(order(&query), ["dev", "prod"]);
+}
+
 fn secrets(cluster: &str, token: &str) -> Arc<KindSnapshot> {
     let base = snapshot(
         cluster,
