@@ -395,3 +395,63 @@ fn a_change_of_the_running_pods_alone_recounts_the_sum() {
         }
     );
 }
+
+// The pods list, the requests watch and the metrics poll are read independently.
+#[test]
+fn a_pod_list_that_lags_does_not_turn_a_measured_namespace_into_zero() {
+    let row = |running: &[(&str, i64)], samples: &[&str]| {
+        let samples = samples
+            .iter()
+            .map(|&name| metrics("dev", name, usage("10m", "1Mi")))
+            .collect();
+        NamespaceSummary::of(
+            &pods(&[]),
+            &ProblemRead::default(),
+            Arc::new(NamespaceRequests::for_tests(true, []).with_running("dev", running)),
+            &UsageRead::Current(Arc::new(samples)),
+        )
+        .row("dev")
+    };
+    assert_eq!(
+        row(&[("one", 0)], &["one"]).usage,
+        NamespaceUsage::Current(usage("10m", "1Mi"))
+    );
+    assert_eq!(
+        row(&[("one", 0)], &[]).usage,
+        NamespaceUsage::Unmeasured { running: 1 }
+    );
+    assert_eq!(
+        row(&[], &[]).usage,
+        NamespaceUsage::Current(Usage::default())
+    );
+
+    let unknown = NamespaceSummary::of(
+        &pods(&[]),
+        &ProblemRead::default(),
+        Arc::default(),
+        &UsageRead::Current(Arc::new(BTreeMap::from([metrics(
+            "dev",
+            "one",
+            usage("10m", "1Mi"),
+        )]))),
+    );
+    assert_eq!(
+        unknown.row("dev").usage,
+        NamespaceUsage::Unchecked(usage("10m", "1Mi"))
+    );
+}
+
+#[test]
+fn only_a_change_of_the_running_pods_calls_for_a_recount() {
+    let first = NamespaceRequests::for_tests(true, [("dev", usage("1", "1Gi"))])
+        .with_running("dev", &[("one", 0)]);
+    let mut totals_only = first.clone();
+    totals_only.totals.clear();
+    assert!(first.same_running(&totals_only));
+
+    let mut changed = first.clone();
+    let pods = changed.running.get_mut("dev").unwrap();
+    Arc::make_mut(pods).insert("two".into(), Some(0));
+    assert!(!first.same_running(&changed));
+    assert!(!first.same_running(&NamespaceRequests::default()));
+}
