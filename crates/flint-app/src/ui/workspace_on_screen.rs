@@ -70,9 +70,9 @@ impl Workspace {
     }
 
     /// Whether another view covers the list and the detail pane: a dashboard, External Secrets,
-    /// Home, the Alerts inbox, a local screen, a maximized dock, or Settings. A set's list then
-    /// computes nothing. A detail alone in a narrow window does not cover its list: it depends
-    /// on the list for whether its object is gone, for stepping and for reopening a row.
+    /// Home, the Alerts inbox, a local screen, a maximized dock, or Settings. A detail alone in a
+    /// narrow window does not cover its list: it depends on the list for whether its object is
+    /// gone, for stepping and for reopening a row.
     pub(in crate::ui) fn selection_covered(&self, cx: &App) -> bool {
         self.usage_panes_covered(cx) || self.settings_page.open
     }
@@ -199,10 +199,15 @@ impl Workspace {
         }
     }
 
-    /// As the workspace draws: tells the cluster's list whether another view covers it. Settings
-    /// does not: its modal leaves the list in view around it.
+    /// Whether the list, the cluster's or the open set's, is where the person can see it: covered,
+    /// it works for nobody. Settings does not cover it: its modal leaves it in view around it.
+    pub(super) fn lists_shown(&self, cx: &App) -> bool {
+        !self.usage_panes_covered(cx)
+    }
+
+    /// As the workspace draws: tells the cluster's list whether another view covers it.
     pub(super) fn follow_list(&mut self, cx: &mut Context<Self>) {
-        let shown = !self.usage_panes_covered(cx);
+        let shown = self.lists_shown(cx);
         if let Some(list) = &self.list
             && list.read(cx).is_shown() != shown
         {

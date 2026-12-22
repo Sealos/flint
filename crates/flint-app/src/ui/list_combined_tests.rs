@@ -2400,3 +2400,30 @@ async fn held_rows_carry_their_marker_in_a_set_list(cx: &mut TestAppContext) {
 
 #[path = "list_combined_members_tests.rs"]
 mod members;
+
+// #1166: ages count on only where the person can see them.
+#[gpui_kit::test]
+async fn a_covered_list_asks_for_no_redraw_as_time_passes(cx: &mut TestAppContext) {
+    let mut aging = (*prod(&[("web", "Running")])).clone();
+    let mut columns = aging.columns.to_vec();
+    columns.last_mut().unwrap().role = ColumnRole::Age;
+    aging.columns = columns.into();
+    let (window, list) = open(cx, one(Arc::new(aging)));
+    cx.update_window(window, |_, window, _| window.activate_window())
+        .unwrap();
+    let ticks = |cx: &mut TestAppContext| {
+        let before = list.read_with(cx, |list, _| list.age_ticks);
+        for _ in 0..5 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        list.read_with(cx, |list, _| list.age_ticks) - before
+    };
+    assert!(ticks(cx) > 0, "in front");
+    cover(cx, &list);
+    assert_eq!(ticks(cx), 0);
+    show(cx, &list);
+    list.update(cx, |_, cx| cx.notify());
+    assert!(ticks(cx) > 0, "and again");
+}

@@ -250,6 +250,12 @@ pub struct CombinedResourceList {
     /// Whether the list is where the person can see it. While another view covers it, nothing
     /// is filtered or sorted: a change only marks the list as changed ([`Self::stale`]).
     visible: bool,
+    waits: super::Waits,
+    /// Whether the ages were drawn since they last counted on.
+    drawn_since_tick: bool,
+    /// How many redraws were asked for so that ages count on.
+    #[cfg(test)]
+    age_ticks: usize,
     /// The list changed while it was covered, or something under it did: `shown` and `view` are
     /// not trusted until a result lands that was built after the list was shown again, from a
     /// source that includes what changed meanwhile. Only a covered list is made stale; a shown
@@ -317,14 +323,20 @@ impl CombinedResourceList {
         });
         // Ages keep counting while the window is in front.
         let tick = cx.spawn_in(window, async move |this, cx| {
-            loop {
+            let covered = |list: &mut Self| (!list.visible).then(|| list.waits.add());
+            while super::wait_while(&this, cx, covered).await {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update_in(cx, |list, window, cx| {
-                    if window.is_window_active()
+                    if std::mem::take(&mut list.drawn_since_tick)
+                        && window.is_window_active()
                         && list.visible
                         && list.view.line_count() > 0
                         && list_model::has_ticking_columns(&list.shown.columns)
                     {
+                        #[cfg(test)]
+                        {
+                            list.age_ticks += 1;
+                        }
                         cx.notify();
                     }
                 });
@@ -376,6 +388,10 @@ impl CombinedResourceList {
             computing: false,
             dirty: false,
             visible: true,
+            waits: super::Waits::default(),
+            drawn_since_tick: false,
+            #[cfg(test)]
+            age_ticks: 0,
             stale: false,
             source_owed: false,
             shown_epoch: 0,
@@ -769,6 +785,9 @@ impl CombinedResourceList {
             return;
         }
         self.visible = shown;
+        if shown {
+            self.waits.end();
+        }
         self.shown_epoch += 1;
         if shown && source_follows {
             self.stale = true;
@@ -2729,6 +2748,7 @@ impl RowMenuHost for CombinedResourceList {
 
 impl Render for CombinedResourceList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn_since_tick = true;
         // Column widths are laid out at the default text size and drawn scaled with the text.
         self.zoom = text_size::zoom(window);
         self.revealing = false;

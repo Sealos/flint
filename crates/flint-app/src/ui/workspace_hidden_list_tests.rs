@@ -42,6 +42,25 @@ fn many(count: usize, restarts: i64, version: u64) -> Arc<KindSnapshot> {
     )
 }
 
+/// Three pods with an age.
+fn aging() -> Arc<KindSnapshot> {
+    let mut aging = (*many(3, 0, 1)).clone();
+    let mut columns = aging.columns.to_vec();
+    columns[2].role = flint_core::ColumnRole::Age;
+    columns[2].name = "Age".into();
+    aging.columns = columns.into();
+    Arc::new(aging)
+}
+
+/// Lets five seconds pass.
+fn age(cx: &mut TestAppContext) {
+    for _ in 0..5 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+}
+
 /// Asks for a frame and draws it. What was started stays under way.
 fn frame(cx: &mut TestAppContext, t: &TestWorkspace) {
     t.workspace.update(cx, |_, cx| cx.notify());
@@ -175,21 +194,12 @@ async fn a_covered_large_list_computes_nothing(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn a_covered_list_asks_for_no_redraw_as_time_passes(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let mut aging = (*many(3, 0, 1)).clone();
-    let mut columns = aging.columns.to_vec();
-    columns[2].role = flint_core::ColumnRole::Age;
-    columns[2].name = "Age".into();
-    aging.columns = columns.into();
-    let (t, list) = open_list(cx, dir.path(), Arc::new(aging)).await;
+    let (t, list) = open_list(cx, dir.path(), aging()).await;
     cx.update_window(t.window, |_, window, _| window.activate_window())
         .unwrap();
     let ticks = |cx: &mut TestAppContext| {
         let before = list.read_with(cx, |list, _| list.costs.age_ticks);
-        for _ in 0..5 {
-            cx.executor()
-                .advance_clock(std::time::Duration::from_secs(1));
-            cx.run_until_parked();
-        }
+        age(cx);
         list.read_with(cx, |list, _| list.costs.age_ticks) - before
     };
     assert!(ticks(cx) > 0, "ages count on in front");
@@ -197,6 +207,24 @@ async fn a_covered_list_asks_for_no_redraw_as_time_passes(cx: &mut TestAppContex
     assert_eq!(ticks(cx), 0);
     uncover(cx, &t);
     assert!(ticks(cx) > 0, "and again");
+}
+
+// In a narrow window the details take the list's place: nobody sees its ages.
+#[gpui_kit::test]
+async fn a_list_behind_its_details_asks_for_no_redraw_as_time_passes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, list) = open_list(cx, dir.path(), aging()).await;
+    cx.update_window(t.window, |_, window, _| window.activate_window())
+        .unwrap();
+    select(cx, &t, "pod-00001");
+    gpui_kit::VisualTestContext::from_window(t.window, cx)
+        .simulate_resize(gpui_kit::size(gpui_kit::px(500.), gpui_kit::px(700.)));
+    settle(cx, &t);
+    age(cx);
+    let before = list.read_with(cx, |list, _| list.costs.age_ticks);
+    age(cx);
+    let after = list.read_with(cx, |list, _| list.costs.age_ticks);
+    assert_eq!(after, before);
 }
 
 // The object selected in a covered list is still followed: its details say that it is gone when

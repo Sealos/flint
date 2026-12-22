@@ -3429,8 +3429,9 @@ async fn a_covered_list_reads_its_usage_once_when_it_is_shown(cx: &mut TestAppCo
     list.update(cx, |list, cx| list.set_snapshot(some_pods(1, 1), cx));
     current(cx, window, &list, (1, 1)).await;
     cx.run_until_parked();
-    // Followed anew, its telemetry offers a first reading at once.
+    // Followed anew, its telemetry offers a reading at once, which is not the one it has.
     let fresh = list.update(cx, |list, cx| {
+        list.usage.set_source(UsageSource::Unknown);
         list.follow_usage_again(cx);
         list.set_shown(false, cx);
         list.costs
@@ -3515,4 +3516,35 @@ async fn a_list_ends_current_after_any_order_of_events(cx: &mut TestAppContext) 
         list.update(cx, |list, cx| list.set_shown(true, cx));
         current(cx, window, &list, (version, version as usize % 7 + 1)).await;
     }
+}
+
+// The Namespaces list adds nothing up while it is covered, and once when it is shown.
+#[gpui_kit::test]
+async fn a_covered_namespaces_list_adds_up_once_when_it_is_shown(cx: &mut TestAppContext) {
+    let (core, _dir) = core();
+    let (window, list) = open_kind(
+        cx,
+        core,
+        ("", "namespaces", "Namespace"),
+        "Namespaces",
+        900.,
+    );
+    let mut namespaces = (*some_pods(3, 1)).clone();
+    namespaces.kind = KindId::namespaces();
+    list.update(cx, |list, cx| {
+        list.set_snapshot(Arc::new(namespaces), cx);
+        list.set_shown(false, cx);
+        list.follow_namespaces_again(cx);
+    });
+    let waiting = list.clone();
+    cx.wait_for(window, WAIT, move |_, cx| {
+        waiting.read(cx).cover.source_owed
+    })
+    .await;
+    list.update(cx, |list, cx| {
+        assert_eq!(list.costs.namespace_sums, 0, "covered");
+        list.set_shown(true, cx);
+    });
+    current(cx, window, &list, (1, 3)).await;
+    assert_eq!(list.read_with(cx, |list, _| list.costs.namespace_sums), 1);
 }

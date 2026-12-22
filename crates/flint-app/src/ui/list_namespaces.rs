@@ -45,13 +45,17 @@ pub(super) fn follow(
     cx.spawn(async move |this, cx| {
         let mut watch = NamespaceWatch::open(core, cluster).await;
         let mut previous = None;
-        // Adding up walks every pod.
-        while until_shown(&this, cx).await {
-            let inputs = watch.inputs();
+        loop {
+            let mut inputs = watch.inputs();
             if !previous
                 .as_ref()
                 .is_some_and(|(last, _)| inputs.same_as(last))
             {
+                // Adding up walks every pod.
+                if !until_shown(&this, cx).await {
+                    break;
+                }
+                inputs = watch.inputs();
                 let (summary, inputs) = cx
                     .background_spawn(async move {
                         let before = previous.as_ref().map(|(inputs, summary)| (inputs, summary));
@@ -59,10 +63,16 @@ pub(super) fn follow(
                     })
                     .await;
                 previous = Some((inputs, summary.clone()));
-                let _ = this.update(cx, |list, cx| list.set_namespace_summary(summary, cx));
-            }
-            if this.update(cx, |list, cx| list.source_read(cx)).is_err() {
-                break;
+                let taken = this.update(cx, |list, cx| {
+                    #[cfg(test)]
+                    {
+                        list.costs.namespace_sums += 1;
+                    }
+                    list.set_namespace_summary(summary, cx);
+                });
+                if taken.is_err() {
+                    break;
+                }
             }
             if !watch.changed().await {
                 break;

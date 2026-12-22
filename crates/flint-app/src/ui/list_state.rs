@@ -286,7 +286,7 @@ impl ResourceList {
             show_old_revisions: self
                 .has_old_revision_toggle()
                 .then_some(self.show_old_revisions),
-            old_revisions_hidden: (self.old_revisions.hidden_in_scope > 0)
+            old_revisions_hidden: (self.old_revisions.hidden_in_scope > 0 && !self.is_stale())
                 .then_some(self.old_revisions.hidden_in_scope),
             problems_only: self.problems.is_on(),
             placeholder: self.placeholder_kind(),
