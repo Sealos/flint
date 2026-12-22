@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::auth_plugin::tests::{FakePlugin, live};
-use crate::connection::member::MemberState;
+use crate::connection::member::{AttemptOutcome, MemberEvent, MemberState};
 use crate::handle::{AdmittedMember, CoreConfig};
 use crate::manager::keep_watching_lists::{WARM_KINDS, WARM_LIST_CLUSTERS};
 use crate::manager::{Changed, Cluster};

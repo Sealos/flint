@@ -9,7 +9,6 @@
 
 // module-tests: list_combined_tests.rs
 
-use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

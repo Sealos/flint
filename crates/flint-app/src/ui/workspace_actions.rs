@@ -83,7 +83,7 @@ use super::super::registry::{
 use super::super::registry::{
     ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter, CycleHomeSeverityFilter,
     FilterHomeCoverage, FilterHomeVersion, FocusHomeCluster, ShowHomeProblems, SortHomeTable,
-    StopHomeSignIns,
+    StopHomeSignIns, ToggleHomeHeldFilter,
 };
 use super::super::registry::{
     CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
@@ -186,7 +186,7 @@ impl Workspace {
         .bind::<CycleHomeSeverityFilter>(|ws, _, _, cx| ws.cycle_home_severity_filter(cx))
         .bind::<CycleHomeCoverageFilter>(|ws, _, _, cx| ws.cycle_home_coverage_filter(cx))
         .bind::<CycleHomeSetFilter>(|ws, _, _, cx| ws.cycle_home_set_filter(cx))
-        .bind::<registry::ToggleHomeHeldFilter>(|ws, _, _, cx| ws.toggle_home_held_filter(cx))
+        .bind::<ToggleHomeHeldFilter>(|ws, _, _, cx| ws.toggle_home_held_filter(cx))
         .bind::<ClearHomeFilters>(|ws, _, _, cx| ws.clear_home_filters(cx))
         .bind::<StopHomeSignIns>(|ws, _, _, cx| ws.model.update(cx, |m, _| m.stop_sign_ins()))
         .bind::<SortHomeTable>(|ws, a, _, cx| ws.sort_home_table(&a.column, cx))

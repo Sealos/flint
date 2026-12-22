@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use flint_core::handle::AdmittedMember;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::{App, ClickEvent, SharedString, WeakEntity, Window};
 
 use super::registry::{self, RetrySetMember, SelectCluster};

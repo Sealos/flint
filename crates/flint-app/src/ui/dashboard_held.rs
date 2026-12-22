@@ -9,7 +9,7 @@ use std::sync::Arc;
 use flint_core::held::{HeldKind, HeldObjects, HeldRead};
 use flint_core::problems::Scaler;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
