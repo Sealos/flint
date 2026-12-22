@@ -6416,3 +6416,6 @@ async fn a_shell_beside_a_set_says_where_it_stands(cx: &mut TestAppContext) {
     });
     assert_eq!(says(cx).as_deref(), Some("Not in the open set"));
 }
+
+#[path = "workspace_watch_words_tests.rs"]
+mod watch_words_tests;

@@ -1879,3 +1879,64 @@ fn the_palette_shows_only_rows_that_fit_the_window() {
     assert!(super::PALETTE_CHROME + fit as f32 * row <= 480. / (22. / 15.));
     assert_eq!(super::rows_that_fit(50.), 3, "a few rows at the least");
 }
+
+// The watch is saved for the server that was listed, or not at all.
+#[gpui_kit::test]
+async fn keep_watching_refuses_a_server_that_changed_while_it_was_listed(cx: &mut TestAppContext) {
+    use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = KeepWatchView {
+        status: KeepWatching::Off,
+        may_need_browser: false,
+        waiting_turn: false,
+        feed_up: false,
+        connect_failure: None,
+        retry_at: None,
+        sign_in: BackgroundSignIn::NotNeeded,
+        command: None,
+        shown_sign_in: None,
+        definition: Some(1),
+        refusal: None,
+        session: None,
+        saved: false,
+        route: None,
+        grant_route: None,
+        credential: None,
+    };
+    t.model.update(cx, |m, cx| {
+        m.set_keep_watching_for_test(std::collections::BTreeMap::from([(
+            "kind-beta".to_owned(),
+            view,
+        )]));
+        cx.notify();
+    });
+    open_palette(cx, &t).await;
+    t.type_text(cx, "keep watching cluster");
+    assert_eq!(selected(&shown(cx, &t)), "Keep Watching Cluster…");
+    t.press(cx, "enter");
+    t.type_text(cx, "beta");
+    t.model.update(cx, |m, cx| {
+        let beta = m
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.info.server = Some("https://moved.example:6443".into());
+        beta.endpoint = beta.endpoint.wrapping_add(1);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    t.model.read_with(cx, |m, _| {
+        assert!(
+            !m.sent
+                .iter()
+                .any(|command| matches!(command, flint_core::Command::SetKeepWatching { .. })),
+            "{:?}",
+            m.sent
+        );
+    });
+}
