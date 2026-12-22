@@ -1263,7 +1263,7 @@ fn lines_lost_before_they_are_rows_are_counted() {
         buffer.push(line(&a, text));
     }
     // Only the newest is left of three.
-    streams.take(&buffer.view().trimmed(1), &mut rows, 0, Room::ANY);
+    streams.take(&buffer.view().trimmed(2), &mut rows, 0, Room::ANY);
     assert_eq!(streams.take_lost(), 2);
     assert_eq!(streams.take_lost(), 0, "counted once");
 

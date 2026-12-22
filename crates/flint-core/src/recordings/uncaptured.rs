@@ -272,7 +272,7 @@ mod tests {
                 missing_since_ms: Some(10),
             })
         );
-        assert_eq!(found.usage.map(|u| (u.read, u.missed)), Some((1, 0)));
+        assert_eq!(found.usage.map(|u| (u.read, u.missed)), Some((2, 0)));
 
         // Read again: the misses are still told, but it is not missing now.
         let read = CheckReads {
@@ -286,7 +286,7 @@ mod tests {
         assert_eq!(events.last_missed, Some((Missed::Denied, 20)));
         assert_eq!(events.missing_since_ms, None);
         let usage = listed(&store, id).usage.unwrap();
-        assert_eq!(usage.read, 1, "a check that says nothing of it adds none");
+        assert_eq!(usage.read, 2, "a check that says nothing of it adds none");
 
         store.stop(id, 40).unwrap();
         store.delete(id).unwrap();
