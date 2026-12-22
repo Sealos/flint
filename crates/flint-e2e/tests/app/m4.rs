@@ -322,6 +322,20 @@ fn up_65_the_failing_pods_count_opens_the_failing_pods() -> Result<()> {
     for healthy in ["healthy", "fixture-db-0", "podinfo-c6497595d-b8chj"] {
         assert!(!names.iter().any(|n| n == healthy), "{healthy}: {names:?}");
     }
+    // UP-122: each row says why it is counted, and the selected one again under the list, where a
+    // line cut by the pane is whole.
+    let rows = state["list"]["rows"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let failing = rows.iter().find(|row| row["name"] == "failing-one");
+    let failing = failing.and_then(|row| row["id"].as_str()).unwrap_or("none");
+    let reason = failing.replacen("row-", "reason-", 1);
+    app.wait_for_stable_bounds(&reason)?;
+    app.screenshot_themes("up122-why-each-row")?;
+    app.select_row(Some("demo"), "failing-one")?;
+    app.wait_for_stable_bounds("list-selected-reason")?;
+    app.screenshot("up122-why-the-selected-row")?;
     assert!(
         cluster
             .fake_server()
