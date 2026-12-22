@@ -36,7 +36,7 @@ use flint_core::alerts::{
     CoverageLoss, Recovery,
 };
 use flint_core::discovery::ClusterDiscovery;
-use flint_core::problems::{Problem, ProblemKind};
+use flint_core::problems::Problem;
 use flint_core::suppressions::Suppression;
 use flint_core::telemetry::{Availability, KeptCoverage, TelemetrySnapshot};
 use flint_core::thresholds::Thresholds;

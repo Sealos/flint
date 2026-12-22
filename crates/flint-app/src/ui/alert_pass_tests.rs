@@ -629,7 +629,7 @@ fn data_that_cannot_be_read_resolves_nothing_however_late() {
     let mut unread = snapshot(PROD, Vec::new(), at(620));
     unread.availability = Availability::CannotBeChecked(None);
     let mut denied = snapshot(PROD, Vec::new(), at(620));
-    denied.unchecked = super::ALL_KINDS.to_vec();
+    denied.unchecked = super::super::ALL_KINDS.to_vec();
     let calm = snapshot(PROD, Vec::new(), at(620));
     let readings = [
         feed_of(&unread, &discovery),
@@ -812,7 +812,7 @@ fn a_first_healthy_check_read_by_a_dropped_pass_is_still_the_baseline() {
 fn a_moment_without_data_read_by_a_dropped_pass_restarts_a_cooldown() {
     let two = Dropped::new();
     let mut denied = snapshot(PROD, Vec::new(), at(900));
-    denied.unchecked = super::ALL_KINDS.to_vec();
+    denied.unchecked = super::super::ALL_KINDS.to_vec();
     let calm = snapshot(PROD, Vec::new(), at(620));
     for gap in [Reading::Lost, feed_of(&denied, &two.discovery)] {
         let mut tracker = tracker();
