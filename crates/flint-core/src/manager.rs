@@ -21,6 +21,7 @@ use crate::handle::{
     ActivationRefused, ClusterSummary, ClustersSnapshot, Command, ConnectionState, CoreConfig,
     Event, PinnedReadError, ReadPin, Request, ServerExpectation, SlotBinding,
 };
+use crate::kubeconfig::folder::Ranks;
 use crate::kubeconfig::{
     self, BlankFile, ContextInfo, FileRead, KubeconfigReader, LoadedKubeconfig, ReadBusy,
 };
@@ -46,9 +47,12 @@ mod keep_watching;
 mod keep_watching_lists;
 mod keep_watching_set;
 #[cfg(test)]
+mod kubeconfig_folder_tests;
+#[cfg(test)]
 mod late_path_tests;
 mod member_retry;
 mod member_sign_in;
+mod moved_definition;
 mod presence;
 mod proxy_change;
 mod recording_culprits;
@@ -538,6 +542,8 @@ enum Internal {
     },
     /// Time for a pass of automatic recording ([`ClusterManager::sync_auto_recordings`]).
     AutoRecordTick,
+    /// A recording that runs here now waits for a sign-in.
+    RecordingNeedsSignIn(crate::recordings::RecordingId),
     /// An automatic recording's start answered.
     AutoRecordingStarted {
         cluster: ClusterId,
@@ -559,10 +565,21 @@ enum Internal {
     },
 }
 
+/// A changed file in a kubeconfig folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FolderFile {
+    path: PathBuf,
+    /// Its content or location may have changed, not just its metadata.
+    rewritten: bool,
+}
+
 /// Which watched files changed.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct Changed {
+    /// A configured kubeconfig path, or something on the way to one.
     kubeconfig: bool,
+    /// Files in the kubeconfig folders.
+    folder_files: Vec<FolderFile>,
     settings: bool,
     /// A missing directory of a watched file was created: watch it now (UP-02: `~/.kube`
     /// created after launch).
@@ -595,6 +612,9 @@ pub(crate) struct ClusterManager {
     read_seq: u64,
     /// The newest read whose result was applied.
     applied_read: u64,
+    /// Changed files that gave nothing when last read, with the newest read numbered before each
+    /// change: what a later read makes of them decides whether the change ends anything.
+    noted_files: Vec<(FolderFile, u64)>,
     /// A reload was asked for while a read was running, so that read may predate the reason.
     reread: bool,
     /// What is queued in `reread` is only a [`ReadFor::Refresh`].
@@ -638,6 +658,8 @@ pub(crate) struct ClusterManager {
     /// Automatic retries of the selected cluster.
     retries: selected_retry::RetryDriver,
     disconnects: disconnect::Disconnects,
+    /// The contexts whose definition moved to another file of a folder.
+    moved: moved_definition::MovedDefinitions,
     /// Runs while the set has members.
     set_ticker: Option<JoinHandle<()>>,
     /// Source of connection attempt ids; never reused.
@@ -721,6 +743,7 @@ impl ClusterManager {
             &config.settings,
             config.home.as_deref(),
         );
+        let reader = KubeconfigReader::default().with_files_only(&config.kubeconfig_base);
         let engine_config = Arc::new(EngineConfig::with_timing(&config.watch_timing));
         let log_budget = logs::LogBudget::new(config.settings.log_total_bytes());
         let mut telemetry = crate::telemetry::TelemetryBoard::default();
@@ -749,6 +772,8 @@ impl ClusterManager {
             schedule: Schedule::default(),
             retries: Default::default(),
             disconnects: Default::default(),
+            moved: Default::default(),
+            noted_files: Vec::new(),
             set_ticker: None,
             next_attempt: 1,
             watcher: None,
@@ -773,7 +798,7 @@ impl ClusterManager {
             kept_counts: Default::default(),
             forwards: Default::default(),
             proxy_change: Default::default(),
-            reader: KubeconfigReader::default(),
+            reader,
             stalled_on: None,
             read_seq: 0,
             applied_read: 0,
@@ -1389,6 +1414,14 @@ impl ClusterManager {
             }
             Request::HelmPin { cluster, reply } => {
                 let _ = reply.send(self.helm_pin(&cluster));
+            }
+            Request::HelmPinAgain {
+                cluster,
+                old,
+                member,
+                reply,
+            } => {
+                let _ = reply.send(self.helm_pin_again(&cluster, &old, member.as_ref()));
             }
             Request::HelmClient {
                 cluster,
@@ -2458,6 +2491,7 @@ impl ClusterManager {
                 let _ = reply.send(self.recording_client(&cluster, &pin));
             }
             Internal::AutoRecordTick => self.sync_auto_recordings(),
+            Internal::RecordingNeedsSignIn(id) => self.recording_needs_sign_in(id),
             Internal::AutoRecordingStarted {
                 cluster,
                 trouble,
@@ -2493,16 +2527,22 @@ impl ClusterManager {
                     self.start_discovery(&cluster);
                 }
             }
-            Internal::FilesChanged(changed) => {
+            Internal::FilesChanged(mut changed) => {
+                let noted = self.note_folder_files(&mut changed);
                 if changed.kubeconfig_rewritten {
                     self.invalidate_forwards();
                 }
-                if changed.rearm || changed.kubeconfig || changed.settings {
+                if changed.rearm || changed.kubeconfig || changed.settings || noted {
                     // A symlink may have moved. Anything written before the new watches start
                     // is caught by the read the watcher asks for once they have.
                     self.arm_watcher();
                 }
+                let read = changed.kubeconfig;
                 self.reload_changed(changed).await;
+                if noted && !read {
+                    self.marks.changed(self.read_seq);
+                    self.reload_kubeconfig().await;
+                }
             }
             Internal::WatchesStarted(dirs) => {
                 tracing::debug!(dirs = dirs.len(), "file watches changed");
@@ -2512,10 +2552,65 @@ impl ClusterManager {
                     settings: true,
                     rearm: false,
                     kubeconfig_rewritten: false,
+                    folder_files: Vec::new(),
                 })
                 .await;
             }
         }
+    }
+
+    /// Takes the folder files out of `changed`. One that gave nothing when it was last read (a
+    /// note, a cache) is only noted, and the read that follows says whether it gives something
+    /// now ([`Self::judge_noted_files`]). Any other counts as a change of a kubeconfig file.
+    /// Returns whether any was noted.
+    fn note_folder_files(&mut self, changed: &mut Changed) -> bool {
+        let mut noted = false;
+        for file in std::mem::take(&mut changed.folder_files) {
+            if self.gives_nothing(&file.path) {
+                self.noted_files.push((file, self.read_seq));
+                noted = true;
+            } else {
+                changed.kubeconfig = true;
+                changed.kubeconfig_rewritten |= file.rewritten;
+            }
+        }
+        noted
+    }
+
+    /// Whether the last load read `path` in a folder, and it is no kubeconfig or empty.
+    fn gives_nothing(&self, path: &Path) -> bool {
+        let loaded = &self.kubeconfig;
+        let other = |file: &kubeconfig::SkippedFile| {
+            file.path == path && file.reason != kubeconfig::SkipReason::NotAFile
+        };
+        !self.contexts.file_mattered(path)
+            && (loaded.skipped.iter().any(other) || loaded.blank.iter().any(|p| p == path))
+    }
+
+    /// Judges the noted files the load just applied has read, `seq` being its number: one that
+    /// gives something now, or may, was a kubeconfig file being written, and ends what such a
+    /// change ends. `None` for a read that did not finish, which can't tell of any.
+    fn judge_noted_files(&mut self, seq: Option<u64>) {
+        let (judged, later) = std::mem::take(&mut self.noted_files)
+            .into_iter()
+            .partition(|(_, noted_at)| seq.is_none_or(|seq| seq > *noted_at));
+        self.noted_files = later;
+        let judged: Vec<(FolderFile, u64)> = judged;
+        let strict: Vec<&FolderFile> = judged
+            .iter()
+            .map(|(file, _)| file)
+            .filter(|file| {
+                let gone = seq.is_some() && !self.kubeconfig.paths.contains(&file.path);
+                !gone && !self.gives_nothing(&file.path)
+            })
+            .collect();
+        if strict.is_empty() {
+            return;
+        }
+        if strict.iter().any(|file| file.rewritten) {
+            self.invalidate_forwards();
+        }
+        self.suspend_kept_plugins();
     }
 
     /// Reads again what `changed` names.
@@ -2608,6 +2703,11 @@ impl ClusterManager {
         let slot = self.log_slot_checked(cluster, pin)?;
         if let Some(clients) = &slot.client {
             return Ok(clients.read.clone());
+        }
+        if let Some(why) = self.moved.reason(cluster) {
+            return Err(LogError::retry(format!(
+                "\"{cluster}\" is not connected: {why}"
+            )));
         }
         let waiting = match &slot.state {
             ConnectionState::Failed(error) => {
@@ -2945,7 +3045,7 @@ impl ClusterManager {
             return Err(WriteError::KubeconfigUnreadable);
         }
         let mut loaded = read.loaded.clone();
-        self.contexts.fail_emptied(&mut loaded, &read.blank);
+        self.contexts.fail_unknown(&mut loaded, &read.blank);
         match self.contexts.pin_in(&loaded, cluster, pin) {
             FreshDefinition::Holds => Ok(()),
             FreshDefinition::Unreadable => Err(WriteError::KubeconfigUnreadable),
@@ -3128,7 +3228,7 @@ impl ClusterManager {
         match self.reader.read_once(&paths, on_late).await {
             Ok(Some(mut fresh)) => {
                 self.saw_read(&paths, Some(&fresh));
-                self.contexts.fail_emptied(&mut fresh.loaded, &fresh.blank);
+                self.contexts.fail_unknown(&mut fresh.loaded, &fresh.blank);
                 fresh.consistent && self.contexts.holds_in(&fresh.loaded, id, server)
             }
             Ok(None) => {
@@ -3186,6 +3286,7 @@ impl ClusterManager {
         stalled.keep_undecided(last.paths.iter().chain(last.errors.iter().map(|(p, _)| p)));
         self.stalled_on = Some(paths);
         self.apply_files(stalled);
+        self.judge_noted_files(None);
     }
 
     /// Of the files in `blank` that mattered when they last loaded, those not yet emptied and
@@ -3219,6 +3320,7 @@ impl ClusterManager {
         // refresh may run again now.
         crate::auth_plugin::retry_now(&id);
         self.disconnects.lift(&id);
+        self.moved.lift(&id);
         self.keep_watching_acted_on(&id);
         let Some(slot) = self.cluster_mut(&id) else {
             self.emit(Event::Error(format!("cluster \"{id}\" no longer exists")));
@@ -3318,7 +3420,7 @@ impl ClusterManager {
     /// that ends the pause starts the attempt. A member connects only through its own attempt,
     /// so a request without one asks for it instead.
     fn ensure_connected(&mut self, id: &str) {
-        if self.disconnects.holds(id) {
+        if self.disconnects.holds(id) || self.moved.holds(id) {
             return;
         }
         let kubeconfig = self.kubeconfig.clone();
@@ -3585,6 +3687,7 @@ impl ClusterManager {
         self.stalled_on = None;
         self.marks.applied();
         self.apply_files(read);
+        self.judge_noted_files(Some(seq));
     }
 
     /// Schedules one more read of files that would not hold still, up to [`READ_AGAIN_LIMIT`].
@@ -3610,7 +3713,7 @@ impl ClusterManager {
             order: _,
         } = read;
         let settling = self.still_settling(&blank);
-        self.contexts.fail_emptied(&mut loaded, &settling);
+        self.contexts.fail_unknown(&mut loaded, &settling);
         let loaded = Arc::new(loaded);
         tracing::info!(
             contexts = loaded.contexts.len(),
@@ -3714,11 +3817,13 @@ impl ClusterManager {
                 self.unlocks.lock(&name);
             }
         }
+        self.hold_moved_definitions(&loaded);
         // A context that a file which can't be parsed defined is not gone: keep its slot, in its
         // place. Writes on it are refused until a load shows it again ([`Self::held`]).
         self.held.clear();
+        let ranks = Ranks::of(&loaded);
         for (at, name) in order.iter().enumerate() {
-            if self.contexts.defined_in_failed(name, &loaded.errors)
+            if self.contexts.defined_in_failed(name, &ranks)
                 && let Some(slot) = old.remove(name)
             {
                 self.clusters.insert(at.min(self.clusters.len()), slot);
@@ -3777,6 +3882,12 @@ impl ClusterManager {
             clusters: self.summaries(),
             shadowed: loaded.shadowed.clone(),
             errors: loaded.errors.clone(),
+            skipped: loaded
+                .skipped
+                .iter()
+                .filter(|file| file.reason != kubeconfig::SkipReason::NotAFile)
+                .map(|file| file.path.clone())
+                .collect(),
             paths: path_exist,
         };
         self.emit(Event::ClustersChanged(Arc::new(snapshot)));
@@ -3847,6 +3958,7 @@ impl ClusterManager {
         if let Some(watcher) = &self.watcher {
             watcher.request(WatchScope {
                 kubeconfig: self.kubeconfig_paths.clone(),
+                files_only: self.config.kubeconfig_base.clone(),
                 config_dir: self.config.config_dir.clone(),
             });
         }
@@ -10286,6 +10398,7 @@ users:
             dirs: HashSet::new(),
             pending: HashSet::from([PathBuf::from("/cfg/dotfiles")]),
             kube: HashSet::from([PathBuf::from("/k/config")]),
+            folders: HashMap::new(),
             settings: HashSet::from([PathBuf::from("/cfg/dotfiles/flint.toml")]),
         };
         let changed = classify(&[PathBuf::from("/cfg/dotfiles")], false, &watched);
@@ -10446,11 +10559,11 @@ users:
         let link = root.join("link");
         std::os::unix::fs::symlink(&first, &link).unwrap();
         let paths = [link.clone()];
-        let before = Watched::for_files(&paths, &root);
+        let before = Watched::for_files(&paths, &[], &root);
         std::fs::write(&first, kubeconfig_with("https://a-edited")).unwrap();
-        assert!(before == Watched::for_files(&paths, &root), "an edit");
+        assert!(before == Watched::for_files(&paths, &[], &root), "an edit");
         point_link(&link, &second);
-        let after = Watched::for_files(&paths, &root);
+        let after = Watched::for_files(&paths, &[], &root);
         assert!(before != after, "a move");
         assert!(after.dirs.contains(&root.join("b")), "{:?}", after.dirs);
     }

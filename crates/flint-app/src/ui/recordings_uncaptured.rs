@@ -413,6 +413,7 @@ mod tests {
             namespace: "shop".into(),
             target: auto.unrecorded[0].target.clone(),
             object: None,
+            paused: None,
         };
         let left: Vec<_> = not_recorded(&auto, std::slice::from_ref(&by_hand)).collect();
         assert_eq!(left, [&auto.unrecorded[1]]);

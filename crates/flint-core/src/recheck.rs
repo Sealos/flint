@@ -21,6 +21,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, Sleep};
 
 use crate::cluster::context_fingerprint;
+use crate::kubeconfig::folder::{self, Ranks};
 use crate::kubeconfig::{BlankFile, ContextInfo, FileRead, KubeconfigRead, LoadedKubeconfig};
 use crate::settings::server_identity;
 
@@ -210,6 +211,9 @@ struct Record {
     /// can't be read. A running session survives that, but the write gate does not let
     /// anything new start on a pin from before it, even once the file is back.
     gate: u64,
+    /// The last [`Self::gate`] a fallback set, so a pin from before one is told from a pin only a
+    /// disconnect ended ([`ContextHistory::end_writes`]). Never asked by the write gate.
+    fallback_gate: u64,
     /// The hash of the context, cluster and user entries the last load showed
     /// ([`context_fingerprint`]), confirmed or not.
     definition: Option<u64>,
@@ -262,6 +266,10 @@ pub(crate) struct Shown {
 /// definition) when it last loaded: removing the winning one then leaves its own, unknown for
 /// now. A failure in a file never known to define the context masks nothing.
 ///
+/// A file in a configured folder ranks where its name puts it, and all of this holds for it as for
+/// a file listed itself. A folder that can't be listed is a failed file, and so is each file it
+/// showed before: what they define now is unknown.
+///
 /// What a load shows but cannot confirm never replaces confirmed history. A context first seen
 /// that way (a file before it already unreadable at startup) is recorded as unconfirmed, with
 /// its file, so its absence is masked the same way; sessions opened on it run, and a load that
@@ -293,26 +301,16 @@ impl ContextHistory {
     /// Records a load: its contexts (each from the file that won it), its files in order, and
     /// the files that failed.
     pub fn record(&mut self, loaded: &LoadedKubeconfig) {
-        let rank = |path: &Path| loaded.paths.iter().position(|p| p == path);
-        let first_failed = loaded.errors.iter().filter_map(|(p, _)| rank(p)).min();
+        let ranks = Ranks::of(loaded);
         self.failing = !loaded.errors.is_empty();
-        // A failed file ranked above `path` (or at it, with `or_at`) could define what `path`
-        // does. A file no longer in the list ranks nowhere.
-        let masked = |path: &Path, or_at: bool| match (first_failed, rank(path)) {
-            (Some(failed), Some(at)) => failed < at || (or_at && failed == at),
-            _ => false,
-        };
         // What each file defines, as of its last load. A file that no longer exists defines
         // nothing; a failed one keeps what it defined last.
-        let failed: Vec<&Path> = loaded.errors.iter().map(|(p, _)| p.as_path()).collect();
-        self.defines
-            .retain(|path, _| failed.contains(&path.as_path()));
+        self.defines.retain(|path, _| ranks.unknown(path));
         for (path, names) in &loaded.defines {
             self.defines
                 .insert(path.clone(), names.iter().cloned().collect());
         }
-        self.supplies
-            .retain(|path| failed.contains(&path.as_path()));
+        self.supplies.retain(|path| ranks.unknown(path));
         self.supplies.extend(
             loaded
                 .cluster_sources
@@ -324,9 +322,9 @@ impl ContextHistory {
         // still. A failed file that never loaded is unknown, and masks only by rank.
         let defines = &self.defines;
         let known_in_failed = |name: &str| {
-            failed
+            defines
                 .iter()
-                .any(|f| defines.get(*f).is_some_and(|names| names.contains(name)))
+                .any(|(file, names)| names.contains(name) && ranks.unknown(file))
         };
         let mut seen = HashSet::new();
         for info in &loaded.contexts {
@@ -336,11 +334,11 @@ impl ContextHistory {
                 continue;
             }
             // A failed file before its own could define it: the entry may be a fallback.
-            let context_masked = masked(&info.source, false);
+            let context_masked = ranks.masked(&info.source, false);
             // The same for the cluster entry that gives it its server.
             let cluster_masked = info.cluster.as_ref().is_some_and(|cluster| {
                 match loaded.cluster_sources.get(cluster) {
-                    Some(file) => masked(file, false),
+                    Some(file) => ranks.masked(file, false),
                     None => !loaded.errors.is_empty(),
                 }
             });
@@ -351,7 +349,7 @@ impl ContextHistory {
                 info.user
                     .as_ref()
                     .is_some_and(|user| match loaded.user_sources.get(user) {
-                        Some(file) => masked(file, false),
+                        Some(file) => ranks.masked(file, false),
                         None => !loaded.errors.is_empty(),
                     });
             let definition = context_fingerprint(&loaded.merged, name);
@@ -364,6 +362,7 @@ impl ContextHistory {
                     {
                         self.last += 1;
                         r.gate = self.last;
+                        r.fallback_gate = self.last;
                     }
                     // The context entry itself is certain: its file is what masks its removal.
                     if !context_masked {
@@ -399,6 +398,7 @@ impl ContextHistory {
                         generation: self.last,
                         endpoint,
                         gate: r.gate,
+                        fallback_gate: r.fallback_gate,
                         definition,
                         provisional: false,
                     };
@@ -416,6 +416,7 @@ impl ContextHistory {
                             generation: self.last,
                             endpoint: self.last,
                             gate: 0,
+                            fallback_gate: 0,
                             definition,
                             provisional: false,
                         },
@@ -433,7 +434,7 @@ impl ContextHistory {
             }
             r.definition = None;
             r.provisional = true;
-            if !masked(&r.source, true) && !known_in_failed(name) {
+            if !ranks.masked(&r.source, true) && !known_in_failed(name) {
                 self.last += 1;
                 r.present = false;
                 r.generation = self.last;
@@ -453,11 +454,29 @@ impl ContextHistory {
                 .is_some_and(|names| !names.is_empty())
     }
 
+    /// The files that gave the merge something when they last loaded ([`Self::file_mattered`]).
+    pub fn files_that_mattered(&self) -> HashSet<PathBuf> {
+        let defining = self.defines.iter().filter(|(_, names)| !names.is_empty());
+        defining
+            .map(|(path, _)| path)
+            .chain(&self.supplies)
+            .cloned()
+            .collect()
+    }
+
+    /// Counts as failed in `loaded` each file that gave something when it last loaded and is not
+    /// known to have stopped: those in `blank` ([`Self::fail_emptied`]), and those their folder no
+    /// longer shows ([`folder::fail_lost`]).
+    pub fn fail_unknown(&self, loaded: &mut LoadedKubeconfig, blank: &[BlankFile]) {
+        self.fail_emptied(loaded, blank);
+        folder::fail_lost(loaded, &self.files_that_mattered());
+    }
+
     /// Counts each file in `blank` that mattered when it last loaded as failed in `loaded`: a
     /// writer that truncates before it writes leaves such a file for a moment, and what it
     /// defines is unknown until it has content again. A blank file that gave nothing is an
     /// ordinary empty file.
-    pub fn fail_emptied(&self, loaded: &mut LoadedKubeconfig, blank: &[BlankFile]) {
+    fn fail_emptied(&self, loaded: &mut LoadedKubeconfig, blank: &[BlankFile]) {
         for BlankFile { path, .. } in blank {
             if self.file_mattered(path) {
                 loaded.defines.retain(|(defined, _)| defined != path);
@@ -544,6 +563,14 @@ impl ContextHistory {
             .is_some_and(|r| r.gate != pin.gate)
     }
 
+    /// Whether the gate moved since `pin` was taken by disconnects alone, with no fallback shown
+    /// since. Only says why a pin is refused: [`Self::gate_moved`] refuses it either way.
+    pub fn only_disconnected(&self, context: &str, pin: &ContextPin) -> bool {
+        self.records
+            .get(context)
+            .is_some_and(|r| r.gate != pin.gate && r.fallback_gate <= pin.gate)
+    }
+
     /// Whether a write may go out on `pin`: the context's definition is the pinned one, and no
     /// file that can't be read could change it.
     pub fn definition_holds(&self, context: &str, pin: &ContextPin) -> bool {
@@ -598,12 +625,10 @@ impl ContextHistory {
     }
 
     /// Whether one of the files that failed in this load defined `context` when it last loaded.
-    pub fn defined_in_failed(&self, context: &str, failed: &[(PathBuf, String)]) -> bool {
-        failed.iter().any(|(path, _)| {
-            self.defines
-                .get(path)
-                .is_some_and(|names| names.contains(context))
-        })
+    pub fn defined_in_failed(&self, context: &str, ranks: &Ranks) -> bool {
+        self.defines
+            .iter()
+            .any(|(file, names)| names.contains(context) && ranks.unknown(file))
     }
 
     /// Whether the last load confirmed that `context` is gone.
@@ -858,7 +883,7 @@ impl ConfirmedDefinitions {
         } else {
             self.last_read = order;
             let waiting = self.emptied.waiting(&self.history, &blank, now, settle);
-            self.history.fail_emptied(&mut loaded, &waiting);
+            self.history.fail_unknown(&mut loaded, &waiting);
             self.history.record(&loaded);
             self.settled.update(&self.history, &loaded);
             let history = &self.history;
@@ -1435,6 +1460,8 @@ mod tests {
             cluster_sources: HashMap::new(),
             user_sources: HashMap::new(),
             blank: Vec::new(),
+            folders: Vec::new(),
+            skipped: Vec::new(),
             proxy_generation: 0,
         }
     }
@@ -1475,6 +1502,35 @@ mod tests {
         assert!(!h.on_pinned_server("dev", &fallback), "this one did move");
         let fresh = h.pin("dev", STAGING);
         assert!(!h.gate_moved("dev", &fresh));
+    }
+
+    // A pin only a disconnect ended is told from one a fallback also refuses, before or after.
+    #[test]
+    fn a_disconnect_is_told_from_a_fallback() {
+        let on_b = || on_cluster(load(&[("dev", STAGING, "a")], &[]), "b");
+        let fall_back = |h: &mut ContextHistory| {
+            h.record(&on_cluster(load(&[("dev", PROD, "a")], &["b"]), "c"));
+            h.record(&on_b());
+        };
+        let mut h = ContextHistory::default();
+        h.record(&on_b());
+        fall_back(&mut h);
+        let pin = h.pin("dev", STAGING);
+        assert!(!h.only_disconnected("dev", &pin), "nothing ended it");
+
+        h.end_writes("dev");
+        assert!(h.gate_moved("dev", &pin), "the gate stays as strict");
+        assert!(h.only_disconnected("dev", &pin));
+        h.end_writes("dev");
+        assert!(h.only_disconnected("dev", &pin));
+
+        fall_back(&mut h);
+        assert!(!h.only_disconnected("dev", &pin), "a fallback since");
+        h.end_writes("dev");
+        assert!(!h.only_disconnected("dev", &pin), "and before the last");
+        let fresh = h.pin("dev", STAGING);
+        h.end_writes("dev");
+        assert!(h.only_disconnected("dev", &fresh));
     }
 
     // covers UP-06: `a` defines the cluster, `b` the context, `c` a fallback cluster. With `a`

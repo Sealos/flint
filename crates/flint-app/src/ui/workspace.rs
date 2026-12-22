@@ -495,6 +495,7 @@ impl Workspace {
         // is `system`, and re-applied whenever the settings change.
         // A set's members can change while a comparison of it is open.
         cx.observe_self(Self::sync_compare_members).detach();
+        cx.observe_self(Self::sync_helm_links).detach();
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.show_appearance(window, cx);
         });
@@ -1192,7 +1193,14 @@ impl Workspace {
             // Each member's session, and each forward, is bound on its own.
             TabKey::Compare(..) | TabKey::SetLogs(_) | TabKey::Forwards => 0,
         };
-        TabCluster::new(context, self.shown_server(context, cx).as_deref()).defined_by(definition)
+        let cluster = TabCluster::new(context, self.shown_server(context, cx).as_deref())
+            .defined_by(definition);
+        match key {
+            // Its pin is refused after any change of the whole connection, another user or token
+            // too, also once that is put back: each gives the context a new slot.
+            TabKey::Helm(_) => cluster.bound_to(summary.map_or(0, |c| c.generation)),
+            _ => cluster,
+        }
     }
 
     /// Why tab `id`'s session cannot start again on `context`: the context points at another
@@ -2529,6 +2537,10 @@ impl Workspace {
                     .test_support()
             });
         }
+        list = list.children(super::kubeconfig_skipped::note(
+            &model.kubeconfig_skipped,
+            theme,
+        ));
         if let Some(error) = &model.last_error {
             list = list.child(
                 div()
@@ -3903,7 +3915,7 @@ impl Workspace {
     }
 
     fn render_main(&self, window_width: f32, theme: &Theme, cx: &Context<Self>) -> AnyElement {
-        if let Some(recordings) = self.render_recordings() {
+        if let Some(recordings) = self.render_recordings(cx) {
             return recordings;
         }
         if let Some(action_log) = self.render_action_log() {
@@ -4095,7 +4107,11 @@ impl Workspace {
                 v_flex()
                     .gap_1()
                     .max_w(px(640.))
-                    .child(div().text_color(theme.danger).child("Connection failed"))
+                    .child(if message.waits_for_connect() {
+                        div().child("Not connected")
+                    } else {
+                        div().text_color(theme.danger).child("Connection failed")
+                    })
                     .child(
                         div()
                             .text_sm()
@@ -4107,9 +4123,10 @@ impl Workspace {
                         theme,
                     ))
                     .child(
-                        div()
-                            .pt_2()
-                            .child(theme::retry_button("connection-retry", RetryConnection)),
+                        div().pt_2().child(
+                            theme::retry_button("connection-retry", RetryConnection)
+                                .when(message.waits_for_connect(), |b| b.label("Connect")),
+                        ),
                     ),
             ),
             _ => centered(connection_progress::connecting(
@@ -5249,7 +5266,11 @@ impl Render for Workspace {
         let names = self.cluster_names(cx);
         self.sync_menus(&names, cx);
         if let Some(view) = &self.recordings {
-            view.update(cx, |view, cx| view.set_names(names.clone(), cx));
+            let settings = self.model.read(cx).settings.clone();
+            view.update(cx, |view, cx| {
+                view.set_names(names.clone(), cx);
+                view.set_sets(&settings.cluster_sets, cx);
+            });
         }
         if let Some(view) = &self.action_log {
             view.update(cx, |view, cx| view.set_names(names, cx));
@@ -5595,7 +5616,7 @@ mod home_entry;
 
 #[cfg(test)]
 #[path = "workspace_home_tests.rs"]
-mod home_tests;
+pub(in crate::ui) mod home_tests;
 
 #[path = "workspace_keys.rs"]
 mod keys;
