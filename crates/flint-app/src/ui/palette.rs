@@ -633,17 +633,23 @@ impl CommandPalette {
         if fresh == *input {
             return;
         }
-        // The highlighted row, chosen or by default, stays the highlighted one. What was typed is
-        // kept only if chosen: a match that arrives goes before it.
-        let selected = self.rows.get(self.selected).filter(|_| !self.lost);
+        // A chosen row stays selected. A highlighted one, chosen or by default, that leaves the
+        // list highlights no other.
+        let highlighted = match (self.rows.get(self.selected).filter(|_| !self.lost), input) {
+            (Some(Row::Choice { index, .. }), ArgInput::Choices { items, .. }) => {
+                Some(items[*index].value.clone())
+            }
+            _ => None,
+        };
+        let selected = self.rows.get(self.selected).filter(|_| self.chosen);
         let kept = match (selected, input) {
             (Some(Row::Choice { index, .. }), ArgInput::Choices { items, .. }) => {
                 Some(Ok(items[*index].value.clone()))
             }
-            (Some(Row::Typed(text)), _) if self.chosen => Some(Err(text.clone())),
+            (Some(Row::Typed(text)), _) => Some(Err(text.clone())),
             _ => None,
         };
-        let (was_chosen, was_lost) = (self.chosen, self.lost);
+        let was_lost = self.lost;
         self.candidates = candidates_of(&fresh, spec, cx);
         if let Step::Argument { input, .. } = &mut self.step {
             *input = fresh;
@@ -663,10 +669,18 @@ impl CommandPalette {
         });
         if let Some(at) = at {
             self.selected = at;
-            self.chosen = was_chosen;
+            self.chosen = true;
             self.scroll.scroll_to_item(at, ScrollStrategy::Nearest);
         }
-        self.lost = was_lost || (at.is_none() && matches!(kept, Some(Ok(_))));
+        let gone = highlighted.is_some_and(|value| {
+            !self.rows.iter().any(|row| match (row, input) {
+                (Row::Choice { index, .. }, ArgInput::Choices { items, .. }) => {
+                    items[*index].value == value
+                }
+                _ => false,
+            })
+        });
+        self.lost = was_lost || gone;
         cx.notify();
     }
 
