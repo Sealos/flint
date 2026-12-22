@@ -70,15 +70,18 @@ impl HelmView {
         cx.notify();
     }
 
-    /// Reads again because a person asked, which also takes a new pin after a disconnect ended
-    /// this one. Core gives it only for the definition this tab opened on; any other answer
-    /// leaves the old pin, whose read then says why. Nothing else renews a pin.
+    /// Reads again because a person asked, on a new pin if core gives one: only for the
+    /// definition this tab opened on, so a disconnect since is no reason to refuse. Any other
+    /// answer leaves the old pin, whose read then says why. A read nobody asked for never
+    /// renews a pin.
     pub(in crate::ui) fn read_again(&mut self, cx: &mut Context<Self>) {
         let old = match &self.pin {
-            Some(Ok(pin)) if self.failed_with(&HelmError::Ended) => pin,
+            Some(Ok(pin)) => pin,
             _ => return self.refresh(cx),
         };
         let renewed = self.core.helm_pin_again(&self.cluster, old);
+        self.list_task = None;
+        self.show_reading(cx);
         self._pinning = cx.spawn(async move |this, cx| {
             let renewed = renewed.await;
             let _ = this.update(cx, |view, cx| {
@@ -407,6 +410,147 @@ mod tests {
                 .read_with(cx, |ws, cx| ws.dock_view().read(cx).tab_count()),
             1
         );
+    }
+
+    /// Disconnects the cluster and selects it again, with nothing asked of its Helm tab, and
+    /// stores a new revision that only a read finds.
+    async fn reconnect_elsewhere(
+        cx: &mut TestAppContext,
+        t: &TestWorkspace,
+        server: &FakeApiServer,
+        revision: u64,
+    ) {
+        t.dispatch(
+            cx,
+            "workspace::DisconnectCluster",
+            json!({"cluster": CONTEXT}),
+        )
+        .unwrap();
+        t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Disconnected))
+            .await;
+        t.activate(cx, CONTEXT).await;
+        t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Connected(_)))
+            .await;
+        let record = json!({
+            "name": "shop", "namespace": "demo", "version": revision,
+            "info": {"status": "deployed"},
+        });
+        let secret = helm_release_secret("demo", "shop", revision, "deployed", &record);
+        server.set_object(&Gvr::core("secrets"), secret);
+    }
+
+    // covers UP-72: one Refresh is enough after a disconnect the tab did not notice: the cluster
+    // is connected, and the tab reads on. So is opening the releases again, below.
+    #[gpui_kit::test]
+    async fn one_click_reads_on_after_a_disconnect_elsewhere(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = serve("shop");
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace_with(cx, dir.path(), |dir, _| {
+            let path = dir.join("kubeconfig");
+            server.write_kubeconfig(&path, Some("demo")).unwrap();
+            vec![path]
+        })
+        .await;
+        t.activate(cx, CONTEXT).await;
+        t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Connected(_)))
+            .await;
+        show_releases(cx, &t);
+        wait_for_row(cx, &t, "shop in demo, revision 1, deployed").await;
+
+        reconnect_elsewhere(cx, &t, &server, 2).await;
+        t.click(cx, "helm-refresh");
+        wait_for_row(cx, &t, "shop in demo, revision 2, deployed").await;
+    }
+
+    #[gpui_kit::test]
+    async fn opening_the_releases_reads_on_after_a_disconnect(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = serve("shop");
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace_with(cx, dir.path(), |dir, _| {
+            let path = dir.join("kubeconfig");
+            server.write_kubeconfig(&path, Some("demo")).unwrap();
+            vec![path]
+        })
+        .await;
+        t.activate(cx, CONTEXT).await;
+        t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Connected(_)))
+            .await;
+        show_releases(cx, &t);
+        wait_for_row(cx, &t, "shop in demo, revision 1, deployed").await;
+        let tab = active_helm(cx, &t);
+
+        reconnect_elsewhere(cx, &t, &server, 2).await;
+        t.dispatch(
+            cx,
+            "workspace::ShowHelmReleases",
+            json!({"cluster": CONTEXT, "namespace": "demo", "name": "shop"}),
+        )
+        .unwrap();
+        wait_for_row(cx, &t, "shop in demo, revision 2, deployed").await;
+        assert_eq!(active_helm(cx, &t), tab);
+    }
+
+    // covers UP-72: after an edit of the kubeconfig that keeps the server, and also once it is
+    // put back, opening the releases leaves the old tab as it is, though it has not noticed.
+    #[gpui_kit::test]
+    async fn opening_the_releases_leaves_a_tab_on_older_credentials_alone(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = serve("shop");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("kubeconfig");
+        let t = open_workspace_with(cx, dir.path(), |_, _| {
+            server.write_kubeconfig(&file, Some("demo")).unwrap();
+            vec![file.clone()]
+        })
+        .await;
+        let connected = |s: &ConnectionState| matches!(s, ConnectionState::Connected(_));
+        t.activate(cx, CONTEXT).await;
+        t.wait_for_state(cx, CONTEXT, connected).await;
+        show_releases(cx, &t);
+        wait_for_row(cx, &t, "shop in demo, revision 1, deployed").await;
+        let old = active_helm(cx, &t);
+        old.update(cx, |view, cx| {
+            view.select_named("demo", "podinfo", cx);
+            view.set_filter("podinfo".into(), cx);
+        });
+
+        let first = std::fs::read_to_string(&file).unwrap();
+        let mut config = serde_json::to_value(server.kubeconfig(Some("demo"))).unwrap();
+        config["users"][0]["user"]["token"] = "second".into();
+        let core = t.model.read_with(cx, |model, _| model.core().clone());
+        for (tabs, kubeconfig) in [(2, config.to_string()), (3, first)] {
+            let generation = |cx: &mut TestAppContext| {
+                t.model
+                    .read_with(cx, |m, _| m.clusters.first().map(|c| c.generation))
+            };
+            let before = generation(cx);
+            std::fs::write(&file, kubeconfig).unwrap();
+            core.reload_kubeconfig().await.unwrap();
+            cx.wait_for(t.window, WAIT, |_, cx| {
+                t.model.read(cx).clusters.first().map(|c| c.generation) != before
+            })
+            .await;
+            t.activate(cx, CONTEXT).await;
+            t.wait_for_state(cx, CONTEXT, connected).await;
+            t.dispatch(
+                cx,
+                "workspace::ShowHelmReleases",
+                json!({"cluster": CONTEXT, "namespace": "demo", "name": "shop"}),
+            )
+            .unwrap();
+            wait_for_row(cx, &t, "shop in demo, revision 1, deployed").await;
+            let count = t
+                .workspace
+                .read_with(cx, |ws, cx| ws.dock_view().read(cx).tab_count());
+            assert_eq!(count, tabs);
+            assert_ne!(active_helm(cx, &t), old);
+            old.read_with(cx, |view, _| {
+                assert_eq!(view.chosen, Some(("demo".into(), "podinfo".into())));
+                assert_eq!(view.filter, "podinfo");
+            });
+        }
     }
 
     // covers UP-72: Reopen shows the tab it opened before, also while that one can't read.

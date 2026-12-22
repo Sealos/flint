@@ -330,6 +330,11 @@ impl TabCluster {
         self
     }
 
+    /// Whether `other` is this tab cluster but for what the session is bound to.
+    pub fn differs_only_in_binding(&self, other: &TabCluster) -> bool {
+        self.clone().bound_to(other.bound) == *other
+    }
+
     /// Whether the context, now pointing at `server`, is still this tab's cluster.
     pub fn is_at(&self, server: Option<&str>) -> bool {
         self.server.as_deref() == server.map(normalize_server).as_deref()

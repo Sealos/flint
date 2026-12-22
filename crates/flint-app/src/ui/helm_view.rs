@@ -689,13 +689,7 @@ impl HelmView {
         let Some(pin) = self.pin.clone() else {
             return;
         };
-        // A list already read stays on screen while it is read again, and when that fails.
-        if matches!(self.releases, Load::Ready(_)) {
-            self.refreshing = true;
-        } else {
-            self.pane_task = None;
-            self.releases = Load::Loading;
-        }
+        self.show_reading(cx);
         let core = self.core.clone();
         let cluster = self.cluster.clone();
         self.list_task = Some(cx.spawn(async move |this, cx| {
@@ -705,6 +699,17 @@ impl HelmView {
             };
             let _ = this.update(cx, |view, cx| view.list_loaded(result, cx));
         }));
+    }
+
+    /// Says that the list is being read. One already read stays on screen meanwhile, and when
+    /// that fails.
+    fn show_reading(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.releases, Load::Ready(_)) {
+            self.refreshing = true;
+        } else {
+            self.pane_task = None;
+            self.releases = Load::Loading;
+        }
         cx.notify();
     }
 
@@ -1776,10 +1781,14 @@ impl DockItem for HelmView {
         false
     }
 
-    /// It reads again on the definition it opened on while that is still the cluster's, and on
-    /// the one of now when it never showed a list ([`Self::opened_again`]).
+    /// It reads again on the definition it opened on, while that is still the cluster's.
     fn retries_when_opened(&self) -> bool {
-        !self.needs_reopen() || self.is_as_good_as_new()
+        !self.needs_reopen()
+    }
+
+    /// It then takes the definition of now ([`Self::opened_again`]).
+    fn is_as_good_as_new(&self) -> bool {
+        HelmView::is_as_good_as_new(self)
     }
 }
 

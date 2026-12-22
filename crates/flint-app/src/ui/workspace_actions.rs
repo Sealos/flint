@@ -2187,7 +2187,7 @@ impl Workspace {
         // A problem can show an existing tab. A new tab reads when its pin arrives.
         match pin {
             Some(pin) => self.on_helm(cx, |view, cx| view.pin_to(pin, cx)),
-            None => self.on_helm(cx, HelmView::refresh),
+            None => self.on_helm(cx, HelmView::read_again),
         }
         if let (Some(namespace), Some(name)) = (&action.namespace, &action.name) {
             self.on_helm(cx, |view, cx| view.select_when_ready(namespace, name, cx));

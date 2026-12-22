@@ -1251,7 +1251,14 @@ impl Workspace {
             // Each member's session, and each forward, is bound on its own.
             TabKey::Compare(..) | TabKey::SetLogs(_) | TabKey::Forwards => 0,
         };
-        TabCluster::new(context, self.shown_server(context, cx).as_deref()).defined_by(definition)
+        let cluster = TabCluster::new(context, self.shown_server(context, cx).as_deref())
+            .defined_by(definition);
+        match key {
+            // Its pin is refused after any change of the whole connection, another user or token
+            // too, also once that is put back: each gives the context a new slot.
+            TabKey::Helm(_) => cluster.bound_to(summary.map_or(0, |c| c.generation)),
+            _ => cluster,
+        }
     }
 
     /// Why tab `id`'s session cannot start again on `context`: the context points at another

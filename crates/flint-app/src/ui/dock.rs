@@ -161,6 +161,11 @@ pub trait DockItem {
     fn retries_when_opened(&self) -> bool {
         false
     }
+    /// Whether the tab holds nothing of the connection it opened on, so opening its key again
+    /// shows it on the connection of now, at the same server.
+    fn is_as_good_as_new(&self) -> bool {
+        false
+    }
     /// Whether Reconnect Logs or Restart Shell can start its session again: once it ended or
     /// failed.
     fn can_restart(&self) -> bool {
@@ -619,14 +624,16 @@ impl Dock {
         self.tabs
             .iter()
             .find(|t| {
-                if t.cluster != *cluster || t.repointed {
+                let item = t.tab.item(cx);
+                let as_new = item.is_as_good_as_new() && t.cluster.differs_only_in_binding(cluster);
+                if t.repointed || (t.cluster != *cluster && !as_new) {
                     return false;
                 }
-                let item = t.tab.item(cx);
                 let reads_to_end = matches!(key, TabKey::Logs(request) if request.previous);
                 item.tab_key() == *key
                     && (dock_model::reopens(item.tab_status(), reads_to_end)
-                        || item.retries_when_opened())
+                        || item.retries_when_opened()
+                        || as_new)
                     && item.answers_again()
             })
             .map(|t| t.id)
@@ -1039,6 +1046,13 @@ impl Dock {
         cx: &mut Context<Self>,
     ) -> u64 {
         if let Some(id) = self.find(&key, &cluster, cx) {
+            if let Some(tab) = self
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == id && t.names_a_cluster())
+            {
+                tab.cluster = cluster;
+            }
             return id;
         }
         let tab = build(window, cx);

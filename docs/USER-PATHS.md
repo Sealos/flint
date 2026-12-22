@@ -792,10 +792,11 @@ M4 used every number in the 6x block, so its later paths continue at UP-120.
 - A list or pane that could not be read says so in the colour of failures. On a cluster that is not connected, which
   one only kept watching is not, the button is **Connect**: it selects the cluster as the sidebar does, and the
   releases are read once it is connected.
-- After a disconnect the tab says so and goes on, on the same definition, with **Connect**, or with **Refresh** when the
-  cluster is connected again: never without that click. After a kubeconfig change, also one that was put back, the
-  button is **Reopen**, which shows a tab on the new definition; the old tab keeps its list and never reads the new
-  cluster. A tab that never showed a list is opened again in place, as a new one would be.
+- After a disconnect the tab reads nothing by itself. **Connect**, **Refresh** or opening the releases again reads on in
+  the same tab, while the cluster has the definition the tab opened on. After a kubeconfig change, also one that was
+  put back, the button is **Reopen**, and that or opening the releases again shows a tab on the new definition; the old
+  tab keeps its list, selection and filter and never reads the new cluster. A tab that never showed a list is opened
+  again in place, as a new one would be.
 - Tests: cluster, app (order, filter, missing release, place kept, paging, Connect, Reopen, disconnect).
 
 ### UP-162 See failed and stuck Helm releases
