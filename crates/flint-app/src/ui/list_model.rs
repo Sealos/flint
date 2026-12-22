@@ -369,7 +369,7 @@ pub fn measured_widths(
     (widths, kept)
 }
 
-/// How many markers `row` draws in its name cell: a GitOps manager's ([`super::list::managed`])
+/// How many markers `row` draws in its name cell: a GitOps manager's (`list_managed.rs`)
 /// and a hold's ([`super::held::marker`]). A Secret list draws none.
 pub fn markers(row: &flint_core::Row, secret_list: bool) -> usize {
     if secret_list {
