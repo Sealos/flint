@@ -322,7 +322,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   list and the toolbar name the cluster and the namespace the shell runs in, and two clusters never read the same.
   Pasting anything with a line break (one line ending in Return too) into a shell that would run it as it arrives
   asks first, naming the pod, namespace and cluster and showing what runs; Enter cancels. A huge clipboard is
-  refused. If the context is re-pointed at another API server, the shell ends and says why. A command I choose runs as
+  refused. If the context is re-pointed at another API server, Flint ends its connection to the shell and says why;
+  what runs in it may go on in the pod. A command I choose runs as
   typed, with no shell around it: spaces separate its arguments, quotes keep words together, and `$`, `*`, `|` and the
   like mean nothing. An empty command or an unclosed quote is refused in the dialog. The tab names the command, Restart
   shell runs it again, and one that is not in the container fails naming it, with nothing else tried. The dialog
@@ -342,7 +343,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Then** log and shell tabs keep running when I change views or clusters, and end only when I close them (the tab's
   close button, or Cmd-W wherever focus is while the dock shows a tab; with no tab shown, Cmd-W closes the window,
   and Shift-Cmd-W always does). Closing a tab whose shell still runs asks first, naming its pod, namespace and
-  cluster; Enter and Escape keep it, and only End Shell closes it. A closed tab frees everything it held. Closing the window (Shift-Cmd-W, its close
+  cluster; Enter and Escape keep it, and only Close Shell closes it. Closing ends Flint's
+  connection to the shell and sends the pod nothing, so a command still running in it may go on in the pod: the
+  question says so, and so do the ones before quitting, closing the window, disconnecting a cluster and applying a proxy
+  while a shell runs. A closed tab frees everything it held. Closing the window (Shift-Cmd-W, its close
   button, or Cmd-W with no tab shown) or quitting (Cmd-Q) while a shell runs, a log tab follows or a port forward
   runs asks first, naming how many sessions end and how many forwards stop. An unapplied YAML edit joins the same
   question, so it is one prompt, never two. Enter and Escape cancel, and Cancel keeps everything running; confirming
@@ -946,9 +950,10 @@ Deferred until cluster sets are scheduled (#199).
   that nothing is saved and nothing runs the command again, or, for a cluster with background sign-in allowed, that
   signing in resumes it. Once over, Home says
   which clusters signed in, which failed, and which are reachable but can't have every kind checked (#1306).
-- Disconnect ends what I opened on the cluster (its views, shells, log follows, port-forwards and edits) and keeps
+- Disconnect closes what I opened on the cluster (its views, shells, log follows, port-forwards and edits; a command
+  running in a shell may go on in its pod) and keeps
   its saved Keep Watching and background sign-in: a cluster saved on goes back to being watched in the background,
-  its home card and alerts go on, and the note (or the confirmation, when a shell would end) says so and names Stop
+  its home card and alerts go on, and the note (or the confirmation, when a shell is open) says so and names Stop
   Watching as the way to stop. A cluster kept watching for this session alone (UP-139) is no longer watched after a
   disconnect and its sign-in ends; one off for this session stays off. A cluster watched in the background with
   nothing open offers no Disconnect.
