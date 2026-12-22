@@ -266,7 +266,6 @@ impl DetailView {
             .w_full()
             .min_w_0()
             .items_start()
-            .gap_1()
             .child(div().flex_none().text_color(color).child(word(severity)))
             // The button does not wrap its own text: a long message must still be read whole.
             .child(div().flex_1().min_w_0().whitespace_normal().child(rest));
