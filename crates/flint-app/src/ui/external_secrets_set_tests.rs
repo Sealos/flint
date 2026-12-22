@@ -19,7 +19,9 @@ use gpui_kit::test::TestAppContextExt as _;
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
-use super::super::external_secrets::{Input, Loaded, OpenScope, Refused, ScreenModel};
+use super::super::external_secrets::{
+    CHECKING_TARGETS, Input, Loaded, NOTHING_FOUND, OpenScope, Opened, Refused, ScreenModel,
+};
 use super::super::nav::EXTERNAL_SECRETS_ID;
 use super::super::support_tests::{
     CURRENT_GENERATION, TestWorkspace, WAIT, discovery, entry, objects, open_workspace, section,
@@ -120,6 +122,7 @@ fn screen_of<'a>(
         refused: None,
         targets_pending: false,
         targets_error: None,
+        opened: Box::leak(Box::new(Opened::default())),
         connected: true,
         now: now(),
         scope,
@@ -134,6 +137,11 @@ fn read(cluster: &str, inventory: Inventory) -> Source {
         model: screen_of(cluster, Some(&loaded), |_| {}),
         down: None,
     }
+}
+
+/// The set's model with the lists as they open.
+fn set_model(facts: &[MemberFacts]) -> SetModel {
+    SetModel::build(facts, MAX_ROWS, MAX_ROWS)
 }
 
 fn fact(cluster: &str, source: Source) -> MemberFacts {
@@ -190,7 +198,7 @@ fn mixed_members() -> Vec<MemberFacts> {
 // unconfirmed is shown as such and adds nothing: it is never counted as healthy.
 #[test]
 fn members_that_cannot_be_read_are_shown_as_such_and_never_as_healthy() {
-    let model = SetModel::build(&mixed_members());
+    let model = set_model(&mixed_members());
     let states: Vec<_> = model.members.iter().map(|m| m.state).collect();
     assert_eq!(
         states,
@@ -259,7 +267,7 @@ fn a_set_where_no_member_can_be_read_counts_nothing() {
 // covers UP-129
 #[test]
 fn counts_add_up_across_the_members_read_and_failures_carry_their_cluster() {
-    let model = SetModel::build(&[
+    let model = set_model(&[
         fact("one", read("one", failing())),
         fact("two", read("two", healthy())),
     ]);
@@ -300,7 +308,7 @@ fn counts_add_up_across_the_members_read_and_failures_carry_their_cluster() {
 // said to be a cluster of the count.
 #[test]
 fn a_member_with_the_operator_and_nothing_in_it_counts_zero() {
-    let model = SetModel::build(&[
+    let model = set_model(&[
         fact("one", read("one", failing())),
         fact("empty", read("empty", inventory(Vec::new(), Vec::new()))),
     ]);
@@ -315,7 +323,7 @@ fn a_member_with_the_operator_and_nothing_in_it_counts_zero() {
 fn a_kind_a_member_cannot_list_is_not_counted_as_zero() {
     let mut partial = healthy();
     partial.secret_stores = KindRead::Unreadable(ReadGap::Forbidden);
-    let model = SetModel::build(&[
+    let model = set_model(&[
         fact("one", read("one", failing())),
         fact("two", read("two", partial)),
     ]);
@@ -331,7 +339,7 @@ fn a_kind_a_member_cannot_list_is_not_counted_as_zero() {
 fn a_member_that_went_down_keeps_its_rows_marked_out_of_date() {
     let loaded = Loaded::new(failing(), now());
     let model = screen_of("one", Some(&loaded), |input| input.connected = false);
-    let set = SetModel::build(&[fact(
+    let set = set_model(&[fact(
         "one",
         Source::Screen {
             model,
@@ -348,7 +356,7 @@ fn a_member_that_went_down_keeps_its_rows_marked_out_of_date() {
     assert!(set.stores.iter().all(|row| row.out_of_date));
     // Nothing read before: the reason it is down.
     let nothing = screen_of("two", None, |input| input.connected = false);
-    let set = SetModel::build(&[fact(
+    let set = set_model(&[fact(
         "two",
         Source::Screen {
             model: nothing,
@@ -365,7 +373,7 @@ fn before_the_first_read_and_after_a_refused_or_failed_one_the_member_says_so() 
     let first = screen_of("one", None, |_| {});
     let refused = screen_of("two", None, |input| input.refused = Some(Refused::Changed));
     let failed = screen_of("three", None, |input| input.read_error = Some("boom"));
-    let set = SetModel::build(&[
+    let set = set_model(&[
         fact(
             "one",
             Source::Screen {
@@ -396,17 +404,108 @@ fn before_the_first_read_and_after_a_refused_or_failed_one_the_member_says_so() 
 
 // covers UP-129
 #[test]
-fn the_lists_are_capped_across_the_set() {
+fn the_lists_are_capped_across_the_set_and_say_who_was_left_out() {
     let many: Vec<ExternalSecret> = (0..80)
         .map(|n| es(&format!("es{n:03}"), "vault", false))
         .collect();
     let big = inventory(many, vec![store("vault", true)]);
-    let model = SetModel::build(&[
+    let model = set_model(&[
         fact("one", read("one", big.clone())),
         fact("two", read("two", big)),
     ]);
     assert_eq!(model.attention.len(), MAX_ROWS);
     assert_eq!(model.attention_more, 160 - MAX_ROWS);
+    assert_eq!(
+        model.attention_left_out,
+        [("one".to_owned(), 30), ("two".to_owned(), 30)]
+    );
+    assert_eq!(
+        left_out_text(model.attention_more, &model.attention_left_out),
+        "And 60 more: 30 on one, 30 on two."
+    );
+}
+
+// covers UP-129: one noisy member does not hide another's failures.
+#[test]
+fn a_noisy_first_member_does_not_hide_the_second() {
+    let many: Vec<ExternalSecret> = (0..150)
+        .map(|n| es(&format!("es{n:03}"), "vault", false))
+        .collect();
+    let model = set_model(&[
+        fact(
+            "one",
+            read("one", inventory(many, vec![store("vault", true)])),
+        ),
+        fact("two", read("two", failing())),
+    ]);
+    let second: Vec<_> = model
+        .attention
+        .iter()
+        .filter(|row| row.cluster == "two")
+        .map(|row| row.row.name.as_str())
+        .collect();
+    assert_eq!(second, ["vault", "api", "db"]);
+    assert_eq!(model.attention[0].cluster, "two", "stores come first");
+    assert_eq!(model.stores[0].cluster, "two", "not ready stores first");
+    assert_eq!(model.stores[0].row.name, "vault");
+    assert_eq!(model.attention_left_out, [("one".to_owned(), 51)]);
+}
+
+// covers UP-129: a member that cannot list one kind says which and why.
+#[test]
+fn a_member_denied_one_kind_is_partly_read() {
+    let mut partial = healthy();
+    partial.secret_stores = KindRead::Unreadable(ReadGap::Forbidden);
+    let model = set_model(&[fact("one", read("one", partial))]);
+    assert_eq!(model.members[0].state, MemberState::PartlyRead);
+    assert_eq!(model.members[0].detail, "Secret Stores: no access.");
+    assert_eq!(
+        model.members[0].description(),
+        "one: Partly read. Secret Stores: no access."
+    );
+    assert_eq!(model.counted(), 1);
+    assert_eq!(model.empty_text(), NOTHING_FOUND);
+    assert_eq!(
+        model.notes,
+        ["one: Secret Stores could not be read: no access."]
+    );
+}
+
+// covers UP-129: the plain all-clear only when every member was read in full.
+#[test]
+fn a_set_with_a_gap_anywhere_does_not_say_all_is_well() {
+    let clean = set_model(&[
+        fact("one", read("one", healthy())),
+        fact("none", Source::Closed(Closed::NoOperator)),
+    ]);
+    assert_eq!(clean.empty_text(), NOTHING_TO_ATTEND);
+
+    let mut pending = healthy();
+    pending.secrets = SecretPresence::default();
+    let loaded = Loaded::new(pending, now());
+    let waiting = screen_of("two", Some(&loaded), |input| input.targets_pending = true);
+    let set = set_model(&[
+        fact("one", read("one", healthy())),
+        fact(
+            "two",
+            Source::Screen {
+                model: waiting,
+                down: None,
+            },
+        ),
+    ]);
+    assert_eq!(set.empty_text(), NOTHING_FOUND);
+    assert_eq!(set.notes, [format!("two: {CHECKING_TARGETS}")]);
+
+    let set = set_model(&[
+        fact("one", read("one", healthy())),
+        fact(
+            "three",
+            Source::Closed(Closed::Waiting("Connecting…".into())),
+        ),
+    ]);
+    assert_eq!(set.empty_text(), NOTHING_FOUND);
+    assert_eq!(set.notes, ["Not read: three."]);
 }
 
 // Views
@@ -609,6 +708,33 @@ async fn the_screen_draws_each_member_and_a_cluster_on_each_row(cx: &mut TestApp
             .starts_with("Open alpha: ExternalSecret"),
         "the row names its cluster"
     );
+}
+
+// covers UP-129: a big group opens from its row, on the member it belongs to.
+#[gpui_kit::test]
+async fn a_big_group_opens_on_its_own_member(cx: &mut TestAppContext) {
+    let (window, view) = open_screen(
+        cx,
+        vec![
+            readable("alpha", "https://alpha.example", None),
+            readable("beta", "https://beta.example", None),
+        ],
+    );
+    let many: Vec<ExternalSecret> = (0..8)
+        .map(|n| es(&format!("es{n:03}"), "vault", false))
+        .collect();
+    let big = inventory(many, vec![store("vault", false)]);
+    feed(cx, &view, "alpha", big.clone());
+    feed(cx, &view, "beta", big);
+    cx.run_until_parked();
+    assert_eq!(state(cx, &view).attention.len(), 2);
+    let root = state(cx, &view).attention[1].id.clone();
+    view.update(cx, |view, cx| view.toggle_group(&root, cx));
+    cx.run_until_parked();
+    let rows = state(cx, &view).attention;
+    assert_eq!(rows.len(), 10);
+    assert_eq!(rows.iter().filter(|row| row.cluster == "beta").count(), 9);
+    assert!(label(cx, window, rows[2].id.clone()).is_some());
 }
 
 #[gpui_kit::test]

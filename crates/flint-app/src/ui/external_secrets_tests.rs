@@ -121,12 +121,14 @@ fn build(loaded: Option<&Loaded>, read_error: Option<&str>, connected: bool) -> 
 /// The model of `loaded`, connected and current unless `change` says otherwise.
 fn build_with<'a>(loaded: Option<&'a Loaded>, change: impl FnOnce(&mut Input<'a>)) -> ScreenModel {
     static SCOPE: std::sync::LazyLock<OpenScope> = std::sync::LazyLock::new(scope);
+    static OPENED: std::sync::LazyLock<Opened> = std::sync::LazyLock::new(Opened::default);
     let mut input = Input {
         loaded,
         read_error: None,
         refused: None,
         targets_pending: false,
         targets_error: None,
+        opened: &OPENED,
         connected: true,
         now: now(),
         scope: &SCOPE,
@@ -250,12 +252,12 @@ fn counts_attention_and_stores_come_from_the_assessment() {
     assert_eq!(
         rows,
         [
+            ("ClusterSecretStore", "broken", None, "Store not ready"),
             ("ExternalSecret", "behind", Some("shop"), "Sync failed"),
             ("ExternalSecret", "cache", Some("shop"), "Stale"),
             ("ExternalSecret", "db", Some("shop"), "Sync failed"),
-            ("ClusterSecretStore", "broken", None, "Store not ready"),
         ],
-        "every failing resource, grouped or not, in kind order"
+        "the root cause first with what is behind it, then the rest"
     );
 
     let db = model.attention.iter().find(|r| r.name == "db").unwrap();
@@ -324,9 +326,9 @@ fn stores_name_their_provider_and_how_many_resources_read_through_them() {
     assert_eq!(
         rows,
         [
+            ("broken", "aws", Some(1), "Not ready"),
             ("bare", NO_VALUE, Some(0), "Ready"),
             ("vault", "vault", Some(3), "Ready"),
-            ("broken", "aws", Some(1), "Not ready"),
         ]
     );
 }
@@ -410,6 +412,158 @@ fn unchecked_targets_are_noted_not_judged() {
         model.notes,
         ["1 target Secret could not be checked, so it is not judged missing."]
     );
+}
+
+// covers UP-129: the plain all-clear only when everything was listed and checked.
+#[test]
+fn nothing_needs_attention_only_when_everything_was_listed_and_checked() {
+    let healthy = || inventory(vec![es("db", json!({}), json!({}))], Vec::new());
+    let loaded = read(healthy());
+    let model = build(Some(&loaded), None, true);
+    assert_eq!(model.empty_text(), NOTHING_TO_ATTEND);
+    assert!(model.notes.is_empty(), "{:?}", model.notes);
+    // A check running again over answers already had takes nothing back.
+    let model = build_with(Some(&loaded), |input| input.targets_pending = true);
+    assert_eq!(model.empty_text(), NOTHING_TO_ATTEND);
+
+    let mut pending = healthy();
+    pending.secrets = SecretPresence::default();
+    let loaded = read(pending);
+    let model = build_with(Some(&loaded), |input| input.targets_pending = true);
+    assert_eq!(model.empty_text(), NOTHING_FOUND);
+    assert_eq!(model.notes, [CHECKING_TARGETS]);
+
+    let mut unchecked = healthy();
+    unchecked.secrets.insert(
+        "shop",
+        "db",
+        flint_core::external_secrets::TargetPresence::Unknown(ReadGap::Forbidden),
+    );
+    let loaded = read(unchecked);
+    let model = build(Some(&loaded), None, true);
+    assert_eq!(model.empty_text(), NOTHING_FOUND);
+
+    let loaded = read(healthy());
+    let model = build_with(Some(&loaded), |input| input.targets_error = Some("boom"));
+    assert_eq!(model.empty_text(), NOTHING_FOUND);
+
+    let mut denied_kind = healthy();
+    denied_kind.external_secrets = KindRead::Unreadable(ReadGap::Forbidden);
+    let loaded = read(denied_kind);
+    let model = build(Some(&loaded), None, true);
+    assert_eq!(model.empty_text(), NOTHING_FOUND);
+    assert_eq!(
+        model.notes,
+        ["External Secrets could not be read: no access."]
+    );
+
+    // Rows from an earlier read are not an all-clear either.
+    let loaded = read(healthy());
+    let model = build(Some(&loaded), Some("boom"), true);
+    assert_eq!(model.empty_text(), NOTHING_FOUND);
+}
+
+/// A broken `ClusterSecretStore` with `behind` failing `ExternalSecret`s reading from it.
+fn broken_store(behind: usize) -> Inventory {
+    let external = (0..behind)
+        .map(|n| {
+            es(
+                &format!("es{n:03}"),
+                json!({"secretStoreRef": {"name": "broken", "kind": "ClusterSecretStore"}}),
+                failed("SecretSyncedError"),
+            )
+        })
+        .collect();
+    inventory(external, vec![store("broken", None, false, Some("aws"))])
+}
+
+// covers UP-129, UP-130: symptoms do not push the broken store out, and each stays reachable.
+#[test]
+fn a_broken_store_comes_first_and_every_resource_behind_it_is_reachable() {
+    let loaded = read(broken_store(150));
+    let model = build(Some(&loaded), None, true);
+    assert_eq!(model.attention.len(), 1, "a big group starts closed");
+    assert_eq!(model.attention[0].name, "broken");
+    let group = model.attention[0].group.unwrap();
+    assert_eq!((group.total, group.open), (150, false));
+    assert_eq!(group.toggle_label(), "Show 150 ExternalSecrets");
+
+    let mut opened = Opened::default();
+    opened.groups.insert(model.attention[0].id.clone(), true);
+    let draw = |opened: &Opened| {
+        build_with(Some(&loaded), |input| {
+            input.opened = Box::leak(Box::new(opened.clone()));
+        })
+    };
+    let model = draw(&opened);
+    assert_eq!(model.attention.len(), 1 + MAX_ROWS);
+    assert!(model.attention[1..].iter().all(|row| row.child));
+    assert_eq!(model.attention[0].group.unwrap().more, 50);
+    opened.more(&model.attention[0].id);
+    let model = draw(&opened);
+    assert_eq!(model.attention.len(), 151);
+    assert_eq!(model.attention[0].group.unwrap().more, 0);
+}
+
+// covers UP-129
+#[test]
+fn root_causes_beyond_the_cap_are_counted_and_can_be_drawn() {
+    let many = (0..150)
+        .map(|n| es(&format!("es{n:03}"), json!({}), failed("SecretSyncedError")))
+        .collect();
+    let loaded = read(inventory(many, Vec::new()));
+    let model = build(Some(&loaded), None, true);
+    assert_eq!(
+        (model.attention.len(), model.attention_more),
+        (MAX_ROWS, 50)
+    );
+    let mut opened = Opened::default();
+    opened.more("attention");
+    let model = build_with(Some(&loaded), |input| {
+        input.opened = Box::leak(Box::new(opened));
+    });
+    assert_eq!((model.attention.len(), model.attention_more), (150, 0));
+}
+
+// covers UP-129: the coverage note is in the needs-attention section, above the stores.
+#[gpui_kit::test]
+async fn the_coverage_note_is_drawn_above_the_stores(cx: &mut TestAppContext) {
+    let mut inventory = inventory(
+        vec![es("db", json!({}), json!({}))],
+        vec![store("vault", Some("shop"), true, Some("vault"))],
+    );
+    inventory.cluster_secret_stores = KindRead::Unreadable(ReadGap::Forbidden);
+    let (window, _) = open(cx, Some(Ok(inventory)), true);
+    assert_eq!(
+        label(cx, window, "external-secrets-attention-empty").as_deref(),
+        Some(NOTHING_FOUND)
+    );
+    assert_eq!(
+        label(cx, window, ("external-secrets-note", 0usize)).as_deref(),
+        Some("Cluster Secret Stores could not be read: no access.")
+    );
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let note = window.find(("external-secrets-note", 0usize)).bounds();
+        let stores = window
+            .find("external-secrets-store-secretstores/shop/vault/status")
+            .bounds();
+        assert!(note.origin.y < stores.origin.y, "{note:?} {stores:?}");
+    })
+    .unwrap();
+}
+
+// covers UP-129
+#[gpui_kit::test]
+async fn a_big_group_opens_from_its_row(cx: &mut TestAppContext) {
+    let (window, view) = open(cx, Some(Ok(broken_store(8))), true);
+    let child = "external-secrets-attention-externalsecrets/shop/es000";
+    assert_eq!(label(cx, window, child), None);
+    view.update(cx, |view, cx| {
+        view.toggle_group("external-secrets-attention-clustersecretstores//broken", cx)
+    });
+    cx.run_until_parked();
+    assert!(label(cx, window, child).is_some());
 }
 
 // covers UP-129

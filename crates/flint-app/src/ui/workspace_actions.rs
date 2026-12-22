@@ -59,14 +59,15 @@ use super::super::registry::{
     ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst, SelectLast,
     SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow, SelectText,
     SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces, SetPaneWidth, ShowAll,
-    ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy, SortByAscending,
-    SortByDescending, ToggleAnnotations, ToggleClusterSidebar, ToggleClusterSwitcher,
-    ToggleCommandPalette, ToggleErrorsOnly, ToggleGrouped, ToggleHomeHealthy, ToggleHomeLayout,
-    ToggleHomeOrder, ToggleHomeProblems, ToggleLabels, ToggleLogRegex, ToggleManagedFields,
-    ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation, ToggleOldRevisions,
-    TogglePause, ToggleProblemGroup, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue,
-    ToggleSinceLastLookedCluster, ToggleSources, ToggleTabErrorDetails, ToggleTimestamps,
-    ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    ShowAllNamespaces, ShowMoreExternalSecrets, ShowOverview, ShowTabList, ShowYaml, SortBy,
+    SortByAscending, SortByDescending, ToggleAnnotations, ToggleClusterSidebar,
+    ToggleClusterSwitcher, ToggleCommandPalette, ToggleErrorsOnly, ToggleExternalSecretsGroup,
+    ToggleGrouped, ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems,
+    ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace,
+    ToggleNavSection, ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemGroup,
+    ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSinceLastLookedCluster,
+    ToggleSources, ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap,
+    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{
     ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, FleetFromHomeProblem,
@@ -167,6 +168,10 @@ impl Workspace {
         .bind::<OpenObject>(Self::open_object)
         .bind::<RefreshExternalSecret>(Self::refresh_external_secret)
         .bind::<RefreshExternalSecretsBehindStore>(Self::refresh_behind_store)
+        .bind::<ToggleExternalSecretsGroup>(|ws, a, _, cx| ws.toggle_external_secrets(&a.row, cx))
+        .bind::<ShowMoreExternalSecrets>(|ws, a, _, cx| {
+            ws.show_more_external_secrets(&a.list, cx);
+        })
         .bind::<OpenHomeProblemList>(Self::open_home_problem_list)
         .bind::<OpenCrossClusterProblem>(Self::open_cross_cluster_problem)
         .bind::<FleetFromHomeProblem>(|this, action, window, cx| {

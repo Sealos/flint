@@ -1005,6 +1005,23 @@ pub struct RefreshExternalSecretsBehindStore {
     pub server: Option<String>,
 }
 
+/// Show or hide what fails behind a root cause on the External Secrets screen.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ToggleExternalSecretsGroup {
+    pub row: String,
+}
+
+/// Draw more rows of a list on the External Secrets screen.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowMoreExternalSecrets {
+    /// `attention`, `stores`, or a root cause's element id.
+    pub list: String,
+}
+
 /// Open a count on a watched Home card.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
 #[action(namespace = workspace, no_json)]
@@ -3130,6 +3147,13 @@ const HOME_FLEET: &[Arg] = &[
         ArgKind::List,
     ),
 ];
+const EXTERNAL_SECRETS_ROW: &[Arg] =
+    &[arg("row", "the root cause row's element id", ArgKind::Text)];
+const EXTERNAL_SECRETS_LIST: &[Arg] = &[arg(
+    "list",
+    "`attention`, `stores` or a root cause row's element id",
+    ArgKind::Text,
+)];
 const PROBLEM_ROW_ARG: &[Arg] = &[arg("row", "the problem row's element id", ArgKind::Text)];
 const PROBLEM_LOGS: &[Arg] = &[
     arg("row", "the problem row's element id", ArgKind::Text),
@@ -4529,6 +4553,20 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             SECRET_STORE,
         )
         .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ToggleExternalSecretsGroup>(
+            "Toggle External Secrets Group…",
+            "Show or hide what fails behind a root cause on the External Secrets screen.",
+            EXTERNAL_SECRETS_ROW,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowMoreExternalSecrets>(
+            "Show More External Secrets Rows…",
+            "Draw more rows of a list on the External Secrets screen.",
+            EXTERNAL_SECRETS_LIST,
+        )
+        .of(C::View, S::Workspace)
         .hidden(),
         Spec::with_args::<super::dashboard::OpenProblemList>(
             "Open Problem List…",

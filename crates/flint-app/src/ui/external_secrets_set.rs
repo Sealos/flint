@@ -14,6 +14,7 @@
 
 // module-tests: external_secrets_set_tests.rs
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use flint_core::ClusterId;
@@ -27,11 +28,12 @@ use gpui_kit::*;
 use jiff::Timestamp;
 
 use super::external_secrets::{
-    AGE_EVERY, AttentionRow, Column, ExternalSecretsView, MAX_ROWS, NO_VALUE, Reads, ScreenModel,
-    Status, StoreRow, cell, column, heading, kind_label,
+    AGE_EVERY, AttentionRow, Column, ExternalSecretsView, Group, MAX_ROWS, NO_VALUE, NOTHING_FOUND,
+    Opened, Reads, ScreenModel, Status, StoreRow, cell, column, heading, kind_label,
 };
+use super::external_secrets_rows::{ATTENTION_LIST, STORES_LIST, kind_rank};
 use super::focus::{RevealBlocks, Reveals, link_focus_then};
-use super::registry;
+use super::registry::{self, ShowMoreExternalSecrets, ToggleExternalSecretsGroup};
 
 pub const NO_MEMBER_COUNTS: &str = "No cluster in this set can show External Secrets yet.";
 pub const NOTHING_TO_ATTEND: &str = "Nothing needs attention on the clusters counted.";
@@ -88,6 +90,8 @@ pub struct MemberInput {
 pub enum MemberState {
     /// Read: its rows are in the counts and lists.
     Counted,
+    /// Read, except for the kinds its line names.
+    PartlyRead,
     /// The operator is installed and there is nothing in it.
     Empty,
     /// The first read has not finished.
@@ -109,6 +113,7 @@ impl MemberState {
     pub fn name(self) -> &'static str {
         match self {
             MemberState::Counted => "counted",
+            MemberState::PartlyRead => "partly_read",
             MemberState::Empty => "empty",
             MemberState::Loading => "loading",
             MemberState::Forbidden => "forbidden",
@@ -123,12 +128,16 @@ impl MemberState {
     /// Whether the member adds what it was read to the counts and lists. An empty member does:
     /// it counts zero of everything.
     pub fn counts(self) -> bool {
-        matches!(self, MemberState::Counted | MemberState::Empty)
+        matches!(
+            self,
+            MemberState::Counted | MemberState::PartlyRead | MemberState::Empty
+        )
     }
 
     fn label(self) -> &'static str {
         match self {
             MemberState::Counted => "Read",
+            MemberState::PartlyRead => "Partly read",
             MemberState::Empty => "Nothing yet",
             MemberState::Loading => "Reading",
             MemberState::Forbidden => "No access",
@@ -246,8 +255,13 @@ pub struct SetModel {
     pub counts: Vec<SetCount>,
     pub attention: Vec<SetAttention>,
     pub attention_more: usize,
+    /// The members whose root causes are not all drawn, and how many are not.
+    pub attention_left_out: Vec<(String, usize)>,
     pub stores: Vec<SetStore>,
     pub stores_more: usize,
+    /// As [`Self::attention_left_out`], for the stores.
+    pub stores_left_out: Vec<(String, usize)>,
+    /// What could not be read or checked, said above what needs attention.
     pub notes: Vec<String>,
 }
 
@@ -257,7 +271,17 @@ impl SetModel {
         self.members.iter().filter(|m| m.state.counts()).count()
     }
 
-    pub fn build(facts: &[MemberFacts]) -> SetModel {
+    /// What the needs-attention list says when it is empty.
+    pub fn empty_text(&self) -> &'static str {
+        if self.notes.is_empty() {
+            NOTHING_TO_ATTEND
+        } else {
+            NOTHING_FOUND
+        }
+    }
+
+    /// The model of `facts`, drawing at most `attention` root causes and `stores` stores.
+    pub fn build(facts: &[MemberFacts], attention: usize, stores: usize) -> SetModel {
         let members: Vec<(MemberLine, Option<&ScreenModel>)> = facts
             .iter()
             .enumerate()
@@ -282,35 +306,67 @@ impl SetModel {
             .into_iter()
             .filter_map(|kind| count_of(kind, &members, of))
             .collect();
-        let mut attention = Vec::new();
-        let mut stores = Vec::new();
-        let (mut attention_more, mut stores_more) = (0, 0);
+        let mut roots = Vec::new();
+        let mut rows = Vec::new();
         let mut notes = Vec::new();
+        let mut not_read = Vec::new();
+        // What each member had already left out of its own model.
+        let mut attention_hidden: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut stores_hidden: BTreeMap<usize, usize> = BTreeMap::new();
         for (index, (line, model)) in members.iter().enumerate() {
-            let Some(model) = model else { continue };
+            let Some(model) = model else {
+                if line.state != MemberState::NoOperator {
+                    not_read.push(line.shown.clone());
+                }
+                continue;
+            };
             let out_of_date = model.stale.is_some();
-            attention_more += model.attention_more;
-            stores_more += model.stores_more;
-            attention.extend(model.attention.iter().map(|row| SetAttention {
-                id: format!(
-                    "external-secrets-set-attention-{index}-{}",
-                    row_key(&row.id, "external-secrets-attention-")
-                ),
-                cluster: line.cluster.clone(),
-                shown: line.shown.clone(),
-                out_of_date,
-                row: row.clone(),
+            attention_hidden.insert(index, model.attention_more);
+            stores_hidden.insert(index, model.stores_more);
+            let mut ordinals = [0usize; 3];
+            let mut drawn = 0;
+            for row in &model.attention {
+                let item = SetAttention {
+                    id: format!(
+                        "external-secrets-set-attention-{index}-{}",
+                        row_key(&row.id, "external-secrets-attention-")
+                    ),
+                    cluster: line.cluster.clone(),
+                    shown: line.shown.clone(),
+                    out_of_date,
+                    row: row.clone(),
+                };
+                if row.child {
+                    if let Some((_, group)) = roots.last_mut() {
+                        let group: &mut Vec<SetAttention> = group;
+                        group.push(item);
+                    }
+                    continue;
+                }
+                // Each member's first root cause before any member's second, then by kind.
+                let rank = kind_rank(row.kind);
+                let ordinal = ordinals[usize::from(rank)];
+                ordinals[usize::from(rank)] += 1;
+                let key = (drawn > 0, rank, ordinal, index);
+                drawn += 1;
+                roots.push((key, vec![item]));
+            }
+            rows.extend(model.stores.iter().enumerate().map(|(at, row)| {
+                let store = SetStore {
+                    id: format!(
+                        "external-secrets-set-store-{index}-{}",
+                        row_key(&row.id, "external-secrets-store-")
+                    ),
+                    cluster: line.cluster.clone(),
+                    shown: line.shown.clone(),
+                    out_of_date,
+                    row: row.clone(),
+                };
+                ((row.ready.rank(), index, at), store)
             }));
-            stores.extend(model.stores.iter().map(|row| SetStore {
-                id: format!(
-                    "external-secrets-set-store-{index}-{}",
-                    row_key(&row.id, "external-secrets-store-")
-                ),
-                cluster: line.cluster.clone(),
-                shown: line.shown.clone(),
-                out_of_date,
-                row: row.clone(),
-            }));
+            if let Some(stale) = &model.stale {
+                notes.push(format!("{}: {stale}", line.shown));
+            }
             notes.extend(
                 model
                     .notes
@@ -318,20 +374,50 @@ impl SetModel {
                     .map(|note| format!("{}: {note}", line.shown)),
             );
         }
-        attention_more += attention.len().saturating_sub(MAX_ROWS);
-        attention.truncate(MAX_ROWS);
-        stores_more += stores.len().saturating_sub(MAX_ROWS);
-        stores.truncate(MAX_ROWS);
+        if !not_read.is_empty() {
+            notes.push(format!("Not read: {}.", not_read.join(", ")));
+        }
+        // Cut by the fair order, then drawn with the kinds and members together.
+        roots.sort_by_key(|(key, _)| *key);
+        let mut left_out = roots.split_off(attention.min(roots.len()));
+        roots.sort_by_key(|((_, rank, ordinal, index), _)| (*rank, *index, *ordinal));
+        for ((_, _, _, index), _) in left_out.drain(..) {
+            *attention_hidden.entry(index).or_default() += 1;
+        }
+        rows.sort_by_key(|(key, _)| *key);
+        for ((_, index, _), _) in rows.split_off(stores.min(rows.len())) {
+            *stores_hidden.entry(index).or_default() += 1;
+        }
+        let named = |hidden: &BTreeMap<usize, usize>| {
+            hidden
+                .iter()
+                .filter(|(_, count)| **count > 0)
+                .map(|(index, count)| (members[*index].0.shown.clone(), *count))
+                .collect::<Vec<_>>()
+        };
+        let attention_left_out = named(&attention_hidden);
+        let stores_left_out = named(&stores_hidden);
         SetModel {
-            members: members.into_iter().map(|(line, _)| line).collect(),
             counts,
-            attention,
-            attention_more,
-            stores,
-            stores_more,
+            attention: roots.into_iter().flat_map(|(_, group)| group).collect(),
+            attention_more: attention_hidden.values().sum(),
+            attention_left_out,
+            stores: rows.into_iter().map(|(_, store)| store).collect(),
+            stores_more: stores_hidden.values().sum(),
+            stores_left_out,
             notes,
+            members: members.into_iter().map(|(line, _)| line).collect(),
         }
     }
+}
+
+/// "And 12 more: 10 on alpha, 2 on beta."
+fn left_out_text(more: usize, left_out: &[(String, usize)]) -> String {
+    let named: Vec<String> = left_out
+        .iter()
+        .map(|(shown, count)| format!("{count} on {shown}"))
+        .collect();
+    format!("And {more} more: {}.", named.join(", "))
 }
 
 fn row_key<'a>(id: &'a str, prefix: &str) -> &'a str {
@@ -364,12 +450,28 @@ fn classify(source: &Source) -> (MemberState, String) {
                 format!("External Secrets could not be read: {why}."),
             ),
             Status::Empty => (MemberState::Empty, EMPTY.to_owned()),
-            Status::Ready => (
+            Status::Ready if model.unreadable.is_empty() => (
                 MemberState::Counted,
                 model.stale.clone().unwrap_or_default(),
             ),
+            Status::Ready => (MemberState::PartlyRead, partly_read(model)),
         },
     }
+}
+
+/// Which kinds a member could not list and why, and how old the rest is.
+fn partly_read(model: &ScreenModel) -> String {
+    let kinds: Vec<String> = model
+        .unreadable
+        .iter()
+        .map(|(kind, why)| format!("{}: {why}", kind_label(*kind)))
+        .collect();
+    let mut detail = format!("{}.", kinds.join("; "));
+    if let Some(stale) = &model.stale {
+        detail.push(' ');
+        detail.push_str(stale);
+    }
+    detail
 }
 
 /// One kind's count over the members that were read. Members that were not, or that serve other
@@ -456,6 +558,10 @@ pub struct ExternalSecretsSetView {
     shown: bool,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    /// How far the person has opened the lists.
+    opened: Opened,
+    /// As `opened`, for what is behind each member's root causes.
+    groups: BTreeMap<ClusterId, Opened>,
     /// The rows, for Up and Down to scroll to.
     blocks: RevealBlocks,
     /// Draws again as the ages shown grow old.
@@ -485,6 +591,8 @@ impl ExternalSecretsSetView {
             shown: true,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            opened: Opened::default(),
+            groups: BTreeMap::new(),
             blocks: RevealBlocks::default(),
             _ages: ages,
         }
@@ -581,6 +689,33 @@ impl ExternalSecretsSetView {
         })
     }
 
+    /// Shows or hides what is behind the root cause drawn as `row`.
+    pub(in crate::ui) fn toggle_group(&mut self, row: &str, cx: &mut Context<Self>) {
+        let model = self.model_at(Timestamp::now(), cx);
+        let Some(drawn) = model.attention.iter().find(|drawn| drawn.id == row) else {
+            return;
+        };
+        if let Some(group) = drawn.row.group {
+            let member = self.groups.entry(drawn.cluster.clone()).or_default();
+            member.groups.insert(drawn.row.id.clone(), !group.open);
+            cx.notify();
+        }
+    }
+
+    /// Draws more of `list` (see [`Opened::more`]); a root cause is named by its row here.
+    pub(in crate::ui) fn show_more(&mut self, list: &str, cx: &mut Context<Self>) {
+        if matches!(list, ATTENTION_LIST | STORES_LIST) {
+            self.opened.more(list);
+        } else {
+            let model = self.model_at(Timestamp::now(), cx);
+            if let Some(drawn) = model.attention.iter().find(|drawn| drawn.id == list) {
+                let member = self.groups.entry(drawn.cluster.clone()).or_default();
+                member.more(&drawn.row.id);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn model_at(&self, now: Timestamp, cx: &App) -> SetModel {
         let facts: Vec<MemberFacts> = self
             .members
@@ -590,14 +725,24 @@ impl ExternalSecretsSetView {
                 shown: member.shown.clone(),
                 source: match &member.access {
                     MemberAccess::Closed(why) => Source::Closed(why.clone()),
-                    MemberAccess::Reading { view, down, .. } => Source::Screen {
-                        model: view.read(cx).model_at(now),
-                        down: down.clone(),
-                    },
+                    MemberAccess::Reading { view, down, .. } => {
+                        // No member can draw more than the whole set does.
+                        let mut opened = self
+                            .groups
+                            .get(&member.cluster)
+                            .cloned()
+                            .unwrap_or_default();
+                        opened.attention = self.opened.attention;
+                        opened.stores = self.opened.stores;
+                        Source::Screen {
+                            model: view.read(cx).model_opened(now, &opened),
+                            down: down.clone(),
+                        }
+                    }
                 },
             })
             .collect();
-        SetModel::build(&facts)
+        SetModel::build(&facts, self.opened.attention, self.opened.stores)
     }
 }
 
@@ -664,11 +809,13 @@ fn members_section(model: &SetModel, theme: &Theme) -> impl IntoElement {
                         div()
                             .w(px(110.))
                             .flex_none()
-                            .text_color(if line.state.counts() {
-                                theme.foreground
-                            } else {
-                                theme.warning
-                            })
+                            .text_color(
+                                if line.state.counts() && line.state != MemberState::PartlyRead {
+                                    theme.foreground
+                                } else {
+                                    theme.warning
+                                },
+                            )
                             .child(line.state.label()),
                     )
                     .child(
@@ -739,33 +886,106 @@ fn attention_section(
     let body = if model.attention.is_empty() {
         note(
             "external-secrets-set-attention-empty",
-            NOTHING_TO_ATTEND.to_owned(),
+            model.empty_text().to_owned(),
             theme.muted_foreground,
         )
         .into_any_element()
     } else {
-        v_flex()
+        let mut list = v_flex()
             .id("external-secrets-set-attention")
             .w_full()
             .min_w_0()
             .gap_px()
-            .child(heading(&ATTENTION_COLUMNS, theme))
-            .children(
-                model
-                    .attention
-                    .iter()
-                    .map(|row| reveals.block(row.id.clone(), attention_row(row, theme), cx)),
-            )
-            .when(model.attention_more > 0, |el| {
-                el.child(note(
-                    "external-secrets-set-attention-more",
-                    format!("And {} more.", model.attention_more),
-                    theme.muted_foreground,
-                ))
-            })
-            .into_any_element()
+            .child(heading(&ATTENTION_COLUMNS, theme));
+        let mut open_group: Option<(&str, usize)> = None;
+        let mut rows = model.attention.iter().peekable();
+        while let Some(row) = rows.next() {
+            let drawn = div()
+                .when(row.row.child, |el| el.pl_4())
+                .child(attention_row(row, theme));
+            list = list.child(reveals.block(row.id.clone(), drawn, cx));
+            if let Some(group) = row.row.group {
+                list = list.child(group_toggle(row, group));
+                open_group = (group.open && group.more > 0).then_some((&row.id, group.more));
+            }
+            if rows.peek().is_none_or(|next| !next.row.child)
+                && let Some((id, more)) = open_group.take()
+            {
+                list = list.child(more_rows(
+                    format!("{id}/more"),
+                    id.to_owned(),
+                    more,
+                    format!("And {more} more."),
+                    theme,
+                ));
+            }
+        }
+        list.when(model.attention_more > 0, |el| {
+            el.child(more_rows(
+                "external-secrets-set-attention-more".to_owned(),
+                ATTENTION_LIST.to_owned(),
+                model.attention_more,
+                left_out_text(model.attention_more, &model.attention_left_out),
+                theme,
+            ))
+        })
+        .into_any_element()
     };
-    section("Needs attention", theme).child(body)
+    section("Needs attention", theme)
+        .children(model.notes.iter().enumerate().map(|(i, text)| {
+            note(
+                ("external-secrets-set-note", i),
+                text.clone(),
+                theme.muted_foreground,
+            )
+        }))
+        .child(body)
+}
+
+/// Shows or hides what is behind the root cause `row`.
+fn group_toggle(row: &SetAttention, group: Group) -> impl IntoElement + use<> {
+    let label = group.toggle_label();
+    h_flex().pl_4().child(
+        Button::new(SharedString::from(format!("{}/toggle", row.id)))
+            .label(label.clone())
+            .accessibility_label(format!(
+                "{label} behind {} {} on {}",
+                row.row.kind.kind(),
+                row.row.name,
+                row.shown
+            ))
+            .ghost()
+            .xsmall()
+            .on_click(registry::on_click(ToggleExternalSecretsGroup {
+                row: row.id.clone(),
+            })),
+    )
+}
+
+/// What of `list` is not drawn, and the control that draws more of it.
+fn more_rows(
+    id: String,
+    list: String,
+    more: usize,
+    text: String,
+    theme: &Theme,
+) -> impl IntoElement + use<> {
+    let next = more.min(MAX_ROWS);
+    h_flex()
+        .gap_2()
+        .px_2()
+        .child(note(
+            SharedString::from(id.clone()),
+            text,
+            theme.muted_foreground,
+        ))
+        .child(
+            Button::new(SharedString::from(format!("{id}/show")))
+                .label(format!("Show {next} More"))
+                .ghost()
+                .xsmall()
+                .on_click(registry::on_click(ShowMoreExternalSecrets { list })),
+        )
 }
 
 fn attention_row(row: &SetAttention, theme: &Theme) -> impl IntoElement {
@@ -843,10 +1063,12 @@ fn stores_section(
                     .map(|row| reveals.block(row.id.clone(), store_row(row, theme), cx)),
             )
             .when(model.stores_more > 0, |el| {
-                el.child(note(
-                    "external-secrets-set-stores-more",
-                    format!("And {} more.", model.stores_more),
-                    theme.muted_foreground,
+                el.child(more_rows(
+                    "external-secrets-set-stores-more".to_owned(),
+                    STORES_LIST.to_owned(),
+                    model.stores_more,
+                    left_out_text(model.stores_more, &model.stores_left_out),
+                    theme,
                 ))
             })
             .into_any_element()
@@ -942,15 +1164,7 @@ impl Render for ExternalSecretsSetView {
             ))
         })
         .when_some(read, |el, (counts, attention, stores)| {
-            el.child(counts).child(attention).child(stores).children(
-                model.notes.iter().enumerate().map(|(i, text)| {
-                    note(
-                        ("external-secrets-set-note", i),
-                        text.clone(),
-                        theme.muted_foreground,
-                    )
-                }),
-            )
+            el.child(counts).child(attention).child(stores)
         });
         div()
             .size_full()
