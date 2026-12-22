@@ -459,11 +459,12 @@ impl Workspace {
         let kept = pending.clone();
         let view = cx.weak_entity();
         let cluster = cluster.to_owned();
+        let marks = self.forward_marks(named.forwards(), cx);
         confirm::open_cancellable(
             window,
             cx,
             dialog,
-            self.forward_marks(named.forwards(), cx),
+            marks,
             move |window, cx| {
                 let (pending, named, cluster) = (pending.clone(), named.clone(), cluster.clone());
                 // Dropped unrun (its window gone), `pending` turns the sign-in off.
@@ -622,18 +623,13 @@ impl Workspace {
         );
         let view = cx.weak_entity();
         let again = Rc::new(again);
-        confirm::open_marked(
-            window,
-            cx,
-            dialog,
-            self.forward_marks(named.forwards(), cx),
-            move |window, cx| {
-                let (again, named) = (again.clone(), named.clone());
-                let _ = view.update(cx, |_, cx| {
-                    cx.defer_in(window, move |ws, window, cx| again(ws, &named, window, cx));
-                });
-            },
-        );
+        let marks = self.forward_marks(named.forwards(), cx);
+        confirm::open_marked(window, cx, dialog, marks, move |window, cx| {
+            let (again, named) = (again.clone(), named.clone());
+            let _ = view.update(cx, |_, cx| {
+                cx.defer_in(window, move |ws, window, cx| again(ws, &named, window, cx));
+            });
+        });
         true
     }
 
@@ -664,26 +660,20 @@ impl Workspace {
         );
         let view = cx.weak_entity();
         let context = context.to_owned();
-        confirm::open_marked(
-            window,
-            cx,
-            dialog,
-            self.forward_marks(named.forwards(), cx),
-            move |window, cx| {
-                let (then, named, context) = (then.clone(), named.clone(), context.clone());
-                let _ = view.update(cx, |_, cx| {
-                    cx.defer_in(window, move |ws, window, cx| {
-                        match ws.ask_before_alert_switch(&context, &named, window, cx, then.clone())
-                        {
-                            Ok(true) => {}
-                            // Outside the workspace's update: the activation reads other entities.
-                            Ok(false) => cx.defer(move |cx| then(cx)),
-                            Err(why) => ws.refuse(why, cx),
-                        }
-                    });
+        let marks = self.forward_marks(named.forwards(), cx);
+        confirm::open_marked(window, cx, dialog, marks, move |window, cx| {
+            let (then, named, context) = (then.clone(), named.clone(), context.clone());
+            let _ = view.update(cx, |_, cx| {
+                cx.defer_in(window, move |ws, window, cx| {
+                    match ws.ask_before_alert_switch(&context, &named, window, cx, then.clone()) {
+                        Ok(true) => {}
+                        // Outside the workspace's update: the activation reads other entities.
+                        Ok(false) => cx.defer(move |cx| then(cx)),
+                        Err(why) => ws.refuse(why, cx),
+                    }
                 });
-            },
-        );
+            });
+        });
         Ok(true)
     }
 

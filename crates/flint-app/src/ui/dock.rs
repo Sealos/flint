@@ -41,7 +41,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::cluster_chip::{ClusterChip, TabMark, cluster_chip};
-use super::cluster_tag::{ClusterMark, tag_mark, tag_text};
+use super::cluster_tag::{tag_mark, tag_text};
 use super::compare::CompareView;
 use super::confirm::{self, DialogText};
 pub use super::dock_model::TabStatus;
