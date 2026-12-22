@@ -20,10 +20,10 @@ impl Workspace {
         let model = self.model.read(cx);
         let marks: Vec<(u64, TabMark)> = dock
             .clusters()
-            .map(|(id, cluster, repointed)| {
+            .map(|(id, cluster, shell)| {
                 let mark = TabMark {
-                    mark: Some(ClusterMark::of_session(model, cluster)),
-                    elsewhere: self.elsewhere(cluster, repointed, cx),
+                    mark: Some(ClusterMark::of_session(model, cluster, shell)),
+                    elsewhere: self.elsewhere(cluster, cx),
                 };
                 (id, mark)
             })
@@ -34,17 +34,39 @@ impl Workspace {
         self.dock.update(cx, |dock, cx| dock.set_marks(marks, cx));
     }
 
+    /// The marks a question about what runs on `contexts` shows, read as it is drawn.
+    pub(super) fn running_marks(
+        &self,
+        contexts: Vec<String>,
+    ) -> impl Fn(&App) -> Vec<ClusterMark> + use<> {
+        let dock = self.dock.downgrade();
+        move |cx| {
+            dock.upgrade()
+                .map_or_else(Vec::new, |dock| dock.read(cx).running_marks(&contexts, cx))
+        }
+    }
+
+    /// [`Self::running_marks`] of the port forwards in `groups`.
+    pub(super) fn forward_marks(
+        &self,
+        groups: &[(String, Vec<String>)],
+    ) -> impl Fn(&App) -> Vec<ClusterMark> + use<> {
+        self.running_marks(groups.iter().map(|(cluster, _)| cluster.clone()).collect())
+    }
+
     /// How `cluster` differs from what is selected in the main area, if it does. In a set the
     /// selected row's cluster counts, and with none selected, its members. With nothing selected
-    /// there is nothing to differ from.
-    fn elsewhere(&self, cluster: &TabCluster, repointed: bool, cx: &App) -> Option<Elsewhere> {
-        let other = |context: &str| repointed || context != cluster.context;
+    /// there is nothing to differ from. By the server the context points at now, so one pointed
+    /// elsewhere and back is the same cluster again.
+    fn elsewhere(&self, cluster: &TabCluster, cx: &App) -> Option<Elsewhere> {
+        let moved = || !cluster.is_at(self.shown_server(&cluster.context, cx).as_deref());
+        let other = |context: &str| context != cluster.context || moved();
         if self.sets.is_open() {
             return match &self.detail {
                 Some(detail) => {
                     other(&detail.read(cx).object().cluster).then_some(Elsewhere::Object)
                 }
-                None => (repointed || self.sets.member(&cluster.context).is_none())
+                None => (self.sets.member(&cluster.context).is_none() || moved())
                     .then_some(Elsewhere::Set),
             };
         }
@@ -200,7 +222,7 @@ mod tests {
         t.wait_for_element(cx, "close-shell-description").await;
         draw(cx, &t);
         let mark = t.label(cx, ("confirm-cluster-mark", 0usize)).unwrap();
-        assert!(mark.starts_with("kind-alpha: colour tag Red, "), "{mark}");
+        assert_eq!(mark, "kind-alpha: colour tag Red");
     }
 
     // covers UP-42: a shell keeps the tag of the server it runs on. Its context's new server has
@@ -212,11 +234,96 @@ mod tests {
         tag_alpha(cx, &t, Some("red")).await;
         t.model.read_with(cx, |model, _| {
             let old = TabCluster::new("kind-alpha", Some("https://127.0.0.1:1"));
-            let mark = super::ClusterMark::of_session(model, &old);
+            let mark = super::ClusterMark::of_session(model, &old, true);
             assert_eq!(mark.tag, None);
             let now = TabCluster::new("kind-alpha", Some(&t.server));
-            let mark = super::ClusterMark::of_session(model, &now);
+            let mark = super::ClusterMark::of_session(model, &now, true);
             assert_eq!(mark.tag, Some(ClusterTag::Red));
         });
+    }
+
+    /// Points kind-alpha at `server`, as a kubeconfig reload does.
+    fn point_alpha_at(cx: &mut TestAppContext, t: &TestWorkspace, server: &str) {
+        t.model.update(cx, |model, cx| {
+            let mut clusters = model.clusters.iter_mut();
+            let alpha = clusters.find(|c| c.info.name == "kind-alpha").unwrap();
+            alpha.info.server = Some(server.to_owned());
+            cx.notify();
+        });
+        draw(cx, t);
+    }
+
+    // covers UP-42: a context pointed at another server under a live shell takes its colour with
+    // it, and the toolbar says the shell is elsewhere only while the context is.
+    #[gpui_kit::test]
+    async fn a_re_pointed_live_shell_wears_no_other_servers_colour(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
+        t.activate(cx, "kind-alpha").await;
+        t.stop_core_events(cx);
+        let (shell, fake) = open_fake_shell(cx, &t);
+        draw(cx, &t);
+        assert_eq!(t.label(cx, "terminal-elsewhere"), None);
+
+        // The other server has a tag of its own; the shell's has none.
+        point_alpha_at(cx, &t, "https://127.0.0.1:7443");
+        tag_alpha(cx, &t, Some("blue")).await;
+        assert!(fake.is_closed(), "its session ended");
+        assert_eq!(chip_tag(cx, &t, ("dock-tab-cluster", shell as usize)), None);
+        assert!(t.find(cx, "terminal-cluster-tag").is_none());
+        assert_eq!(
+            t.label(cx, "terminal-elsewhere").as_deref(),
+            Some("Not the selected cluster")
+        );
+
+        let server = t.server.clone();
+        point_alpha_at(cx, &t, &server);
+        assert_eq!(t.label(cx, "terminal-elsewhere"), None, "it points back");
+    }
+
+    // covers UP-42: the open tab list shows each tab's tag, and follows a change.
+    #[gpui_kit::test]
+    async fn the_open_tab_list_follows_the_tag(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
+        t.activate(cx, "kind-alpha").await;
+        let (shell, _fake) = open_fake_shell(cx, &t);
+        tag_alpha(cx, &t, Some("red")).await;
+        t.dispatch(cx, "dock::ShowTabList", json!(null)).unwrap();
+        draw(cx, &t);
+        let tag = ("dock-tab-list-tag", shell as usize);
+        assert_eq!(t.label(cx, tag).as_deref(), Some("Colour tag: Red"));
+        tag_alpha(cx, &t, Some("blue")).await;
+        assert_eq!(t.label(cx, tag).as_deref(), Some("Colour tag: Blue"));
+        tag_alpha(cx, &t, None).await;
+        assert!(t.find(cx, tag).is_none());
+    }
+
+    // covers UP-42, UP-54: Lock Again leaves an open shell taking input, so a question about it
+    // never shows a lock as if it did not.
+    #[gpui_kit::test]
+    async fn a_locked_clusters_open_shell_is_not_called_read_only(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.toml"),
+            "protect_local_clusters = true\n",
+        )
+        .unwrap();
+        let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
+        t.activate(cx, "kind-alpha").await;
+        let locked = t
+            .model
+            .read_with(cx, |model, _| model.protection_of("kind-alpha"));
+        assert_eq!(locked, flint_core::Protection::Protected);
+        let (shell, _fake) = open_fake_shell(cx, &t);
+        draw(cx, &t);
+        t.dispatch(cx, "dock::CloseTab", json!({"tab": shell}))
+            .unwrap();
+        t.wait_for_element(cx, "close-shell-description").await;
+        draw(cx, &t);
+        assert_eq!(
+            t.label(cx, ("confirm-cluster-mark", 0usize)).as_deref(),
+            Some("kind-alpha: no colour tag, locked, but this shell still takes input")
+        );
     }
 }

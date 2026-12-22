@@ -6228,3 +6228,39 @@ async fn bottom_sidebar_controls_are_labelled_and_reached_in_focus_order(cx: &mu
         "Enter on New Cluster Set did not connect to a cluster"
     );
 }
+
+// covers UP-42: with a set open the shell's toolbar compares with the selected row's cluster, and
+// with none selected, with the set's members.
+#[gpui_kit::test]
+async fn a_shell_beside_a_set_says_where_it_stands(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_quiet_workspace(cx, dir.path()).await;
+    for cluster in ["kind-alpha", "kind-beta"] {
+        connect(cx, &t, cluster);
+    }
+    open_both(cx, &t).await;
+    let (_, _fake) = crate::ui::support_tests::open_fake_shell(cx, &t);
+    let says = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        t.label(cx, "terminal-elsewhere")
+    };
+    assert_eq!(says(cx), None, "its cluster is a member");
+    select_row(cx, &t, "kind-beta");
+    assert_eq!(
+        says(cx).as_deref(),
+        Some("Not the selected object's cluster")
+    );
+    select_row(cx, &t, "kind-alpha");
+    assert_eq!(says(cx), None);
+    t.dispatch(cx, "resource_list::CloseDetail", Value::Null)
+        .unwrap();
+    t.workspace.update(cx, |ws, cx| {
+        let run = ws.sets.running.as_mut().unwrap();
+        run.members
+            .retain(|member| member.context() != "kind-alpha");
+        cx.notify();
+    });
+    assert_eq!(says(cx).as_deref(), Some("Not in the open set"));
+}

@@ -72,6 +72,16 @@ pub fn tag_strip(id: &'static str, tag: ClusterTag, theme: &Theme) -> impl IntoE
         .test_support()
 }
 
+/// What a mark is about, when it is a session already open and not a write: whether Flint may
+/// change the cluster now says nothing about it, so its mark shows no such thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Session {
+    /// A shell on the context's cluster as it is now. It keeps taking input after Lock Again.
+    Shell,
+    /// Any other session, or one whose context points elsewhere now.
+    Other,
+}
+
 /// What a write confirmation shows of a cluster it would change: its colour tag and whether
 /// Flint may change it now. For display only: the core's gate decides, whatever this says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +94,8 @@ pub struct ClusterMark {
     pub protection: Protection,
     /// The core refuses writes on the cluster's definition until it can confirm it.
     pub writes_paused: bool,
+    /// The open session it is about; `None` for a write.
+    pub session: Option<Session>,
 }
 
 impl ClusterMark {
@@ -96,25 +108,35 @@ impl ClusterMark {
                 tag: model.cluster_tag(summary),
                 protection: model.protection(summary),
                 writes_paused: model.writes_paused(summary),
+                session: None,
             },
             None => Self::unknown(cluster),
         }
     }
 
-    /// The cluster a session started on `server` runs on. The tag is the one of that server: a
+    /// The cluster a session (`shell`: a shell) opened on `cluster` runs on. The tag is the one of that server: a
     /// context that points elsewhere now shows neither the tag nor the access of its new cluster.
-    pub fn of_session(model: &ClustersModel, cluster: &TabCluster) -> Self {
+    pub fn of_session(model: &ClustersModel, cluster: &TabCluster, shell: bool) -> Self {
         let now = model
             .clusters
             .iter()
             .find(|c| c.info.name == cluster.context);
         if now.is_some_and(|c| cluster.is_at(c.info.server.as_deref())) {
-            return Self::of(model, &cluster.context);
+            let session = if shell {
+                Session::Shell
+            } else {
+                Session::Other
+            };
+            return Self {
+                session: Some(session),
+                ..Self::of(model, &cluster.context)
+            };
         }
         Self {
             tag: model
                 .settings
                 .cluster_tag(&cluster.context, cluster.server.as_deref()),
+            session: Some(Session::Other),
             ..Self::unknown(&cluster.context)
         }
     }
@@ -127,25 +149,43 @@ impl ClusterMark {
             tag: None,
             protection: Protection::Protected,
             writes_paused: false,
+            session: None,
         }
     }
 
-    /// The access the mark shows, in words: as the cluster's header and lock say it.
-    fn access_text(&self) -> &'static str {
-        if self.writes_paused {
-            return "Writes paused";
+    /// This mark in a question about more than one tab, or about none's input.
+    pub fn of_any_session(self) -> Self {
+        Self {
+            session: Some(Session::Other),
+            ..self
         }
-        match self.protection {
-            Protection::Protected => "Protected: read-only",
-            Protection::Local => "On this machine",
-            Protection::Unlocked => "Unlocked until Flint quits",
-            Protection::Trusted => "Trusted",
-        }
+    }
+
+    /// The access the mark shows, in words: as the cluster's header and lock say it. Of an open
+    /// session, only that a lock did not stop it: never a lock alone, which would read as if the
+    /// shell took no input.
+    fn access_text(&self) -> Option<&'static str> {
+        let locked = self.protection == Protection::Protected;
+        Some(match self.session {
+            Some(Session::Shell) if self.writes_paused => {
+                "Writes paused, but this shell still takes input"
+            }
+            Some(Session::Shell) if locked => "Locked, but this shell still takes input",
+            Some(_) => return None,
+            None if self.writes_paused => "Writes paused",
+            None => match self.protection {
+                Protection::Protected => "Protected: read-only",
+                Protection::Local => "On this machine",
+                Protection::Unlocked => "Unlocked until Flint quits",
+                Protection::Trusted => "Trusted",
+            },
+        })
     }
 
     /// The access mark's icon: the cluster lock's, a closed lock while nothing may be written.
     fn icon(&self) -> FlintIcon {
         match self.protection {
+            _ if self.session.is_some() => FlintIcon::LockOpen,
             _ if self.writes_paused => FlintIcon::Lock,
             Protection::Protected => FlintIcon::Lock,
             Protection::Local | Protection::Unlocked => FlintIcon::LockOpen,
@@ -158,6 +198,12 @@ impl ClusterMark {
         let tag = self.tag.map_or("no colour tag".to_owned(), |tag| {
             format!("colour tag {}", tag.label())
         });
+        if self.session.is_some() {
+            return match self.access_text() {
+                Some(access) => format!("{}: {tag}, {}", self.shown, access.to_lowercase()),
+                None => format!("{}: {tag}", self.shown),
+            };
+        }
         let access = match self.protection {
             _ if self.writes_paused => "writes paused",
             Protection::Protected => "protected: read-only",
@@ -212,6 +258,7 @@ pub(in crate::ui) fn mark_chip(
     theme: &Theme,
 ) -> impl IntoElement + use<> {
     let access_color = match mark.protection {
+        _ if mark.session.is_some() => theme.warning,
         _ if mark.writes_paused => theme.foreground,
         Protection::Protected => theme.foreground,
         Protection::Unlocked => theme.warning,
@@ -251,19 +298,21 @@ pub(in crate::ui) fn mark_chip(
                     .child(tag.label()),
             )
         })
-        .child(
-            Icon::new(mark.icon())
-                .xsmall()
-                .flex_none()
-                .text_color(access_color),
-        )
-        .child(
-            div()
-                .flex_none()
-                .whitespace_nowrap()
-                .text_color(access_color)
-                .child(mark.access_text()),
-        )
+        .when_some(mark.access_text(), |el, access| {
+            el.child(
+                Icon::new(mark.icon())
+                    .xsmall()
+                    .flex_none()
+                    .text_color(access_color),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(access_color)
+                    .child(access),
+            )
+        })
         .test_support()
 }
 
@@ -397,7 +446,7 @@ mod tests {
     fn a_cluster_mark_says_its_tag_and_protection() {
         use flint_core::protection::Protection;
 
-        use super::ClusterMark;
+        use super::{ClusterMark, Session};
 
         let mark = |tag, protection, writes_paused| ClusterMark {
             cluster: "prod".into(),
@@ -405,6 +454,7 @@ mod tests {
             tag,
             protection,
             writes_paused,
+            session: None,
         };
         let cases = [
             (
@@ -430,6 +480,37 @@ mod tests {
         ];
         for (mark, label) in cases {
             assert_eq!(mark.label(), label);
+        }
+        // Of an open session it never says a lock that does not hold it back.
+        let session = |session, protection, writes_paused| {
+            let mark = ClusterMark {
+                session: Some(session),
+                ..mark(Some(ClusterTag::Red), protection, writes_paused)
+            };
+            mark.label()
+        };
+        for (protection, writes_paused, said) in [
+            (Protection::Trusted, false, ""),
+            (Protection::Unlocked, false, ""),
+            (
+                Protection::Protected,
+                false,
+                ", locked, but this shell still takes input",
+            ),
+            (
+                Protection::Trusted,
+                true,
+                ", writes paused, but this shell still takes input",
+            ),
+        ] {
+            assert_eq!(
+                session(Session::Shell, protection, writes_paused),
+                format!("prod: colour tag Red{said}")
+            );
+            assert_eq!(
+                session(Session::Other, protection, writes_paused),
+                "prod: colour tag Red"
+            );
         }
         // A custom name is what the mark shows; its tooltip still says the context.
         let named = ClusterMark {
@@ -469,6 +550,7 @@ mod tests {
                 tag: Some(ClusterTag::Red),
                 protection: Protection::Protected,
                 writes_paused: false,
+                session: None,
             };
             let node = node_of(mark_chip("mark".into(), &mark, true, &theme)).expect("a node");
             assert_eq!(node.role(), Role::Label);

@@ -173,7 +173,10 @@ impl Workspace {
             &port_forward_view::describe_forwards(&groups),
             watched,
         );
-        confirm::open(window, cx, dialog, move |window, cx| {
+        let mut contexts: Vec<String> = groups.iter().map(|(named, _)| named.clone()).collect();
+        contexts.push(cluster.clone());
+        let marks = self.running_marks(contexts);
+        confirm::open_marked(window, cx, dialog, marks, move |window, cx| {
             let (cluster, named) = (cluster.clone(), named.clone());
             let _ = view.update(cx, |_, cx| {
                 cx.defer_in(window, move |ws, window, cx| {

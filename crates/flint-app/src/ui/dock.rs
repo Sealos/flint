@@ -41,7 +41,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::cluster_chip::{ClusterChip, TabMark, cluster_chip};
-use super::cluster_tag::{tag_mark, tag_text};
+use super::cluster_tag::{ClusterMark, tag_mark, tag_text};
 use super::compare::CompareView;
 use super::confirm::{self, DialogText};
 pub use super::dock_model::TabStatus;
@@ -807,9 +807,37 @@ impl Dock {
         }
     }
 
-    /// Each tab's id, cluster, and whether its context was re-pointed since it opened.
+    /// Each tab that runs on one cluster: its id, that cluster, and whether it is a shell. A
+    /// merged log and a comparison read several, so neither wears one's colour.
     pub fn clusters(&self) -> impl Iterator<Item = (u64, &TabCluster, bool)> {
-        self.tabs.iter().map(|t| (t.id, &t.cluster, t.repointed))
+        self.tabs
+            .iter()
+            .filter(|t| !matches!(t.tab, DockTab::SetLogs(_) | DockTab::Compare(_)))
+            .map(|t| (t.id, &t.cluster, matches!(t.tab, DockTab::Shell(_))))
+    }
+
+    /// The marks of the clusters among `contexts` that tabs with something running are on, for a
+    /// question that ends it.
+    pub fn running_marks(&self, contexts: &[String], cx: &App) -> Vec<ClusterMark> {
+        let mut marks: Vec<ClusterMark> = Vec::new();
+        for tab in &self.tabs {
+            let running = match &tab.tab {
+                DockTab::Shell(view) => view.read(cx).is_live(),
+                DockTab::Forwards(view) => view.read(cx).has_running(),
+                DockTab::Logs(_) => true,
+                _ => false,
+            };
+            if !running || !contexts.contains(&tab.cluster.context.to_string()) {
+                continue;
+            }
+            let mark = tab.mark.mark.clone().map(ClusterMark::of_any_session);
+            marks.extend(mark.filter(|mark| !marks.contains(mark)));
+        }
+        marks
+    }
+
+    fn tag_of(&self, id: u64) -> Option<ClusterTag> {
+        self.tabs.iter().find(|t| t.id == id)?.mark.tag()
     }
 
     /// Whether [`Self::set_marks`] with `marks` would change nothing.
@@ -1152,30 +1180,31 @@ impl Dock {
             return;
         }
         self.set_visible(true, false, cx);
-        let entries: Vec<(u64, String, Option<ClusterTag>, bool)> = self
+        let entries: Vec<(u64, String, bool)> = self
             .tabs
             .iter()
             .filter_map(|tab| {
                 let label = self.list_entry(tab.id, cx)?;
-                Some((tab.id, label, tab.mark.tag(), self.active == Some(tab.id)))
+                Some((tab.id, label, self.active == Some(tab.id)))
             })
             .collect();
+        let dock = cx.weak_entity();
         let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             menu_fit::dismiss_when_shrunk(window, cx);
             let menu = menu_fit::fit_menu(menu, window);
             menu_record::record(cx, "dock-tab-list", || {
                 entries
                     .iter()
-                    .map(|(_, label, _, active)| menu_record::Entry {
+                    .map(|(_, label, active)| menu_record::Entry {
                         label: label.clone(),
                         enabled: true,
                         checked: Some(*active),
                     })
                     .collect()
             });
-            entries.iter().fold(menu, |menu, (id, label, tag, active)| {
+            entries.iter().fold(menu, |menu, (id, label, active)| {
                 menu.item(
-                    tab_list_item(label.clone().into(), *tag)
+                    tab_list_item(dock.clone(), *id, label.clone().into())
                         .checked(*active)
                         .on_click(registry::on_click(ActivateTab { tab: *id })),
                 )
@@ -1489,16 +1518,20 @@ impl Dock {
     }
 }
 
-/// A tab's entry in the tab list, with its cluster's colour tag if it has one.
-fn tab_list_item(label: SharedString, tag: Option<ClusterTag>) -> PopupMenuItem {
-    let Some(tag) = tag else {
-        return PopupMenuItem::new(label);
-    };
+/// Tab `id`'s entry in the open tab list, with its cluster's colour tag as it is now.
+fn tab_list_item(dock: WeakEntity<Dock>, id: u64, label: SharedString) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
+        let tag = dock.upgrade().and_then(|dock| dock.read(cx).tag_of(id));
         h_flex()
             .gap_2()
             .items_center()
-            .child(tag_mark("dock-tab-list-tag", tag, cx.theme()))
+            .when_some(tag, |el, tag| {
+                el.child(tag_mark(
+                    ("dock-tab-list-tag", id as usize),
+                    tag,
+                    cx.theme(),
+                ))
+            })
             .child(menu_fit::wrapped_label(label.clone()))
     })
 }

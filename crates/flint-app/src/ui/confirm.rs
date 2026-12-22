@@ -185,17 +185,19 @@ pub(in crate::ui) fn open_with_closing(
     open_dialog(window, cx, dialog, 0, content, None, guards, |_, _| true);
 }
 
-/// [`open`], telling `on_cancel` when it is cancelled (Cancel, Escape, or Enter, which cancels a
+/// [`open_marked`], telling `on_cancel` when it is cancelled (Cancel, Escape, or Enter, which cancels a
 /// [`DialogText::default_cancel`] one). Closing any other way, as with its window, tells neither:
 /// a caller that must act unless cancelled watches for that itself.
 pub(in crate::ui) fn open_cancellable(
     window: &mut Window,
     cx: &mut App,
     dialog: DialogText,
+    marks: impl Fn(&App) -> Vec<ClusterMark> + 'static,
     on_ok: impl Fn(&mut Window, &mut App) + 'static,
     on_cancel: impl Fn() + 'static,
 ) {
     let guards = Guards {
+        marks: Some(Rc::new(marks)),
         cancelled: Some(Rc::new(on_cancel)),
         ..Guards::default()
     };
@@ -2080,6 +2082,7 @@ mod tests {
             tag,
             protection,
             writes_paused: false,
+            session: None,
         };
         let one = ConnectionGuard::always().showing(vec![mark(
             "prod",
