@@ -471,34 +471,47 @@ async fn up_129_a_repointed_context_refuses_the_pinned_reads() {
         .kinds()
         .cloned()
         .unwrap();
+    // The core reads the operator's kinds and their targets on each server it connects to, for its
+    // problems. Once its watches run, every new list of them is a pinned read's, and it never asks
+    // for a Secret no ExternalSecret names.
+    watching_the_operator(&server).await;
+    const ONLY_PINNED: &str = "asked-for-by-the-pinned-read-only";
+    let pinned = |server: &FakeApiServer| {
+        server
+            .requests()
+            .iter()
+            .filter(|r| {
+                (r.verb == Verb::List && r.path.contains(GROUP)) || r.path.ends_with(ONLY_PINNED)
+            })
+            .count()
+    };
 
+    let before = pinned(&server);
     let lists = core
         .handle
         .external_secrets(CONTEXT, &pin, kinds.clone())
         .await
         .unwrap();
     assert_eq!(lists.external_secrets.items().len(), 4);
-    let targets = targets_to_check(&lists.external_secrets);
+    assert_eq!(pinned(&server), before + EsKind::ALL.len());
+    let mut targets = targets_to_check(&lists.external_secrets);
+    targets.insert(("shop".to_owned(), ONLY_PINNED.to_owned()));
     let secrets = core
         .handle
         .external_secret_targets(CONTEXT, &pin, targets.clone())
         .await
         .unwrap();
     assert_eq!(secrets.unknown().count(), 0);
+    assert_eq!(pinned(&server), before + EsKind::ALL.len() + 1);
 
     let other = start_with_operator(&dir.path().join("other")).await;
     other
         .write_kubeconfig(&core.dir.path().join("kubeconfig"), None)
         .unwrap();
     core.handle.reload_kubeconfig().await.unwrap();
-    let operator = |server: &FakeApiServer| {
-        server
-            .requests()
-            .iter()
-            .filter(|r| r.path.contains(GROUP) || r.path.ends_with("/secrets"))
-            .count()
-    };
-    let asked_before = operator(&server);
+    // The new server is connected and read by now, so a read that ignored its pin would reach it.
+    watching_the_operator(&other).await;
+    let asked = (pinned(&server), pinned(&other));
     assert_eq!(
         core.handle
             .external_secrets(CONTEXT, &pin, kinds)
@@ -513,8 +526,7 @@ async fn up_129_a_repointed_context_refuses_the_pinned_reads() {
             .unwrap_err(),
         PinnedReadError::Changed
     );
-    assert_eq!(operator(&other), 0, "nothing was asked of the new server");
-    assert_eq!(operator(&server), asked_before);
+    assert_eq!((pinned(&server), pinned(&other)), asked, "nothing was sent");
 }
 
 /// The core's pin for `context`, from the cluster list a reload sends.
