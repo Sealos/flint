@@ -680,6 +680,19 @@ impl TestWorkspace {
         .await;
     }
 
+    /// Waits until only `left` dialogs are drawn (1 for a confirmation closed over Settings, 0
+    /// otherwise): the others are closed and their closing animation has ended. A dialog that
+    /// is leaving stays drawn, so a click or a lookup could still find it beside the next one.
+    pub async fn wait_for_closed_dialog(&self, cx: &mut TestAppContext, left: usize) {
+        cx.wait_for(self.window, WAIT, move |window, cx| {
+            window.render_frame(cx);
+            // gpui-component draws each dialog as an element of this id.
+            window.find_all("dialog").len() == left
+        })
+        .await;
+        cx.run_until_parked();
+    }
+
     /// The label of the element `id` (a button's text).
     pub fn label(&self, cx: &mut TestAppContext, id: impl Into<ElementId>) -> Option<String> {
         self.find(cx, id)?.label().map(str::to_owned)

@@ -4,6 +4,11 @@
 
 use std::time::Duration;
 
+#[cfg(test)]
+pub(crate) use fake::now;
+#[cfg(not(test))]
+pub(crate) use read as now;
+
 /// It goes on during sleep, and no change of the date or time moves it.
 #[cfg(target_vendor = "apple")]
 const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC_RAW;
@@ -12,7 +17,7 @@ const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
 
 /// The time since some fixed moment before now, sleep included; only the difference of two means
 /// anything. `None` if the system does not say.
-pub(crate) fn now() -> Option<Duration> {
+pub(crate) fn read() -> Option<Duration> {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -24,6 +29,44 @@ pub(crate) fn now() -> Option<Duration> {
     let seconds = u64::try_from(time.tv_sec).ok()?;
     let nanos = u32::try_from(time.tv_nsec).ok()?;
     Some(Duration::new(seconds, nanos))
+}
+
+/// What a test makes of the clock, on its own thread only.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static SLEPT: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        static UNREADABLE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn now() -> Option<Duration> {
+        let now = super::read().filter(|_| !UNREADABLE.get())?;
+        Some(now + SLEPT.get())
+    }
+
+    /// The computer sleeps for `time`: only this clock goes on.
+    pub(crate) fn sleep(time: Duration) {
+        SLEPT.set(SLEPT.get() + time);
+    }
+
+    /// The clock can't be read until this is dropped.
+    pub(crate) struct Unreadable(());
+
+    impl Unreadable {
+        pub(crate) fn new() -> Self {
+            UNREADABLE.set(true);
+            Self(())
+        }
+    }
+
+    impl Drop for Unreadable {
+        fn drop(&mut self) {
+            UNREADABLE.set(false);
+        }
+    }
 }
 
 #[cfg(test)]
