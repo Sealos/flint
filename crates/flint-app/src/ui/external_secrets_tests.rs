@@ -1907,3 +1907,37 @@ fn a_tile_says_when_target_secrets_were_not_checked() {
         assert_eq!((tile.targets_unchecked, tile.tone), (true, Tone::Unsure));
     }
 }
+
+// covers UP-129: after a reconnect the old answers about target Secrets count as old until they are
+// asked for again, also when the list they came with failed first. The other kinds are current.
+#[gpui_kit::test]
+async fn old_target_checks_stay_old_until_asked_again(cx: &mut TestAppContext) {
+    let (_, view) = open(cx, Some(Ok(mixed())), true);
+    view.update(cx, |view, cx| view.set_connected(false, cx));
+    view.update(cx, |view, cx| view.set_connected(true, cx));
+    let mut failed = mixed();
+    failed.external_secrets = KindRead::Unreadable(ReadGap::TimedOut);
+    failed.secrets = SecretPresence::default();
+    // As the lists arrive: no target Secret checked with them.
+    let mut listed = mixed();
+    listed.secrets = SecretPresence::default();
+    view.update(cx, |view, cx| {
+        view.take_lists(Ok(failed), now(), cx);
+        view.take_lists(Ok(listed), now(), cx);
+    });
+    let old = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, _| {
+            let model = view.model_at(now());
+            let counts = model.counts.iter().filter(|count| count.out_of_date);
+            (
+                model.stale.is_some(),
+                counts.map(|count| count.kind).collect::<Vec<_>>(),
+            )
+        })
+    };
+    assert_eq!(old(cx), (true, vec![EsKind::ExternalSecret]));
+    view.update(cx, |view, cx| {
+        view.take_targets(Ok(mixed().secrets), cx);
+    });
+    assert_eq!(old(cx), (false, Vec::new()));
+}

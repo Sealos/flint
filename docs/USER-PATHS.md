@@ -1208,7 +1208,8 @@ Deferred until cluster sets are scheduled (#199).
   retried.
 - One refresh covers at most 100. With more behind a store, the next refresh from the open screen takes those left out,
   as its button says ("Refresh Next 50 of 150…"), and its confirmation says how many an earlier one covered or could
-  not refresh. Once all had their turn it starts over. While one runs, no other starts behind the same store.
+  not refresh. Once all had their turn it starts over. While one runs, no
+  other starts behind the same store, and none of its `ExternalSecret`s is refreshed alone.
 - On a protected cluster, or one whose writes are paused, every Refresh is off and the screen says why.
 - Tests: unit, ui, e2e (fake API).
 

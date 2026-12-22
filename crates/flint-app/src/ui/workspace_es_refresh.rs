@@ -148,7 +148,31 @@ impl Workspace {
                     action.namespace, action.name
                 ))
             })?;
+        if let Some(run) = self.running_behind(
+            &asked.cluster,
+            asked.read.pin.server.as_deref(),
+            &target,
+            cx,
+        ) {
+            return Err(ActionError::rejected::<RefreshExternalSecret>(run.busy()));
+        }
         Ok((asked, target))
+    }
+
+    /// The refresh running behind a store that `target` reads from: it may write `target` too.
+    fn running_behind(
+        &self,
+        cluster: &str,
+        server: Option<&str>,
+        target: &RefreshTarget,
+        cx: &App,
+    ) -> Option<&StoreRun> {
+        let view = self.external_secrets.as_ref()?.read(cx);
+        self.store_refreshes.iter().find(|run| {
+            run.cluster == cluster
+                && run.server.as_deref() == server
+                && view.reads_from(target, &run.store)
+        })
     }
 
     /// What [`RefreshExternalSecretsBehindStore`] refreshes: every failing and stale
@@ -355,7 +379,7 @@ impl Workspace {
                 })
                 .collect();
             self.remember_refresh(&run, &batch, &results, cx);
-            let text = nothing_to_refresh_text(&place, &entries);
+            let text = nothing_to_refresh_text(&place, &entries, &batch);
             return confirm::open(window, cx, text, |_, _| {});
         }
         let (text, pinned) = review_text(&place, &entries, &asked.batch);
@@ -537,6 +561,30 @@ fn review_text(place: &Place, entries: &[Entry], batch: &Batch) -> (DialogText, 
             single_line(why).trim_end_matches('.')
         ),
     }));
+    lines.extend(not_included(batch));
+    lines.push(String::new());
+    let pinned = place.lines();
+    let kept = pinned.len();
+    lines.extend(pinned);
+    let text = DialogText {
+        title: format!(
+            "Refresh {} behind {} on {}?",
+            count_of(runnable),
+            confirm::title_name(&single_line(&place.store.name)),
+            confirm::title_name(place.cluster)
+        ),
+        text: lines.join("\n"),
+        ok: "Refresh".to_owned(),
+        cancel: "Cancel".to_owned(),
+        id: "external-secrets-refresh-description",
+        default_cancel: false,
+    };
+    (text, kept)
+}
+
+/// What is behind the store and not in `batch`, and why: one line each.
+fn not_included(batch: &Batch) -> Vec<String> {
+    let mut lines = Vec::new();
     let words = |n: usize| {
         if n == 1 {
             ("is", "it")
@@ -567,29 +615,12 @@ fn review_text(place: &Place, entries: &[Entry], batch: &Batch) -> (DialogText, 
             batch.not_refreshed
         ));
     }
-    lines.push(String::new());
-    let pinned = place.lines();
-    let kept = pinned.len();
-    lines.extend(pinned);
-    let text = DialogText {
-        title: format!(
-            "Refresh {} behind {} on {}?",
-            count_of(runnable),
-            confirm::title_name(&single_line(&place.store.name)),
-            confirm::title_name(place.cluster)
-        ),
-        text: lines.join("\n"),
-        ok: "Refresh".to_owned(),
-        cancel: "Cancel".to_owned(),
-        id: "external-secrets-refresh-description",
-        default_cancel: false,
-    };
-    (text, kept)
+    lines
 }
 
 /// What a store refresh none of whose targets could be reviewed says, instead of a
 /// confirmation.
-fn nothing_to_refresh_text(place: &Place, entries: &[Entry]) -> DialogText {
+fn nothing_to_refresh_text(place: &Place, entries: &[Entry], batch: &Batch) -> DialogText {
     let mut lines: Vec<String> = entries
         .iter()
         .map(|entry| {
@@ -600,14 +631,20 @@ fn nothing_to_refresh_text(place: &Place, entries: &[Entry]) -> DialogText {
             )
         })
         .collect();
+    lines.extend(not_included(batch));
     lines.push(String::new());
     lines.extend(place.lines());
+    let on = format!(
+        "behind {} on {}",
+        confirm::title_name(&single_line(&place.store.name)),
+        confirm::title_name(place.cluster)
+    );
     DialogText {
-        title: format!(
-            "Nothing behind {} on {} can be refreshed",
-            confirm::title_name(&single_line(&place.store.name)),
-            confirm::title_name(place.cluster)
-        ),
+        title: match entries.len() {
+            _ if !batch.is_part() => format!("Nothing {on} can be refreshed"),
+            1 => format!("This ExternalSecret {on} cannot be refreshed"),
+            n => format!("None of these {} {on} can be refreshed", count_of(n)),
+        },
         text: lines.join("\n"),
         ok: "OK".to_owned(),
         cancel: String::new(),

@@ -269,6 +269,7 @@ fn batch(left_out: usize, refreshed: usize, not_refreshed: usize) -> Batch {
         left_out,
         refreshed,
         not_refreshed,
+        starts_round: refreshed + not_refreshed == 0,
     }
 }
 
@@ -282,6 +283,7 @@ fn nothing_to_refresh_says_why_with_only_ok() {
     let text = nothing_to_refresh_text(
         &place(&store),
         &[listed("api", Some("cannot patch externalsecrets"), &[])],
+        &batch(0, 0, 0),
     );
     assert_eq!(text.title, "Nothing behind aws on prod can be refreshed");
     assert_eq!(text.cancel, "", "a notice, not a confirmation");
@@ -290,6 +292,23 @@ fn nothing_to_refresh_says_why_with_only_ok() {
             .starts_with("shop/api: cannot patch externalsecrets.")
     );
     assert!(text.text.ends_with("Store: ClusterSecretStore aws"));
+
+    // Only the first batch was refused: the rest is not said to be.
+    let refused = [
+        listed("api", Some("cannot patch externalsecrets"), &[]),
+        listed("web", Some("cannot patch externalsecrets"), &[]),
+    ];
+    let text = nothing_to_refresh_text(&place(&store), &refused, &batch(50, 0, 0));
+    assert_eq!(
+        text.title,
+        "None of these 2 ExternalSecrets behind aws on prod can be refreshed"
+    );
+    assert!(
+        text.text
+            .contains("50 more behind this store are not included"),
+        "{}",
+        text.text
+    );
 }
 
 // covers UP-131: the results say what became of each target, a partial failure included.
@@ -801,6 +820,13 @@ async fn a_confirmed_refresh_is_remembered_and_runs_alone(cx: &mut TestAppContex
         format!("{refused:?}").contains("still running"),
         "{refused:?}"
     );
+    let one = json!({"namespace": "demo", "name": "es000", "cluster": CONTEXT,
+                     "server": api.url()});
+    let refused = t.dispatch(cx, ONE, one.clone()).unwrap_err();
+    assert!(
+        format!("{refused:?}").contains("still running"),
+        "one it covers is not refreshed beside it: {refused:?}"
+    );
     held.release();
     t.wait_for_element(cx, "external-secrets-refresh-results")
         .await;
@@ -812,7 +838,9 @@ async fn a_confirmed_refresh_is_remembered_and_runs_alone(cx: &mut TestAppContex
     assert_eq!((next.targets.len(), next.refreshed), (1, MAX_TARGETS));
     assert_eq!(next.targets[0].name, format!("es{MAX_TARGETS:03}"));
     let action = serde_json::from_value(args).unwrap();
+    let one = serde_json::from_value(one).unwrap();
     t.workspace.read_with(cx, |ws, cx| {
         assert!(ws.refresh_store_targets(&action, cx).is_ok(), "it ended");
+        assert!(ws.refresh_one_target(&one, cx).is_ok());
     });
 }

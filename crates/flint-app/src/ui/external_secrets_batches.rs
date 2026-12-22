@@ -18,17 +18,20 @@ pub struct Batch {
     pub refreshed: usize,
     /// Not included, as an earlier batch of this round could not refresh them.
     pub not_refreshed: usize,
+    /// No round was under way for the store, or every target failing now had its turn in it.
+    pub starts_round: bool,
 }
 
 impl Batch {
-    /// Whether it is the first of a round: no target had its turn yet.
-    fn starts_round(&self) -> bool {
-        self.refreshed + self.not_refreshed == 0
+    /// Whether it is not everything behind the store: some come later, or had their turn.
+    pub fn is_part(&self) -> bool {
+        self.left_out + self.refreshed + self.not_refreshed > 0
     }
 }
 
-/// The stores being refreshed in batches, and the targets that had their turn in the round under
-/// way, each with whether its refresh was asked for. Kept with the open screen only.
+/// The stores with a round under way, and the targets that had their turn in it, each with whether
+/// its refresh was asked for. The round goes on though all of those recovered: it ends when every
+/// target failing now had its turn. Kept with the open screen only.
 #[derive(Debug, Default)]
 pub struct Batches(BTreeMap<StoreKey, BTreeMap<RefreshTarget, bool>>);
 
@@ -50,6 +53,7 @@ impl Batches {
                 None => true,
             });
         }
+        let starts_round = !self.0.contains_key(store) || rest.is_empty();
         if rest.is_empty() {
             (rest, refreshed, not_refreshed) = (targets, 0, 0);
         }
@@ -60,6 +64,7 @@ impl Batches {
             left_out,
             refreshed,
             not_refreshed,
+            starts_round,
         }
     }
 
@@ -71,11 +76,11 @@ impl Batches {
         batch: &Batch,
         results: &[(RefreshTarget, RefreshResult)],
     ) {
-        if batch.starts_round() {
+        if batch.starts_round {
             self.0.remove(store);
         }
         let waiting = results.iter().any(|(_, result)| !tried(result));
-        if batch.left_out == 0 && (batch.starts_round() || !waiting) {
+        if batch.left_out == 0 && (batch.starts_round || !waiting) {
             self.0.remove(store);
             return;
         }
@@ -170,6 +175,22 @@ mod tests {
         assert_eq!(
             batches.next(&store(), targets(0..200)).targets,
             targets(100..200)
+        );
+    }
+
+    // covers UP-131: a round goes on though its whole first batch recovered, so the last targets do
+    // not wait behind that batch when it fails again.
+    #[test]
+    fn a_round_goes_on_when_its_first_batch_recovered() {
+        let mut batches = Batches::default();
+        let first = batches.next(&store(), targets(0..250));
+        batches.went_through(&store(), &first, &run(&first));
+        let second = batches.next(&store(), targets(100..250));
+        assert_eq!(second.targets, targets(100..200));
+        batches.went_through(&store(), &second, &run(&second));
+        assert_eq!(
+            batches.next(&store(), targets(0..250)).targets,
+            targets(200..250)
         );
     }
 

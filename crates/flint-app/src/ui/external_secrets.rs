@@ -1368,7 +1368,8 @@ impl ExternalSecretsView {
                     loaded.inventory.secrets.exists(namespace, name).is_some()
                 });
                 self.lists_outdated = false;
-                if checked {
+                // Answers kept with an old list were not asked for again.
+                if checked && !loaded.kept.contains_key(&EsKind::ExternalSecret) {
                     self.targets_outdated = false;
                 }
                 self.loaded = Some(loaded);
@@ -1504,6 +1505,18 @@ impl ExternalSecretsView {
             })
     }
 
+    /// Whether the `ExternalSecret` `target` reads from `store`, as last read.
+    pub(in crate::ui) fn reads_from(&self, target: &RefreshTarget, store: &StoreKey) -> bool {
+        self.loaded.as_ref().is_some_and(|loaded| {
+            let mut listed = loaded.inventory.external_secrets.items().iter();
+            listed.any(|es| {
+                es.namespace == target.namespace
+                    && es.name == target.name
+                    && es.stores.contains(store)
+            })
+        })
+    }
+
     /// What the next refresh behind `store` covers, as last read ([`Batches::next`]).
     pub(in crate::ui) fn behind_store(&self, store: &StoreKey) -> Batch {
         let targets = self.loaded.as_ref().map_or_else(Vec::new, |loaded| {
@@ -1597,7 +1610,6 @@ impl ExternalSecretsView {
                 }
                 if (self.lists_outdated || self.targets_outdated) && model.stale.is_none() {
                     model.stale = Some(NOT_READ_SINCE.to_owned());
-                    model.mark_counts_out_of_date();
                 }
             }
             let unread: Vec<EsKind> = self
