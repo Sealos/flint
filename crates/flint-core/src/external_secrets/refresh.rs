@@ -83,6 +83,11 @@ pub(crate) fn kept(written: &Value, sent: &str) -> bool {
     raw(written).and_then(Value::as_str) == Some(sent)
 }
 
+/// When `object` last synced, as its status says.
+pub(crate) fn last_sync(object: &Value) -> Option<jiff::Timestamp> {
+    super::model::ExternalSecret::from_object(object)?.refresh_time
+}
+
 /// One `ExternalSecret` to refresh.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RefreshTarget {
@@ -316,6 +321,16 @@ impl CoreHandle {
         &self,
         review: RefreshReview,
     ) -> impl Future<Output = Vec<(RefreshTarget, RefreshResult)>> + Send + 'static {
+        self.run_refresh_reporting(review, |_| {})
+    }
+
+    /// [`Self::run_refresh`], telling `progress` after each target how many had their turn, which
+    /// changes nothing it does.
+    pub fn run_refresh_reporting(
+        &self,
+        review: RefreshReview,
+        progress: impl Fn(usize) + Send + 'static,
+    ) -> impl Future<Output = Vec<(RefreshTarget, RefreshResult)>> + Send + 'static {
         let core = self.clone();
         async move {
             let mut results = Vec::with_capacity(review.entries.len());
@@ -333,6 +348,7 @@ impl CoreHandle {
                     },
                 };
                 results.push((entry.target, result));
+                progress(results.len());
             }
             results
         }
