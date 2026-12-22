@@ -136,7 +136,7 @@ async fn a_cell_opens_its_release_on_that_member_and_leaves_the_dashboard(cx: &m
     let (window, workspace) = (t.window, t.workspace.clone());
     cx.wait_for(window, WAIT, move |_, cx| {
         let ws = workspace.read(cx);
-        ws.dock
+        ws.dock_view()
             .read(cx)
             .active_helm()
             .is_some_and(|helm| helm.read(cx).view_state().release.as_deref() == Some("demo/shop"))
