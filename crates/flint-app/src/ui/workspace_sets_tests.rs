@@ -2858,6 +2858,7 @@ async fn a_home_preview_is_dropped_once_home_is_not_in_front(cx: &mut TestAppCon
 
 /// Opens the Alerts inbox in Home's place.
 fn leave_home(cx: &mut TestAppContext, t: &TestWorkspace) {
+    cx.update(|cx| crate::ui::alert_center::install(&t.model, cx));
     t.workspace.update(cx, |ws, cx| {
         assert!(ws.home_in_front(cx), "Home is in front at first");
         ws.home.alerts = Some(Default::default());
