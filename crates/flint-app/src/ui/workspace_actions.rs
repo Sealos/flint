@@ -1873,7 +1873,11 @@ impl Workspace {
             self.refuse(refused(Opening::Logs, &why), cx);
             return;
         }
-        if repointed || self.tab_cluster(&TabKey::Logs(tab.clone()), cx) != opened_on {
+        // Its server, and the whole connection the tab was opened on.
+        if repointed
+            || self.tab_cluster(&TabKey::Logs(tab.clone()), cx) != opened_on
+            || self.reconnect_moved(&view, cx).is_some()
+        {
             let shown = self.cluster_names(cx).exact(&tab.cluster);
             let why = format!("{shown} has changed since this log tab opened");
             self.refuse(refused(Opening::Logs, &why), cx);

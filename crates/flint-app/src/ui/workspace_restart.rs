@@ -310,7 +310,7 @@ impl Workspace {
             mark.into_iter().collect()
         };
         let view = cx.weak_entity();
-        confirm::open_marked(window, cx, dialog, marks, move |window, cx| {
+        confirm::open_session_input(window, cx, dialog, 0, marks, move |window, cx| {
             let pod = pod.clone();
             let _ = view.update(cx, |_, cx| {
                 cx.defer_in(window, move |ws, window, cx| {

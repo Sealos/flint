@@ -326,7 +326,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   ended tab's last line was logged and whether lines after that may be missing, so a gap is not taken for silence. It
   also says when the pod was replaced by another one with the same name, or when Flint could not check that. Reconnect
   reads only on the connection the tab was opened on. If the context has another server, user, credentials or
-  certificate authority since, it is refused with the reason, also for a workload's tab, and Open New Logs reads the
+  certificate authority since, it is refused with the reason, also for a workload's tab, as is Retry of one of its
+  failed streams, and Open New Logs reads the
   logs on the current connection in a tab that does not claim to go on.
 - Tests: cluster, ui.
 
@@ -357,7 +358,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   if the user, credentials or certificate authority changed. Before it starts, Flint reads the pod: if another pod has
   the name since, it asks, saying so and when that pod was created; Enter cancels, and the shell opens in that pod
   only. It also asks when I may not read the pod, or when Flint never knew which pod the shell was in. If the pod is
-  gone, it is refused. It is not offered,
+  gone, it is refused. A key held or pressed before that question could be read does not open the shell (UP-53). It is
+  not offered,
   by button, key or palette, after a failure that would only repeat: no permission, no shell (or not the command I
   chose) in the image, or a pod or connection that is no longer there. With no shell in the image the tab offers the
   container's logs instead, on the connection the shell was opened on and of the same pod: if the context's server,

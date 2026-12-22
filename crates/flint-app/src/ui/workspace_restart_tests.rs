@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use flint_core::compare::SideRead;
 use flint_core::{ExecRequest, ExecState, LogSubject, ObjectDetail};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::{Value, json};
 
@@ -55,7 +56,6 @@ pub(in crate::ui) fn answer_pod_reads(cx: &mut TestAppContext, read: Read) -> Rc
 }
 
 fn draw(cx: &mut TestAppContext, t: &TestWorkspace) {
-    use gpui_kit::test::TestWindowExt as _;
     cx.run_until_parked();
     cx.update_window(t.window, |_, window, cx| window.render_frame(cx))
         .unwrap();
@@ -169,6 +169,39 @@ async fn a_replaced_pod_is_asked_about(cx: &mut TestAppContext) {
     let ran = execs(cx, &t);
     assert_eq!(ran.len(), 2);
     assert_eq!(ran[1].uid.as_deref(), Some("uid-new"), "that pod only");
+}
+
+// covers UP-41: the question opens by itself once the pod was read, so a key pressed before it could
+// be read opens no shell, even on its button; a later press does.
+#[gpui_kit::test]
+async fn an_early_key_does_not_open_a_shell_in_a_new_pod(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (t, _) = ended_shell(cx, dir.path()).await;
+    answer_pod_reads(cx, web("uid-new"));
+    restart(cx, &t);
+    let on_ok = |cx: &mut TestAppContext| {
+        cx.update_window(t.window, |_, window, _| {
+            window.find("ok").focused() == Some(true)
+        })
+        .unwrap()
+    };
+    for _ in 0..4 {
+        if on_ok(cx) {
+            break;
+        }
+        t.press(cx, "tab");
+        draw(cx, &t);
+    }
+    assert!(on_ok(cx), "Tab reaches the button");
+    t.press(cx, "space");
+    draw(cx, &t);
+    assert!(question(cx, &t).is_some(), "too early");
+    assert_eq!(execs(cx, &t).len(), 1);
+    crate::ui::confirm_keys::settle(cx, t.window);
+    t.press(cx, "space");
+    draw(cx, &t);
+    assert_eq!(question(cx, &t), None);
+    assert_eq!(execs(cx, &t).len(), 2);
 }
 
 // covers UP-41: a pod that is gone or can't be read gets no shell; one that may not be read is
