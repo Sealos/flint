@@ -59,11 +59,12 @@ use super::palette::CommandPalette;
 use super::recordings::RecordingsView;
 use super::registry::{
     self, AddNamespace, BackToList, CancelYamlEdit, CopyKubeconfigPath, DefaultWatchAllKinds,
-    DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, FocusFilter, LockCluster, OnView,
-    OpenClusterOverview, OpenExternalSecrets, OpenObject, OpenView, RenameCluster, RetryConnection,
-    SelectCluster, SelectRow, ShowAllNamespaces, ShowHelmReleases, ShowOverview, ShowRowMenu,
-    ShowSettingsSection, ShowYaml, ToggleKeepWatching, ToggleNamespace, TrustCluster,
-    UnlockCluster, UntrustCluster, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    DefaultWatchOpenViewsOnly, DisconnectCluster, EditYaml, FocusFilter, GoToYamlProblem,
+    LockCluster, NextYamlProblem, OnView, OpenClusterOverview, OpenExternalSecrets, OpenObject,
+    OpenView, PreviousYamlProblem, RenameCluster, RetryConnection, SelectCluster, SelectRow,
+    ShowAllNamespaces, ShowHelmReleases, ShowOverview, ShowRowMenu, ShowSettingsSection, ShowYaml,
+    ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster, UntrustCluster,
+    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::registry::{KeepWatchingForSession, StopWatchingForSession, UseSavedKeepWatching};
 use super::resource_actions;
@@ -1332,6 +1333,7 @@ impl Workspace {
                         c.provisional || c.paused,
                     )
                 });
+        let connections = self.model.read(cx).connections(&cluster);
         let kind = detail.read(cx).object().kind.clone();
         let scalable = self.kind_scale_paths(&cluster, &kind, cx).is_some();
         let thresholds = self
@@ -1352,6 +1354,7 @@ impl Workspace {
             }
             d.set_access_scalable(scalable, cx);
             d.set_access_connection(connection, unsettled, cx);
+            d.note_connections(connections, cx);
         });
     }
 
@@ -1958,8 +1961,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let problems = match event {
-            DashboardEvent::OpenFilteredList(category) => view.read(cx).problem_list(*category),
-            DashboardEvent::OpenShortWorkloads(kind) => view.read(cx).short_workloads(kind),
+            DashboardEvent::OpenFilteredList(category) => {
+                view.read(cx).problem_list(*category).cloned()
+            }
+            DashboardEvent::OpenShortWorkloads(kind) => {
+                view.read(cx).short_workloads(kind).cloned()
+            }
+            DashboardEvent::OpenHeldObjects(kind) => view.read(cx).held_list(kind),
             DashboardEvent::CannotOpen(why) => {
                 self.refuse(why.clone(), cx);
                 return;
@@ -1969,7 +1977,7 @@ impl Workspace {
                 return;
             }
         };
-        let Some(problems) = problems.cloned() else {
+        let Some(problems) = problems else {
             return;
         };
         self.open_problem_list(problems, window, cx);
@@ -2004,7 +2012,9 @@ impl Workspace {
         self.navigated(cx);
         self.open_kind(&entry, window, cx);
         if let Some(list) = &self.list {
-            list.update(cx, |list, cx| list.show_only(Some(problems.filter), cx));
+            list.update(cx, |list, cx| {
+                list.show_counted(problems.filter, window, cx);
+            });
         }
     }
 
@@ -5309,6 +5319,15 @@ impl Render for Workspace {
                 cx.listener(|this, _: &ShowOverview, _, cx| this.show_detail_in_front(cx)),
             )
             .capture_action(cx.listener(|this, _: &ShowYaml, _, cx| this.show_detail_in_front(cx)))
+            .capture_action(
+                cx.listener(|this, _: &GoToYamlProblem, _, cx| this.show_detail_in_front(cx)),
+            )
+            .capture_action(
+                cx.listener(|this, _: &NextYamlProblem, _, cx| this.show_detail_in_front(cx)),
+            )
+            .capture_action(
+                cx.listener(|this, _: &PreviousYamlProblem, _, cx| this.show_detail_in_front(cx)),
+            )
             // A changed draft's Cancel asks (#1328): the edit comes to the front first, so the
             // question opens over it and Keep editing returns there.
             .capture_action(cx.listener(|this, _: &CancelYamlEdit, window, cx| {

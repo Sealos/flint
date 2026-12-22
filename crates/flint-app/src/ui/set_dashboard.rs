@@ -27,6 +27,8 @@ use jiff::Timestamp;
 use serde::Deserialize;
 
 use super::super::focus::{RevealBlocks, Reveals, link_focus_then};
+use super::super::list::combined::render_member_wait;
+use super::super::set_members::MemberHelp;
 pub use super::cluster_card::CardState;
 pub(in crate::ui) use super::cluster_card::unreadable_state;
 use super::cluster_card::{CardActions, CardLayout, CardTarget, card, count_link, render_card};
@@ -334,6 +336,8 @@ pub struct SetDashboardView {
     /// Moves whenever a card's feed changes, so a link drawn before that opens nothing.
     pub(in crate::ui) drawn_feeds: u64,
     pub(in crate::ui) helm: helm::Matrix,
+    /// What each member that needs the person offers on its card.
+    help: MemberHelp,
     focus: FocusHandle,
     scroll: ScrollHandle,
     /// Its totals and cards, scrolled into view as Up and Down reach them.
@@ -378,6 +382,7 @@ impl SetDashboardView {
             model: SetDashboardModel::default(),
             drawn_feeds: 0,
             helm: Default::default(),
+            help: Default::default(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             blocks: RevealBlocks::default(),
@@ -423,6 +428,15 @@ impl SetDashboardView {
             }
             self.model = model;
             self.sync_helm(cx);
+            cx.notify();
+        }
+    }
+
+    /// Shows on the cards what `help` offers the members that need the person.
+    pub(in crate::ui) fn set_member_help(&mut self, help: MemberHelp, cx: &mut Context<Self>) {
+        let same = self.help.shows_same(&help);
+        self.help = help;
+        if !same {
             cx.notify();
         }
     }
@@ -566,6 +580,42 @@ impl Render for SetDashboardView {
                     theme,
                     CardLayout::Dashboard,
                     &mut |key, part| reveals.block(key, part, cx).into_any_element(),
+                )
+                // Its values come from a watch of its own: say why a button is under them.
+                .children(
+                    self.help
+                        .failed
+                        .get(&card.cluster)
+                        .filter(|_| card.state.counts())
+                        .map(|why| {
+                            let text = format!("{why} Its background watch still reads it.");
+                            div()
+                                .id(SharedString::from(format!(
+                                    "set-card-failed-{}",
+                                    card.cluster
+                                )))
+                                .aria_label(text.clone())
+                                .text_xs()
+                                .text_color(theme.warning)
+                                .child(text)
+                                .test_support()
+                        }),
+                )
+                .children(self.help.waits.get(&card.cluster).map(|wait| {
+                    let key = format!("set-card-wait-{}", card.cluster);
+                    let row =
+                        h_flex()
+                            .text_xs()
+                            .child(render_member_wait(&card.cluster, wait, theme));
+                    reveals.block(key, row, cx)
+                }))
+                .children(
+                    self.help
+                        .card_action(&card.cluster, &card.shown)
+                        .map(|help| {
+                            let key = format!("set-card-help-{}", card.cluster);
+                            h_flex().child(reveals.block(key, help, cx))
+                        }),
                 )
                 .test_support()
             }))

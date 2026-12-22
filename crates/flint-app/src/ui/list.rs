@@ -388,6 +388,8 @@ pub struct ResourceList {
     /// The open pane, checked before filtering out its old revision.
     revision_detail: Option<WeakEntity<DetailView>>,
     widths: ColumnWidths,
+    /// The most markers a row drew beside its name while these columns are shown.
+    name_markers: usize,
     /// The widths last saved or reported to be: the newest measurement, not the grown ones.
     saved_widths: SavedColumnWidths,
     selected: Option<Selected>,
@@ -601,6 +603,7 @@ impl ResourceList {
             kind,
             label: entry.label.clone(),
             namespaced: entry.namespaced,
+            name_markers: 0,
             widths: ColumnWidths::seeded(widths.clone(), &shown_columns),
             shown_columns,
             node_pools: list_model::fills_node_pools(
@@ -807,6 +810,28 @@ impl ResourceList {
             self.recompute(cx);
             cx.notify();
         }
+    }
+
+    /// Narrows the list to the objects a count counted, and takes off what would hide some of
+    /// them: the search text and the Problems toggle, whatever the list was left with.
+    pub fn show_counted(
+        &mut self,
+        counted: ObjectFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.query.text.is_empty() {
+            self.query.text.clear();
+            self.filter
+                .update(cx, |input, cx| input.replace_all("", window, cx));
+            self.recompute(cx);
+        }
+        if self.problems.is_on() {
+            self.problems.toggle();
+            self.recompute(cx);
+        }
+        self.show_only(Some(counted), cx);
+        cx.notify();
     }
 
     /// What the list is narrowed to, if anything.
@@ -1226,6 +1251,12 @@ impl ResourceList {
                 let usage_widths = usage.widths().after(widths_before);
                 list_usage::fit_widths(&mut widths, &job_columns, usage_widths);
             }
+            let secrets = is_secret_list(job_snapshot.kind.as_str());
+            let marks = job_snapshot
+                .rows
+                .iter()
+                .map(|r| list_model::markers(r, secrets));
+            let name_markers = marks.max().unwrap_or(0);
             let scoped = list_model::rows_in_namespaces(&job_snapshot, &namespaces);
             let position = selected_uid.as_ref().and_then(|uid| {
                 rows.iter()
@@ -1233,7 +1264,7 @@ impl ResourceList {
             });
             (
                 (rows, old_revisions, filter_matches),
-                widths,
+                (widths, name_markers),
                 scoped,
                 selected_uid,
                 position,
@@ -1256,6 +1287,7 @@ impl ResourceList {
                 namespace_summary,
             ) = job.await;
             let (rows, old_revisions, filter_matches) = rows;
+            let (widths, name_markers) = widths;
             let select_first = this.update(cx, |list, cx| {
                 list.computing = false;
                 #[cfg(test)]
@@ -1295,6 +1327,11 @@ impl ResourceList {
                 list.rows_namespaces = job_namespaces;
                 list.measured = Some(measured_now);
                 list.widths.update(&columns, &widths, restart);
+                list.name_markers = if restart {
+                    name_markers
+                } else {
+                    list.name_markers.max(name_markers)
+                };
                 for (i, column) in columns.iter().enumerate() {
                     if list_usage::is_usage(column.role) {
                         let chars = list.widths.chars(i, column);
@@ -1811,7 +1848,12 @@ impl ResourceList {
                 } else {
                     self.widths.chars(i, column)
                 };
-                (i, column_width(column, chars))
+                let width = if column.role == ColumnRole::Name {
+                    layout::name_width(column, chars, self.name_markers)
+                } else {
+                    column_width(column, chars)
+                };
+                (i, width)
             })
             .collect();
         if let Some(room) = available {
@@ -1826,6 +1868,7 @@ impl ResourceList {
                     one_namespace: self.rows_in_one_namespace,
                 },
                 usage: self.usage.widths(),
+                name_markers: self.name_markers,
             }
             .apply(&mut drawn, |i| {
                 sort.is_some_and(|s| columns[i].key() == s.column)
@@ -2022,9 +2065,10 @@ impl ResourceList {
                         theme,
                     ))
                     .when(column.role == ColumnRole::Name, |el| {
-                        el.children(
-                            managed::marker(row, secrets, theme)
-                                .or_else(|| super::held::marker(row, theme)),
+                        el.children(managed::marker(row, secrets, theme)).children(
+                            (!secrets)
+                                .then(|| super::held::marker(&row.uid, row, theme))
+                                .flatten(),
                         )
                     })
                     .when_some(tooltip, |el, text| el.tooltip(list_tooltip(text)));

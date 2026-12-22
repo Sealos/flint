@@ -79,6 +79,7 @@ fn snapshot_judging(
         objects: Arc::default(),
         counts: ProblemSummariser::default().summarise(&ProblemSnapshot::unavailable(), at),
         metrics: Default::default(),
+        held: Default::default(),
         capacity: None,
         pods: None,
         inventory: Default::default(),

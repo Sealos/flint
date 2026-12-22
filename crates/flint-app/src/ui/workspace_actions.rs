@@ -49,22 +49,23 @@ use super::super::registry::{
     CopyText, CycleLogLevels, DefaultWatchAllKinds, DefaultWatchOpenViewsOnly, DragSelection,
     EditYaml, ExtendSelectionDown, ExtendSelectionUp, FocusClusterFilter, FocusFilter,
     FocusNextPane, FocusPreviousPane, FocusSearch, Forward, ForwardCurrent, GoBack, GoForward,
-    Guards, Hide, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, MaximizeDock, NextMatch,
-    NextTab, OnView, OpenContainerLogs, OpenContainerShell, OpenCrossClusterProblem, OpenHome,
-    OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs, OpenPreviousLogs, OpenSelectedRow,
-    OpenSelectorLogs, OpenShell, OpenShellWithCommand, OpenView, PaneName, PasteText, PrevMatch,
-    PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
-    ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit, RunShellCommand,
-    SaveLines, SaveLogs, SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown,
-    ScrollPageUp, ScrollTabsLeft, ScrollTabsRight, ScrollToBottom, ScrollToTop, SelectAllLines,
-    SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
-    SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince,
-    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu,
-    ShowTabList, ShowYaml, SortBy, SortByAscending, SortByDescending, ToggleAnnotations,
-    ToggleClusterSidebar, ToggleClusterSwitcher, ToggleCommandPalette, ToggleGrouped,
-    ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels,
-    ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection,
-    ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemGroup, ToggleProblemsOnly,
+    GoToYamlProblem, Guards, Hide, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, MaximizeDock,
+    NextMatch, NextTab, NextYamlProblem, OnView, OpenContainerLogs, OpenContainerShell,
+    OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs,
+    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellWithCommand, OpenView,
+    PaneName, PasteText, PrevMatch, PrevTab, PreviousYamlProblem, ReconnectLogs, Refresh,
+    RefreshExternalSecret, RefreshExternalSecretsBehindStore, ReloadYamlEdit, RestartShell,
+    RetryConnection, RetryPodStream, ReviewYamlEdit, RunShellCommand, SaveLines, SaveLogs,
+    SaveMatchingLines, SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollTabsLeft,
+    ScrollTabsRight, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst,
+    SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow,
+    SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces,
+    SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml,
+    SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleClusterSidebar,
+    ToggleClusterSwitcher, ToggleCommandPalette, ToggleGrouped, ToggleHomeHealthy,
+    ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels, ToggleLogRegex,
+    ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation,
+    ToggleOldRevisions, TogglePause, ToggleProblemGroup, ToggleProblemsOnly,
     ToggleResourceSwitcher, ToggleSecretValue, ToggleSinceLastLookedCluster, ToggleSources,
     ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap, UseDefaultWatchMode,
     WatchAllKinds, WatchOpenViewsOnly,
@@ -84,7 +85,7 @@ use super::super::registry::{
 use super::super::registry::{
     ClearHomeFilters, CycleHomeCoverageFilter, CycleHomeSetFilter, CycleHomeSeverityFilter,
     FilterHomeCoverage, FilterHomeVersion, FocusHomeCluster, ShowHomeProblems, SortHomeTable,
-    StopHomeSignIns,
+    StopHomeSignIns, ToggleHomeHeldFilter,
 };
 use super::super::registry::{
     CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
@@ -196,6 +197,7 @@ impl Workspace {
         .bind::<CycleHomeSeverityFilter>(|ws, _, _, cx| ws.cycle_home_severity_filter(cx))
         .bind::<CycleHomeCoverageFilter>(|ws, _, _, cx| ws.cycle_home_coverage_filter(cx))
         .bind::<CycleHomeSetFilter>(|ws, _, _, cx| ws.cycle_home_set_filter(cx))
+        .bind::<ToggleHomeHeldFilter>(|ws, _, _, cx| ws.toggle_home_held_filter(cx))
         .bind::<ClearHomeFilters>(|ws, _, _, cx| ws.clear_home_filters(cx))
         .bind::<StopHomeSignIns>(|ws, _, _, cx| ws.model.update(cx, |m, _| m.stop_sign_ins()))
         .bind::<SortHomeTable>(|ws, a, _, cx| ws.sort_home_table(&a.column, cx))
@@ -663,6 +665,9 @@ impl Workspace {
             .when::<BackToYamlEdit>(view_open!(detail, DetailView::can_go_back_to_edit))
             // Brings the edit in front first.
             .when::<CancelYamlEdit>(view_open!(open_detail, DetailView::can_cancel_edit))
+            .when::<GoToYamlProblem>(view_open!(detail, DetailView::has_edit_problem))
+            .when::<NextYamlProblem>(view_open!(detail, DetailView::has_several_edit_problems))
+            .when::<PreviousYamlProblem>(view_open!(detail, DetailView::has_several_edit_problems))
             .add::<ToggleSecretValue>(view_open!(detail, DetailView::is_secret), |ws, a, cx| {
                 match detail(ws, cx) {
                     Some(d) => d.check_secret_key(a),

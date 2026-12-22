@@ -2359,3 +2359,40 @@ async fn cut_cluster_names_stay_apart(cx: &mut TestAppContext) {
         );
     }
 }
+
+// #1428: a set's list marks a protected node and a held autoscaler, on their own cluster's row.
+#[gpui_kit::test]
+async fn held_rows_carry_their_marker_in_a_set_list(cx: &mut TestAppContext) {
+    let with_label = |cluster: &str, key: &str, value: &str| {
+        let mut pods = snapshot(cluster, "Status", &[("api", "ok")], SyncState::Synced);
+        let row = Arc::make_mut(&mut Arc::make_mut(&mut pods).rows[0]);
+        row.labels = [(Arc::from(key), Arc::from(value))].into();
+        pods
+    };
+    let protected = flint_core::karpenter_protect::ROW_PROTECTED_KEY;
+    let held = flint_core::autoscaler_hold::ROW_HELD_KEY;
+    let source = CombinedSource::new(vec![
+        member(with_label("ctx-a", protected, "true"), "a", None),
+        member(with_label("ctx-b", held, "held:3"), "b", None),
+        member(with_label("ctx-c", "app", "web"), "c", None),
+    ])
+    .unwrap();
+    let (window, _list) = open(cx, source);
+    let label = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window, |_, window, _| {
+            window
+                .try_find(id)
+                .map(|found| found.label().unwrap_or_default().to_owned())
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        label(cx, "held-ctx-a/uid-api").as_deref(),
+        Some(crate::ui::held::PROTECTED)
+    );
+    assert_eq!(
+        label(cx, "held-ctx-b/uid-api").as_deref(),
+        Some("Held at 3 replicas")
+    );
+    assert_eq!(label(cx, "held-ctx-c/uid-api"), None);
+}

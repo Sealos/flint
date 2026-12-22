@@ -86,12 +86,19 @@ fn gated_for(kind: &KindId, subject: Subject, scalable: bool) -> Vec<Gated> {
     gated
 }
 
-/// Why `check` is refused, in Flint's words.
-fn reason(check: &AccessCheck) -> String {
-    let resource = match &check.subresource {
-        Some(sub) => format!("{}/{sub}", check.resource),
-        None => check.resource.clone(),
-    };
+/// Why `check` is refused, in Flint's words: the resource as `plural.group`, and the object's
+/// name when the answer is about that object alone, so access can be asked for exactly.
+fn reason(check: &AccessCheck, named: bool) -> String {
+    let mut resource = check.resource.clone();
+    if !check.group.is_empty() {
+        resource = format!("{resource}.{}", check.group);
+    }
+    if let Some(sub) = &check.subresource {
+        resource = format!("{resource}/{sub}");
+    }
+    if named && let Some(name) = &check.name {
+        resource = format!("{resource} named {name}");
+    }
     let place = match &check.namespace {
         Some(namespace) => format!("in {namespace}"),
         None => "on this cluster".to_owned(),
@@ -247,7 +254,8 @@ impl ObjectAccess {
     pub(in crate::ui) fn forbidden(&self, what: Gated) -> Option<String> {
         let checks = self.checks(what);
         let refused = |check: &&AccessCheck| self.answers.get(*check) == Some(&Access::Forbidden);
-        let blocker = if what == Gated::Logs && matches!(self.subject, Subject::Workload(_)) {
+        let merged = what == Gated::Logs && matches!(self.subject, Subject::Workload(_));
+        let blocker = if merged {
             checks
                 .iter()
                 .all(|check| refused(&check))
@@ -256,7 +264,8 @@ impl ObjectAccess {
         } else {
             checks.iter().find(refused)
         };
-        blocker.map(reason)
+        // Logs refused for several pods are about no one of them.
+        blocker.map(|check| reason(check, !merged || checks.len() == 1))
     }
 
     /// Takes the answers to what `asked` followed; whether what is shown changed. Answers for
@@ -493,7 +502,7 @@ mod tests {
         answer(&mut access, delete, Access::Forbidden);
         assert_eq!(
             access.forbidden(delete).as_deref(),
-            Some("your access does not allow delete on deployments in demo")
+            Some("your access does not allow delete on deployments.apps named web in demo")
         );
     }
 
@@ -609,7 +618,7 @@ mod tests {
         answer(&mut access, scale, Access::Forbidden);
         assert_eq!(
             access.forbidden(scale).as_deref(),
-            Some("your access does not allow patch on widgets in demo")
+            Some("your access does not allow patch on widgets.example.dev named web in demo")
         );
     }
 
@@ -705,7 +714,7 @@ mod tests {
         pod.answers.insert(get, Access::Forbidden);
         assert_eq!(
             pod.forbidden(Gated::Shell).as_deref(),
-            Some("your access does not allow get on pods/exec in demo")
+            Some("your access does not allow get on pods/exec named web-1 in demo")
         );
     }
 
@@ -721,7 +730,7 @@ mod tests {
         pod.answers.insert(get, Access::Forbidden);
         assert_eq!(
             pod.forbidden(Gated::PortForward).as_deref(),
-            Some("your access does not allow get on pods/portforward in demo")
+            Some("your access does not allow get on pods/portforward named web-1 in demo")
         );
         let service = object("", "services", Some("demo"), "web");
         assert!(wanted(&service, Gated::PortForward).is_empty());
@@ -762,7 +771,7 @@ mod tests {
         access.answers.insert(patch, Access::Forbidden);
         assert_eq!(
             access.forbidden(drain).as_deref(),
-            Some("your access does not allow patch on nodes on this cluster")
+            Some("your access does not allow patch on nodes named node-1 on this cluster")
         );
     }
 
@@ -835,6 +844,40 @@ mod tests {
         assert_eq!(access.forbidden(delete), None);
     }
 
+    // A denial must say exactly what to ask access for.
+    #[test]
+    fn a_reason_names_the_group_and_the_object_it_checked() {
+        let delete = Gated::Write(ResourceAction::Delete);
+        let refused = |mut access: ObjectAccess, what| {
+            answer(&mut access, what, Access::Forbidden);
+            access.forbidden(what).unwrap()
+        };
+        assert_eq!(
+            refused(object("", "services", Some("demo"), "web"), delete),
+            "your access does not allow delete on services named web in demo",
+            "a core resource has no group"
+        );
+        assert_eq!(
+            refused(
+                object("cert-manager.io", "certificates", Some("demo"), "tls"),
+                Gated::Edit
+            ),
+            "your access does not allow update on certificates.cert-manager.io named tls in demo"
+        );
+        assert_eq!(
+            refused(deployment(), Gated::Write(ResourceAction::Scale)),
+            "your access does not allow patch on deployments.apps/scale named web in demo"
+        );
+        // A check of the resource as a whole names no object.
+        assert_eq!(
+            refused(
+                object("batch", "cronjobs", Some("demo"), "nightly"),
+                Gated::Write(ResourceAction::TriggerCronJob)
+            ),
+            "your access does not allow create on jobs.batch in demo"
+        );
+    }
+
     #[test]
     fn a_cluster_scoped_reason_names_no_namespace() {
         let mut access = object("", "nodes", None, "node-1");
@@ -842,7 +885,7 @@ mod tests {
         answer(&mut access, cordon, Access::Forbidden);
         assert_eq!(
             access.forbidden(cordon).as_deref(),
-            Some("your access does not allow patch on nodes on this cluster")
+            Some("your access does not allow patch on nodes named node-1 on this cluster")
         );
     }
 }

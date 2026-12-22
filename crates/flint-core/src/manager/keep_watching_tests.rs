@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::auth_plugin::tests::{FakePlugin, live};
-use crate::connection::member::MemberState;
-use crate::handle::{AdmittedMember, CoreConfig};
+use crate::connection::member::{AttemptOutcome, MemberAction, MemberEvent, MemberState, Pause};
+use crate::handle::{AdmittedMember, CoreConfig, FailedNext};
 use crate::manager::keep_watching_lists::{WARM_KINDS, WARM_LIST_CLUSTERS};
 use crate::manager::{Changed, Cluster};
 use crate::protection::SessionUnlocks;
@@ -1388,6 +1388,157 @@ async fn a_signed_out_member_signs_in_once_from_the_set_view() {
     let view = &manager.keep_watching_views()["dev"];
     assert_eq!(view.sign_in, BackgroundSignIn::Off);
     assert_eq!(manager.keep_status("dev"), KeepWatching::Off);
+}
+
+// A click on a failed member's Retry (`member_retry.rs`): it connects now, not when its backoff
+// ends, and stays a background member of the set.
+
+/// Leaves member `id` failed, its attempt over and its backoff running.
+fn fail_member(manager: &mut ClusterManager, id: &str) {
+    let now = Instant::now();
+    if !matches!(manager.members[id].state(), MemberState::Connecting) {
+        manager.apply_member(id, MemberEvent::ConnectionLost, now);
+        manager.carry_out(id, MemberAction::StartNow, now);
+    }
+    let failed = crate::SafeErrorText::reduced("refused");
+    if let Some(attempt) = manager.stop_attempt(id, failed.clone()) {
+        manager.finish_member_attempt(id, Some(attempt), AttemptOutcome::Failed(failed), now);
+    }
+    if !matches!(manager.members[id].state(), MemberState::Failed { .. }) {
+        // Its attempt was refused before it started: what a network failure leaves, by hand.
+        let reason = crate::SafeErrorText::reduced("refused");
+        manager.apply_member(id, MemberEvent::ConnectionLost, now);
+        manager.schedule.dequeue(&id.to_owned());
+        let attempt = manager.schedule.start_active(&id.to_owned());
+        assert!(manager.members.get_mut(id).unwrap().begin_attempt(attempt));
+        manager.finish_member_attempt(id, Some(attempt), AttemptOutcome::Failed(reason), now);
+    }
+    assert!(matches!(
+        manager.members[id].state(),
+        MemberState::Failed { .. }
+    ));
+}
+
+/// The Retry of `member`, as its button was drawn.
+fn retry(manager: &mut ClusterManager, member: &AdmittedMember) -> Result<(), String> {
+    let definition = manager.cluster(member.context()).unwrap().fingerprint;
+    manager.retry_member(member, definition)
+}
+
+fn attempting(manager: &ClusterManager, id: &str) -> bool {
+    manager.cluster(id).unwrap().member_attempt.is_some()
+}
+
+#[tokio::test]
+async fn a_failed_member_connects_again_when_retried() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _, members) = signed_out_members(&plugin, config.path().to_owned());
+    fail_member(&mut manager, "other");
+    assert_eq!(manager.failed_next("other"), FailedNext::Retry);
+    assert!(!attempting(&manager, "other"), "its backoff runs");
+
+    retry(&mut manager, &members[1]).expect("it can be retried");
+
+    assert_eq!(*manager.members["other"].state(), MemberState::Connecting);
+    assert!(attempting(&manager, "other"), "started, not only queued");
+    assert_eq!(manager.active.as_deref(), Some("third"), "nothing selected");
+    assert!(manager.members.contains_key("dev"), "the set goes on");
+}
+
+// A retry is no consent: a member whose sign-in runs a program needs its Sign In, whether it
+// waits for one, failed in the background, failed while selected, or was canceled.
+#[tokio::test]
+async fn a_retry_runs_no_sign_in() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _, members) = signed_out_members(&plugin, config.path().to_owned());
+    let dev = &members[0];
+    retry(&mut manager, dev).expect("nothing to retry");
+
+    fail_member(&mut manager, "dev");
+    assert_eq!(manager.failed_next("dev"), FailedNext::SignIn);
+    assert!(retry(&mut manager, dev).unwrap_err().contains("Sign In"));
+
+    manager.active = Some("dev".to_owned());
+    manager.sync_roles();
+    assert_eq!(manager.failed_next("dev"), FailedNext::SignIn);
+    assert!(retry(&mut manager, dev).unwrap_err().contains("Sign In"));
+
+    manager.active = Some("third".to_owned());
+    manager.sync_roles();
+    let reason = crate::SafeErrorText::reduced("canceled");
+    manager.apply_member("dev", MemberEvent::Canceled { reason }, Instant::now());
+    assert!(retry(&mut manager, dev).unwrap_err().contains("Sign In"));
+    assert!(!attempting(&manager, "dev"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(plugin.starts().is_empty());
+
+    // Its Sign In is what runs it, once.
+    click_sign_in(&mut manager).expect("a failed member can sign in");
+    wait_for_a_start(&plugin).await;
+}
+
+// With background sign-in on, the backoff's own retry runs the program, so a Retry may too:
+// under that consent, with no one to answer it. Selected, it may prompt, so it may not.
+#[tokio::test]
+async fn a_retry_under_consent_runs_the_sign_in_as_the_backoff_does() {
+    let plugin = FakePlugin::hanging();
+    let config = tempfile::tempdir().unwrap();
+    let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
+    allow(&mut manager).await;
+    open_set(&mut manager);
+    plugin.wait_started().await;
+    fail_member(&mut manager, "dev");
+    let member = dev_member(&manager);
+    assert_eq!(manager.failed_next("dev"), FailedNext::Retry);
+
+    retry(&mut manager, &member).expect("the person lets it run");
+    let slot = manager.cluster("dev").unwrap();
+    assert!(slot.access.unattended(), "under the consent, unattended");
+
+    fail_member(&mut manager, "dev");
+    let started = plugin.starts().len();
+    manager.active = Some("dev".to_owned());
+    manager.sync_roles();
+    assert!(retry(&mut manager, &member).is_err());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(plugin.starts().len(), started);
+}
+
+#[tokio::test]
+async fn a_member_that_is_not_as_drawn_is_not_retried() {
+    let plugin = token_plugin();
+    let config = tempfile::tempdir().unwrap();
+    let (mut manager, _, members) = signed_out_members(&plugin, config.path().to_owned());
+    let other = &members[1];
+    fail_member(&mut manager, "other");
+    let drawn = manager.cluster("other").unwrap().fingerprint;
+
+    // Another server, another definition, or none known.
+    let mut moved = other.clone();
+    moved.pin = ClusterPin::new("other", "http://127.0.0.1:2");
+    assert!(retry(&mut manager, &moved).is_err());
+    assert!(manager.retry_member(other, drawn.map(|d| d ^ 1)).is_err());
+    assert!(manager.retry_member(other, None).is_err());
+
+    // Paused.
+    let now = Instant::now();
+    manager.apply_member("other", MemberEvent::Paused(Pause::Held), now);
+    assert!(retry(&mut manager, other).unwrap_err().contains("paused"));
+    manager.apply_member("other", MemberEvent::Resumed(Pause::Held), now);
+
+    // Its connection waits for it to be selected: a load replaced its definition meanwhile.
+    manager.cluster_mut("other").unwrap().awaits_selection = true;
+    assert_eq!(manager.failed_next("other"), FailedNext::Select);
+    assert!(retry(&mut manager, other).unwrap_err().contains("select"));
+    manager.cluster_mut("other").unwrap().awaits_selection = false;
+    assert!(!attempting(&manager, "other"), "nothing started");
+
+    // Disconnected: the admission itself is over.
+    manager.disconnect_cluster("other".to_owned()).await;
+    assert!(retry(&mut manager, other).is_err());
+    assert!(!attempting(&manager, "other"));
 }
 
 // The sign-in window runs from the click: the sign-in held for the member's attempt counts from
