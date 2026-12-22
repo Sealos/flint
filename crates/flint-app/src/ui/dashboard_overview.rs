@@ -5,17 +5,20 @@
 //! than zero, and requests do not depend on it.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 
 use flint_core::metrics::{Share, Usage, share};
 pub use flint_core::problem_list::MAX_PROBLEM_ROWS;
 use flint_core::problem_list::{self, ClusterInput};
 use flint_core::problems::{
-    Problem, ProblemDetail, ProblemKind, ProblemSeverity, ProblemSubject, WorkloadKind, describe,
+    ExternalSecretsIssue, Problem, ProblemDetail, ProblemKind, ProblemSeverity, ProblemSubject,
+    WorkloadKind, describe,
 };
 use flint_core::telemetry::{ClusterCapacity, Inventory, NodeCapacity, UsageRead, VersionCheck};
+use flint_core::thresholds::ThresholdLevel;
 
 use super::super::registry::{OpenObject, OpenView};
-use super::cross_cluster::problem_target;
+use super::cross_cluster::{age, problem_target, row_id};
 use super::{NO_VALUE, cleaned, format_cpu, format_memory};
 
 /// The most nodes in the allocation table.
@@ -73,6 +76,10 @@ pub struct ProblemRow {
     pub affected: usize,
     /// How many problems the row stands for.
     pub problems: usize,
+    /// The row's element id, as [`row_id`] gives it.
+    pub id: String,
+    /// How long ago its newest problem started, when the object says.
+    pub since: Option<String>,
 }
 
 impl ProblemRow {
@@ -82,7 +89,15 @@ impl ProblemRow {
             ProblemSeverity::Critical => "Critical",
             ProblemSeverity::Warning => "Warning",
         };
-        format!("{severity}: {} on {}", self.description(), self.object)
+        match &self.since {
+            // The object stays last: it is what a row is found by.
+            Some(since) => format!(
+                "{severity}: {}, {since}, on {}",
+                self.description(),
+                self.object
+            ),
+            None => format!("{severity}: {} on {}", self.description(), self.object),
+        }
     }
 
     /// The summary with its detail, cleaned for display, and the count of affected objects or of
@@ -204,6 +219,12 @@ pub fn problems_panel(
     }
     let cluster = &scope.cluster;
     let input = ClusterInput::Covered { cluster, problems };
+    // A row of several problems is as old as its oldest only if every one says when it began.
+    let undated: HashSet<ProblemKind> = problems
+        .iter()
+        .filter(|problem| problem.since.is_none())
+        .map(Problem::kind)
+        .collect();
     ProblemsPanel::Rows {
         rows: problem_list::build_capped([input], now, usize::MAX)
             .rows
@@ -212,6 +233,8 @@ pub fn problems_panel(
                 let (object, open) = problem_target(&row, scope.server.clone());
                 let external_secrets = matches!(row.kind, ProblemKind::ExternalSecrets(..));
                 ProblemRow {
+                    id: row_id(&row, &open),
+                    since: since_words(&row, &undated),
                     severity: row.severity,
                     summary: row.summary,
                     detail: row.detail,
@@ -225,6 +248,38 @@ pub fn problems_panel(
         settling,
         suppressed,
         incomplete,
+    }
+}
+
+/// How long ago `row` started, in Home's form, where that is known: a crash loop or OOM kill's
+/// latest exit, a stale resource's last sync, and the start the object of a pod, node, Job or
+/// workload records. An autoscaler's and a GitOps object's start can be when Flint first saw it,
+/// so none is given; nor for a row of several of a kind of which one has no start.
+fn since_words(row: &problem_list::ProblemRow, undated: &HashSet<ProblemKind>) -> Option<String> {
+    if row.count > 1 && undated.contains(&row.kind) {
+        return None;
+    }
+    let age = age(row.age?);
+    // "now ago" is no time at all.
+    let ago = if age == "now" {
+        "just now".to_owned()
+    } else {
+        format!("{age} ago")
+    };
+    match row.kind {
+        ProblemKind::CrashLoop | ProblemKind::OomKilled => Some(format!("last exit {ago}")),
+        ProblemKind::ExternalSecrets(_, ExternalSecretsIssue::Stale) => {
+            Some(format!("last synced {ago}"))
+        }
+        ProblemKind::PodPending
+        | ProblemKind::NodeNotReady
+        | ProblemKind::JobFailed
+        | ProblemKind::WorkloadShort => Some(match (row.count > 1, age == "now") {
+            (_, true) => "just started".to_owned(),
+            (true, false) => format!("newest {age}"),
+            (false, false) => age,
+        }),
+        _ => None,
     }
 }
 
@@ -251,6 +306,12 @@ pub struct CapacityCard {
     pub requested: String,
     /// How much of the bar is requested.
     pub requested_percent: Option<u32>,
+    /// What `left` counts: what no pod requests, or what is free.
+    pub word: &'static str,
+    /// Where the bar marks live usage, only when every node reported it.
+    pub used_percent: Option<u32>,
+    /// `used_percent` against the cluster's threshold.
+    pub used_level: ThresholdLevel,
     /// `None` for a resource with no live usage, such as pod slots.
     pub used: Option<String>,
     /// `None` for a resource with no limits, such as pod slots.
@@ -261,8 +322,8 @@ impl CapacityCard {
     /// The card in one line, for accessibility and tests.
     pub fn description(&self) -> String {
         let mut text = format!(
-            "{}: {} left of {}, requested {}",
-            self.label, self.left, self.allocatable, self.requested
+            "{}: {} {} of {}, requested {}",
+            self.label, self.left, self.word, self.allocatable, self.requested
         );
         if let Some(used) = &self.used {
             text.push_str(&format!(", used {used}"));
@@ -275,9 +336,15 @@ impl CapacityCard {
 }
 
 /// One row of the allocation table.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct NodeRow {
     pub name: String,
+    /// The node's own name, which `name` is cleaned from.
+    pub node: String,
+    /// "CPU limits 2 cores (50%), memory limits 1 GiB (25%)".
+    pub limits: String,
+    /// What a click opens, once the panel is bound to its cluster.
+    pub open: Option<OpenObject>,
     pub cpu_requested: String,
     pub memory_requested: String,
     pub pods: String,
@@ -289,19 +356,20 @@ impl NodeRow {
     /// The row in one line, for accessibility and tests.
     pub fn label(&self) -> String {
         format!(
-            "{}: CPU requested {}, memory requested {}, pods {}, CPU used {}, memory used {}",
+            "{}: CPU requested {}, memory requested {}, pods {}, CPU used {}, memory used {}, {}",
             self.name,
             self.cpu_requested,
             self.memory_requested,
             self.pods,
             self.cpu_used,
-            self.memory_used
+            self.memory_used,
+            self.limits
         )
     }
 }
 
 /// The capacity section.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CapacityPanel {
     /// Nodes could not be read.
     Unknown,
@@ -358,6 +426,9 @@ fn card(
         allocatable: allocatable.map_or_else(|| UNKNOWN.to_owned(), format),
         requested: amount(requested, allocatable, format),
         requested_percent: requested.and_then(|part| percent(part, allocatable)),
+        word: "unrequested",
+        used_percent: None,
+        used_level: ThresholdLevel::Unknown,
         used: None,
         limits: None,
     }
@@ -389,6 +460,17 @@ fn node_row(node: &NodeCapacity, usage: Option<Usage>) -> NodeRow {
     let part = |value: Option<u64>| value.map_or_else(|| UNKNOWN.to_owned(), count);
     NodeRow {
         name: cleaned(&node.name),
+        node: node.name.clone(),
+        limits: format!(
+            "CPU limits {}, memory limits {}",
+            amount(node.limits.cpu.map(|c| c.nanos()), cpu_whole, format_cpu),
+            amount(
+                node.limits.memory.map(|m| m.bytes()),
+                memory_whole,
+                format_memory
+            )
+        ),
+        open: None,
         cpu_requested: amount(node.requests.cpu.map(|c| c.nanos()), cpu_whole, format_cpu),
         memory_requested: amount(
             node.requests.memory.map(|m| m.bytes()),
@@ -436,6 +518,7 @@ pub fn capacity_panel(
     let memory_whole = allocatable.memory.map(|memory| memory.bytes());
     let cpu = CapacityCard {
         used: Some(used(total_usage.map(|t| t.0), cpu_whole, format_cpu)),
+        used_percent: total_usage.and_then(|t| percent(t.0, cpu_whole)),
         limits: Some(amount(limits.cpu.map(|c| c.nanos()), cpu_whole, format_cpu)),
         ..card(
             "CPU",
@@ -446,6 +529,7 @@ pub fn capacity_panel(
     };
     let memory = CapacityCard {
         used: Some(used(total_usage.map(|t| t.1), memory_whole, format_memory)),
+        used_percent: total_usage.and_then(|t| percent(t.1, memory_whole)),
         limits: Some(amount(
             limits.memory.map(|m| m.bytes()),
             memory_whole,
@@ -458,7 +542,10 @@ pub fn capacity_panel(
             format_memory,
         )
     };
-    let pods = card("Pod slots", allocatable.pods, capacity.pods(), count);
+    let pods = CapacityCard {
+        word: "left",
+        ..card("Pod slots", allocatable.pods, capacity.pods(), count)
+    };
 
     let mut order: Vec<usize> = (0..nodes.len()).collect();
     order.sort_by_cached_key(|&at| (Reverse(allocated_rank(&nodes[at])), nodes[at].name.clone()));

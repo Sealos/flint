@@ -134,9 +134,9 @@ async fn cluster_scoped_kinds_have_no_namespace_filter(cx: &mut TestAppContext) 
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     t.connect_alpha(cx, standard_sections()).await;
-    // Before a list is open, the filter shows.
+    // Before a list is open, the Overview shows, which covers every namespace.
     let ns = t.find(cx, "namespace-filter-button").unwrap();
-    assert_ne!(ns.disabled(), Some(true));
+    assert_eq!(ns.disabled(), Some(true));
     let ns_x = ns.bounds().origin.x;
     t.open_kind(
         cx,
@@ -189,6 +189,42 @@ async fn header_controls_keep_their_place_between_views(cx: &mut TestAppContext)
     let on_nodes = slots(cx);
     assert_eq!(on_nodes.map(|s| s.0), on_list.map(|s| s.0));
     assert_eq!(on_nodes.map(|s| s.1), [true, false, false]);
+}
+
+// The Overview counts every namespace, so it offers no namespace to pick.
+#[gpui_kit::test]
+async fn the_overview_offers_no_namespace_filter(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    t.open_kind(cx, "pods", pods(ROWS)).await;
+    let button = |cx: &mut TestAppContext| t.find(cx, "namespace-filter-button").unwrap();
+    assert_ne!(button(cx).disabled(), Some(true));
+    t.dispatch(
+        cx,
+        "workspace::OpenClusterOverview",
+        serde_json::Value::Null,
+    )
+    .unwrap();
+    assert_eq!(button(cx).disabled(), Some(true));
+}
+
+// `0` would clear the lists' filter from a page that does not show it.
+#[gpui_kit::test]
+async fn the_overview_leaves_the_saved_filter_alone(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, standard_sections()).await;
+    t.open_kind(cx, "pods", pods(ROWS)).await;
+    let clear = "workspace::ShowAllNamespaces";
+    assert!(t.available(cx).contains(&clear));
+    t.dispatch(
+        cx,
+        "workspace::OpenClusterOverview",
+        serde_json::Value::Null,
+    )
+    .unwrap();
+    assert!(!t.available(cx).contains(&clear));
 }
 
 // covers UP-25: the watch mode switch sets this cluster's mode or the default, from its menu or
@@ -854,11 +890,8 @@ async fn keep_watching_for_this_session_is_marked_and_never_saved(cx: &mut TestA
         .await;
     // The active watch still runs while background watching is off.
     assert!(t.find(cx, "cluster-watching-kind-alpha").is_none());
-    assert!(
-        t.description(cx, "cluster-kind-alpha")
-            .unwrap()
-            .contains("\nWatching\n")
-    );
+    let details = t.description(cx, "cluster-kind-alpha").unwrap();
+    assert!(!details.contains("\nWatching\n"), "{details}");
 
     session("workspace::UseSavedKeepWatching", &t, cx);
     gpui_kit::test::TestAppContextExt::wait_for(cx, t.window, WAIT, |window, _| {
