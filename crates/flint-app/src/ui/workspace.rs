@@ -1332,6 +1332,7 @@ impl Workspace {
                         c.provisional || c.paused,
                     )
                 });
+        let connections = self.model.read(cx).connections(&cluster);
         let kind = detail.read(cx).object().kind.clone();
         let scalable = self.kind_scale_paths(&cluster, &kind, cx).is_some();
         let thresholds = self
@@ -1352,6 +1353,7 @@ impl Workspace {
             }
             d.set_access_scalable(scalable, cx);
             d.set_access_connection(connection, unsettled, cx);
+            d.note_connections(connections, cx);
         });
     }
 

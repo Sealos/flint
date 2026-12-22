@@ -607,12 +607,15 @@ impl DetailView {
             state
         });
         editor.read(cx).focus_handle(cx).focus(window, cx);
-        let api_version = detail
-            .object
-            .get("apiVersion")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let check = self.start_edit_check(&editor, api_version, window, cx);
+        let field = |name| {
+            detail
+                .object
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let of = field("apiVersion").zip(field("kind"));
+        let check = self.start_edit_check(&editor, of, window, cx);
         let baseline = editor.read(cx).value().to_string();
         let diff = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx));
         self.tab = DetailTab::Yaml;
