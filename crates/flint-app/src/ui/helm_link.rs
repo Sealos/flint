@@ -218,7 +218,7 @@ mod tests {
     use flint_core::helm::HelmError;
     use flint_e2e::fake_api::{CONTEXT, FakeApiServer, Gvr, Options, helm_release_secret};
     use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
-    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+    use gpui_kit::{AppContext as _, Entity, Task, TestAppContext};
     use serde_json::json;
 
     use super::{CONNECTING, HelmView, Link, Step};
@@ -369,8 +369,8 @@ mod tests {
             .unwrap();
             t.wait_for_state(cx, CONTEXT, |s| matches!(s, ConnectionState::Disconnected))
                 .await;
-            t.dispatch(cx, "workspace::RefreshHelmReleases", json!({}))
-                .unwrap();
+            // A read nobody asked for, as the problem feed starts one.
+            tab.update(cx, HelmView::refresh);
             cx.wait_for(t.window, WAIT, |window, _| {
                 window.try_find("helm-read-status").is_some_and(|e| {
                     e.label()
@@ -410,6 +410,13 @@ mod tests {
                 .read_with(cx, |ws, cx| ws.dock_view().read(cx).tab_count()),
             1
         );
+    }
+
+    /// The tab shown, no longer told of problems: it reads only when asked.
+    fn quiet_helm(cx: &mut TestAppContext, t: &TestWorkspace) -> Entity<HelmView> {
+        let view = active_helm(cx, t);
+        view.update(cx, |view, _| view._problem_updates = Task::ready(()));
+        view
     }
 
     /// Disconnects the cluster and selects it again, with nothing asked of its Helm tab, and
@@ -457,6 +464,7 @@ mod tests {
             .await;
         show_releases(cx, &t);
         wait_for_row(cx, &t, "shop in demo, revision 1, deployed").await;
+        quiet_helm(cx, &t);
 
         reconnect_elsewhere(cx, &t, &server, 2).await;
         t.click(cx, "helm-refresh");
@@ -479,7 +487,7 @@ mod tests {
             .await;
         show_releases(cx, &t);
         wait_for_row(cx, &t, "shop in demo, revision 1, deployed").await;
-        let tab = active_helm(cx, &t);
+        let tab = quiet_helm(cx, &t);
 
         reconnect_elsewhere(cx, &t, &server, 2).await;
         t.dispatch(
@@ -510,7 +518,7 @@ mod tests {
         t.wait_for_state(cx, CONTEXT, connected).await;
         show_releases(cx, &t);
         wait_for_row(cx, &t, "shop in demo, revision 1, deployed").await;
-        let old = active_helm(cx, &t);
+        let old = quiet_helm(cx, &t);
         old.update(cx, |view, cx| {
             view.select_named("demo", "podinfo", cx);
             view.set_filter("podinfo".into(), cx);
