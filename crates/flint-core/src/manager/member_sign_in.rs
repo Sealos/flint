@@ -23,7 +23,7 @@ use crate::connection::member::{
 };
 use crate::connection::policy::{CredentialAccess, Role};
 use crate::handle::ConnectionState;
-use crate::handle::{AdmittedMember, Event};
+use crate::handle::{AdmittedMember, Event, FailedNext};
 use crate::keep_watching::{KeepWatching, PluginConsent, SignIn};
 
 /// How long a sign-in asked for waits for its program to start. Attempts start within seconds;
@@ -108,7 +108,12 @@ impl ClusterManager {
         {
             return Err(changed());
         }
-        let waiting = matches!(running.state(), MemberState::SignInNeeded { .. });
+        // One that failed waits for it too, when only its sign-in brings it back.
+        let waiting = match running.state() {
+            MemberState::SignInNeeded { .. } => true,
+            MemberState::Failed { .. } => self.failed_next(id) == FailedNext::SignIn,
+            _ => false,
+        };
         let paused = running.paused().is_some();
         if let Some(why) = self.sign_in_held(id, definition, paused) {
             return Err(why);

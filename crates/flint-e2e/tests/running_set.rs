@@ -473,12 +473,16 @@ async fn a_failed_member_recovers_in_the_set_when_retried() {
     })
     .await;
     b.clear_faults();
-    core.handle.retry_member(&opened.members[1]).await.unwrap();
+    let member = &opened.members[1];
+    let definition = core.handle.keep_watching().await["b"].definition;
+    let stale = core.handle.retry_member(member, definition.map(|d| d ^ 1));
+    assert!(stale.await.is_err(), "drawn on another definition");
+    core.handle.retry_member(member, definition).await.unwrap();
     until_status(&core.handle, "b", |s| *s == MemberStatus::Live).await;
     until_status(&core.handle, "a", |s| *s == MemberStatus::Live).await;
     assert_eq!(core.handle.running_set().await.len(), 2);
 
     // Outside the set there is no member to retry.
     set(&core.handle, &[]);
-    assert!(core.handle.retry_member(&opened.members[1]).await.is_err());
+    assert!(core.handle.retry_member(member, definition).await.is_err());
 }

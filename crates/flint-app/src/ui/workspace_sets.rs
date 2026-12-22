@@ -521,11 +521,14 @@ impl Workspace {
             .add::<RetrySetMember>(
                 |ws, _| ws.sets.is_open(),
                 |ws, action, cx| {
-                    let failed = ws.sets.running.as_ref().is_some_and(|run| {
-                        ws.set_member_cause(run, &action.cluster, cx) == Some(MemberCause::Failed)
-                    });
-                    failed.then_some(()).ok_or_else(|| {
-                        ActionError::rejected::<RetrySetMember>("its connection has not failed")
+                    let cause = ws
+                        .sets
+                        .running
+                        .as_ref()
+                        .and_then(|run| ws.set_member_cause(run, &action.cluster, cx));
+                    let retries = cause.and_then(MemberCause::action) == Some(MemberAction::Retry);
+                    retries.then_some(()).ok_or_else(|| {
+                        ActionError::rejected::<RetrySetMember>("a retry does not bring it back")
                     })
                 },
             )
@@ -1853,9 +1856,28 @@ impl Workspace {
     /// The members of `run` that need the person, with what the set view offers each.
     pub(super) fn member_help(&self, run: &RunningSet, cx: &Context<Self>) -> MemberHelp {
         let model = self.model.read(cx);
+        let causes: Vec<(ClusterId, MemberCause)> = run
+            .members
+            .iter()
+            .filter_map(|m| {
+                let cause = self.set_member_cause(run, m.context(), cx)?;
+                Some((m.context().to_owned(), cause))
+            })
+            .collect();
         MemberHelp {
             signed_out: self.members_with(run, MemberCause::SignIn, cx),
-            failed: self.members_with(run, MemberCause::Failed, cx),
+            failed: causes
+                .iter()
+                .filter(|(_, cause)| matches!(cause, MemberCause::Failed(_)))
+                .filter_map(|(cluster, _)| {
+                    let report = run.reports.iter().find(|r| r.cluster == *cluster)?;
+                    Some((cluster.clone(), set_members::failure_text(report)?))
+                })
+                .collect(),
+            actions: causes
+                .iter()
+                .filter_map(|(cluster, cause)| Some((cluster.clone(), cause.action()?)))
+                .collect(),
             waits: run
                 .members
                 .iter()
@@ -1879,7 +1901,12 @@ impl Workspace {
         let Some(member) = self.sets.member(&action.cluster) else {
             return;
         };
-        let asked = self.model.read(cx).core().retry_member(member);
+        let model = self.model.read(cx);
+        let shown = || model.keep_watching(&action.cluster)?.definition;
+        let definition = action.definition.or_else(shown);
+        let asked = model.core().retry_member(member, definition);
+        #[cfg(test)]
+        self.sets.retried.push((action.cluster.clone(), definition));
         self.sets.error = None;
         self.show_member_error(asked, cx);
         cx.notify();
@@ -2646,10 +2673,16 @@ impl Workspace {
                                     .label(sign_in.label(&cluster))
                                     // not-an-action: the click is the consent for one sign-in run.
                                     .on_click(sign_in.on_click(&cluster)),
-                                MemberAction::Retry => super::theme::retry_button(
-                                    id,
-                                    set_members::retry_member(&cluster),
-                                ),
+                                MemberAction::Retry => {
+                                    super::theme::retry_button(id, sign_in.retry(&cluster))
+                                }
+                                MemberAction::Select => Button::new(id)
+                                    .xsmall()
+                                    .outline()
+                                    .label(action.label())
+                                    .on_click(registry::on_click(SelectCluster {
+                                        cluster: cluster.clone(),
+                                    })),
                             }
                         }))
                         .test_support()

@@ -32,7 +32,9 @@ fn down_text(report: Option<&MemberReport>, state: &flint_core::ConnectionState)
         Some(MemberStatus::SignInNeeded { reason }) => {
             return Some(format!("Sign-in needed: {reason}"));
         }
-        Some(MemberStatus::Failed { error }) => return Some(format!("Connection failed: {error}")),
+        Some(MemberStatus::Failed { error, .. }) => {
+            return Some(format!("Connection failed: {error}"));
+        }
         Some(MemberStatus::Reconnecting { error }) => {
             return Some(format!("Reconnecting: {error}"));
         }

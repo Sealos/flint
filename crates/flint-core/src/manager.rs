@@ -1277,8 +1277,12 @@ impl ClusterManager {
                     reply,
                 });
             }
-            Request::RetryMember { member, reply } => {
-                let _ = reply.send(self.retry_member(&member));
+            Request::RetryMember {
+                member,
+                definition,
+                reply,
+            } => {
+                let _ = reply.send(self.retry_member(&member, definition));
             }
             Request::SignInMember {
                 member,

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use flint_core::combined::CombinedObjects;
 use flint_core::dashboard::ProblemCategory;
-use flint_core::handle::{MemberStatus, ReadPin};
+use flint_core::handle::ReadPin;
 use flint_core::telemetry::{Availability, SideNeed};
 use flint_core::{KindId, SlotBinding};
 use gpui_kit::*;
@@ -26,7 +26,7 @@ use super::super::super::registry::{
     ActionError, Bind, CompareSetHelmVersions, NextSetHelmPage, OpenClusterSetDashboard,
     PreviousSetHelmPage, RefreshSetHelm, ShowClusterSetList,
 };
-use super::super::super::set_members::MemberCause;
+use super::super::super::set_members::{MemberCause, failure_text};
 use super::Workspace;
 
 /// The list of `category` to open: the one of `kind`, or the only one.
@@ -279,21 +279,14 @@ impl Workspace {
             return None;
         }
         let run = self.sets.running.as_ref()?;
-        if self.set_member_cause(run, cluster, cx) != Some(MemberCause::Failed) {
+        if !matches!(
+            self.set_member_cause(run, cluster, cx),
+            Some(MemberCause::Failed(_))
+        ) {
             return None;
         }
         let report = run.reports.iter().find(|r| r.cluster == cluster)?;
-        let MemberStatus::Failed { error } = &report.status else {
-            return None;
-        };
-        let line = MemberCause::Failed.line();
-        let error = error.to_string();
-        let error = error.trim().trim_end_matches('.');
-        Some(CardState::Unavailable(if error.is_empty() {
-            format!("{line}.")
-        } else {
-            format!("{line}: {error}.")
-        }))
+        failure_text(report).map(CardState::Unavailable)
     }
 
     /// The feed `cluster` runs now and its state, from one read.

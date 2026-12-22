@@ -3,7 +3,7 @@
 //! A signed-out member is said so in one place only: its chip beside the list, or, when no
 //! member can show rows, one block with a row per member (its name, its cause and its action).
 
-use flint_core::handle::{MemberReport, MemberStatus};
+use flint_core::handle::{FailedNext, MemberReport, MemberStatus};
 use flint_core::settings::ClusterPin;
 use flint_core::{ClusterId, ClusterSummary};
 
@@ -31,8 +31,8 @@ pub(super) enum MemberCause {
     Paused,
     /// Its credential needs a sign-in, which only selecting it retries.
     SignIn,
-    /// Its connection failed and is retried after a backoff.
-    Failed,
+    /// Its connection failed, and what brings it back.
+    Failed(FailedNext),
     /// The person disconnected it: its rows are gone until the set is opened again.
     Disconnected,
     /// It left the server it was admitted on: its rows are gone until the set is opened again.
@@ -44,6 +44,8 @@ pub(super) enum MemberCause {
 pub(super) enum MemberAction {
     SignIn,
     Retry,
+    /// Selects the cluster, which connects it.
+    Select,
 }
 
 impl MemberAction {
@@ -51,6 +53,7 @@ impl MemberAction {
         match self {
             Self::SignIn => "Sign In",
             Self::Retry => "Retry",
+            Self::Select => "Select",
         }
     }
 }
@@ -67,7 +70,7 @@ impl MemberCause {
             Self::Moved => format!("{shown} now points at another server"),
             Self::Paused => paused_text(shown),
             Self::SignIn => format!("{shown} needs sign-in: use its Sign In"),
-            Self::Failed => return None,
+            Self::Failed(_) => return None,
             Self::Disconnected => format!("{shown} was disconnected. Open the set again."),
             Self::Changed => {
                 format!("{shown} changed since this set opened. Open the set again.")
@@ -83,7 +86,7 @@ impl MemberCause {
             Self::Moved => "Now points at another server",
             Self::Paused => "Paused: a kubeconfig file defining it can't be read",
             Self::SignIn => "Sign-in needed",
-            Self::Failed => "Connection failed",
+            Self::Failed(_) => "Connection failed",
             Self::Disconnected => "Disconnected: open the set again",
             Self::Changed => "Changed since the set opened: open the set again",
         }
@@ -92,7 +95,9 @@ impl MemberCause {
     pub(super) fn action(self) -> Option<MemberAction> {
         match self {
             Self::SignIn => Some(MemberAction::SignIn),
-            Self::Failed => Some(MemberAction::Retry),
+            Self::Failed(FailedNext::Retry) => Some(MemberAction::Retry),
+            Self::Failed(FailedNext::SignIn) => Some(MemberAction::SignIn),
+            Self::Failed(FailedNext::Select) => Some(MemberAction::Select),
             Self::Removed
             | Self::Provisional
             | Self::Moved
@@ -140,9 +145,24 @@ pub(super) fn refusal_cause(
 /// Failed when `report` says the member's connection did: it shows no rows, though a row it
 /// held could still be opened.
 pub(super) fn failed_cause(report: Option<&MemberReport>) -> Option<MemberCause> {
-    report
-        .is_some_and(|r| matches!(r.status, MemberStatus::Failed { .. }))
-        .then_some(MemberCause::Failed)
+    match &report?.status {
+        MemberStatus::Failed { next, .. } => Some(MemberCause::Failed(*next)),
+        _ => None,
+    }
+}
+
+/// Why `report`'s connection failed, as a sentence, if it did.
+pub(super) fn failure_text(report: &MemberReport) -> Option<String> {
+    let MemberStatus::Failed { error, .. } = &report.status else {
+        return None;
+    };
+    let error = error.to_string();
+    let error = error.trim().trim_end_matches('.');
+    Some(if error.is_empty() {
+        "Connection failed.".to_owned()
+    } else {
+        format!("Connection failed: {error}.")
+    })
 }
 
 /// One member of the empty-state block.
@@ -216,6 +236,14 @@ impl MemberSignIn {
         }
     }
 
+    /// The Retry of `cluster`, bound to the definition its view shows now.
+    pub(super) fn retry(&self, cluster: &str) -> RetrySetMember {
+        RetrySetMember {
+            cluster: cluster.to_owned(),
+            definition: self.targets.get(cluster).and_then(|t| t.definition),
+        }
+    }
+
     /// Whether `cluster`'s control runs its sign-in, rather than select it.
     fn runs_in_place(&self, cluster: &str) -> bool {
         self.targets
@@ -247,39 +275,19 @@ impl MemberSignIn {
     }
 }
 
-/// What Retry does for a failed member: connects it again now, in the open set.
-pub(super) fn retry_member(cluster: &str) -> RetrySetMember {
-    RetrySetMember {
-        cluster: cluster.to_owned(),
-    }
-}
-
-/// The Retry beside a failed member's chip or on its dashboard card. It stops its click there,
-/// so it never also toggles the chip's filter.
-fn retry_button(place: &str, cluster: &str, shown: &str) -> Button {
-    let action = retry_member(cluster);
-    Button::new(SharedString::from(format!("{place}-retry-{cluster}")))
-        .label(MemberAction::Retry.label())
-        .xsmall()
-        .outline()
-        .accessibility_label(format!("Retry {shown}"))
-        .on_click(move |event, window, cx| {
-            cx.stop_propagation();
-            registry::on_click(action.clone())(event, window, cx);
-        })
-}
-
 /// The members that need the person, and what the set view offers each: one place for the chips
-/// beside the list and the cards of the dashboard.
+/// beside the list, the cards of the dashboard and the empty-state block.
 #[derive(Clone, Default)]
 pub(super) struct MemberHelp {
-    /// Members that need a sign-in.
+    /// Members that need a sign-in, and nothing else is wrong with.
     pub(super) signed_out: HashSet<ClusterId>,
-    /// Members whose connection failed.
-    pub(super) failed: HashSet<ClusterId>,
+    /// Members whose connection failed, with why.
+    pub(super) failed: HashMap<ClusterId, String>,
+    /// What brings each of them back.
+    pub(super) actions: HashMap<ClusterId, MemberAction>,
     /// Members whose Sign In click waits for the sign-in slot, with what it waits for.
     pub(super) waits: HashMap<ClusterId, String>,
-    /// What a signed-out member's Sign In runs.
+    /// What a Sign In runs, and what a Retry is bound to.
     pub(super) sign_in: Option<MemberSignIn>,
 }
 
@@ -289,47 +297,82 @@ impl MemberHelp {
     pub(super) fn shows_same(&self, other: &Self) -> bool {
         self.signed_out == other.signed_out
             && self.failed == other.failed
+            && self.actions == other.actions
             && self.waits == other.waits
     }
 
-    /// The Retry beside the chip of `cluster`, if its connection failed.
-    pub(super) fn chip_retry(&self, cluster: &str, shown: &str) -> Option<Button> {
+    /// What the chip of `cluster` offers after a failed connection. A signed-out member's chip
+    /// says "Sign-in needed" itself.
+    pub(super) fn chip_action(&self, cluster: &str, shown: &str) -> Option<Button> {
         self.failed
-            .contains(cluster)
-            .then(|| retry_button("member", cluster, shown))
+            .contains_key(cluster)
+            .then(|| self.button("member", cluster, shown))
+            .flatten()
     }
 
-    /// What the dashboard card of `cluster`, called `shown`, offers: Retry after a failed
-    /// connection, or its one-time Sign In.
+    /// What the dashboard card of `cluster`, called `shown`, offers.
     pub(super) fn card_action(&self, cluster: &str, shown: &str) -> Option<Button> {
-        if self.failed.contains(cluster) {
-            return Some(retry_button("set-card", cluster, shown));
-        }
-        if !self.signed_out.contains(cluster) || self.waits.contains_key(cluster) {
+        self.button("set-card", cluster, shown)
+    }
+
+    /// The button at `place` that brings `cluster` back. It stops its click there, so it never
+    /// also toggles a chip's filter. None while its Sign In click waits.
+    fn button(&self, place: &str, cluster: &str, shown: &str) -> Option<Button> {
+        if self.waits.contains_key(cluster) {
             return None;
         }
+        let action = *self.actions.get(cluster)?;
         let sign_in = self.sign_in.as_ref()?;
-        let (label, tip) = if sign_in.runs_in_place(cluster) {
-            (
-                format!("Sign in once to {shown}"),
-                format!("Run {shown}'s sign-in command once, now."),
-            )
-        } else {
-            (
-                format!("Select {shown} to sign in"),
-                format!("Select {shown}, which signs in as the selected cluster."),
-            )
-        };
-        Some(
-            Button::new(SharedString::from(format!("set-card-sign-in-{cluster}")))
-                .label(sign_in.label(cluster))
-                .xsmall()
-                .outline()
-                .accessibility_label(label)
-                .tooltip(tip)
-                // not-an-action: the click is the consent for one sign-in run.
-                .on_click(sign_in.on_click(cluster)),
-        )
+        let id = |what: &str| SharedString::from(format!("{place}-{what}-{cluster}"));
+        let styled = |button: Button| button.xsmall().outline();
+        Some(match action {
+            MemberAction::Retry => {
+                let retry = sign_in.retry(cluster);
+                styled(Button::new(id("retry")))
+                    .label(action.label())
+                    .accessibility_label(format!("Retry {shown}"))
+                    .on_click(stopping(registry::on_click(retry)))
+            }
+            MemberAction::Select => {
+                let select = SelectCluster {
+                    cluster: cluster.to_owned(),
+                };
+                styled(Button::new(id("select")))
+                    .label(action.label())
+                    .accessibility_label(format!("Select {shown} to connect it"))
+                    .tooltip(format!("Select {shown}, which connects it again."))
+                    .on_click(stopping(registry::on_click(select)))
+            }
+            MemberAction::SignIn => {
+                let (label, tip) = if sign_in.runs_in_place(cluster) {
+                    (
+                        format!("Sign in once to {shown}"),
+                        format!("Run {shown}'s sign-in command once, now."),
+                    )
+                } else {
+                    (
+                        format!("Select {shown} to sign in"),
+                        format!("Select {shown}, which signs in as the selected cluster."),
+                    )
+                };
+                styled(Button::new(id("sign-in")))
+                    .label(sign_in.label(cluster))
+                    .accessibility_label(label)
+                    .tooltip(tip)
+                    // not-an-action: the click is the consent for one sign-in run.
+                    .on_click(sign_in.on_click(cluster))
+            }
+        })
+    }
+}
+
+/// `click`, stopped at the button it is on.
+fn stopping(
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    move |event, window, cx| {
+        cx.stop_propagation();
+        click(event, window, cx);
     }
 }
 
@@ -382,11 +425,25 @@ mod tests {
     #[test]
     fn failed_members_offer_retry() {
         let found = actions(block(&[
-            Some(MemberCause::Failed),
-            Some(MemberCause::Failed),
+            Some(MemberCause::Failed(FailedNext::Retry)),
+            Some(MemberCause::Failed(FailedNext::Retry)),
         ]));
         assert_eq!(found, [Some(MemberAction::Retry); 2]);
         assert_eq!(MemberAction::Retry.label(), "Retry");
+    }
+
+    // #1423: a retry is offered only where it may bring the member back.
+    #[test]
+    fn a_failed_member_offers_what_brings_it_back() {
+        let found = actions(block(&[
+            Some(MemberCause::Failed(FailedNext::SignIn)),
+            Some(MemberCause::Failed(FailedNext::Select)),
+        ]));
+        assert_eq!(
+            found,
+            [Some(MemberAction::SignIn), Some(MemberAction::Select)]
+        );
+        assert_eq!(MemberAction::Select.label(), "Select");
     }
 
     #[test]
@@ -394,7 +451,7 @@ mod tests {
         let found = actions(block(&[
             Some(MemberCause::SignIn),
             Some(MemberCause::Paused),
-            Some(MemberCause::Failed),
+            Some(MemberCause::Failed(FailedNext::Retry)),
         ]));
         assert_eq!(
             found,
@@ -410,7 +467,7 @@ mod tests {
 
     #[test]
     fn only_a_failed_connection_is_no_reason_to_refuse_a_row() {
-        assert_eq!(MemberCause::Failed.refusal("a"), None);
+        assert_eq!(MemberCause::Failed(FailedNext::Retry).refusal("a"), None);
         assert!(
             MemberCause::SignIn
                 .refusal("a")

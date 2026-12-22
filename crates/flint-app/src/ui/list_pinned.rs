@@ -7,6 +7,9 @@
 use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::*;
 
+use super::super::text_size::at_base;
+use super::layout::Pins;
+
 /// `child`, kept where it is while `scroll` moves what is around it. `edge` draws a line on its
 /// right side while there is something scrolled behind it.
 pub(super) fn keep(child: impl IntoElement, scroll: &ScrollHandle, edge: bool) -> Sideways {
@@ -14,30 +17,33 @@ pub(super) fn keep(child: impl IntoElement, scroll: &ScrollHandle, edge: bool) -
         child: child.into_any_element(),
         scroll: scroll.clone(),
         part: Part::Kept { edge },
+        after: rems(0.),
     }
 }
 
-/// `child`, scrolled with `scroll` and cut off where the part before it, which [`keep`] keeps,
-/// ends.
-pub(super) fn under(child: impl IntoElement, scroll: &ScrollHandle) -> Sideways {
-    Sideways {
-        child: child.into_any_element(),
-        scroll: scroll.clone(),
-        part: Part::Under,
-    }
-}
-
-/// A row's `cells`, the first `kept` of them kept in view while `scroll` moves the others.
+/// A row's `cells`: those `pins` names are kept in view while `scroll` moves the others, which
+/// are cut off where the kept ones end.
 pub(super) fn cells(
     mut cells: Vec<AnyElement>,
-    kept: usize,
+    pins: Pins,
     scroll: &ScrollHandle,
-) -> [Sideways; 2] {
-    let rest = cells.split_off(kept.min(cells.len()));
+) -> [AnyElement; 3] {
+    let rest = cells.split_off((pins.before + pins.kept).min(cells.len()));
+    let kept = cells.split_off(pins.before.min(cells.len()));
     let part = |cells: Vec<AnyElement>| h_flex().h_full().flex_none().children(cells);
+    if pins.kept == 0 {
+        return [cells, kept, rest].map(|cells| part(cells).into_any_element());
+    }
+    let sideways = |cells, of| Sideways {
+        child: part(cells).into_any_element(),
+        scroll: scroll.clone(),
+        part: of,
+        after: at_base(pins.offset),
+    };
     [
-        keep(part(cells), scroll, kept > 0),
-        under(part(rest), scroll),
+        part(cells).into_any_element(),
+        sideways(kept, Part::Kept { edge: true }).into_any_element(),
+        sideways(rest, Part::Under).into_any_element(),
     ]
 }
 
@@ -51,11 +57,13 @@ pub(super) struct Sideways {
     child: AnyElement,
     scroll: ScrollHandle,
     part: Part,
+    /// How far the table scrolls before this holds: the width of what goes out of view first.
+    after: Rems,
 }
 
 impl Element for Sideways {
     type RequestLayoutState = ();
-    /// How far the table is scrolled, never negative.
+    /// How far the kept part is moved back, never negative.
     type PrepaintState = Pixels;
 
     fn id(&self) -> Option<ElementId> {
@@ -87,7 +95,8 @@ impl Element for Sideways {
     ) -> Pixels {
         // Read here, not when the row is built: by now the scroller has cut the offset to what
         // its content allows.
-        let scrolled = -self.scroll.offset().x;
+        let after = self.after.to_pixels(window.rem_size());
+        let scrolled = (-self.scroll.offset().x - after).max(px(0.));
         match self.part {
             Part::Kept { .. } => window.with_element_offset(point(scrolled, px(0.)), |window| {
                 self.child.prepaint(window, cx)

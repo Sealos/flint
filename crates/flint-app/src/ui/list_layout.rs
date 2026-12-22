@@ -13,17 +13,29 @@ use super::{
     USAGE_GROUP_GAP, fit_beside_detail,
 };
 
-/// The least the Cluster column of a set's list keeps, in characters, its colour tag included.
+/// The least the Cluster column of a set's list keeps, in characters, its colour tag included,
+/// where its names stay different that short.
 const CLUSTER_MIN_CHARS: usize = 14;
 
 /// How narrow a usage bar gets before the names beside it are cut.
 pub(super) const USAGE_BAR_MIN_WIDTH: f32 = 20.;
 
+/// The room a colour tag and its gap take before a cluster's name, in characters.
+pub(super) const TAG_CHARS: usize = 2;
+
+/// The Cluster column of a set's list. Like the name, it is never left out.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ClusterColumn {
+    /// Its index in the list's columns.
+    pub at: usize,
+    /// The least width at which its names, shortened, stay different ([`cluster_min`]).
+    pub min: f32,
+}
+
 /// What a list's columns have to fit.
 pub(super) struct Fit<'a> {
     pub columns: &'a [Column],
-    /// The Cluster column, in a set's list: like the name, it is never left out.
-    pub cluster: Option<usize>,
+    pub cluster: Option<ClusterColumn>,
     /// The pane's width.
     pub room: f32,
     /// A row's detail is open beside the list, which then never scrolls sideways.
@@ -32,18 +44,23 @@ pub(super) struct Fit<'a> {
     pub usage: UsageWidths,
 }
 
+fn width(chars: usize) -> f32 {
+    chars as f32 * CHAR_WIDTH + CELL_PADDING
+}
+
 impl Fit<'_> {
     /// Fits `drawn`, the columns at their measured widths. `sorted` holds for the column the
     /// rows are sorted by, which stays.
     pub(super) fn apply(&self, drawn: &mut Vec<(usize, f32)>, sorted: impl Fn(usize) -> bool) {
         let columns = self.columns;
-        let width = |chars: usize| chars as f32 * CHAR_WIDTH + CELL_PADDING;
         let name_min = width(list_model::NAME_MIN_CHARS);
         let namespace_min = width(SQUEEZED_NAMESPACE_CHARS);
         let room = self.room - SCROLLBAR_TRACK;
-        let stays = |i: usize| self.cluster == Some(i) || sorted(i);
+        let cluster = self.cluster.map(|cluster| cluster.at);
+        let stays = |i: usize| cluster == Some(i) || sorted(i);
 
-        self.narrow_cluster(drawn, room, width(CLUSTER_MIN_CHARS));
+        // What is left out is judged with the Cluster column at its least, as with the name.
+        let natural = self.set_cluster(drawn, |width, min| width.min(min));
         shed_columns(
             drawn,
             columns,
@@ -55,75 +72,276 @@ impl Fit<'_> {
         );
         if self.beside_detail {
             let mins = [name_min, namespace_min, width(SQUEEZED_STATUS_CHARS)];
-            fit_beside_detail(drawn, columns, room, mins, stays);
+            fit_beside_detail(drawn, columns, room, mins, cluster, stays);
+            let spare = (room - total(drawn)).max(0.);
+            self.set_cluster(drawn, |width, _| natural.min(width + spare).max(width));
             return;
         }
-        let narrows_to = |role: ColumnRole, min: f32| Give {
-            columns: drawn
-                .iter()
-                .map(|&(i, _)| i)
-                .filter(|&i| columns[i].role == role)
-                .take(1)
-                .collect(),
-            by: drawn
-                .iter()
-                .find(|&&(i, _)| columns[i].role == role)
-                .map_or(0., |&(_, width)| (width - min).max(0.)),
-        };
-        let bars = Give {
-            columns: drawn
-                .iter()
-                .map(|&(i, _)| i)
-                .filter(|&i| {
-                    list_usage::is_usage(columns[i].role) && self.usage.has_bars(columns[i].role)
-                })
-                .collect(),
-            by: list_usage::BAR_CHARS as f32 * CHAR_WIDTH - USAGE_BAR_GAP - USAGE_BAR_MIN_WIDTH,
-        };
-        let group_gap = Give {
-            columns: drawn
-                .iter()
-                .map(|&(i, _)| i)
-                .filter(|&i| columns[i].role == ColumnRole::MemoryUsage)
-                .collect(),
-            by: USAGE_GROUP_GAP,
-        };
-        // Namespaces repeat down the list and a bar is a hint beside its number, so both give
-        // way before the names that tell rows apart.
+        self.set_cluster(drawn, |_, _| natural);
         let gives = [
-            narrows_to(ColumnRole::Namespace, namespace_min),
-            bars,
-            group_gap,
-            narrows_to(ColumnRole::Name, name_min),
+            self.cluster.map_or_else(Give::none, |cluster| Give {
+                columns: vec![cluster.at],
+                by: (natural - cluster.min).max(0.),
+            }),
+            self.narrows_to(drawn, ColumnRole::Namespace, namespace_min),
+            // Namespaces repeat down the list and a bar is a hint beside its number, so both
+            // give way before the names that tell rows apart.
+            self.of_usage(drawn, |role| self.usage.has_bars(role), BAR_GIVE),
+            self.of_usage(
+                drawn,
+                |role| role == ColumnRole::MemoryUsage,
+                USAGE_GROUP_GAP,
+            ),
+            self.narrows_to(drawn, ColumnRole::Name, name_min),
         ];
         squeeze_identity(drawn, columns, room, &gives);
+        if total(drawn) > room {
+            self.leave_room_beside_pins(drawn, name_min);
+        }
     }
 
-    /// Narrows the Cluster column first, down to `min`: its colour tag and tooltip still name
-    /// the cluster.
-    fn narrow_cluster(&self, drawn: &mut [(usize, f32)], room: f32, min: f32) {
-        let over = drawn
+    /// Sets the Cluster column's width from its width and its least one. Returns what it was.
+    fn set_cluster(&self, drawn: &mut [(usize, f32)], set: impl Fn(f32, f32) -> f32) -> f32 {
+        let Some(cluster) = self.cluster else {
+            return 0.;
+        };
+        drawn
+            .iter_mut()
+            .find(|(i, _)| *i == cluster.at)
+            .map_or(0., |(_, width)| {
+                let before = *width;
+                *width = set(before, cluster.min);
+                before
+            })
+    }
+
+    fn narrows_to(&self, drawn: &[(usize, f32)], role: ColumnRole, min: f32) -> Give {
+        drawn
             .iter()
-            .take_while(|&&(i, _)| self.columns[i].priority == 0)
-            .map(|(_, width)| width)
-            .sum::<f32>()
-            - room;
-        if let Some((_, width)) = drawn.iter_mut().find(|(i, _)| self.cluster == Some(*i))
-            && over > 0.
-            && *width > min
-        {
-            *width = (*width - over).max(min);
+            .find(|&&(i, _)| self.columns[i].role == role)
+            .map_or_else(Give::none, |&(i, width)| Give {
+                columns: vec![i],
+                by: (width - min).max(0.),
+            })
+    }
+
+    fn of_usage(&self, drawn: &[(usize, f32)], of: impl Fn(ColumnRole) -> bool, by: f32) -> Give {
+        let columns = drawn.iter().map(|&(i, _)| i).filter(|&i| {
+            let role = self.columns[i].role;
+            list_usage::is_usage(role) && of(role)
+        });
+        Give {
+            columns: columns.collect(),
+            by,
         }
+    }
+
+    /// In a table that scrolls sideways, narrows the Cluster and then the Name column so that
+    /// the widest other column fits beside them, if their least widths allow it. Failing that,
+    /// the Name alone ([`pins`]).
+    fn leave_room_beside_pins(&self, drawn: &mut [(usize, f32)], name_min: f32) {
+        let limit = pin_limit(drawn, self.columns, self.at(), self.room);
+        let name = |i: usize| self.columns[i].role == ColumnRole::Name;
+        let Some(name_width) = drawn.iter().find(|&&(i, _)| name(i)).map(|&(_, w)| w) else {
+            return;
+        };
+        let cluster_min = self.cluster.map_or(0., |cluster| cluster.min);
+        let cluster_width = self
+            .at()
+            .and_then(|at| drawn.iter().find(|&&(i, _)| i == at))
+            .map_or(0., |&(_, width)| width);
+        let least = |width: f32, min: f32| width.min(min);
+        let both = least(cluster_width, cluster_min) + least(name_width, name_min) <= limit;
+        let (cluster, name_room) = if both {
+            let cluster = (limit - name_width)
+                .min(cluster_width)
+                .max(least(cluster_width, cluster_min));
+            (cluster, limit - cluster)
+        } else if least(name_width, name_min) <= limit {
+            (cluster_width, limit)
+        } else {
+            return;
+        };
+        self.set_cluster(drawn, |_, _| cluster);
+        if let Some((_, width)) = drawn.iter_mut().find(|(i, _)| name(*i)) {
+            *width = width.min(name_room);
+        }
+    }
+
+    fn at(&self) -> Option<usize> {
+        self.cluster.map(|cluster| cluster.at)
     }
 }
 
-/// How many of the `drawn` columns, from the left, stay in view while the rest scroll sideways:
-/// those up to the name (and in a set's list the cluster before it).
-pub(super) fn pinned(drawn: &[(usize, f32)], columns: &[Column], cluster: Option<usize>) -> usize {
-    drawn
+/// What the bar of a usage column gives up at its narrowest.
+const BAR_GIVE: f32 =
+    list_usage::BAR_CHARS as f32 * CHAR_WIDTH - USAGE_BAR_GAP - USAGE_BAR_MIN_WIDTH;
+
+fn total(drawn: &[(usize, f32)]) -> f32 {
+    drawn.iter().map(|(_, width)| width).sum()
+}
+
+/// The columns kept in view in a table scrolled sideways.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Pins {
+    /// How many columns before them scroll away first.
+    pub before: usize,
+    pub kept: usize,
+    /// The width of the columns before them.
+    pub offset: f32,
+}
+
+fn is_identity(columns: &[Column], cluster: Option<usize>, i: usize) -> bool {
+    columns[i].role == ColumnRole::Name || cluster == Some(i)
+}
+
+/// The most the kept columns may take of a pane `room` wide, so that the widest other column can
+/// be scrolled into view whole.
+fn pin_limit(drawn: &[(usize, f32)], columns: &[Column], cluster: Option<usize>, room: f32) -> f32 {
+    let widest = drawn
         .iter()
-        .take_while(|&&(i, _)| columns[i].role == ColumnRole::Name || cluster == Some(i))
-        .count()
+        .filter(|&&(i, _)| !is_identity(columns, cluster, i))
+        .map(|&(_, width)| width)
+        .fold(0., f32::max);
+    room - SCROLLBAR_TRACK - widest
+}
+
+/// Which of the `drawn` columns stay in view while the rest scroll sideways: the first ones up
+/// to the name, and the cluster before it in a set's list. In a pane where these leave no room
+/// for the widest other column only the name stays, and where it alone does not, none does.
+pub(super) fn pins(
+    drawn: &[(usize, f32)],
+    columns: &[Column],
+    cluster: Option<usize>,
+    room: Option<f32>,
+) -> Pins {
+    let first = drawn
+        .iter()
+        .take_while(|&&(i, _)| is_identity(columns, cluster, i))
+        .count();
+    let all = Pins {
+        before: 0,
+        kept: first,
+        offset: 0.,
+    };
+    let Some(room) = room else {
+        return all;
+    };
+    // Half a point, so that widths narrowed to just fit do.
+    let limit = pin_limit(drawn, columns, cluster, room) + 0.5;
+    if total(&drawn[..first]) <= limit {
+        return all;
+    }
+    match first.checked_sub(1) {
+        Some(before) if columns[drawn[before].0].role == ColumnRole::Name => {
+            if drawn[before].1 > limit {
+                return Pins::default();
+            }
+            Pins {
+                before,
+                kept: 1,
+                offset: total(&drawn[..before]),
+            }
+        }
+        _ => Pins::default(),
+    }
+}
+
+/// `names`, each cut to at most `chars` characters, such that different names stay different.
+/// `None` when no cut keeps them apart. The cut leaves the part where they differ.
+pub(super) fn distinct_names(names: &[&str], chars: usize) -> Option<Vec<String>> {
+    let names: Vec<Vec<char>> = names.iter().map(|name| name.chars().collect()).collect();
+    let shared = |ends: &dyn Fn(&[char], usize) -> Option<char>, most: usize| {
+        (0..most)
+            .take_while(|&at| {
+                let first = ends(&names[0], at);
+                names.iter().all(|name| ends(name, at) == first)
+            })
+            .count()
+    };
+    let shortest = names.iter().map(Vec::len).min()?;
+    let start = shared(&|name, at| name.get(at).copied(), shortest);
+    let end = shared(
+        &|name, at| name.len().checked_sub(at + 1).map(|i| name[i]),
+        shortest - start,
+    );
+    let ends = |name: &[char], head: usize, tail: usize| -> String {
+        let (head, tail) = (&name[..head], &name[name.len() - tail..]);
+        head.iter().chain(['…'].iter()).chain(tail).collect()
+    };
+    let keep = chars.checked_sub(1).filter(|keep| *keep >= 2)?;
+    let whole = |name: &[char]| (name.len() <= chars).then(|| name.iter().collect::<String>());
+    let apart = |cut: &dyn Fn(&[char]) -> String| {
+        let cut: Vec<String> = names
+            .iter()
+            .map(|name| whole(name).unwrap_or_else(|| cut(name)))
+            .collect();
+        let clash =
+            (0..cut.len()).any(|a| (0..a).any(|b| cut[a] == cut[b] && names[a] != names[b]));
+        (!clash).then_some(cut)
+    };
+    // Both ends, as names are cut elsewhere, when that is enough. Else what lies between the
+    // start and the end they share, from its first character on.
+    let differing = |name: &[char]| -> String {
+        let core = &name[start..name.len() - end];
+        let lead = usize::from(start > 0);
+        let trail = usize::from(end > 0);
+        let room = chars - lead - trail;
+        let core: String = if core.len() > room {
+            let head = (room - 1) / 2;
+            ends(core, head, room - 1 - head)
+        } else {
+            // Some of what follows, while there is room.
+            let more = (start + room).min(name.len());
+            let shown: String = name[start..more].iter().collect();
+            if more == name.len() {
+                return "…".repeat(lead) + &shown;
+            }
+            shown
+        };
+        "…".repeat(lead) + &core + &"…".repeat(trail)
+    };
+    let (head, tail) = (keep / 2, keep - keep / 2);
+    let shows_difference = names
+        .iter()
+        .all(|name| name.len() <= chars || name.len() - end <= head || name.len() - start <= tail);
+    let middle = || apart(&|name| ends(name, head, tail));
+    shows_difference
+        .then(middle)
+        .flatten()
+        .or_else(|| (chars >= 6).then(|| apart(&differing)).flatten())
+        .or_else(|| {
+            (1..keep)
+                .rev()
+                .find_map(|head| apart(&|name| ends(name, head, keep - head)))
+        })
+}
+
+/// The Cluster column's least width for `names`: [`CLUSTER_MIN_CHARS`], or as much more as they
+/// need to stay different when cut. `tagged` when some has a colour tag before it.
+pub(super) fn cluster_min(names: &[&str], tagged: bool) -> f32 {
+    let tag = if tagged { TAG_CHARS } else { 0 };
+    let longest = names.iter().map(|name| name.chars().count()).max();
+    let longest = longest.unwrap_or(0);
+    let chars = (CLUSTER_MIN_CHARS - tag..longest)
+        .find(|&chars| distinct_names(names, chars).is_some())
+        .unwrap_or(longest);
+    width(chars + tag)
+}
+
+/// What the Cluster cells of `names` say in a column `drawn` wide. Names no cut can keep apart
+/// there are numbered, so two clusters never read the same.
+pub(super) fn cluster_labels(names: &[&str], tagged: bool, drawn: f32) -> Vec<String> {
+    let tag = if tagged { TAG_CHARS } else { 0 };
+    // A hair more, as a width narrowed to `n` characters may come out just under it.
+    let chars = ((drawn - CELL_PADDING) / CHAR_WIDTH + 0.01).max(0.) as usize;
+    let chars = chars.saturating_sub(tag);
+    distinct_names(names, chars).unwrap_or_else(|| {
+        let numbered = names.iter().enumerate();
+        numbered
+            .map(|(i, name)| format!("{}·{name}", i + 1))
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -184,7 +402,10 @@ mod tests {
         let (columns, mut drawn) = pods(cluster, chars);
         Fit {
             columns: &columns,
-            cluster: cluster.map(|_| 0),
+            cluster: cluster.map(|_| ClusterColumn {
+                at: 0,
+                min: width(CLUSTER_MIN_CHARS),
+            }),
             room,
             beside_detail,
             rules: MANY_NAMESPACES,
@@ -267,10 +488,126 @@ mod tests {
     #[test]
     fn the_columns_through_the_name_are_pinned() {
         let (columns, drawn) = pods(Some(10), [16; 8]);
-        assert_eq!(pinned(&drawn, &columns, Some(0)), 2);
+        let kept = |drawn: &[(usize, f32)], cluster, room| {
+            let pins = pins(drawn, &columns, cluster, Some(room));
+            (pins.before, pins.kept)
+        };
+        assert_eq!(kept(&drawn, Some(0), 860.), (0, 2));
+        // The widest other column, 152 points, no longer fits beside both: the name stays.
+        assert_eq!(kept(&drawn, Some(0), 400.), (1, 1));
+        // Nor beside the name alone.
+        assert_eq!(kept(&drawn, Some(0), 300.), (0, 0));
         let (columns, drawn) = pods(None, [16; 8]);
-        assert_eq!(pinned(&drawn, &columns, None), 1);
+        assert_eq!(pins(&drawn, &columns, None, Some(860.)).kept, 1);
         // A table whose first column is another keeps nothing in place.
-        assert_eq!(pinned(&drawn[1..], &columns, None), 0);
+        assert_eq!(pins(&drawn[1..], &columns, None, Some(860.)).kept, 0);
+    }
+
+    // A scrolled table leaves room beside its pinned columns for any other, whole.
+    #[test]
+    fn pinned_columns_leave_room_for_the_widest_other() {
+        let bars = UsageWidths::for_tests([4, 5], true);
+        let chars = [48, 18, 7, 16, 10, 6, 4 + 8, 5 + 8];
+        for (cluster, room) in [
+            (None, 360.),
+            (Some(40), 480.),
+            (Some(12), 460.),
+            (None, 245.),
+        ] {
+            let (columns, mut drawn) = pods(cluster, chars);
+            let at = cluster.map(|_| 0);
+            Fit {
+                columns: &columns,
+                cluster: at.map(|at| ClusterColumn {
+                    at,
+                    min: width(CLUSTER_MIN_CHARS),
+                }),
+                room,
+                beside_detail: false,
+                rules: MANY_NAMESPACES,
+                usage: bars,
+            }
+            .apply(&mut drawn, |_| false);
+            let pins = pins(&drawn, &columns, at, Some(room));
+            let kept = total_of(&drawn[pins.before..pins.before + pins.kept]);
+            for &(i, width) in &drawn[pins.before + pins.kept..] {
+                if is_identity(&columns, at, i) {
+                    continue;
+                }
+                let name = &columns[i].name;
+                assert!(
+                    kept + width <= room - SCROLLBAR_TRACK + 0.51,
+                    "{name} is covered at {room}: {kept} kept"
+                );
+            }
+            if room > 300. {
+                assert!(pins.kept > 0, "at {room}");
+            }
+        }
+    }
+
+    fn total_of(drawn: &[(usize, f32)]) -> f32 {
+        super::total(drawn)
+    }
+
+    // The Cluster column narrows only for a column that then comes into view.
+    #[test]
+    fn the_cluster_column_keeps_its_width_when_narrowing_gains_nothing() {
+        let none = UsageWidths::for_tests([4, 5], false);
+        let chars = [16, 11, 7, 16, 10, 6, 5, 8];
+        let natural = width(20);
+        // Through Status everything fits with room to spare, and Restarts cannot.
+        let (_, drawn) = pods(Some(20), chars);
+        let through: f32 = drawn[..5].iter().map(|(_, width)| width).sum();
+        let fitted = fitted(
+            Some(20),
+            chars,
+            false,
+            through + SCROLLBAR_TRACK + 10.,
+            none,
+        );
+        assert_eq!(width_of(&fitted, "Cluster"), natural);
+    }
+
+    #[test]
+    fn cut_cluster_names_stay_different() {
+        let all: &[&[&str]] = &[
+            &["platform-prod-us-east", "platform-test-us-east"],
+            &[
+                "production-europe-west-blue",
+                "production-europe-west-green",
+            ],
+            &["eu-prod-payments-main", "us-prod-payments-main"],
+            &[
+                "prod",
+                "prod-platform-payments-2",
+                "prod-platform-payments-3",
+            ],
+            &[
+                "team-a-prod-frontend-east",
+                "team-a-prod-frontend-west",
+                "team-a-test-frontend-east",
+            ],
+        ];
+        for names in all {
+            for tagged in [false, true] {
+                let min = cluster_min(names, tagged);
+                for extra in 0..8 {
+                    let drawn = min + extra as f32 * CHAR_WIDTH;
+                    let labels = cluster_labels(names, tagged, drawn);
+                    let tag = if tagged { TAG_CHARS } else { 0 };
+                    let room = (drawn - CELL_PADDING) / CHAR_WIDTH - tag as f32 + 0.01;
+                    for (i, label) in labels.iter().enumerate() {
+                        assert!(label.chars().count() as f32 <= room, "{label} in {room}");
+                        assert!(!labels[..i].contains(label), "{labels:?}");
+                    }
+                }
+            }
+        }
+        let labels = cluster_labels(all[0], false, width(CLUSTER_MIN_CHARS));
+        assert!(labels[0].contains("prod") && labels[1].contains("test"));
+        // Too narrow for any cut: numbered, never alike.
+        let labels = cluster_labels(all[0], false, width(2));
+        assert_ne!(labels[0].chars().next(), labels[1].chars().next());
     }
 }

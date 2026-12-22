@@ -701,6 +701,16 @@ pub struct Give {
     pub by: f32,
 }
 
+impl Give {
+    /// Nothing gives way.
+    pub fn none() -> Self {
+        Self {
+            columns: Vec::new(),
+            by: 0.,
+        }
+    }
+}
+
 /// Narrows the columns of `gives`, the first of them first, so that as many default columns as
 /// can fit `room` are in view, and at least those up to and including Status (up to the last
 /// identity column when there is no Status). A column that does not fit even with every give
@@ -1130,6 +1140,11 @@ pub mod combined {
             })
         }
 
+        /// Whether some member has a colour tag.
+        pub fn any_tag(&self) -> bool {
+            self.list.members().iter().any(|m| m.tag().is_some())
+        }
+
         /// Rows across all members, before any filter.
         pub fn total_rows(&self) -> usize {
             self.list.members().iter().map(|m| m.row_count()).sum()
@@ -1209,6 +1224,8 @@ pub mod combined {
     /// Each column's width in characters over the sampled `rows`, for
     /// [`super::ColumnWidths::update`]. The Cluster column leaves room for its dot.
     fn measure(source: &CombinedSource, rows: &[RowRef], now: i64) -> Vec<usize> {
+        // One tagged cluster sets every name in by its dot's room, as they are cut alike.
+        let tag = if source.any_tag() { 2 } else { 0 };
         source
             .columns
             .iter()
@@ -1220,9 +1237,7 @@ pub mod combined {
                 let cells = rows
                     .iter()
                     .map(|&at| match source.list.cell(at, col, now) {
-                        CombinedCell::Cluster { name, tag } => {
-                            name.chars().count() + if tag.is_some() { 2 } else { 0 }
-                        }
+                        CombinedCell::Cluster { name, .. } => name.chars().count() + tag,
                         CombinedCell::Value(text) => {
                             let marker = if column.role == ColumnRole::Name {
                                 let snapshot = source.list.members()[at.member()].snapshot();

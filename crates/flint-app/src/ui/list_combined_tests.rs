@@ -2337,24 +2337,24 @@ async fn cluster_and_name_stay_in_view_when_scrolled_sideways(cx: &mut TestAppCo
     assert!(table.offset().x > -table.max_offset().x);
 }
 
-// Two clusters' names that differ at the end alone stay apart in a narrow column.
+// Two clusters' names that differ in the middle alone stay apart in a narrow column.
 #[gpui_kit::test]
-async fn a_cut_cluster_name_keeps_its_end(cx: &mut TestAppContext) {
+async fn cut_cluster_names_stay_apart(cx: &mut TestAppContext) {
     let pods = |cluster: &str, shown: &str| {
         let mut pods = super::super::tests::pod_like("pods", "api", "Running");
         Arc::make_mut(&mut pods).cluster = cluster.into();
         member(pods, shown, None)
     };
     let source = CombinedSource::new(vec![
-        pods("ctx-1", "production-europe-west-blue"),
-        pods("ctx-2", "production-europe-west-green"),
+        pods("ctx-1", "platform-prod-us-east"),
+        pods("ctx-2", "platform-test-us-east"),
     ])
     .unwrap();
     let (window, _list) = open_sized(cx, source, SavedColumnWidths::new(), 500.);
     let texts = super::super::tests::painted_texts(cx, window);
-    for end in ["blue", "green"] {
+    for part in ["prod", "test"] {
         assert!(
-            texts.iter().any(|t| t.contains('…') && t.ends_with(end)),
+            texts.iter().any(|t| t.contains('…') && t.contains(part)),
             "{texts:?}"
         );
     }

@@ -222,10 +222,22 @@ pub enum MemberStatus {
     SignInNeeded {
         reason: crate::SafeErrorText,
     },
-    /// Retried after a backoff.
+    /// Retried after a backoff, unless `next` asks for the person.
     Failed {
         error: crate::SafeErrorText,
+        next: FailedNext,
     },
+}
+
+/// What brings back a member of the running set whose connection failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailedNext {
+    /// Trying again, which the backoff does by itself ([`CoreHandle::retry_member`]).
+    Retry,
+    /// Its sign-in runs a program that nothing the person agreed to lets run now.
+    SignIn,
+    /// Selecting it: its connection was ended until then.
+    Select,
 }
 
 /// One member of the running set.
@@ -422,6 +434,7 @@ pub(crate) enum Request {
     /// Connects `member` again now if its connection failed ([`CoreHandle::retry_member`]).
     RetryMember {
         member: AdmittedMember,
+        definition: Option<u64>,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Signs `member` in once, now, if it is still on the definitions the view showed
@@ -1786,16 +1799,24 @@ impl CoreHandle {
     }
 
     /// Connects a member of the running set again now, if its connection failed, rather than when
-    /// its backoff ends. It stays in the set and in the background, and runs no sign-in the
-    /// backoff's own retry would not run. A member that changed is refused. Resolves once the
-    /// attempt is asked for; its result arrives as the member's status.
+    /// its backoff ends. It does no more than the backoff's own retry: the member stays in the
+    /// set, nothing is selected, and only one that says [`FailedNext::Retry`] is tried. Any other
+    /// is refused, and so is one that changed or is no longer on `definition`
+    /// ([`KeepWatchView::definition`](crate::keep_watching::KeepWatchView)), as the button was
+    /// drawn with. Resolves once the attempt is asked for; its result arrives as the member's
+    /// status.
+    ///
+    /// Like the backoff, it goes by the kubeconfig as last read: in the moment between an edit of
+    /// the file and its reload it can contact the server the file named before.
     pub fn retry_member(
         &self,
         member: &AdmittedMember,
+        definition: Option<u64>,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let (reply, rx) = oneshot::channel();
         let sent = self.requests.push(Request::RetryMember {
             member: member.clone(),
+            definition,
             reply,
         });
         async move {

@@ -576,10 +576,33 @@ impl Render for SetDashboardView {
                     CardLayout::Dashboard,
                     &mut |key, part| reveals.block(key, part, cx).into_any_element(),
                 )
+                // Its values come from a watch of its own: say why a button is under them.
+                .children(
+                    self.help
+                        .failed
+                        .get(&card.cluster)
+                        .filter(|_| card.state.counts())
+                        .map(|why| {
+                            let text = format!("{why} Its background watch still reads it.");
+                            div()
+                                .id(SharedString::from(format!(
+                                    "set-card-failed-{}",
+                                    card.cluster
+                                )))
+                                .aria_label(text.clone())
+                                .text_xs()
+                                .text_color(theme.warning)
+                                .child(text)
+                                .test_support()
+                        }),
+                )
                 .children(self.help.waits.get(&card.cluster).map(|wait| {
-                    h_flex()
-                        .text_xs()
-                        .child(render_member_wait(&card.cluster, wait, theme))
+                    let key = format!("set-card-wait-{}", card.cluster);
+                    let row =
+                        h_flex()
+                            .text_xs()
+                            .child(render_member_wait(&card.cluster, wait, theme));
+                    reveals.block(key, row, cx)
                 }))
                 .children(
                     self.help

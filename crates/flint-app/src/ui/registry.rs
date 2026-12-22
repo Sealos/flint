@@ -1281,6 +1281,10 @@ pub struct EditClusterSet {
 #[serde(deny_unknown_fields)]
 pub struct RetrySetMember {
     pub cluster: String,
+    /// The definition of its context the button was drawn with, which the core holds it to. By
+    /// name alone, the one shown now.
+    #[serde(skip)]
+    pub(in crate::ui) definition: Option<u64>,
 }
 
 /// Ask for a new name for a saved set.
