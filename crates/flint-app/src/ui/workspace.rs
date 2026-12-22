@@ -67,7 +67,8 @@ use super::registry::{
     UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::registry::{
-    KeepWatchingForSession, ShowClusterSessions, StopWatchingForSession, UseSavedKeepWatching,
+    KeepWatchingCluster, KeepWatchingForSession, ShowClusterSessions, StopWatchingCluster,
+    StopWatchingForSession, UseSavedKeepWatching,
 };
 use super::resource_actions;
 use super::row_menu;
@@ -438,6 +439,8 @@ pub struct Workspace {
     pub(super) recording_actions: recording::RecordingActions,
     /// The name last copied from a row's menu, shown as "Copied" for a moment.
     pub(super) copied_name: Option<String>,
+    /// Another line said for a moment in the same place.
+    pub(super) note: Option<String>,
     pub(super) _copied_name: Task<()>,
     /// The menu of a problem row on Home or the set dashboard, named by the row's element id.
     pub(super) problem_menus: super::row_menu::RowMenus<String>,
@@ -706,6 +709,7 @@ impl Workspace {
             _copied_path: Task::ready(()),
             recording_actions: Default::default(),
             copied_name: None,
+            note: None,
             _copied_name: Task::ready(()),
             problem_menus: Default::default(),
             problem_rows_drawn: None,
@@ -1866,6 +1870,7 @@ impl Workspace {
         if let Some((view, _)) = self.dashboard.take() {
             self.last_overview = view.read(cx).last_overview();
             self.nav.update(cx, |nav, cx| nav.set_overview(false, cx));
+            self.show_problems(cx);
         }
         self.close_external_secrets(cx);
     }
@@ -2031,6 +2036,7 @@ impl Workspace {
         release_unfocused_input(window, cx);
         self.dashboard = Some((view, events));
         self.nav.update(cx, |nav, cx| nav.set_overview(true, cx));
+        self.show_problems(cx);
         cx.notify();
     }
 
@@ -2056,6 +2062,11 @@ impl Workspace {
             }
             DashboardEvent::HistoryRangeChanged(range) => {
                 self.dashboard_range = *range;
+                return;
+            }
+            DashboardEvent::Copy(command) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(command.clone()));
+                self.show_copied("the install command".to_owned(), cx);
                 return;
             }
         };
@@ -2823,16 +2834,14 @@ impl Workspace {
             pinned,
             details,
         } = status;
-        let keep_badge = keep_view.as_ref().and_then(|view| {
-            coverage.keep_badge(view).map(|badge| {
-                phase
-                    .word()
-                    .map_or(badge, |word| keep_watching::for_session(word, view.session))
-            })
-        });
+        let keep_badge = keep_view
+            .as_ref()
+            .and_then(|view| coverage.keep_badge(view, phase.word()));
+        let moved = super::clusters::moved_word(&coverage, keep_view.as_ref());
         let state_chip = phase
             .word()
-            .map(|word| (word, phase.warning()))
+            .map(|word| (word.to_owned(), phase.warning()))
+            .or_else(|| moved.map(|word| (word.to_owned(), true)))
             .or_else(|| coverage.state_chip());
         let keep_tip = keep_watching::view_tip(keep_view.as_ref(), false);
         // Kept watching while its background connection can't read it: why comes first, not
@@ -2990,7 +2999,7 @@ impl Workspace {
                             .into_any_element(),
                         (None, Some((chip, amber))) => div()
                             .id(SharedString::from(format!("cluster-state-{name}")))
-                            .aria_label(chip)
+                            .aria_label(chip.clone())
                             .pt_0p5()
                             .flex()
                             .child(if amber {
@@ -3055,6 +3064,7 @@ impl Workspace {
             return row.into_any_element();
         }
         let (has_server, endpoint) = (cluster.info.server.is_some(), cluster.endpoint);
+        let listed = cluster.info.grant_server();
         row.context_menu(move |menu, window, cx| {
             let menu = menu.item(PopupMenuItem::new("Rename…").on_click(registry::on_click(
                 RenameCluster {
@@ -3076,13 +3086,18 @@ impl Workspace {
                 PopupMenuItem::new("Helm Releases…")
                     .on_click(registry::on_click(ShowHelmReleases::of(rename.clone()))),
             );
-            let menu = menu.item(
-                PopupMenuItem::new(keep_watching::button_label(keep_view.as_ref())).on_click(
-                    registry::on_click(ToggleKeepWatching {
-                        cluster: rename.clone(),
-                    }),
-                ),
-            );
+            // The direction and server this menu was opened on: a click does nothing else.
+            let watch = PopupMenuItem::new(keep_watching::button_label(keep_view.as_ref()));
+            let menu = menu.item(if keep_watching::click_saves_on(keep_view.as_ref()) {
+                watch.on_click(registry::on_click(KeepWatchingCluster {
+                    cluster: rename.clone(),
+                    server: listed.clone(),
+                }))
+            } else {
+                watch.on_click(registry::on_click(StopWatchingCluster {
+                    cluster: rename.clone(),
+                }))
+            });
             let menu = session_menu(menu, &rename, &session_items);
             let menu = menu.when(can_disconnect, |menu| {
                 menu.item(
@@ -3197,13 +3212,19 @@ impl Workspace {
         let filter = self.ui_state.namespace_filter(&name).to_vec();
         let list = self.list.as_ref().map(|l| l.read(cx));
         let every_namespace = self.external_secrets_open();
+        let overview = self.dashboard.is_some();
         let controls = header_controls(
             &self.model.read(cx).coverage(cluster),
             list,
             every_namespace,
+            overview,
         );
         // What the screen shows, not the filter saved for the lists.
-        let filter = if every_namespace { Vec::new() } else { filter };
+        let filter = if every_namespace || overview {
+            Vec::new()
+        } else {
+            filter
+        };
         let ns_summary = namespace_button_text(&filter, list.and_then(|l| l.limited_to()));
         let ns_label = namespace_label(&filter, &ns_summary);
 
@@ -3609,7 +3630,9 @@ impl Workspace {
                     .accessibility_label(summary.to_owned())
                     .track_focus(&self.namespace_button_focus)
                     .tab_stop(false)
-                    .tooltip(if self.external_secrets_open() {
+                    .tooltip(if self.dashboard.is_some() {
+                        format!("{tooltip_head}\n{OVERVIEW_NAMESPACES}")
+                    } else if self.external_secrets_open() {
                         format!("{tooltip_head}\n{EVERY_NAMESPACE}")
                     } else {
                         format!("{tooltip_head}\nFilter by namespace ({kept})")
@@ -3711,6 +3734,7 @@ impl Workspace {
                 &self.model.read(cx).coverage(cluster),
                 self.list.as_ref().map(|l| l.read(cx)),
                 self.external_secrets_open(),
+                self.dashboard.is_some(),
             )
             .namespaces
         })
@@ -4254,7 +4278,8 @@ fn cluster_dot_problem(
     let Some(badge) = problems else {
         return (label, None);
     };
-    let corner = super::theme::status_dot(badge.color(theme), true)
+    // Hollow when nothing was found and not everything was checked.
+    let corner = super::theme::status_dot(badge.color(theme), !badge.partial_only())
         .absolute()
         .top(px(2.))
         .right(px(2.));
@@ -5143,15 +5168,20 @@ struct HeaderControls {
 }
 
 /// A cluster's header: none works while its connection failed (no namespaces to pick, nothing
-/// to watch; the main area offers Retry), and the namespace filter only for a namespaced kind.
+/// to watch; the main area offers Retry), and the namespace filter only for a namespaced kind,
+/// never on the Overview, which covers every namespace.
 fn header_controls(
     coverage: &Coverage,
     list: Option<&super::list::ResourceList>,
     every_namespace: bool,
+    overview: bool,
 ) -> HeaderControls {
     let stopped = connection_stopped(coverage);
     HeaderControls {
-        namespaces: !stopped && !every_namespace && list.is_none_or(|l| l.namespaced()),
+        namespaces: !stopped
+            && !every_namespace
+            && !overview
+            && list.is_none_or(|l| l.namespaced()),
         keep_watching: !stopped,
         watch_mode: !stopped,
     }
@@ -5224,6 +5254,10 @@ pub fn namespace_summary(filter: &[String]) -> String {
 /// The External Secrets screens as the header names them.
 const EXTERNAL_SECRETS: &str = "External Secrets";
 
+/// Why the namespace filter is off on the Overview.
+const OVERVIEW_NAMESPACES: &str =
+    "Overview covers all namespaces. A saved filter still applies to lists.";
+
 /// Why the namespace filter is off on an External Secrets screen.
 const EVERY_NAMESPACE: &str = "External Secrets always shows every namespace.";
 
@@ -5283,7 +5317,10 @@ impl Workspace {
         };
         let model = self.model.read(cx);
         let cluster = model.active_cluster().map(|c| c.info.name.as_str());
-        if super::app_menus::inputs_match(cx, cluster, panes, names) {
+        let stops_watching = cluster
+            .and_then(|cluster| model.keep_watching(cluster))
+            .is_some_and(|view| !keep_watching::saves_on(view));
+        if super::app_menus::inputs_match(cx, cluster, stops_watching, panes, names) {
             cx.defer(super::app_menus::refresh);
             return;
         }
@@ -5293,10 +5330,12 @@ impl Workspace {
             .iter()
             .map(|c| (c.info.name.clone(), names.with_real(&c.info.name)))
             .collect();
-        let given = super::app_menus::Given::new(cluster.clone(), panes, names.clone());
+        let given =
+            super::app_menus::Given::new(cluster.clone(), stops_watching, panes, names.clone());
         cx.defer(move |cx| {
             super::app_menus::update_for(cx, given, |inputs| {
                 inputs.cluster = cluster;
+                inputs.stops_watching = stops_watching;
                 inputs.clusters = clusters;
                 inputs.panes = panes;
             })
@@ -5527,6 +5566,9 @@ impl Render for Workspace {
                     .when_some(self.copied_name.clone(), |el, name| {
                         el.child(copied_strip(&name, theme))
                     })
+                    .when_some(self.note.clone(), |el, note| {
+                        el.child(said_strip(note, theme))
+                    })
                     .when_some(self.recording_note().map(str::to_owned), |el, note| {
                         el.child(recording_strip(note, theme))
                     })
@@ -5567,6 +5609,18 @@ fn copied_strip(name: &str, theme: &Theme) -> impl IntoElement {
         IconName::Check,
         theme.info,
         copied_text(name),
+        theme,
+    )
+    .test_support()
+}
+
+/// What a row's Copy Name copied: a strip like [`refusal_strip`], with a check mark.
+fn said_strip(text: String, theme: &Theme) -> impl IntoElement {
+    status_strip(
+        "said-note",
+        IconName::Check,
+        theme.info,
+        text.clone(),
         theme,
     )
     .test_support()

@@ -269,20 +269,20 @@ fn a_members_state_names_alerts_only_while_it_is_watched() {
         source: FeedSource::Kept,
     };
     assert_eq!(
-        member_state(&Coverage::NotWatched, None, false, false),
+        member_state(&Coverage::NotWatched, None, false, None, false, false),
         "not watched"
     );
     assert_eq!(
-        member_state(&Coverage::Idle, None, false, true),
+        member_state(&Coverage::Idle, None, false, None, false, true),
         "not watched",
         "alerts on for an unwatched member says nothing"
     );
     assert_eq!(
-        member_state(&watching, None, false, true),
+        member_state(&watching, None, true, None, false, true),
         "watching · alerts on"
     );
     assert_eq!(
-        member_state(&watching, None, true, true),
+        member_state(&watching, None, true, None, true, true),
         "watching · background sign-in on · alerts on"
     );
     let confirm = Coverage::NeedsSignIn {
@@ -291,8 +291,146 @@ fn a_members_state_names_alerts_only_while_it_is_watched() {
         waiting_for: None,
     };
     assert_eq!(
-        member_state(&confirm, None, false, true),
+        member_state(&confirm, None, false, None, false, true),
         "sign-in needed · alerts on"
+    );
+}
+
+// #1408: only a member kept watching is said to be watched; the set's own feed is not.
+#[test]
+fn a_member_read_only_by_the_set_is_never_said_to_be_watched() {
+    use super::Coverage;
+    use flint_core::cluster_status::FeedSource;
+    let slot = Coverage::Watching {
+        source: FeedSource::Slot,
+    };
+    // Slot feed only, and off for this session while the set reads it.
+    for session in [None, Some(false)] {
+        assert_eq!(
+            member_state(&slot, session, false, None, false, false),
+            "connected · alerts off"
+        );
+    }
+    assert_eq!(
+        member_state(&slot, Some(true), true, None, false, true),
+        "watching · this session · alerts on"
+    );
+    assert_eq!(
+        member_state(&slot, None, false, Some("starting"), false, false),
+        "starting · alerts off"
+    );
+    let lost = Coverage::Reconnecting {
+        error: "refused".into(),
+    };
+    assert_eq!(
+        member_state(&lost, None, false, None, false, false),
+        "reconnecting… · alerts off"
+    );
+    assert_eq!(
+        member_state(&lost, None, true, None, false, true),
+        "watching · reconnecting… · alerts on"
+    );
+}
+
+#[test]
+fn a_member_with_nothing_connected_says_why() {
+    use super::Coverage;
+    let connecting = Coverage::Connecting { waiting_for: None };
+    assert_eq!(
+        member_state(&connecting, None, false, None, false, false),
+        "connecting… · alerts off"
+    );
+    let failed = Coverage::Failed(flint_core::SafeErrorText::reduced("refused"));
+    assert_eq!(
+        member_state(&failed, None, false, None, false, false),
+        "unavailable · alerts off"
+    );
+    assert_eq!(
+        member_state(
+            &Coverage::OffThisSession,
+            Some(false),
+            false,
+            None,
+            false,
+            false
+        ),
+        "off · this session · alerts off"
+    );
+}
+
+// The set's list offers Retry or Sign In for these, so the bar must not call them live.
+#[test]
+fn a_member_with_no_rows_is_not_said_to_be_live() {
+    use super::super::set_members::MemberCause;
+    use super::Coverage;
+    use flint_core::cluster_status::FeedSource;
+    let slot = Coverage::Watching {
+        source: FeedSource::Slot,
+    };
+    assert_eq!(unread_word(None), None);
+    for (cause, word) in [
+        (MemberCause::SignIn, "sign-in needed"),
+        (MemberCause::Paused, "paused"),
+        (MemberCause::Removed, "unavailable"),
+        (MemberCause::Changed, "unavailable"),
+        (MemberCause::Moved, "unavailable"),
+    ] {
+        assert_eq!(
+            member_state(&slot, None, false, unread_word(Some(cause)), false, false),
+            format!("{word} · alerts off")
+        );
+    }
+}
+
+// Closing the set stops no check of the selected cluster, a kept one, or one nothing reads.
+#[test]
+fn closing_a_set_stops_only_what_it_alone_reads() {
+    use super::super::set_members::MemberCause;
+    use super::Coverage;
+    use flint_core::cluster_status::FeedSource;
+    let slot = Coverage::Watching {
+        source: FeedSource::Slot,
+    };
+    assert!(stops_with_set(&slot, false, false, None));
+    assert!(!stops_with_set(&slot, false, true, None), "selected");
+    assert!(!stops_with_set(&slot, true, false, None), "kept");
+    for cause in [
+        MemberCause::Disconnected,
+        MemberCause::Changed,
+        MemberCause::Removed,
+        MemberCause::SignIn,
+    ] {
+        assert!(
+            !stops_with_set(&slot, false, false, Some(cause)),
+            "{cause:?}"
+        );
+    }
+    // Off for this session and read by the set alone: it stops. Saved but not watching: nothing
+    // reads it, so there is nothing to stop.
+    assert!(!stops_with_set(
+        &Coverage::OffThisSession,
+        false,
+        false,
+        None
+    ));
+    assert!(!stops_with_set(
+        &Coverage::Paused { connected: false },
+        false,
+        false,
+        None
+    ));
+}
+
+#[test]
+fn the_close_note_names_what_closing_the_set_stops_checking() {
+    assert_eq!(close_note(&[]), None);
+    assert_eq!(
+        close_note(&["west".to_owned()]).as_deref(),
+        Some("Closing the set stops checking west")
+    );
+    assert_eq!(
+        close_note(&["west".to_owned(), "east".to_owned()]).as_deref(),
+        Some("Closing the set stops checking 2 members")
     );
 }
 
@@ -306,11 +444,11 @@ fn a_members_state_is_the_stores() {
         retry_at: None,
     };
     assert_eq!(
-        member_state(&unreachable, None, false, true),
+        member_state(&unreachable, None, true, None, false, true),
         "can't reach · alerts on"
     );
     assert_eq!(
-        member_state(&Coverage::WaitingTurn, Some(true), false, false),
+        member_state(&Coverage::WaitingTurn, Some(true), true, None, false, false),
         "waiting to connect · this session · alerts off"
     );
 }

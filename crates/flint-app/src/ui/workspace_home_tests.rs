@@ -188,7 +188,10 @@ async fn watched_clusters_get_cards(cx: &mut TestAppContext) {
         attention,
         ..
     } = &watched[0];
-    assert_eq!((cluster.as_str(), *status), ("kind-beta", "sign-in needed"));
+    assert_eq!(
+        (cluster.as_str(), status.as_str()),
+        ("kind-beta", "sign-in needed")
+    );
     // #1296: a compact row under Needs attention, not a card.
     assert!(*attention);
     assert!(shown(cx, &t, "home-attention-kind-beta"));
@@ -393,7 +396,7 @@ async fn the_selected_cluster_is_watching_on_home_as_in_the_sidebar(cx: &mut Tes
     assert_eq!(
         watched
             .iter()
-            .map(|card| (card.cluster.as_str(), card.status))
+            .map(|card| (card.cluster.as_str(), card.status.as_str()))
             .collect::<Vec<_>>(),
         [("kind-alpha", "starting")]
     );
@@ -1431,11 +1434,12 @@ async fn closing_a_dialog_over_home_returns_focus_to_home(cx: &mut TestAppContex
 }
 
 // #1157 and #1261: a cluster whose Keep Watching needs confirming, selected and read by its own
-// feed, is watching on Home as in the sidebar, and its card shows the counts that feed reads.
+// feed, is connected on Home as in the sidebar, not said to be watched but waiting to be
+// confirmed, and its card shows the counts that feed reads.
 // Against the fake API server: `b` is selected, but its Keep Watching was turned on for another
 // server.
 #[gpui_kit::test]
-async fn a_selected_cluster_needing_confirmation_is_watching_with_its_counts(
+async fn a_selected_cluster_needing_confirmation_is_connected_with_its_counts(
     cx: &mut TestAppContext,
 ) {
     use std::time::{Duration, Instant};
@@ -1496,7 +1500,7 @@ async fn a_selected_cluster_needing_confirmation_is_watching_with_its_counts(
     let workspace = t.workspace.clone();
     cx.wait_for(t.window, WAIT, move |_, cx| {
         matches!(workspace.read(cx).home_state(cx), Main::Home { watched, .. }
-            if watched.iter().any(|w| w.cluster == "b" && w.status == "watching"))
+            if watched.iter().any(|w| w.cluster == "b" && w.status == "connected · watch not confirmed"))
     })
     .await;
     render(cx, &t);
@@ -1506,9 +1510,9 @@ async fn a_selected_cluster_needing_confirmation_is_watching_with_its_counts(
     assert_eq!(
         watched
             .iter()
-            .map(|card| (card.cluster.as_str(), card.status))
+            .map(|card| (card.cluster.as_str(), card.status.as_str()))
             .collect::<Vec<_>>(),
-        [("b", "watching")]
+        [("b", "connected · watch not confirmed")]
     );
     // Its card shows counts, so Home has them read.
     let before = counts_polled(&b);
