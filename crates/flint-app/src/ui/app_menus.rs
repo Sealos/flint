@@ -286,7 +286,6 @@ pub(super) fn cluster_menu(inputs: &MenuInputs, enabled: Enabled) -> Menu {
             item(
                 StopWatchingCluster {
                     cluster: cluster.clone(),
-                    server: None,
                 },
                 enabled,
             )

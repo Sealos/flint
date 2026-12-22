@@ -221,7 +221,7 @@ impl Workspace {
             .and_then(|summary| model.sidebar_status(summary).phase.word());
         let kept = self.set_member_kept(cluster, cx);
         // The set's list and the bar must not disagree: no rows is not "connected".
-        let cause = (!kept && model.coverage_of(cluster).watching())
+        let cause = (!kept)
             .then(|| self.set_member_cause(run, cluster, cx))
             .flatten();
         let unread = set_watch::unread_word(cause).or(unread);

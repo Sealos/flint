@@ -228,7 +228,7 @@ pub(super) fn member_state(
     sign_in_on: bool,
     alerts: bool,
 ) -> String {
-    if matches!(coverage, Coverage::NotWatched | Coverage::Idle) {
+    if matches!(coverage, Coverage::NotWatched | Coverage::Idle) && unread.is_none() {
         return "not watched".to_owned();
     }
     let mut parts = vec![state_words(coverage, kept, session, unread)];

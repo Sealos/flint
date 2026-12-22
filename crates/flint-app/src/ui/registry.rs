@@ -616,8 +616,8 @@ pub struct ToggleKeepWatching {
 #[serde(deny_unknown_fields)]
 pub struct KeepWatchingCluster {
     pub cluster: String,
-    /// The server the cluster was listed on: refused if it shows another by now, or one no
-    /// load confirmed.
+    /// Where the cluster was listed as leading ([`flint_core::ContextInfo::grant_server`], what
+    /// is saved): refused if it leads elsewhere by now, or no load confirmed it.
     #[serde(default)]
     pub server: Option<String>,
 }
@@ -629,10 +629,6 @@ pub struct KeepWatchingCluster {
 #[serde(deny_unknown_fields)]
 pub struct StopWatchingCluster {
     pub cluster: String,
-    /// The server the cluster was listed on: refused if it shows another by now, or one no
-    /// load confirmed.
-    #[serde(default)]
-    pub server: Option<String>,
 }
 
 /// Keep watching a cluster until Flint quits, without saving it. Lets no sign-in command run, as

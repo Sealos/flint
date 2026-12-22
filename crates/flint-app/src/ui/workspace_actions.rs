@@ -234,7 +234,7 @@ impl Workspace {
             ws.set_saved_watch(&a.cluster, true, a.server.as_deref(), window, cx);
         })
         .bind::<StopWatchingCluster>(|ws, a, window, cx| {
-            ws.set_saved_watch(&a.cluster, false, a.server.as_deref(), window, cx);
+            ws.set_saved_watch(&a.cluster, false, None, window, cx);
         })
         .bind::<KeepWatchingForSession>(|ws, a, _, cx| {
             ws.keep_watching_for_session(&a.cluster, cx);
@@ -531,12 +531,7 @@ impl Workspace {
                 )
             })
             .add::<StopWatchingCluster>(Self::settings_ok, |ws, a, cx| {
-                ws.check_saved_watch::<StopWatchingCluster>(
-                    &a.cluster,
-                    false,
-                    a.server.as_deref(),
-                    cx,
-                )
+                ws.check_saved_watch::<StopWatchingCluster>(&a.cluster, false, None, cx)
             })
             // Nothing is written: these need no readable settings.
             .add::<KeepWatchingForSession>(
@@ -1225,8 +1220,9 @@ impl Workspace {
                         } else {
                             return true;
                         };
-                        // A fallback shown for an unreadable kubeconfig file is not offered.
-                        c.confirmed
+                        // A fallback shown for an unreadable kubeconfig file is not saved.
+                        // Stopping only removes an entry by name, so it is always offered.
+                        (c.confirmed || !on)
                             && model
                                 .keep_watching(&c.info.name)
                                 .is_some_and(|view| keep_watching::saves_on(view) == on)
@@ -1236,11 +1232,10 @@ impl Workspace {
                         let short = names.of(&name);
                         Choice {
                             // The watch is saved for the server listed, or not at all.
-                            bound: (spec.name == KeepWatchingCluster::name_for_type()
-                                || spec.name == StopWatchingCluster::name_for_type())
-                            .then(|| c.info.server.clone())
-                            .flatten()
-                            .map(|server| ("server", server)),
+                            bound: (spec.name == KeepWatchingCluster::name_for_type())
+                                .then(|| c.info.grant_server())
+                                .flatten()
+                                .map(|server| ("server", server)),
                             aliases: Vec::new(),
                             detail: if spec.name == SelectCluster::name_for_type() {
                                 Some(model.picker_detail(c, short != name))
@@ -1985,7 +1980,7 @@ impl Workspace {
             Some(format!(
                 "{cluster} is not confirmed: a kubeconfig file can't be read"
             ))
-        } else if summary.info.server.as_deref() != Some(listed) {
+        } else if summary.info.grant_server().as_deref() != Some(listed) {
             Some(format!("{cluster} now points at a different server"))
         } else {
             None

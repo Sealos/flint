@@ -261,8 +261,8 @@ enum KindProblems {
 #[derive(Clone, Debug)]
 pub struct ClusterProblems {
     by_kind: [KindProblems; ProblemListKind::ALL.len()],
-    /// Some kind has neither answered nor failed yet.
-    loading: bool,
+    /// Which kinds have neither answered nor failed yet.
+    loading: [bool; ProblemListKind::ALL.len()],
 }
 
 impl Default for ClusterProblems {
@@ -276,7 +276,7 @@ impl ClusterProblems {
     pub fn unchecked() -> Self {
         Self {
             by_kind: ProblemListKind::ALL.map(|_| KindProblems::Unchecked),
-            loading: false,
+            loading: [false; ProblemListKind::ALL.len()],
         }
     }
 
@@ -313,8 +313,13 @@ impl ClusterProblems {
                 judged: Arc::clone(&snapshot.checked),
             }))
         });
-        let loading = snapshot.kinds.iter().any(|(kind, check)| {
-            *kind != WatchedKind::ReplicaSets && *check == KindCheck::Starting
+        let starting = |watched| *snapshot.kind(watched) == KindCheck::Starting;
+        let loading = ProblemListKind::ALL.map(|kind| {
+            // A ScaledObject is judged with its HPA.
+            starting(kind.watched())
+                || (kind == ProblemListKind::ScaledObjects
+                    && *snapshot.kind(kind.watched()) == KindCheck::Current
+                    && starting(WatchedKind::HorizontalPodAutoscalers))
         });
         Self { by_kind, loading }
     }
@@ -564,7 +569,7 @@ pub fn nav_badges(
             let loading = clusters
                 .iter()
                 .filter(|cluster| cluster.tally(kind).is_none())
-                .all(|cluster| cluster.loading);
+                .all(|cluster| cluster.loading[kind as usize]);
             let badge =
                 ProblemBadge::new(found, severity, unchecked, clusters.len(), scoped, loading)?;
             Some((kind.kind_id(), badge))

@@ -66,7 +66,10 @@ use super::registry::{
     ToggleKeepWatching, ToggleNamespace, TrustCluster, UnlockCluster, UntrustCluster,
     UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
-use super::registry::{KeepWatchingForSession, StopWatchingForSession, UseSavedKeepWatching};
+use super::registry::{
+    KeepWatchingCluster, KeepWatchingForSession, StopWatchingCluster, StopWatchingForSession,
+    UseSavedKeepWatching,
+};
 use super::resource_actions;
 use super::row_menu;
 use super::startup::StartupView;
@@ -2966,6 +2969,7 @@ impl Workspace {
             return row.into_any_element();
         }
         let (has_server, endpoint) = (cluster.info.server.is_some(), cluster.endpoint);
+        let listed = cluster.info.grant_server();
         row.context_menu(move |menu, window, cx| {
             let menu = menu.item(PopupMenuItem::new("Rename…").on_click(registry::on_click(
                 RenameCluster {
@@ -2987,13 +2991,18 @@ impl Workspace {
                 PopupMenuItem::new("Helm Releases…")
                     .on_click(registry::on_click(ShowHelmReleases::of(rename.clone()))),
             );
-            let menu = menu.item(
-                PopupMenuItem::new(keep_watching::button_label(keep_view.as_ref())).on_click(
-                    registry::on_click(ToggleKeepWatching {
-                        cluster: rename.clone(),
-                    }),
-                ),
-            );
+            // The direction and server this menu was opened on: a click does nothing else.
+            let watch = PopupMenuItem::new(keep_watching::button_label(keep_view.as_ref()));
+            let menu = menu.item(if keep_watching::click_saves_on(keep_view.as_ref()) {
+                watch.on_click(registry::on_click(KeepWatchingCluster {
+                    cluster: rename.clone(),
+                    server: listed.clone(),
+                }))
+            } else {
+                watch.on_click(registry::on_click(StopWatchingCluster {
+                    cluster: rename.clone(),
+                }))
+            });
             let menu = session_menu(menu, &rename, &session_items);
             let menu = menu.when(can_disconnect, |menu| {
                 menu.item(

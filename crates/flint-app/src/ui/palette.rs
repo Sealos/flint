@@ -17,6 +17,7 @@
 //! its details shown. The objects arrive a moment after it opens (the workspace reads the
 //! stores off the UI thread); until then it lists the kinds.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -298,6 +299,9 @@ pub struct CommandPalette {
     /// The choice that was highlighted left the list: nothing is highlighted, and Enter does
     /// nothing, until a key, a click or the query chooses again.
     lost: bool,
+    /// What each value of the asked argument was first listed with ([`Choice::bound`]), kept
+    /// while the step is open, also for one that leaves the list and returns.
+    listed: HashMap<String, Option<(&'static str, String)>>,
     /// The switcher's item the user moved to, kept across a rescope until the objects arrive
     /// and it is listed again.
     kept: Option<ItemId>,
@@ -487,6 +491,7 @@ impl CommandPalette {
             selected: 0,
             chosen: false,
             lost: false,
+            listed: HashMap::new(),
             kept: None,
             scope_generation: 0,
             mode,
@@ -621,15 +626,7 @@ impl CommandPalette {
             return;
         };
         let mut fresh = (self.choices)(spec, &spec.args[*arg], cx);
-        if let (ArgInput::Choices { items, .. }, ArgInput::Choices { items: old, .. }) =
-            (&mut fresh, input)
-        {
-            for item in items {
-                if let Some(listed) = old.iter().find(|o| o.value == item.value) {
-                    item.bound.clone_from(&listed.bound);
-                }
-            }
-        }
+        bind_as_first_listed(&mut self.listed, &mut fresh);
         if fresh == *input {
             return;
         }
@@ -961,7 +958,9 @@ impl CommandPalette {
             self.run(spec, Value::Object(args), true, window, cx);
             return;
         };
-        let input = (self.choices)(spec, &spec.args[arg], cx);
+        let mut input = (self.choices)(spec, &spec.args[arg], cx);
+        self.listed.clear();
+        bind_as_first_listed(&mut self.listed, &mut input);
         self.candidates = candidates_of(&input, spec, cx);
         self.step = Step::Argument {
             spec,
@@ -1555,6 +1554,21 @@ fn refusal(e: &ActionError) -> String {
         ActionError::Rejected { reason, .. } => capitalized(reason),
         ActionError::NotAvailable(_) => "Not available here any more".to_owned(),
         other => other.to_string(),
+    }
+}
+
+/// Gives each choice of `input` what its value was first listed with, noting new values.
+fn bind_as_first_listed(
+    listed: &mut HashMap<String, Option<(&'static str, String)>>,
+    input: &mut ArgInput,
+) {
+    if let ArgInput::Choices { items, .. } = input {
+        for item in items {
+            item.bound = listed
+                .entry(item.value.clone())
+                .or_insert_with(|| item.bound.clone())
+                .clone();
+        }
     }
 }
 

@@ -1366,12 +1366,19 @@ pub enum DotShape {
     Dash,
 }
 
-/// Whether some kind of `feed` has neither answered nor failed yet.
+/// Whether `feed` is still loading and nothing has failed yet, an External Secrets target
+/// included.
 fn still_loading(feed: &ClusterTelemetry) -> bool {
-    feed.snapshot
-        .kinds
-        .iter()
-        .any(|(kind, check)| *kind != WatchedKind::ReplicaSets && *check == KindCheck::Starting)
+    let snapshot = &feed.snapshot;
+    let kinds = || {
+        snapshot
+            .kinds
+            .iter()
+            .filter(|(kind, _)| *kind != WatchedKind::ReplicaSets)
+    };
+    kinds().any(|(_, check)| *check == KindCheck::Starting)
+        && kinds().all(|(kind, check)| *check == KindCheck::Starting || check.known(*kind))
+        && snapshot.unverified.is_empty()
 }
 
 /// Whether `view`'s cluster is kept watched in the background now.
