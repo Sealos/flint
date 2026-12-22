@@ -32,26 +32,29 @@
 //!   started again until its workload has been healthy for the wait. One that could not start
 //!   is tried again after [`RETRY_AFTER`].
 //! - A workload that was recorded already, by hand, is left alone: stopping is not ours to do.
+//! - What fails now and is not recorded because of a limit or a start that failed is told, with
+//!   why ([`AutoRecorder::recordings`]): the evidence may be gone before anyone looks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use k8s_openapi::jiff::{self, Timestamp};
 
+use crate::cluster::ClusterId;
 use crate::problems::{Problem, ProblemKind, ProblemSubject};
 
 use super::{RecordingId, RecordingTarget};
 
 /// Most pods one automatic recording follows.
-pub(crate) const MAX_AUTO_PODS: usize = 10;
+pub const MAX_AUTO_PODS: usize = 10;
 /// How long a workload stays healthy before its automatic recording stops.
 pub(crate) const HEALTHY_FOR: Duration = Duration::from_secs(30 * 60);
 /// Most automatic recordings running, or starting, at once.
-pub(crate) const MAX_AUTO_RECORDINGS: usize = 4;
+pub const MAX_AUTO_RECORDINGS: usize = 4;
 /// Most of [`MAX_AUTO_RECORDINGS`] that may be of failed Jobs.
-pub(crate) const MAX_AUTO_JOBS: usize = 2;
+pub const MAX_AUTO_JOBS: usize = 2;
 /// Longest an automatic recording runs, even when no pass can tell its workload healthy.
-pub(crate) const MAX_AUTO_FOR: Duration = Duration::from_secs(4 * 60 * 60);
+pub const MAX_AUTO_FOR: Duration = Duration::from_secs(4 * 60 * 60);
 /// How long a failed Job is recorded: it runs no more, so what follows is only its pods'
 /// leftovers.
 pub(crate) const JOB_WINDOW: Duration = Duration::from_secs(30 * 60);
@@ -60,6 +63,40 @@ pub(crate) const JOB_WINDOW: Duration = Duration::from_secs(30 * 60);
 pub(crate) const BACKFILL: Duration = Duration::from_secs(15 * 60);
 /// How long a start that failed waits before it is tried again.
 pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// Why a workload that fails now is not recorded by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotRecorded {
+    /// [`MAX_AUTO_RECORDINGS`] were running.
+    AllInUse,
+    /// [`MAX_AUTO_JOBS`] of failed Jobs were running.
+    JobsInUse,
+    /// The start failed, for this reason. It is tried again later.
+    StartFailed(String),
+    /// It was recorded for [`MAX_AUTO_FOR`], the longest.
+    LongestReached,
+}
+
+/// A workload that fails now on a cluster that records trouble, and is not recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unrecorded {
+    pub cluster: ClusterId,
+    /// The whole connection definition it was found failing on.
+    pub definition: u64,
+    pub namespace: String,
+    pub target: RecordingTarget,
+    pub why: NotRecorded,
+}
+
+/// How automatic recording stands, over every cluster.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutoRecordings {
+    /// Automatic recordings running or starting, of [`MAX_AUTO_RECORDINGS`].
+    pub in_use: usize,
+    /// What fails now and is not recorded, by cluster. A workload recorded by hand since may
+    /// still be listed until the next pass.
+    pub unrecorded: Vec<Unrecorded>,
+}
 
 /// What an automatic recording follows.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -316,7 +353,7 @@ pub(crate) enum Eligibility {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Decision {
     /// Start recording `trouble`, then report with [`AutoRecorder::started`]. `culprits` are
-    /// the containers whose failed instance's logs to read as well.
+    /// all the containers whose failed instance's logs to read as well, as many as fit.
     Start {
         cluster: String,
         trouble: Trouble,
@@ -343,6 +380,9 @@ enum State {
     Left,
     /// The start failed at this time.
     Failed(Instant),
+    /// It was recorded for [`MAX_AUTO_FOR`]. As [`State::Left`], nothing starts until it was
+    /// healthy.
+    LongestReached,
 }
 
 #[derive(Debug, Clone)]
@@ -352,12 +392,44 @@ struct Tracked {
     healthy_since: Option<Instant>,
     /// Since when it is a Job that failed for good.
     failed_since: Option<Instant>,
+    /// Why the last start failed, in [`State::Failed`].
+    start_error: Option<String>,
+}
+
+/// A workload the last pass found failing.
+#[derive(Debug, Clone)]
+struct Failing {
+    /// The containers that failed, whose failed instances' logs a recording reads.
+    culprits: Vec<Culprit>,
+    /// Why this pass did not start a recording of it, when a limit kept it from it.
+    no_room: Option<NotRecorded>,
 }
 
 #[derive(Debug, Default)]
 struct ClusterState {
     definition: u64,
     tracked: BTreeMap<Trouble, Tracked>,
+    /// What the last pass found failing; empty when it could not tell.
+    failing: BTreeMap<Trouble, Failing>,
+}
+
+impl ClusterState {
+    /// What fails now and is not recorded, with why.
+    fn unrecorded(&self) -> impl Iterator<Item = (&Trouble, &Failing, NotRecorded)> {
+        self.failing.iter().filter_map(|(trouble, failing)| {
+            let why = match self.tracked.get(trouble) {
+                None => failing.no_room.clone()?,
+                Some(tracked) => match tracked.state {
+                    State::Failed(_) => {
+                        NotRecorded::StartFailed(tracked.start_error.clone().unwrap_or_default())
+                    }
+                    State::LongestReached => NotRecorded::LongestReached,
+                    State::Starting(_) | State::Recording(..) | State::Left => return None,
+                },
+            };
+            Some((trouble, failing, why))
+        })
+    }
 }
 
 /// Decides automatic recordings; see the [module docs](self).
@@ -394,6 +466,46 @@ impl AutoRecorder {
         self.clusters.is_empty()
     }
 
+    /// How automatic recording stands now.
+    pub(crate) fn recordings(&self) -> AutoRecordings {
+        let mut unrecorded: Vec<Unrecorded> = self
+            .clusters
+            .iter()
+            .flat_map(|(cluster, state)| {
+                state.unrecorded().map(|(trouble, _, why)| Unrecorded {
+                    cluster: cluster.clone(),
+                    definition: state.definition,
+                    namespace: trouble.namespace.clone(),
+                    target: trouble.target(),
+                    why,
+                })
+            })
+            .collect();
+        // Stable: each cluster's stay in their own order.
+        unrecorded.sort_by(|a, b| a.cluster.cmp(&b.cluster));
+        AutoRecordings {
+            in_use: self.busy(),
+            unrecorded,
+        }
+    }
+
+    /// The containers that failed of `target` on `cluster`, if it is still told as not recorded
+    /// on that `definition`.
+    pub(crate) fn culprits_of_unrecorded(
+        &self,
+        cluster: &str,
+        definition: u64,
+        namespace: &str,
+        target: &RecordingTarget,
+    ) -> Option<Vec<Culprit>> {
+        self.clusters
+            .get(cluster)
+            .filter(|state| state.definition == definition)?
+            .unrecorded()
+            .find(|(trouble, ..)| trouble.namespace == namespace && trouble.target() == *target)
+            .map(|(_, failing, _)| failing.culprits.clone())
+    }
+
     /// The clusters with something tracked.
     pub(crate) fn clusters(&self) -> Vec<String> {
         self.clusters.keys().cloned().collect()
@@ -418,6 +530,7 @@ impl AutoRecorder {
                     for tracked in state.tracked.values_mut() {
                         tracked.healthy_since = None;
                     }
+                    state.failing.clear();
                 }
                 return Vec::new();
             }
@@ -434,8 +547,9 @@ impl AutoRecorder {
             .entry(cluster.to_owned())
             .or_insert_with(|| ClusterState {
                 definition,
-                tracked: BTreeMap::new(),
+                ..ClusterState::default()
             });
+        state.failing.clear();
         for (trouble, tracked) in &mut state.tracked {
             let State::Recording(id, since) = tracked.state else {
                 continue;
@@ -443,7 +557,7 @@ impl AutoRecorder {
             if !running(id) {
                 tracked.state = State::Left;
             } else if now.duration_since(since) >= MAX_AUTO_FOR {
-                tracked.state = State::Left;
+                tracked.state = State::LongestReached;
                 decisions.push(Decision::Stop {
                     cluster: cluster.to_owned(),
                     trouble: trouble.clone(),
@@ -480,6 +594,22 @@ impl AutoRecorder {
         let (jobs, others): (Vec<&Trouble>, Vec<&Trouble>) =
             troubles.troubled.iter().partition(|t| t.is_job());
         for trouble in others.into_iter().chain(jobs) {
+            let culprits = troubles.culprits.get(trouble).into_iter().flatten();
+            let culprits: Vec<Culprit> = culprits.cloned().collect();
+            let no_room = if room == 0 {
+                Some(NotRecorded::AllInUse)
+            } else if trouble.is_job() && job_room == 0 {
+                Some(NotRecorded::JobsInUse)
+            } else {
+                None
+            };
+            state.failing.insert(
+                trouble.clone(),
+                Failing {
+                    culprits: culprits.clone(),
+                    no_room: no_room.clone(),
+                },
+            );
             let tracked = state.tracked.get_mut(trouble);
             let start = match tracked {
                 Some(tracked) => {
@@ -488,7 +618,7 @@ impl AutoRecorder {
                 }
                 None => true,
             };
-            if !start || room == 0 || (trouble.is_job() && job_room == 0) {
+            if !start || no_room.is_some() {
                 continue;
             }
             room -= 1;
@@ -504,14 +634,14 @@ impl AutoRecorder {
                     state: State::Starting(token),
                     healthy_since: None,
                     failed_since,
+                    start_error: None,
                 },
             );
-            let culprits = troubles.culprits.get(trouble).into_iter().flatten();
             decisions.push(Decision::Start {
                 cluster: cluster.to_owned(),
                 trouble: trouble.clone(),
                 token,
-                culprits: culprits.take(MAX_AUTO_PODS).cloned().collect(),
+                culprits,
             });
         }
         let mut done = Vec::new();
@@ -541,7 +671,7 @@ impl AutoRecorder {
                 });
             }
         }
-        if state.tracked.is_empty() {
+        if state.tracked.is_empty() && state.failing.is_empty() {
             self.clusters.remove(cluster);
         }
         decisions
@@ -568,7 +698,10 @@ impl AutoRecorder {
         tracked.state = match result {
             Ok((id, true)) => State::Recording(id, now),
             Ok((_, false)) => State::Left,
-            Err(_) => State::Failed(now),
+            Err(why) => {
+                tracked.start_error = Some(why);
+                State::Failed(now)
+            }
         };
     }
 
@@ -1162,6 +1295,114 @@ mod tests {
             [stop(deployment("api"), 8)]
         );
         assert_eq!(auto.busy(), 0);
+    }
+
+    fn unrecorded(auto: &AutoRecorder) -> Vec<(String, RecordingTarget, NotRecorded)> {
+        let told = auto.recordings().unrecorded;
+        told.into_iter()
+            .map(|u| (u.cluster.to_string(), u.target, u.why))
+            .collect()
+    }
+
+    // covers UP-111: a failing workload past the limit is told as not recorded, on whichever
+    // cluster it is, until it is recorded or no longer seen failing.
+    #[test]
+    fn a_workload_past_the_limit_is_told_as_not_recorded() {
+        let mut auto = AutoRecorder::default();
+        let now = Instant::now();
+        let four = troubles(&["a", "b", "c", "d"]);
+        let started = auto.observe("prod", ON, Some(&four), all_running, now);
+        assert_eq!(started.len(), MAX_AUTO_RECORDINGS);
+        assert!(unrecorded(&auto).is_empty());
+
+        let fifth = Troubles {
+            culprits: BTreeMap::from([(
+                deployment("e"),
+                BTreeSet::from([Culprit {
+                    pod: "e-1".into(),
+                    pod_uid: None,
+                    container: "app".into(),
+                }]),
+            )]),
+            ..troubles(&["e"])
+        };
+        auto.observe("dev", ON, Some(&fifth), all_running, now);
+        assert_eq!(auto.recordings().in_use, MAX_AUTO_RECORDINGS);
+        let e = deployment("e").target();
+        let told = [("dev".to_owned(), e.clone(), NotRecorded::AllInUse)];
+        assert_eq!(unrecorded(&auto), told);
+        let culprits = auto.culprits_of_unrecorded("dev", 1, "shop", &e);
+        assert_eq!(culprits.map(|c| c.len()), Some(1));
+        assert_eq!(
+            auto.culprits_of_unrecorded("dev", 2, "shop", &e),
+            None,
+            "found on another definition"
+        );
+
+        // A pass that can't tell, or a pause, says nothing of it.
+        auto.observe("dev", ON, None, all_running, now);
+        assert!(unrecorded(&auto).is_empty());
+        auto.observe("dev", ON, Some(&fifth), all_running, now);
+        auto.observe("dev", Eligibility::Hold, None, all_running, now);
+        assert!(unrecorded(&auto).is_empty());
+        // A place that frees up records it.
+        auto.observe("prod", Eligibility::Off, None, all_running, now);
+        let next = auto.observe("dev", ON, Some(&fifth), all_running, now);
+        assert_eq!(next.len(), 1);
+        assert!(unrecorded(&auto).is_empty());
+        auto.observe("dev", Eligibility::Off, None, all_running, now);
+        assert!(auto.is_idle());
+    }
+
+    #[test]
+    fn a_failed_job_past_its_own_limit_says_so() {
+        let mut auto = AutoRecorder::default();
+        let jobs = failed_jobs(&["a", "b", "c"]);
+        auto.observe("prod", ON, Some(&jobs), all_running, Instant::now());
+        let told = [("prod".to_owned(), job("c").target(), NotRecorded::JobsInUse)];
+        assert_eq!(unrecorded(&auto), told);
+    }
+
+    // A start that failed is told with why while the workload fails, and one recorded for the
+    // longest time is told as no longer recorded. One stopped by hand is not: that was asked for.
+    #[test]
+    fn a_failed_start_and_the_longest_recording_are_told() {
+        let mut auto = AutoRecorder::default();
+        let t0 = Instant::now();
+        let found = troubles(&["api", "web"]);
+        let first = auto.observe("prod", ON, Some(&found), all_running, t0);
+        let (api, web) = (deployment("api"), deployment("web"));
+        let refused = Err("no room on the disk".to_owned());
+        auto.started("prod", &api, token_for(&first, &api), refused, t0);
+        let recording = Ok((RecordingId(2), true));
+        auto.started("prod", &web, token_for(&first, &web), recording, t0);
+        let why = NotRecorded::StartFailed("no room on the disk".into());
+        assert_eq!(unrecorded(&auto), [("prod".to_owned(), api.target(), why)]);
+        // Healthy for now: nothing to record.
+        auto.observe("prod", ON, Some(&troubles(&["web"])), all_running, t0);
+        assert!(unrecorded(&auto).is_empty());
+
+        let later = t0 + MAX_AUTO_FOR;
+        let only_web = troubles(&["web"]);
+        let stops = auto.observe("prod", ON, Some(&only_web), all_running, later);
+        assert_eq!(stops, [stop(web.clone(), 2)]);
+        let longest = NotRecorded::LongestReached;
+        assert_eq!(
+            unrecorded(&auto),
+            [("prod".to_owned(), web.target(), longest)]
+        );
+        assert!(
+            auto.observe("prod", ON, Some(&only_web), all_running, later)
+                .is_empty(),
+            "not started again"
+        );
+
+        let mut auto = AutoRecorder::default();
+        let first = auto.observe("prod", ON, Some(&only_web), all_running, t0);
+        let recording = Ok((RecordingId(3), true));
+        auto.started("prod", &web, token_for(&first, &web), recording, t0);
+        auto.observe("prod", ON, Some(&only_web), |_| false, t0);
+        assert!(unrecorded(&auto).is_empty(), "stopped by hand");
     }
 
     #[test]

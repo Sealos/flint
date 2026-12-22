@@ -20,12 +20,13 @@ use super::super::super::dashboard::set::{
     self, AGE_OUT_INTERVAL, CardState, MemberRead, OpenSetMember, OpenSetProblem, SetCard,
     SetDashboardModel, SetDashboardView, category_named, kind_entry,
 };
-use super::super::super::dashboard::{FeedId, ProblemList, ProblemLists};
+use super::super::super::dashboard::{FeedId, ProblemList, ProblemLists, held};
 use super::super::super::focus::release_unfocused_input;
 use super::super::super::registry::{
     ActionError, Bind, CompareSetHelmVersions, NextSetHelmPage, OpenClusterSetDashboard,
     PreviousSetHelmPage, RefreshSetHelm, ShowClusterSetList,
 };
+use super::super::super::set_members::{MemberCause, failure_text};
 use super::Workspace;
 
 /// The list of `category` to open: the one of `kind`, or the only one.
@@ -190,6 +191,7 @@ impl Workspace {
         release_unfocused_input(window, cx);
         self.nav.update(cx, |nav, cx| nav.set_overview(true, cx));
         self.hold_set_usage(cx);
+        self.refresh_set_kinds(cx);
         self.refresh_set_dashboard(cx);
         cx.notify();
     }
@@ -270,6 +272,23 @@ impl Workspace {
         Some(CardState::blocked(why, paused))
     }
 
+    /// What the card of `cluster` says when its connection in the open set failed. A failure is
+    /// not a wait: the card says why, whatever its feed last knew.
+    fn failed_connection(&self, cluster: &str, cx: &App) -> Option<CardState> {
+        if self.home.dashboard.is_some() {
+            return None;
+        }
+        let run = self.sets.running.as_ref()?;
+        if !matches!(
+            self.set_member_cause(run, cluster, cx),
+            Some(MemberCause::Failed(_))
+        ) {
+            return None;
+        }
+        let report = run.reports.iter().find(|r| r.cluster == cluster)?;
+        failure_text(report).map(CardState::Unavailable)
+    }
+
     /// The feed `cluster` runs now and its state, from one read.
     fn feed_state(&self, cluster: &str, cx: &App) -> Option<(FeedId, Availability)> {
         #[cfg(test)]
@@ -329,11 +348,18 @@ impl Workspace {
         if let Some(state) = self.dashboard_block(&card.cluster, cx) {
             return Some(state);
         }
-        let Some((feed, availability)) = self.feed_state(&card.cluster, cx) else {
-            return Some(CardState::Waiting);
+        let waiting = || {
+            self.failed_connection(&card.cluster, cx)
+                .unwrap_or(CardState::Waiting)
         };
-        set::unreadable_state(&availability)
-            .or_else(|| (card.feed.as_ref() != Some(&feed)).then_some(CardState::Waiting))
+        let Some((feed, availability)) = self.feed_state(&card.cluster, cx) else {
+            return Some(waiting());
+        };
+        match set::unreadable_state(&availability) {
+            Some(CardState::Waiting) => Some(waiting()),
+            Some(state) => Some(state),
+            None => (card.feed.as_ref() != Some(&feed)).then(waiting),
+        }
     }
 
     /// Takes down, on the spot, every card whose member or feed no longer backs it.
@@ -371,6 +397,15 @@ impl Workspace {
             let cluster = member.context();
             let mut blocked = self.dashboard_block(cluster, cx);
             let telemetry = self.admitted_feed(member, blocked.is_none(), cx);
+            // A feed of its own, kept watching, may still read a cluster whose connection in
+            // the set failed: its values stay.
+            if blocked.is_none()
+                && telemetry.as_ref().is_none_or(|telemetry| {
+                    set::unreadable_state(&telemetry.snapshot.availability).is_some()
+                })
+            {
+                blocked = self.failed_connection(cluster, cx);
+            }
             let coverage = model.coverage_of(cluster);
             if self.home.dashboard.is_some()
                 && blocked.is_none()
@@ -608,6 +643,10 @@ impl Workspace {
         let Some(view) = self.set_dashboard() else {
             return;
         };
+        if action.category == held::HELD {
+            self.open_set_held(&view, action, window, cx);
+            return;
+        }
         let Some(category) = category_named(&action.category) else {
             return;
         };
@@ -681,6 +720,41 @@ impl Workspace {
             }
             None => format!("{label} on every cluster"),
         };
+        self.navigated(cx);
+        self.show_set_kind(id, kind_label.to_owned(), window, cx);
+        if let Some(run) = &self.sets.running {
+            run.list.update(cx, |list, cx| {
+                list.show_objects(label, Arc::new(objects), cx)
+            });
+        }
+    }
+
+    /// Opens the held objects a member's card counted, in the combined list.
+    fn open_set_held(
+        &mut self,
+        view: &Entity<SetDashboardView>,
+        action: &OpenSetProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(cluster), Some(kind)) = (action.cluster.as_deref(), action.kind.as_deref())
+        else {
+            return;
+        };
+        let list = (!drawn_earlier(view, action.drawn, cx)
+            && self.card_is_current(view, cluster, cx))
+        .then(|| held::list(&view.read(cx).model.card(cluster)?.held, kind))
+        .flatten();
+        let Some((list, (id, kind_label))) =
+            list.and_then(|list| kind_entry(list.kind).map(|entry| (list, entry)))
+        else {
+            self.rebuild_set_dashboard(cx);
+            return;
+        };
+        let mut objects = CombinedObjects::default();
+        list.filter.objects.add_to(cluster, &mut objects);
+        let shown = self.cluster_names(cx).exact(cluster);
+        let label = format!("{} on {shown}", list.filter.label);
         self.navigated(cx);
         self.show_set_kind(id, kind_label.to_owned(), window, cx);
         if let Some(run) = &self.sets.running {

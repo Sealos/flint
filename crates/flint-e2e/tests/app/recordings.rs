@@ -5,7 +5,7 @@
 use anyhow::{Context as _, Result};
 use flint_e2e::app::{App, AppOptions};
 use flint_e2e::backend::TestCluster;
-use flint_e2e::fake_api::{FakePod, Options};
+use flint_e2e::fake_api::{ContainerLog, FakePod, Fault, Options};
 use serde_json::{Value, json};
 
 use crate::support::*;
@@ -362,6 +362,138 @@ fn up_112_clicking_an_event_shows_the_logs_around_it() -> Result<()> {
     assert!(lines.contains(&json!("web/nginx after 0")), "{lines:?}");
     assert!(!lines.contains(&json!("web/nginx request 0")), "{lines:?}");
     assert!(!lines.contains(&json!("web/nginx after 99")), "{lines:?}");
+    app.quit()?;
+    Ok(())
+}
+
+// covers UP-112: a recording made where events are forbidden says so on its timeline, instead of
+// showing none.
+#[test]
+#[ignore = "app e2e: needs a GUI session (see docs/TESTING.md)"]
+fn up_112_a_recording_without_events_access_says_so() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let app = App::launch(AppOptions::new(&cluster.kubeconfig))?;
+    connect(&app, &cluster.context)?;
+    app.dispatch("workspace::SetNamespaces", json!({"namespaces": ["demo"]}))?;
+    open_live(&app, "deployments.apps", 1)?;
+    show(&app, "web")?;
+    fake.inject(Fault::forbidden().on(&fake.gvr("events")));
+    app.wait_for("/detail/record", Equals("record".into()))?;
+    app.click("detail-record")?;
+    app.wait_for("/detail/record", Equals("stop".into()))?;
+
+    let state = listed(&app, "Deployment web", json!({"running": true}))?;
+    let id = recording_id(&state, "Deployment web")?;
+    app.dispatch("recordings::OpenRecording", json!({ "id": id }))?;
+    app.wait_for_within(
+        "/main/notes",
+        Contains("Events could not be read: access denied".into()),
+        std::time::Duration::from_secs(45),
+    )?;
+    app.screenshot("up112-events-denied")?;
+    app.quit()?;
+    Ok(())
+}
+
+// covers UP-111: more failing workloads than automatic recording takes are named on the
+// Recordings screen, and Record there records one of them.
+#[test]
+#[ignore = "app e2e: needs a GUI session (see docs/TESTING.md)"]
+fn up_111_a_failing_workload_past_the_limit_is_named_and_recorded() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    for n in 0..4 {
+        let mut pod = FakePod::new("demo", &format!("failing-{n}"), &["app"]);
+        for _ in 0..4 {
+            pod = pod.restarted("app");
+        }
+        fake.add_pod(pod.waiting("app", "CrashLoopBackOff"));
+    }
+    let settings = format!(
+        "[[watched_clusters]]\ncontext = \"{context}\"\nserver = \"{server}\"\n\n\
+         [[auto_record_clusters]]\ncontext = \"{context}\"\nserver = \"{server}\"\n",
+        context = cluster.context,
+        server = fake.url()
+    );
+    let app = App::launch(
+        AppOptions::new(&cluster.kubeconfig)
+            .settings(&settings)
+            .kept_watching(&cluster.context),
+    )?;
+    connect(&app, &cluster.context)?;
+    app.dispatch("recordings::ShowRecordings", Value::Null)?;
+    let state = app.wait_for_within(
+        "/main/not_recorded/0",
+        Exists(true),
+        std::time::Duration::from_secs(90),
+    )?;
+    let named = state["main"]["not_recorded"][0]
+        .as_str()
+        .context("a workload named")?
+        .to_owned();
+    assert!(
+        named.contains("all 4 automatic recordings were in use"),
+        "{named}"
+    );
+    app.screenshot("up111-not-recorded")?;
+
+    let target = named
+        .split(" in demo")
+        .next()
+        .context("its name")?
+        .to_owned();
+    app.click("recordings-record-0")?;
+    app.wait_for(
+        "/main/listed",
+        Any(json!({"target": target, "running": true})),
+    )?;
+    app.wait_for("/main/not_recorded", Equals(json!([])))?;
+    app.quit()?;
+    Ok(())
+}
+
+// covers UP-113: a starred recording that fills while the list is on screen turns from Live to
+// full there, with no action in the app.
+#[test]
+#[ignore = "app e2e: needs a GUI session (see docs/TESTING.md)"]
+fn up_113_a_recording_that_fills_shows_on_the_open_list() -> Result<()> {
+    let cluster = TestCluster::fake(Options::default())?;
+    let fake = cluster.fake_server().expect("a fake server");
+    let app = App::launch(
+        AppOptions::new(&cluster.kubeconfig).settings("[recordings]\nrecording_mb = 10\n"),
+    )?;
+    connect(&app, &cluster.context)?;
+    app.dispatch("workspace::SetNamespaces", json!({"namespaces": ["demo"]}))?;
+    let state = open_live(&app, "pods", 1)?;
+    let pod = row_names(&state)
+        .into_iter()
+        .find(|name| name.starts_with("web-"))
+        .context("a pod of web")?;
+    show(&app, &pod)?;
+    app.wait_for("/detail/record", Equals("record".into()))?;
+    app.click("detail-record")?;
+    app.wait_for("/detail/record", Equals("stop".into()))?;
+    let target = format!("Pod {pod}");
+    let state = listed(&app, &target, json!({"running": true}))?;
+    let id = recording_id(&state, &target)?;
+    app.dispatch("recordings::StarSelectedRecording", Value::Null)?;
+    app.wait_for(
+        "/main/listed",
+        Any(json!({"id": id, "state": "Live · Starred"})),
+    )?;
+
+    let log = ContainerLog::new("demo", &pod);
+    let lines = format!("{}\n", "x".repeat(40 * 1024)).repeat(10);
+    for _ in 0..30 {
+        fake.append_log(&log, &lines);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    app.wait_for(
+        "/main/listed",
+        Any(json!({"id": id, "state": "Full: no longer recording"})),
+    )?;
+    app.screenshot("up113-full")?;
     app.quit()?;
     Ok(())
 }

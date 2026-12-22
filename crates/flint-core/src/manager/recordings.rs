@@ -23,6 +23,7 @@ use kube::{Api, Client};
 use tokio::sync::{OnceCell, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use super::recording_culprits as culprits;
 use super::{ClusterManager, Internal};
 use crate::handle::RecordingRead;
 use crate::keep_watching::KeepWatching;
@@ -37,8 +38,8 @@ use crate::recordings::trigger::{
     self, AutoRecorder, Culprit, Decision, Eligibility, MAX_AUTO_PODS, Trouble, troubles_of,
 };
 use crate::recordings::{
-    Answer, ConnectionIdentity, Contents, IdentityMaterial, Query, Reader, Recorder,
-    RecordingError, RecordingId, RecordingTarget, Retention, RunningRecording, Store,
+    Answer, AutoRecordings, ConnectionIdentity, Contents, IdentityMaterial, Query, Reader,
+    Recorder, RecordingError, RecordingId, RecordingTarget, Retention, RunningRecording, Store,
 };
 
 /// The key a recording's connection identity is made with.
@@ -56,6 +57,9 @@ pub(crate) const MAX_RECORDINGS: usize = 8;
 const START_TRIES: usize = 3;
 /// How long quitting waits for the recordings to end and the store to close.
 pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// Most failed instances whose earlier logs a recording made by hand reads: each is a request of
+/// its own. An automatic one reads at most its pod limit.
+const MAX_EARLIER_LOGS: usize = 100;
 /// How often automatic recording looks at the clusters that opted in.
 pub(super) const AUTO_RECORD_EVERY: Duration = Duration::from_secs(15);
 
@@ -101,6 +105,10 @@ pub(crate) struct RecordingsShared {
     /// still open in the file, though nothing records them. Listed as interrupted, never as
     /// running.
     unstored: Arc<Mutex<HashSet<RecordingId>>>,
+    /// Counts the changes to what recordings did not capture ([`Recorder::open_telling`]).
+    losses: Arc<watch::Sender<u64>>,
+    /// How automatic recording stands, published after every pass and every start.
+    auto: Arc<watch::Sender<AutoRecordings>>,
 }
 
 /// The running recordings as last published, oldest first.
@@ -232,6 +240,27 @@ impl RecordingsShared {
         self.published.0.subscribe()
     }
 
+    /// How automatic recording stands, as it changes: how many run, and what fails now and is
+    /// not recorded.
+    pub(crate) fn watch_auto(&self) -> watch::Receiver<AutoRecordings> {
+        self.auto.subscribe()
+    }
+
+    /// Counts up whenever what a recording did not capture has changed.
+    pub(crate) fn watch_losses(&self) -> watch::Receiver<u64> {
+        self.losses.subscribe()
+    }
+
+    fn publish_auto(&self, now: AutoRecordings) {
+        self.auto.send_if_modified(|published| {
+            let changed = *published != now;
+            if changed {
+                *published = now;
+            }
+            changed
+        });
+    }
+
     /// Publishes `running`, if it changed.
     fn publish(&self, running: &HashMap<RecordingId, Entry>) {
         let mut now: Vec<RunningRecording> =
@@ -253,7 +282,10 @@ impl RecordingsShared {
         retention: Retention,
     ) -> Result<Arc<Recorder>, String> {
         self.recorder
-            .get_or_try_init(|| Recorder::open(config_dir, retention).map(|r| r.map(Arc::new)))
+            .get_or_try_init(|| {
+                Recorder::open_telling(config_dir, retention, self.losses.clone())
+                    .map(|r| r.map(Arc::new))
+            })
             .await
             .cloned()
             .map_err(|e| e.to_string())
@@ -428,7 +460,53 @@ impl ClusterManager {
             max_pods: usize::MAX,
             previous: Vec::new(),
         };
-        let object = Expected { uid: read.uid };
+        let object = Expected {
+            uid: read.uid,
+            must_bind: true,
+        };
+        self.begin_recording(cluster, namespace, target, (reading, object), started);
+        tokio::spawn(async move {
+            let answer = answer
+                .await
+                .unwrap_or_else(|_| Err("the recording ended".into()));
+            let _ = reply.send(answer.map(|(id, _)| id));
+        });
+    }
+
+    /// Starts recording what automatic recording told as failing and not recorded
+    /// ([`crate::recordings::Unrecorded`]), as a recording made by hand: without its pod limit,
+    /// and never ended by it. As an automatic start it reads the lead-up and the failed
+    /// instances' logs, and is bound to the object found under the name now. Refused unless it is
+    /// still told, on the same connection definition, and when that object can't be read.
+    pub(super) fn record_unrecorded(
+        &mut self,
+        cluster: String,
+        definition: u64,
+        namespace: String,
+        target: RecordingTarget,
+        reply: oneshot::Sender<Result<RecordingId, String>>,
+    ) {
+        let on = Eligibility::Recording { definition };
+        let culprits = (self.recordings.auto)
+            .culprits_of_unrecorded(&cluster, definition, &namespace, &target)
+            .filter(|_| self.auto_eligibility(&cluster) == on);
+        let Some(previous) = culprits else {
+            let _ = reply.send(Err(
+                "it recovered, is recorded by now, or its cluster changed".into(),
+            ));
+            return;
+        };
+        let reading = Reading {
+            since: lead_up(),
+            max_pods: usize::MAX,
+            previous,
+        };
+        let (started, answer) = oneshot::channel();
+        // Never by name alone: it could then follow a replacement that takes the name.
+        let object = Expected {
+            uid: None,
+            must_bind: true,
+        };
         self.begin_recording(cluster, namespace, target, (reading, object), started);
         tokio::spawn(async move {
             let answer = answer
@@ -472,7 +550,7 @@ impl ClusterManager {
         cluster: String,
         namespace: String,
         target: RecordingTarget,
-        (reading, mut expected): (Reading, Expected),
+        (mut reading, mut expected): (Reading, Expected),
         reply: StartReply,
     ) {
         if let Err(error) = check_target(&namespace, &target) {
@@ -539,7 +617,7 @@ impl ClusterManager {
             let mut opening = opening;
             let pod_pin = PodPin::default();
             let containers = match &mut subject {
-                LogSubject::Pod(target) => match containers_of(client, target).await {
+                LogSubject::Pod(target) => match containers_of(client.clone(), target).await {
                     Ok((containers, uid)) => match expected.pod(&target.pod, uid, &pod_pin) {
                         Ok(()) => containers,
                         Err(error) => {
@@ -553,7 +631,7 @@ impl ClusterManager {
                     }
                 },
                 LogSubject::Workload(target) => {
-                    if let Err(error) = expected.workload(client, target).await {
+                    if let Err(error) = expected.workload(client.clone(), target).await {
                         let _ = reply.send(Err(error));
                         return;
                     }
@@ -575,6 +653,18 @@ impl ClusterManager {
             if let Watched::Workload { uid, .. } = &mut watched {
                 uid.clone_from(&expected.uid);
             }
+            // Only the bound object's own failed instances, and of those as many as one recording
+            // reads. The timeline says how many are left out.
+            let failed = reading.previous.len();
+            if let Some(uid) = &expected.uid {
+                let culprits = std::mem::take(&mut reading.previous);
+                reading.previous = own_culprits(client, &subject, &watched, uid, culprits).await;
+            }
+            reading.previous.truncate(match reading.max_pods {
+                usize::MAX => MAX_EARLIER_LOGS,
+                pods => pods,
+            });
+            let earlier_left_out = failed - reading.previous.len();
             let (opened, id, stopped, ended) = match opening.start().await {
                 Ok(Started::New(opened, id, stopped, ended)) => (opened, id, stopped, ended),
                 Ok(Started::Running(id)) => {
@@ -602,6 +692,7 @@ impl ClusterManager {
                 every: capture::SAMPLE_EVERY,
                 max_pods,
                 pod_pin,
+                earlier_left_out,
             };
             shared.run(id, capture, logs, stopped, ended).await;
         });
@@ -828,6 +919,12 @@ impl ClusterManager {
                 }
             }
         }
+        self.publish_auto();
+    }
+
+    fn publish_auto(&self) {
+        let now = self.recordings.auto.recordings();
+        self.recordings.shared.publish_auto(now);
     }
 
     /// Whether `cluster`'s trouble may be recorded now: opted in at the exact server it is
@@ -890,16 +987,15 @@ impl ClusterManager {
         let (reply, answer) = oneshot::channel();
         let internal = self.internal_tx.clone();
         let (namespace, target) = (trouble.namespace.clone(), trouble.target());
-        // What the cluster still keeps of the lead-up: a failed Job has stopped writing.
-        let since = Timestamp::now()
-            .checked_sub(trigger::BACKFILL)
-            .unwrap_or_else(|_| Timestamp::now());
         let reading = Reading {
-            since,
+            since: lead_up(),
             max_pods: MAX_AUTO_PODS,
             previous: culprits,
         };
-        let expected = Expected { uid: None };
+        let expected = Expected {
+            uid: None,
+            must_bind: false,
+        };
         self.begin_recording(
             cluster.clone(),
             namespace,
@@ -956,6 +1052,7 @@ impl ClusterManager {
         self.recordings
             .auto
             .started(&cluster, &trouble, token, result, Instant::now());
+        self.publish_auto();
         let Some(id) = new else {
             return;
         };
@@ -1042,6 +1139,13 @@ impl ClusterManager {
     }
 }
 
+/// From when a recording of trouble reads logs: what the cluster still keeps of the lead-up, as a
+/// failed Job has stopped writing.
+fn lead_up() -> Timestamp {
+    let now = Timestamp::now();
+    now.checked_sub(trigger::BACKFILL).unwrap_or(now)
+}
+
 /// Refuses what can't be recorded before anything is read: a namespace or name that is not one,
 /// and a blank selector, which would match the whole namespace.
 pub(super) fn check_target(namespace: &str, target: &RecordingTarget) -> Result<(), String> {
@@ -1056,6 +1160,44 @@ pub(super) fn check_target(namespace: &str, target: &RecordingTarget) -> Result<
     };
     crate::api_path::validate_names(Some(namespace), name.map(String::as_str))
         .map_err(|_| format!("\"{namespace}\" or the recorded name is not a valid name"))
+}
+
+/// Those of `culprits` in pods of the object with `uid` that `subject` and `watched` name.
+async fn own_culprits(
+    client: Client,
+    subject: &LogSubject,
+    watched: &Watched,
+    uid: &str,
+    culprits: Vec<Culprit>,
+) -> Vec<Culprit> {
+    let target = match subject {
+        LogSubject::Pod(target) => return culprits::of_pod(culprits, &target.pod, uid),
+        LogSubject::Workload(target) => target,
+    };
+    let kind = match watched {
+        Watched::Workload { kind, .. } => workload_kind(kind),
+        _ => None,
+    };
+    match (kind, &target.pods) {
+        (Some(kind), PodSet::Selector(selector)) => {
+            let bound = (kind, uid);
+            culprits::of_workload(client, &target.namespace, selector, bound, culprits).await
+        }
+        // Without its selector its pods can't be told.
+        _ => Vec::new(),
+    }
+}
+
+fn workload_kind(name: &str) -> Option<WorkloadKind> {
+    [
+        WorkloadKind::Deployment,
+        WorkloadKind::StatefulSet,
+        WorkloadKind::DaemonSet,
+        WorkloadKind::ReplicaSet,
+        WorkloadKind::Job,
+    ]
+    .into_iter()
+    .find(|kind| kind.name() == name)
 }
 
 /// How a recording asks the manager for its client.
@@ -1151,6 +1293,8 @@ fn read_uid_missing(target: &RecordingTarget, uid: Option<&str>) -> Option<Strin
 /// bound to the object found under the name when it starts.
 pub(super) struct Expected {
     pub uid: Option<String>,
+    /// Whether a start that can't be bound to a uid is refused, rather than recorded by name.
+    pub must_bind: bool,
 }
 
 impl Expected {
@@ -1168,6 +1312,7 @@ impl Expected {
             Some(_) => {}
             None => self.uid.clone_from(&found),
         }
+        self.bound(name)?;
         if let Some(uid) = &self.uid {
             let _ = pin.set(Some(uid.clone()));
         }
@@ -1192,7 +1337,7 @@ impl Expected {
         let (kind, name) = (*kind, name.clone());
         let object = match workload_object(client, &target.namespace, kind, &name).await {
             Ok(object) => object,
-            Err(error) if self.uid.is_some() => return Err(error),
+            Err(error) if self.must_bind || self.uid.is_some() => return Err(error),
             Err(error) => {
                 tracing::debug!(%error, "an automatic recording's workload was not read");
                 return Ok(());
@@ -1204,7 +1349,16 @@ impl Expected {
             Some(_) => {}
             None => self.uid = found.map(str::to_owned),
         }
+        self.bound(&name)?;
         target.pods = PodSet::of_workload(kind, &name, &object);
+        Ok(())
+    }
+
+    /// Refuses a start of `name` that must be bound to a uid and has none.
+    fn bound(&self, name: &str) -> Result<(), String> {
+        if self.must_bind && self.uid.as_deref().is_none_or(str::is_empty) {
+            return Err(format!("\"{name}\" was read without its uid"));
+        }
         Ok(())
     }
 
@@ -1558,15 +1712,7 @@ pub(super) fn subject_of(
 ) -> Option<(LogSubject, Watched)> {
     Some(match target {
         RecordingTarget::Workload { kind, name } => {
-            let kind = [
-                WorkloadKind::Deployment,
-                WorkloadKind::StatefulSet,
-                WorkloadKind::DaemonSet,
-                WorkloadKind::ReplicaSet,
-                WorkloadKind::Job,
-            ]
-            .into_iter()
-            .find(|k| k.name() == kind)?;
+            let kind = workload_kind(kind)?;
             let subject = WorkloadTarget {
                 namespace: namespace.to_owned(),
                 pods: PodSet::Workload {

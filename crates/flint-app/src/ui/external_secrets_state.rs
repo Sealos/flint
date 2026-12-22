@@ -45,6 +45,7 @@ impl ScreenModel {
                     failure: row.failure.clone(),
                     message: row.message.clone(),
                     last_synced: row.last_synced.clone(),
+                    hidden_behind: row.hidden_behind(),
                 })
                 .collect(),
             attention_more: self.attention_more,

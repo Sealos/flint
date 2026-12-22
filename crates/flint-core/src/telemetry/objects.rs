@@ -5,7 +5,7 @@
 //! Watches change the stores under a lock. A pass takes a [`StoresSnapshot`] under that lock and
 //! judges it without: the objects are shared, not copied.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 use std::ops::Deref;
 
@@ -32,7 +32,9 @@ use super::external_secrets::{
 use super::pods::{ControllerCache, ControllerSlot, PodRead, PodSlot, PodTotals};
 use super::served::{AddOnKind, Served};
 use super::{KindCheck, WatchedKind};
+use crate::autoscaler_hold::{HPA_HELD, KEDA_PAUSED, KEDA_PAUSED_REPLICAS};
 use crate::helm::{Driver, OWNER_SELECTOR};
+use crate::karpenter_protect::{DO_NOT_DISRUPT, NODE_POOL_LABEL};
 use crate::problems::gitops::{ArgoApplication, FluxHelmRelease, FluxKustomization, GitOpsKind};
 use crate::problems::{HELM_KEPT_LABELS, HelmRecord, NodeClaim, NodePool, ScaledObject, Scaler};
 
@@ -453,6 +455,13 @@ pub(super) trait Tracked:
     fn entries_changed(_totals: &mut Self::Totals) {}
 }
 
+/// The labels or annotations of `all` named in `names`, if there are any.
+fn kept(all: Option<BTreeMap<String, String>>, names: &[&str]) -> Option<BTreeMap<String, String>> {
+    let mut all = all?;
+    all.retain(|name, _| names.contains(&name.as_str()));
+    (!all.is_empty()).then_some(all)
+}
+
 fn trim_meta(meta: &mut ObjectMeta) {
     *meta = ObjectMeta {
         name: meta.name.take(),
@@ -569,8 +578,13 @@ impl Tracked for Node {
         &mut stores.nodes
     }
 
+    /// Keeps what says Karpenter leaves the node alone ([`crate::held`]), beside its owners.
     fn trim(&mut self) {
+        let pool = kept(self.metadata.labels.take(), &[NODE_POOL_LABEL]);
+        let protection = kept(self.metadata.annotations.take(), &[DO_NOT_DISRUPT]);
         trim_meta(&mut self.metadata);
+        self.metadata.labels = pool;
+        self.metadata.annotations = protection;
         self.spec = self
             .spec
             .take()
@@ -732,10 +746,12 @@ impl Tracked for HorizontalPodAutoscaler {
         &mut stores.hpas
     }
 
-    /// Keeps the replica bounds, the target and the conditions without their messages, which
-    /// carry server-supplied text. The metrics and behaviour are not read.
+    /// Keeps the replica bounds, the target, a saved hold and the conditions without their
+    /// messages, which carry server-supplied text. The metrics and behaviour are not read.
     fn trim(&mut self) {
+        let held = kept(self.metadata.annotations.take(), &[HPA_HELD]);
         trim_meta(&mut self.metadata);
+        self.metadata.annotations = held;
         self.spec = HorizontalPodAutoscalerSpec {
             min_replicas: self.spec.min_replicas,
             max_replicas: self.spec.max_replicas,
@@ -797,12 +813,9 @@ impl Tracked for ScaledObject {
     /// Keeps the conditions, with only a failing one's message and that reduced
     /// ([`failing_message`]), and KEDA's pause annotations. The spec is not read.
     fn trim(&mut self) {
-        let annotations = self.metadata.annotations.take().map(|mut all| {
-            all.retain(|name, _| KEDA_PAUSE_ANNOTATIONS.contains(&name.as_str()));
-            all
-        });
+        let pauses = kept(self.metadata.annotations.take(), &KEDA_PAUSE_ANNOTATIONS);
         trim_meta(&mut self.metadata);
-        self.metadata.annotations = annotations.filter(|kept| !kept.is_empty());
+        self.metadata.annotations = pauses;
         if let Some(status) = &mut self.status {
             for condition in status.conditions.iter_mut().flatten() {
                 let failing = match condition.type_.as_str() {
@@ -888,10 +901,7 @@ fn failing_message(message: Option<String>, failing: bool) -> Option<String> {
 }
 
 /// The annotations that pause a KEDA ScaledObject.
-const KEDA_PAUSE_ANNOTATIONS: [&str; 2] = [
-    "autoscaling.keda.sh/paused",
-    "autoscaling.keda.sh/paused-replicas",
-];
+const KEDA_PAUSE_ANNOTATIONS: [&str; 2] = [KEDA_PAUSED, KEDA_PAUSED_REPLICAS];
 
 #[cfg(test)]
 mod tests {
@@ -1094,5 +1104,30 @@ mod tests {
         assert_eq!(store.current().map(Items::len), Some(1));
         store.invalidate(KindCheck::TooLarge);
         assert!(store.current().is_none());
+    }
+
+    // Two counts read a trimmed node: held objects its label and annotation, capacity left its
+    // cordon. Neither may trim away what the other keeps.
+    #[test]
+    fn a_trimmed_node_keeps_its_cordon_and_what_holds_it() {
+        let mut node: Node = serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "name": "a",
+                "labels": {NODE_POOL_LABEL: "general", "other": "dropped"},
+                "annotations": {DO_NOT_DISRUPT: "true", "other": "dropped"},
+            },
+            "spec": {"unschedulable": true, "podCIDR": "10.0.0.0/24"},
+        }))
+        .unwrap();
+        node.trim();
+        let spec = node.spec.unwrap();
+        assert_eq!(spec.unschedulable, Some(true));
+        assert_eq!(spec.pod_cidr, None);
+        let labels = node.metadata.labels.unwrap();
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        assert_eq!(labels[NODE_POOL_LABEL], "general");
+        let annotations = node.metadata.annotations.unwrap();
+        assert_eq!(annotations.len(), 1, "{annotations:?}");
+        assert_eq!(annotations[DO_NOT_DISRUPT], "true");
     }
 }

@@ -1100,7 +1100,7 @@ fn up_42_sessions_outlive_navigation() -> Result<()> {
     app.dispatch("dock::ActivateTab", json!({"tab": shell}))?;
     app.wait_for("/focus", Equals("shell".into()))?;
     app.press_key("secondary-w")?;
-    let state = app.wait_for("/dialog/title", Equals("End the shell?".into()))?;
+    let state = app.wait_for("/dialog/title", Equals("Close the shell?".into()))?;
     let text = state["dialog"]["text"].as_str().unwrap_or_default();
     assert!(
         text.contains(&format!(
@@ -1109,7 +1109,7 @@ fn up_42_sessions_outlive_navigation() -> Result<()> {
         )),
         "{text}"
     );
-    assert_eq!(state["dialog"]["buttons"], json!(["End Shell", "Cancel"]));
+    assert_eq!(state["dialog"]["buttons"], json!(["Close Shell", "Cancel"]));
     app.screenshot_themes("up42-close-running-shell")?;
     dismiss(&app, "enter")?;
     let state = app.state()?;
@@ -1117,7 +1117,7 @@ fn up_42_sessions_outlive_navigation() -> Result<()> {
     assert_eq!(a.open_exec_sessions(), 1);
     app.wait_for("/focus", Equals("shell".into()))?;
     app.press_key("secondary-w")?;
-    app.wait_for("/dialog/title", Equals("End the shell?".into()))?;
+    app.wait_for("/dialog/title", Equals("Close the shell?".into()))?;
     app.dispatch("ui::Confirm", Value::Null)?;
     let state = app.wait_for("/dock/tabs", Test::at_most(2))?;
     assert_eq!(tab_ids(&state), [logs, b_logs]);

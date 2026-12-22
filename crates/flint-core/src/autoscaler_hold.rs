@@ -136,6 +136,85 @@ pub enum HoldState {
     ScaledByKeda,
 }
 
+impl HoldState {
+    /// Whether someone paused or held it. A state that can't be read for certain does not count:
+    /// what it does is not known.
+    pub fn is_held(self) -> bool {
+        match self {
+            Self::Paused | Self::Held(_) => true,
+            Self::Range { saved, .. } => saved.is_some(),
+            Self::Scaling | Self::Unreadable | Self::UnreadableRange | Self::ScaledByKeda => false,
+        }
+    }
+}
+
+/// The key under which a list row of a paused or held autoscaler carries it, beside its labels,
+/// as [`crate::Row::hold`] reads it. Not a label: an object's own label of this name is dropped
+/// from its row.
+pub const ROW_HELD_KEY: &str = "flint:autoscaler-held";
+
+/// What a list row says of a pause or hold. A list gives an HPA's metadata and not its range, so
+/// a row says less than [`HoldState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowHold {
+    /// KEDA keeps it at the count it had.
+    Paused,
+    /// KEDA keeps it at this count.
+    Held(u32),
+    /// A hold at this count is saved on the HPA. Its range may have been changed since.
+    Saved(u32),
+}
+
+impl RowHold {
+    pub(crate) fn to_row(self) -> String {
+        match self {
+            Self::Paused => "paused".to_owned(),
+            Self::Held(count) => format!("held:{count}"),
+            Self::Saved(count) => format!("saved:{count}"),
+        }
+    }
+
+    pub(crate) fn from_row(text: &str) -> Option<Self> {
+        if text == "paused" {
+            return Some(Self::Paused);
+        }
+        let (how, count) = text.split_once(':')?;
+        let count = count.parse().ok()?;
+        match how {
+            "held" => Some(Self::Held(count)),
+            "saved" => Some(Self::Saved(count)),
+            _ => None,
+        }
+    }
+
+    /// The pause or hold of an object of the group and kind given, from its list metadata: its
+    /// `annotation`s and its owners' kinds and API versions.
+    pub(crate) fn of<'a>(
+        group: Option<&str>,
+        kind: &str,
+        annotation: impl Fn(&str) -> Option<&'a str>,
+        owners: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Option<Self> {
+        match (group, kind) {
+            (Some("keda.sh"), "ScaledObject") => {
+                match keda_state_of(|name| annotation(name).map(Some)) {
+                    HoldState::Paused => Some(Self::Paused),
+                    HoldState::Held(count) => Some(Self::Held(count)),
+                    _ => None,
+                }
+            }
+            (Some("autoscaling"), "HorizontalPodAutoscaler") => {
+                let saved = saved_hold_text(annotation(HPA_HELD)?)?;
+                let by_keda = owners
+                    .into_iter()
+                    .any(|(kind, version)| is_keda_owner(kind, version));
+                (!by_keda).then_some(Self::Saved(saved.held))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// One kind's pause, hold and resume.
 struct Definition {
     /// `plural.group`, as a [`KindId`] says it.
@@ -424,7 +503,10 @@ fn count(n: i64) -> Option<u32> {
 /// A saved hold, strictly: a string of at most [`HPA_HELD_MAX_LEN`] bytes holding exactly a
 /// [`HeldRecord`] an HPA could have. Anything else is not read.
 fn saved_hold(value: &Value) -> Option<SavedHold> {
-    let text = value.as_str()?;
+    saved_hold_text(value.as_str()?)
+}
+
+fn saved_hold_text(text: &str) -> Option<SavedHold> {
     if text.len() > HPA_HELD_MAX_LEN {
         return None;
     }
@@ -451,13 +533,17 @@ fn scaled_by_keda(object: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|owners| {
             owners.iter().any(|owner| {
-                owner.get("kind").and_then(Value::as_str) == Some("ScaledObject")
-                    && owner
-                        .get("apiVersion")
-                        .and_then(Value::as_str)
-                        .is_some_and(|version| version.starts_with("keda.sh/"))
+                let text = |field: &str| owner.get(field).and_then(Value::as_str);
+                is_keda_owner(
+                    text("kind").unwrap_or_default(),
+                    text("apiVersion").unwrap_or_default(),
+                )
             })
         })
+}
+
+fn is_keda_owner(kind: &str, api_version: &str) -> bool {
+    kind == "ScaledObject" && api_version.starts_with("keda.sh/")
 }
 
 fn hpa_state(object: &Value) -> HoldState {
@@ -555,6 +641,34 @@ mod tests {
 
     fn with(annotations: Value) -> Value {
         json!({"metadata": {"name": "web", "annotations": annotations}})
+    }
+
+    #[test]
+    fn a_row_says_the_pause_or_hold_its_metadata_shows() {
+        let of = |group, kind, name: &'static str, value: &'static str| {
+            RowHold::of(Some(group), kind, |key| (key == name).then_some(value), [])
+        };
+        let scaled = |name, value| of("keda.sh", "ScaledObject", name, value);
+        assert_eq!(scaled(KEDA_PAUSED, "true"), Some(RowHold::Paused));
+        assert_eq!(scaled(KEDA_PAUSED_REPLICAS, "0"), Some(RowHold::Held(0)));
+        // What a false does depends on the KEDA version, so it is not said to hold.
+        assert_eq!(scaled(KEDA_PAUSED, "false"), None);
+        let saved = r#"{"minReplicas":2,"maxReplicas":10,"heldReplicas":3}"#;
+        let hpa = |value| of("autoscaling", "HorizontalPodAutoscaler", HPA_HELD, value);
+        assert_eq!(hpa(saved), Some(RowHold::Saved(3)));
+        assert_eq!(hpa("3"), None);
+        assert_eq!(of("apps", "Deployment", HPA_HELD, saved), None);
+        let owned = RowHold::of(
+            Some("autoscaling"),
+            "HorizontalPodAutoscaler",
+            |_| Some(saved),
+            [("ScaledObject", "keda.sh/v1alpha1")],
+        );
+        assert_eq!(owned, None, "KEDA writes its range back");
+        for hold in [RowHold::Paused, RowHold::Held(4), RowHold::Saved(7)] {
+            assert_eq!(RowHold::from_row(&hold.to_row()), Some(hold));
+        }
+        assert_eq!(RowHold::from_row("held:many"), None);
     }
 
     #[test]

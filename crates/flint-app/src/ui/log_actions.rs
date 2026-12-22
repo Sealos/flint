@@ -5,16 +5,16 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use flint_core::{LineId, LineKey, LineSelection, LogFilter, LogOrder, LogRange};
+use flint_core::{LevelChoice, LineId, LineKey, LineSelection, LogFilter, LogOrder, LogRange};
 use gpui_kit::*;
 
 use super::super::registry::{
-    ActionError, Bind, ChooseLogRange, ClearSelection, CopyLines, DragSelection,
-    ExtendSelectionDown, ExtendSelectionUp, FocusSearch, JumpToEnd, JumpToStart, LeaveSearch,
-    NextMatch, OnView, PrevMatch, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
+    ActionError, Bind, ChooseLogLevels, ChooseLogRange, ClearSelection, CopyLines, CycleLogLevels,
+    DragSelection, ExtendSelectionDown, ExtendSelectionUp, FocusSearch, JumpToEnd, JumpToStart,
+    LeaveSearch, NextMatch, OnView, PrevMatch, SaveLines, SaveLogs, SaveMatchingLines, SaveScope,
     SaveSelectedLines, SelectAllLines, SelectLine, SelectNextLine, SelectPrevLine, SetLogContext,
-    SetLogRange, SetLogSince, ToggleErrorsOnly, ToggleGrouped, ToggleLogRegex, ToggleMatchingOnly,
-    TogglePause, ToggleSources, ToggleTimestamps, ToggleWrap,
+    SetLogRange, SetLogSince, ToggleGrouped, ToggleLogRegex, ToggleMatchingOnly, TogglePause,
+    ToggleSources, ToggleTimestamps, ToggleWrap,
 };
 use super::{LogView, log_model};
 use crate::ui::log_model::Tone;
@@ -95,9 +95,17 @@ impl LogView {
                 view.matching_only = !view.matching_only;
                 view.refilter(None, cx);
             })
-            .bind::<ToggleErrorsOnly>(|view, _, _, cx| {
-                view.errors_only = !view.errors_only;
+            .bind::<CycleLogLevels>(|view, _, _, cx| {
+                view.levels = view.levels.next();
                 view.refilter(None, cx);
+            })
+            .bind::<ChooseLogLevels>(|view, action, _, cx| {
+                if let Ok(levels) = Self::check_levels(action)
+                    && levels != view.levels
+                {
+                    view.levels = levels;
+                    view.refilter(None, cx);
+                }
             })
             .bind::<SetLogContext>(|view, action, _, cx| {
                 if Self::check_context(action.lines).is_err() {
@@ -440,6 +448,21 @@ impl LogView {
             ));
         }
         Ok(LogRange::Since(at))
+    }
+
+    /// [`ChooseLogLevels`] names one of the level choices.
+    pub(in crate::ui) fn check_levels(
+        action: &ChooseLogLevels,
+    ) -> Result<LevelChoice, ActionError> {
+        LevelChoice::EVERY
+            .into_iter()
+            .find(|levels| levels.label() == action.levels)
+            .ok_or_else(|| {
+                ActionError::rejected::<ChooseLogLevels>(format!(
+                    "levels is one of {}",
+                    LevelChoice::EVERY.map(LevelChoice::label).join(", ")
+                ))
+            })
     }
 
     /// [`ChooseLogRange`] names one of the range menu's choices.

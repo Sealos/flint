@@ -692,8 +692,8 @@ impl ExecSession {
         async move { rx.await.ok().flatten() }
     }
 
-    /// Ends the command and the session, before any input still waiting. Dropping the
-    /// session does the same.
+    /// Ends the session and its connection, before any input still waiting. The pod is sent
+    /// nothing, so the command may go on there. Dropping the session does the same.
     pub fn close(&self) {
         self.close.send_replace(true);
     }
@@ -1675,7 +1675,7 @@ impl Session {
     /// keeps them (with what is typed next) until the output shows the command started (it
     /// cannot be a runtime's launch error any more), as long as the input budget has room for
     /// the copy; otherwise it is emptied at once. When `watch` finds the context changed, the
-    /// command ends at once: returning drops the connection, as closing the session does.
+    /// session ends at once: returning drops the connection, as closing the session does.
     async fn drive(
         &mut self,
         process: Process,

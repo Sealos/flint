@@ -22,7 +22,10 @@ fn the_confirmation_says_what_ends_and_that_it_stays_disconnected() {
     let dialog = confirm_dialog("prod", live, "", false);
     assert_eq!(dialog.title, "Disconnect prod?");
     assert!(dialog.text.contains("1 shell and 2 log streams"));
-    assert!(dialog.text.contains("output stays in the dock"));
+    assert!(dialog.text.contains(
+        "output stays in the dock, and they do not come back by themselves. A command still \
+         running in the shell may go on in the pod. "
+    ));
     assert!(dialog.text.contains("until you select it again"));
     assert!(!dialog.text.contains("watched"));
     assert!(dialog.default_cancel, "Enter must not end a shell");
@@ -35,7 +38,14 @@ fn the_note_names_what_ended() {
         "Disconnected dev. Select it to connect again."
     );
     let note = done_note("dev", LiveSessions { shells: 0, logs: 1 }, false);
-    assert!(note.contains("ended 1 log stream"), "{note}");
+    assert!(note.contains("closed 1 log stream"), "{note}");
+    assert!(!note.contains("may go on"), "{note}");
+    let note = done_note("dev", LiveSessions { shells: 2, logs: 0 }, false);
+    assert_eq!(
+        note,
+        "Disconnected dev and closed 2 shells. The output stays in the dock. Commands still \
+         running in the shells may go on in the pods. Select it to connect again."
+    );
 }
 
 // A cluster whose saved Keep Watching is on: the confirmation and the note say it stays watched

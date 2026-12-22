@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use flint_core::conditions::{ConditionHealth, condition_health};
 use flint_core::read::event_time;
 use flint_core::table::{human_duration, unix_now};
 use flint_core::{ClusterId, CoreHandle, KindId, ObjectDetail, SyncState, WorkloadKind};
@@ -1886,8 +1887,10 @@ impl DetailView {
                 v_flex()
                     .gap_1()
                     .children(o.conditions.iter().enumerate().map(|(i, c)| {
-                        let color =
-                            self.status_color(condition_color(&c.type_, &c.status, theme), theme);
+                        let color = self.status_color(
+                            condition_color(&c.type_, &c.status, &c.reason, theme),
+                            theme,
+                        );
                         let age = timestamp_age(&c.last_transition, now);
                         v_flex()
                             .id(("condition", i))
@@ -2512,65 +2515,49 @@ fn unlock_tooltip(cluster: &str) -> String {
     )
 }
 
-/// Conditions whose `"True"` status indicates an unhealthy or pressure state, so `"False"` is
-/// healthy and `"True"` is an active problem.
-fn is_negative_condition(condition_type: &str) -> bool {
-    matches!(
-        condition_type,
-        "MemoryPressure"
-            | "DiskPressure"
-            | "PIDPressure"
-            | "NetworkUnavailable"
-            | "OutOfDisk"
-            | "Unschedulable"
-            | "Degraded"
-            | "Failing"
-            | "Failed"
-            | "ReplicaFailure"
-            | "Stalled"
-            | "DisruptionTarget"
-            | "ScalingLimited"
-    )
-}
-
-fn condition_color(condition_type: &str, status: &str, theme: &Theme) -> Hsla {
-    let negative = is_negative_condition(condition_type);
-    match (status, negative) {
-        ("True", false) | ("False", true) => theme.success,
-        ("False", false) | ("True", true) => theme.danger,
-        _ => theme.muted_foreground,
+/// The colour of a condition's dot and status: what [`condition_health`] says of it, the rule
+/// the problem detectors use too.
+fn condition_color(condition_type: &str, status: &str, reason: &str, theme: &Theme) -> Hsla {
+    let reason = Some(reason).filter(|reason| !reason.is_empty());
+    match condition_health(condition_type, status, reason) {
+        ConditionHealth::Healthy => theme.success,
+        ConditionHealth::Warning => theme.warning,
+        ConditionHealth::Failing => theme.danger,
+        ConditionHealth::Neutral => theme.muted_foreground,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        container_label, is_negative_condition, picker_hint, shell_label, timestamp_age,
-        unlock_tooltip,
+        condition_color, container_label, picker_hint, shell_label, timestamp_age, unlock_tooltip,
     };
+    use gpui_kit::component::ActiveTheme as _;
 
-    #[test]
-    fn negative_polarity_conditions_are_recognized() {
-        for ty in [
-            "MemoryPressure",
-            "DiskPressure",
-            "PIDPressure",
-            "NetworkUnavailable",
-            "ReplicaFailure",
-            "Failed",
-            "Degraded",
-        ] {
-            assert!(
-                is_negative_condition(ty),
-                "{ty} should be negative polarity"
-            );
-        }
-        for ty in ["Ready", "Available", "Initialized", "ContainersReady"] {
-            assert!(
-                !is_negative_condition(ty),
-                "{ty} should be positive polarity"
-            );
-        }
+    #[gpui_kit::test]
+    fn condition_colours_follow_the_shared_rule(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let theme = cx.theme();
+            let color = |type_, status| condition_color(type_, status, "", theme);
+            assert_eq!(color("Fallback", "True"), theme.danger);
+            assert_eq!(color("Fallback", "False"), theme.success);
+            for type_ in [
+                "Paused",
+                "Drifted",
+                "Consolidatable",
+                "Active",
+                "SomethingNew",
+            ] {
+                for status in ["True", "False"] {
+                    let drawn = color(type_, status);
+                    assert_eq!(drawn, theme.muted_foreground, "{type_} {status}");
+                }
+            }
+            let limited = |reason| condition_color("ScalingLimited", "True", reason, theme);
+            assert_eq!(limited("TooFewReplicas"), theme.muted_foreground);
+            assert_eq!(limited("TooManyReplicas"), theme.warning);
+        });
     }
 
     #[test]
