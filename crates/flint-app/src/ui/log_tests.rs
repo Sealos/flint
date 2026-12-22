@@ -4763,6 +4763,8 @@ async fn a_selection_ends_when_a_line_lands_inside_it_in_merged_order(cx: &mut T
     assert_eq!(view.read_with(cx, |v, _| v.selection), None);
 }
 
+#[path = "log_continue_tests.rs"]
+mod continue_tests;
 #[path = "log_exclude_tests.rs"]
 mod exclude;
 

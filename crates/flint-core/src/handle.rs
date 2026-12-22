@@ -3607,6 +3607,12 @@ impl LogSession {
         &self.read.options
     }
 
+    /// The whole definition the session is bound to, if it was opened on one
+    /// ([`CoreHandle::open_logs_read`]).
+    pub fn read_on(&self) -> Option<&ReadOn> {
+        self.read_on.as_ref()
+    }
+
     /// The uid of the pod a pod session reads, once it was looked up: `Some(None)` when it could
     /// not be, so the pod goes by its name alone. `None` before that, and for a workload session.
     pub fn pod_uid(&self) -> Option<Option<&str>> {

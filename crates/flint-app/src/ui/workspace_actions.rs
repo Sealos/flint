@@ -53,8 +53,8 @@ use super::super::registry::{
     FocusNextPane, FocusPreviousPane, FocusSearch, Forward, ForwardCurrent, GoBack, GoForward,
     GoToYamlProblem, Guards, Hide, HideOthers, JumpToEnd, JumpToStart, LeaveSearch, MaximizeDock,
     NextMatch, NextTab, NextYamlProblem, OnView, OpenContainerLogs, OpenContainerShell,
-    OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs,
-    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellLogs,
+    OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenNewLogs, OpenObject,
+    OpenPodLogs, OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellLogs,
     OpenShellWithCommand, OpenView, PaneName, PasteText, PrevMatch, PrevTab, PreviousYamlProblem,
     ReconnectLogs, Refresh, RefreshExternalSecret, RefreshExternalSecretsBehindStore,
     ReloadYamlEdit, RestartShell, RetryConnection, RetryPodStream, ReviewYamlEdit, RunShellCommand,
@@ -433,6 +433,7 @@ impl Workspace {
         })
         .bind::<OpenPodLogs>(Self::open_pod_logs)
         .bind::<OpenShellLogs>(|ws, _, window, cx| ws.open_shell_logs(window, cx))
+        .bind::<OpenNewLogs>(|ws, _, window, cx| ws.open_new_logs(window, cx))
         .bind::<RetryPodStream>(Self::retry_pod_stream)
         .bind::<SetDockHeight>(|this, action, window, cx| match check_dock_height(action) {
             Ok(()) => {
@@ -958,6 +959,7 @@ impl Workspace {
                 |_, a, _| check_pod_logs(a),
             )
             .when::<OpenShellLogs>(view_open!(shell, TerminalView::offers_logs))
+            .when::<OpenNewLogs>(view_open!(log, LogView::offers_new_logs))
             .add::<RetryPodStream>(
                 |ws, cx| {
                     ws.shown_workload_logs(cx)

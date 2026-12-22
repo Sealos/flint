@@ -484,6 +484,9 @@ actions!(
         PrevTab,
         /// Open the active log tab's stream again once it ended or failed, in a new tab beside it.
         ReconnectLogs,
+        /// Read the active log tab's logs on the connection its context has now, in a tab of their
+        /// own, once Reconnect is refused for that change.
+        OpenNewLogs,
         /// Start a new shell once the active shell tab's exited or failed, in a new tab beside it.
         RestartShell,
         /// Open the logs of the container the active shell tab found no shell in.
@@ -5852,10 +5855,17 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ReconnectLogs>(
             "Reconnect Logs",
             "Open the active log tab's stream again once it ended or failed, in a new tab beside \
-             it (the ended tab keeps its lines), on the API server its context points at now.",
+             it (the ended tab keeps its lines) with the same search, filters, range and view. Only \
+             on the connection the tab was opened on.",
         )
         .of(C::Logs, S::Dock)
         .keys(&["secondary-r"], Some(DOCK)),
+        Spec::unit::<OpenNewLogs>(
+            "Open New Logs",
+            "Read the ended log tab's logs on the connection its context has now, in a tab of their \
+             own. For a context whose server, user or credentials changed, which Reconnect refuses.",
+        )
+        .of(C::Logs, S::Workspace),
         Spec::unit::<RestartShell>(
             "Restart Shell",
             "Start a new shell once the active shell tab's exited or failed, in a new tab beside \

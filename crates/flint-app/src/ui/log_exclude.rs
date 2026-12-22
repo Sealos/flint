@@ -48,6 +48,11 @@ impl Exclude {
         (exclude, changes)
     }
 
+    /// Whether the field is open, and its text: what a reconnected tab takes over.
+    pub(super) fn field(&self) -> (bool, String) {
+        (self.on, self.text.clone())
+    }
+
     pub(super) fn is_focused(&self, window: &Window, cx: &App) -> bool {
         self.input.focus_handle(cx).is_focused(window)
     }
@@ -57,6 +62,21 @@ impl LogView {
     /// What the filter excludes now, if anything.
     pub(super) fn exclude_query(&self) -> Option<SearchQuery> {
         self.exclude.query.clone()
+    }
+
+    /// Opens or closes the field with `text` in it, as [`Exclude::field`] gave them.
+    pub(super) fn set_exclude_field(
+        &mut self,
+        (on, text): (bool, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.exclude.on = on;
+        self.exclude.text = text.clone();
+        self.exclude
+            .input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.apply_exclude(None, cx);
     }
 
     fn set_exclude(&mut self, text: String, cx: &mut Context<Self>) {

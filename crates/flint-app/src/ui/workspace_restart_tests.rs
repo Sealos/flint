@@ -6,12 +6,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use flint_core::compare::SideRead;
-use flint_core::{ExecRequest, ExecState, ObjectDetail};
+use flint_core::{ExecRequest, ExecState, LogSubject, ObjectDetail};
 use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::{Value, json};
 
 use super::TestPodReader;
 use crate::ui::confirm::{self, DialogText};
+use crate::ui::log_view::LogRequest;
 use crate::ui::support_tests::{TestWorkspace, open_fake_shell, open_workspace};
 
 const RESTART: &str = "dock::RestartShell";
@@ -261,5 +262,152 @@ async fn a_late_pod_read_does_nothing_off_screen(cx: &mut TestAppContext) {
         assert_eq!(question(cx, &t), None);
         assert_eq!(execs(cx, &t).len(), 1);
         assert!(refusal(cx, &t).unwrap().contains("left the screen"));
+    }
+}
+
+/// A workspace whose dock shows the logs of pod `web` (or, with `workload`, of Deployment `web`),
+/// ended.
+async fn ended_logs(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+    workload: bool,
+) -> (TestWorkspace, u64) {
+    let t = open_workspace(cx, dir).await;
+    t.open_pods(cx, &[("demo", "web", 0)]).await;
+    let subject = match workload {
+        false => LogSubject::Pod(flint_core::LogTarget {
+            namespace: "demo".into(),
+            pod: "web".into(),
+            container: Some("app".into()),
+        }),
+        true => LogSubject::Workload(flint_core::WorkloadTarget {
+            namespace: "demo".into(),
+            pods: flint_core::PodSet::Workload {
+                kind: flint_core::WorkloadKind::Deployment,
+                name: "web".into(),
+            },
+            container: None,
+        }),
+    };
+    let request = LogRequest {
+        cluster: "kind-alpha".into(),
+        subject,
+        previous: false,
+    };
+    let workspace = t.workspace.clone();
+    cx.update_window(t.window, |_, window, cx| {
+        workspace.update(cx, |ws, cx| ws.open_logs(request, true, window, cx))
+    })
+    .unwrap();
+    draw(cx, &t);
+    let id = end_logs(cx, &t);
+    (t, id)
+}
+
+/// Ends the stream of the log tab shown, and returns its id.
+fn end_logs(cx: &mut TestAppContext, t: &TestWorkspace) -> u64 {
+    let (id, view) = t.workspace.read_with(cx, |ws, cx| {
+        let dock = ws.dock.read(cx);
+        (
+            dock.shown_tab().unwrap(),
+            dock.active_log().unwrap().clone(),
+        )
+    });
+    view.update(cx, |view, cx| {
+        view.stop_streaming();
+        let snapshot = flint_core::LogSnapshot {
+            state: flint_core::LogState::Ended {
+                hop: Default::default(),
+                error: None,
+                pod_deleted: false,
+            },
+            ..(**view.snapshot()).clone()
+        };
+        view.set_snapshot(std::sync::Arc::new(snapshot), cx);
+    });
+    draw(cx, t);
+    id
+}
+
+fn tabs(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<u64> {
+    t.workspace
+        .read_with(cx, |ws, cx| ws.dock.read(cx).tab_ids())
+}
+
+// covers UP-40, UP-45: Reconnect goes on beside the ended tab on the connection it was opened on,
+// bound to all of it, and says where it starts.
+#[gpui_kit::test]
+async fn logs_reconnect_on_the_same_connection(cx: &mut TestAppContext) {
+    for workload in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, id) = ended_logs(cx, dir.path(), workload).await;
+        assert!(t.find(cx, "log-open-new").is_none());
+        t.dispatch(cx, "dock::ReconnectLogs", Value::Null).unwrap();
+        draw(cx, &t);
+        assert_eq!(refusal(cx, &t), None);
+        let tabs = tabs(cx, &t);
+        assert_eq!((tabs.len(), tabs[0]), (2, id));
+        let (on, was, text) = t.workspace.read_with(cx, |ws, cx| {
+            let dock = ws.dock.read(cx);
+            let ended = dock.log_views().next().unwrap().read(cx);
+            let log = dock.active_log().unwrap().read(cx);
+            (
+                log.session_read_on().cloned(),
+                ended.opened_on().cloned(),
+                log.continued_text(),
+            )
+        });
+        assert!(on.is_some(), "the session is bound");
+        assert_eq!(on, was);
+        assert!(text.unwrap().starts_with("Reconnected at "));
+    }
+}
+
+// covers UP-40, UP-45, UP-06: with another user, certificate authority or server Reconnect is
+// refused, saying so, and Open New Logs reads the current one in a tab of its own that does not
+// claim to go on.
+#[gpui_kit::test]
+async fn logs_never_reconnect_on_another_connection(cx: &mut TestAppContext) {
+    for workload in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (t, id) = ended_logs(cx, dir.path(), workload).await;
+        change_definition(cx, &t);
+        draw(cx, &t);
+        t.dispatch(cx, "dock::ReconnectLogs", Value::Null).unwrap();
+        draw(cx, &t);
+        let why = refusal(cx, &t).expect("a refusal");
+        let changed = "the connection of the context kind-alpha changed since these logs were";
+        assert!(why.starts_with("Can't reconnect the logs: "), "{why}");
+        assert!(
+            why.contains(changed) && why.contains("Open New Logs"),
+            "{why}"
+        );
+        assert_eq!(tabs(cx, &t), [id]);
+
+        t.model.update(cx, |model, cx| {
+            let mut clusters = model.clusters.iter_mut();
+            let alpha = clusters.find(|c| c.info.name == "kind-alpha").unwrap();
+            alpha.info.server = Some("https://127.0.0.1:7443".into());
+            cx.notify();
+        });
+        draw(cx, &t);
+        t.dispatch(cx, "dock::ReconnectLogs", Value::Null).unwrap();
+        let why = refusal(cx, &t).expect("a refusal");
+        assert!(
+            why.contains("now points at https://127.0.0.1:7443, not"),
+            "{why}"
+        );
+        assert_eq!(tabs(cx, &t), [id]);
+
+        draw(cx, &t);
+        t.click(cx, "log-open-new");
+        draw(cx, &t);
+        assert_eq!(tabs(cx, &t).len(), 2);
+        let (goes_on, on) = t.workspace.read_with(cx, |ws, cx| {
+            let log = ws.dock.read(cx).active_log().unwrap().read(cx);
+            (log.continued_text(), log.opened_on().cloned())
+        });
+        assert_eq!(goes_on, None);
+        assert_eq!(on.unwrap().server, "https://127.0.0.1:7443");
     }
 }

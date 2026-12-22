@@ -596,6 +596,11 @@ pub fn reconnect_connection_changed(context: &str, now: Option<&str>) -> String 
     connection_changed(context, now, "these logs were opened", NEW_LOGS)
 }
 
+/// [`origin_unknown`] for a log tab.
+pub fn reconnect_unknown(context: &str) -> String {
+    format!("{}. {NEW_LOGS}", origin_unknown(context, "these logs were"))
+}
+
 const NEW_LOGS: &str = "Open New Logs reads the current connection in a tab of its own.";
 
 /// Why a session (`what`) does not start again on `context`, whose connection changed though it

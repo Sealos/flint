@@ -22,7 +22,7 @@ use gpui_kit::*;
 use super::super::confirm::{self, DialogText};
 use super::super::detail::{Opening, protected_reason, refused};
 use super::super::dock::{DockTab, TabKey};
-use super::super::dock_model;
+use super::super::dock_model::{self, TabCluster};
 use super::super::log_view::LogView;
 use super::super::terminal_model::{self, PodSeen, ShellOrigin, ShellRequest};
 use super::super::terminal_view::TerminalView;
@@ -94,7 +94,7 @@ impl Workspace {
     }
 
     /// What `cluster`'s context is on now, whole, if that is known.
-    fn read_on_now(&self, cluster: &str, cx: &App) -> Option<ReadOn> {
+    pub(super) fn read_on_now(&self, cluster: &str, cx: &App) -> Option<ReadOn> {
         self.cluster_summary(cluster, cx)?.read_on()
     }
 
@@ -372,7 +372,28 @@ impl Workspace {
         }
     }
 
-    /// Reconnect Logs, `member` checked.
+    /// Why Reconnect would read another connection than the one `log` was opened on, if it would.
+    pub(super) fn reconnect_moved(&self, log: &Entity<LogView>, cx: &App) -> Option<String> {
+        let log = log.read(cx);
+        let cluster = log.request().cluster.as_str();
+        let now = self.read_on_now(cluster, cx);
+        let Some(was) = log.opened_on() else {
+            return Some(dock_model::reconnect_unknown(cluster));
+        };
+        if now.as_ref() == Some(was) {
+            return None;
+        }
+        let shown = self.shown_server(cluster, cx);
+        let at = TabCluster::new(cluster, Some(&was.server));
+        Some(match at.is_at(shown.as_deref()) {
+            true => dock_model::reconnect_connection_changed(cluster, shown.as_deref()),
+            false => {
+                dock_model::reconnect_server_changed(cluster, Some(&was.server), shown.as_deref())
+            }
+        })
+    }
+
+    /// Reconnect Logs, `member` checked: the logs again beside the ended tab, set up as it was.
     fn reconnect_logs(
         &mut self,
         id: u64,
@@ -380,30 +401,49 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(key @ TabKey::Logs(_)) = self.dock.read(cx).tab(id).map(|t| t.item(cx).tab_key())
-        else {
+        let Some(DockTab::Logs(view)) = self.dock.read(cx).tab(id).cloned() else {
             return;
         };
-        if let Some(reason) = self.sessions_blocked(key.context(), cx) {
-            self.refuse(refused(Opening::ReconnectLogs, &reason), cx);
+        let request = view.read(cx).request().clone();
+        let refusal = self
+            .sessions_blocked(&request.cluster, cx)
+            .or_else(|| self.reconnect_moved(&view, cx));
+        if let Some(why) = refusal {
+            self.refuse(refused(Opening::ReconnectLogs, &why), cx);
             return;
         }
-        self.clear_action_error(cx);
-        let cluster = self.tab_cluster(&key, cx);
-        let server = match &member {
-            Some(member) => Some(member.server().to_owned()),
-            None => self.shown_server(key.context(), cx),
+        let Some(read_on) = view.read(cx).opened_on().cloned() else {
+            return;
         };
+        self.clear_action_error(cx);
+        let cluster = self.tab_cluster(&TabKey::Logs(request.clone()), cx);
         let core = self.session_core(member.as_ref(), cx);
-        let TabKey::Logs(request) = key else { return };
+        let from = view.read(cx).continuation();
         let opened = self.dock.update(cx, |dock, cx| {
             let build = move |window: &mut Window, cx: &mut Context<_>| {
-                DockTab::Logs(cx.new(|cx| LogView::at(core, request, server, window, cx)))
+                DockTab::Logs(
+                    cx.new(|cx| LogView::continued(core, request, read_on, from, window, cx)),
+                )
             };
             dock.open_beside(id, cluster, build, window, cx)
         });
         if let Some(opened) = opened {
             self.sets.keep_tab_pin(opened, member);
+        }
+    }
+
+    /// Open New Logs: the shown ended tab's logs on the connection its context has now, as if
+    /// opened for the first time.
+    pub(super) fn open_new_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let request = self
+            .dock
+            .read(cx)
+            .active_log()
+            .map(|log| log.read(cx))
+            .filter(|log| log.offers_new_logs())
+            .map(|log| log.request().clone());
+        if let Some(request) = request {
+            self.open_logs(request, true, window, cx);
         }
     }
 }

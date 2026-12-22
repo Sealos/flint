@@ -1020,10 +1020,17 @@ impl Workspace {
     ) {
         let key = TabKey::Logs(request.clone());
         let cluster = self.tab_cluster(&key, cx).bound_to(binding);
+        let opened_on = self.read_on_now(&request.cluster, cx);
         let id = self.open_tab(
             key,
             cluster,
-            |window, cx| DockTab::Logs(cx.new(|cx| view(request, window, cx))),
+            |window, cx| {
+                DockTab::Logs(cx.new(|cx| {
+                    let mut view = view(request, window, cx);
+                    view.set_opened_on(opened_on);
+                    view
+                }))
+            },
             focus,
             window,
             cx,
@@ -1394,7 +1401,15 @@ impl Workspace {
         for log in logs {
             let cluster = log.read(cx).tab_key().context().to_owned();
             let blocked = self.sessions_blocked(&cluster, cx);
-            log.update(cx, |l, cx| l.set_reconnect_blocked(blocked, cx));
+            // Not while the cluster takes no session: what its context is on may not be settled.
+            let moved = blocked
+                .is_none()
+                .then(|| self.reconnect_moved(&log, cx))
+                .flatten();
+            log.update(cx, |l, cx| {
+                l.set_reconnect_blocked(blocked, cx);
+                l.set_reconnect_moved(moved, cx);
+            });
         }
     }
 
