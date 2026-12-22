@@ -1021,6 +1021,54 @@ async fn sidebar_search_ranks_both_names_and_moves_over_visible_rows(cx: &mut Te
     .await;
 }
 
+// #1410: the row of a partly checked cluster with no problem differs from a healthy one, and
+// the picker agrees.
+#[gpui_kit::test]
+async fn a_partly_checked_row_with_no_problem_is_marked(cx: &mut TestAppContext) {
+    use super::{Coverage, PARTLY_CHECKED};
+    use flint_core::cluster_status::FeedSource;
+    use flint_core::telemetry::{Availability, ClusterTelemetry, KindCheck, WatchedKind};
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let beta = t.model.update(cx, |m, cx| {
+        let beta = m
+            .clusters
+            .iter()
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap()
+            .clone();
+        m.set_presence_for_test(
+            "kind-beta",
+            Coverage::Watching {
+                source: FeedSource::Kept,
+            },
+        );
+        let mut feed =
+            ClusterTelemetry::for_tests(Availability::Partial, Default::default(), false);
+        feed.generation = beta.generation;
+        // Its problem objects count no category, so the badge is zero and incomplete.
+        let snapshot = Arc::make_mut(&mut feed.snapshot);
+        snapshot.cluster = "kind-beta".into();
+        for (kind, check) in &mut snapshot.kinds {
+            *check = if *kind == WatchedKind::Nodes {
+                KindCheck::Starting
+            } else {
+                KindCheck::Current
+            };
+        }
+        m.feed_for_test.insert("kind-beta".into(), feed);
+        cx.notify();
+        beta
+    });
+    t.wait_for_label(cx, "cluster-problems-kind-beta", PARTLY_CHECKED)
+        .await;
+    t.model.read_with(cx, |m, _| {
+        assert!(m.sidebar_status(&beta).details.contains(PARTLY_CHECKED));
+        let picker = m.picker_detail(&beta, false);
+        assert!(picker.starts_with("Partial"), "{picker}");
+    });
+}
+
 #[test]
 fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
     use super::{ProblemBadge, sidebar_problem_counts};
@@ -1115,6 +1163,32 @@ fn sidebar_counts_only_settled_problems_in_a_covered_feed() {
     snapshot.recount_problems();
     snapshot.availability = Availability::CannotBeChecked(None);
     assert_eq!(sidebar_problem_counts(&snapshot), None);
+}
+
+// #1410: nothing found and not everything checked is not a healthy row.
+#[test]
+fn a_partly_checked_cluster_with_no_problem_still_has_a_badge() {
+    use super::ProblemBadge;
+    use flint_core::problem_objects::SeverityCounts;
+    assert_eq!(ProblemBadge::from_counts(SeverityCounts::default()), None);
+    let partial = ProblemBadge::from_counts(SeverityCounts {
+        incomplete: true,
+        ..Default::default()
+    })
+    .expect("a partial mark");
+    let words = "Some checks couldn't run, so there may be problems Flint cannot see";
+    assert_eq!(partial.text(), "partial");
+    assert_eq!(partial.tooltip(), words);
+    assert_eq!(partial.label(), words);
+    assert_eq!(partial.details(), words);
+    let theme = crate::ui::theme::tests::resolved(
+        crate::ui::theme::themes(&crate::ui::accent::CANDIDATES[0]).0,
+    );
+    use gpui_kit::Styled as _;
+    assert_eq!(
+        partial.element("demo", &theme).text_style().color,
+        Some(theme.muted_foreground)
+    );
 }
 
 #[gpui_kit::test]

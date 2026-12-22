@@ -4130,7 +4130,8 @@ fn cluster_dot_problem(
     let Some(badge) = problems else {
         return (label, None);
     };
-    let corner = super::theme::status_dot(badge.color(theme), true)
+    // Hollow when nothing was found and not everything was checked.
+    let corner = super::theme::status_dot(badge.color(theme), !badge.partial_only())
         .absolute()
         .top(px(2.))
         .right(px(2.));

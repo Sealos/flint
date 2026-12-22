@@ -1194,6 +1194,10 @@ pub(super) fn problem_count_label(count: usize) -> String {
     format!("{count} {noun}")
 }
 
+/// What a row says when nothing was found and not everything was checked.
+pub(super) const PARTLY_CHECKED: &str =
+    "Some checks couldn't run, so there may be problems Flint cannot see";
+
 /// Cluster and kind counts share a pill. Totals and unknown counts stay plain.
 pub(super) fn problem_pill(
     id: String,
@@ -1234,20 +1238,31 @@ impl ProblemBadge {
             warning: badge.warning as usize,
             incomplete: badge.incomplete,
         };
-        (counts.count() > 0).then_some(counts)
+        (counts.count() > 0 || counts.incomplete).then_some(counts)
+    }
+
+    /// Nothing was found and not everything was checked, so it is not known to be healthy.
+    pub fn partial_only(self) -> bool {
+        self.count() == 0 && self.incomplete
     }
 
     pub fn count(self) -> usize {
         self.critical + self.warning
     }
 
-    /// The count, marked "+" when some checks could not run.
+    /// The count, marked "+" when some checks could not run, or "partial" for none found.
     pub fn text(self) -> String {
+        if self.partial_only() {
+            return "partial".to_owned();
+        }
         let marker = if self.incomplete { "+" } else { "" };
         format!("{}{marker}", self.count())
     }
 
     pub fn tooltip(self) -> String {
+        if self.partial_only() {
+            return PARTLY_CHECKED.to_owned();
+        }
         let mut tip = problem_count_label(self.count());
         if self.incomplete {
             tip.push_str(", some checks couldn't run");
@@ -1256,6 +1271,9 @@ impl ProblemBadge {
     }
 
     pub fn label(self) -> String {
+        if self.partial_only() {
+            return PARTLY_CHECKED.to_owned();
+        }
         let incomplete = if self.incomplete {
             ", some checks couldn't run"
         } else {
@@ -1266,6 +1284,9 @@ impl ProblemBadge {
 
     /// Its lines in the row's tooltip.
     pub fn details(self) -> String {
+        if self.partial_only() {
+            return PARTLY_CHECKED.to_owned();
+        }
         let incomplete = if self.incomplete {
             "\nSome checks couldn't run, so there may be more"
         } else {
@@ -1283,6 +1304,10 @@ impl ProblemBadge {
     }
 
     pub(super) fn color(self, theme: &Theme) -> Hsla {
+        // Muted, not amber: an RBAC-limited cluster stays this way.
+        if self.partial_only() {
+            return theme.muted_foreground;
+        }
         let severity = if self.critical > 0 {
             ProblemSeverity::Critical
         } else {
@@ -1292,8 +1317,8 @@ impl ProblemBadge {
     }
 }
 
-/// The sidebar's count: [`TelemetrySnapshot::problem_badge`], shown only when it finds one, and
-/// marked when some checks could not run.
+/// The sidebar's count: [`TelemetrySnapshot::problem_badge`], shown when it finds one or when
+/// some checks could not run.
 ///
 /// [`TelemetrySnapshot::problem_badge`]: flint_core::telemetry::TelemetrySnapshot::problem_badge
 #[cfg(test)]
