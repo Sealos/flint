@@ -1671,7 +1671,9 @@ fn show_crash_loops(
     });
     let (model, lists) = overview_for_test(&telemetry, &summary, now);
     view.update(cx, |view, cx| {
-        view.finish_read_for_test(Some(FeedId::for_test("kind-alpha")), model, lists, cx);
+        let feed = FeedId::for_test("kind-alpha");
+        view.set_running_feed_for_test(Some(feed.clone()));
+        view.finish_read_for_test(Some(feed), model, lists, cx);
     });
     cx.run_until_parked();
     view.read_with(cx, |view, _| match &view.model().problems {
@@ -1690,14 +1692,7 @@ async fn an_overview_problem_row_has_the_menu_and_keeps_its_focus(cx: &mut TestA
     let labels = show_crash_loops(cx, &t, &view, &[("web-1", 190)]);
     assert!(labels[0].contains(", last exit 3m ago, on "), "{labels:?}");
 
-    let row = view.read_with(cx, |view, _| {
-        eprintln!(
-            "STEP {:?} {:?}",
-            view.model().status,
-            view.actions().problem_counts()
-        );
-        view.actions().row_ids()[0].clone()
-    });
+    let row = view.read_with(cx, |view, _| view.actions().row_ids()[0].clone());
     let handle = view
         .read_with(cx, |view, _| view.actions().focus_of(&row))
         .expect("rows have handles");
