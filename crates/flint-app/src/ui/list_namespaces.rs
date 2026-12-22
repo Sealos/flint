@@ -11,7 +11,7 @@ use flint_core::namespace_summary::{
 use flint_core::{ClusterId, Column, ColumnRole, CoreHandle, Row};
 use gpui_kit::{AppContext as _, Context, Task};
 
-use super::list::ResourceList;
+use super::list::{ResourceList, until_shown};
 use super::list_model::Tone;
 use super::list_usage::{cpu_text, memory_text};
 
@@ -46,11 +46,16 @@ pub(super) fn follow(
         let mut watch = NamespaceWatch::open(core, cluster).await;
         let mut previous = None;
         loop {
-            let inputs = watch.inputs();
+            let mut inputs = watch.inputs();
             if !previous
                 .as_ref()
                 .is_some_and(|(last, _)| inputs.same_as(last))
             {
+                // Adding up walks every pod.
+                if !until_shown(&this, cx).await {
+                    break;
+                }
+                inputs = watch.inputs();
                 let (summary, inputs) = cx
                     .background_spawn(async move {
                         let before = previous.as_ref().map(|(inputs, summary)| (inputs, summary));
@@ -58,10 +63,14 @@ pub(super) fn follow(
                     })
                     .await;
                 previous = Some((inputs, summary.clone()));
-                if this
-                    .update(cx, |list, cx| list.set_namespace_summary(summary, cx))
-                    .is_err()
-                {
+                let taken = this.update(cx, |list, cx| {
+                    #[cfg(test)]
+                    {
+                        list.costs.namespace_sums += 1;
+                    }
+                    list.set_namespace_summary(summary, cx);
+                });
+                if taken.is_err() {
                     break;
                 }
             }
