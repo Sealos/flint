@@ -2343,8 +2343,10 @@ fn pass_times(quarters: usize) -> [std::time::Duration; 5] {
 #[test]
 fn a_pass_over_ten_thousand_unverified_external_secrets_and_problems_is_linear() {
     const RUNS: usize = 4;
-    // Linear is about 4 times as long for four times the cluster, quadratic about 16 times.
-    const MOST: f64 = 9.0;
+    // Four times the cluster takes about 4 times as long, also under AddressSanitizer. It took 15
+    // times as long while each lookup scanned the unverified targets, and 8.6 times in the first
+    // pass alone when only that one scanned the problems it had seen.
+    const MOST: f64 = 7.0;
 
     // The sizes take turns and each minute keeps its fastest run, so other load on the machine
     // does not count against one of them.
