@@ -1,10 +1,15 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
+use super::super::capture::EARLIER_LOGS_MISSING;
 use super::super::identity::ConnectionIdentity;
 use super::super::scrub::LogSource;
 use super::super::store::{Batch, EventRow, Retention, SampleRow, Store};
+use super::super::uncaptured::{CheckReads, Missed};
 use super::*;
+
+/// More rows than one page holds.
+const PAGE: i64 = 1500;
 
 /// 2026-01-01T00:00:00Z.
 const T0: i64 = 1_767_225_600_000;
@@ -206,7 +211,7 @@ fn an_export_is_readable_by_its_owner_only() {
 // Text an older Flint stored before it knew a kind of credential is redacted on its way out.
 #[test]
 fn stored_credentials_are_redacted_again() {
-    let mut f = with_retention(Retention::default(), "https://me:hunter2@host\nx");
+    let mut f = with_retention(Retention::default(), "dev");
     let source = LogSource::new("web-1", "app");
     f.lines(&source, [(1, "one".to_owned())]);
     f.append(Batch {
@@ -231,7 +236,6 @@ fn stored_credentials_are_redacted_again() {
         assert!(!text.contains('\u{1b}'), "{file}: {text}");
     }
     assert!(f.read("logs.txt").contains("login password=[REDACTED"));
-    assert!(f.read("README.txt").contains("\\u{a}x\nNamespace:"));
 }
 
 // Many pages of every kind, with moments longer than a page: each row once, in order.
@@ -239,9 +243,9 @@ fn stored_credentials_are_redacted_again() {
 fn a_long_recording_is_exported_whole() {
     let mut f = fixture();
     let source = LogSource::new("web-1", "app");
-    let count = PAGE_ROWS as i64 * 5;
+    let count = PAGE * 5;
     // Ten lines a millisecond, and three pages' worth in one.
-    let burst = PAGE_ROWS as i64 * 3;
+    let burst = PAGE * 3;
     let at = |n: i64| if n < burst { 0 } else { n / 10 };
     f.lines(&source, (0..count).map(|n| (at(n), format!("line {n}"))));
     f.append(Batch {
@@ -262,24 +266,28 @@ fn a_long_recording_is_exported_whole() {
     assert!(written.eq((0..count).map(|n| format!("line {n}"))));
 }
 
+// covers UP-116
 #[test]
-fn rows_past_what_one_moment_can_give_are_said_to_be_missing() {
+fn a_moment_with_more_rows_than_one_read_loses_none() {
     let mut f = fixture();
     let source = LogSource::new("web-1", "app");
-    let most = MAX_READ_ROWS as i64;
-    f.lines(&source, (0..most + 5).map(|n| (1, format!("line {n}"))));
+    let count = 6_000;
+    f.lines(&source, (0..count).map(|n| (1, format!("line {n}"))));
     f.lines(&source, [(2, "next".to_owned())]);
+    f.append(Batch {
+        events: (0..count).map(|_| event(1, "again")).collect(),
+        samples: (0..count).map(|_| sample(1)).collect(),
+        ..Batch::default()
+    });
 
     let exported = f.export(range(0, 10));
 
-    assert_eq!(exported.lines, most as u64 + 1);
-    assert!(f.read("logs.txt").ends_with(" next\n"));
-    let said = "At 1 moment there were 5000 or more rows";
-    assert!(
-        f.read("README.txt").contains(said),
-        "{:?}",
-        exported.missing
+    let count = count as u64;
+    assert_eq!(
+        (exported.lines, exported.events, exported.samples),
+        (count + 1, count, count)
     );
+    assert!(f.read("logs.txt").ends_with(" next\n"));
 }
 
 #[test]
@@ -341,14 +349,17 @@ fn lost_log_lines_are_said_inside_and_before_the_range() {
     // The marker is at the batch's last line.
     let inside = f.export(range(4_000, 6_000));
     assert_eq!(inside.lines, 0);
-    assert_eq!(inside.missing.len(), 1, "{:?}", inside.missing);
     assert!(inside.missing[0].contains("lost at 1 place marked in logs.txt"));
     assert!(f.read("logs.txt").contains("2 lines not recorded"));
 
     std::fs::remove_dir_all(f.folder()).unwrap();
     let after = f.export(range(6_000, 7_000));
-    assert_eq!(after.missing.len(), 1, "{:?}", after.missing);
-    assert!(after.missing[0].starts_with("web-1/app lost log lines"));
+    assert!(
+        after
+            .missing
+            .iter()
+            .any(|m| m.starts_with("web-1/app lost log lines"))
+    );
 }
 
 #[test]
@@ -384,7 +395,7 @@ fn a_running_recording_says_it_goes_on() {
 fn rows_removed_while_exporting_are_said_to_be_missing() {
     let mut f = fixture();
     let source = LogSource::new("web-1", "app");
-    let count = PAGE_ROWS as i64 * 4;
+    let count = PAGE * 4;
     f.lines(&source, (0..count).map(|n| (n, format!("line {n}"))));
     let (reader, folder) = (Reader::open(f.data.path()).unwrap().unwrap(), f.folder());
     let (id, asked, store) = (f.id, Cell::new(0), RefCell::new(&mut f.store));
@@ -489,6 +500,276 @@ fn csv_fields_are_quoted_and_never_run_as_formulas() {
     assert_eq!(csv("a,b"), "\"a,b\"");
     assert_eq!(csv("a\nb"), "\"a\nb\"");
     assert_eq!(csv("=1+1"), "'=1+1");
-    assert_eq!(csv(" @SUM(A1,A2)"), "\"' @SUM(A1,A2)\"");
+    assert_eq!(csv(" @SUM(A1,A2)"), "\" '@SUM(A1,A2)\"");
     assert_eq!(plain("a\r\nb\rc\u{1b}[0m"), "a\nb\nc");
+}
+
+fn says(exported: &Exported, start: &str) -> bool {
+    exported.missing.iter().any(|m| m.contains(start))
+}
+
+/// Loses a line of `source` and marks it at `at`.
+fn lose(f: &mut Fixture, source: &LogSource, at: i64) {
+    f.append(Batch {
+        lines: vec![source.row(T0 + at, "cut".into(), true)],
+        ..Batch::default()
+    });
+}
+
+// A loss carries the time it was noticed, which can be hours after the lines it took.
+#[test]
+fn a_loss_noticed_long_after_the_range_is_said() {
+    let mut f = fixture();
+    let source = LogSource::new("web-1", "app");
+    f.lines(&source, [(1_000, "one".to_owned())]);
+    lose(&mut f, &source, 7_200_000);
+
+    let exported = f.export(range(0, 2_000));
+
+    assert!(
+        says(
+            &exported,
+            "web-1/app lost log lines, noticed at 2026-01-01T02:00:00.000Z"
+        ),
+        "{:?}",
+        exported.missing
+    );
+}
+
+#[test]
+fn a_stream_that_restarted_before_the_range_is_left_out() {
+    let mut f = fixture();
+    lose(&mut f, &LogSource::new("web-1", "app"), 1_000);
+    lose(&mut f, &LogSource::new("web-2", "app"), 1_000);
+    let again = LogSource::new("web-1", "app");
+    f.lines(
+        &again,
+        [(2_000, "back".to_owned()), (5_000, "on".to_owned())],
+    );
+
+    let exported = f.export(range(4_000, 6_000));
+
+    assert!(!says(&exported, "web-1/app"), "{:?}", exported.missing);
+    assert!(says(&exported, "web-2/app"), "{:?}", exported.missing);
+}
+
+#[test]
+fn the_losses_nearest_the_range_are_named() {
+    let mut f = fixture();
+    for n in 0..150 {
+        lose(&mut f, &LogSource::new(format!("web-{n}"), "app"), n);
+    }
+    let exported = f.export(range(1_000, 2_000));
+    assert!(says(&exported, "web-149/app"), "{:?}", exported.missing);
+    assert!(!says(&exported, "web-0/app"));
+    assert!(says(&exported, "More log"));
+}
+
+#[test]
+fn rows_that_were_never_stored_are_said() {
+    let mut f = with_retention(
+        Retention {
+            max_recording_bytes: 32 * 1024,
+            ..Retention::default()
+        },
+        "dev",
+    );
+    f.store.set_starred(f.id, true).unwrap();
+    // Samples have no marker: only the count tells.
+    f.append(Batch {
+        samples: (0..2_000).map(sample).collect(),
+        ..Batch::default()
+    });
+    let exported = f.export(ExportRange {
+        from_ms: T0,
+        to_ms: now_ms() + 1,
+    });
+    assert!(
+        says(&exported, "could not be stored"),
+        "{:?}",
+        exported.missing
+    );
+    assert!(says(&exported, "reached its size limit"));
+}
+
+#[test]
+fn checks_that_could_not_read_and_pods_left_out_are_said() {
+    let mut f = fixture();
+    let reads = |at, events, usage| CheckReads {
+        at_ms: T0 + at,
+        events: Some(events),
+        usage: Some(usage),
+        pods_left_out: Some(3),
+    };
+    for reads in [
+        reads(1_000, Err(Missed::Denied), Err(Missed::Failed)),
+        reads(2_000, Err(Missed::Denied), Ok(())),
+    ] {
+        f.store
+            .append_check(f.id, &identity(), Batch::default(), reads)
+            .unwrap();
+    }
+
+    // Usage was read again before this range, events never were.
+    let exported = f.export(range(3_000, 4_000));
+
+    assert!(
+        says(
+            &exported,
+            "The events of the recording could not be read in 2 of 2 checks, last at \
+             2026-01-01T00:00:02.000Z: access denied."
+        ),
+        "{:?}",
+        exported.missing
+    );
+    assert!(!says(&exported, "CPU and memory"));
+    assert!(says(&exported, "3 pods were"));
+
+    std::fs::remove_dir_all(f.folder()).unwrap();
+    let exported = f.export(range(0, 4_000));
+    assert!(says(
+        &exported,
+        "CPU and memory of the recording could not be read in 1 of 2 checks"
+    ));
+}
+
+#[test]
+fn a_failed_containers_log_that_could_not_be_read_is_said() {
+    let mut f = fixture();
+    for at in [1_500, 9_000_000] {
+        f.append(Batch {
+            events: vec![EventRow {
+                reason: EARLIER_LOGS_MISSING.into(),
+                ..event(at, "could not be read")
+            }],
+            ..Batch::default()
+        });
+    }
+    let exported = f.export(range(1_000, 2_000));
+    let said = |at: &str| {
+        says(
+            &exported,
+            &format!("failed container of web-1 could not be read, noticed at {at}"),
+        )
+    };
+    assert!(said("2026-01-01T00:00:01.500Z"), "{:?}", exported.missing);
+    assert!(said("2026-01-01T02:30:00.000Z"), "{:?}", exported.missing);
+}
+
+#[test]
+fn two_pauses_that_begin_together_are_both_said() {
+    let mut f = fixture();
+    for (reason, until) in [
+        (GapReason::SignInNeeded, 2_000),
+        (GapReason::Disconnected, 3_000),
+    ] {
+        f.store.pause(f.id, reason, T0 + 2_000).unwrap();
+        f.store.resume(f.id, T0 + until).unwrap();
+    }
+    let exported = f.export(range(0, 4_000));
+    assert!(
+        says(&exported, "a sign-in was needed"),
+        "{:?}",
+        exported.missing
+    );
+    assert!(says(&exported, "the cluster was disconnected"));
+}
+
+#[test]
+fn a_recording_older_than_a_list_holds_is_exported() {
+    let f = fixture();
+    f.store
+        .connection()
+        .execute_batch(&format!(
+            "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {})
+             INSERT INTO recordings (cluster_id, namespace, target_kind, target, started_ms, ended_ms)
+             SELECT 1, 'shop', 'pod', 'p' || i, {T0} + i, {T0} + i FROM n;",
+            super::super::MAX_LISTED + 1
+        ))
+        .unwrap();
+    f.export(range(0, 1));
+}
+
+// Names and reasons come from the cluster too, and can hold a credential.
+#[test]
+fn an_events_reason_is_redacted() {
+    exports_no_secret("events", "reason", "events.csv");
+}
+
+#[test]
+fn an_events_object_name_is_redacted() {
+    exports_no_secret("events", "object_name", "events.csv");
+}
+
+#[test]
+fn an_events_object_kind_is_redacted() {
+    exports_no_secret("events", "object_kind", "events.csv");
+}
+
+#[test]
+fn a_samples_pod_name_is_redacted() {
+    exports_no_secret("metric_samples", "pod", "metrics.csv");
+}
+
+fn exports_no_secret(table: &str, column: &str, file: &str) {
+    let mut f = fixture();
+    f.append(Batch {
+        events: vec![event(1, "one")],
+        samples: vec![sample(1)],
+        ..Batch::default()
+    });
+    f.store
+        .connection()
+        .execute(
+            &format!("UPDATE {table} SET {column} = 'password=hunter2'"),
+            [],
+        )
+        .unwrap();
+    f.export(range(0, 10));
+    let text = f.read(file);
+    assert!(text.contains("password=[REDACTED"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+}
+
+#[test]
+fn a_context_that_can_be_the_servers_address_is_hidden() {
+    for context in [
+        "https://k8s.example.com",
+        "default/api-prod-example-com:6443/admin",
+        "admin@k8s.example.com",
+        "10.1.2.3",
+        "prod\nx",
+    ] {
+        let f = with_retention(Retention::default(), context);
+        f.export(range(0, 1));
+        for file in ["README.txt", "logs.txt"] {
+            let text = f.read(file);
+            assert!(text.contains("[redacted] (its name"), "{context}: {text}");
+            for part in ["example", "10.1.2.3", "prod"] {
+                assert!(!text.contains(part), "{context}: {text}");
+            }
+        }
+    }
+    let arn = "arn:aws:eks:eu-west-1:000000000000:cluster/prod";
+    for context in ["kind-dev", arn, "team-a/prod_v1.31"] {
+        let f = with_retention(Retention::default(), context);
+        f.export(range(0, 1));
+        assert!(
+            f.read("README.txt")
+                .contains(&format!("Cluster:   {context}\n"))
+        );
+    }
+}
+
+#[test]
+fn a_formula_after_a_semicolon_or_a_line_break_is_quoted() {
+    assert_eq!(
+        csv("x;=HYPERLINK(1)"),
+        "\"x;'=HYPERLINK(1)\"",
+        "for a spreadsheet that splits at semicolons"
+    );
+    assert_eq!(csv("x; \"=1\""), "\"x; \"\"'=1\"\"\"");
+    assert_eq!(csv("a\n+1"), "\"a\n'+1\"");
+    assert_eq!(csv("a\t@b"), "\"a\t'@b\"");
+    assert_eq!(csv("a=b, c-d"), "\"a=b, c-d\"");
 }
