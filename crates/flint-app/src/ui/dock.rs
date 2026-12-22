@@ -621,7 +621,7 @@ impl Dock {
             // By the session: a workload's tab whose streams all failed still follows its pods.
             .filter(|t| match &t.tab {
                 DockTab::Logs(view) => view.read(cx).has_ended(),
-                DockTab::SetLogs(view) => view.read(cx).has_ended(),
+                DockTab::SetLogs(view) => !view.read(cx).is_at_work(),
                 DockTab::Shell(view) => {
                     let status = view.read(cx).tab_status();
                     matches!(status, TabStatus::Ended | TabStatus::Failed)
