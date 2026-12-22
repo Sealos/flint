@@ -183,7 +183,7 @@ fn age_cutoff_is_inclusive_and_applies_across_clusters() {
 #[test]
 fn recurrence_requires_resolution_and_the_same_server_object_and_problem() {
     let node = |name: &str| AlertSubject::Node { name: name.into() };
-    let problem = alert("prod", ProblemKind::NodeNotReady, node("n1"));
+    let problem = alert("prod", ProblemKind::NodeNotReady, n1());
     let raised = |minute| incident("prod", minute, AlertEvent::Raised(problem.clone()));
     let mut elsewhere = raised(4);
     elsewhere.server = "https://elsewhere".into();
@@ -498,9 +498,13 @@ fn the_later_change_of_an_acknowledgement_counts() {
     assert!(newer(with(true, None, 1), with(false, None, 5)).acknowledged);
 }
 
+fn n1() -> AlertSubject {
+    AlertSubject::Node { name: "n1".into() }
+}
+
 #[test]
 fn a_recovery_and_a_recurrence_of_one_pass_keep_their_order() {
-    let alert = || alert("prod", ProblemKind::NodeNotReady, node("n1"));
+    let alert = || alert("prod", ProblemKind::NodeNotReady, n1());
     let named = |id: &str, minute, event| Incident {
         id: id.to_owned(),
         ..incident("prod", minute, event)
@@ -534,7 +538,7 @@ fn a_recovery_and_a_recurrence_of_one_pass_keep_their_order() {
 #[test]
 fn a_raise_keeps_a_recovery_that_has_no_event() {
     let raised = |minute| {
-        let alert = alert("prod", ProblemKind::NodeNotReady, node("n1"));
+        let alert = alert("prod", ProblemKind::NodeNotReady, n1());
         incident("prod", minute, AlertEvent::Raised(alert))
     };
     let mut first = raised(0);

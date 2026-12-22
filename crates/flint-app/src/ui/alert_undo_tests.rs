@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use flint_core::alerts::{AlertEvent, AlertSummary};
 use flint_core::problems::ProblemSeverity;
-use gpui_kit::TestAppContext;
+use gpui_kit::{AppContext as _, TestAppContext};
 
 use super::super::menu::tests::Answering;
 use super::super::tests::{PROD, at, bad_node, connected, feed, input, raised, tracker};

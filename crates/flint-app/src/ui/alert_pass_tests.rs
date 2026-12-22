@@ -21,7 +21,7 @@ use super::super::tests::{
 use super::super::{
     AlertCenter, AlertJudge, Delivery, MAX_DISCARDED, PASS_EVERY, PASS_GAP, Reading, kept_watching,
 };
-use super::{AlertConfig, Found, Held, Judged, PassInput, Running, Seen};
+use super::{AlertConfig, Change, Found, Held, Judged, PassInput, Running, Seen};
 use crate::notifications::{FreedesktopSender, Notification};
 use crate::ui::support_tests::{WAIT, kubeconfig_yaml, open_workspace, open_workspace_with};
 
@@ -1243,7 +1243,7 @@ fn a_problem(cluster: Arc<str>) -> Found {
         summary: problem.summary(),
     });
     Found {
-        events: vec![(cluster, event, Timestamp::now())],
+        changes: vec![(cluster, Change::Tell(event), Timestamp::now())],
         ..Found::default()
     }
 }
