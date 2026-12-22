@@ -293,23 +293,14 @@ impl Workspace {
         })
     }
 
-    /// Whether the detail pane is what the person sees: no other screen covers it and the dock
-    /// is not maximized over it.
-    fn detail_visible(&self, cx: &App) -> bool {
-        !self.local_screen_open() && !self.home_shown(cx) && !self.dock_maximized
-    }
-
     /// Why Record Selected Object can't record the pane's object, though it shows one: another
     /// screen covers it, so it is not what the person is looking at, or it was deleted, so a
     /// recording by name would follow whatever takes the name next.
     fn selected_record_refused(&self, cx: &App) -> Option<&'static str> {
-        if !self.detail_visible(cx) {
-            return Some("another screen covers the detail pane");
+        match self.shown_detail(cx) {
+            Err(why) => Some(why),
+            Ok(detail) => detail.read(cx).is_gone().then_some("it was deleted"),
         }
-        self.detail
-            .as_ref()
-            .filter(|detail| detail.read(cx).is_gone())
-            .map(|_| "it was deleted")
     }
 
     /// The fingerprint of the whole definition `cluster`'s rows are read on: a set member's
@@ -474,7 +465,7 @@ impl Workspace {
                 .filter(|summary| summary.running())
                 .map(|summary| summary.id);
         }
-        if !self.detail_visible(cx) || !self.detail_same_connection(cx) {
+        if self.shown_detail(cx).is_err() || !self.detail_same_connection(cx) {
             return None;
         }
         self.running_recording(&self.detail_recorded_at(cx)?)

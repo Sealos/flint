@@ -61,8 +61,8 @@ use super::super::registry::{
     ScrollTabsRight, ScrollToBottom, ScrollToTop, SelectAllLines, SelectCluster, SelectFirst,
     SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev, SelectPrevLine, SelectRow,
     SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince, SetNamespaces,
-    SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowTabList, ShowYaml, SortBy,
-    SortByAscending, SortByDescending, ToggleAnnotations, ToggleClusterSidebar,
+    SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu, ShowTabList, ShowYaml,
+    SortBy, SortByAscending, SortByDescending, ToggleAnnotations, ToggleClusterSidebar,
     ToggleClusterSwitcher, ToggleCommandPalette, ToggleGrouped, ToggleHomeHealthy,
     ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems, ToggleLabels, ToggleLogRegex,
     ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace, ToggleNavSection, ToggleNavigation,
@@ -112,10 +112,11 @@ use super::super::shell_dialog;
 use super::super::terminal_view::TerminalView;
 use super::super::ui_state;
 use super::forwards::{Confirmed, STOP_WATCHING_QUESTION, SWITCH_QUESTION};
+use super::on_screen::Without;
 use super::recording::RecordingOffer;
 use super::{MainPanes, Pane, Workspace, confirm_trust, confirm_unlock};
 
-/// A guard: the view `$view` returns (`log`, `shell`, `detail` or `list_wide`) is open and,
+/// A guard: the view `$view` returns (`log`, `shell`, `detail`, `open_detail` or `list_wide`) is open and,
 /// given `$check`, passes it. It expands to a closure that captures nothing, so it is the plain
 /// `fn` the registry's [`Guards`] takes.
 macro_rules! view_open {
@@ -127,12 +128,12 @@ macro_rules! view_open {
     };
 }
 
-/// [`Forward`] without the list's Enter: it opens the selected row only when the rows have focus,
+/// A list's handlers without its Enter: it opens the selected row only when the rows have focus,
 /// so with focus in the navigation or the detail pane the action is not available (and Enter
 /// propagates), rather than reported as done when nothing opens.
 struct NotOnRows<B>(B);
 
-impl<E: InteractiveElement> Bind<ResourceList> for NotOnRows<Forward<E, ResourceList>> {
+impl<B: Bind<ResourceList>> Bind<ResourceList> for NotOnRows<B> {
     fn bind<A: Action>(self, handler: Handler<ResourceList, A>) -> Self {
         if std::any::TypeId::of::<A>() == std::any::TypeId::of::<OpenSelectedRow>() {
             return self;
@@ -440,13 +441,26 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> E {
         let element = Self::bind_actions(OnView::new(element, cx)).into_element();
-        let element =
-            ResourceList::bind_actions(NotOnRows(Forward::new(element, self.list.as_ref())))
-                .0
-                .into_element();
+        let listed = self.list.is_some();
+        let rows = NotOnRows(ForwardCurrent::new(
+            element,
+            listed,
+            cx,
+            Self::reachable_list,
+        ));
+        let element = ResourceList::bind_actions(Without::<_, ShowRowMenu>::new(rows))
+            .into_inner()
+            .0
+            .into_element();
+        let element = ForwardCurrent::new(element, listed, cx, Self::drawn_list)
+            .bind::<ShowRowMenu>(ResourceList::show_selected_row_menu)
+            .into_element();
         // The detail pane follows the selected row, which may change between frames.
-        let detail = ForwardCurrent::new(element, self, cx, |ws| ws.detail.as_ref());
-        let element = DetailView::bind_actions(detail).into_element();
+        let open = self.detail.is_some();
+        let shown = ForwardCurrent::new(element, open, cx, |ws, cx| ws.shown_detail(cx).ok());
+        let element = DetailView::bind_shown_actions(shown).into_element();
+        let bound = ForwardCurrent::new(element, open, cx, |ws, _| ws.detail.as_ref());
+        let element = DetailView::bind_bound_actions(bound).into_element();
         let element = Dock::bind_actions(Forward::new(element, Some(&self.dock))).into_element();
         // Close Dock Tab only while a tab is shown, so the Window menu's item is disabled
         // otherwise and Cmd-W falls through to Close Window.
@@ -611,24 +625,20 @@ impl Workspace {
             .when::<FocusFilter>(view_open!(list_wide))
             .when::<ToggleWide>(|ws, cx| list_wide(ws, cx) == Some(true))
             .when::<ToggleOldRevisions>(|ws, cx| {
-                ws.list
-                    .as_ref()
+                ws.reachable_list(cx)
                     .is_some_and(|list| list.read(cx).has_old_revision_toggle())
             })
             .when::<ToggleProblemsOnly>(|ws, cx| {
-                ws.list
-                    .as_ref()
+                ws.reachable_list(cx)
                     .is_some_and(|list| list.read(cx).has_problem_filter())
             })
             .when::<super::super::list::combined::ToggleCombinedOldRevisions>(|ws, cx| {
-                ws.set_list_shown(cx)
-                    .is_some_and(|run| run.list.read(cx).has_old_revisions_toggle())
+                ws.reachable_set_list(cx)
+                    .is_some_and(|list| list.read(cx).has_old_revisions_toggle())
             })
             .when::<super::super::list::combined::ToggleCombinedProblems>(|ws, cx| {
-                ws.sets
-                    .running
-                    .as_ref()
-                    .is_some_and(|run| run.list.read(cx).has_problem_filter())
+                ws.reachable_set_list(cx)
+                    .is_some_and(|list| list.read(cx).has_problem_filter())
             })
             .add::<SelectRow>(view_open!(list_wide), |ws, a, cx| match &ws.list {
                 Some(l) => l.read(cx).check_select_row(a),
@@ -646,7 +656,7 @@ impl Workspace {
                 Some(l) => l.read(cx).check_sort::<SortByDescending>(&a.0),
                 None => Err(ActionError::unavailable::<SortByDescending>()),
             })
-            // The detail pane's.
+            // The detail pane's: none acts while another view covers it.
             .when::<Refresh>(view_open!(detail))
             .when::<Close>(view_open!(detail))
             .when::<ShowOverview>(view_open!(detail))
@@ -659,7 +669,8 @@ impl Workspace {
             .when::<ApplyYamlEdit>(view_open!(detail, DetailView::can_apply_edit))
             .when::<ReloadYamlEdit>(view_open!(detail, DetailView::can_reload_edit))
             .when::<BackToYamlEdit>(view_open!(detail, DetailView::can_go_back_to_edit))
-            .when::<CancelYamlEdit>(view_open!(detail, DetailView::can_cancel_edit))
+            // Brings the edit in front first.
+            .when::<CancelYamlEdit>(view_open!(open_detail, DetailView::can_cancel_edit))
             .when::<GoToYamlProblem>(view_open!(detail, DetailView::has_edit_problem))
             .when::<NextYamlProblem>(view_open!(detail, DetailView::has_several_edit_problems))
             .when::<PreviousYamlProblem>(view_open!(detail, DetailView::has_several_edit_problems))
@@ -720,7 +731,7 @@ impl Workspace {
             .add::<OpenShellWithCommand>(
                 // Unlike Shell it does not wait for the pod: its dialog names it.
                 |ws, cx| {
-                    shell_opens::<OpenShellWithCommand>(ws, cx)
+                    shell_opens::<OpenShellWithCommand>(ws, detail(ws, cx), cx)
                         && detail(ws, cx).is_some_and(|d| d.shell_target(None).is_ok())
                 },
                 |ws, a, cx| match (detail(ws, cx), &a.container, &a.pod) {
@@ -732,12 +743,14 @@ impl Workspace {
                     (None, ..) => Err(ActionError::unavailable::<OpenShellWithCommand>()),
                 },
             )
-            .add::<RunShellCommand>(shell_opens::<RunShellCommand>, |ws, a, cx| {
-                match detail(ws, cx) {
+            // Its dialog named the pod, whatever covers the pane since.
+            .add::<RunShellCommand>(
+                |ws, cx| shell_opens::<RunShellCommand>(ws, open_detail(ws, cx), cx),
+                |ws, a, cx| match open_detail(ws, cx) {
                     Some(d) => d.bound_shell_check(a),
                     None => Err(ActionError::unavailable::<RunShellCommand>()),
-                }
-            })
+                },
+            )
             .when::<ForwardPort>(|ws, cx| {
                 ws.sessions_open_here(cx)
                     && detail(ws, cx).is_some_and(|d| d.forward_check::<ForwardPort>().is_ok())
@@ -2148,7 +2161,7 @@ impl Workspace {
 
     /// Whether the selected object can be compared across clusters now: `Err` says why not.
     pub(in crate::ui) fn compare_check(&self, cx: &App) -> Result<(), String> {
-        let detail = self.detail_view().ok_or("no object is selected")?;
+        let detail = self.shown_detail(cx)?;
         let origin = &detail.read(cx).object().cluster;
         self.compare_candidates(origin, cx).can_compare(origin)
     }
@@ -2656,15 +2669,21 @@ impl Workspace {
     }
 }
 
-/// The detail pane, if one is open.
+/// The detail pane, if one is open and nothing covers it: what its actions act on.
 fn detail<'a>(ws: &Workspace, cx: &'a App) -> Option<&'a DetailView> {
+    ws.shown_detail(cx).ok().map(|d| d.read(cx))
+}
+
+/// The detail pane, covered or not: for the actions of [`DetailView::bind_bound_actions`].
+fn open_detail<'a>(ws: &Workspace, cx: &'a App) -> Option<&'a DetailView> {
     ws.detail.as_ref().map(|d| d.read(cx))
 }
 
-/// Whether a shell can open on the object shown, in some container, as for Open Container Shell.
-fn shell_opens<A: Action>(ws: &Workspace, cx: &App) -> bool {
+/// Whether a shell can open on the object of `detail`, in some container, as for Open Container
+/// Shell.
+fn shell_opens<A: Action>(ws: &Workspace, detail: Option<&DetailView>, cx: &App) -> bool {
     ws.sessions_open_here(cx)
-        && detail(ws, cx)
+        && detail
             .is_some_and(|d| d.shell_check::<A>(None, None).is_ok() || d.shell_picker().is_some())
 }
 
@@ -2764,9 +2783,9 @@ pub(in crate::ui) fn about_dialog() -> DialogText {
     }
 }
 
-/// Whether a list is open, and whether its kind has `-o wide` columns.
+/// Whether a list is open and in reach, and whether its kind has `-o wide` columns.
 fn list_wide(ws: &Workspace, cx: &App) -> Option<bool> {
-    ws.list.as_ref().map(|l| l.read(cx).has_wide_columns())
+    ws.reachable_list(cx).map(|l| l.read(cx).has_wide_columns())
 }
 
 /// A namespace name, trimmed, must not be empty.
@@ -2864,3 +2883,7 @@ mod write_confirm_tests;
 #[cfg(test)]
 #[path = "dock_state_tests.rs"]
 mod dock_state_tests;
+
+#[cfg(test)]
+#[path = "hidden_object_tests.rs"]
+mod hidden_object_tests;

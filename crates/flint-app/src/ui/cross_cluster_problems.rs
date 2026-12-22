@@ -912,6 +912,13 @@ impl CrossClusterProblems {
             .cloned()
     }
 
+    /// Whether `focus` is a problem's own row, which has a menu.
+    pub fn is_row(&self, focus: &FocusHandle) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.handle.as_ref() == Some(focus))
+    }
+
     /// Handles follow their stable row or group id across refreshes.
     pub fn dropped_row_held(&self, previous: &Self, held: &FocusHandle) -> bool {
         previous.handles().any(|h| h == held) && !self.handles().any(|h| h == held)
