@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::{oneshot, watch};
 
@@ -33,6 +33,7 @@ use crate::core_queue::CoreQueue;
 use crate::handle::{ConnectionIdentity, Request};
 use crate::keep_watching::SignInTarget;
 use crate::manager::KeptGrants;
+use crate::sign_in_click::SignInClick;
 
 /// A cluster to connect for a fleet action, as its caller drew it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,7 +159,7 @@ impl FleetEnd {
     }
 
     /// Leaves `cluster` out: no sign-in of it starts from now on, and one running is ended.
-    fn leave_out(&self, cluster: &str) {
+    pub(crate) fn leave_out(&self, cluster: &str) {
         let mut ending = self.lock();
         ending.left.entry(cluster.to_owned()).or_default().out += 1;
         ending.accesses.retain(|(of, access)| {
@@ -356,7 +357,7 @@ impl FleetConnection {
     pub fn sign_in(
         &self,
         targets: Vec<SignInTarget>,
-        clicked: Instant,
+        clicked: SignInClick,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
         let targets = targets
             .into_iter()
