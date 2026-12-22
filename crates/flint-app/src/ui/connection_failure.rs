@@ -16,7 +16,6 @@ use super::connection_route::route_text;
 use super::registry::{self, CopyConnectionError, RetryConnection};
 use super::settings_view::{Section, ShowSettingsSection};
 use super::theme;
-use super::view_state::connection_error_text;
 use super::workspace::server_text;
 
 /// The failed screen's title, which also leads the row's tooltip and a copied error.
@@ -79,7 +78,7 @@ pub(super) fn copied_error(info: &ContextInfo, error: &SafeErrorText) -> String 
         ),
     ];
     lines.extend(route_text(info));
-    lines.push(connection_error_text(error));
+    lines.push(error.to_string());
     flint_core::redact::hide_server_credentials(&lines.join("\n"))
 }
 
@@ -122,7 +121,7 @@ pub(super) fn failed(
                 .child(title(kind))
                 .test_support(),
         )
-        .child(muted("connection-error", connection_error_text(error)))
+        .child(muted("connection-error", error.to_string()))
         .children(route_text(&cluster.info).map(|route| muted("connection-route", route)))
         .children(connection_progress::retry_notice(progress, theme))
         .child(
