@@ -49,7 +49,7 @@ use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use crate::cluster::SafeErrorText;
 use crate::conditions::{
     ABLE_TO_SCALE, ConditionHealth, SCALING_ACTIVE, SCALING_DISABLED, SCALING_LIMITED,
-    condition_health,
+    TOO_MANY_REPLICAS, condition_health,
 };
 use crate::discovery::api_group;
 use crate::external_secrets::EsKind;
