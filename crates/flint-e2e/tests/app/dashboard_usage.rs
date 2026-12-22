@@ -48,6 +48,13 @@ fn up_66_usage_tiles_show_a_reading_per_threshold() -> Result<()> {
     app.wait_for("/dashboard/cpu_reading", Exists(true))?;
     let state = app.wait_for("/dashboard/memory_reading", Exists(true))?;
     let low = state["dashboard"].clone();
+    // The capacity card shows the same reading as a share: not only the history tiles.
+    assert!(
+        low["capacity_cpu_used"]
+            .as_str()
+            .is_some_and(|used| used.contains('%')),
+        "{low}"
+    );
     assert_eq!(low["cpu_level"], "healthy", "{low}");
     assert_eq!(low["memory_level"], "healthy", "{low}");
     // The tiles are drawn with their readings.
