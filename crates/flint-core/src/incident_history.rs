@@ -476,27 +476,35 @@ pub fn timeline<'a>(incidents: &'a [Incident], cluster: &ClusterPin) -> Vec<&'a 
     rows
 }
 
+/// `value` as text that leaves Flint may name it: hidden when it is a URL or holds anything but
+/// letters, digits and `punctuation`.
+fn name<'n>(value: &'n str, punctuation: &[u8]) -> &'n str {
+    if !value.is_empty()
+        && !value.contains("://")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
+    {
+        value
+    } else {
+        "[redacted]"
+    }
+}
+
+/// A context's name as text that leaves Flint may hold it.
+pub(crate) fn shared_context(context: &str) -> &str {
+    name(context, b"-_.:/@")
+}
+
 /// Plain text only. Never copy notification text, URLs, ids or recording contents.
 pub fn handover<'a>(incidents: impl IntoIterator<Item = &'a Incident>) -> String {
     use std::fmt::Write as _;
-    fn name<'n>(value: &'n str, punctuation: &[u8]) -> &'n str {
-        if !value.is_empty()
-            && !value.contains("://")
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
-        {
-            value
-        } else {
-            "[redacted]"
-        }
-    }
     let mut text = String::new();
     for i in incidents {
         let cluster = if matches!(i.event, AlertEvent::FleetSummary(_)) {
             "Fleet"
         } else {
-            name(&i.cluster, b"-_.:/@")
+            shared_context(&i.cluster)
         };
         let _ = write!(text, "{} {cluster} ", i.at);
         if let (Some(alert), Some((ns, object))) = (alert_of(&i.event), i.subject()) {

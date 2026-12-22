@@ -1883,8 +1883,10 @@ Deferred until cluster sets are scheduled (#199).
 
 ### UP-116 Export a recording
 - **When** I export the last 30 minutes of a recording.
-- **Then** I get the logs as text and the events and metrics as CSV, after a warning that they are not redacted.
-- Tests: unit, ui.
+- **Then** I get a folder with the logs as text, the events and metrics as CSV, and a README with the time range and
+  everything Flint knows to be missing from it, after a warning that redaction is best effort: credentials Flint
+  recognizes are replaced, and others can remain. A cluster name that can be the server's address is hidden.
+- Tests: unit (`recordings/export_tests.rs`), ui.
 
 ## Always true
 
