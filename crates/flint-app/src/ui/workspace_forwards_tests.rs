@@ -3029,3 +3029,23 @@ async fn close_ended_tabs_leaves_what_runs(cx: &mut TestAppContext) {
     assert!(left.contains(&running));
     assert!(panel(cx, &t).is_some());
 }
+
+// covers UP-70: a forward already ending by itself is not taken for one a move ends, so its
+// failure is announced.
+#[gpui_kit::test]
+async fn a_move_claims_no_forward_already_ending(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    show_web(cx, &t).await;
+    let view = open_panel(cx, &t);
+    let fakes = adopt(cx, &t, &view, 1);
+    fakes[0].end(ForwardState::Stopping);
+    cx.run_until_parked();
+    t.workspace.update(cx, |ws, cx| {
+        let mv = ws.stop_watching_move("kind-alpha");
+        ws.expect_forward_ends(&mv, cx);
+    });
+    fakes[0].end(gone("pod/web is gone"));
+    cx.run_until_parked();
+    assert!(t.find(cx, "forward-failures").is_some());
+}

@@ -91,6 +91,18 @@ struct Signal {
     ended: watch::Sender<Option<ForwardState>>,
 }
 
+/// Ends a forward with `end`, unless something ended it already. What came first is why it
+/// ended: a disconnect says so before the connection goes, and its last answers after.
+fn end_first(ended: &watch::Sender<Option<ForwardState>>, end: ForwardState) {
+    ended.send_if_modified(|ended| {
+        let first = ended.is_none();
+        if first {
+            *ended = Some(end);
+        }
+        first
+    });
+}
+
 /// Why a forward a proxy change held ended, from what ended it.
 fn ended_text(end: Option<&ForwardState>) -> String {
     match end {
@@ -119,7 +131,7 @@ impl ForwardSignals {
         let signals = self.lock();
         for id in ids {
             if let Some(signal) = signals.live.get(id) {
-                signal.ended.send_replace(Some(ForwardState::Stopped));
+                end_first(&signal.ended, ForwardState::Stopped);
             }
         }
     }
@@ -128,7 +140,7 @@ impl ForwardSignals {
     pub(crate) fn end_cluster(&self, cluster: &str) {
         for signal in self.lock().live.values() {
             if signal.cluster == cluster {
-                signal.ended.send_replace(Some(ForwardState::Stopped));
+                end_first(&signal.ended, ForwardState::Stopped);
             }
         }
     }
@@ -137,9 +149,7 @@ impl ForwardSignals {
     pub(crate) fn end_connection(&self, connection: &CredentialId) {
         for signal in self.lock().live.values() {
             if signal.connection.is(connection) {
-                signal
-                    .ended
-                    .send_replace(Some(ForwardState::Failed(unauthorized())));
+                end_first(&signal.ended, ForwardState::Failed(unauthorized()));
             }
         }
     }
@@ -149,7 +159,7 @@ impl ForwardSignals {
         let mut signals = self.lock();
         signals.quitting = true;
         for signal in signals.live.values() {
-            signal.ended.send_replace(Some(ForwardState::Stopped));
+            end_first(&signal.ended, ForwardState::Stopped);
         }
     }
 
@@ -406,15 +416,8 @@ impl ClusterManager {
             };
             self.note_forward(live.outcome(Some(why)));
         }
-        // What ended it first is why it ended: a disconnect says so before the connection goes.
         if let Some(end) = end {
-            live.ended.send_if_modified(|ended| {
-                let first = ended.is_none();
-                if first {
-                    *ended = Some(end);
-                }
-                first
-            });
+            end_first(&live.ended, end);
         }
         self.release_background_slots();
     }

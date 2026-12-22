@@ -1346,7 +1346,12 @@ async fn a_forward_fails_when_flint_stops_watching_and_stops_when_a_person_does(
     let config = tempfile::tempdir().unwrap();
     let mut manager = set_manager(&plugin, config.path().to_owned(), "other");
     let grant = forwarded_other(&mut manager).await;
+    let slot = manager.cluster("other").unwrap();
+    let connection = slot.write_credential.as_ref().unwrap().id();
     manager.forward_signals().end_cluster("other");
+    // A last request of it answered 401, before the forward has heard of the disconnect.
+    manager.forward_signals().end_connection(&connection);
+    assert_eq!(*grant.ended.borrow(), Some(ForwardState::Stopped));
     manager.unlocks.lock("other");
     manager.sync_forwards();
     assert_eq!(*grant.ended.borrow(), Some(ForwardState::Stopped));

@@ -710,7 +710,8 @@ impl PortForwardsView {
 
     /// Says on each running row whose context `ends` says so that `doing` (`switching to
     /// "prod"`), going ahead now, ends it: once the core reports it stopped, the row says so. A
-    /// move that does not end a row leaves what an earlier one said on it. Its id, for
+    /// move that does not end a row leaves what an earlier one said on it, and one already ending
+    /// by itself stays so. Its id, for
     /// [`Self::move_over`].
     pub fn expect_end(&mut self, doing: &str, ends: impl Fn(&str) -> bool) -> u64 {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -718,6 +719,7 @@ impl PortForwardsView {
             .rows
             .iter_mut()
             .filter(|r| r.is_running() && ends(&r.cluster.context))
+            .filter(|r| r.shown.state != ForwardState::Stopping || r.expected.is_some())
         {
             row.expected = Some(Expected {
                 doing: doing.to_owned(),
