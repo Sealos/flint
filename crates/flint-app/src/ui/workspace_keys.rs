@@ -20,6 +20,7 @@ use super::super::registry::{
     ToggleResourceSwitcher, ToggleSelectedClusterInChoice,
 };
 use super::super::switcher_model::{Index, Member, Object};
+use super::super::{write_follow, write_notices};
 use super::Workspace;
 
 /// How many places Go Back (and Go Forward) remembers.
@@ -212,6 +213,8 @@ pub(super) enum Pane {
     Recordings,
     /// The Action Log screen, which stands there too.
     ActionLog,
+    /// The controls of the write notices and followed rollouts, over the dock.
+    WriteStack,
     /// The controls of the failed port forwards' notice, over the dock.
     ForwardNotice,
     Dock,
@@ -374,6 +377,13 @@ impl Workspace {
             .map(|focus| (Pane::Recordings, focus)))
         .or_else(|| Some((Pane::ActionLog, self.action_log_focus(cx)?)));
         // Over the dock, whatever the main area shows.
+        let window_id = window.window_handle().window_id();
+        let stack = if write_notices::any(cx) || write_follow::is_following_in(window_id, cx) {
+            tab_stops_within(&self.write_stack_focus, window, cx)
+        } else {
+            Vec::new()
+        };
+        let stack = stack.into_iter().map(|stop| (Pane::WriteStack, stop));
         let notice = if self.forward_failures(cx).is_empty() {
             Vec::new()
         } else {
@@ -382,6 +392,7 @@ impl Workspace {
         let notice = notice.into_iter().map(|stop| (Pane::ForwardNotice, stop));
         if let Some(screen) = screen.filter(|_| !self.dock_maximized) {
             panes.push(screen);
+            panes.extend(stack);
             panes.extend(notice);
             panes.extend(self.dock_panes(window, cx));
             return panes;
@@ -420,6 +431,7 @@ impl Workspace {
         {
             panes.push((Pane::Detail, detail.read(cx).focus_handle().clone()));
         }
+        panes.extend(stack);
         panes.extend(notice);
         panes.extend(self.dock_panes(window, cx));
         panes

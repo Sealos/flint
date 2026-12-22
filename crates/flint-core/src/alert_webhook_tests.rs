@@ -475,12 +475,8 @@ fn times_out_without_blocking_the_caller() {
 
 #[test]
 fn a_closed_port_fails_as_could_not_connect() {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let url = format!("http://127.0.0.1:{port}{SECRET_PATH}");
+    // The system never hands out a port this low, so no other test's server gets it.
+    let url = format!("http://127.0.0.1:1{SECRET_PATH}");
     let (sender, changes) = sender();
     sender.send(&[consented(Preset::Generic, &url)], &Payload::test(at()));
     let DeliveryStatus::Failed { why, .. } = settled(&sender, &changes, &url) else {

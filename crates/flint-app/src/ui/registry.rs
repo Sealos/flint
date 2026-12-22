@@ -423,6 +423,10 @@ actions!(
         ShowDrainReport,
         /// Stop following every rollout this window follows. Nothing is sent to the cluster.
         StopFollowingRollouts,
+        /// Take down every notice of a write that did not end well.
+        DismissWriteNotices,
+        /// Show every notice of a write that did not end well, or only the newest.
+        ToggleWriteNotices,
         /// Stop the selected autoscaler scaling, after a review and a confirmation.
         PauseAutoscaler,
         /// Ask for a replica count to hold the selected autoscaler's workload at, then review
@@ -558,6 +562,22 @@ actions!(
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct StopFollowingRollout {
+    pub id: u64,
+}
+
+/// Open the object of a write that did not end well on its cluster, by its notice.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenWriteNotice {
+    pub id: u64,
+}
+
+/// Take down the notice of a write that did not end well.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct DismissWriteNotice {
     pub id: u64,
 }
 
@@ -2528,7 +2548,7 @@ pub fn init(cx: &mut App) {
         push(&mut bindings, keys, Box::new(NoAction), &field, cx);
     }
     // In a confirmation whose OK ends sessions, Enter cancels, as Escape does: that dialog's own
-    // keys are off, and these answer for it.
+    // keys are off, and these answer for it. So it does on any confirmation's focused Cancel.
     for keys in ["enter", "escape"] {
         bindings.push(KeyBinding::new(
             keys,
@@ -2536,6 +2556,12 @@ pub fn init(cx: &mut App) {
             Some(super::confirm::DEFAULT_CANCEL),
         ));
     }
+    // A confirmation's third button takes its own Enter, which the dialog would confirm with.
+    bindings.push(KeyBinding::new(
+        "enter",
+        NoAction,
+        Some(super::confirm::OWN_ENTER),
+    ));
     // On a focused background sign-in switch Enter is the switch's own: the Settings dialog binds
     // it to Confirm, which would take it before the switch sees it. The deeper context wins, and
     // no binding there lets the key through. Consent still comes from the switch's handler alone.
@@ -3031,6 +3057,7 @@ const SIDEBAR_PIN: &[Arg] = &[
     arg("pinned", "true or false", ArgKind::Bool),
 ];
 const FOLLOW_ID: &[Arg] = &[arg("id", "the followed rollout's line", ArgKind::Number)];
+const WRITE_NOTICE_ID: &[Arg] = &[arg("id", "the write's notice", ArgKind::Number)];
 const ALERT_FILTER: &[Arg] = &[
     arg(
         "field",
@@ -5631,6 +5658,32 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Stop Following Rollout…",
             "Stop following one rollout, by its line. Nothing is sent to the cluster.",
             FOLLOW_ID,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::unit::<DismissWriteNotices>(
+            "Dismiss All Write Notices",
+            "Take down every notice of a write that did not end well. Nothing is sent to the \
+             cluster.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<ToggleWriteNotices>(
+            "Show All Write Notices",
+            "Show every notice of a write that did not end well, or only the newest five.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::with_args::<OpenWriteNotice>(
+            "Open Written Object…",
+            "Open the object of a write that did not end well on its cluster, by its notice.",
+            WRITE_NOTICE_ID,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<DismissWriteNotice>(
+            "Dismiss Write Notice…",
+            "Take down the notice of a write that did not end well. Nothing is sent to the \
+             cluster.",
+            WRITE_NOTICE_ID,
         )
         .of(C::Detail, S::Workspace)
         .hidden(),
