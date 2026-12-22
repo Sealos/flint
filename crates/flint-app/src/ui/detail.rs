@@ -1725,6 +1725,7 @@ impl DetailView {
                         "metadata.managedFields is hidden."
                     }),
             )
+            .children(self.render_syntax_only())
             .when(has_managed && self.edit.is_none(), |el| {
                 el.child(
                     Button::new("toggle-managed-fields")

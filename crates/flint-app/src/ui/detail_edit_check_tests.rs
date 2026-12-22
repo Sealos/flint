@@ -7,9 +7,9 @@ use flint_core::{KindId, ObjectDetail, SyncState};
 use gpui_kit::component::input::{InputEdit, Point};
 use gpui_kit::test::TestAppContextExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{DEBOUNCE, shift, summary};
+use super::{DEBOUNCE, KIND_UNKNOWN, SCHEMA_UNREAD, shift, summary};
 use crate::ui::detail::{DetailView, Fetch};
 use crate::ui::support_tests::{TestWorkspace, WAIT, objects, open_workspace, standard_sections};
 
@@ -26,17 +26,20 @@ fn problem(line: u32, severity: Severity, message: &str) -> Problem {
 // covers UP-50: the bar names the first problem, errors first, and how many more there are.
 #[test]
 fn the_summary_puts_errors_first_and_counts_the_rest() {
-    assert_eq!(summary(&[]), None);
+    assert_eq!(summary(&[], 0), None);
     let warning = problem(2, Severity::Warning, "\"spec.replicas\" must be an integer");
     let error = problem(5, Severity::Error, "did not find expected key");
     assert_eq!(
-        summary(&[warning.clone(), error]),
+        summary(&[warning.clone(), error.clone()], 0),
         Some((
-            "Line 6: did not find expected key (1 more)".to_owned(),
+            "Line 6: did not find expected key (1 of 2)".to_owned(),
             Severity::Error
         ))
     );
-    let (text, severity) = summary(&[warning]).unwrap();
+    let (second, severity) = summary(&[warning.clone(), error], 1).unwrap();
+    assert_eq!(severity, Severity::Warning);
+    assert!(second.contains("(2 of 2)"), "{second}");
+    let (text, severity) = summary(&[warning], 0).unwrap();
     assert_eq!(severity, Severity::Warning);
     assert!(
         text.starts_with("Line 3: \"spec.replicas\" must be an integer."),
@@ -292,4 +295,118 @@ fn an_edit_moves_the_problems_below_it() {
     let mut moved = problems();
     shift(&mut moved, &edit(4, 4, 4));
     assert_eq!(lines(&moved), vec![1, 9]);
+}
+
+/// The bar's text and the 1-based line the editor's cursor is on.
+fn bar_and_line(cx: &mut TestAppContext, view: &Entity<DetailView>) -> (String, u32) {
+    view.read_with(cx, |v, cx| {
+        let edit = v.edit.as_ref().expect("an edit is open");
+        let line = edit.editor.read(cx).cursor_position().line + 1;
+        (v.edit_problems_text().expect("a problem").0, line)
+    })
+}
+
+// covers UP-50: the bar says Warning in words, takes the cursor to the line, and Next and
+// Previous step through several problems, from the bar and from the palette.
+#[gpui_kit::test]
+async fn the_bar_leads_to_each_problem(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = edit_secret(cx, &t).await;
+    view.update(cx, |v, cx| {
+        v.edit.as_mut().unwrap().check.schemas = Some(secret_schemas());
+        v.recheck_edit(cx);
+    });
+    checked_now(cx, &t, &view).await;
+    // Nothing to go to yet.
+    assert!(
+        t.dispatch(cx, "detail::GoToYamlProblem", Value::Null)
+            .is_err()
+    );
+    replace(
+        cx,
+        &t,
+        &view,
+        "kind: Secret",
+        "immutable: maybe\nkind: Secret",
+    )
+    .await;
+    // One problem: no stepping.
+    assert!(
+        t.dispatch(cx, "detail::NextYamlProblem", Value::Null)
+            .is_err()
+    );
+    replace(
+        cx,
+        &t,
+        &view,
+        "immutable: maybe",
+        "bogus: 1\nimmutable: maybe",
+    )
+    .await;
+    let (problems, _) = checked(cx, &view);
+    let lines: Vec<u32> = problems.iter().map(|p| p.line + 1).collect();
+    assert_eq!(lines.len(), 2, "{problems:?}");
+    let (text, line) = bar_and_line(cx, &view);
+    assert!(text.starts_with("Warning · Line "), "{text}");
+    assert!(text.contains("(1 of 2)"), "{text}");
+    assert_ne!(line, lines[0]);
+
+    t.click(cx, "yaml-edit-problem");
+    assert_eq!(bar_and_line(cx, &view).1, lines[0]);
+
+    t.click(cx, "yaml-edit-problem-next");
+    let (text, line) = bar_and_line(cx, &view);
+    assert!(text.contains("(2 of 2)"), "{text}");
+    assert_eq!(line, lines[1]);
+
+    // Past the last it starts over.
+    t.dispatch(cx, "detail::NextYamlProblem", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(bar_and_line(cx, &view).1, lines[0]);
+    t.dispatch(cx, "detail::PreviousYamlProblem", Value::Null)
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(bar_and_line(cx, &view).1, lines[1]);
+}
+
+// covers UP-50: the edit bar says when only the syntax is checked: the schema read failed, or
+// the document read has no schema for the kind.
+#[gpui_kit::test]
+async fn the_edit_bar_says_when_only_the_syntax_is_checked(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let view = edit_secret(cx, &t).await;
+    // The read of this cluster, which is not there, fails.
+    let waiting = view.clone();
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let edit = waiting.read(cx).edit.as_ref();
+        edit.is_some_and(|edit| edit.check.syntax_only.is_some())
+    })
+    .await;
+    let note = |cx: &mut TestAppContext| {
+        view.read_with(cx, |v, _| {
+            let check = &v.edit.as_ref().unwrap().check;
+            check.syntax_only.as_ref().map(|(note, why)| {
+                assert!(!why.is_empty());
+                *note
+            })
+        })
+    };
+    assert_eq!(note(cx), Some(SCHEMA_UNREAD));
+    assert!(t.find(cx, "yaml-edit-syntax-only").is_some());
+
+    let read = |cx: &mut TestAppContext, kind: &str| {
+        view.update(cx, |v, cx| {
+            let check = &mut v.edit.as_mut().unwrap().check;
+            check.schema_read(Ok(secret_schemas()), "v1", kind);
+            cx.notify();
+        });
+    };
+    read(cx, "ConfigMap");
+    assert_eq!(note(cx), Some(KIND_UNKNOWN));
+    read(cx, "Secret");
+    assert_eq!(note(cx), None);
+    assert!(t.find(cx, "yaml-edit-syntax-only").is_none());
 }

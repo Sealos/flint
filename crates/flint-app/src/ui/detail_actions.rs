@@ -19,10 +19,11 @@ use serde_json::Value;
 
 use super::super::log_view::LogRequest;
 use super::super::registry::{
-    ActionError, ApplyYamlEdit, BackToYamlEdit, Bind, CancelYamlEdit, Close, EditYaml, OnView,
-    OpenContainerLogs, OpenContainerShell, OpenLogs, OpenPreviousLogs, OpenShell, Refresh,
-    ReloadYamlEdit, ReviewYamlEdit, RunShellCommand, ShowOverview, ShowYaml, ToggleAnnotations,
-    ToggleLabels, ToggleManagedFields, ToggleSecretValue,
+    ActionError, ApplyYamlEdit, BackToYamlEdit, Bind, CancelYamlEdit, Close, EditYaml,
+    GoToYamlProblem, NextYamlProblem, OnView, OpenContainerLogs, OpenContainerShell, OpenLogs,
+    OpenPreviousLogs, OpenShell, PreviousYamlProblem, Refresh, ReloadYamlEdit, ReviewYamlEdit,
+    RunShellCommand, ShowOverview, ShowYaml, ToggleAnnotations, ToggleLabels, ToggleManagedFields,
+    ToggleSecretValue,
 };
 use super::super::shell_command::ShellCommand;
 use super::super::terminal_model::{self, BoundPod, ShellRequest};
@@ -201,6 +202,11 @@ impl DetailView {
             .bind::<ReloadYamlEdit>(|view, _, window, cx| view.reload_edit(window, cx))
             .bind::<BackToYamlEdit>(|view, _, window, cx| view.back_to_edit(window, cx))
             .bind::<CancelYamlEdit>(|view, _, window, cx| view.cancel_edit(window, cx))
+            .bind::<GoToYamlProblem>(|view, _, window, cx| view.go_to_edit_problem(window, cx))
+            .bind::<NextYamlProblem>(|view, _, window, cx| view.step_edit_problem(true, window, cx))
+            .bind::<PreviousYamlProblem>(|view, _, window, cx| {
+                view.step_edit_problem(false, window, cx)
+            })
             .bind::<ToggleLabels>(|view, _, _, cx| {
                 view.show_labels = !view.show_labels;
                 cx.notify();

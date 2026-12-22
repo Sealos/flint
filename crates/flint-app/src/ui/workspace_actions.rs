@@ -48,11 +48,12 @@ use super::super::registry::{
     CloseActiveTab, CloseDetail, CloseTab, CopyLines, CopyTabError, CopyText, DefaultWatchAllKinds,
     DefaultWatchOpenViewsOnly, DragSelection, EditYaml, ExtendSelectionDown, ExtendSelectionUp,
     FocusClusterFilter, FocusFilter, FocusNextPane, FocusPreviousPane, FocusSearch, Forward,
-    ForwardCurrent, GoBack, GoForward, Guards, Hide, HideOthers, JumpToEnd, JumpToStart,
-    LeaveSearch, MaximizeDock, NextMatch, NextTab, OnView, OpenContainerLogs, OpenContainerShell,
-    OpenCrossClusterProblem, OpenHome, OpenHomeProblemList, OpenLogs, OpenObject, OpenPodLogs,
-    OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs, OpenShell, OpenShellWithCommand, OpenView,
-    PaneName, PasteText, PrevMatch, PrevTab, ReconnectLogs, Refresh, RefreshExternalSecret,
+    ForwardCurrent, GoBack, GoForward, GoToYamlProblem, Guards, Hide, HideOthers, JumpToEnd,
+    JumpToStart, LeaveSearch, MaximizeDock, NextMatch, NextTab, NextYamlProblem, OnView,
+    OpenContainerLogs, OpenContainerShell, OpenCrossClusterProblem, OpenHome, OpenHomeProblemList,
+    OpenLogs, OpenObject, OpenPodLogs, OpenPreviousLogs, OpenSelectedRow, OpenSelectorLogs,
+    OpenShell, OpenShellWithCommand, OpenView, PaneName, PasteText, PrevMatch, PrevTab,
+    PreviousYamlProblem, ReconnectLogs, Refresh, RefreshExternalSecret,
     RefreshExternalSecretsBehindStore, ReloadYamlEdit, RestartShell, RetryConnection,
     RetryPodStream, ReviewYamlEdit, RunShellCommand, SaveLines, SaveLogs, SaveMatchingLines,
     SaveScope, SaveSelectedLines, ScrollPageDown, ScrollPageUp, ScrollTabsLeft, ScrollTabsRight,
@@ -637,6 +638,9 @@ impl Workspace {
             .when::<ReloadYamlEdit>(view_open!(detail, DetailView::can_reload_edit))
             .when::<BackToYamlEdit>(view_open!(detail, DetailView::can_go_back_to_edit))
             .when::<CancelYamlEdit>(view_open!(detail, DetailView::can_cancel_edit))
+            .when::<GoToYamlProblem>(view_open!(detail, DetailView::has_edit_problem))
+            .when::<NextYamlProblem>(view_open!(detail, DetailView::has_several_edit_problems))
+            .when::<PreviousYamlProblem>(view_open!(detail, DetailView::has_several_edit_problems))
             .add::<ToggleSecretValue>(view_open!(detail, DetailView::is_secret), |ws, a, cx| {
                 match detail(ws, cx) {
                     Some(d) => d.check_secret_key(a),
