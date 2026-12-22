@@ -20,15 +20,19 @@
 //!
 //! No clock can tell a repeat from a press where the platform marks none (X11), and Enter's binding
 //! runs before a mark is seen: hence the table. [`UNHEARD`] is longer than the usual delays before a
-//! held key repeats, and two more frames end it, as below. A release goes unheard only while nothing in the window has focus, or on macOS
-//! under Cmd; the key then stays down here, so its next press confirms nothing and the one after
-//! does.
+//! held key repeats, and two more frames end it, as below. A release goes unheard only while nothing
+//! in the window has focus, or on macOS under Cmd; the key then stays down here, so its next press
+//! confirms nothing and the one after does.
 //!
 //! A dialog has settled ([`Shown`]) once it has been fully visible, in a window that is in front,
 //! for [`SETTLE`] and two more frames came. Each time its window comes to the front it settles anew:
-//! nobody read it before. A key event says nothing of when the key was pressed, only when it is handled: one
-//! pressed while the app was stalled is handled before the second frame after the stall, and so
-//! still counts as too early.
+//! nobody read it before. A key event says nothing of when the key was pressed, only when it is
+//! handled: one pressed while the app was stalled is handled before the second frame after the
+//! stall, and so still counts as too early.
+//!
+//! Known limits: both Enter keys are one key here, so one let go ends the press of the other; and on
+//! X11 a held Space composed with a dead key, or a repeat delay set to more than [`UNHEARD`], can
+//! pass for a press.
 //!
 //! | What is handled                                | confirms | cancels |
 //! |------------------------------------------------|----------|---------|
@@ -44,6 +48,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
+
+use super::confirm;
 
 /// How long a dialog is fully visible before a key may confirm it.
 pub(super) const SETTLE: Duration = Duration::from_millis(500);
