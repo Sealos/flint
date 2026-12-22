@@ -8,10 +8,11 @@ use flint_core::telemetry::ClusterTelemetry;
 use flint_core::thresholds::Thresholds;
 use jiff::Timestamp;
 
+use super::DashboardModel;
+#[cfg(test)]
+use super::ProblemLists;
 use super::cluster_card::{self, ClusterRead};
 use super::cross_cluster::CrossClusterProblems;
-#[cfg(test)]
-use super::{DashboardModel, ProblemLists};
 
 /// What a row's actions are bound to: the connection its cluster is on when it is read.
 pub struct Identity {
@@ -33,6 +34,20 @@ impl Identity {
         }
     }
 
+    /// Gives `model` the rows of the problems `telemetry` holds.
+    pub fn bind(
+        self,
+        model: &mut DashboardModel,
+        telemetry: Option<&ClusterTelemetry>,
+        thresholds: &Thresholds,
+        now: Timestamp,
+    ) {
+        model.actions_off = telemetry
+            .is_some_and(|telemetry| telemetry.carried)
+            .then_some("Flint is reading this cluster again, so this row may be out of date");
+        model.actions = self.rows(telemetry, thresholds, now);
+    }
+
     /// The rows of the problems `telemetry` holds, every one of them.
     pub fn rows(
         self,
@@ -46,7 +61,12 @@ impl Identity {
                 shown: self.shown,
                 tag: None,
                 blocked: None,
-                telemetry: telemetry.cloned(),
+                // A carried read's rows stay, with their focus; `actions_off` says why they
+                // do nothing yet.
+                telemetry: telemetry.cloned().map(|telemetry| ClusterTelemetry {
+                    carried: false,
+                    ..telemetry
+                }),
                 server: self.server,
                 definition: self.definition,
                 fingerprint: self.fingerprint,
@@ -69,6 +89,6 @@ pub(in crate::ui) fn overview_for_test(
     let server = summary.info.server.as_deref();
     let thresholds = Thresholds::default();
     let (mut model, lists) = super::feed::read(Some(telemetry), &cluster, server, &thresholds, now);
-    model.actions = Identity::of(summary, cluster).rows(Some(telemetry), &thresholds, now);
+    Identity::of(summary, cluster).bind(&mut model, Some(telemetry), &thresholds, now);
     (model, lists)
 }

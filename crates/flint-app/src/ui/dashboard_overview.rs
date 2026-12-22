@@ -5,18 +5,20 @@
 //! than zero, and requests do not depend on it.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 
 use flint_core::metrics::{Share, Usage, share};
 pub use flint_core::problem_list::MAX_PROBLEM_ROWS;
 use flint_core::problem_list::{self, ClusterInput};
 use flint_core::problems::{
-    Problem, ProblemDetail, ProblemKind, ProblemSeverity, ProblemSubject, WorkloadKind, describe,
+    ExternalSecretsIssue, Problem, ProblemDetail, ProblemKind, ProblemSeverity, ProblemSubject,
+    WorkloadKind, describe,
 };
 use flint_core::telemetry::{ClusterCapacity, Inventory, NodeCapacity, UsageRead, VersionCheck};
 use flint_core::thresholds::ThresholdLevel;
 
 use super::super::registry::{OpenObject, OpenView};
-use super::cross_cluster::{age, problem_target, row_container, row_id};
+use super::cross_cluster::{age, problem_target, row_id};
 use super::{NO_VALUE, cleaned, format_cpu, format_memory};
 
 /// The most nodes in the allocation table.
@@ -217,6 +219,12 @@ pub fn problems_panel(
     }
     let cluster = &scope.cluster;
     let input = ClusterInput::Covered { cluster, problems };
+    // A row of several problems is as old as its oldest only if every one says when it began.
+    let undated: HashSet<ProblemKind> = problems
+        .iter()
+        .filter(|problem| problem.since.is_none())
+        .map(Problem::kind)
+        .collect();
     ProblemsPanel::Rows {
         rows: problem_list::build_capped([input], now, usize::MAX)
             .rows
@@ -225,8 +233,8 @@ pub fn problems_panel(
                 let (object, open) = problem_target(&row, scope.server.clone());
                 let external_secrets = matches!(row.kind, ProblemKind::ExternalSecrets(..));
                 ProblemRow {
-                    id: row_id(row.kind, &open, row_container(&row).as_deref()),
-                    since: since_words(&row),
+                    id: row_id(&row, &open),
+                    since: since_words(&row, &undated),
                     severity: row.severity,
                     summary: row.summary,
                     detail: row.detail,
@@ -243,17 +251,36 @@ pub fn problems_panel(
     }
 }
 
-/// How long ago `row` started, in Home's form, or `None` when its object does not say. A crash
-/// loop or OOM kill is dated by its latest exit, and a row of several problems by the newest, so
-/// each says which it is.
-fn since_words(row: &problem_list::ProblemRow) -> Option<String> {
+/// How long ago `row` started, in Home's form, where that is known: a crash loop or OOM kill's
+/// latest exit, a stale resource's last sync, and the start the object of a pod, node, Job or
+/// workload records. An autoscaler's and a GitOps object's start can be when Flint first saw it,
+/// so none is given; nor for a row of several of a kind of which one has no start.
+fn since_words(row: &problem_list::ProblemRow, undated: &HashSet<ProblemKind>) -> Option<String> {
+    if row.count > 1 && undated.contains(&row.kind) {
+        return None;
+    }
     let age = age(row.age?);
-    let restarts = matches!(row.kind, ProblemKind::CrashLoop | ProblemKind::OomKilled);
-    Some(match (restarts, row.count > 1) {
-        (true, _) => format!("last exit {age} ago"),
-        (false, true) => format!("newest {age}"),
-        (false, false) => age,
-    })
+    // "now ago" is no time at all.
+    let ago = if age == "now" {
+        "just now".to_owned()
+    } else {
+        format!("{age} ago")
+    };
+    match row.kind {
+        ProblemKind::CrashLoop | ProblemKind::OomKilled => Some(format!("last exit {ago}")),
+        ProblemKind::ExternalSecrets(_, ExternalSecretsIssue::Stale) => {
+            Some(format!("last synced {ago}"))
+        }
+        ProblemKind::PodPending
+        | ProblemKind::NodeNotReady
+        | ProblemKind::JobFailed
+        | ProblemKind::WorkloadShort => Some(match (row.count > 1, age == "now") {
+            (_, true) => "just started".to_owned(),
+            (true, false) => format!("newest {age}"),
+            (false, false) => age,
+        }),
+        _ => None,
+    }
 }
 
 /// "2 suppressed.": what a view says beside counts that leave suppressed problems out.

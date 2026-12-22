@@ -436,6 +436,8 @@ pub struct Workspace {
     pub(super) recording_actions: recording::RecordingActions,
     /// The name last copied from a row's menu, shown as "Copied" for a moment.
     pub(super) copied_name: Option<String>,
+    /// Another line said for a moment in the same place.
+    pub(super) note: Option<String>,
     pub(super) _copied_name: Task<()>,
     /// The menu of a problem row on Home or the set dashboard, named by the row's element id.
     pub(super) problem_menus: super::row_menu::RowMenus<String>,
@@ -704,6 +706,7 @@ impl Workspace {
             _copied_path: Task::ready(()),
             recording_actions: Default::default(),
             copied_name: None,
+            note: None,
             _copied_name: Task::ready(()),
             problem_menus: Default::default(),
             problem_rows_drawn: None,
@@ -1863,6 +1866,7 @@ impl Workspace {
         if let Some((view, _)) = self.dashboard.take() {
             self.last_overview = view.read(cx).last_overview();
             self.nav.update(cx, |nav, cx| nav.set_overview(false, cx));
+            self.show_problems(cx);
         }
         self.close_external_secrets(cx);
     }
@@ -2028,6 +2032,7 @@ impl Workspace {
         release_unfocused_input(window, cx);
         self.dashboard = Some((view, events));
         self.nav.update(cx, |nav, cx| nav.set_overview(true, cx));
+        self.show_problems(cx);
         cx.notify();
     }
 
@@ -5538,6 +5543,9 @@ impl Render for Workspace {
                     .when_some(self.copied_name.clone(), |el, name| {
                         el.child(copied_strip(&name, theme))
                     })
+                    .when_some(self.note.clone(), |el, note| {
+                        el.child(said_strip(note, theme))
+                    })
                     .when_some(self.recording_note().map(str::to_owned), |el, note| {
                         el.child(recording_strip(note, theme))
                     })
@@ -5578,6 +5586,18 @@ fn copied_strip(name: &str, theme: &Theme) -> impl IntoElement {
         IconName::Check,
         theme.info,
         copied_text(name),
+        theme,
+    )
+    .test_support()
+}
+
+/// What a row's Copy Name copied: a strip like [`refusal_strip`], with a check mark.
+fn said_strip(text: String, theme: &Theme) -> impl IntoElement {
+    status_strip(
+        "said-note",
+        IconName::Check,
+        theme.info,
+        text.clone(),
         theme,
     )
     .test_support()

@@ -295,7 +295,12 @@ impl DashboardView {
             if stalled {
                 model.could_not_start_reading();
             }
-            model.actions = identity.rows(telemetry.as_ref(), &thresholds, Timestamp::now());
+            identity.bind(
+                &mut model,
+                telemetry.as_ref(),
+                &thresholds,
+                Timestamp::now(),
+            );
             (model, lists)
         });
         self.feed._read = Some(cx.spawn(async move |this, cx| {

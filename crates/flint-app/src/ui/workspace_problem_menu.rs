@@ -152,6 +152,13 @@ impl Workspace {
         id: &str,
         cx: &App,
     ) -> Result<ProblemRowTarget, ActionError> {
+        if !self.home_shown(cx)
+            && self.set_dashboard().is_none()
+            && let Some((view, _)) = &self.dashboard
+            && let Some(why) = view.read(cx).rows_off(cx)
+        {
+            return Err(ActionError::rejected::<A>(why));
+        }
         self.shown_problems(cx)
             .and_then(|problems| problems.row_target(id))
             .ok_or_else(|| ActionError::rejected::<A>("this problem is no longer on the dashboard"))

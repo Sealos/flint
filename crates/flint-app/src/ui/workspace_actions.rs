@@ -62,15 +62,15 @@ use super::super::registry::{
     ScrollPageUp, ScrollTabsLeft, ScrollTabsRight, ScrollToBottom, ScrollToTop, SelectAllLines,
     SelectCluster, SelectFirst, SelectLast, SelectLine, SelectNext, SelectNextLine, SelectPrev,
     SelectPrevLine, SelectRow, SelectText, SetDockHeight, SetLogContext, SetLogRange, SetLogSince,
-    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowOverview, ShowRowMenu,
-    ShowTabList, ShowYaml, SortBy, SortByAscending, SortByDescending, ToggleAnnotations,
-    ToggleClusterSidebar, ToggleClusterSwitcher, ToggleCommandPalette, ToggleExclude,
-    ToggleGrouped, ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder, ToggleHomeProblems,
-    ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly, ToggleNamespace,
-    ToggleNavSection, ToggleNavigation, ToggleOldRevisions, TogglePause, ToggleProblemGroup,
-    ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue, ToggleSinceLastLookedCluster,
-    ToggleSources, ToggleTabErrorDetails, ToggleTimestamps, ToggleWide, ToggleWrap,
-    UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
+    SetNamespaces, SetPaneWidth, ShowAll, ShowAllNamespaces, ShowMetricsInstall, ShowOverview,
+    ShowRowMenu, ShowTabList, ShowYaml, SortBy, SortByAscending, SortByDescending,
+    ToggleAnnotations, ToggleClusterSidebar, ToggleClusterSwitcher, ToggleCommandPalette,
+    ToggleExclude, ToggleGrouped, ToggleHomeHealthy, ToggleHomeLayout, ToggleHomeOrder,
+    ToggleHomeProblems, ToggleLabels, ToggleLogRegex, ToggleManagedFields, ToggleMatchingOnly,
+    ToggleNamespace, ToggleNavSection, ToggleNavigation, ToggleOldRevisions, TogglePause,
+    ToggleProblemGroup, ToggleProblemsOnly, ToggleResourceSwitcher, ToggleSecretValue,
+    ToggleSinceLastLookedCluster, ToggleSources, ToggleTabErrorDetails, ToggleTimestamps,
+    ToggleWide, ToggleWrap, UseDefaultWatchMode, WatchAllKinds, WatchOpenViewsOnly,
 };
 use super::super::registry::{
     ApplyAcrossSet, ContinueFleetRun, DeleteAcrossSet, DismissFleetRun, FleetFromHomeProblem,
@@ -408,6 +408,12 @@ impl Workspace {
         })
         .bind::<OpenView>(Self::open_view)
         .bind::<SetNamespaces>(Self::set_namespaces)
+        .bind::<ShowMetricsInstall>(|this, _, window, cx| {
+            this.show_overview(true, window, cx);
+            if let Some((view, _)) = &this.dashboard {
+                view.update(cx, |view, cx| view.show_install(cx));
+            }
+        })
         .bind::<ToggleNamespace>(Self::toggle_namespace)
         .bind::<AddNamespace>(Self::add_namespace)
         .bind::<ShowAllNamespaces>(|this, _, _, cx| {
@@ -626,7 +632,11 @@ impl Workspace {
                 |ws, cx| ws.namespace_filter_applies(cx),
                 |_, a, _| check_name::<AddNamespace>(&a.namespace),
             )
-            .when::<ShowAllNamespaces>(|ws, cx| ws.namespace_filter_applies(cx))
+            // Not on the Overview, where clearing the lists' filter would go unseen.
+            .when::<ShowMetricsInstall>(|ws, _| ws.cluster.is_some())
+            .when::<ShowAllNamespaces>(|ws, cx| {
+                ws.namespace_filter_applies(cx) && ws.dashboard.is_none()
+            })
             .when::<OpenNamespaceFilter>(|ws, cx| ws.namespace_filter_shown(cx))
             .when::<NamespacePickerNext>(|ws, _| ws.namespace_popover_open)
             .when::<NamespacePickerPrevious>(|ws, _| ws.namespace_popover_open)
@@ -2673,7 +2683,13 @@ impl Workspace {
             .map(|n| n.trim().to_owned())
             .filter(|n| !n.is_empty())
             .collect();
-        self.set_namespace_filter(ui_state::normalize(names), cx);
+        let names = ui_state::normalize(names);
+        // The Overview does not follow the filter, so the change is said here.
+        if self.dashboard.is_some() && !self.sets.is_open() {
+            let lists = namespace_summary(&names);
+            self.show_note(format!("Saved namespace filter for lists: {lists}"), cx);
+        }
+        self.set_namespace_filter(names, cx);
     }
 
     fn toggle_namespace(

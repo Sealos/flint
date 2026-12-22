@@ -46,6 +46,8 @@ pub(in crate::ui) mod held;
 #[path = "dashboard_overview.rs"]
 pub(in crate::ui) mod overview;
 pub(in crate::ui) use overview::HELM_RELEASES_KIND;
+#[path = "dashboard_focus.rs"]
+mod row_focus;
 #[path = "dashboard_rows.rs"]
 mod rows;
 #[path = "set_dashboard.rs"]
@@ -101,8 +103,12 @@ pub(in crate::ui) fn counted_list<'a>(
 
 /// The most Warning events listed.
 pub const MAX_WARNING_ROWS: usize = 20;
+/// The rows kept for Warning events however many rollouts are under way.
+const WARNING_ROWS_BESIDE_ROLLOUTS: usize = 5;
 /// The longest event message kept, in characters.
 const MAX_MESSAGE_CHARS: usize = 300;
+/// Why a row's actions are off while what it shows is not the running feed's.
+const READING_AGAIN: &str = "Flint is reading this cluster again, so this row may be out of date";
 /// How many of the newest steps may hold the current value. The series allows for one poll still
 /// on its way; a second covers a slow poll without passing off an old sample as current.
 const CURRENT_VALUE_STEPS: usize = 2;
@@ -435,6 +441,8 @@ pub struct DashboardModel {
     pub problems: ProblemsPanel,
     /// The problem rows as their menu needs them: the same list Home draws, of this cluster.
     pub actions: cross_cluster::CrossClusterProblems,
+    /// Why the rows' actions are off, while the values are an earlier feed's.
+    pub actions_off: Option<&'static str>,
     pub warnings: WarningsPanel,
     pub capacity: CapacityPanel,
     pub unready: unready::UnreadyNodes,
@@ -680,7 +688,18 @@ impl DashboardModel {
             snapshot.availability,
             Availability::Checked | Availability::Partial
         );
-        let mut capacity = capacity_panel(snapshot.capacity.as_ref(), input.node_usage);
+        // Usage goes with the history tiles: none from a feed that is not being read, such as a
+        // paused or held one, nor once its newest samples are old.
+        let current = readable
+            && [TrendResource::Cpu, TrendResource::Memory]
+                .into_iter()
+                .all(|resource| recent_sample(&total_samples(input, resource)));
+        let usage = if current {
+            input.node_usage
+        } else {
+            &UsageRead::Waiting
+        };
+        let mut capacity = capacity_panel(snapshot.capacity.as_ref(), usage);
         let unready = unready::leave_out(
             &mut capacity,
             snapshot.capacity.as_ref(),
@@ -703,6 +722,7 @@ impl DashboardModel {
                 input.now,
             ),
             actions: Default::default(),
+            actions_off: None,
             warnings: warnings(input, &scope),
             capacity,
             unready,
@@ -1253,11 +1273,17 @@ fn warnings(input: &DashboardInput<'_>, scope: &OpenScope) -> WarningsPanel {
     // it out of the list.
     let live = entries.iter().filter(|entry| entry.is_live()).count();
     let mut others = MAX_WARNING_ROWS.saturating_sub(live);
+    // However many rollouts are under way, some rows stay for the rest.
+    others = others.max(WARNING_ROWS_BESIDE_ROLLOUTS.min(entries.len() - live));
+    let mut rollouts_shown = MAX_WARNING_ROWS - others.min(MAX_WARNING_ROWS);
     entries.retain(|entry| {
-        let kept = entry.is_live() || others > 0;
-        if !entry.is_live() {
-            others = others.saturating_sub(1);
-        }
+        let room = if entry.is_live() {
+            &mut rollouts_shown
+        } else {
+            &mut others
+        };
+        let kept = *room > 0;
+        *room = room.saturating_sub(1);
         kept
     });
     let mut keys = HashSet::new();
@@ -1336,8 +1362,22 @@ fn object_row(
     scope: &OpenScope,
 ) -> WarningRow {
     let (seen, latest) = events[0];
-    // The oldest event's key, which stays as newer ones arrive, so focus does too.
-    let key = warning_key(events[events.len() - 1].1, keys);
+    // The row is its object, so its key holds as events arrive and age out.
+    let object = &latest.involved_object;
+    let key = match &object.name {
+        Some(name) => unique_key(
+            format!(
+                "object-{}/{}/{}/{}/{}",
+                scope.server.as_deref().unwrap_or_default(),
+                object.kind.as_deref().unwrap_or_default(),
+                object.namespace.as_deref().unwrap_or_default(),
+                name,
+                object.uid.as_deref().unwrap_or_default(),
+            ),
+            keys,
+        ),
+        None => warning_key(latest, keys),
+    };
     let mut row = warning_row(latest, key, seen, now, scope);
     let others: HashSet<_> = events
         .iter()
@@ -1596,6 +1636,11 @@ pub struct DashboardView {
     /// Every node row is shown, and not only the most allocated ones.
     nodes_expanded: bool,
     model: DashboardModel,
+    row_focus: row_focus::RowFocus,
+    /// The focus of the button that copies the install command.
+    install_focus: FocusHandle,
+    /// The install command is to be brought into view and focused once it is drawn.
+    to_install: bool,
     /// The objects behind each tile, read together with `model`.
     lists: ProblemLists,
     focus: FocusHandle,
@@ -1614,6 +1659,9 @@ impl DashboardView {
             range: HistoryRange::default(),
             problems_expanded: false,
             nodes_expanded: false,
+            row_focus: Default::default(),
+            install_focus: cx.focus_handle(),
+            to_install: false,
             lists: ProblemLists::new(),
             focus: cx.focus_handle(),
             blocks: RevealBlocks::default(),
@@ -1641,12 +1689,19 @@ impl DashboardView {
                 cx.notify();
             })
             .bind::<CopyInstallCommand>(|this, _, _, cx| {
-                if let MetricsPanel::NotInstalled {
-                    install_command: Some(command),
-                } = &this.model.metrics
-                {
-                    cx.emit(DashboardEvent::Copy(command.clone()));
-                }
+                cx.emit(match &this.model.metrics {
+                    MetricsPanel::NotInstalled {
+                        install_command: Some(command),
+                    } => DashboardEvent::Copy(command.clone()),
+                    MetricsPanel::NotInstalled { .. } => {
+                        DashboardEvent::CannotOpen(INSTALL_NEEDS_RENAME.to_owned())
+                    }
+                    _ => DashboardEvent::CannotOpen(
+                        "There is no install command: this cluster serves metrics, or has not \
+                         said yet."
+                            .to_owned(),
+                    ),
+                });
             })
             .bind::<FocusNextLink>(|this, _, window, cx| this.move_focus(true, window, cx))
             .bind::<FocusPreviousLink>(|this, _, window, cx| this.move_focus(false, window, cx))
@@ -1677,6 +1732,7 @@ impl DashboardView {
     pub fn set_model(&mut self, mut model: DashboardModel, cx: &mut Context<Self>) {
         model.actions = model.actions.with_focus(&self.model.actions, cx);
         if self.model != model {
+            self.row_focus.follow(&model, cx);
             self.model = model;
             cx.notify();
         }
@@ -1698,6 +1754,27 @@ impl DashboardView {
         } else {
             cx.propagate();
         }
+    }
+
+    /// Why no row may be acted on now, if none may: the same guard as a click on one.
+    pub(in crate::ui) fn rows_off(&self, cx: &App) -> Option<&'static str> {
+        self.model
+            .actions_off
+            .or_else(|| (!self.shows_current_feed(cx)).then_some(READING_AGAIN))
+    }
+
+    /// Record on a row: refused while the rows' actions are off.
+    fn guard_record(&mut self, _: &RecordObject, _: &mut Window, cx: &mut Context<Self>) {
+        match self.rows_off(cx) {
+            Some(why) => cx.emit(DashboardEvent::CannotOpen(why.to_owned())),
+            None => cx.propagate(),
+        }
+    }
+
+    /// Brings the metrics-server install command into view, once it is known.
+    pub(in crate::ui) fn show_install(&mut self, cx: &mut Context<Self>) {
+        self.to_install = true;
+        cx.notify();
     }
 
     /// The problem rows drawn, for their menu.
@@ -1776,6 +1853,19 @@ impl Focusable for DashboardView {
 impl Render for DashboardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame_drawn();
+        self.row_focus.hand_over(&self.focus, window, cx);
+        if self.to_install && matches!(self.model.metrics, MetricsPanel::NotInstalled { .. }) {
+            self.to_install = false;
+            window.focus(&self.install_focus, cx);
+            let view = cx.weak_entity();
+            // Once the frame with the focused button is drawn, it can be scrolled to.
+            window.on_next_frame(move |window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.blocks.reveal_focused(&view.scroll, window, cx);
+                    cx.notify();
+                });
+            });
+        }
         let links = self.drawn_links(cx);
         let mut reveals = Reveals::new(&self.blocks, &self.scroll);
         let theme = cx.theme();
@@ -1788,6 +1878,7 @@ impl Render for DashboardView {
             .map(|el| Self::bind_actions(OnView::new(el, cx)).into_element())
             .on_action(cx.listener(Self::guard_object_link))
             .on_action(cx.listener(Self::guard_view_link))
+            .on_action(cx.listener(Self::guard_record))
             .size_full()
             .min_w_0()
             .p_4()
@@ -1823,6 +1914,7 @@ impl Render for DashboardView {
             ))
             .child(tiles::warnings_section(
                 &self.model.warnings,
+                &self.row_focus,
                 &links,
                 theme,
                 &mut reveals,
@@ -1837,14 +1929,14 @@ impl Render for DashboardView {
             .child(tiles::metrics_section(
                 &self.model.metrics,
                 self.range,
-                self.focus.clone(),
+                (self.focus.clone(), &self.install_focus),
                 theme,
                 &mut reveals,
                 cx,
             ))
             .children(tiles::nodes_section(
-                &self.model.capacity,
-                &self.model.unready,
+                &self.model,
+                &self.row_focus,
                 self.nodes_expanded,
                 &links,
                 theme,

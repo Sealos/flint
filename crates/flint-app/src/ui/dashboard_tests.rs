@@ -1443,7 +1443,7 @@ async fn draws_capacity_and_inventory_with_usage_unavailable(cx: &mut TestAppCon
         )
     );
     assert_eq!(
-        label(cx, window, ("dashboard-node", 0usize)).as_deref(),
+        label(cx, window, "dashboard-node-node-1").as_deref(),
         Some(
             "node-1: CPU requested 1.00 cores (25%), memory requested 2.0 GiB (25%), pods 11 / \
              110, CPU used unavailable, memory used unavailable, CPU limits unknown, memory limits \
@@ -1497,9 +1497,8 @@ async fn capacity_left_leaves_out_nodes_that_take_no_pods(cx: &mut TestAppContex
             "What is left excludes 1 cordoned or NotReady node. The other figures count every node."
         )
     );
-    let rows: Vec<String> = (0..2usize)
-        .map(|index| label(cx, window, ("dashboard-node", index)).unwrap())
-        .collect();
+    let rows =
+        ["dashboard-node-cordoned", "dashboard-node-well"].map(|id| label(cx, window, id).unwrap());
     for row in rows {
         assert_eq!(
             row.ends_with(", Cordoned"),
@@ -2190,7 +2189,10 @@ async fn the_node_table_shows_the_top_rows_and_those_that_take_no_pods(cx: &mut 
     let (window, view) = open(cx, model);
     let drawn = |cx: &mut TestAppContext| {
         (0..9usize)
-            .filter(|&index| label(cx, window, ("dashboard-node", index)).is_some())
+            .filter(|&index| {
+                let id = ElementId::Name(format!("dashboard-node-node-{index}").into());
+                label(cx, window, id).is_some()
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(drawn(cx), [0, 1, 2, 3, 4, 8]);

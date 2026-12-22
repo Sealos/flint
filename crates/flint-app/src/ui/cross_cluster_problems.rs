@@ -298,6 +298,7 @@ pub(in crate::ui) struct WorkloadOn {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
+    id: String,
     at_ms: Option<i64>,
     subject: ProblemSubject,
     owner: Option<ProblemOwner>,
@@ -499,22 +500,23 @@ fn logs_of(row: &problem_list::ProblemRow) -> Result<LogSubject, &'static str> {
     }
 }
 
-/// The element id of a problem's row: the same for one problem on every view, so its focus and
-/// its menu follow the problem and not its place in a list.
-pub(in crate::ui) fn row_id(
-    kind: ProblemKind,
-    open: &OpenObject,
-    container: Option<&str>,
-) -> String {
-    let kind = format!("{kind:?}");
+/// The element id of a problem's row, from what it is about and never from its place in a list:
+/// the cluster and its server, the kind of problem, and the object with its uid, or the
+/// controller for a row of several. So its focus and menu follow the problem, on every view.
+pub(in crate::ui) fn row_id(row: &problem_list::ProblemRow, open: &OpenObject) -> String {
+    let kind = format!("{:?}", row.kind);
+    let grouped = row.owner.is_some() && row.count > 1;
+    let uid = (!grouped).then(|| subject_uid(&row.subject)).flatten();
     // Each field after its length, so no two rows share an id whatever the names hold.
     let fields = [
         open.cluster.as_deref().unwrap_or_default(),
+        open.server.as_deref().unwrap_or_default(),
         &kind,
         &open.kind,
         open.namespace.as_deref().unwrap_or_default(),
         &open.name,
-        container.unwrap_or_default(),
+        row_container(row).as_deref().unwrap_or_default(),
+        uid.unwrap_or_default(),
     ];
     let mut id = String::from("cross-cluster-problem");
     for field in fields {
@@ -524,7 +526,7 @@ pub(in crate::ui) fn row_id(
 }
 
 /// The container a row is about: none for a row that stands for several problems.
-pub(in crate::ui) fn row_container(row: &problem_list::ProblemRow) -> Option<String> {
+fn row_container(row: &problem_list::ProblemRow) -> Option<String> {
     let grouped = row.owner.is_some() && row.count > 1;
     match (&row.subject, grouped) {
         (ProblemSubject::Container { container, .. }, false) => Some(container.clone()),
@@ -551,7 +553,9 @@ impl Row {
         let container = row_container(&row);
         let (object, open) =
             problem_target(&row, (!card.server.is_empty()).then(|| card.server.clone()));
+        let id = row_id(&row, &open);
         Self {
+            id,
             at_ms: row.age.map(|age| (now - age).as_millisecond()),
             subject: row.subject.clone(),
             owner: row.owner,
@@ -1289,7 +1293,7 @@ impl Row {
     /// The element id, from what the row is about and not its rank, so keyboard focus stays
     /// with the same problem when the list refreshes and never passes to the next one.
     fn id(&self) -> String {
-        row_id(self.kind, &self.open, self.container.as_deref())
+        self.id.clone()
     }
 }
 

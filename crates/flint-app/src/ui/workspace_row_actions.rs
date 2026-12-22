@@ -102,14 +102,23 @@ impl Workspace {
         self.show_copied(a.name.clone(), cx);
     }
 
+    /// Says `text` for a moment, where "Copied" is said.
+    pub(super) fn show_note(&mut self, text: String, cx: &mut Context<Self>) {
+        self.show_copied(String::new(), cx);
+        self.copied_name = None;
+        self.note = Some(text);
+    }
+
     /// Says "Copied `what`" for a moment.
     pub(super) fn show_copied(&mut self, what: String, cx: &mut Context<Self>) {
+        self.note = None;
         self.copied_name = Some(what);
         let shown = cx.background_executor().timer(COPIED_NAME_SHOWN);
         self._copied_name = cx.spawn(async move |this, cx| {
             shown.await;
             let _ = this.update(cx, |ws, cx| {
                 ws.copied_name = None;
+                ws.note = None;
                 cx.notify();
             });
         });

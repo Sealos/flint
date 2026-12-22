@@ -43,8 +43,9 @@ use super::row_menu::{self, RowMenu, RowMenuHost, RowMenus};
 use flint_core::settings::SavedColumnWidths;
 
 use super::registry::{
-    self, CloseDetail, OpenClusterOverview, SelectFirst, SelectLast, SelectNext, SelectPrev,
-    SelectRow, ShowAllNamespaces, SortBy, ToggleOldRevisions, ToggleProblemsOnly, ToggleWide,
+    self, CloseDetail, SelectFirst, SelectLast, SelectNext, SelectPrev, SelectRow,
+    ShowAllNamespaces, ShowMetricsInstall, SortBy, ToggleOldRevisions, ToggleProblemsOnly,
+    ToggleWide,
 };
 
 /// The list's key context; the registry binds the list's keys in it.
@@ -2549,7 +2550,7 @@ impl ResourceList {
                             .xsmall()
                             .ghost()
                             .label("Open Overview")
-                            .on_click(registry::on_click(OpenClusterOverview)),
+                            .on_click(registry::on_click(ShowMetricsInstall)),
                     )
                     .into_any_element()
             } else {

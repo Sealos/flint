@@ -128,6 +128,7 @@ actions!(
         DismissRemovedCluster,
         /// Open the active cluster's overview.
         OpenClusterOverview,
+        ShowMetricsInstall,
         /// Open the active cluster's External Secrets screen.
         OpenExternalSecrets,
         /// Show the fleet home screen. The active cluster stays connected.
@@ -4767,6 +4768,12 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             KIND,
         )
         .of(C::View, S::Workspace),
+        Spec::unit::<ShowMetricsInstall>(
+            "Show Metrics Server Install Command",
+            "Open the Overview at the command that installs metrics-server.",
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
         Spec::unit::<OpenClusterOverview>(
             "Open Cluster Overview",
             "Show what needs attention on the active cluster.",

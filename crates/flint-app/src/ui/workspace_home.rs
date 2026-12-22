@@ -797,7 +797,8 @@ impl Workspace {
         {
             self.refresh_home(cx);
         }
-        if self.home_shown(cx) || self.set_dashboard().is_some() {
+        // The Overview's rows offer Replay too.
+        if self.home_shown(cx) || self.set_dashboard().is_some() || self.dashboard.is_some() {
             self.refresh_home_recordings(cx);
         }
         self.show_home_target(window, cx);
