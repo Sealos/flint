@@ -223,6 +223,11 @@ impl Row {
         !self.shown.state.is_finished()
     }
 
+    /// Whether a question about ending forwards is about it: it runs, and nobody stopped it yet.
+    pub(super) fn is_kept(&self) -> bool {
+        self.is_running() && self.ended_by.is_none()
+    }
+
     /// Target, local address and remote port, as questions and notices name it, and how many
     /// connections are open through it.
     pub(super) fn line(&self) -> String {

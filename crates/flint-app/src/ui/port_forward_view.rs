@@ -751,7 +751,7 @@ impl PortForwardsView {
     /// question names, and what its answer covers.
     pub fn running_groups(&self) -> Vec<(TabCluster, Vec<(u64, String)>)> {
         let mut groups: Vec<(TabCluster, Vec<(u64, String)>)> = Vec::new();
-        for row in self.rows.iter().filter(|row| row.is_running()) {
+        for row in self.rows.iter().filter(|row| row.is_kept()) {
             let line = (row.id, row.line());
             match groups.last_mut() {
                 Some((cluster, lines)) if *cluster == row.cluster => lines.push(line),
@@ -857,9 +857,9 @@ impl PortForwardsView {
         Ok(())
     }
 
-    /// How many forwards have not ended.
+    /// How many forwards have not ended, nor been told to.
     pub fn running(&self) -> usize {
-        self.rows.iter().filter(|r| r.is_running()).count()
+        self.rows.iter().filter(|r| r.is_kept()).count()
     }
 
     /// The local address of forward `id`, while it listens.
