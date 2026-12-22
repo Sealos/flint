@@ -217,14 +217,38 @@ fn unread_by(member: &Member) -> Unread {
             (LogState::Ended { error: Some(_), .. } | LogState::PodReplaced { .. }, _) => {
                 unread.clusters = 1;
             }
-            (LogState::Ended { .. }, None) => {}
+            (LogState::Ended { .. }, _) => unread = unread_streams(snapshot),
             (LogState::Reconnecting { error: Some(_), .. }, _) => unread.reconnecting = 1,
             // Its pods are not known yet.
             (LogState::Connecting, _) | (_, None) => unread.connecting = 1,
-            (_, Some(pods)) => unread = Unread::of(pods),
+            (_, Some(_)) => unread = unread_streams(snapshot),
         },
     }
     unread
+}
+
+/// The streams `snapshot`'s session does not read. One that ended opens none any more, so only
+/// those that failed are left, and one that ended on an error is not read as a whole.
+fn unread_streams(snapshot: &LogSnapshot) -> Unread {
+    let Some(pods) = &snapshot.pods else {
+        return Unread::default();
+    };
+    match &snapshot.state {
+        LogState::Ended { error: None, .. } => Unread {
+            failed: pods.failed(),
+            ..Unread::default()
+        },
+        state if state.has_ended() => Unread::default(),
+        _ => Unread::of(pods),
+    }
+}
+
+/// Whether nothing of `member` can be read: it was refused, its session failed, or every one of
+/// its streams did.
+fn has_failed(member: &Member) -> bool {
+    member.snapshot.as_ref().is_none_or(|snapshot| {
+        unread_by(member).clusters > 0 || snapshot.workload_stream_error().is_some()
+    })
 }
 
 /// What a member's session says of itself, in a few words.
@@ -247,11 +271,10 @@ pub fn member_status(snapshot: &LogSnapshot) -> String {
     };
     let mut parts = vec![base];
     // The containers past the stream limit are said below, with the limit.
-    parts.extend(snapshot.pods.as_ref().and_then(|pods| {
-        let mut unread = Unread::of(pods);
-        unread.unread -= pods.capped;
-        unread.text()
-    }));
+    let mut unread = unread_streams(snapshot);
+    let capped = snapshot.pods.as_ref().map_or(0, |pods| pods.capped);
+    unread.unread = unread.unread.saturating_sub(capped);
+    parts.extend(unread.text());
     // Containers with no stream at all: what is not read is said, never left out.
     if let Some(pods) = &snapshot.pods
         && !snapshot.state.has_ended()
@@ -269,28 +292,24 @@ pub fn member_status(snapshot: &LogSnapshot) -> String {
     parts.join(", ")
 }
 
-/// The tab's status from its members': while any reads, what all of them leave unread decides
-/// ([`Unread::status`]), and it failed once none can read.
+/// The tab's status from its members'. What they leave unread decides first ([`Unread::status`]),
+/// whatever the others do: all of it failed is failed, and anything missing is amber. Only a tab
+/// that misses nothing connects, is live or has ended.
 fn combined_status(members: &[Member]) -> TabStatus {
-    let mut any = (false, false, false, false);
-    for member in members {
-        let Some(snapshot) = &member.snapshot else {
-            continue;
-        };
-        match &snapshot.state {
-            LogState::Connecting | LogState::Waiting { .. } => any.0 = true,
-            LogState::Streaming => any.1 = true,
-            LogState::Reconnecting { .. } => any.2 = true,
-            LogState::Ended { error: None, .. } => any.3 = true,
-            LogState::Ended { .. } | LogState::PodReplaced { .. } => {}
-        }
+    let any = |is: fn(&LogState) -> bool| {
+        let mut states = members.iter().filter_map(|m| m.snapshot.as_ref());
+        states.any(|snapshot| is(&snapshot.state))
+    };
+    let reads = any(|state| matches!(state, LogState::Streaming));
+    let reconnects = any(|state| matches!(state, LogState::Reconnecting { .. }));
+    if members.iter().all(has_failed) {
+        return TabStatus::Failed;
     }
-    match any {
-        (_, true, _, _) => unread(members).status(),
-        (_, _, true, _) => TabStatus::Retrying,
-        (true, _, _, _) => TabStatus::Starting,
-        (_, _, _, true) => TabStatus::Ended,
-        _ => TabStatus::Failed,
+    match unread(members).status() {
+        // Amber too, and says that none is read right now.
+        TabStatus::Partial | TabStatus::Live if reconnects && !reads => TabStatus::Retrying,
+        TabStatus::Live if !reads => TabStatus::Ended,
+        status => status,
     }
 }
 
@@ -461,6 +480,11 @@ impl SetLogView {
     /// Whether this tab has a session at work on `cluster`: what a disconnect of it would end.
     pub fn live_on(&self, cluster: &str) -> bool {
         self.live_session(cluster).is_some()
+    }
+
+    /// Whether this tab has a session at work on any cluster: what closing it would end.
+    pub fn is_at_work(&self) -> bool {
+        self.members.iter().any(|m| self.live_on(&m.cluster))
     }
 
     /// The server that session was opened on, if it was opened on one of its own.
@@ -660,11 +684,7 @@ impl DockItem for SetLogView {
     }
 
     fn tab_gap(&self) -> Option<String> {
-        // Once it ended or failed as a whole, its status says so.
-        match combined_status(&self.members) {
-            TabStatus::Ended | TabStatus::Failed => None,
-            _ => unread(&self.members).text(),
-        }
+        unread(&self.members).text()
     }
 
     fn tab_focus(&self) -> FocusHandle {

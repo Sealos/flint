@@ -575,8 +575,10 @@ impl Dock {
     ) -> Vec<(&Tab, bool)> {
         let is_live = |t: &Tab| {
             // A merged log tab runs a session on each of its clusters, not only its own.
-            if let (DockTab::SetLogs(view), Some(context)) = (&t.tab, context) {
-                return view.read(cx).live_on(context);
+            // Its status says what is not read, not whether one is at work.
+            if let DockTab::SetLogs(view) = &t.tab {
+                let view = view.read(cx);
+                return context.map_or_else(|| view.is_at_work(), |context| view.live_on(context));
             }
             if context.is_some_and(|context| t.cluster.context != context) {
                 return false;
