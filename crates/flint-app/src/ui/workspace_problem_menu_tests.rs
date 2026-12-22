@@ -617,6 +617,7 @@ async fn replay_is_only_on_the_matching_problem_and_carries_its_start(cx: &mut T
         server: None,
         object: None,
         abandoned: false,
+        uncaptured: Default::default(),
     };
     t.workspace.update(cx, |ws, cx| {
         ws.set_home_recordings_for_test(vec![recording.clone()], cx)

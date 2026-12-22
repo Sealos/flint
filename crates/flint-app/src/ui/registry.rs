@@ -744,6 +744,22 @@ pub struct RecordObject {
     pub name: String,
 }
 
+/// Record a failing workload that automatic recording left out, as the Recordings screen lists
+/// it: by hand, with the logs that led up to its failure. Reads only. Bound to the whole
+/// connection `definition` it was found failing on, and to the object found under the name when
+/// it starts, as an automatic recording is; refused once it is no longer left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RecordUnrecorded {
+    pub cluster: String,
+    pub definition: u64,
+    /// The Kubernetes kind: `Pod`, or a workload kind such as `Deployment`.
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+}
+
 /// End one running recording; what was recorded stays.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = recordings, no_json)]
@@ -1010,6 +1026,23 @@ pub struct RefreshExternalSecretsBehindStore {
     pub cluster: Option<String>,
     #[serde(default)]
     pub server: Option<String>,
+}
+
+/// Show or hide what fails behind a root cause on the External Secrets screen.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ToggleExternalSecretsGroup {
+    pub row: String,
+}
+
+/// Draw more rows of a list on the External Secrets screen.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowMoreExternalSecrets {
+    /// `attention`, `stores`, or a root cause's element id.
+    pub list: String,
 }
 
 /// Open a count on a watched Home card.
@@ -3148,6 +3181,13 @@ const HOME_FLEET: &[Arg] = &[
         ArgKind::List,
     ),
 ];
+const EXTERNAL_SECRETS_ROW: &[Arg] =
+    &[arg("row", "the root cause row's element id", ArgKind::Text)];
+const EXTERNAL_SECRETS_LIST: &[Arg] = &[arg(
+    "list",
+    "`attention`, `stores` or a root cause row's element id",
+    ArgKind::Text,
+)];
 const PROBLEM_ROW_ARG: &[Arg] = &[arg("row", "the problem row's element id", ArgKind::Text)];
 const PROBLEM_LOGS: &[Arg] = &[
     arg("row", "the problem row's element id", ArgKind::Text),
@@ -3330,6 +3370,21 @@ const RECORD_OBJECT: &[Arg] = &[
     arg(
         "definition",
         "the cluster's confirmed definition when the row was read, or 0",
+        ArgKind::Number,
+    ),
+    arg(
+        "kind",
+        "Pod, or a workload kind such as Deployment",
+        ArgKind::Text,
+    ),
+    arg("namespace", "namespace name", ArgKind::Namespace),
+    arg("name", "the workload's or pod's name", ArgKind::Text),
+];
+const RECORD_UNRECORDED: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "definition",
+        "the connection definition it was found failing on",
         ArgKind::Number,
     ),
     arg(
@@ -4333,6 +4388,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Detail, S::Workspace)
         .hidden(),
+        Spec::with_args::<RecordUnrecorded>(
+            "Record Failing Workload…",
+            "Record a failing workload that automatic recording left out, with the logs that \
+             led up to its failure. Reads only.",
+            RECORD_UNRECORDED,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
         Spec::unit::<StopSelectedRecording>(
             "Stop Recording",
             "End the selected recording, or the recording of the workload or pod the detail \
@@ -4564,6 +4627,20 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             SECRET_STORE,
         )
         .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ToggleExternalSecretsGroup>(
+            "Toggle External Secrets Group…",
+            "Show or hide what fails behind a root cause on the External Secrets screen.",
+            EXTERNAL_SECRETS_ROW,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowMoreExternalSecrets>(
+            "Show More External Secrets Rows…",
+            "Draw more rows of a list on the External Secrets screen.",
+            EXTERNAL_SECRETS_LIST,
+        )
+        .of(C::View, S::Workspace)
         .hidden(),
         Spec::with_args::<super::dashboard::OpenProblemList>(
             "Open Problem List…",

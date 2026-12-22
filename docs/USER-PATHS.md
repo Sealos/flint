@@ -1149,6 +1149,13 @@ Deferred until cluster sets are scheduled (#199).
 - A resource is failing when a sync failed, a store is not ready, a `ClusterExternalSecret` has failing namespaces,
   or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two
   refresh intervals missed and at least 5 minutes late. Create-once and on-change resources are never stale.
+- Needs attention lists stores first, then `ClusterExternalSecret`s, then `ExternalSecret`s, with what fails behind
+  a root cause under it (closed when more than five; one that was open stays open). The stores table lists not ready stores first. Past 100 rows
+  the screen says how many more there are, on which clusters in a set, and draws them on request. A set never leaves
+  a cluster's failures out entirely for another's.
+- "Nothing needs attention" is said only when every served kind was listed, every target checked and the rows are
+  current. Otherwise the section says no failures were found in what could be checked and names the gap. A set
+  member that could not list a kind shows as partly read, naming the kind and why.
 - No Secret value is read or shown.
 - Tests: unit (rules), ui, e2e.
 
@@ -1157,7 +1164,7 @@ Deferred until cluster sets are scheduled (#199).
 - **When** a store breaks, or an `ExternalSecret` fails or goes stale, it appears in dashboard problems, list badges
   and notifications.
 - Everything behind one broken store is one problem and one alert for the store, with the affected count. The
-  screen still lists each affected resource. Alerts never contain Secret values.
+  screen still lists each affected resource, under the store. Alerts never contain Secret values.
 - Tests: unit, ui, e2e.
 
 ### UP-131 Refresh an External Secret
@@ -1725,13 +1732,22 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** a recording of its workload starts by itself (at most 10 pods), I get a notification, and it stops 30 minutes
   after the workload is healthy. On clusters where it is off, nothing records. It is turned on per cluster in Settings'
   Cluster overrides (Record trouble), records only while the cluster is kept watching, on the connection it is watched
-  on, and ends when that connection's definition changes or it is turned off. At most 4 such recordings run at once.
+  on, and ends when that connection's definition changes or it is turned off; with Keep watching off its cell says
+  "On, waiting". At most 4 such recordings run at once over all clusters, 2 of them of failed Jobs, each for at most 4
+  hours. A workload that fails now and is not recorded, because of a limit or a start that failed, is named above the
+  list on the Recordings screen with its cluster, why, and Record. That Record starts a recording by hand: with the
+  logs that led up to the failure, with no pod limit, until I stop it. As an automatic start it is bound to the object
+  found under the name when it starts, and it is refused when that object can't be read, once the workload is no longer
+  left out, or when its cluster's definition changed. It reads the logs of up to 100 failed instances and an automatic
+  recording up to 10, and only of pods told to be that object's own; the timeline says how many more there were. A recording that left pods out at its limit says how many.
   The notification follows the cluster's alert choice; with alerts off, the recording is still made and listed. It
   shows at once on the Recordings screen, the detail pane and the row menu.
 - Tests: unit (`recordings/trigger.rs`, `logs/workload.rs` pod cap, `recordings/capture_tests.rs`, `settings.rs`
   round trip, `notifications.rs`, `manager/recordings_tests.rs` published starts and ends), e2e
-  (`tests/recordings.rs`: an automatic start is published), app e2e
-  (`tests/app/recordings.rs`: an automatic recording shows on the open Recordings screen).
+  (`tests/recordings.rs`: an automatic start is published; one workload past the limit is told and recorded by hand),
+  view (`ui/recordings_tests.rs` a workload left out, `settings_thresholds_tests.rs` a waiting row), app e2e
+  (`tests/app/recordings.rs`: an automatic recording shows on the open Recordings screen; a workload past the limit is
+  named and recorded).
 
 ### UP-112 Replay what happened
 - **When** I open Recordings (the sidebar's entry under Home, or Show Recordings in the palette), pick a recording from
@@ -1750,16 +1766,24 @@ Deferred until cluster sets are scheduled (#199).
   ends or changes it. Its timeline ends at the last it stored or paused, not now; once another Flint writes to the
   store it is ended there, and still lists as Interrupted. So does one whose end this Flint could not store (a
   full disk); Stop ends it there. With no recording yet, the screen says how to record one and offers Home's problems and the
-  automatic recording settings.
-- Tests: unit (`recordings_model` an interrupted axis, `recordings/read.rs`, `recordings/store_tests.rs` gone writers,
+  automatic recording settings. "No events" shows only when Flint read the events over the whole stretch shown (but for
+  the last check still due) and none matched. After a pause, a missed or skipped check, pods that could not be listed
+  or were left out, or events removed for room, it says "No events recorded", as for a recording an older Flint made.
+  A recording that could never read its events or usage says so in their place, naming what failed: the events, its
+  pods, the workload or a missing metrics-server. When only some checks failed, a note under the tracks says how many.
+- Tests: unit (`recordings_model` an interrupted axis, `recordings_uncaptured.rs`, `recordings/uncaptured.rs`, `recordings/read.rs`, `recordings/store_tests.rs` gone writers,
   `manager/recordings_tests.rs`), ui (`ui/recordings_tests.rs`, leaks too), e2e (`tests/recordings.rs`: a recording a
-  gone Flint left), app e2e (`tests/app/recordings.rs`: open a seeded recording and click an OOMKilled event
-  to bring the log lines before and after it into view).
+  gone Flint left, one made where events are forbidden), app e2e (`tests/app/recordings.rs`: open a seeded recording and
+  click an OOMKilled event to bring the log lines before and after it into view; events forbidden).
 
 ### UP-113 Recordings stay within their limits
 - **When** recordings reach their age or size limits.
-- **Then** the oldest data is removed first, starred recordings are kept, and the file is owner-only.
-- Tests: unit.
+- **Then** the oldest data is removed first, starred recordings are kept, and the file is owner-only. A starred
+  recording that reaches its own size limit while it runs stores nothing more: it shows "Full: no longer recording",
+  never Live, and since when, on the open list as soon as it fills. The log ends with a line saying that nothing more
+  is kept from any container. Unstarring it lets the same log streams record again in place of its oldest data, each
+  after a marker with what it missed. Whenever rows were lost, the list and the timeline say "Capture incomplete" with how many.
+- Tests: unit (`recordings/store_tests.rs`, `recordings/uncaptured.rs`), view (`ui/recordings_tests.rs`).
 
 ### UP-114 Credentials expire while recording
 - **When** a recorded cluster's token expires and its exec plugin would need to run.

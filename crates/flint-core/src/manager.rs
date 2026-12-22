@@ -48,6 +48,7 @@ mod keep_watching_set;
 mod member_sign_in;
 mod presence;
 mod proxy_change;
+mod recording_culprits;
 mod recordings;
 #[cfg(test)]
 mod recordings_tests;
@@ -1178,6 +1179,13 @@ impl ClusterManager {
                 target,
                 reply,
             } => self.start_recording(cluster, read, namespace, target, reply),
+            Request::RecordUnrecorded {
+                cluster,
+                definition,
+                namespace,
+                target,
+                reply,
+            } => self.record_unrecorded(cluster, definition, namespace, target, reply),
             Request::StopRecording { id, reply } => self.stop_recording(id, reply),
             Request::StarRecording { id, starred, reply } => {
                 self.star_recording(id, starred, reply)

@@ -45,6 +45,7 @@ mod dock_model;
 #[cfg(test)]
 mod dock_tests;
 mod external_secrets;
+mod external_secrets_rows;
 mod external_secrets_set;
 mod fleet_plan;
 mod fleet_view;
@@ -89,6 +90,7 @@ mod recordings;
 mod recordings_model;
 #[cfg(test)]
 mod recordings_tests;
+mod recordings_uncaptured;
 mod registry;
 mod resource_actions;
 mod row_menu;
