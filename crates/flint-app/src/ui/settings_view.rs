@@ -34,7 +34,7 @@ use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
 use super::alert_center::{self, SendTestNotification};
-use super::alert_reach::Report;
+use super::alert_reach::Reach;
 use super::registry;
 use super::settings_draft::{Field, SettingsDraft};
 use super::settings_keep_watching::KeepWatchingColumn;
@@ -562,7 +562,7 @@ pub struct AlertsNotes {
     pub delivery: Option<String>,
     pub test: Option<String>,
     /// Which watched clusters will alert.
-    pub reach: Option<Report>,
+    pub reach: Option<Reach>,
     /// The saved alert webhooks.
     pub webhooks: WebhookView,
 }
@@ -573,7 +573,7 @@ impl AlertsNotes {
             refusal: alert_center::refusal(cx),
             delivery: alert_center::delivery_status(cx),
             test: alert_center::test_status(cx),
-            reach: Report::from_app(cx),
+            reach: Reach::from_app(cx),
             webhooks: WebhookView::from_app(cx),
         }
     }
@@ -755,8 +755,8 @@ fn section_list(page: &SettingsPage, theme: &Theme) -> impl IntoElement {
 
 /// How many watched clusters will alert by the settings saved, then a row for each other one with
 /// its reason and what to do about it: [`logs_paths::content_row`] counts on that order.
-fn reach_rows(page: &SettingsPage, report: &Report, theme: &Theme) -> Vec<AnyElement> {
-    let text = report.text();
+fn reach_rows(page: &SettingsPage, reach: &Reach, theme: &Theme) -> Vec<AnyElement> {
+    let text = reach.report();
     let line = div()
         .id("settings-alerts-reach")
         .aria_label(text.clone())
@@ -764,14 +764,14 @@ fn reach_rows(page: &SettingsPage, report: &Report, theme: &Theme) -> Vec<AnyEle
         .child(text)
         .test_support()
         .into_any_element();
-    let silent = report.silent.iter().enumerate().map(|(index, silent)| {
+    let silent = reach.silent().enumerate().map(|(index, silent)| {
         let stop = Stop::FixAlerts(index);
-        let label = if silent.why.fixed_in_settings() {
+        let label = if silent.state.fixed_in_settings() {
             "Show Cluster Overrides"
         } else {
             "Show on Home"
         };
-        let line = format!("{}: {}", silent.shown, silent.why.text());
+        let line = format!("{}: {}", silent.shown, silent.state.reason());
         h_flex()
             .gap_2()
             .text_xs()
@@ -935,7 +935,7 @@ fn section_body(
                 div().id("settings-alerts-test-status").text_xs().child(status)
             }));
             let mut rows = one(controls.into_any_element());
-            rows.extend((notes.reach.iter()).flat_map(|report| reach_rows(page, report, theme)));
+            rows.extend((notes.reach.iter()).flat_map(|reach| reach_rows(page, reach, theme)));
             rows
         }
         Section::Watching => one(group(

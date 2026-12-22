@@ -18,12 +18,13 @@ use super::{
     Alerts, COVERAGE, ClusterAlertChoice, NOT_COVERED, SetClusterAlerts, ShowAlerts,
     ToggleDesktopNotifications,
 };
-use crate::ui::alert_reach::{self, Reach};
+use crate::ui::alert_reach::{self, Alerting, Reach};
 use crate::ui::clusters::ClustersModel;
 use crate::ui::settings_view::{Section, ShowSettingsSection};
+use crate::ui::shown_server::ShownServer;
 use crate::ui::{alert_webhook, menu_fit, pending_threshold, registry};
 
-/// The most clusters with alerts off the menu names. Settings > Alerts names all of them.
+/// The most clusters that will not alert the menu names. Settings > Alerts names all of them.
 const MOST_NAMED: usize = 10;
 
 /// A member of the open set, for its header's menu.
@@ -46,30 +47,23 @@ pub(in crate::ui) enum Scope {
 }
 
 impl Scope {
-    /// The button's words for the setting.
+    /// The button's words for whether alerts work here.
     fn setting(&self, model: &ClustersModel) -> String {
         match self {
             Self::Fleet(reach) => reach.header(),
-            Self::Cluster(cluster) => {
-                let on = (model.clusters.iter())
-                    .find(|c| c.info.name == *cluster)
-                    .is_some_and(|c| alert_reach::alerts_on(model, c));
-                format!("Alerts: {} here", if on { "on" } else { "off" })
-            }
+            Self::Cluster(cluster) => match Alerting::named(model, cluster) {
+                Alerting::On => "Alerts: on here".to_owned(),
+                Alerting::But(why) => format!("Alerts: on here, but {}", why.text()),
+                Alerting::Off { .. } => "Alerts: off here".to_owned(),
+                Alerting::NotWatched => "Alerts: off here, not watched".to_owned(),
+            },
             Self::Set(members) => {
-                let members: Vec<&str> = (members.iter())
+                let states: Vec<Alerting> = (members.iter())
                     .filter(|member| member.current)
-                    .map(|member| member.cluster.as_str())
+                    .map(|member| Alerting::named(model, &member.cluster))
                     .collect();
-                let on = (model.clusters.iter())
-                    .filter(|c| members.contains(&c.info.name.as_str()))
-                    .filter(|c| alert_reach::alerts_on(model, c))
-                    .count();
-                match members.len() {
-                    _ if on == 0 => "Alerts: off".to_owned(),
-                    all if on == all => "Alerts: on".to_owned(),
-                    all => format!("Alerts on for {on} of {all} members"),
-                }
+                let global = alert_reach::global_on(model);
+                alert_reach::several(&states, global, model.alerts_blocked, "members")
             }
         }
     }
@@ -78,23 +72,32 @@ impl Scope {
         let Self::Cluster(cluster) = self else {
             return "Desktop notifications for problems on watched clusters".to_owned();
         };
-        let on = (model.clusters.iter())
-            .find(|c| c.info.name == *cluster)
-            .is_some_and(|c| alert_reach::alerts_on(model, c));
-        format!(
-            "{} {}",
-            if on {
-                "A new problem on this cluster posts a desktop notification."
-            } else {
+        let now = match Alerting::named(model, cluster) {
+            Alerting::On => {
+                "A new problem on this cluster posts a desktop notification.".to_owned()
+            }
+            Alerting::But(why) => format!(
+                "Alerts are on for this cluster, but {}: a new problem posts no notification now.",
+                why.text()
+            ),
+            Alerting::Off { .. } => {
                 "A new problem on this cluster is listed in Alerts and posts no notification."
-            },
-            after_leaving(model.keep_watching(cluster))
-        )
+                    .to_owned()
+            }
+            Alerting::NotWatched => {
+                "This cluster is not watched, so no new problem on it is found.".to_owned()
+            }
+        };
+        format!("{now} {}", after_leaving(model.keep_watching(cluster)))
     }
 }
 
 /// Whether a cluster's problems are still found once another cluster is selected.
 fn after_leaving(view: Option<&KeepWatchView>) -> &'static str {
+    if view.is_some_and(|v| v.status == KeepWatching::Watching && v.connect_failure.is_some()) {
+        return "It is kept watching, but can't be reached: new problems are not found after you leave \
+                it until it can.";
+    }
     match view.map(|view| view.status) {
         None | Some(KeepWatching::Off) => {
             "It is not kept watching: new problems are no longer found after you leave it."
@@ -119,10 +122,10 @@ pub(in crate::ui) struct Choices {
     /// Its name as shown.
     shown: String,
     /// The server the menu was drawn for.
-    endpoint: u64,
+    server: ShownServer,
     own: ClusterAlertChoice,
     default_on: bool,
-    on: bool,
+    state: Alerting,
     /// A choice is saved for the cluster's server, in a `settings.toml` that can be read.
     can_save: bool,
 }
@@ -134,16 +137,16 @@ impl Choices {
         Some(Self {
             cluster: cluster.to_owned(),
             shown: model.names().exact(cluster),
-            endpoint: summary.endpoint,
+            server: ShownServer::of(summary),
             own: ClusterAlertChoice::of(model.settings.cluster_alerts_choice(cluster, server)),
             default_on: alert_reach::global_on(model),
-            on: alert_reach::alerts_on(model, summary),
+            state: Alerting::of(model, summary),
             can_save: server.is_some() && model.settings_error.is_none(),
         })
     }
 
-    pub(in crate::ui) fn state(&self) -> &'static str {
-        if self.on { "Alerts on" } else { "Alerts off" }
+    fn state(&self) -> String {
+        format!("Alerts {}", self.state.words())
     }
 
     /// Adds the choices to `menu`, which names the cluster.
@@ -166,7 +169,7 @@ impl Choices {
                     .on_click(registry::on_click(SetClusterAlerts {
                         cluster: self.cluster.clone(),
                         choice,
-                        endpoint: Some(self.endpoint),
+                        shown: Some(self.server.clone()),
                     })),
             )
         })
@@ -273,16 +276,20 @@ fn scope_items(
 ) -> PopupMenu {
     match scope {
         Scope::Fleet(reach) => {
-            let muted: Vec<_> = reach.muted().collect();
-            if muted.is_empty() {
+            let named: Vec<_> = reach.exceptions().collect();
+            if named.is_empty() {
                 return menu;
             }
-            let menu = (muted.iter().take(MOST_NAMED)).fold(menu.separator(), |menu, cluster| {
-                menu.label(format!("{}: alerts off", cluster.shown))
+            let menu = (named.iter().take(MOST_NAMED)).fold(menu.separator(), |menu, cluster| {
+                menu.label(format!(
+                    "{}: alerts {}",
+                    cluster.shown,
+                    cluster.state.words()
+                ))
             });
-            let rest = muted.len().saturating_sub(MOST_NAMED);
+            let rest = named.len().saturating_sub(MOST_NAMED);
             let menu = if rest > 0 {
-                menu.label(format!("{rest} more with alerts off"))
+                menu.label(format!("{rest} more that will not alert"))
             } else {
                 menu
             };
@@ -307,11 +314,7 @@ fn scope_items(
                     .flatten();
                 match choices {
                     Some(choices) => {
-                        let state = if choices.on {
-                            "alerts on"
-                        } else {
-                            "alerts off"
-                        };
+                        let state = format!("alerts {}", choices.state.words());
                         // Cut in its middle: the end tells clusters apart. The submenu has it whole.
                         let room = most.saturating_sub(state.len() + 2).max(8);
                         let name = middle_truncate(&choices.shown, room);

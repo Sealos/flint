@@ -14,6 +14,8 @@
 //! listed. "Earlier run" is said once in the header when every incident is from an earlier run,
 //! and on a row only when it differs from the others.
 
+use std::collections::{HashMap, HashSet};
+
 use flint_core::alerts::{AlertEvent, AlertSubject};
 use flint_core::problems::ProblemSeverity;
 use flint_core::recordings::{RecordingId, RecordingSummary, RecordingTarget};
@@ -220,6 +222,40 @@ impl SinceLastLooked {
     }
 }
 
+/// The tags of the recovered alerts whose recovery something else in `recent` counts: its own
+/// entry, or a later summary that tells of recoveries.
+fn told_recoveries(recent: &[&RecentAlert]) -> HashSet<String> {
+    let mut own: HashMap<Timestamp, Vec<&RecentAlert>> = HashMap::new();
+    // The latest summary of each cluster, and of several (`None`).
+    let mut summaries: HashMap<Option<&str>, Timestamp> = HashMap::new();
+    for alert in recent {
+        let cluster = match &alert.event {
+            AlertEvent::Resolved(_) | AlertEvent::ClusterAvailable { .. } => {
+                own.entry(alert.at).or_default().push(alert);
+                continue;
+            }
+            AlertEvent::Summary(s) if s.resolved > 0 => Some(&*alert.notification.cluster),
+            AlertEvent::FleetSummary(s) if s.resolved > 0 => None,
+            _ => continue,
+        };
+        let latest = summaries.entry(cluster).or_insert(alert.at);
+        *latest = alert.at.max(*latest);
+    }
+    let told = |alert: &RecentAlert, over: Timestamp| {
+        let by_itself =
+            (own.get(&over).into_iter().flatten()).any(|recovery| alert.ended_by_alert(recovery));
+        let cluster = Some(&*alert.notification.cluster);
+        by_itself
+            || [cluster, None]
+                .iter()
+                .any(|c| summaries.get(c).is_some_and(|at| *at >= over))
+    };
+    (recent.iter())
+        .filter(|alert| alert.recovered_at().is_some_and(|over| told(alert, over)))
+        .map(|alert| alert.notification.tag.clone())
+        .collect()
+}
+
 /// Builds the strip summary from `recent` (newest first). Returns `None` when there are no
 /// unacknowledged, unsnoozed incidents since `since`.
 pub(super) fn build<'a>(
@@ -234,18 +270,27 @@ pub(super) fn build<'a>(
     let mut total_new = 0usize;
     let mut total_resolved = 0usize;
 
+    let recent: Vec<&RecentAlert> = recent
+        .into_iter()
+        .filter(|alert| {
+            !alert.acknowledged
+                && alert.snoozed_until.is_none()
+                && since.is_none_or(|cutoff| alert.at >= cutoff)
+        })
+        .collect();
+    let told = told_recoveries(&recent);
     for alert in recent {
-        if alert.acknowledged || alert.snoozed_until.is_some() {
-            continue;
-        }
-        if let Some(cutoff) = since
-            && alert.at < cutoff
-        {
-            continue;
-        }
-
-        let kind = IncidentKind::of(&alert.event);
-        let (new_count, resolved_count) = event_counts(&alert.event);
+        // A problem that recovered is no news to act on: it counts once, as resolved, with its
+        // recovery when that is listed too.
+        let recovered = alert.recovered_at();
+        let kind = match recovered {
+            Some(_) => IncidentKind::Resolved,
+            None => IncidentKind::of(&alert.event),
+        };
+        let (new_count, resolved_count) = match recovered {
+            Some(_) => (0, usize::from(!told.contains(&alert.notification.tag))),
+            None => event_counts(&alert.event),
+        };
         total_new += new_count;
         total_resolved += resolved_count;
 
@@ -256,7 +301,14 @@ pub(super) fn build<'a>(
         };
         let incident = StripIncident {
             tag: alert.notification.tag.clone(),
-            text: incident_text(alert),
+            text: match recovered {
+                Some(at) => format!(
+                    "Recovered at {}: {}",
+                    format_time(at, now, zone),
+                    incident_text(alert)
+                ),
+                None => incident_text(alert),
+            },
             kind,
             at_ms: alert.at.as_millisecond(),
             when: format_time(alert.at, now, zone),
@@ -1015,6 +1067,36 @@ mod tests {
             IncidentKind::Resolved
         );
         assert_eq!(summary.clusters[2].incidents[0].recording, None);
+    }
+
+    #[test]
+    fn a_recovered_problem_counts_once_and_never_as_critical() {
+        let now: Timestamp = "2026-12-18T16:00:00Z".parse().unwrap();
+        let zone = jiff::tz::TimeZone::UTC;
+        let over: Timestamp = "2026-12-18T15:10:00Z".parse().unwrap();
+        let event = |resolved| workload_alert("prod", "app", "Deployment", "api", resolved);
+        let alert = |tag, resolved, at| recent(tag, "prod", event(resolved), at, false, false);
+        let mut raise = alert("raise", false, "2026-12-18T15:00:00Z");
+        raise.recover_for_test(over);
+        let recovery = alert("recovery", true, "2026-12-18T15:10:00Z");
+        let counts = |alerts: &[&RecentAlert]| {
+            let strip = build(alerts.iter().copied(), None, &[], str::to_owned, now, &zone);
+            let strip = strip.unwrap();
+            let kinds = strip.clusters[0].incidents.iter().map(|i| i.kind);
+            assert!(kinds.into_iter().all(|kind| kind == IncidentKind::Resolved));
+            (strip.total_new, strip.total_resolved)
+        };
+        assert_eq!(counts(&[&recovery, &raise]), (0, 1));
+        assert_eq!(counts(&[&raise]), (0, 1), "with no entry of its own");
+        let summary = AlertEvent::Summary(AlertSummary {
+            cluster: "prod".into(),
+            new: 0,
+            resolved: 3,
+            untracked: 0,
+            highest: None,
+        });
+        let summary = recent("sum", "prod", summary, "2026-12-18T15:12:00Z", false, false);
+        assert_eq!(counts(&[&summary, &raise]), (0, 3), "the summary counts it");
     }
 
     // The owner's screenshot: rows of one earlier run each said "Earlier run ·"; it is said once.

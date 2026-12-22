@@ -23,7 +23,7 @@ use gpui_kit::component::{ActiveTheme as _, Theme, WindowExt as _};
 use gpui_kit::*;
 
 use super::super::alert_center::SendTestNotification;
-use super::super::alert_reach::Report;
+use super::super::alert_reach::{Alerting, Reach};
 use super::super::confirm::{self, DialogText};
 use super::super::registry::{Bind, Forward, Guards, OnView};
 use super::super::settings_draft::{Change, SettingsDraft};
@@ -345,12 +345,10 @@ impl Workspace {
     /// alerts off, else Home, which has its sign-in and says why it can't be read. With unsaved
     /// edits, closing asks about them and Settings stays.
     fn fix_cluster_alerts(&mut self, cluster: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let in_settings = Report::from_app(cx).is_some_and(|report| {
-            (report.silent.iter())
-                .any(|silent| silent.cluster == cluster && silent.why.fixed_in_settings())
-        });
-        if in_settings {
+        let state = Alerting::named(self.model.read(cx), cluster);
+        if state.fixed_in_settings() {
             self.show_settings_section(settings_view::Section::ClusterOverrides, window, cx);
+            self.show_override_of(cluster, window, cx);
             return;
         }
         self.close_settings(window, cx);
@@ -567,7 +565,7 @@ impl Workspace {
         let layout = self.overrides_layout(cx);
         let kubeconfigs = self.settings_kubeconfigs(cx);
         let webhooks = super::super::alert_webhook::destinations(cx).len();
-        let silent = Report::from_app(cx).map_or(0, |report| report.silent.len());
+        let silent = Reach::from_app(cx).map_or(0, |reach| reach.silent().count());
         let stops = settings_view::stops(
             self.settings_page.section,
             banner,
@@ -604,7 +602,7 @@ impl Workspace {
         let layout = self.overrides_layout(cx);
         let kubeconfigs = self.settings_kubeconfigs(cx);
         let webhooks = super::super::alert_webhook::destinations(cx).len();
-        let silent = Report::from_app(cx).map_or(0, |report| report.silent.len());
+        let silent = Reach::from_app(cx).map_or(0, |reach| reach.silent().count());
         if !settings_view::stops(
             self.settings_page.section,
             banner,
@@ -642,8 +640,8 @@ impl Workspace {
                 window.dispatch_action(Box::new(SendTestNotification), cx)
             }
             Stop::FixAlerts(index) => {
-                let report = Report::from_app(cx).unwrap_or_default();
-                if let Some(silent) = report.silent.get(index) {
+                let reach = Reach::from_app(cx).unwrap_or_default();
+                if let Some(silent) = reach.silent().nth(index) {
                     self.fix_cluster_alerts(&silent.cluster, window, cx);
                 }
             }
@@ -722,10 +720,9 @@ impl Workspace {
         state.alerts_refusal = notes.refusal.filter(|_| alerts.is_on());
         state.alerts_delivery = notes.delivery;
         state.alerts_test = notes.test;
-        state.alerts_reach = notes.reach.as_ref().map(Report::text);
-        state.alerts_silent = (notes.reach.into_iter())
-            .flat_map(|report| report.silent)
-            .map(|silent| silent.cluster)
+        state.alerts_reach = notes.reach.as_ref().map(Reach::report);
+        state.alerts_silent = (notes.reach.iter().flat_map(Reach::silent))
+            .map(|silent| silent.cluster.clone())
             .collect();
         state.webhook = super::super::settings_webhook::view_state(
             &self.settings_page.webhook,

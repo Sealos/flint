@@ -4411,7 +4411,7 @@ async fn watching_a_set_skips_a_member_without_its_own_sign_in_consent(cx: &mut 
     t.wait_for_label(
         cx,
         "set-member-watch-kind-alpha",
-        "kind-alpha: connecting… · alerts on",
+        "kind-alpha: connecting… · alerts on, but not now",
     )
     .await;
 
@@ -6267,12 +6267,18 @@ async fn a_sets_alerts_menu_offers_its_members_by_name(cx: &mut TestAppContext) 
     cx.update(|cx| {
         crate::ui::alert_center::install_with(
             &t.model,
-            Arc::new(crate::notifications::FreedesktopSender),
+            Arc::new(crate::ui::alert_center::menu::tests::Answering),
             cx,
         );
     });
     open_both(cx, &t).await;
-    configure(cx, &t, true, &[("kind-beta", false)], &[]);
+    configure(
+        cx,
+        &t,
+        true,
+        &[("kind-beta", false)],
+        &["kind-alpha", "kind-beta"],
+    );
     assert_eq!(
         t.label(cx, "alerts-menu").as_deref(),
         Some("Alerts on for 1 of 2 members")

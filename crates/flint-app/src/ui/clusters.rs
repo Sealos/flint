@@ -24,7 +24,7 @@ use gpui_kit::component::Theme;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::*;
 
-use super::alert_reach::RowAlerts;
+use super::alert_reach::Alerting;
 use super::cluster_tag;
 use super::nav::NavPanel;
 use super::tooltip_text::{cap_width, shorten_path};
@@ -144,6 +144,8 @@ pub struct ClustersModel {
     /// The last error not tied to a cluster connection (for example a settings write). Cleared
     /// when the user issues the next command; if that one fails, its error replaces it.
     pub last_error: Option<String>,
+    /// What keeps every alert from being shown now, as the alert center last saw it.
+    pub(in crate::ui) alerts_blocked: Option<&'static str>,
     /// The latest discovery result per cluster, and why the last discovery failed, if it did:
     /// only for the cluster's current slot ([`ClusterSummary::generation`]).
     pub discovery: HashMap<ClusterId, Discovered>,
@@ -251,6 +253,7 @@ impl ClustersModel {
             trust_settled: 0,
             settings_error: None,
             last_error: None,
+            alerts_blocked: None,
             discovery: HashMap::new(),
             ahead: HashMap::new(),
             connection_progress: None,
@@ -825,7 +828,7 @@ impl ClustersModel {
         let (phase, problems) = self.sidebar_read(cluster, &coverage);
         SidebarStatus {
             details: cluster_details(self, cluster, &coverage, phase, problems),
-            muted: RowAlerts::of(self, cluster, &coverage).is_some_and(|alerts| alerts.marked),
+            muted: Alerting::at(self, cluster, &coverage, phase).marked(self),
             phase,
             coverage,
             problems,
@@ -839,13 +842,7 @@ impl ClustersModel {
         coverage: &Coverage,
     ) -> (ReadPhase, Option<ProblemBadge>) {
         let feed = self.current_feed(cluster, coverage);
-        let phase = match coverage {
-            Coverage::Idle | Coverage::NotWatched | Coverage::OffThisSession => {
-                self.first_reads.borrow_mut().0.remove(&cluster.info.name);
-                ReadPhase::Current
-            }
-            _ => coverage.display_phase(self.read_phase(cluster, coverage, feed.as_ref())),
-        };
+        let phase = self.phase_with(cluster, coverage, feed.as_ref());
         // A row that says "unavailable" carries no badge from the feed that stopped.
         let problems = (phase != ReadPhase::TimedOut)
             .then_some(())
@@ -853,6 +850,27 @@ impl ClustersModel {
             .and_then(|feed| self.counts_for(cluster, feed))
             .and_then(ProblemBadge::from_counts);
         (phase, problems)
+    }
+
+    fn phase_with(
+        &self,
+        cluster: &ClusterSummary,
+        coverage: &Coverage,
+        feed: Option<&ClusterTelemetry>,
+    ) -> ReadPhase {
+        match coverage {
+            Coverage::Idle | Coverage::NotWatched | Coverage::OffThisSession => {
+                self.first_reads.borrow_mut().0.remove(&cluster.info.name);
+                ReadPhase::Current
+            }
+            _ => coverage.display_phase(self.read_phase(cluster, coverage, feed)),
+        }
+    }
+
+    /// How far `cluster`'s feed has read it, as its sidebar row says.
+    pub(super) fn phase_of(&self, cluster: &ClusterSummary, coverage: &Coverage) -> ReadPhase {
+        let feed = self.current_feed(cluster, coverage);
+        self.phase_with(cluster, coverage, feed.as_ref())
     }
 
     /// Keep the name separate so status changes never affect matching or recency.
@@ -1561,8 +1579,10 @@ fn cluster_details_without_source(
         Coverage::Connecting { .. } => format!("{}{wait}{problems}{pin}", coverage.label()),
         _ => format!("{state}\n{}{wait}{problems}{pin}", coverage.label()),
     };
-    let alerts = RowAlerts::of(model, cluster, coverage)
-        .map_or_else(String::new, |alerts| format!("\n{}", alerts.text()));
+    let alerts = match Alerting::at(model, cluster, coverage, phase) {
+        Alerting::NotWatched => String::new(),
+        alerts => format!("\nAlerts {}", alerts.words()),
+    };
     let tag_line = model
         .cluster_tag(cluster)
         .map_or_else(String::new, |t| format!("\n{}", cluster_tag::tag_text(t)));

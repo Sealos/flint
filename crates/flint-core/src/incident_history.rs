@@ -12,7 +12,6 @@
 
 // module-tests: incident_history_tests.rs
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -100,9 +99,9 @@ pub struct Incident {
     pub body: String,
     pub delivery: IncidentDelivery,
     pub acknowledged: bool,
-    /// How many times its acknowledgement was undone. Of two copies, the higher says whether it
-    /// is acknowledged.
-    pub undone_acks: u32,
+    /// When it was last acknowledged, or that undone. Of two copies, the later says which.
+    /// `None` if it never was, or by a Flint that did not note it.
+    pub ack_changed: Option<Timestamp>,
     pub snoozed_until: Option<Timestamp>,
     /// Its `cluster` (a fleet summary's `first`) is [`Self::cluster`].
     pub event: AlertEvent,
@@ -135,8 +134,8 @@ struct Record {
     body: String,
     delivery: IncidentDelivery,
     acknowledged: bool,
-    #[serde(default)]
-    undone_acks: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ack_changed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     snoozed_until: Option<String>,
     event: EventRecord,
@@ -221,7 +220,7 @@ impl Record {
             body: incident.body.clone(),
             delivery: incident.delivery,
             acknowledged: incident.acknowledged,
-            undone_acks: incident.undone_acks,
+            ack_changed: incident.ack_changed.map(|at| at.to_string()),
             snoozed_until: incident.snoozed_until.map(|until| until.to_string()),
             event,
         }
@@ -295,6 +294,10 @@ impl Record {
             Some(text) => Some(text.parse().ok()?),
             None => None,
         };
+        let ack_changed = match self.ack_changed {
+            Some(text) => Some(text.parse().ok()?),
+            None => None,
+        };
         let at = self.raised_at.parse().ok()?;
         let history = IncidentHistory {
             first_seen: self
@@ -331,7 +334,7 @@ impl Record {
             body: self.body,
             delivery: self.delivery,
             acknowledged: self.acknowledged,
-            undone_acks: self.undone_acks,
+            ack_changed,
             snoozed_until,
             event,
         })
@@ -364,7 +367,8 @@ fn alert_of(event: &AlertEvent) -> Option<&Alert> {
 }
 
 /// Keep notification ids and acknowledgement state separate. Each raise in an
-/// episode gets its resolution, even when it came from another process.
+/// episode gets its resolution, even when it came from another process. A raise that says itself
+/// when it was over keeps that: its recovery had no event of its own, or that aged out.
 fn track(incidents: &mut [Incident]) {
     let mut groups = HashMap::new();
     for (index, incident) in incidents.iter().enumerate() {
@@ -376,29 +380,47 @@ fn track(incidents: &mut [Incident]) {
         }
     }
     let groups: Vec<_> = groups.into_values().collect();
-    for indices in groups {
+    for mut indices in groups {
+        let raised = |i: &Incident| matches!(i.event, AlertEvent::Raised(_));
+        // One pass can find a problem recovered and there again: its recovery came first, as a
+        // problem is only over after a while.
+        indices.sort_by_key(|&index| (incidents[index].at, raised(&incidents[index])));
         // The first retained record can carry information from before the cutoff.
-        let first = &incidents[indices[0]];
-        let mut history = first.history;
+        let mut history = incidents[indices[0]].history;
         history.resolved_at = None;
+        // The raises of the episode, and when the latest of them says it was over.
         let mut start = 0;
+        let mut over: Option<Timestamp> = None;
         for (pos, &index) in indices.iter().enumerate() {
-            let item = &incidents[index];
-            if matches!(item.event, AlertEvent::Raised(_)) {
+            let (at, own) = (incidents[index].at, incidents[index].history.resolved_at);
+            if raised(&incidents[index]) {
+                if over.is_some_and(|over| over <= at) {
+                    history.resolved_at = over;
+                    for &earlier in &indices[start..pos] {
+                        incidents[earlier].history = history;
+                    }
+                    start = pos;
+                    over = None;
+                }
                 if history.resolved_at.take().is_some() {
                     history.recurrence_count = history.recurrence_count.saturating_add(1);
                 }
-                history.last_seen = item.at;
+                history.last_seen = at;
+                over = over.max(own.filter(|over| *over >= at));
             } else {
-                history.resolved_at = Some(item.at);
-                for &raised in &indices[start..=pos] {
-                    incidents[raised].history = history;
+                history.resolved_at = Some(at);
+                for &earlier in &indices[start..=pos] {
+                    incidents[earlier].history = history;
                 }
                 start = pos + 1;
+                over = None;
             }
         }
-        for &raised in &indices[start..] {
-            incidents[raised].history = history;
+        if start < indices.len() {
+            history.resolved_at = over;
+            for &earlier in &indices[start..] {
+                incidents[earlier].history = history;
+            }
         }
     }
 }
@@ -627,28 +649,40 @@ fn merged(held: &HashSet<String>, ours: Vec<Incident>, theirs: Vec<Incident>) ->
             .filter(|other| !held.contains(&other.id)),
     );
     // One order whatever the map gave, for incidents of one instant.
-    merged.sort_by(|a, b| a.id.cmp(&b.id));
+    merged.sort_by(|a, b| in_run(&a.id).cmp(&in_run(&b.id)));
     merged
 }
 
-/// Of two copies of one incident, the one changed more often. Either copy's acknowledgement
-/// counts, unless the other undid it since.
+/// An incident's ID as its run and its number there, which order the incidents of one run. The
+/// number has no leading zeros, so the text alone would put the tenth before the ninth.
+fn in_run(id: &str) -> (&str, u64, &str) {
+    id.rsplit_once('-')
+        .and_then(|(run, number)| Some((run, number.parse().ok()?, id)))
+        .unwrap_or((id, 0, id))
+}
+
+/// Of two copies of one incident, the one changed more often. Whether it is acknowledged is as the
+/// later change of that says. Without both times either copy's acknowledgement counts. A recovery
+/// is never taken back, so either copy's counts too.
 fn newer(ours: Incident, theirs: Incident) -> Incident {
-    let acknowledged = match ours.undone_acks.cmp(&theirs.undone_acks) {
-        Ordering::Greater => ours.acknowledged,
-        Ordering::Less => theirs.acknowledged,
-        Ordering::Equal => ours.acknowledged || theirs.acknowledged,
+    let either = ours.acknowledged || theirs.acknowledged;
+    let acknowledged = match (ours.ack_changed, theirs.ack_changed) {
+        (Some(a), Some(b)) if a > b => ours.acknowledged,
+        (Some(a), Some(b)) if a < b => theirs.acknowledged,
+        _ => either,
     };
-    let undone_acks = ours.undone_acks.max(theirs.undone_acks);
+    let ack_changed = ours.ack_changed.max(theirs.ack_changed);
     let recording = ours.recording.or(theirs.recording);
+    let resolved_at = ours.history.resolved_at.or(theirs.history.resolved_at);
     let mut newer = if theirs.revision > ours.revision {
         theirs
     } else {
         ours
     };
     newer.acknowledged = acknowledged;
-    newer.undone_acks = undone_acks;
+    newer.ack_changed = ack_changed;
     newer.recording = newer.recording.or(recording);
+    newer.history.resolved_at = newer.history.resolved_at.or(resolved_at);
     if acknowledged {
         newer.snoozed_until = None;
     }

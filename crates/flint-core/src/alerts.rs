@@ -878,6 +878,8 @@ impl RateWindow {
 #[derive(Clone, Debug)]
 struct ClusterState {
     tracked: HashMap<Arc<AlertKey>, Tracked>,
+    /// The groups that recovered with no event of their own and were not taken yet.
+    recovered: Vec<AlertKey>,
     /// The kinds of problem that have had their first check.
     baselined: HashSet<ProblemKind>,
     /// Targets that could not be verified when their kind had its first check: a problem found
@@ -1094,6 +1096,7 @@ impl ClusterState {
     fn new(now: Timestamp) -> Self {
         Self {
             tracked: HashMap::new(),
+            recovered: Vec::new(),
             baselined: HashSet::new(),
             baseline_pending: HashSet::new(),
             baseline_partial: HashSet::new(),
@@ -1342,6 +1345,17 @@ impl AlertEngine {
         }
     }
 
+    /// The groups of `cluster` that recovered since this was last asked without a
+    /// [`AlertEvent::Resolved`]: told only in a summary, or present since the first check. An
+    /// earlier alert about one, of this run or another, is over. It comes before the events of the
+    /// same pass.
+    pub fn take_recovered(&mut self, cluster: &str) -> Vec<AlertKey> {
+        self.clusters
+            .get_mut(cluster)
+            .map(|state| std::mem::take(&mut state.recovered))
+            .unwrap_or_default()
+    }
+
     /// What the app-wide budget held back, at most once per window. Call after each full pass.
     pub fn take_fleet_summary(&mut self, now: Timestamp) -> Option<AlertEvent> {
         self.fleet.roll(now, &self.config);
@@ -1456,6 +1470,7 @@ impl AlertEngine {
         let resolved = update_tracked(state, &seen, &coverage, &unverified, now, config.cooldown);
         for (key, entry) in resolved {
             if !entry.raised {
+                state.recovered.push(key);
                 continue;
             }
             if state.window.resolved < config.burst_limit && self.fleet.take_resolved(&config) {
@@ -1463,6 +1478,7 @@ impl AlertEngine {
                 events.push(AlertEvent::Resolved(alert(cluster, key, &entry)));
             } else {
                 state.window.pending_resolved += 1;
+                state.recovered.push(key);
             }
         }
 

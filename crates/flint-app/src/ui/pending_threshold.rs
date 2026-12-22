@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use super::clusters::ClustersModel;
 use super::registry;
+use super::shown_server::{ShownServer, still_shown};
 
 const METRIC: ThresholdMetric = ThresholdMetric::PendingPodSeconds;
 
@@ -26,6 +27,9 @@ pub struct SetPendingThreshold {
     pub cluster: Option<String>,
     #[serde(default)]
     pub seconds: Option<u32>,
+    /// From a menu: the change is refused if the context shows another server since.
+    #[serde(skip)]
+    shown: Option<ShownServer>,
 }
 
 /// `90 seconds`, `1 minute`, `2 hours`.
@@ -52,6 +56,8 @@ struct ClusterChoice {
     id: String,
     /// Its name as shown.
     shown: String,
+    /// The server the menu was drawn for.
+    server: Option<ShownServer>,
     own: Option<u32>,
 }
 
@@ -65,6 +71,7 @@ impl PendingChoices {
         let cluster = cluster.map(|(id, server, shown)| ClusterChoice {
             id: id.to_owned(),
             shown,
+            server: None,
             own: settings
                 .thresholds
                 .clusters
@@ -80,10 +87,19 @@ impl PendingChoices {
         let cluster = cluster.and_then(|cluster| {
             let summary = model.clusters.iter().find(|c| c.info.name == cluster)?;
             let server = summary.info.server.as_deref()?;
-            let name = summary.info.name.as_str();
-            Some((name, server, model.names().exact(name)))
+            Some((summary, server))
         });
-        Self::of_settings(&model.settings, cluster)
+        let mut choices = Self::of_settings(
+            &model.settings,
+            cluster.map(|(summary, server)| {
+                let name = summary.info.name.as_str();
+                (name, server, model.names().exact(name))
+            }),
+        );
+        if let (Some(choice), Some((summary, _))) = (&mut choices.cluster, cluster) {
+            choice.server = Some(ShownServer::of(summary));
+        }
+        choices
     }
 
     /// The value in force where the menu was opened.
@@ -118,6 +134,7 @@ pub(super) fn submenu(
                     .on_click(registry::on_click(SetPendingThreshold {
                         cluster: None,
                         seconds: Some(seconds),
+                        shown: None,
                     })),
             );
         }
@@ -133,6 +150,7 @@ pub(super) fn submenu(
             .on_click(registry::on_click(SetPendingThreshold {
                 cluster: Some(cluster.id.clone()),
                 seconds: None,
+                shown: cluster.server.clone(),
             })),
         );
         for seconds in PRESETS {
@@ -142,6 +160,7 @@ pub(super) fn submenu(
                     .on_click(registry::on_click(SetPendingThreshold {
                         cluster: Some(cluster.id.clone()),
                         seconds: Some(seconds),
+                        shown: cluster.server.clone(),
                     })),
             );
         }
@@ -153,17 +172,23 @@ pub(super) fn submenu(
 pub(super) fn install(model: &Entity<ClustersModel>, cx: &mut App) {
     let model = model.clone();
     cx.on_action(move |action: &SetPendingThreshold, cx| {
-        model.update(cx, |model, _| {
+        model.update(cx, |model, cx| {
             // An override is bound to the server the context points to now; without one there
             // is nothing to bind it to.
             let pin = match &action.cluster {
                 None => None,
                 Some(id) => {
-                    let server = model
-                        .clusters
-                        .iter()
-                        .find(|c| c.info.name == *id)
-                        .and_then(|c| c.info.server.clone());
+                    let label = model.names().exact(id);
+                    let shown = action.shown.as_ref();
+                    let what = "Pending Pods setting";
+                    let server = match still_shown(&model.clusters, id, &label, shown, what) {
+                        Ok(summary) => summary.and_then(|c| c.info.server.clone()),
+                        Err(why) => {
+                            model.last_error = Some(why);
+                            cx.notify();
+                            return;
+                        }
+                    };
                     let Some(server) = server else {
                         return;
                     };
@@ -212,5 +237,37 @@ mod tests {
         assert_eq!(elsewhere.title(), "Pending Pods: after 2 minutes");
         let none = PendingChoices::of_settings(&Settings::default(), None);
         assert_eq!(none.title(), "Pending Pods: after 5 minutes");
+    }
+
+    // A menu left open while the context came to show another server changes nothing there.
+    #[gpui_kit::test]
+    async fn a_change_for_another_server_is_refused(cx: &mut gpui_kit::TestAppContext) {
+        use super::{SetPendingThreshold, ShownServer};
+        use crate::ui::support_tests::open_workspace;
+
+        let dir = tempfile::tempdir().unwrap();
+        let t = open_workspace(cx, dir.path()).await;
+        cx.update(|cx| super::install(&t.model, cx));
+        let shown = t.model.update(cx, |model, _| {
+            let choices = PendingChoices::of(model, Some("kind-beta"));
+            let shown = choices.cluster.unwrap().server.unwrap();
+            let beta = (model.clusters.iter_mut())
+                .find(|c| c.info.name == "kind-beta")
+                .unwrap();
+            assert_eq!(shown, ShownServer::of(beta));
+            beta.info.server = Some("https://fallback.example".into());
+            shown
+        });
+        cx.update(|cx| {
+            cx.dispatch_action(&SetPendingThreshold {
+                cluster: Some("kind-beta".into()),
+                seconds: Some(30),
+                shown: Some(shown),
+            });
+        });
+        cx.run_until_parked();
+        let error = t.model.read_with(cx, |model, _| model.last_error.clone());
+        assert!(error.is_some_and(|e| e.contains("changed since the menu")));
+        assert!(!t.settings_toml().contains("pending_pod_seconds"));
     }
 }

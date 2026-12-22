@@ -258,12 +258,21 @@ impl Judged {
     }
 }
 
+/// What a pass has to say about one cluster.
+#[derive(Clone, Debug)]
+enum Change {
+    /// To enter and send.
+    Tell(AlertEvent),
+    /// Recovered with no event of its own: the inbox marks its alerts, and nothing is sent.
+    Recovered(AlertKey),
+}
+
 /// What a pass found.
 #[derive(Default)]
 struct Found {
     /// What to report of each cluster and when it was read, in the order to report it. A message
     /// about several clusters is with the first of them.
-    events: Vec<(Arc<str>, AlertEvent, Timestamp)>,
+    changes: Vec<(Arc<str>, Change, Timestamp)>,
     /// Clusters the last reading could check for every kind of problem.
     checked: BTreeSet<Arc<str>>,
     /// The tag of each alert in the inbox whose problem is suppressed.
@@ -436,10 +445,13 @@ impl AlertJudge {
                 // Its expected outage ended unreported, or it was never admitted.
                 self.origins.remove(&input.cluster);
             }
-            let events = events.into_iter();
-            found
-                .events
-                .extend(events.map(|event| (Arc::clone(&input.cluster), event, now)));
+            // First: a problem that recovered can be there again in the same pass.
+            let recovered = self
+                .engine_of(&input.cluster)
+                .take_recovered(&input.cluster);
+            let changes = (recovered.into_iter().map(Change::Recovered))
+                .chain(events.into_iter().map(Change::Tell));
+            (found.changes).extend(changes.map(|change| (Arc::clone(&input.cluster), change, now)));
         }
         #[cfg(test)]
         assert!(!self.panics, "a pass made to fail");
@@ -451,7 +463,7 @@ impl AlertJudge {
                 _ => continue,
             };
             let cluster = Arc::clone(cluster);
-            (found.events).extend(event.map(|event| (cluster, event, now)));
+            (found.changes).extend(event.map(|event| (cluster, Change::Tell(event), now)));
         }
     }
 
@@ -706,9 +718,17 @@ impl AlertTracker {
         }
         let clusters = judged.seen.view.by_cluster();
         let mut sent = Vec::new();
-        for (cluster, event, now) in found.events {
+        for (cluster, change, now) in found.changes {
             let Some(of) = clusters.get(&*cluster) else {
                 continue;
+            };
+            let event = match change {
+                Change::Tell(event) => event,
+                Change::Recovered(key) => {
+                    let server = of.origin.pin.server.as_deref();
+                    self.recovered(&cluster, server, &key, now);
+                    continue;
+                }
             };
             let notification = self.enter(event, &of.origin, &of.label, of.deliver, now);
             sent.extend(of.deliver.then_some(notification));

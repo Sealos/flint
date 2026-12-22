@@ -470,6 +470,8 @@ impl Workspace {
     pub(in crate::ui) fn open_alerts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_fleet_page(window, cx);
         self.home.alerts.get_or_insert_default();
+        // Alerts says when the webhooks can't be sent to, so look again, however it was opened.
+        crate::ui::alert_webhook::reload(cx).detach();
         self.home.recordings_dirty = true;
         self.refresh_home(cx);
         cx.notify();
@@ -517,7 +519,7 @@ impl Workspace {
         }
     }
 
-    fn record_last_looked(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn record_last_looked(&mut self, cx: &mut Context<Self>) {
         if self.has_unacknowledged_since(cx) {
             return;
         }
@@ -543,11 +545,15 @@ impl Workspace {
         self.ui_state.set_last_looked_at(Some(now))
     }
 
-    fn has_unacknowledged_since(&self, cx: &App) -> bool {
+    pub(in crate::ui) fn has_unacknowledged_since(&self, cx: &App) -> bool {
         let Some(alerts) = cx.try_global::<super::super::alert_center::Alerts>() else {
             return false;
         };
         let cutoff = self.home.since_last_looked;
+        // Acknowledged a moment ago, they can still come back.
+        if crate::ui::alert_center::undo::offered(cx) {
+            return true;
+        }
         alerts.0.read(cx).recent_alerts().any(|alert| {
             !alert.acknowledged
                 && alert.snoozed_until.is_none()

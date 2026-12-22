@@ -2,8 +2,9 @@
 //! header's Alerts button, Home, the sidebar and Settings > Alerts.
 //!
 //! The watched clusters are those Home calls watched ([`super::home::plan`]): kept watching, or read as
-//! the selected cluster or an open set's member. Whether one posts alerts is its own choice, else
-//! the global one, and nothing posts while `settings.toml` cannot be read.
+//! the selected cluster or an open set's member. [`Alerting`] is the only place that decides
+//! whether one alerts: by its own choice, else the global one, and only while something reads it and
+//! the system shows what Flint posts. Nothing posts while `settings.toml` cannot be read.
 
 // module-tests: alert_reach_tests.rs
 
@@ -25,16 +26,6 @@ pub(super) fn global_on(model: &ClustersModel) -> bool {
             .is_on()
 }
 
-/// Whether `cluster` posts desktop alerts by the settings in force.
-pub(super) fn alerts_on(model: &ClustersModel, cluster: &ClusterSummary) -> bool {
-    model.settings_error.is_none()
-        && model.settings.alerts_on_while(
-            &cluster.info.name,
-            cluster.info.server.as_deref(),
-            model.any_kept_watching(),
-        )
-}
-
 /// Whether `cluster`'s own choice turns its alerts off.
 fn off_by_choice(settings: &Settings, cluster: &ClusterSummary) -> bool {
     settings.cluster_alerts_choice(&cluster.info.name, cluster.info.server.as_deref())
@@ -48,119 +39,29 @@ fn watched(model: &ClustersModel, cluster: &ClusterSummary, coverage: &Coverage)
             .is_some_and(|view| view.status != KeepWatching::Off)
 }
 
-/// What the sidebar says of a watched cluster's alerts.
+/// Whether a new problem on a cluster posts a notification now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RowAlerts {
-    pub on: bool,
-    /// Off by its own choice while alerts are on in general: the row is marked.
-    pub marked: bool,
-}
-
-impl RowAlerts {
-    /// `None` for a cluster that is not watched: it has no alerts to be on or off.
-    pub(super) fn of(
-        model: &ClustersModel,
-        cluster: &ClusterSummary,
-        coverage: &Coverage,
-    ) -> Option<Self> {
-        watched(model, cluster, coverage).then(|| Self {
-            on: alerts_on(model, cluster),
-            marked: global_on(model) && off_by_choice(&model.settings, cluster),
-        })
-    }
-
-    /// Its line in the row's tooltip.
-    pub(super) fn text(self) -> &'static str {
-        if self.on { "Alerts on" } else { "Alerts off" }
-    }
-}
-
-/// A watched cluster and whether it posts alerts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct WatchedCluster {
-    pub cluster: String,
-    /// Its name as shown.
-    pub shown: String,
-    pub on: bool,
-}
-
-/// The alert setting of every watched cluster.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Reach {
-    /// Alerts are on for clusters without a choice of their own.
-    pub global: bool,
-    /// In sidebar order.
-    pub watched: Vec<WatchedCluster>,
-}
-
-impl Reach {
-    pub(super) fn of(model: &ClustersModel) -> Self {
-        let ids: Vec<&str> = (model.clusters.iter())
-            .filter(|cluster| watched(model, cluster, &model.coverage(cluster)))
-            .map(|cluster| cluster.info.name.as_str())
-            .collect();
-        Self::over(model, ids)
-    }
-
-    /// [`Self::of`], with the watched clusters already known.
-    pub(super) fn over<'a>(
-        model: &ClustersModel,
-        watched: impl IntoIterator<Item = &'a str>,
-    ) -> Self {
-        let names = model.names();
-        let watched = watched
-            .into_iter()
-            .filter_map(|id| model.clusters.iter().find(|c| c.info.name == id))
-            .map(|cluster| WatchedCluster {
-                cluster: cluster.info.name.clone(),
-                shown: names.exact(&cluster.info.name),
-                on: alerts_on(model, cluster),
-            })
-            .collect();
-        Self {
-            global: global_on(model),
-            watched,
-        }
-    }
-
-    fn on(&self) -> usize {
-        self.watched.iter().filter(|cluster| cluster.on).count()
-    }
-
-    /// The watched clusters that post no alerts, named only while others would lead one to
-    /// expect them: with alerts off everywhere the header says it.
-    pub(super) fn muted(&self) -> impl Iterator<Item = &WatchedCluster> {
-        let expected = self.global || self.on() > 0;
-        (self.watched.iter()).filter(move |cluster| expected && !cluster.on)
-    }
-
-    pub(super) fn is_muted(&self, cluster: &str) -> bool {
-        self.muted().any(|muted| muted.cluster == cluster)
-    }
-
-    /// The header's words on a page about every cluster.
-    pub(super) fn header(&self) -> String {
-        let (on, all) = (self.on(), self.watched.len());
-        match (self.global, all) {
-            (true, 0) => "Alerts: on, no cluster watched".to_owned(),
-            (false, _) if on == 0 => "Alerts: off".to_owned(),
-            _ if on == all => "Alerts: on".to_owned(),
-            _ => format!("Alerts on for {on} of {all} watched"),
-        }
-    }
-}
-
-/// Why a watched cluster will not alert.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Silence {
+pub(super) enum Alerting {
+    /// Nothing looks for its problems.
+    NotWatched,
     /// Its own choice, or the default it follows.
     Off {
         own: bool,
     },
+    /// Its setting is on, and it will not work now.
+    But(Silence),
+    On,
+}
+
+/// Why alerts that are on will not work now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Silence {
     SignIn,
     Paused,
     Starting,
     Unavailable,
+    /// What keeps every alert from being shown ([`ClustersModel::alerts_blocked`]).
+    Blocked(&'static str),
 }
 
 impl Silence {
@@ -188,12 +89,81 @@ impl Silence {
 
     pub(super) fn text(self) -> &'static str {
         match self {
+            Self::SignIn => "sign-in needed",
+            Self::Paused => "watching is paused",
+            Self::Starting => "still starting",
+            Self::Unavailable => "it can't be checked now",
+            Self::Blocked(why) => why,
+        }
+    }
+}
+
+impl Alerting {
+    pub(super) fn of(model: &ClustersModel, cluster: &ClusterSummary) -> Self {
+        let coverage = model.coverage(cluster);
+        if !watched(model, cluster, &coverage) {
+            return Self::NotWatched;
+        }
+        let phase = model.phase_of(cluster, &coverage);
+        Self::at(model, cluster, &coverage, phase)
+    }
+
+    /// [`Self::of`] the cluster called `cluster`.
+    pub(super) fn named(model: &ClustersModel, cluster: &str) -> Self {
+        (model.clusters.iter())
+            .find(|c| c.info.name == cluster)
+            .map_or(Self::NotWatched, |cluster| Self::of(model, cluster))
+    }
+
+    /// [`Self::of`], with its state and read phase already known.
+    pub(super) fn at(
+        model: &ClustersModel,
+        cluster: &ClusterSummary,
+        coverage: &Coverage,
+        phase: ReadPhase,
+    ) -> Self {
+        if !watched(model, cluster, coverage) {
+            return Self::NotWatched;
+        }
+        let on = model.settings_error.is_none()
+            && model.settings.alerts_on_while(
+                &cluster.info.name,
+                cluster.info.server.as_deref(),
+                model.any_kept_watching(),
+            );
+        if !on {
+            return Self::Off {
+                own: off_by_choice(&model.settings, cluster),
+            };
+        }
+        Silence::unread(coverage, phase)
+            .or(model.alerts_blocked.map(Silence::Blocked))
+            .map_or(Self::On, Self::But)
+    }
+
+    /// Whether its setting is on, working now or not.
+    pub(super) fn wanted(self) -> bool {
+        matches!(self, Self::On | Self::But(_))
+    }
+
+    /// `on`, `on, but …`, `off` or that it is not watched. Never plain `on` while it will not work.
+    pub(super) fn words(self) -> String {
+        match self {
+            Self::On => "on".to_owned(),
+            Self::But(why) => format!("on, but {}", why.text()),
+            Self::Off { .. } => "off".to_owned(),
+            Self::NotWatched => "off: not watched".to_owned(),
+        }
+    }
+
+    /// Why it will not alert, for the list in Settings.
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::On => "",
+            Self::But(why) => why.text(),
             Self::Off { own: true } => "alerts off by its own setting",
             Self::Off { own: false } => "alerts off by default",
-            Self::SignIn => "sign-in needed",
-            Self::Paused => "paused: a kubeconfig file defining it can't be read",
-            Self::Starting => "starting: not checked yet",
-            Self::Unavailable => "unavailable: it can't be checked now",
+            Self::NotWatched => "not watched",
         }
     }
 
@@ -201,76 +171,137 @@ impl Silence {
     pub(super) fn fixed_in_settings(self) -> bool {
         matches!(self, Self::Off { .. })
     }
+
+    /// Whether the sidebar marks the row of `cluster`: off by its own choice while alerts are on
+    /// in general.
+    pub(super) fn marked(self, model: &ClustersModel) -> bool {
+        self == Self::Off { own: true } && global_on(model)
+    }
 }
 
-/// A watched cluster that will not alert.
+/// The header's words for several clusters in `states`, called `noun` together.
+pub(super) fn several(
+    states: &[Alerting],
+    global: bool,
+    blocked: Option<&'static str>,
+    noun: &str,
+) -> String {
+    let on = states.iter().filter(|s| **s == Alerting::On).count();
+    let wanted = states.iter().any(|s| s.wanted());
+    match (states.len(), blocked) {
+        (0, _) if global => "Alerts: on, but no cluster is watched".to_owned(),
+        _ if !wanted && !global => "Alerts: off".to_owned(),
+        (_, Some(why)) if wanted => format!("Alerts: on, but {why}"),
+        (all, _) if on == all => "Alerts: on".to_owned(),
+        (all, _) => format!("Alerts on for {on} of {all} {noun}"),
+    }
+}
+
+/// A watched cluster and whether it alerts.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Silent {
+pub(super) struct WatchedCluster {
     pub cluster: String,
+    /// Its name as shown.
     pub shown: String,
-    pub why: Silence,
+    pub state: Alerting,
 }
 
-/// What Settings > Alerts says of the watched clusters.
+/// Whether each watched cluster alerts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Report {
-    pub watched: usize,
-    pub silent: Vec<Silent>,
+pub(super) struct Reach {
+    /// Alerts are on for clusters without a choice of their own.
+    pub global: bool,
     /// What stops every alert, whatever a cluster's own state.
     pub blocked: Option<&'static str>,
+    /// In sidebar order.
+    pub watched: Vec<WatchedCluster>,
 }
 
-impl Report {
-    pub(super) fn of(model: &ClustersModel, blocked: Option<&'static str>) -> Self {
-        let reach = Reach::of(model);
-        let silent = (reach.watched.iter())
-            .filter_map(|item| {
-                let cluster = (model.clusters.iter()).find(|c| c.info.name == item.cluster)?;
-                let why = if item.on {
-                    let status = model.sidebar_status(cluster);
-                    Silence::unread(&status.coverage, status.phase)?
-                } else {
-                    Silence::Off {
-                        own: off_by_choice(&model.settings, cluster),
-                    }
-                };
-                Some(Silent {
-                    cluster: item.cluster.clone(),
-                    shown: item.shown.clone(),
-                    why,
-                })
+impl Reach {
+    pub(super) fn of(model: &ClustersModel) -> Self {
+        Self::among(model, model.clusters.iter())
+    }
+
+    /// [`Self::of`], with the watched clusters already known.
+    pub(super) fn over<'a>(
+        model: &ClustersModel,
+        watched: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let find = |id: &str| model.clusters.iter().find(|c| c.info.name == id);
+        Self::among(model, watched.into_iter().filter_map(find))
+    }
+
+    fn among<'a>(
+        model: &ClustersModel,
+        clusters: impl Iterator<Item = &'a ClusterSummary>,
+    ) -> Self {
+        let names = model.names();
+        let watched = clusters
+            .map(|cluster| (cluster, Alerting::of(model, cluster)))
+            .filter(|(_, state)| *state != Alerting::NotWatched)
+            .map(|(cluster, state)| WatchedCluster {
+                cluster: cluster.info.name.clone(),
+                shown: names.exact(&cluster.info.name),
+                state,
             })
             .collect();
         Self {
-            watched: reach.watched.len(),
-            silent,
-            blocked,
+            global: global_on(model),
+            blocked: model.alerts_blocked,
+            watched,
         }
     }
 
-    /// The app's report, by the settings saved. `None` in a window without a running center, and
-    /// while `settings.toml` cannot be read, which the section says itself.
+    /// The watched clusters that will not alert for a reason of their own, named only while
+    /// others would lead one to expect them: with alerts off everywhere the header says it.
+    pub(super) fn exceptions(&self) -> impl Iterator<Item = &WatchedCluster> {
+        let expected = self.global || self.watched.iter().any(|c| c.state.wanted());
+        (self.watched.iter()).filter(move |cluster| expected && has_own_reason(cluster.state))
+    }
+
+    /// Whether `cluster`'s setting is off while others' are on.
+    pub(super) fn is_muted(&self, cluster: &str) -> bool {
+        self.exceptions()
+            .any(|c| c.cluster == cluster && matches!(c.state, Alerting::Off { .. }))
+    }
+
+    /// The header's words on a page about every cluster.
+    pub(super) fn header(&self) -> String {
+        let states: Vec<Alerting> = self.watched.iter().map(|c| c.state).collect();
+        several(&states, self.global, self.blocked, "watched")
+    }
+
+    /// What Settings > Alerts says of them.
+    pub(super) fn report(&self) -> String {
+        let all = self.watched.len();
+        let noun = if all == 1 { "cluster" } else { "clusters" };
+        let on = (self.watched.iter())
+            .filter(|c| c.state == Alerting::On)
+            .count();
+        match self.blocked {
+            _ if all == 0 => "No cluster is watched, so none will alert.".to_owned(),
+            Some(why) => format!("0 of {all} watched {noun} will alert: {why}."),
+            None => format!("{on} of {all} watched {noun} will alert."),
+        }
+    }
+
+    /// The watched clusters Settings names, each with its own reason not to alert.
+    pub(super) fn silent(&self) -> impl Iterator<Item = &WatchedCluster> {
+        (self.watched.iter()).filter(|cluster| has_own_reason(cluster.state))
+    }
+
+    /// The app's, by the settings saved. `None` in a window without a running center, and while
+    /// `settings.toml` cannot be read, which the section says itself.
     pub(super) fn from_app(cx: &App) -> Option<Self> {
         let center = cx.try_global::<Alerts>()?.0.read(cx);
         let model = center.model().read(cx);
-        (model.settings_error.is_none()).then(|| Self::of(model, center.blocked()))
+        (model.settings_error.is_none()).then(|| Self::of(model))
     }
+}
 
-    pub(super) fn text(&self) -> String {
-        let noun = if self.watched == 1 {
-            "cluster"
-        } else {
-            "clusters"
-        };
-        match (self.watched, self.blocked) {
-            (0, _) => "No cluster is watched, so none will alert.".to_owned(),
-            (all, Some(why)) => format!("0 of {all} watched {noun} will alert: {why}."),
-            (all, None) => format!(
-                "{} of {all} watched {noun} will alert.",
-                all - self.silent.len()
-            ),
-        }
-    }
+/// Whether `state` keeps a cluster from alerting for a reason that is its own, not every one's.
+fn has_own_reason(state: Alerting) -> bool {
+    !matches!(state, Alerting::On | Alerting::But(Silence::Blocked(_)))
 }
 
 #[cfg(test)]

@@ -2530,3 +2530,26 @@ fn a_pass_over_a_copy_leaves_the_original_as_it_was() {
     assert_eq!(look(&mut engine, 12, &bad), dropped);
     assert!(look(&mut engine, 13, &bad).is_empty());
 }
+
+#[test]
+fn a_recovery_with_no_event_of_its_own_is_still_named() {
+    let mut engine = AlertEngine::new(config());
+    let mut pass = |minute: i64, names: &[&str]| {
+        let problems: Vec<Problem> = names.iter().map(|name| node(name)).collect();
+        let snapshot = ClusterSnapshot::complete(&problems);
+        let events = engine.observe(&cluster(), at(minute), snapshot).unwrap();
+        let resolved = (events.iter())
+            .filter(|event| matches!(event, AlertEvent::Resolved(_)))
+            .count();
+        (resolved, engine.take_recovered(CLUSTER))
+    };
+    // `old` is there at the first check. The burst limit lets three recoveries be told.
+    assert_eq!(pass(0, &["old"]), (0, vec![]));
+    pass(1, &["old", "a", "b", "c"]);
+    pass(7, &["old", "a", "b", "c", "d"]);
+    assert_eq!(pass(8, &[]), (0, vec![]), "clear for too short a time");
+    let (told, named) = pass(18, &[]);
+    assert_eq!((told, named.len()), (3, 2), "{named:?}");
+    assert!(named.contains(&key_of(&node("old"))));
+    assert_eq!(pass(19, &[]), (0, vec![]), "each once");
+}

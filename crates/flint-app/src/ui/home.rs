@@ -729,7 +729,7 @@ pub(super) struct WatchedCard<'a> {
     /// Why its card shows no values, or a note beside carried ones: a connection issue
     /// ([`unreachable_text`]) or a blocked cluster whose current card has not arrived yet.
     pub unreachable: Option<String>,
-    /// It posts no alerts, while others do ([`super::alert_reach::Reach::muted`]).
+    /// Its alerts are off while others' are on ([`super::alert_reach::Reach::is_muted`]).
     pub alerts_off: bool,
 }
 

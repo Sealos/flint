@@ -13,7 +13,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
 use gpui_kit::*;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 
 use super::{AcknowledgeAllAlerts, AlertCenter, AlertTracker, Alerts, RecentAlert};
@@ -31,6 +31,24 @@ pub struct UndoAcknowledgeAlerts;
 /// What one bulk acknowledgement changed: each alert's ID and the snooze it ended.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Acknowledged(Vec<(String, Option<Timestamp>)>);
+
+/// What is said of the last bulk acknowledgement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum Offer {
+    #[default]
+    None,
+    /// It can be undone.
+    Undo(Acknowledged),
+    /// It was undone, and this many of all alerts did not come back.
+    Missing { missing: usize, all: usize },
+}
+
+/// A time to note a change to an acknowledgement at, after `last`: the later of two changes counts,
+/// and a clock set back must not make this one the earlier.
+pub(super) fn later(last: Option<Timestamp>) -> Timestamp {
+    let now = Timestamp::now();
+    last.map_or(now, |last| now.max(last + SignedDuration::from_millis(1)))
+}
 
 impl AlertTracker {
     /// Acknowledges the alerts of `shown` as they are now.
@@ -68,28 +86,38 @@ impl AlertTracker {
             if alert.acknowledged || !chosen(alert) {
                 continue;
             }
-            done.push((alert.id.clone(), alert.snoozed_until.take()));
-            alert.acknowledged = true;
-            alert.changed();
+            let snoozed_until = alert.set_acknowledged(true);
+            done.push((alert.id.clone(), snoozed_until));
         }
+        self.undoable = done.iter().map(|(id, _)| id.clone()).collect();
         Acknowledged(done)
     }
 
-    /// Makes the alerts of `done` new again, and snoozed again where the snooze still runs.
-    pub(super) fn undo_acknowledge(&mut self, done: Acknowledged, now: Timestamp) {
+    /// Makes the alerts of `done` new again, and snoozed again where the snooze still runs, those
+    /// that wait for their context's server included. Returns how many are not there any more.
+    pub(super) fn undo_acknowledge(&mut self, done: Acknowledged, now: Timestamp) -> usize {
+        self.undoable.clear();
         let mut done: HashMap<String, Option<Timestamp>> = done.0.into_iter().collect();
+        let running = |until: Option<Timestamp>| until.filter(|until| *until > now);
         for alert in &mut self.recent {
-            let Some(snoozed_until) = done.remove(&alert.id) else {
-                continue;
-            };
-            if !alert.acknowledged {
-                continue;
+            if let Some(snoozed_until) = done.remove(&alert.id)
+                && alert.acknowledged
+            {
+                alert.set_acknowledged(false);
+                alert.snoozed_until = running(snoozed_until);
             }
-            alert.acknowledged = false;
-            alert.undone_acks = alert.undone_acks.saturating_add(1);
-            alert.snoozed_until = snoozed_until.filter(|until| *until > now);
-            alert.changed();
         }
+        for incident in &mut self.waiting {
+            if let Some(snoozed_until) = done.remove(&incident.id)
+                && incident.acknowledged
+            {
+                incident.acknowledged = false;
+                incident.ack_changed = Some(later(incident.ack_changed));
+                incident.snoozed_until = running(snoozed_until);
+                incident.revision = incident.revision.saturating_add(1);
+            }
+        }
+        done.len()
     }
 }
 
@@ -99,11 +127,17 @@ impl AlertCenter {
         if done.0.is_empty() {
             return;
         }
-        self.undo = Some(done);
+        self.offer(Offer::Undo(done), cx);
+    }
+
+    /// Shows `offer` for [`UNDO_TIME`].
+    fn offer(&mut self, offer: Offer, cx: &mut Context<Self>) {
+        self.undo = offer;
         self._undo = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(UNDO_TIME).await;
             let _ = this.update(cx, |this, cx| {
-                this.undo = None;
+                this.undo = Offer::None;
+                this.tracker.undoable.clear();
                 cx.notify();
             });
         });
@@ -111,23 +145,39 @@ impl AlertCenter {
     }
 
     pub(super) fn undo_acknowledge(&mut self, cx: &mut Context<Self>) {
-        let Some(done) = self.undo.take() else {
+        let Offer::Undo(done) = std::mem::take(&mut self.undo) else {
             return;
         };
         self._undo = Task::ready(());
-        self.tracker.undo_acknowledge(done, Timestamp::now());
+        let all = done.0.len();
+        let missing = self.tracker.undo_acknowledge(done, Timestamp::now());
+        if missing > 0 {
+            self.offer(Offer::Missing { missing, all }, cx);
+        }
         cx.notify();
     }
 }
 
-/// The offer to undo the last bulk acknowledgement, while it stands.
+/// Whether the last bulk acknowledgement can still be undone: until then its alerts are not over
+/// and done with.
+pub(in crate::ui) fn offered(cx: &App) -> bool {
+    cx.try_global::<Alerts>()
+        .is_some_and(|alerts| matches!(alerts.0.read(cx).undo, Offer::Undo(_)))
+}
+
+/// The offer to undo the last bulk acknowledgement, or what an undo could not bring back.
 pub(in crate::ui) fn render(cx: &App) -> Option<AnyElement> {
-    let count = (cx.try_global::<Alerts>()?.0.read(cx).undo.as_ref()?)
-        .0
-        .len();
-    let text = match count {
-        1 => "Acknowledged 1 alert.".to_owned(),
-        n => format!("Acknowledged {n} alerts."),
+    let (text, undo) = match &cx.try_global::<Alerts>()?.0.read(cx).undo {
+        Offer::None => return None,
+        Offer::Undo(done) if done.0.len() == 1 => ("Acknowledged 1 alert.".to_owned(), true),
+        Offer::Undo(done) => (format!("Acknowledged {} alerts.", done.0.len()), true),
+        Offer::Missing { missing, all } => (
+            format!(
+                "{} of {all} alerts are new again. {missing} left the list meanwhile.",
+                all - missing
+            ),
+            false,
+        ),
     };
     Some(
         h_flex()
@@ -138,14 +188,14 @@ pub(in crate::ui) fn render(cx: &App) -> Option<AnyElement> {
             .text_xs()
             .text_color(cx.theme().muted_foreground)
             .child(text)
-            .child(
+            .children(undo.then(|| {
                 Button::new("alerts-undo")
                     .xsmall()
                     .tab_stop(true)
                     .label("Undo")
                     .accessibility_label("Undo the acknowledgement")
-                    .on_click(registry::on_click(UndoAcknowledgeAlerts)),
-            )
+                    .on_click(registry::on_click(UndoAcknowledgeAlerts))
+            }))
             .test_support()
             .into_any_element(),
     )

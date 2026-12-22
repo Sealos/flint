@@ -256,6 +256,8 @@ pub(super) struct Group {
     pub label: String,
     /// The context, while it still is the cluster that raised them.
     pub cluster: Option<Arc<str>>,
+    /// The context that raised them, whatever it is now. `None` for several clusters' alerts.
+    pub context: Option<Arc<str>>,
     pub rows: Vec<Row>,
 }
 
@@ -336,15 +338,19 @@ pub(super) fn group(
             Some((_, group)) => group.rows.push(row),
             None => {
                 let label = label(&source);
-                let cluster = match &source {
-                    Source::Cluster(context) => Some(Arc::clone(context)),
-                    Source::Changed { .. } | Source::Fleet => None,
+                let (cluster, context) = match &source {
+                    Source::Cluster(context) => {
+                        (Some(Arc::clone(context)), Some(Arc::clone(context)))
+                    }
+                    Source::Changed { context, .. } => (None, Some(Arc::clone(context))),
+                    Source::Fleet => (None, None),
                 };
                 groups.push((
                     source,
                     Group {
                         label,
                         cluster,
+                        context,
                         rows: vec![row],
                     },
                 ));
@@ -624,6 +630,9 @@ impl Workspace {
         bind.bind::<SetAlertFilter>(|ws, action, _, cx| {
             ws.change_alert_filters(
                 |f| {
+                    if action.field == FilterField::Cluster {
+                        f.context = None;
+                    }
                     if let Some(value) = &action.value {
                         f.choices.insert(action.field, value.clone());
                     } else {
@@ -633,9 +642,7 @@ impl Workspace {
                 cx,
             )
         })
-        .bind::<ClearAlertFilters>(|ws, _, _, cx| {
-            ws.change_alert_filters(|f| f.choices.clear(), cx)
-        })
+        .bind::<ClearAlertFilters>(|ws, _, _, cx| ws.change_alert_filters(Filters::clear, cx))
         .bind::<ShowAlertHistory>(|ws, action, _, cx| {
             ws.change_alert_filters(|f| f.history_tag = Some(action.tag.clone()), cx)
         })
@@ -644,17 +651,27 @@ impl Workspace {
         })
         .bind::<ShowClusterAlerts>(|ws, action, window, cx| {
             ws.open_alerts(window, cx);
-            // Alerts of a context that changed since are listed apart: with nothing under the
-            // cluster's own name, show everything rather than an empty list.
-            let label = listed_label(&action.cluster, cx);
-            ws.change_alert_filters(|f| f.only_cluster(label), cx)
+            let label = match action.cluster.as_str() {
+                FLEET_KEY => FLEET_LABEL.to_owned(),
+                context => ws.cluster_names(cx).exact(context),
+            };
+            ws.change_alert_filters(|f| f.only_context(&action.cluster, label), cx)
         })
     }
+}
+
+struct OneContext {
+    context: Option<Arc<str>>,
+    /// What the Cluster filter calls it.
+    label: String,
 }
 
 #[derive(Default)]
 pub(in crate::ui) struct Filters {
     choices: BTreeMap<FilterField, String>,
+    /// One context's alerts, whichever server raised them, or the fleet's: what Home's strip
+    /// counts together.
+    context: Option<OneContext>,
     /// Follow the recovery tag, even when changed identities are renumbered.
     history_tag: Option<String>,
 }
@@ -671,15 +688,29 @@ const WINDOWS: [(&str, i64); 3] = [
 impl Filters {
     /// Whether any filter may hide an alert.
     fn active(&self) -> bool {
-        !self.choices.is_empty()
+        !self.choices.is_empty() || self.context.is_some()
     }
 
-    /// Shows only the alerts listed under `label`, or all of them.
-    fn only_cluster(&mut self, label: Option<String>) {
+    /// Shows only the alerts of the context `key`, called `label`, or the fleet's for
+    /// [`FLEET_KEY`].
+    fn only_context(&mut self, key: &str, label: String) {
         self.history_tag = None;
         self.choices.clear();
-        self.choices
-            .extend(label.map(|label| (FilterField::Cluster, label)));
+        self.context = Some(OneContext {
+            context: (key != FLEET_KEY).then(|| key.into()),
+            label,
+        });
+    }
+
+    fn clear(&mut self) {
+        self.choices.clear();
+        self.context = None;
+    }
+
+    /// Whether they show `row` of `group`.
+    fn shows(&self, group: &Group, row: &Row) -> bool {
+        (self.context.as_ref()).is_none_or(|one| one.context == group.context)
+            && self.matches(&group.label, row)
     }
 
     fn matches(&self, cluster: &str, row: &Row) -> bool {
@@ -700,7 +731,10 @@ impl Filters {
     fn picker(&self, field: FilterField, options: BTreeSet<String>) -> impl IntoElement + use<> {
         let current = self.choices.get(&field).cloned();
         let title = field.label();
-        let label = current.as_deref().unwrap_or("All");
+        let one = (self.context.as_ref()).filter(|_| field == FilterField::Cluster);
+        let label = (current.as_deref())
+            .or(one.map(|one| one.label.as_str()))
+            .unwrap_or("All");
         Button::new(SharedString::from(format!("alerts-filter-{title}")))
             .xsmall()
             .tab_stop(true)
@@ -737,17 +771,6 @@ fn acknowledge_label(rows: &[&Row], filtered: bool) -> String {
         0 => label,
         n => format!("{label} (including {n} snoozed)"),
     }
-}
-
-/// What Alerts lists `cluster`'s alerts under, if it lists any there.
-fn listed_label(cluster: &str, cx: &App) -> Option<String> {
-    let center = cx.try_global::<super::Alerts>()?.0.read(cx);
-    let groups = center.inbox(&[], &[], cx);
-    let group = groups.into_iter().find(|group| match &group.cluster {
-        Some(context) => **context == *cluster,
-        None => cluster == FLEET_KEY && group.label == FLEET_LABEL,
-    });
-    Some(group?.label)
 }
 
 pub(in crate::ui) fn render(
@@ -842,8 +865,7 @@ pub(in crate::ui) fn render(
         let chosen: Vec<&Row> = groups
             .iter()
             .flat_map(|group| {
-                (group.rows.iter())
-                    .filter(|row| row.open() && (!filtered || filters.matches(&group.label, row)))
+                (group.rows.iter()).filter(|row| row.open() && filters.shows(group, row))
             })
             .collect();
         if !chosen.is_empty() {
@@ -918,7 +940,10 @@ pub(in crate::ui) fn render(
                 continue;
             }
         } else {
-            group.rows.retain(|row| filters.matches(&group.label, row));
+            let rows = std::mem::take(&mut group.rows);
+            group.rows = (rows.into_iter())
+                .filter(|row| filters.shows(&group, row))
+                .collect();
         }
         if group.rows.is_empty() {
             continue;
@@ -945,7 +970,12 @@ pub(in crate::ui) fn render(
                 .text_xs()
                 .child(row.level.heading())
                 .child(format!("{} ago · {}", row.age, row.when))
-                .children(row.recovered.clone())
+                // Where the row does not start with it.
+                .children(
+                    row.recovered
+                        .clone()
+                        .filter(|_| row.acknowledged || row.snoozed),
+                )
                 .children(row.unsent.clone())
                 .when_some(row.recording.clone(), |controls, recording| {
                     controls.child(

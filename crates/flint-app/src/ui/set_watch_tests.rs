@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use super::super::alert_reach::{Alerting, Silence};
 use flint_core::keep_watching::{
     BackgroundSignIn, KeepWatchView, KeepWatching, MAX_WATCHED_CLUSTERS, SetWatchOutcome,
 };
@@ -269,21 +270,35 @@ fn a_members_state_names_alerts_only_while_it_is_watched() {
         source: FeedSource::Kept,
     };
     assert_eq!(
-        member_state(&Coverage::NotWatched, None, false, false),
+        member_state(
+            &Coverage::NotWatched,
+            None,
+            false,
+            Alerting::Off { own: false }
+        ),
         "not watched"
     );
     assert_eq!(
-        member_state(&Coverage::Idle, None, false, true),
+        member_state(&Coverage::Idle, None, false, Alerting::On),
         "not watched",
         "alerts on for an unwatched member says nothing"
     );
     assert_eq!(
-        member_state(&watching, None, false, true),
+        member_state(&watching, None, false, Alerting::On),
         "watching · alerts on"
     );
     assert_eq!(
-        member_state(&watching, None, true, true),
+        member_state(&watching, None, true, Alerting::On),
         "watching · background sign-in on · alerts on"
+    );
+    assert_eq!(
+        member_state(
+            &watching,
+            None,
+            false,
+            Alerting::But(Silence::Blocked("checks are failing"))
+        ),
+        "watching · alerts on, but checks are failing"
     );
     let confirm = Coverage::NeedsSignIn {
         may_need_browser: false,
@@ -291,8 +306,8 @@ fn a_members_state_names_alerts_only_while_it_is_watched() {
         waiting_for: None,
     };
     assert_eq!(
-        member_state(&confirm, None, false, true),
-        "sign-in needed · alerts on"
+        member_state(&confirm, None, false, Alerting::But(Silence::SignIn)),
+        "sign-in needed · alerts on, but not now"
     );
 }
 
@@ -306,11 +321,21 @@ fn a_members_state_is_the_stores() {
         retry_at: None,
     };
     assert_eq!(
-        member_state(&unreachable, None, false, true),
-        "can't reach · alerts on"
+        member_state(
+            &unreachable,
+            None,
+            false,
+            Alerting::But(Silence::Unavailable)
+        ),
+        "can't reach · alerts on, but not now"
     );
     assert_eq!(
-        member_state(&Coverage::WaitingTurn, Some(true), false, false),
+        member_state(
+            &Coverage::WaitingTurn,
+            Some(true),
+            false,
+            Alerting::Off { own: false }
+        ),
         "waiting to connect · this session · alerts off"
     );
 }

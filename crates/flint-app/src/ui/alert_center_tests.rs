@@ -3561,3 +3561,78 @@ fn bulk_acknowledgement_skips_new_and_changed_alerts() {
             .all(|r| r.acknowledged && r.snoozed_until.is_none())
     );
 }
+
+#[test]
+fn a_problem_of_an_earlier_run_that_clears_now_is_marked_recovered() {
+    let prod = connected(PROD);
+    let mut first_run = tracker();
+    raised(&mut first_run, &prod, "n1");
+    let mut tracker = tracker();
+    tracker.restore(first_run.incidents());
+    // There at the first check of this run, so nothing is told of it.
+    assert!(feed(&mut tracker, &prod, vec![bad_node(PROD, "n1")], at(700)).is_empty());
+    assert_eq!(tracker.unacknowledged_count(), 1);
+    assert!(feed(&mut tracker, &prod, vec![], at(710)).is_empty());
+    assert_eq!(tracker.unacknowledged_count(), 1);
+    assert!(feed(&mut tracker, &prod, vec![], at(1310)).is_empty());
+    let entry = tracker.recent().next().unwrap();
+    assert_eq!(entry.recovered_at(), Some(at(1310)));
+    assert_eq!(tracker.unacknowledged_count(), 0);
+}
+
+#[test]
+fn recoveries_told_only_in_a_summary_still_end_their_alerts() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    feed(&mut tracker, &prod, vec![], at(0));
+    let limit = AlertConfig::default().burst_limit as usize;
+    // One more than one window tells, raised over two.
+    let nodes = |count: usize| (0..count).map(|i| bad_node(PROD, &format!("n{i}")));
+    feed(&mut tracker, &prod, nodes(limit).collect(), at(10));
+    feed(&mut tracker, &prod, nodes(limit + 1).collect(), at(1000));
+    let raises = tracker.unacknowledged_count();
+    assert_eq!(raises, limit + 1);
+    feed(&mut tracker, &prod, vec![], at(1010));
+    feed(&mut tracker, &prod, vec![], at(1610));
+    let told = (tracker.recent()).filter(|r| matches!(r.event, AlertEvent::Resolved(_)));
+    assert_eq!(told.count(), limit, "one is left to a summary");
+    let open = (tracker.recent())
+        .filter(|r| matches!(r.event, AlertEvent::Raised(_)) && r.recovered_at().is_none());
+    assert_eq!(open.count(), 0);
+}
+
+#[gpui_kit::test]
+async fn the_last_answer_of_the_system_says_whether_alerts_are_blocked(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let center = cx.update(|cx| {
+        super::install_with(&t.model, Arc::new(RefusingSender::default()), cx);
+        cx.global::<super::Alerts>().0.clone()
+    });
+    let blocked = |cx: &TestAppContext| t.model.read_with(cx, |model, _| model.alerts_blocked);
+    assert_eq!(blocked(cx), None);
+    // A refused test.
+    center.update(cx, |center, cx| center.send_test_notification(cx));
+    cx.run_until_parked();
+    let refused = Some("the system does not allow notifications");
+    assert_eq!(blocked(cx), refused);
+    // A check that grants it, though the last delivery was refused.
+    center.update(cx, |center, cx| {
+        center.delivery = Some(Delivery::Refused(DeliveryError::NotPermitted));
+        center.permission_answered(Ok(()), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(blocked(cx), None);
+    center.update(cx, |center, cx| {
+        center.permission_answered(Err(DeliveryError::NotPermitted), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(blocked(cx), refused);
+    // A test that works.
+    center.update(cx, |center, cx| {
+        center.sender = Arc::new(CountingSender::default());
+        center.send_test_notification(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(blocked(cx), None);
+}

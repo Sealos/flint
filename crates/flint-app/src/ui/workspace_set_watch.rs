@@ -15,6 +15,7 @@ use flint_core::keep_watching::{BackgroundSignIn, SetWatchOutcome};
 use gpui_kit::*;
 
 use super::super::super::alert_center::menu::SetMember;
+use super::super::super::alert_reach::Alerting;
 use super::super::super::registry::{Bind, WatchClusterSet};
 use super::super::super::set_watch::{self, Standing, WatchNote, WatchPlan};
 use super::{RunningSet, Workspace};
@@ -195,19 +196,12 @@ impl Workspace {
             return set_watch::MEMBER_CHANGED.to_owned();
         }
         let model = self.model.read(cx);
-        let readable = model.settings_error.is_none();
-        let alerts = readable
-            && model.settings.alerts_on_while(
-                cluster,
-                Some(member.server()),
-                model.any_kept_watching(),
-            );
         let view = model.keep_watching(cluster);
         set_watch::member_state(
             &model.coverage_of(cluster),
             view.and_then(|view| view.session),
             view.is_some_and(|view| view.sign_in == BackgroundSignIn::On),
-            alerts,
+            Alerting::named(model, cluster),
         )
     }
 }

@@ -4,10 +4,10 @@ use flint_core::alerts::{AlertEvent, AlertSummary};
 use flint_core::problems::ProblemSeverity;
 use gpui_kit::TestAppContext;
 
+use super::super::menu::tests::Answering;
 use super::super::tests::{PROD, at, bad_node, connected, feed, input, raised, tracker};
-use super::super::{Alerts, Reading, install_with};
-use super::UNDO_TIME;
-use crate::notifications::FreedesktopSender;
+use super::super::{AlertOrigin, Alerts, MAX_INCIDENTS, Reading, install_with};
+use super::{UNDO_TIME, later};
 use crate::ui::support_tests::{kubeconfig_yaml, open_workspace, open_workspace_with};
 
 #[test]
@@ -29,7 +29,7 @@ fn undo_gives_back_exactly_what_the_bulk_acknowledged() {
     let done = tracker.acknowledge_tags(&[first.clone(), second.clone(), third.clone()]);
     assert_eq!(tracker.unacknowledged_count(), 0);
     let before: Vec<u32> = tracker.recent().map(|r| r.revision).collect();
-    tracker.undo_acknowledge(done.clone(), at(650));
+    assert_eq!(tracker.undo_acknowledge(done.clone(), at(650)), 0);
     assert!(
         tracker.find(&first).unwrap().acknowledged,
         "by itself before"
@@ -39,9 +39,6 @@ fn undo_gives_back_exactly_what_the_bulk_acknowledged() {
     assert_eq!(snoozed.snoozed_until, until, "its snooze is back");
     assert!(!tracker.find(&third).unwrap().acknowledged);
     assert_eq!(tracker.unacknowledged_count(), 1);
-    // A copy saved acknowledged meanwhile must not win over the undo.
-    let saved = tracker.incidents();
-    assert_eq!(saved.iter().map(|i| i.undone_acks).sum::<u32>(), 2);
     assert!(
         tracker
             .recent()
@@ -84,12 +81,115 @@ fn a_pass_under_way_overrules_neither_an_acknowledgement_nor_its_undo() {
     assert_eq!(tracker.unacknowledged_count(), 2);
 }
 
+#[test]
+fn a_later_change_is_noted_as_later_even_with_the_clock_set_back() {
+    let ahead = at(3600);
+    assert!(later(Some(ahead)) > ahead);
+    assert!(later(None) <= at(60));
+}
+
+#[test]
+fn undo_reaches_an_alert_whose_context_shows_another_server_and_counts_the_gone() {
+    let prod = connected(PROD);
+    let mut first_run = tracker();
+    raised(&mut first_run, &prod, "n1");
+    let mut tracker = tracker();
+    tracker.restore(first_run.incidents());
+    tracker.resume(at(700), |_| Some(AlertOrigin::of(&prod)));
+    let earlier = tracker.recent().next().unwrap().notification.tag.clone();
+    let now = tracker
+        .record(outage(), &input(&prod, Reading::Lost), at(700))
+        .tag;
+    let done = tracker.acknowledge_tags(&[earlier, now]);
+
+    // Its context shows another server: the earlier run's alert only waits, and is saved.
+    let moved = |_: &str| Some(Some("https://moved.example"));
+    assert!(tracker.purge_removed(moved));
+    assert_eq!(tracker.waiting.len(), 1);
+    assert_eq!(tracker.undo_acknowledge(done, at(710)), 0);
+    assert!(!tracker.waiting[0].acknowledged);
+    assert!(tracker.incidents().iter().all(|i| !i.acknowledged));
+
+    // One whose context left is gone, and counted.
+    let tags: Vec<String> = tracker
+        .recent()
+        .map(|r| r.notification.tag.clone())
+        .collect();
+    let done = tracker.acknowledge_tags(&tags);
+    tracker.purge_removed(|_| None);
+    assert_eq!(tracker.undo_acknowledge(done, at(720)), 1);
+}
+
+fn outage() -> AlertEvent {
+    AlertEvent::ClusterUnavailable {
+        cluster: PROD.into(),
+        open: 0,
+        reason: None,
+    }
+}
+
+#[test]
+fn a_full_inbox_keeps_what_can_still_be_undone() {
+    let prod = connected(PROD);
+    let mut tracker = tracker();
+    let input = input(&prod, Reading::Lost);
+    let first = tracker.record(outage(), &input, at(0)).tag;
+    let done = tracker.acknowledge_tags(std::slice::from_ref(&first));
+    for _ in 0..MAX_INCIDENTS {
+        tracker.record(outage(), &input, at(1));
+    }
+    assert_eq!(tracker.recent().count(), MAX_INCIDENTS);
+    assert!(tracker.find(&first).is_some());
+    assert_eq!(tracker.undo_acknowledge(done, at(2)), 0);
+    // Over, it goes like any other.
+    tracker.acknowledge(&first);
+    tracker.record(outage(), &input, at(3));
+    assert!(tracker.find(&first).is_none());
+}
+
+// Looking away right after Acknowledge All must not count the alerts as seen: Undo brings them back.
+#[gpui_kit::test]
+async fn undo_after_looking_away_shows_the_strip_again(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let center = cx.update(|cx| {
+        install_with(&t.model, Arc::new(Answering), cx);
+        cx.global::<Alerts>().0.clone()
+    });
+    cx.update_window(t.window, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    center.update(cx, |center, cx| {
+        center.summary_alert_for_test("kind-alpha", cx);
+        cx.notify();
+    });
+    t.dispatch(cx, "workspace::OpenHome", serde_json::Value::Null)
+        .unwrap();
+    t.click(cx, "home-since-acknowledge-all");
+    assert!(t.find(cx, "home-since-last-looked").is_none());
+    let away = |cx: &mut TestAppContext| {
+        t.workspace.update(cx, |ws, cx| ws.record_last_looked(cx));
+        cx.run_until_parked();
+    };
+    away(cx);
+    t.click(cx, "alerts-undo");
+    assert!(t.find(cx, "home-since-last-looked").is_some());
+    // Once Undo is over, looking away counts.
+    t.click(cx, "home-since-acknowledge-all");
+    cx.executor().advance_clock(UNDO_TIME);
+    cx.run_until_parked();
+    away(cx);
+    t.workspace.read_with(cx, |ws, cx| {
+        assert!(!ws.has_unacknowledged_since(cx));
+    });
+}
+
 #[gpui_kit::test]
 async fn acknowledging_with_a_filter_leaves_a_hidden_critical_new(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     let center = cx.update(|cx| {
-        install_with(&t.model, Arc::new(FreedesktopSender), cx);
+        install_with(&t.model, Arc::new(Answering), cx);
         cx.global::<Alerts>().0.clone()
     });
     let [alpha, beta] = center.update(cx, |center, cx| {
@@ -171,7 +271,7 @@ async fn home_says_what_acknowledge_all_covers_and_leads_to_the_rest(cx: &mut Te
     })
     .await;
     let center = cx.update(|cx| {
-        install_with(&t.model, Arc::new(FreedesktopSender), cx);
+        install_with(&t.model, Arc::new(Answering), cx);
         cx.global::<Alerts>().0.clone()
     });
     center.update(cx, |center, cx| {

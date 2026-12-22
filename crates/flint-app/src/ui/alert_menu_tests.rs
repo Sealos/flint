@@ -1,16 +1,32 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use flint_core::cluster_status::{FeedSource, Presence};
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
 use flint_core::settings::ClusterAlerts;
 use gpui_kit::test::{TestAppContextExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, TestAppContext};
 use serde_json::{Value, json};
 
-use super::super::install_with;
-use super::{Choices, after_leaving};
-use crate::notifications::FreedesktopSender;
+use super::super::{ClusterAlertChoice, SetClusterAlerts, install_with};
+use super::after_leaving;
+use crate::notifications::{DeliveryError, Notification, NotificationSender};
+use crate::ui::alert_reach::Reach;
+use crate::ui::shown_server::ShownServer;
 use crate::ui::support_tests::{TestWorkspace, WAIT, open_workspace, standard_sections};
+
+/// Takes every notification.
+pub(in crate::ui) struct Answering;
+
+impl NotificationSender for Answering {
+    fn prepare(&self) -> Result<(), DeliveryError> {
+        Ok(())
+    }
+
+    fn send(&self, _: &Notification) -> Result<(), DeliveryError> {
+        Ok(())
+    }
+}
 
 pub(in crate::ui) fn view(status: KeepWatching) -> KeepWatchView {
     KeepWatchView {
@@ -61,14 +77,34 @@ pub(in crate::ui) fn configure(
                 .map(|cluster| ((*cluster).to_owned(), view(KeepWatching::Watching)))
                 .collect(),
         );
+        // Each watched one is read, and the selected one too.
+        let active = model.active.clone();
+        for cluster in servers.keys() {
+            let read = watched.contains(&cluster.as_str()) || active.as_ref() == Some(cluster);
+            let source = FeedSource::Kept;
+            model.set_presence_for_test(
+                cluster,
+                if read {
+                    Presence::Watching { source }
+                } else {
+                    Presence::NotWatched
+                },
+            );
+            if read {
+                model.publish_first_read_for_test(cluster);
+            }
+        }
         cx.notify();
     });
     cx.run_until_parked();
 }
 
-async fn workspace(cx: &mut TestAppContext, dir: &std::path::Path) -> TestWorkspace {
+pub(in crate::ui) async fn workspace(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+) -> TestWorkspace {
     let t = open_workspace(cx, dir).await;
-    cx.update(|cx| install_with(&t.model, Arc::new(FreedesktopSender), cx));
+    cx.update(|cx| install_with(&t.model, Arc::new(Answering), cx));
     t
 }
 
@@ -122,7 +158,12 @@ async fn homes_header_counts_the_watched_clusters_that_alert(cx: &mut TestAppCon
         ),
         // The setting of a cluster not watched counts for nothing.
         (false, vec![("kind-beta", true)], &BOTH[..1], "Alerts: off"),
-        (true, vec![], &[][..], "Alerts: on, no cluster watched"),
+        (
+            true,
+            vec![],
+            &[][..],
+            "Alerts: on, but no cluster is watched",
+        ),
     ] {
         configure(cx, &t, global, &own, watched);
         assert_eq!(t.label(cx, "alerts-menu").as_deref(), Some(want), "{own:?}");
@@ -190,6 +231,9 @@ fn after_leaving_says_what_each_watch_state_does() {
     assert!(after(KeepWatching::SignInNeeded).contains("needs a sign-in"));
     assert!(after(KeepWatching::NeedsConfirming).contains("needs a sign-in"));
     assert!(after(KeepWatching::Paused).contains("paused"));
+    let mut lost = view(KeepWatching::Watching);
+    lost.connect_failure = Some(flint_core::SafeErrorText::reduced("refused"));
+    assert!(after_leaving(Some(&lost)).contains("can't be reached"));
 }
 
 // Home and Alerts keep the cluster selected before them: nothing there may change it unnamed.
@@ -254,26 +298,101 @@ async fn a_heading_in_alerts_changes_exactly_its_cluster(cx: &mut TestAppContext
     });
 }
 
+// An unreadable file can put another file's server under the context, its revision unchanged.
 #[gpui_kit::test]
 async fn a_choice_made_for_another_server_is_refused(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let t = workspace(cx, dir.path()).await;
-    let choices = t
-        .model
-        .read_with(cx, |model, _| Choices::of(model, "kind-beta").unwrap());
-    let set = |cx: &mut TestAppContext, endpoint: u64| {
-        t.dispatch(
-            cx,
-            "workspace::SetClusterAlerts",
-            json!({ "cluster": "kind-beta", "choice": "off", "endpoint": endpoint }),
-        )
-        .unwrap();
+    let (cluster, shown) = t.model.read_with(cx, |model, _| {
+        let beta = (model.clusters.iter())
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        (beta.info.name.clone(), ShownServer::of(beta))
+    });
+    let send = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            cx.dispatch_action(&SetClusterAlerts {
+                cluster: cluster.clone(),
+                choice: ClusterAlertChoice::Off,
+                shown: Some(shown.clone()),
+            });
+        });
         cx.run_until_parked();
-        t.model.read_with(cx, |model, _| model.last_error.clone())
+        t.model.update(cx, |model, _| model.last_error.take())
     };
-    let refused = set(cx, choices.endpoint + 1).expect("said");
+    let server = t.model.update(cx, |model, _| {
+        let beta = (model.clusters.iter_mut())
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.info.server.replace("https://fallback.example".into())
+    });
+    let refused = send(cx).expect("said");
     assert!(refused.contains("changed since the menu"), "{refused}");
     assert!(!t.settings_toml().contains("cluster_alerts"));
-    t.model.update(cx, |model, _| model.last_error = None);
-    assert_eq!(set(cx, choices.endpoint), None);
+    t.model.update(cx, |model, _| {
+        let beta = (model.clusters.iter_mut())
+            .find(|c| c.info.name == "kind-beta")
+            .unwrap();
+        beta.info.server = server;
+    });
+    assert_eq!(send(cx), None);
+}
+
+// #1395: what the header says of a cluster is what Settings says of it.
+#[gpui_kit::test]
+async fn alerts_that_do_not_work_never_read_as_plain_on(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = workspace(cx, dir.path()).await;
+    let center = cx.update(|cx| cx.global::<super::super::Alerts>().0.clone());
+    configure(cx, &t, true, &[], &BOTH);
+    let header = |cx: &mut TestAppContext| t.label(cx, "alerts-menu").unwrap();
+    let report = |cx: &mut TestAppContext| cx.update(|cx| Reach::from_app(cx).unwrap().report());
+    assert_eq!(header(cx), "Alerts: on");
+    assert_eq!(report(cx), "2 of 2 watched clusters will alert.");
+
+    // One cluster needs a sign-in.
+    t.model.update(cx, |model, cx| {
+        let presence = Presence::NeedsSignIn {
+            may_need_browser: false,
+            confirming: false,
+            waiting_for: None,
+        };
+        model.set_presence_for_test("kind-beta", presence);
+        cx.notify();
+    });
+    assert_eq!(header(cx), "Alerts on for 1 of 2 watched");
+    assert_eq!(report(cx), "1 of 2 watched clusters will alert.");
+    t.click(cx, "alerts-menu");
+    assert!(in_menu(cx, &t, "kind-beta: alerts on, but sign-in needed"));
+    t.press(cx, "escape");
+    let details = t.description(cx, "cluster-kind-beta").unwrap();
+    assert!(
+        details.contains("Alerts on, but sign-in needed"),
+        "{details}"
+    );
+
+    // The system refuses a test: nothing is shown for any cluster, until a later answer.
+    let answer = |cx: &mut TestAppContext, answer: Result<(), DeliveryError>| {
+        center.update(cx, |center, cx| {
+            center.os_answered(&answer);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    answer(cx, Err(DeliveryError::NotPermitted));
+    let refused = "the system does not allow notifications";
+    assert_eq!(header(cx), format!("Alerts: on, but {refused}"));
+    assert_eq!(
+        report(cx),
+        format!("0 of 2 watched clusters will alert: {refused}.")
+    );
+    let details = t.description(cx, "cluster-kind-alpha").unwrap();
+    assert!(
+        details.contains(&format!("Alerts on, but {refused}")),
+        "{details}"
+    );
+    answer(cx, Err(DeliveryError::Unanswered));
+    assert!(header(cx).contains(refused), "no answer says nothing");
+    answer(cx, Ok(()));
+    assert_eq!(header(cx), "Alerts on for 1 of 2 watched");
 }

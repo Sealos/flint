@@ -38,7 +38,7 @@ fn incident(cluster: &str, minute: i64, event: AlertEvent) -> Incident {
         body: format!("Node is not ready: n{minute}"),
         delivery: IncidentDelivery::Off,
         acknowledged: false,
-        undone_acks: 0,
+        ack_changed: None,
         snoozed_until: None,
         event,
     }
@@ -473,22 +473,87 @@ fn the_copy_changed_more_often_wins_and_an_acknowledgement_stays() {
 }
 
 #[test]
-fn an_undone_acknowledgement_wins_over_the_copy_saved_before_it() {
+fn the_later_change_of_an_acknowledgement_counts() {
     let dir = tempfile::tempdir().unwrap();
     let store = IncidentStore::new(dir.path());
-    let mut incident = plain("prod", 0);
-    (incident.acknowledged, incident.revision) = (true, 1);
-    store.save(1, vec![incident.clone()]).unwrap();
-    incident.acknowledged = false;
-    (incident.undone_acks, incident.revision) = (1, 2);
-    store.save(2, vec![incident.clone()]).unwrap();
-    assert_eq!(load(dir.path()), [incident.clone()]);
+    let with = |acknowledged, changed: Option<i64>, revision| Incident {
+        acknowledged,
+        ack_changed: changed.map(at),
+        revision,
+        ..plain("prod", 0)
+    };
+    store.save(1, vec![with(true, Some(1), 1)]).unwrap();
+    let undone = with(false, Some(2), 2);
+    store.save(2, vec![undone.clone()]).unwrap();
+    assert_eq!(load(dir.path()), [undone.clone()]);
 
-    // Acknowledged again after the undo, by either copy.
-    let mut again = incident.clone();
-    (again.acknowledged, again.revision) = (true, 3);
-    assert!(newer(incident.clone(), again.clone()).acknowledged);
-    assert!(newer(again, incident).acknowledged);
+    // Another Flint acknowledged it after that undo, on a copy that never saw it.
+    let again = with(true, Some(3), 1);
+    let kept = newer(undone.clone(), again.clone());
+    assert_eq!((kept.acknowledged, kept.ack_changed), (true, Some(at(3))));
+    assert!(newer(again, undone.clone()).acknowledged);
+    // Before it.
+    assert!(!newer(with(true, Some(1), 9), undone).acknowledged);
+    // An older file does not say when.
+    assert!(newer(with(true, None, 1), with(false, None, 5)).acknowledged);
+}
+
+#[test]
+fn a_recovery_and_a_recurrence_of_one_pass_keep_their_order() {
+    let alert = || alert("prod", ProblemKind::NodeNotReady, node("n1"));
+    let named = |id: &str, minute, event| Incident {
+        id: id.to_owned(),
+        ..incident("prod", minute, event)
+    };
+    // As text "run-10" comes before "run-9".
+    let events = vec![
+        named("run-8", 0, AlertEvent::Raised(alert())),
+        named("run-9", 5, AlertEvent::Resolved(alert())),
+        named("run-10", 5, AlertEvent::Raised(alert())),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    IncidentStore::new(dir.path())
+        .save(1, events.clone())
+        .unwrap();
+    // A second save merges with the file.
+    IncidentStore::new(dir.path()).save(1, events).unwrap();
+    let read = load(dir.path());
+    assert_eq!(ids_of(dir.path()), ["run-8", "run-9", "run-10"]);
+    let resolved: Vec<_> = read.iter().map(|i| i.history.resolved_at).collect();
+    assert_eq!(resolved, [Some(at(5)), Some(at(5)), None]);
+    assert_eq!(read[2].history.recurrence_count, 1);
+
+    // A file the text order already went wrong in is read right too.
+    let mut wrong = vec![read[0].clone(), read[2].clone(), read[1].clone()];
+    wrong[1].history.resolved_at = Some(at(5));
+    let mended = bounded_at(wrong, at(6), SignedDuration::from_secs(3600));
+    let open = mended.iter().find(|i| i.id == "run-10").unwrap();
+    assert_eq!(open.history.resolved_at, None);
+}
+
+#[test]
+fn a_raise_keeps_a_recovery_that_has_no_event() {
+    let raised = |minute| {
+        let alert = alert("prod", ProblemKind::NodeNotReady, node("n1"));
+        incident("prod", minute, AlertEvent::Raised(alert))
+    };
+    let mut first = raised(0);
+    first.history.resolved_at = Some(at(3));
+    let read = bounded_at(
+        vec![first.clone(), raised(4)],
+        at(5),
+        SignedDuration::from_secs(3600),
+    );
+    assert_eq!(read[0].history.resolved_at, Some(at(3)));
+    assert_eq!(read[1].history.resolved_at, None);
+    assert_eq!(read[1].history.recurrence_count, 1);
+    let again = bounded_at(read.clone(), at(5), SignedDuration::from_secs(3600));
+    assert_eq!(again, read, "reading it again changes nothing");
+
+    // Another Flint's copy that changed more often does not know of it.
+    let mut busier = raised(0);
+    busier.revision = 5;
+    assert_eq!(newer(first, busier).history.resolved_at, Some(at(3)));
 }
 
 #[test]

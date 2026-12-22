@@ -157,6 +157,7 @@ fn a_long_cluster_name_is_cut_in_its_middle_and_keeps_its_counts() {
     let group = Group {
         label: format!("{} (changed) #2", "x".repeat(80)),
         cluster: None,
+        context: None,
         rows: vec![row("c", Level::Critical)],
     };
     let title = group.title(50);
@@ -174,6 +175,7 @@ fn a_cluster_entry_counts_what_is_new_and_all_it_holds() {
     let group = Group {
         label: "prod".to_owned(),
         cluster: None,
+        context: None,
         rows: vec![
             row("c1", Level::Critical),
             row("c2", Level::Critical),
@@ -191,6 +193,7 @@ fn a_cluster_entry_counts_what_is_new_and_all_it_holds() {
     let quiet = Group {
         label: "dev".to_owned(),
         cluster: None,
+        context: None,
         rows: vec![row("r", Level::Other)],
     };
     assert_eq!(quiet.title(usize::MAX), "dev: nothing new (1 alert)");
@@ -260,9 +263,40 @@ fn a_recovered_alert_is_not_new_and_active_only_hides_it() {
     let group = Group {
         label: "prod".to_owned(),
         cluster: None,
+        context: None,
         rows: vec![recovered, row("w", Level::Warning)],
     };
     assert_eq!(group.title(usize::MAX), "prod: 1 warning (2 alerts)");
+}
+
+#[test]
+fn one_contexts_alerts_include_those_of_its_earlier_servers() {
+    let groups = group(
+        [
+            (on("a"), row("now", Level::Warning)),
+            (changed("a", 2), row("old", Level::Critical)),
+            (on("b"), row("b", Level::Warning)),
+            (Source::Fleet, row("fleet", Level::Warning)),
+        ],
+        label,
+    );
+    let shown = |filters: &super::Filters| -> Vec<String> {
+        let rows = groups
+            .iter()
+            .flat_map(|g| g.rows.iter().map(move |r| (g, r)));
+        rows.filter(|(group, row)| filters.shows(group, row))
+            .map(|(_, row)| row.tag.clone())
+            .collect()
+    };
+    let mut filters = super::Filters::default();
+    assert_eq!(shown(&filters).len(), 4);
+    filters.only_context("a", "a".into());
+    assert!(filters.active());
+    assert_eq!(shown(&filters), ["old", "now"]);
+    filters.only_context(super::FLEET_KEY, "Several clusters".into());
+    assert_eq!(shown(&filters), ["fleet"]);
+    filters.clear();
+    assert!(!filters.active());
 }
 
 #[test]
