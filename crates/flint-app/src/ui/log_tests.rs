@@ -3418,7 +3418,6 @@ async fn the_streams_list_shows_each_pod_and_why_one_failed(cx: &mut TestAppCont
         waiting: 1,
         capped: 2,
         max_streams: 32,
-        ..Default::default()
     };
     let mut lines = Feed::new(10);
     let mut snapshot = (*lines.streaming()).clone();
