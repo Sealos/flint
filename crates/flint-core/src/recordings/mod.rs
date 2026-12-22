@@ -12,6 +12,7 @@
 //! any loss in a log stream, that [`LogSource`] stores only a gap marker until the stream restarts.
 
 pub(crate) mod capture;
+mod export;
 mod identity;
 mod read;
 mod schema;
@@ -22,6 +23,7 @@ mod store_tests;
 pub(crate) mod trigger;
 mod writer;
 
+pub use export::{ExportError, ExportRange, Exported, export};
 pub use identity::{ConnectionIdentity, IdentityMaterial};
 pub use read::{
     Answer, Contents, Gap, MAX_LISTED, MAX_READ_ROWS, MAX_USAGE_SLOTS, Query, Reader,
