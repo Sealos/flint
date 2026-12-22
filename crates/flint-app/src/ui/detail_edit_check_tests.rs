@@ -6,7 +6,7 @@ use flint_core::yaml_schema::ObjectSchemas;
 use flint_core::{KindId, ObjectDetail, SyncState};
 use gpui_kit::base::input::FoldRange;
 use gpui_kit::component::input::{InputEdit, Point};
-use gpui_kit::test::TestAppContextExt as _;
+use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, point, px};
 use serde_json::{Value, json};
 
