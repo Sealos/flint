@@ -137,6 +137,12 @@ CLI or a different UI later. And if GPUI ever has to be replaced, the work is li
 
 - A **cluster** in Flint is one kubeconfig context. Kubeconfig files are read from `KUBECONFIG`, `~/.kube/config`,
   and any extra paths the user adds in settings. Flint watches those files and reloads when they change.
+  - **Folders** (`kubeconfig/folder.rs`). Only an extra path may be a folder. The configured paths stay what identifies
+    a read; each read lists the folder again and ranks its files by name right after it, so every rule for a listed file
+    ("What a load confirms" below) holds for them. A read is consistent only if the folder shows the same files at its
+    end. A folder that can't be listed fails with every file it showed before. A file that does not parse and has none of
+    a kubeconfig's keys is skipped instead of failed, unless it gave something when it last loaded. The folder takes one
+    watch, not one per file; a link in it adds the folder of its target.
 - Connecting runs the context's auth: client certificates, tokens, and exec plugins (`aws`,
   `gke-gcloud-auth-plugin`, `kubelogin`, …). `kube` handles all of these.
 - **PATH:** apps started from Finder (or from some Linux desktop launchers) do not get the user's shell `PATH`, so

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::closing::Quits;
 use super::settings_draft::Change;
 use super::settings_logs_paths::{
-    TextField, UNPROTECT_STALE, UNPROTECT_TITLE, content_row, existing_file, paths_stops,
+    TextField, UNPROTECT_STALE, UNPROTECT_TITLE, content_row, existing_source, paths_stops,
     remove_id, with_kubeconfig,
 };
 use super::settings_view::{Section, Stop, stops};
@@ -81,7 +81,7 @@ fn kubeconfigs_must_be_files() {
 
     assert!(TextField::Path.parse("/usr/bin\0x").is_err(), "NUL");
     assert!(
-        existing_file(Path::new("~/config"), None).is_err(),
+        existing_source(Path::new("~/config"), None).is_err(),
         "no HOME"
     );
 
@@ -93,6 +93,12 @@ fn kubeconfigs_must_be_files() {
     let tilde = with_kubeconfig(&listed, Path::new("~/config"), home).unwrap_err();
     assert!(tilde.contains("already"), "{tilde}");
     assert!(with_kubeconfig(&listed, Path::new("/no/such/config"), home).is_err());
+    // A folder of kubeconfig files is added as itself, also around a file already listed.
+    let folder = with_kubeconfig(&listed, dir.path(), home).unwrap();
+    assert_eq!(folder, [config.clone(), dir.path().to_path_buf()]);
+    assert!(with_kubeconfig(&folder, dir.path(), home).is_err(), "twice");
+    let device = with_kubeconfig(&listed, Path::new("/dev/null"), home).unwrap_err();
+    assert!(device.contains("not a file or a folder"), "{device}");
 }
 
 #[test]

@@ -63,6 +63,7 @@ mod home_table;
 mod icons;
 mod keep_watching;
 mod keymap;
+mod kubeconfig_skipped;
 mod list;
 mod list_combined_usage;
 mod list_coverage;

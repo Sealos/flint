@@ -21,6 +21,7 @@ use crate::handle::{
     ActivationRefused, ClusterSummary, ClustersSnapshot, Command, ConnectionState, CoreConfig,
     Event, PinnedReadError, ReadPin, Request, ServerExpectation, SlotBinding,
 };
+use crate::kubeconfig::folder::Ranks;
 use crate::kubeconfig::{
     self, BlankFile, ContextInfo, FileRead, KubeconfigReader, LoadedKubeconfig, ReadBusy,
 };
@@ -45,6 +46,8 @@ mod history;
 mod keep_watching;
 mod keep_watching_lists;
 mod keep_watching_set;
+#[cfg(test)]
+mod kubeconfig_folder_tests;
 #[cfg(test)]
 mod late_path_tests;
 mod member_retry;
@@ -721,6 +724,7 @@ impl ClusterManager {
             &config.settings,
             config.home.as_deref(),
         );
+        let reader = KubeconfigReader::default().with_files_only(&config.kubeconfig_base);
         let engine_config = Arc::new(EngineConfig::with_timing(&config.watch_timing));
         let log_budget = logs::LogBudget::new(config.settings.log_total_bytes());
         let mut telemetry = crate::telemetry::TelemetryBoard::default();
@@ -773,7 +777,7 @@ impl ClusterManager {
             kept_counts: Default::default(),
             forwards: Default::default(),
             proxy_change: Default::default(),
-            reader: KubeconfigReader::default(),
+            reader,
             stalled_on: None,
             read_seq: 0,
             applied_read: 0,
@@ -2945,7 +2949,7 @@ impl ClusterManager {
             return Err(WriteError::KubeconfigUnreadable);
         }
         let mut loaded = read.loaded.clone();
-        self.contexts.fail_emptied(&mut loaded, &read.blank);
+        self.contexts.fail_unknown(&mut loaded, &read.blank);
         match self.contexts.pin_in(&loaded, cluster, pin) {
             FreshDefinition::Holds => Ok(()),
             FreshDefinition::Unreadable => Err(WriteError::KubeconfigUnreadable),
@@ -3128,7 +3132,7 @@ impl ClusterManager {
         match self.reader.read_once(&paths, on_late).await {
             Ok(Some(mut fresh)) => {
                 self.saw_read(&paths, Some(&fresh));
-                self.contexts.fail_emptied(&mut fresh.loaded, &fresh.blank);
+                self.contexts.fail_unknown(&mut fresh.loaded, &fresh.blank);
                 fresh.consistent && self.contexts.holds_in(&fresh.loaded, id, server)
             }
             Ok(None) => {
@@ -3610,7 +3614,7 @@ impl ClusterManager {
             order: _,
         } = read;
         let settling = self.still_settling(&blank);
-        self.contexts.fail_emptied(&mut loaded, &settling);
+        self.contexts.fail_unknown(&mut loaded, &settling);
         let loaded = Arc::new(loaded);
         tracing::info!(
             contexts = loaded.contexts.len(),
@@ -3717,8 +3721,9 @@ impl ClusterManager {
         // A context that a file which can't be parsed defined is not gone: keep its slot, in its
         // place. Writes on it are refused until a load shows it again ([`Self::held`]).
         self.held.clear();
+        let ranks = Ranks::of(&loaded);
         for (at, name) in order.iter().enumerate() {
-            if self.contexts.defined_in_failed(name, &loaded.errors)
+            if self.contexts.defined_in_failed(name, &ranks)
                 && let Some(slot) = old.remove(name)
             {
                 self.clusters.insert(at.min(self.clusters.len()), slot);
@@ -3777,6 +3782,12 @@ impl ClusterManager {
             clusters: self.summaries(),
             shadowed: loaded.shadowed.clone(),
             errors: loaded.errors.clone(),
+            skipped: loaded
+                .skipped
+                .iter()
+                .filter(|file| file.reason != kubeconfig::SkipReason::NotAFile)
+                .map(|file| file.path.clone())
+                .collect(),
             paths: path_exist,
         };
         self.emit(Event::ClustersChanged(Arc::new(snapshot)));
@@ -3847,6 +3858,7 @@ impl ClusterManager {
         if let Some(watcher) = &self.watcher {
             watcher.request(WatchScope {
                 kubeconfig: self.kubeconfig_paths.clone(),
+                files_only: self.config.kubeconfig_base.clone(),
                 config_dir: self.config.config_dir.clone(),
             });
         }
@@ -10286,6 +10298,7 @@ users:
             dirs: HashSet::new(),
             pending: HashSet::from([PathBuf::from("/cfg/dotfiles")]),
             kube: HashSet::from([PathBuf::from("/k/config")]),
+            folders: HashSet::new(),
             settings: HashSet::from([PathBuf::from("/cfg/dotfiles/flint.toml")]),
         };
         let changed = classify(&[PathBuf::from("/cfg/dotfiles")], false, &watched);
@@ -10446,11 +10459,11 @@ users:
         let link = root.join("link");
         std::os::unix::fs::symlink(&first, &link).unwrap();
         let paths = [link.clone()];
-        let before = Watched::for_files(&paths, &root);
+        let before = Watched::for_files(&paths, &[], &root);
         std::fs::write(&first, kubeconfig_with("https://a-edited")).unwrap();
-        assert!(before == Watched::for_files(&paths, &root), "an edit");
+        assert!(before == Watched::for_files(&paths, &[], &root), "an edit");
         point_link(&link, &second);
-        let after = Watched::for_files(&paths, &root);
+        let after = Watched::for_files(&paths, &[], &root);
         assert!(before != after, "a move");
         assert!(after.dirs.contains(&root.join("b")), "{:?}", after.dirs);
     }

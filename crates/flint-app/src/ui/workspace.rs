@@ -2638,6 +2638,10 @@ impl Workspace {
                     .test_support()
             });
         }
+        list = list.children(super::kubeconfig_skipped::note(
+            &model.kubeconfig_skipped,
+            theme,
+        ));
         if let Some(error) = &model.last_error {
             list = list.child(
                 div()

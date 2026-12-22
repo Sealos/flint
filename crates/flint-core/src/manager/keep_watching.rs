@@ -523,7 +523,7 @@ fn launch_verdict(
     if listed != config.paths {
         return LaunchVerdict::Changed;
     }
-    let loaded = crate::kubeconfig::load(&config.paths);
+    let loaded = crate::kubeconfig::load_folders(&config.paths, &config.base, &config.known);
     if !loaded.errors.is_empty() {
         return LaunchVerdict::Unconfirmed;
     }
@@ -565,8 +565,8 @@ fn selected_verdict(
     };
     let listed =
         crate::kubeconfig::paths_for_settings(&config.base, &settings, config.home.as_deref());
-    let loaded = crate::kubeconfig::load(&listed);
-    let at = |path: &PathBuf| listed.iter().position(|p| p == path);
+    let loaded = crate::kubeconfig::load_folders(&listed, &config.base, &config.known);
+    let at = |path: &PathBuf| loaded.paths.iter().position(|p| p == path);
     let last_loaded = loaded.defines.iter().filter_map(|(path, _)| at(path)).max();
     let shadows = loaded
         .errors
@@ -617,6 +617,8 @@ struct LaunchFiles {
     base: Vec<PathBuf>,
     home: Option<PathBuf>,
     settings_dir: PathBuf,
+    /// The files that gave something when they last loaded.
+    known: HashSet<PathBuf>,
 }
 
 /// One watched cluster's connection and feed. Dropping it ends both, and kills its plugin.
@@ -1316,6 +1318,7 @@ impl ClusterManager {
             base: self.config.kubeconfig_base.clone(),
             home: self.config.home.clone(),
             settings_dir: self.config.config_dir.clone(),
+            known: self.contexts.files_that_mattered(),
         }
     }
 

@@ -513,7 +513,8 @@ pub struct Settings {
     /// OrbStack name them, with an API server on this machine. Off by default, so they start
     /// unlocked. Any other context is protected either way.
     pub protect_local_clusters: bool,
-    /// Extra kubeconfig files, loaded after `KUBECONFIG` or `~/.kube/config`. `~` is expanded.
+    /// Extra kubeconfig files, or folders of them, loaded after `KUBECONFIG` or `~/.kube/config`.
+    /// `~` is expanded.
     pub kubeconfig_paths: Vec<PathBuf>,
     /// Overrides the `PATH` resolved from the login shell.
     pub path: Option<String>,

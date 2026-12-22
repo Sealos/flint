@@ -1129,7 +1129,10 @@ pub struct ClustersSnapshot {
     /// Kubeconfig files that could not be read or parsed. The error text may quote the file;
     /// show it through [`crate::redact::safe_error_summary`].
     pub errors: Vec<(PathBuf, String)>,
-    /// Every kubeconfig path considered, and whether it existed when it was loaded.
+    /// The files in configured folders that are no kubeconfig. They hold nothing back.
+    pub skipped: Vec<PathBuf>,
+    /// Every kubeconfig path configured, and whether it existed when it was loaded. A file in a
+    /// configured folder is named only if it is a link without its target.
     pub paths: Vec<(PathBuf, bool)>,
 }
 

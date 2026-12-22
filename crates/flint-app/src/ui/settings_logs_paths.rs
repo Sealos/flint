@@ -248,8 +248,9 @@ fn parse_path_override(text: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// Whether `path` names a file Flint can store and read: absolute or under `~`, and there.
-pub fn existing_file(path: &Path, home: Option<&Path>) -> Result<(), String> {
+/// Whether `path` names a file or a folder Flint can store and read: absolute or under `~`, and
+/// there.
+pub fn existing_source(path: &Path, home: Option<&Path>) -> Result<(), String> {
     if !is_storable_path(path) {
         return Err("Use an absolute path, or one that starts with ~/.".into());
     }
@@ -259,9 +260,9 @@ pub fn existing_file(path: &Path, home: Option<&Path>) -> Result<(), String> {
         _ => path.to_owned(),
     };
     match std::fs::metadata(&expanded) {
-        Ok(meta) if meta.is_file() => Ok(()),
-        Ok(_) => Err(format!("{} is not a file.", path.display())),
-        Err(_) => Err(format!("There is no file at {}.", path.display())),
+        Ok(meta) if meta.is_file() || meta.is_dir() => Ok(()),
+        Ok(_) => Err(format!("{} is not a file or a folder.", path.display())),
+        Err(_) => Err(format!("There is no file or folder at {}.", path.display())),
     }
 }
 
@@ -271,7 +272,7 @@ pub fn with_kubeconfig(
     path: &Path,
     home: Option<&Path>,
 ) -> Result<Vec<PathBuf>, String> {
-    existing_file(path, home)?;
+    existing_source(path, home)?;
     // The same file, however it is written: `~/…` or the full path, or through a link.
     let file = |p: &Path| {
         let expanded = match (p.strip_prefix("~"), home) {
@@ -428,7 +429,8 @@ pub fn paths_body(page: &SettingsPage, shown: &Settings, theme: &Theme) -> Vec<A
     let mut rows = vec![
         group(
             "Extra kubeconfig files",
-            "Loaded after KUBECONFIG or ~/.kube/config, in this order. The first file defining each context, cluster or user name wins. Clusters reload after \
+            "Loaded after KUBECONFIG or ~/.kube/config, in this order. The first file defining each context, cluster or user name wins. \
+             A folder is read as the files in it, by name, and new files in it appear by themselves. Clusters reload after \
              Save, as after editing settings.toml by hand.",
             draft.is_edited(&Field::KubeconfigPaths),
             theme,

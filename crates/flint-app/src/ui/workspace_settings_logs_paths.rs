@@ -451,11 +451,12 @@ impl Workspace {
         self.edit_settings(Change::KubeconfigPaths(list), cx);
     }
 
-    /// Opens the file picker; the files chosen are added to the list.
+    /// Opens the file picker; the files and folders chosen are added to the list.
     fn choose_kubeconfig_paths(&mut self, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: false,
+            // Where a picker offers one or the other, it stays the file picker.
+            directories: cx.can_select_mixed_files_and_dirs(),
             multiple: true,
             prompt: Some("Add".into()),
         });

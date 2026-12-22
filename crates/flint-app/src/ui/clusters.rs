@@ -125,6 +125,8 @@ pub struct ClustersModel {
     pub clusters: Vec<ClusterSummary>,
     pub shadowed: Vec<flint_core::kubeconfig::ShadowedEntry>,
     pub kubeconfig_errors: Vec<(PathBuf, String)>,
+    /// Files in configured kubeconfig folders that are something else.
+    pub kubeconfig_skipped: Vec<PathBuf>,
     /// Every kubeconfig path the core looked at, and whether it existed, for the empty state.
     pub kubeconfig_paths: Vec<(PathBuf, bool)>,
     /// `KUBECONFIG` as this process saw it, for the empty state.
@@ -253,6 +255,7 @@ impl ClustersModel {
             clusters: Vec::new(),
             shadowed: Vec::new(),
             kubeconfig_errors: Vec::new(),
+            kubeconfig_skipped: Vec::new(),
             kubeconfig_paths: Vec::new(),
             kubeconfig_env: std::env::var_os("KUBECONFIG"),
             loaded: false,
@@ -322,6 +325,7 @@ impl ClustersModel {
                 });
                 self.shadowed.clone_from(&snapshot.shadowed);
                 self.kubeconfig_errors = snapshot.errors.clone();
+                self.kubeconfig_skipped.clone_from(&snapshot.skipped);
                 self.kubeconfig_paths = snapshot.paths.clone();
                 self.loaded = true;
                 self.forget_changed_dismissals();
