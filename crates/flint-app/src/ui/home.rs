@@ -2312,7 +2312,7 @@ mod tests {
         assert!(
             !keep_button(
                 Some(&view(KeepWatching::Off, Some(7))),
-                Some(SettingsProblem::Invalid)
+                Some(crate::ui::watch_gaps::SettingsProblem::Invalid)
             )
             .enabled
         );

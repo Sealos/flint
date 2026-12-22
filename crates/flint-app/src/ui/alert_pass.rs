@@ -311,6 +311,8 @@ pub struct AlertJudge {
     /// The clusters back on the server they left, and since when, until a full check or until
     /// their outage is told again for what keeps it going now.
     returned: HashMap<Arc<str>, Timestamp>,
+    /// [`View::grace`] of the last pass.
+    grace: SignedDuration,
     unwatched_since: HashMap<Arc<str>, Timestamp>,
     /// [`Standing::turned_off`] of each cluster in its last pass.
     turned_off: HashMap<Arc<str>, u64>,
@@ -328,6 +330,7 @@ impl AlertJudge {
             origins: HashMap::new(),
             missing: HashSet::new(),
             returned: HashMap::new(),
+            grace: config.coverage_loss_after,
             unwatched_since: HashMap::new(),
             turned_off: HashMap::new(),
             #[cfg(test)]
@@ -336,6 +339,7 @@ impl AlertJudge {
     }
 
     fn set_coverage_loss_after(&mut self, grace: SignedDuration) {
+        self.grace = grace;
         self.engine.set_coverage_loss_after(grace);
         self.quiet_engine.set_coverage_loss_after(grace);
     }
@@ -453,7 +457,7 @@ impl AlertJudge {
                 }
                 Reading::Lost | Reading::NotWatched | Reading::SignIn | Reading::Missing => {
                     self.unwatched_since.remove(&input.cluster);
-                    self.retell_overdue(&input.cluster, view.grace, now, found);
+                    self.retell_overdue(&input.cluster, now, found);
                     self.unavailable(input, reading, now)
                 }
                 Reading::Feed { snapshot, .. } | Reading::Kept { snapshot, .. } => {
@@ -464,7 +468,7 @@ impl AlertJudge {
                     }
                     let shown = Shown::of(input, snapshot, input.rules != then.rules, now);
                     found.note_suppressed(input, &shown.suppressed, unacknowledged);
-                    self.read(input, reading, snapshot, &shown, view.grace, found, now)
+                    self.read(input, reading, snapshot, &shown, found, now)
                 }
             };
             let events = match events {
@@ -509,7 +513,6 @@ impl AlertJudge {
         reading: Reading<'_>,
         snapshot: &TelemetrySnapshot,
         shown: &Shown<'_>,
-        grace: SignedDuration,
         found: &mut Found,
         now: Timestamp,
     ) -> Result<Vec<AlertEvent>, ClusterLimitReached> {
@@ -538,7 +541,7 @@ impl AlertJudge {
             found.checked.insert(Arc::clone(&input.cluster));
             self.returned.remove(&input.cluster);
         } else {
-            self.retell_overdue(&input.cluster, grace, now, found);
+            self.retell_overdue(&input.cluster, now, found);
         }
         let engine = self.engine_of(&input.cluster);
         engine.suppress(&input.cluster, &shown.suppressed);
@@ -582,16 +585,11 @@ impl AlertJudge {
         }
     }
 
-    /// Ends the report that `cluster` left kubeconfig once it is back for `grace` with no full
+    /// Ends the report that `cluster` left kubeconfig once it has been back for [`View::grace`] with no full
     /// check, so what keeps it from being checked now is told instead.
-    fn retell_overdue(
-        &mut self,
-        cluster: &Arc<str>,
-        grace: SignedDuration,
-        now: Timestamp,
-        found: &mut Found,
-    ) {
-        if (self.returned.get(cluster)).is_some_and(|back| now.duration_since(*back) >= grace) {
+    fn retell_overdue(&mut self, cluster: &Arc<str>, now: Timestamp, found: &mut Found) {
+        if (self.returned.get(cluster)).is_some_and(|back| now.duration_since(*back) >= self.grace)
+        {
             self.returned.remove(cluster);
             self.engine_of(cluster).retell_outage(cluster);
             found.back.insert(Arc::clone(cluster));

@@ -2065,6 +2065,7 @@ async fn investigate_copies_a_plain_prompt_for_any_cluster(cx: &mut TestAppConte
             highest: Some(ProblemSeverity::Critical),
         });
         let input = TrackerInput {
+            presence: None,
             left: false,
             turned_off: 0,
             rules: Vec::new(),
