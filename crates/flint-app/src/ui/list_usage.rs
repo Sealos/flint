@@ -59,7 +59,7 @@ pub(in crate::ui) const NO_FEED_HINT: &str = "CPU and memory columns appear whil
 const USAGE_MIN_CHARS: usize = 4;
 
 /// Room, in characters, for the bar before the value.
-const BAR_CHARS: usize = 7;
+pub(in crate::ui) const BAR_CHARS: usize = 7;
 
 /// Room, in characters, kept before every value for the Over marker, so that it never moves the
 /// bar.
