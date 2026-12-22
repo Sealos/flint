@@ -14,8 +14,7 @@ use flint_core::helm::{
     HelmDetails, HelmError, HelmOutput, HelmPin, HelmQuery, HelmRelease, HelmRevision, MAX_ROWS,
     ReleaseRef,
 };
-use flint_core::problems::Problem;
-use flint_core::telemetry::{KindCheck, TelemetrySnapshot, WatchedKind};
+use flint_core::telemetry::TelemetrySnapshot;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::input::SearchMatcher;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -1689,9 +1688,9 @@ impl Render for HelmView {
             .id("helm-releases-view")
             .aria_label("Helm releases")
             .track_focus(&self.focus)
-            .key_context(registry::HELM_RELEASES)
+            .key_context(registry::HELM_TAB)
             .when(self.displayed_text().is_some(), |el| {
-                let el = el.key_context(registry::HELM_RELEASES_TEXT);
+                let el = el.key_context(registry::HELM_TAB_TEXT);
                 Self::bind_text_actions(registry::OnView::new(el, cx)).into_element()
             })
             .when(self.find.is_some(), |el| {

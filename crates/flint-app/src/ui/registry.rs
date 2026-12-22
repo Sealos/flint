@@ -2729,8 +2729,8 @@ const LIST_FILTER: &str = "ResourceList > Input";
 pub const DOCK: &str = "Dock";
 pub const HELM_TEXT: &str = "HelmText";
 /// The Helm releases tab, and the same while it shows text to find in and copy.
-pub const HELM_RELEASES: &str = "HelmReleases";
-pub const HELM_RELEASES_TEXT: &str = "HelmReleases HelmText";
+pub const HELM_TAB: &str = "HelmReleases";
+pub const HELM_TAB_TEXT: &str = "HelmReleases HelmText";
 const HELM_LIST: &str = "HelmReleases && !Input";
 const HELM_FIND_INPUT: &str = "HelmText > Input";
 /// A log tab's key context.
