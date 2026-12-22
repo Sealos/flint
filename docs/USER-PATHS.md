@@ -358,8 +358,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   closing the last window leaves Flint running with no window (UP-159). Cmd-J shows and hides the
   dock, and its height is remembered. Every tab names its cluster beside its title, and two clusters never read the
   same. The cluster's name leads with its colour tag, if it has one, also in the tab list, a shell's toolbar and the
-  port-forward form; an open shell has the tag's strip along its top, and the paste, End Shell and Stop Forwards
-  questions show the cluster's mark as a write confirmation does. Setting or clearing the tag shows at once. The tag is
+  port-forward form; an open shell has the tag's strip along its top, and the questions before a paste, closing a running shell and stopping forwards
+  show the cluster's mark as a write confirmation does. Setting or clearing the tag shows at once. The tag is
   that of the server the session runs on, so a context pointed elsewhere lends no colour to an older tab. When another
   cluster is selected than the one a shell runs on, its toolbar says "Not the selected cluster"; with a set open it
   says when the shell is not on the selected row's cluster, or not on a member. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`; a
