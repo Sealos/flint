@@ -189,6 +189,11 @@ impl Workspace {
             return;
         }
         self.clear_action_error(cx);
+        // This check replaces one still under way for another tab, which no longer waits.
+        let waiting: Vec<_> = self.dock.read(cx).terminals().cloned().collect();
+        for shell in waiting {
+            shell.update(cx, |shell, cx| shell.set_checking_pod(false, cx));
+        }
         self.set_checking_pod(id, true, cx);
         let read = self.read_pod(&request, &origin.read_on, member.as_ref(), cx);
         self.restart = cx.spawn_in(window, async move |this, cx| {
