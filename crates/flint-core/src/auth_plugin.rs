@@ -351,6 +351,11 @@ async fn run(
     if let Some(args) = &exec.args {
         cmd.args(args);
     }
+    // Flint's own `PATH`, which this process's environment may not have, to find the program on and
+    // to run it with. Before the kubeconfig's own `env` and `dropEnv`, so both win over it.
+    if let Some(path) = crate::env_path::settled().await {
+        cmd.env("PATH", &path.value);
+    }
     // The proxy setting first, so the kubeconfig's own `env` wins over it.
     for (name, value) in proxy {
         match value {
