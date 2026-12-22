@@ -230,7 +230,7 @@ pub fn release_label(r: &HelmRelease) -> String {
 }
 
 /// The colour a release's status reads in: red when failed, amber while something is under way.
-fn status_color(status: &str, theme: &gpui_kit::component::Theme) -> Hsla {
+pub(super) fn status_color(status: &str, theme: &gpui_kit::component::Theme) -> Hsla {
     match status {
         "deployed" | "superseded" | "uninstalled" => theme.muted_foreground,
         "failed" => theme.danger,
@@ -239,7 +239,7 @@ fn status_color(status: &str, theme: &gpui_kit::component::Theme) -> Hsla {
 }
 
 /// A time of day in the local zone, with the date when it is not today.
-fn read_clock(at: jiff::Timestamp) -> String {
+pub(super) fn read_clock(at: jiff::Timestamp) -> String {
     let tz = jiff::tz::TimeZone::system();
     let local = at.to_zoned(tz.clone());
     if local.date() == jiff::Timestamp::now().to_zoned(tz).date() {

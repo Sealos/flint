@@ -27,6 +27,10 @@ names, including short names from CRD discovery. For example, `deploy`, `svc`, `
 Services, Pods and Config Maps. Both pickers work with the default keymap. Inside a shell tab on Linux, Ctrl-K and Ctrl-P go to the shell, not to
 the pickers.
 
+In a cluster set dashboard's Helm releases, Shift-Left and Shift-Right scroll the member columns while the release
+column stays in place. Tab reaches each cell that holds a release, and Enter or Space opens that member's Helm
+releases on it.
+
 ## Alerts
 
 Cmd-Shift-A (Ctrl-Shift-A on Linux) opens the sidebar Alerts view, as do View > Show Alerts,

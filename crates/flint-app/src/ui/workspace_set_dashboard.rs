@@ -24,7 +24,8 @@ use super::super::super::dashboard::{FeedId, ProblemList, ProblemLists};
 use super::super::super::focus::release_unfocused_input;
 use super::super::super::registry::{
     ActionError, Bind, CompareSetHelmVersions, NextSetHelmPage, OpenClusterSetDashboard,
-    PreviousSetHelmPage, RefreshSetHelm, ShowClusterSetList,
+    OpenSetHelmRelease, PreviousSetHelmPage, RefreshSetHelm, ScrollSetHelmLeft, ScrollSetHelmRight,
+    ShowClusterSetList, ShowHelmReleases, ToggleSetHelmDifferences,
 };
 use super::Workspace;
 
@@ -80,6 +81,22 @@ impl Workspace {
             .bind::<RefreshSetHelm>(|ws, _, _, cx| {
                 if let Some(view) = ws.set_dashboard() {
                     view.update(cx, SetDashboardView::refresh_helm);
+                }
+            })
+            .bind::<OpenSetHelmRelease>(Self::open_set_helm_release)
+            .bind::<ToggleSetHelmDifferences>(|ws, _, _, cx| {
+                if let Some(view) = ws.set_dashboard() {
+                    view.update(cx, SetDashboardView::toggle_helm_differences);
+                }
+            })
+            .bind::<ScrollSetHelmLeft>(|ws, _, _, cx| {
+                if let Some(view) = ws.set_dashboard() {
+                    view.update(cx, |view, cx| view.scroll_helm(false, cx));
+                }
+            })
+            .bind::<ScrollSetHelmRight>(|ws, _, _, cx| {
+                if let Some(view) = ws.set_dashboard() {
+                    view.update(cx, |view, cx| view.scroll_helm(true, cx));
                 }
             })
             .bind::<CompareSetHelmVersions>(|ws, _, _, cx| {
@@ -597,6 +614,62 @@ impl Workspace {
             run.list
                 .update(cx, |list, cx| list.show_cluster(&action.cluster, cx));
         }
+    }
+
+    /// Whether a cell's release can open: the member still admitted, still on the server its
+    /// releases were read from, and showing the feed the cell was drawn with.
+    pub(in super::super) fn check_set_helm_release(
+        &self,
+        action: &OpenSetHelmRelease,
+        cx: &App,
+    ) -> Result<(), ActionError> {
+        let cluster = action.cluster.as_str();
+        let refused = |why: String| {
+            ActionError::rejected::<OpenSetHelmRelease>(format!("this release can't open: {why}"))
+        };
+        let shown = self.cluster_names(cx).exact(cluster);
+        let Some(view) = self.set_dashboard() else {
+            return Err(refused("the set dashboard is closed.".to_owned()));
+        };
+        if let Some(why) = self.dashboard_refusal(cluster, cx) {
+            return Err(refused(why));
+        }
+        let server = view
+            .read(cx)
+            .helm
+            .server_of(cluster, &action.namespace, &action.name);
+        let now = self
+            .cluster_summary(cluster, cx)
+            .and_then(|summary| summary.info.server.as_deref());
+        if server.is_none()
+            || server != now
+            || drawn_earlier(&view, action.drawn, cx)
+            || !self.card_is_current(&view, cluster, cx)
+        {
+            return Err(refused(format!(
+                "{shown} changed since its releases were read. Refresh the Helm releases."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Opens the member's Helm releases tab on the release, leaving the dashboard as it is.
+    fn open_set_helm_release(
+        &mut self,
+        action: &OpenSetHelmRelease,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.check_set_helm_release(action, cx) {
+            self.refuse(error.for_person(), cx);
+            return;
+        }
+        let show = ShowHelmReleases {
+            cluster: action.cluster.clone(),
+            namespace: Some(action.namespace.clone()),
+            name: Some(action.name.clone()),
+        };
+        self.show_helm_releases(&show, window, cx);
     }
 
     fn open_set_problem(

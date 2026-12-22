@@ -517,6 +517,16 @@ impl Workspace {
                 },
             )
             .when::<OpenSetProblem>(dashboard_open)
+            .add::<registry::OpenSetHelmRelease>(
+                |ws, _| ws.set_dashboard().is_some(),
+                |ws, action, cx| ws.check_set_helm_release(action, cx),
+            )
+            .when::<registry::ToggleSetHelmDifferences>(|ws, cx| {
+                ws.set_dashboard()
+                    .is_some_and(|view| view.read(cx).helm.can_filter())
+            })
+            .when::<registry::ScrollSetHelmLeft>(dashboard_open)
+            .when::<registry::ScrollSetHelmRight>(dashboard_open)
             .when::<registry::RefreshSetHelm>(|ws, cx| {
                 ws.set_dashboard()
                     .is_some_and(|view| view.read(cx).helm.can_refresh())

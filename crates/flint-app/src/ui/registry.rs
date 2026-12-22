@@ -51,6 +51,7 @@ pub use super::compare::{
     CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
 };
 pub use super::confirm::ConfirmAlternative;
+pub use super::dashboard::set::helm::OpenSetHelmRelease;
 pub use super::dashboard::set::{OpenSetMember, OpenSetProblem};
 use super::list::combined::{
     SelectCombinedRow, ShowAllCombinedRows, SortCombined, ToggleClusterFilter, ToggleClusterGroup,
@@ -1210,6 +1211,12 @@ actions!(
         PreviousSetHelmPage,
         /// Show the next page of the set's Helm matrix.
         NextSetHelmPage,
+        /// Show only the releases of the set's Helm matrix known to differ, or all again.
+        ToggleSetHelmDifferences,
+        /// Scroll the member columns of the set's Helm matrix left.
+        ScrollSetHelmLeft,
+        /// Scroll the member columns of the set's Helm matrix right.
+        ScrollSetHelmRight,
         /// Turn Keep Watching on for every member of the running set that can be, each with its
         /// own sign-in consent.
         WatchClusterSet
@@ -2724,6 +2731,8 @@ const LIST_FILTER: &str = "ResourceList > Input";
 /// The bottom dock's key context.
 pub const DOCK: &str = "Dock";
 pub const HELM_TEXT: &str = "HelmText";
+/// The set dashboard's Helm matrix.
+const SET_HELM: &str = "SetHelm";
 const HELM_FIND_INPUT: &str = "HelmText > Input";
 /// A log tab's key context.
 pub const LOG_VIEW: &str = "LogView";
@@ -3162,6 +3171,11 @@ const HOME_PROBLEM: &[Arg] = &[
         required: false,
         kind: ArgKind::Choice(&super::dashboard::SHORT_WORKLOAD_KINDS),
     },
+];
+const SET_HELM_RELEASE: &[Arg] = &[
+    arg("cluster", "the member", ArgKind::Text),
+    arg("namespace", "the release's namespace", ArgKind::Text),
+    arg("name", "the release's name", ArgKind::Text),
 ];
 const SET_PROBLEM: &[Arg] = &[
     arg(
@@ -5022,6 +5036,32 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             SET_PROBLEM,
         )
         .of(C::Cluster, S::ClusterSets)
+        .hidden(),
+        Spec::with_args::<OpenSetHelmRelease>(
+            "Open Set Helm Release…",
+            "Open one member's Helm releases tab on a release of the set's matrix.",
+            SET_HELM_RELEASE,
+        )
+        .of(C::Cluster, S::ClusterSets)
+        .hidden(),
+        Spec::unit::<ToggleSetHelmDifferences>(
+            "Show Only Set Helm Differences",
+            "Show only the releases of the set's Helm matrix known to differ, or all again.",
+        )
+        .of(C::Cluster, S::ClusterSets),
+        Spec::unit::<ScrollSetHelmLeft>(
+            "Scroll Set Helm Columns Left",
+            "Scroll the member columns of the set's Helm matrix left.",
+        )
+        .of(C::Cluster, S::ClusterSets)
+        .keys(&["shift-left"], Some(SET_HELM))
+        .hidden(),
+        Spec::unit::<ScrollSetHelmRight>(
+            "Scroll Set Helm Columns Right",
+            "Scroll the member columns of the set's Helm matrix right.",
+        )
+        .of(C::Cluster, S::ClusterSets)
+        .keys(&["shift-right"], Some(SET_HELM))
         .hidden(),
         Spec::unit::<RefreshSetHelm>(
             "Refresh Set Helm Matrix",
