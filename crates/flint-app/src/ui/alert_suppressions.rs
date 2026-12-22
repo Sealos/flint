@@ -306,13 +306,6 @@ impl Workspace {
 
     fn show_suppressed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_alerts(window, cx);
-        // With none in force there is no list to go to, and focus stays on the view.
-        let any = cx
-            .try_global::<super::super::Alerts>()
-            .is_some_and(|alerts| {
-                let core = alerts.0.read(cx).model.read(cx).core();
-                !core.problem_suppressions().is_empty()
-            });
         let focus = cx.focus_handle();
         self.change_alert_filters(
             |filters| {
@@ -320,7 +313,7 @@ impl Workspace {
                 filters.history_tag = None;
                 let list = &mut filters.suppressed;
                 list.focus.get_or_insert(focus);
-                (list.expanded, list.reveal) = (true, any);
+                (list.expanded, list.reveal) = (true, true);
             },
             cx,
         );
