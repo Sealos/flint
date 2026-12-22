@@ -20,7 +20,7 @@
 //! - **Mouse:** dragging selects (double click: words, triple click: lines, Option: a block);
 //!   the wheel scrolls the history, or sends arrow keys to full-screen programs that ask for it.
 //! - **After the command ends** the screen stays scrollable and copyable until the tab closes;
-//!   closing the tab drops the session, which ends the command.
+//!   closing the tab drops the session, which ends the connection, not what runs in the pod.
 //!
 //! Callbacks scheduled from here (the snapshot pump, timers, deferred resizes, the text input)
 //! hold the view weakly, so a closed tab is freed at once.

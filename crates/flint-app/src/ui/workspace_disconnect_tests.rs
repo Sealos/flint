@@ -22,7 +22,10 @@ fn the_confirmation_says_what_ends_and_that_it_stays_disconnected() {
     let dialog = confirm_dialog("prod", live, "", false);
     assert_eq!(dialog.title, "Disconnect prod?");
     assert!(dialog.text.contains("1 shell and 2 log streams"));
-    assert!(dialog.text.contains("output stays in the dock"));
+    assert!(dialog.text.contains(
+        "output stays in the dock, and they do not come back by themselves. A command still \
+         running in the shell may go on in the pod. "
+    ));
     assert!(dialog.text.contains("until you select it again"));
     assert!(!dialog.text.contains("watched"));
     assert!(dialog.default_cancel, "Enter must not end a shell");

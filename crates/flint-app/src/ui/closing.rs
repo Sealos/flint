@@ -326,7 +326,7 @@ pub fn dialog(ending: Ending, losses: Losses) -> DialogText {
         fleet_runs,
     } = losses;
     let mut ends = Vec::new();
-    let mut note = "";
+    let mut note = String::new();
     if !live.is_empty() {
         let (sessions, kept) = match live.total() {
             1 => ("1 session".to_owned(), " Its output is not kept."),
@@ -336,7 +336,7 @@ pub fn dialog(ending: Ending, losses: Losses) -> DialogText {
             "ends {sessions} still running in the dock: {}",
             live.described()
         ));
-        note = kept;
+        note = format!("{}{kept}", live.shells_leave());
     }
     if forwards > 0 {
         ends.push(match forwards {

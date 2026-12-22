@@ -342,7 +342,10 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **Then** log and shell tabs keep running when I change views or clusters, and end only when I close them (the tab's
   close button, or Cmd-W wherever focus is while the dock shows a tab; with no tab shown, Cmd-W closes the window,
   and Shift-Cmd-W always does). Closing a tab whose shell still runs asks first, naming its pod, namespace and
-  cluster; Enter and Escape keep it, and only End Shell closes it. A closed tab frees everything it held. Closing the window (Shift-Cmd-W, its close
+  cluster; Enter and Escape keep it, and only Close Shell closes it. Closing ends Flint's
+  connection to the shell and sends the pod nothing, so a command still running in it may go on in the pod: the
+  question says so, and so do the ones before quitting, closing the window, disconnecting a cluster and applying a proxy
+  while a shell runs. A closed tab frees everything it held. Closing the window (Shift-Cmd-W, its close
   button, or Cmd-W with no tab shown) or quitting (Cmd-Q) while a shell runs, a log tab follows or a port forward
   runs asks first, naming how many sessions end and how many forwards stop. An unapplied YAML edit joins the same
   question, so it is one prompt, never two. Enter and Escape cancel, and Cancel keeps everything running; confirming

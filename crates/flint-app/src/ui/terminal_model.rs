@@ -357,12 +357,15 @@ pub fn paste_question(text: &str, lines: usize, request: &ShellRequest) -> (Stri
     (title, question)
 }
 
-/// What closing a running shell's tab asks: a title and a sentence naming the shell it ends.
+/// What closing a running shell's tab asks: a title, then the shell it disconnects from and what
+/// that leaves. Only Flint's connection ends: the pod is told nothing, so what runs there may go
+/// on, and Flint cannot see whether it does.
 pub fn close_question(request: &ShellRequest) -> (String, String) {
     (
-        "End the shell?".to_owned(),
+        "Close the shell?".to_owned(),
         format!(
-            "Closing this tab ends {}, and anything still running in it. Its output is not kept.",
+            "Closing this tab ends Flint's connection to {}. A command still running in it may go \
+             on in the pod. Its output is not kept.",
             request.runs("the shell in ")
         ),
     )
@@ -878,9 +881,10 @@ mod tests {
         assert_eq!(
             close_question(&request),
             (
-                "End the shell?".to_owned(),
-                "Closing this tab ends the shell in pod api-1, container app, in namespace \
-                 payments on prod-eu, and anything still running in it. Its output is not kept."
+                "Close the shell?".to_owned(),
+                "Closing this tab ends Flint's connection to the shell in pod api-1, container \
+                 app, in namespace payments on prod-eu. A command still running in it may go on \
+                 in the pod. Its output is not kept."
                     .to_owned()
             )
         );
@@ -966,9 +970,9 @@ mod tests {
         assert_eq!(request.title(), "demo/web-1 · app · sh -c 'a b'");
         assert!(request.tooltip().contains("\nrunning sh -c 'a b'\n"));
         assert!(
-            close_question(&request)
-                .1
-                .starts_with("Closing this tab ends sh -c 'a b' in pod web-1")
+            close_question(&request).1.starts_with(
+                "Closing this tab ends Flint's connection to sh -c 'a b' in pod web-1"
+            )
         );
         assert_ne!(request, shell("sh -c a b"));
 
@@ -987,7 +991,7 @@ mod tests {
         assert!(
             close_question(&default)
                 .1
-                .starts_with("Closing this tab ends the shell in pod web-1")
+                .starts_with("Closing this tab ends Flint's connection to the shell in pod web-1")
         );
     }
 

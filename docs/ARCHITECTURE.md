@@ -698,6 +698,11 @@ opens in a tab in the bottom dock.
     claim the server moved (`NotStartedStale`, or `EndedStale` once its connection is open). A log
     session opened on a removed context ends at once. Ending drops the exec connection, as closing
     the session does, so no stream stays open on the old server.
+- **Closing leaves the command (#261).** Closing a shell tab, quitting, disconnecting and a re-pointed context all end
+  Flint's connection and send the pod nothing, as `kubectl exec` does when it is cut off. A shell, and a command
+  running in it, may go on in the pod, and Flint cannot see whether they do, so every question that precedes it says
+  "may go on". Sending Ctrl-C and Ctrl-D on close was tried and dropped: it destroyed tmux and screen sessions with the
+  jobs in them, and still left nested shells, REPLs and full-screen editors behind.
 - **Input budget (#256).** A session holds at most 1 MiB of input (`exec::INPUT_BUDGET`) that the pod has not read:
   what waits for the session task, what is kept for the next shell while the first may turn out not to exist, and
   what waits for the pod's stdin. `ExecSession::write` and `paste` reserve their bytes with an atomic update (never

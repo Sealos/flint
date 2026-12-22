@@ -191,6 +191,16 @@ impl LiveSessions {
         self.total() == 0
     }
 
+    /// What ending the shells among them leaves, as a sentence after a space; empty without one.
+    /// Flint ends its connection only, and cannot see what goes on in the pod.
+    pub fn shells_leave(self) -> &'static str {
+        match self.shells {
+            0 => "",
+            1 => " A command still running in the shell may go on in the pod.",
+            _ => " Commands still running in the shells may go on in the pods.",
+        }
+    }
+
     /// "1 shell", "2 log streams", "1 shell and 3 log streams".
     pub fn described(self) -> String {
         let count = |n: usize, one: &str, many: &str| match n {
@@ -514,8 +524,9 @@ fn kind_title(kind: Option<&str>, title: &str) -> String {
 /// Why a shell ended when its context was re-pointed at another server.
 pub fn repointed_note(context: &str) -> String {
     format!(
-        "The context {context} now points at a different API server, so this shell was ended: \
-         it ran on the old one. Open a shell again to reach the new server."
+        "The context {context} now points at a different API server, so Flint ended \
+         its connection to this shell, which ran on the old one. A command still running in it may \
+         go on in the pod. Open a shell again to reach the new server."
     )
 }
 
