@@ -19,7 +19,7 @@ use std::path::Path;
 
 use jiff::Timestamp;
 
-use super::export_read::{Losses, MAX_NAMED, MissingLog, Page, Rows, StreamLoss, is_full_marker};
+use super::export_read::{Losses, MAX_NAMED, Page, Rows, StreamLoss, is_full_marker};
 use super::read::{Answer, Gap, Query, Reader, RecordingSummary};
 use super::scrub::{CUT_MARKER, scrub};
 use super::store::{
@@ -498,7 +498,7 @@ impl Coverage {
                 .map(|gap| gap_note(gap, self.exported_ms)),
         );
         self.lost_logs(&mut missing);
-        let _ = Self::uncaptured;
+        self.uncaptured(&mut missing);
         missing
     }
 
@@ -632,12 +632,21 @@ impl Coverage {
                 time(loss.at_ms),
             ));
         }
-        for MissingLog { pod, at_ms } in &self.losses.unread {
+        for lost in &self.losses.unread {
+            let of = match lost.object_kind.as_str() {
+                "Pod" => label(&lost.object_name),
+                kind => format!("{} {}", label(kind), label(&lost.object_name)),
+            };
+            let what = match lost.left_out {
+                Some(count) => format!(
+                    "The logs of {} of {of} were left out",
+                    counted(count, "more failed container", "more failed containers")
+                ),
+                None => format!("The log of a failed container of {of} could not be read"),
+            };
             missing.push(format!(
-                "The log of a failed container of {} could not be read, noticed at {}. It may \
-                 include lines of this range.",
-                label(pod),
-                time(*at_ms),
+                "{what}, noticed at {}. That may include lines of this range.",
+                time(lost.at_ms),
             ));
         }
         if self.losses.more {
@@ -645,6 +654,18 @@ impl Coverage {
                 "More log lines were lost than the {MAX_NAMED} losses of each kind nearest to \
                  this range that are named here."
             ));
+        }
+    }
+
+    /// How many rows of a track there are. As on a timeline, "no events" is said only when every
+    /// moment of the range was read.
+    fn kept(&self, count: u64, whole: bool, one: &str, many: &str) -> String {
+        let whole = whole && self.ran() == Some((self.range.from_ms, self.range.to_ms));
+        match (count, whole) {
+            (0, true) => format!("no {many}"),
+            (0, false) => format!("no {many} recorded, though there may have been some"),
+            (_, true) => counted(count, one, many),
+            (_, false) => format!("{}, maybe not all there were", counted(count, one, many)),
         }
     }
 
@@ -670,9 +691,8 @@ impl Coverage {
                 counted(lost.pods_left_out, "pod was", "pods were"),
             ));
         }
-        let Some((from, to)) = self.ran() else {
-            return;
-        };
+        // A range the recording did not run in was not read either: `whole` is false then.
+        let (from, to) = self.ran().unwrap_or((self.range.from_ms, self.range.to_ms));
         for (what, whole, reads) in [
             ("events", self.whole.events, lost.events),
             ("CPU and memory", self.whole.usage, lost.usage),
@@ -776,9 +796,15 @@ fn readme_text(coverage: &Coverage, exported: &Exported) -> String {
         time(coverage.range.to_ms),
         time(coverage.exported_ms),
         counted(exported.lines, "log line", "log lines"),
-        counted(exported.events, "Kubernetes event", "Kubernetes events"),
-        counted(
+        coverage.kept(
+            exported.events,
+            coverage.whole.events,
+            "Kubernetes event",
+            "Kubernetes events"
+        ),
+        coverage.kept(
             exported.samples,
+            coverage.whole.usage,
             "CPU and memory sample",
             "CPU and memory samples"
         ),

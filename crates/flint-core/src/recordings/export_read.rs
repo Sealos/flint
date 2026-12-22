@@ -152,11 +152,23 @@ pub(super) struct StreamLoss {
     pub at_ms: i64,
 }
 
-/// A failed container's log that could not be read, and when that was noticed.
+/// Failed containers' logs that are not in the recording, and when that was noticed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MissingLog {
-    pub pod: String,
+    /// The pod of a log that could not be read, or what is recorded for those left out.
+    pub object_kind: String,
+    pub object_name: String,
     pub at_ms: i64,
+    /// How many logs were left out unread. `None` for one that could not be read.
+    pub left_out: Option<u64>,
+}
+
+/// How many logs the message of a marker says were left out, as `capture` words it.
+fn left_out(message: &str) -> Option<u64> {
+    let (count, _) = message
+        .strip_prefix("The logs of ")?
+        .split_once(" more containers' instances")?;
+    count.parse().ok()
 }
 
 /// Log losses that can have cost lines of a range though no marker in it says so. A loss is
@@ -219,15 +231,17 @@ impl Reader {
 
         // Literal conditions, as the partial indexes have them (`schema::LOSSES`).
         let mut statement = self.conn.prepare_cached(
-            "SELECT object_name, at_ms FROM events
+            "SELECT object_kind, object_name, at_ms, message FROM events
              WHERE recording_id = ?1 AND at_ms >= ?2 AND reason = 'FailedLogsMissing'
              ORDER BY at_ms, id LIMIT ?3",
         )?;
         losses.unread = statement
             .query_map(params![id.0, range.from_ms, MAX_NAMED as i64 + 1], |row| {
                 Ok(MissingLog {
-                    pod: row.get(0)?,
-                    at_ms: row.get(1)?,
+                    object_kind: row.get(0)?,
+                    object_name: row.get(1)?,
+                    at_ms: row.get(2)?,
+                    left_out: left_out(&row.get::<_, String>(3)?),
                 })
             })?
             .collect::<Result<_, _>>()?;
