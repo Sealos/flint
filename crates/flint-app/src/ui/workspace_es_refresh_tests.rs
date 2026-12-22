@@ -14,7 +14,9 @@ use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::{Entry, Place, nothing_to_refresh_text, result_text, results_text, review_text};
+use crate::ui::detail::protected_reason;
 use crate::ui::external_secrets::{Input, Loaded, OpenScope, Opened, ScreenModel};
+use crate::ui::external_secrets_batches::Batch;
 use crate::ui::support_tests::{TestWorkspace, entry, open_workspace, section, standard_sections};
 
 fn now() -> Timestamp {
@@ -187,7 +189,7 @@ fn the_confirmation_lists_every_target_and_where() {
         listed("gone", Some("the object no longer exists"), &[]),
         listed("worker", None, &["Managed by Argo CD app shop."]),
     ];
-    let (text, pinned) = review_text(&place(&store), &entries, 0);
+    let (text, pinned) = review_text(&place(&store), &entries, &batch(0, 0));
     assert_eq!(
         text.title,
         "Refresh 2 ExternalSecrets behind vault on prod?"
@@ -215,7 +217,7 @@ fn the_confirmation_lists_every_target_and_where() {
         ]
     );
 
-    let (more, _) = review_text(&place(&store), &entries[..1], 7);
+    let (more, _) = review_text(&place(&store), &entries[..1], &batch(7, 100));
     assert_eq!(more.title, "Refresh 1 ExternalSecret behind vault on prod?");
     assert!(
         more.text.contains(&format!(
@@ -224,6 +226,21 @@ fn the_confirmation_lists_every_target_and_where() {
         "{}",
         more.text
     );
+    assert!(
+        more.text
+            .contains("100 still failing or stale are not included: an earlier refresh"),
+        "{}",
+        more.text
+    );
+}
+
+/// A batch that leaves out `left_out` and comes after `before`.
+fn batch(left_out: usize, before: usize) -> Batch {
+    Batch {
+        targets: Vec::new(),
+        left_out,
+        before,
+    }
 }
 
 // covers UP-131: a refresh none of whose targets could be reviewed is no confirmation, only why.
@@ -385,7 +402,10 @@ async fn the_workspace_opens_and_closes_a_group(cx: &mut TestAppContext) {
     let KindRead::Listed(stores) = &mut broken.secret_stores else {
         panic!("stores are listed");
     };
-    stores[1].ready = Readiness::NotReady { reason: None };
+    stores[1].ready = Readiness::NotReady {
+        reason: None,
+        since: None,
+    };
     view.update(cx, |view, cx| view.apply(Ok(broken), now(), cx));
     let rows = |cx: &mut TestAppContext| {
         view.read_with(cx, |view, _| view.model_at(now()).attention.len())
@@ -459,4 +479,170 @@ async fn the_screen_draws_each_refresh(cx: &mut TestAppContext) {
         json!({"namespace": "shop", "name": "api", "cluster": cluster, "server": server}),
     )
     .unwrap();
+}
+
+// covers UP-131: with more behind a store than one refresh covers, the next takes those left out,
+// though all still fail.
+#[gpui_kit::test]
+async fn the_next_refresh_behind_a_store_takes_those_left_out(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let (cluster, server) = screen(cx, &t).await;
+    let view = t
+        .workspace
+        .read_with(cx, |ws, _| ws.external_secrets_view())
+        .unwrap();
+    let mut many = inventory();
+    many.external_secrets = KindRead::Listed(
+        (0..150)
+            .map(|n| es(&format!("es{n:03}"), "vault", false, 600))
+            .collect(),
+    );
+    view.update(cx, |view, cx| view.apply(Ok(many), now(), cx));
+    let args = json!({"kind": "SecretStore", "namespace": "shop", "name": "vault",
+                      "cluster": cluster, "server": server});
+    let next = |cx: &mut TestAppContext| {
+        let action = serde_json::from_value(args.clone()).unwrap();
+        t.workspace.read_with(cx, |ws, cx| {
+            ws.refresh_store_targets(&action, cx).unwrap().batch
+        })
+    };
+    let first = next(cx);
+    assert_eq!((first.targets.len(), first.left_out), (100, 50));
+    let results: Vec<_> = first
+        .targets
+        .iter()
+        .map(|target| (target.clone(), RefreshResult::Failed(WriteError::Conflict)))
+        .collect();
+    let remember = |cx: &mut TestAppContext, on: &str| {
+        t.workspace.update(cx, |ws, cx| {
+            ws.remember_refresh((on, server.as_deref()), &vault(), 50, &results, cx)
+        });
+    };
+    remember(cx, "elsewhere");
+    assert_eq!(
+        next(cx),
+        first,
+        "a run on another cluster says nothing here"
+    );
+    remember(cx, &cluster);
+    let second = next(cx);
+    assert_eq!((second.targets.len(), second.before), (50, 100));
+    assert!(second.targets.iter().all(|t| !first.targets.contains(t)));
+}
+
+// covers UP-131: on a protected cluster each Refresh is off and says why, once for all and on
+// itself, and the action is refused with the same reason. Unlocking turns them on in place.
+#[gpui_kit::test]
+async fn a_protected_cluster_turns_each_refresh_off_until_it_is_unlocked(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("settings.toml"),
+        "protect_local_clusters = true\n",
+    )
+    .unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let (cluster, server) = screen(cx, &t).await;
+    const NOTE: &str = "external-secrets-read-only";
+    const BUTTONS: [&str; 2] = [
+        "external-secrets-attention-externalsecrets/shop/api/refresh",
+        "external-secrets-store-secretstores/shop/vault/refresh",
+    ];
+    let args = json!({"namespace": "shop", "name": "api", "cluster": cluster, "server": server});
+    let why = protected_reason("kind-alpha");
+    assert_eq!(
+        t.label(cx, NOTE),
+        Some(format!("Refresh is off: {why}.")),
+        "said near the lists"
+    );
+    for id in BUTTONS {
+        let button = t.find(cx, id).unwrap();
+        assert_eq!(button.disabled(), Some(true), "{id}");
+        assert!(button.label().unwrap().contains(&why), "{id}");
+    }
+    let refused = t.dispatch(cx, ONE, args).unwrap_err();
+    assert!(format!("{refused:?}").contains(&why), "{refused:?}");
+
+    t.model
+        .update(cx, |m, cx| m.unlock("kind-alpha", &t.server, cx));
+    cx.run_until_parked();
+    assert_eq!(t.label(cx, NOTE), None);
+    for id in BUTTONS {
+        assert_ne!(t.find(cx, id).unwrap().disabled(), Some(true), "{id}");
+    }
+}
+
+// covers UP-129: Tab reaches the screen, Down its rows and their Refresh, each scrolled into view,
+// and Enter opens a row. Focus lost on the screen comes back to it.
+#[gpui_kit::test]
+async fn the_screen_is_walked_from_the_keyboard(cx: &mut TestAppContext) {
+    use gpui_kit::px;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    screen(cx, &t).await;
+    let view = t
+        .workspace
+        .read_with(cx, |ws, _| ws.external_secrets_view())
+        .unwrap();
+    let mut many = inventory();
+    many.external_secrets = KindRead::Listed(
+        (0..60)
+            .map(|n| es(&format!("es{n:03}"), "vault", false, 600))
+            .collect(),
+    );
+    view.update(cx, |view, cx| view.apply(Ok(many), now(), cx));
+    cx.update_window(t.window, |_, window, _| window.activate_window())
+        .unwrap();
+    t.focus_workspace(cx);
+
+    const RING: &str = "external-secrets-focus-ring";
+    let tab_to_screen = |cx: &mut TestAppContext| {
+        (0..12).any(|_| {
+            t.press(cx, "tab");
+            t.find(cx, RING).is_some()
+        })
+    };
+    assert!(tab_to_screen(cx), "Tab reaches the screen");
+    let row = |n: usize| format!("external-secrets-attention-externalsecrets/shop/es{n:03}");
+    t.press(cx, "down");
+    assert_eq!(t.find(cx, row(0)).unwrap().focused(), Some(true));
+    t.press(cx, "down");
+    let refresh = format!("{}/refresh", row(0));
+    assert_eq!(t.find(cx, refresh).unwrap().focused(), Some(true));
+
+    // Two stops a row: the last row is far below the window.
+    for _ in 0..117 {
+        t.press(cx, "down");
+    }
+    let last = t.find(cx, row(59)).unwrap();
+    assert_eq!(last.focused(), Some(true));
+    let height = cx
+        .update_window(t.window, |_, window, _| window.viewport_size().height)
+        .unwrap();
+    let at = last.bounds();
+    assert!(
+        at.origin.y >= px(0.) && at.bottom() <= height,
+        "scrolled into view: {at:?} in {height:?}"
+    );
+
+    // What had focus is gone, as after a refresh whose row recovered.
+    view.update(cx, |view, cx| view.apply(Ok(inventory()), now(), cx));
+    cx.update_window(t.window, |_, window, cx| {
+        t.workspace
+            .update(cx, |ws, cx| ws.recover_focus(window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(t.find(cx, RING).is_some(), "focus comes back to the screen");
+
+    t.press(cx, "down");
+    t.press(cx, "enter");
+    cx.run_until_parked();
+    assert!(
+        t.workspace
+            .read_with(cx, |ws, _| ws.external_secrets_view())
+            .is_none(),
+        "the object opens in its list"
+    );
 }

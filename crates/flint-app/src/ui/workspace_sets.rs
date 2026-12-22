@@ -2536,7 +2536,7 @@ impl Workspace {
                     if run.dashboard.is_some() {
                         "Overview"
                     } else if run.external_secrets.is_some() {
-                        "External Secrets"
+                        super::EXTERNAL_SECRETS
                     } else {
                         &run.kind_label
                     },

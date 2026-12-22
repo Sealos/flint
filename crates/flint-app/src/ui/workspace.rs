@@ -3107,7 +3107,14 @@ impl Workspace {
         let name = cluster.info.name.clone();
         let filter = self.ui_state.namespace_filter(&name).to_vec();
         let list = self.list.as_ref().map(|l| l.read(cx));
-        let controls = header_controls(&self.model.read(cx).coverage(cluster), list);
+        let every_namespace = self.external_secrets_open();
+        let controls = header_controls(
+            &self.model.read(cx).coverage(cluster),
+            list,
+            every_namespace,
+        );
+        // What the screen shows, not the filter saved for the lists.
+        let filter = if every_namespace { Vec::new() } else { filter };
         let ns_summary = namespace_button_text(&filter, list.and_then(|l| l.limited_to()));
         let ns_label = namespace_label(&filter, &ns_summary);
 
@@ -3118,6 +3125,8 @@ impl Workspace {
         // The namespaces are not a crumb: the namespace filter next to it already shows them.
         if let Some(list) = list {
             crumbs.push((list.label().to_owned().into(), list.kind().to_string()));
+        } else if every_namespace {
+            crumbs.push((EXTERNAL_SECRETS.into(), EXTERNAL_SECRETS.to_owned()));
         }
         if let Some(detail) = &self.detail {
             let object = detail.read(cx).object();
@@ -3209,7 +3218,10 @@ impl Workspace {
         let controls = set_header_controls(self.set_namespace_filter_shown(cx));
         let default_mode = self.model.read(cx).settings.watch_mode;
         let per_cluster = "Applies to one cluster: select a cluster to change it.";
-        let filter = self.open_set_filter(cx).unwrap_or_default();
+        let filter = self
+            .open_set_filter(cx)
+            .filter(|_| !self.external_secrets_open())
+            .unwrap_or_default();
         let summary = namespace_summary(&filter);
         let namespaces = self.render_namespace_filter(
             &summary,
@@ -3508,7 +3520,11 @@ impl Workspace {
                     .accessibility_label(summary.to_owned())
                     .track_focus(&self.namespace_button_focus)
                     .tab_stop(false)
-                    .tooltip(format!("{tooltip_head}\nFilter by namespace ({kept})")),
+                    .tooltip(if self.external_secrets_open() {
+                        format!("{tooltip_head}\n{EVERY_NAMESPACE}")
+                    } else {
+                        format!("{tooltip_head}\nFilter by namespace ({kept})")
+                    }),
             )
             .content(move |_, window, cx| {
                 // Just opened: its controls have tab stops once this frame is drawn.
@@ -3605,6 +3621,7 @@ impl Workspace {
             header_controls(
                 &self.model.read(cx).coverage(cluster),
                 self.list.as_ref().map(|l| l.read(cx)),
+                self.external_secrets_open(),
             )
             .namespaces
         })
@@ -5060,10 +5077,11 @@ struct HeaderControls {
 fn header_controls(
     coverage: &Coverage,
     list: Option<&super::list::ResourceList>,
+    every_namespace: bool,
 ) -> HeaderControls {
     let stopped = connection_stopped(coverage);
     HeaderControls {
-        namespaces: !stopped && list.is_none_or(|l| l.namespaced()),
+        namespaces: !stopped && !every_namespace && list.is_none_or(|l| l.namespaced()),
         keep_watching: !stopped,
         watch_mode: !stopped,
     }
@@ -5132,6 +5150,12 @@ pub fn namespace_summary(filter: &[String]) -> String {
         many => format!("{} namespaces", many.len()),
     }
 }
+
+/// The External Secrets screens as the header names them.
+const EXTERNAL_SECRETS: &str = "External Secrets";
+
+/// Why the namespace filter is off on an External Secrets screen.
+const EVERY_NAMESPACE: &str = "External Secrets always shows every namespace.";
 
 /// The prefix that names a single namespace chip.
 const NAMESPACE_PREFIX: &str = "Namespace: ";

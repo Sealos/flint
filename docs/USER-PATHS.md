@@ -1156,9 +1156,14 @@ Deferred until cluster sets are scheduled (#199).
 - In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
   discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
   cover. No member is shown as healthy for want of data.
-- In a cluster set, a member without the operator, still connecting, signed out, forbidden, changed or whose
-  discovery cannot say is listed with its reason and adds nothing to the counts, which say how many clusters they
-  cover. No member is shown as healthy for want of data.
+- In a cluster set, the clusters are listed worst first, each with its colour tag, its stores that are not ready and its
+  failing secrets. Rows carry the tag too.
+- A count that is not current, or could not be read in full, says so below its number and does not look healthy. After
+  a disconnect every count, and in a set every total with that cluster in it, is out of date until it is read again. A
+  cluster that had nothing when it was last read says when that was, not that it has nothing.
+- The screen shows every namespace: the header names it, and the namespace filter is off, reads All namespaces and
+  keeps its value for the lists.
+- Tab reaches the screen, Up and Down walk its rows and their Refresh buttons, scrolling to each, and Enter opens a row.
 - A resource is failing when a sync failed, a store is not ready, a `ClusterExternalSecret` has failing namespaces,
   or its target Secret is missing. A periodically refreshed `ExternalSecret` is also failing when it is stale: two
   refresh intervals missed and at least 5 minutes late. Create-once and on-change resources are never stale.
@@ -1178,6 +1183,9 @@ Deferred until cluster sets are scheduled (#199).
   and notifications.
 - Everything behind one broken store is one problem and one alert for the store, with the affected count. The
   screen still lists each affected resource, under the store. Alerts never contain Secret values.
+- A problem starts when its `Ready` condition turned false, so a store that just broke comes before older problems of
+  the same severity on Home, and the screen says how long each has been failing. Where the operator gives no time, as
+  for a missing target Secret, the age stays unknown.
 - Tests: unit, ui, e2e.
 
 ### UP-131 Refresh an External Secret
@@ -1193,6 +1201,9 @@ Deferred until cluster sets are scheduled (#199).
   context, server and store. It runs one target at a time and says what became of each. A target that fails does not
   stop the others; a refusal of the write gate (the cluster locked, the connection changed) stops the rest. Nothing is
   retried.
+- One refresh covers at most 100. With more behind a store, the next refresh from the open screen takes those left out,
+  and says how many an earlier one covered.
+- On a protected cluster, or one whose writes are paused, every Refresh is off and the screen says why.
 - Tests: unit, ui, e2e (fake API).
 
 ### UP-132 See what syncs a Secret

@@ -42,25 +42,21 @@ impl Classifier {
     }
 
     fn external_secrets_problem(&self, problem: EsProblem) -> Option<Problem> {
-        let (issue, reason, since) = match problem.failures.first()? {
-            Failure::SyncFailed { reason } => {
-                (ExternalSecretsIssue::SyncFailed, reason.as_deref(), None)
-            }
+        let (issue, reason) = match problem.failures.first()? {
+            Failure::SyncFailed { reason } => (ExternalSecretsIssue::SyncFailed, reason.as_deref()),
             Failure::StoreNotReady { reason } => {
-                (ExternalSecretsIssue::StoreNotReady, reason.as_deref(), None)
+                (ExternalSecretsIssue::StoreNotReady, reason.as_deref())
             }
-            Failure::NamespacesFailing { .. } => {
-                (ExternalSecretsIssue::NamespacesFailing, None, None)
-            }
-            Failure::TargetMissing { .. } => (ExternalSecretsIssue::TargetMissing, None, None),
-            Failure::Stale(stale) => (ExternalSecretsIssue::Stale, None, Some(stale.last_synced)),
+            Failure::NamespacesFailing { .. } => (ExternalSecretsIssue::NamespacesFailing, None),
+            Failure::TargetMissing { .. } => (ExternalSecretsIssue::TargetMissing, None),
+            Failure::Stale(_) => (ExternalSecretsIssue::Stale, None),
         };
         let mut classified = self.problem(
             ProblemKind::ExternalSecrets(problem.subject.kind, issue),
             ProblemSubject::ExternalSecrets(problem.subject),
             None,
             ProblemReason::of_external_secrets(reason),
-            since,
+            problem.since,
         );
         classified.affected = problem.affected;
         Some(classified)

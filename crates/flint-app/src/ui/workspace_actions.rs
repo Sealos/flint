@@ -1310,11 +1310,17 @@ impl Workspace {
         }
         let focus = match &self.list {
             Some(list) => list.read(cx).focus_handle().clone(),
-            None => self.focus.clone(),
+            None => self.focus_without_list(cx),
         };
         window.focus(&focus, cx);
         // A text field that had focus in the closed view (a list's filter, a log tab's search).
         release_unfocused_input(window, cx);
+    }
+
+    /// Where focus goes back to with no list open: the External Secrets screen, or the workspace.
+    fn focus_without_list(&self, cx: &App) -> FocusHandle {
+        self.external_secrets_focus(cx)
+            .unwrap_or_else(|| self.focus.clone())
     }
 
     fn settings_ok(&self, cx: &App) -> bool {
@@ -1354,10 +1360,10 @@ impl Workspace {
     ) {
         self.refuse_held(why, cx);
         if window.focused(cx).is_none() {
-            let focus = self
-                .list
-                .as_ref()
-                .map_or_else(|| self.focus.clone(), |l| l.read(cx).focus_handle().clone());
+            let focus = self.list.as_ref().map_or_else(
+                || self.focus_without_list(cx),
+                |l| l.read(cx).focus_handle().clone(),
+            );
             window.focus(&focus, cx);
         }
     }

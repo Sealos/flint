@@ -1705,3 +1705,126 @@ fn the_view_state_counts_the_rows_a_closed_group_hides() {
     let state = serde_json::to_value(model.view_state()).unwrap();
     assert_eq!(state["attention"][0]["hidden_behind"], json!(8));
 }
+
+// covers UP-129: nothing is read from the cluster now, so no count passes for a current one; a
+// kind that cannot be read and one that is old do not look healthy.
+#[test]
+fn a_count_that_is_not_current_or_not_read_does_not_look_healthy() {
+    let count = |model: &ScreenModel, kind: EsKind| {
+        let found = model.counts.iter().find(|count| count.kind == kind);
+        found.unwrap().tile()
+    };
+    let healthy = || inventory(vec![es("db", json!({}), json!({}))], Vec::new());
+    let mut partial = healthy();
+    partial.secret_stores = KindRead::Unreadable(ReadGap::Forbidden);
+
+    let model = build(Some(&read(partial)), None, true);
+    let stores = count(&model, EsKind::SecretStore);
+    assert_eq!(
+        (stores.value.as_str(), stores.tone),
+        ("No access", Tone::Unsure)
+    );
+    assert_eq!(count(&model, EsKind::ExternalSecret).tone, Tone::Plain);
+
+    for model in [
+        build(Some(&read(healthy())), None, false),
+        build(Some(&read(healthy())), Some("boom"), true),
+    ] {
+        let secrets = count(&model, EsKind::ExternalSecret);
+        assert_eq!((secrets.value.as_str(), secrets.tone), ("1", Tone::Unsure));
+        assert!(secrets.out_of_date);
+        assert_eq!(secrets.description, "External Secrets: 1 (out of date)");
+    }
+    let failing = build(Some(&read(mixed())), None, false);
+    let secrets = count(&failing, EsKind::ExternalSecret);
+    assert_eq!(secrets.tone, Tone::Failing);
+    assert!(secrets.out_of_date, "and still says it is old");
+}
+
+// covers UP-129: a tile says in words that its number is old, below the number.
+#[gpui_kit::test]
+async fn an_old_count_says_so_below_its_number(cx: &mut TestAppContext) {
+    const OLD: &str = "external-secrets-count-externalsecrets-out-of-date";
+    let (window, view) = open(cx, Some(Ok(mixed())), true);
+    assert_eq!(label(cx, window, OLD), None);
+    view.update(cx, |view, cx| view.set_connected(false, cx));
+    cx.run_until_parked();
+    assert_eq!(label(cx, window, OLD).as_deref(), Some("Out of date"));
+}
+
+// covers UP-129, UP-130: how long a store has not been ready and a sync has failed, where the
+// operator says; never a time ahead of now.
+#[test]
+fn rows_say_since_when_they_fail() {
+    let since = |seconds: i64| {
+        json!({"conditions": [{"type": "Ready", "status": "False",
+            "reason": "SecretSyncedError", "lastTransitionTime": ago(seconds)}]})
+    };
+    let model = |seconds: i64| {
+        let store = SecretStore::from_object(
+            &json!({"metadata": {"name": "vault", "namespace": "shop"}, "status": since(seconds)}),
+            false,
+        )
+        .unwrap();
+        let external = es(
+            "db",
+            json!({"secretStoreRef": {"name": "other"}}),
+            since(seconds),
+        );
+        build(
+            Some(&read(inventory(vec![external], vec![store]))),
+            None,
+            true,
+        )
+    };
+    let dated = model(300);
+    assert_eq!(dated.stores[0].status_text(), "Not ready 5m");
+    assert_eq!(
+        dated
+            .attention
+            .iter()
+            .map(|row| row.message.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "The store is not ready (SecretSyncedError). Failing for 5m.",
+            "The last sync failed (SecretSyncedError). Failing for 5m.",
+        ]
+    );
+    let ahead = model(-300);
+    assert_eq!(ahead.stores[0].status_text(), "Not ready");
+    assert!(
+        ahead
+            .attention
+            .iter()
+            .all(|row| !row.message.contains("Failing for"))
+    );
+}
+
+// covers UP-129: the screen shows every namespace, so the header names the screen and does not
+// offer, or show, the filter saved for the lists.
+#[gpui_kit::test]
+async fn the_header_names_the_screen_and_no_namespace(cx: &mut TestAppContext) {
+    const FILTER: &str = "namespace-filter-button";
+    let dir = tempfile::tempdir().unwrap();
+    let t = crate::ui::support_tests::open_workspace(cx, dir.path()).await;
+    t.connect_alpha(cx, sections_with_operator()).await;
+    t.dispatch(
+        cx,
+        "workspace::SetNamespaces",
+        json!({"namespaces": ["payments"]}),
+    )
+    .unwrap();
+    assert_eq!(t.label(cx, FILTER).as_deref(), Some("payments"));
+    t.dispatch(cx, OPEN, Value::Null).unwrap();
+    let filter = t.find(cx, FILTER).unwrap();
+    assert_eq!(filter.label(), Some("All namespaces"));
+    assert_eq!(filter.disabled(), Some(true));
+    assert!(!t.available(cx).contains(&"workspace::OpenNamespaceFilter"));
+    let crumb = |cx: &mut TestAppContext, n: usize| t.label(cx, ("crumb", n));
+    assert_eq!(crumb(cx, 0).as_deref(), Some("kind-alpha"));
+    assert_eq!(crumb(cx, 1).as_deref(), Some("External Secrets"));
+    // The lists keep the filter.
+    t.workspace.read_with(cx, |ws, _| {
+        assert_eq!(ws.saved_namespace_filter("kind-alpha"), ["payments"]);
+    });
+}
