@@ -1320,7 +1320,9 @@ async fn no_check_starts_while_a_suppression_is_being_ended(cx: &mut TestAppCont
     assert!(saved.recv().await.unwrap());
     center.read_with(cx, |center, cx| {
         assert_eq!(center.ending, 0);
-        assert!(center.running.is_some(), "the one asked for follows");
+        // It may be over by now, and the next one waits.
+        let checked = center.running.is_some() || center.resting;
+        assert!(checked && !center.pass_again, "the one asked for follows");
         let left = center.model.read(cx).core().problem_suppressions();
         assert!(!left.contains(&rule));
     });
