@@ -21,6 +21,7 @@ pub mod cluster_sets;
 pub mod cluster_status;
 pub mod combined;
 pub mod compare;
+pub mod conditions;
 mod connection;
 mod core_queue;
 mod credential;

@@ -48,7 +48,10 @@ pub use super::alert_center::{
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
-    CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
+    PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
+    ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
+    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
 };
 pub use super::confirm::ConfirmAlternative;
 pub use super::dashboard::set::helm::OpenSetHelmRelease;
@@ -742,6 +745,22 @@ pub struct RecordObject {
     pub name: String,
 }
 
+/// Record a failing workload that automatic recording left out, as the Recordings screen lists
+/// it: by hand, with the logs that led up to its failure. Reads only. Bound to the whole
+/// connection `definition` it was found failing on, and to the object found under the name when
+/// it starts, as an automatic recording is; refused once it is no longer left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
+#[action(namespace = recordings, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct RecordUnrecorded {
+    pub cluster: String,
+    pub definition: u64,
+    /// The Kubernetes kind: `Pod`, or a workload kind such as `Deployment`.
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+}
+
 /// End one running recording; what was recorded stays.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Action)]
 #[action(namespace = recordings, no_json)]
@@ -1008,6 +1027,23 @@ pub struct RefreshExternalSecretsBehindStore {
     pub cluster: Option<String>,
     #[serde(default)]
     pub server: Option<String>,
+}
+
+/// Show or hide what fails behind a root cause on the External Secrets screen.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ToggleExternalSecretsGroup {
+    pub row: String,
+}
+
+/// Draw more rows of a list on the External Secrets screen.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct ShowMoreExternalSecrets {
+    /// `attention`, `stores`, or a root cause's element id.
+    pub list: String,
 }
 
 /// Open a count on a watched Home card.
@@ -2781,6 +2817,7 @@ const RECORDINGS_PLAIN: &str = "Recordings && !Input";
 pub const ACTION_LOG: &str = "ActionLog";
 /// The Action Log screen, outside a text field.
 const ACTION_LOG_PLAIN: &str = "ActionLog && !Input";
+const COMPARE_PLAIN: &str = "Compare && !Input";
 /// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
 const PANE_KEYS: &str = "(Workspace && !Input) || (ClusterFilter > Input)";
 /// The sidebar's rows without its filter or buttons, where Space types a space or clicks a button.
@@ -3156,6 +3193,13 @@ const HOME_FLEET: &[Arg] = &[
         ArgKind::List,
     ),
 ];
+const EXTERNAL_SECRETS_ROW: &[Arg] =
+    &[arg("row", "the root cause row's element id", ArgKind::Text)];
+const EXTERNAL_SECRETS_LIST: &[Arg] = &[arg(
+    "list",
+    "`attention`, `stores` or a root cause row's element id",
+    ArgKind::Text,
+)];
 const PROBLEM_ROW_ARG: &[Arg] = &[arg("row", "the problem row's element id", ArgKind::Text)];
 const PROBLEM_LOGS: &[Arg] = &[
     arg("row", "the problem row's element id", ArgKind::Text),
@@ -3331,6 +3375,7 @@ const ROW: &[Arg] = &[
     arg("name", "object name", ArgKind::Text),
 ];
 const RECORDING: &[Arg] = &[arg("id", "the recording's number", ArgKind::Number)];
+const COMPARE_ROW: &[Arg] = &[arg("path", "the field's path", ArgKind::Text)];
 const ACTION_LOG_ENTRY: &[Arg] = &[arg("id", "the entry's id", ArgKind::Text)];
 const RECORD_OBJECT: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
@@ -3342,6 +3387,21 @@ const RECORD_OBJECT: &[Arg] = &[
     arg(
         "definition",
         "the cluster's confirmed definition when the row was read, or 0",
+        ArgKind::Number,
+    ),
+    arg(
+        "kind",
+        "Pod, or a workload kind such as Deployment",
+        ArgKind::Text,
+    ),
+    arg("namespace", "namespace name", ArgKind::Namespace),
+    arg("name", "the workload's or pod's name", ArgKind::Text),
+];
+const RECORD_UNRECORDED: &[Arg] = &[
+    arg("cluster", "kubeconfig context name", ArgKind::Cluster),
+    arg(
+        "definition",
+        "the connection definition it was found failing on",
         ArgKind::Number,
     ),
     arg(
@@ -4345,6 +4405,14 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Detail, S::Workspace)
         .hidden(),
+        Spec::with_args::<RecordUnrecorded>(
+            "Record Failing Workload…",
+            "Record a failing workload that automatic recording left out, with the logs that \
+             led up to its failure. Reads only.",
+            RECORD_UNRECORDED,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
         Spec::unit::<StopSelectedRecording>(
             "Stop Recording",
             "End the selected recording, or the recording of the workload or pod the detail \
@@ -4576,6 +4644,20 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             SECRET_STORE,
         )
         .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ToggleExternalSecretsGroup>(
+            "Toggle External Secrets Group…",
+            "Show or hide what fails behind a root cause on the External Secrets screen.",
+            EXTERNAL_SECRETS_ROW,
+        )
+        .of(C::View, S::Workspace)
+        .hidden(),
+        Spec::with_args::<ShowMoreExternalSecrets>(
+            "Show More External Secrets Rows…",
+            "Draw more rows of a list on the External Secrets screen.",
+            EXTERNAL_SECRETS_LIST,
+        )
+        .of(C::View, S::Workspace)
         .hidden(),
         Spec::with_args::<super::dashboard::OpenProblemList>(
             "Open Problem List…",
@@ -5435,6 +5517,69 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ToggleCompareVolatile>(
             "Toggle Cluster-Assigned Fields",
             "Include the fields each cluster assigns for itself.",
+        )
+        .of(C::Detail, S::Compare),
+        Spec::with_args::<SelectCompareRow>(
+            "Show Compared Field…",
+            "Read one compared field's path and values in full, or close it.",
+            COMPARE_ROW,
+        )
+        .of(C::Detail, S::Compare)
+        .hidden(),
+        Spec::unit::<SelectNextCompareRow>(
+            "Select Next Compared Field",
+            "Move to the next field of the comparison.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["down"], Some(COMPARE_PLAIN)),
+        Spec::unit::<SelectPreviousCompareRow>(
+            "Select Previous Compared Field",
+            "Move to the previous field of the comparison.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["up"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ToggleCompareRow>(
+            "Toggle Full Field Values",
+            "Read the selected field's path and values in full, or close them.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["enter"], Some(COMPARE_PLAIN)),
+        Spec::unit::<CollapseCompareRow>(
+            "Close Full Field Values",
+            "Close the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["escape"], Some(COMPARE_PLAIN)),
+        Spec::unit::<PageUpCompareField>(
+            "Page Up in Full Field Values",
+            "Scroll the field read in full up by a page.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["pageup"], Some(COMPARE_PLAIN)),
+        Spec::unit::<PageDownCompareField>(
+            "Page Down in Full Field Values",
+            "Scroll the field read in full down by a page.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["pagedown"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ScrollToCompareFieldStart>(
+            "Scroll to Start of Field Values",
+            "Scroll to the start of the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["home"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ScrollToCompareFieldEnd>(
+            "Scroll to End of Field Values",
+            "Scroll to the end of the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["end"], Some(COMPARE_PLAIN)),
+        Spec::unit::<CopyComparePath>("Copy Field Path", "Copy the selected field's full path.")
+            .of(C::Detail, S::Compare),
+        Spec::with_args::<CopyCompareValue>(
+            "Copy Field Value…",
+            "Copy the opened field's full value on one cluster. A hidden value is not copied.",
+            CLUSTER,
         )
         .of(C::Detail, S::Compare),
         Spec::with_args::<ToggleFleetTarget>(

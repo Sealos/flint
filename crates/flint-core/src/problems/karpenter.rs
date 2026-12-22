@@ -42,6 +42,7 @@ use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
 use serde::{Deserialize, Serialize};
 
+use crate::conditions::{ConditionHealth, condition_health};
 use crate::metrics::quantity_nanos;
 
 use super::{
@@ -199,19 +200,23 @@ impl NodePool {
     /// since when its oldest failing condition says. `NodeRegistrationHealthy` counts only when
     /// `launching`: see [`LAUNCH_SEEN_WITHIN`].
     fn failure(&self, launching: bool) -> Option<Failure<'_>> {
-        let is_false = |type_: &str| self.condition(type_).filter(|c| c.status == "False");
-        let not_ready = is_false(READY).map(|ready| {
+        let failed = |type_: &str| {
+            self.condition(type_).filter(|c| {
+                condition_health(type_, &c.status, c.reason.as_deref()) == ConditionHealth::Failing
+            })
+        };
+        let not_ready = failed(READY).map(|ready| {
             // The condition that names the cause says more than `Ready`, which only points at it.
-            let (reason, told) = if let Some(class) = is_false(NODE_CLASS_READY) {
+            let (reason, told) = if let Some(class) = failed(NODE_CLASS_READY) {
                 (Some(ProblemReason::NodeClassNotReady), class)
-            } else if let Some(validation) = is_false(VALIDATION_SUCCEEDED) {
+            } else if let Some(validation) = failed(VALIDATION_SUCCEEDED) {
                 (Some(ProblemReason::NodePoolValidationFailed), validation)
             } else {
                 (None, ready)
             };
             (reason, told, ready)
         });
-        let unhealthy = is_false(NODE_REGISTRATION_HEALTHY)
+        let unhealthy = failed(NODE_REGISTRATION_HEALTHY)
             .filter(|_| launching)
             .map(|c| (Some(ProblemReason::NodeRegistrationUnhealthy), c, c));
         let (reason, told, _) = not_ready.or(unhealthy)?;
