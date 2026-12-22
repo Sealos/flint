@@ -71,6 +71,13 @@ click the list, and the letters work again.
 
 The keys are for a US keyboard layout.
 
+### In the Helm releases tab
+
+`/` moves to the filter over the releases. In it, `Enter` goes back to the rows with the filter kept, `Down` does the
+same and selects the first release shown if none of them is selected, and `Esc` clears it, or leaves it when it is
+empty. `Shift-Left` and `Shift-Right` scroll long lines of Values, Manifest and History sideways. These are Flint's own
+keys and work with or without the terminal-style keymap.
+
 ### Reading a history chart
 
 On a focused CPU or memory history chart, press `Left` or `Right` to read the newest sample.

@@ -20,7 +20,8 @@
 //! - **Mouse:** dragging selects (double click: words, triple click: lines, Option: a block);
 //!   the wheel scrolls the history, or sends arrow keys to full-screen programs that ask for it.
 //! - **After the command ends** the screen stays scrollable and copyable until the tab closes;
-//!   closing the tab drops the session, which ends the command.
+//!   closing the tab drops the session, which ends the connection. What runs in the pod may
+//!   go on.
 //!
 //! Callbacks scheduled from here (the snapshot pump, timers, deferred resizes, the text input)
 //! hold the view weakly, so a closed tab is freed at once.
@@ -42,8 +43,10 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use super::cluster_chip::{ClusterChip, cluster_chip};
+use super::cluster_tag::tag_strip;
 use super::detail::{Opening, refused};
-use super::dock::{DockItem, TabKey, TabStatus, cluster_chip};
+use super::dock::{DockItem, TabKey, TabStatus};
 use super::dock_model;
 use super::icons::FlintIcon;
 use super::log_model::Tone;
@@ -123,7 +126,7 @@ enum NoteKind {
 
 pub struct TerminalView {
     request: ShellRequest,
-    /// Dropping the view drops the session, which ends the command.
+    /// Dropping the view drops the session, which ends the connection: the command may go on.
     session: ExecSession,
     /// The snapshot drawn.
     snapshot: Arc<ExecSnapshot>,
@@ -158,9 +161,8 @@ pub struct TerminalView {
     /// (ADR-0015), or its context is gone or has no server. Restart shell is disabled, saying
     /// so, with Unlock… beside it when there is a server to unlock.
     protected: Option<RestartBlocked>,
-    /// The toolbar's cluster chip, as the dock names the tab's cluster: its label, its tooltip
-    /// (the full context and server), and whether the context points elsewhere now.
-    chip: (SharedString, SharedString, bool),
+    /// The toolbar's cluster chip, as the dock names the tab's cluster.
+    pub(super) chip: ClusterChip,
     focus: FocusHandle,
     _pump: Task<()>,
     _resize: Task<()>,
@@ -194,14 +196,14 @@ impl TerminalView {
             cx.on_blur(&focus, window, |_, _, cx| cx.notify()),
             cx.on_focus_out(&focus, window, |view, _, _, _| view.focus_stint += 1),
         ];
-        let chip = (
-            dock_model::chip_labels(std::slice::from_ref(&request.cluster))
+        let chip = ClusterChip {
+            label: dock_model::chip_labels(std::slice::from_ref(&request.cluster))
                 .remove(&request.cluster)
                 .unwrap_or_default()
                 .into(),
-            format!("Context {}", request.cluster).into(),
-            false,
-        );
+            tooltip: format!("Context {}", request.cluster).into(),
+            ..ClusterChip::default()
+        };
         TerminalView {
             size: session.request().size,
             snapshot: session.peek(),
@@ -301,14 +303,7 @@ impl TerminalView {
     }
 
     /// Sets the toolbar's cluster chip (the dock calls it as the tab's cluster changes).
-    pub fn set_cluster(
-        &mut self,
-        label: String,
-        tooltip: String,
-        repointed: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let chip = (label.into(), tooltip.into(), repointed);
+    pub fn set_cluster(&mut self, chip: ClusterChip, cx: &mut Context<Self>) {
         if chip != self.chip {
             self.chip = chip;
             cx.notify();
@@ -317,7 +312,7 @@ impl TerminalView {
 
     /// The toolbar's cluster chip.
     #[cfg(test)]
-    pub fn chip(&self) -> &(SharedString, SharedString, bool) {
+    pub fn chip(&self) -> &ClusterChip {
         &self.chip
     }
 
@@ -608,13 +603,22 @@ impl TerminalView {
                     .test_support(),
             )
             // Which cluster the shell runs on, beside its state (the tab says it too).
-            .child(cluster_chip(
-                "terminal-cluster",
-                self.chip.0.clone(),
-                self.chip.2,
-                Some(self.chip.1.clone()),
-                theme,
-            ))
+            .child(cluster_chip("terminal-cluster", &self.chip, true, theme))
+            // Navigation leaves the shell behind: what is typed here runs on another cluster than
+            // the one on screen above it.
+            .when_some(self.chip.mark.elsewhere, |el, elsewhere| {
+                el.child(
+                    div()
+                        .id("terminal-elsewhere")
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(theme.warning)
+                        .role(Role::Label)
+                        .aria_label(elsewhere.text())
+                        .child(elsewhere.text())
+                        .test_support(),
+                )
+            })
             // And where in it: the namespace, pod and container, whatever the program titles
             // itself.
             .child({
@@ -1000,8 +1004,15 @@ impl Render for TerminalView {
             .on_key_down(cx.listener(Self::key_down))
             .size_full()
             .min_h_0()
+            .relative()
             .bg(theme.background)
             .child(self.render_toolbar(&theme))
+            .children(
+                self.chip
+                    .mark
+                    .tag()
+                    .map(|tag| tag_strip("terminal-cluster-tag", tag, &theme)),
+            )
             .children(self.render_notes(&theme))
             .child(
                 div()

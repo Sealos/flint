@@ -21,6 +21,7 @@ pub mod cluster_sets;
 pub mod cluster_status;
 pub mod combined;
 pub mod compare;
+pub mod conditions;
 mod connection;
 mod core_queue;
 mod credential;
@@ -105,10 +106,11 @@ pub use handle::{
 };
 pub use kind_use::{KindUse, ObjectCount, UseTracker};
 pub use logs::{
-    FilterSpec, Freshness, JOB_UID_LABELS, LatestJob, LineFormat, LineId, LineKey, LineSelection,
-    LineSource, LogFilter, LogLine, LogLines, LogOptions, LogOrder, LogRange, LogSearch, LogSince,
-    LogSnapshot, LogState, LogSubject, LogTarget, PodSet, PodSetStatus, RowEdit, SearchQuery,
-    Severity, StreamStatus, WorkloadKind, WorkloadPod, WorkloadTarget, diff_rows,
+    FilterSpec, Freshness, JOB_UID_LABELS, LatestJob, LevelChoice, LineFormat, LineId, LineKey,
+    LineSelection, LineSource, LogFilter, LogLine, LogLines, LogOptions, LogOrder, LogRange,
+    LogSearch, LogSince, LogSnapshot, LogState, LogSubject, LogTarget, PodSet, PodSetStatus,
+    RowEdit, SearchQuery, Severity, StreamStatus, WorkloadKind, WorkloadPod, WorkloadTarget,
+    diff_rows,
 };
 pub use metrics::{MetricsError, MetricsList, MetricsPoll, NodeMetrics, PodMetrics};
 pub use problems::{
