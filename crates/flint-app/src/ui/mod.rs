@@ -34,6 +34,7 @@ mod cluster_tag;
 mod clusters;
 mod compare;
 mod confirm;
+mod confirm_keys;
 mod connection_progress;
 mod dashboard;
 #[cfg(test)]
@@ -44,6 +45,7 @@ mod dock;
 mod dock_model;
 #[cfg(test)]
 mod dock_tests;
+mod error_copy;
 mod external_secrets;
 mod external_secrets_batches;
 mod external_secrets_rows;
@@ -148,10 +150,12 @@ mod validated_field;
 mod version_skew;
 #[cfg(any(test, feature = "automation"))]
 mod view_state;
+mod watch_gaps;
 mod workspace;
 mod write_binding;
 mod write_confirm;
 mod write_follow;
+mod write_notices;
 mod yaml_diff;
 
 use std::cell::Cell;

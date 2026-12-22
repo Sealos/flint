@@ -164,10 +164,16 @@ fn the_report_names_what_reconnected_and_what_did_not() {
 
 #[test]
 fn the_keyboard_reaches_the_fields_and_apply() {
-    let ids: Vec<String> = stops(Section::Network, false, Default::default(), 0, 0)
-        .into_iter()
-        .map(|stop| stop.id().to_string())
-        .collect();
+    let ids: Vec<String> = stops(
+        Section::Network,
+        Default::default(),
+        Default::default(),
+        0,
+        0,
+    )
+    .into_iter()
+    .map(|stop| stop.id().to_string())
+    .collect();
     for id in [
         "settings-proxy-url",
         "settings-no-proxy",
@@ -483,12 +489,9 @@ async fn apply_child(cx: &mut TestAppContext) {
     if std::env::var_os(APPLY_CHILD).is_none() {
         return;
     }
-    // A port nothing listens on: the proxy refuses every connection.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // A port nothing listens on, too low for the system to hand out to another test's server: the
+    // proxy refuses every connection.
+    let port = 1;
     let dir = tempfile::tempdir().unwrap();
     let t = open_workspace(cx, dir.path()).await;
     t.activate(cx, "kind-alpha").await;

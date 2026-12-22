@@ -58,7 +58,7 @@ use super::registry::{
     ToggleTabErrorDetails,
 };
 use super::set_log_view::{SetLogRequest, SetLogView};
-use super::terminal_model::{self, ShellRequest};
+use super::terminal_model::{self, ShellEnd, ShellRequest};
 use super::terminal_view::TerminalView;
 use super::tooltip_text::{SHOW_DELAY, cap_width};
 
@@ -149,6 +149,11 @@ pub trait DockItem {
     fn tab_status_text(&self) -> String {
         self.tab_status().word().to_owned()
     }
+    /// What the tab should read and does not, in a few words, while it is at work: said on the
+    /// tab itself, so a tab that is not shown does not pass for complete.
+    fn tab_gap(&self) -> Option<String> {
+        None
+    }
     /// Focused when the tab is shown.
     fn tab_focus(&self) -> FocusHandle;
     /// Whether the tab still answers for its key beyond its status: a merged log tab whose
@@ -213,7 +218,7 @@ struct Tab {
     copy: u32,
     /// The title and status drawn, so the tab bar redraws only when they change, not for every
     /// snapshot of a chatty session.
-    shown: (SharedString, TabStatus),
+    shown: (SharedString, TabStatus, String),
     _observe: Subscription,
 }
 
@@ -238,9 +243,9 @@ fn observe(tab: &DockTab, id: u64, cx: &mut Context<Dock>) -> Subscription {
 }
 
 /// What the tab bar shows of a tab.
-fn tab_shown(tab: &DockTab, cx: &App) -> (SharedString, TabStatus) {
+fn tab_shown(tab: &DockTab, cx: &App) -> (SharedString, TabStatus, String) {
     let item = tab.item(cx);
-    (item.tab_title(), item.tab_status())
+    (item.tab_title(), item.tab_status(), item.tab_status_text())
 }
 
 pub enum DockEvent {
@@ -534,13 +539,20 @@ impl Dock {
             .collect()
     }
 
-    /// Ends the shells on `context`, saying why in each. Their output stays in the tab.
-    pub fn end_shells_on(&mut self, context: &str, why: &str, cx: &mut Context<Self>) {
+    /// Ends the shells on `context` because of `reason`, saying `why` in each. Their output stays
+    /// in the tab.
+    pub fn end_shells_on(
+        &mut self,
+        context: &str,
+        reason: ShellEnd,
+        why: &str,
+        cx: &mut Context<Self>,
+    ) {
         for tab in self.tabs.iter().filter(|t| t.cluster.context == context) {
             if let DockTab::Shell(view) = &tab.tab
                 && view.read(cx).is_live()
             {
-                view.update(cx, |view, cx| view.end(why.to_owned(), cx));
+                view.update(cx, |view, cx| view.end(reason, why.to_owned(), cx));
             }
         }
         cx.notify();
@@ -574,8 +586,10 @@ impl Dock {
     ) -> Vec<(&Tab, bool)> {
         let is_live = |t: &Tab| {
             // A merged log tab runs a session on each of its clusters, not only its own.
-            if let (DockTab::SetLogs(view), Some(context)) = (&t.tab, context) {
-                return view.read(cx).live_on(context);
+            // Its status says what is not read, not whether one is at work.
+            if let DockTab::SetLogs(view) = &t.tab {
+                let view = view.read(cx);
+                return context.map_or_else(|| view.is_at_work(), |context| view.live_on(context));
             }
             if context.is_some_and(|context| t.cluster.context != context) {
                 return false;
@@ -984,7 +998,7 @@ impl Dock {
                 && view.read(cx).is_live()
             {
                 let note = dock_model::repointed_note(&tab.cluster.context);
-                view.update(cx, |view, cx| view.end(note, cx));
+                view.update(cx, |view, cx| view.end(ShellEnd::ContextMoved, note, cx));
             }
             self.show_cluster(ix, cx);
             cx.notify();
@@ -1420,6 +1434,7 @@ impl Dock {
         let title = self.title(tab, cx);
         let kind = item.tab_kind();
         let label = self.spoken_title(tab, cx);
+        let label = format!("{label}, {}", item.tab_status_text());
         let tag = tab.mark.tag();
         let label = match tag {
             Some(tag) => format!("{label}, colour tag {}", tag.label()),
@@ -1439,10 +1454,14 @@ impl Dock {
         if let Some(tag) = tag {
             tooltip.push_str(&format!("\n{}", tag_text(tag)));
         }
-        let dot = match item.tab_status() {
+        if let Some(gap) = item.tab_gap() {
+            tooltip.push_str(&format!("\nNot everything is read: {gap}"));
+        }
+        let status = item.tab_status();
+        let dot = match status {
             TabStatus::Starting | TabStatus::Read | TabStatus::Ended => theme.muted_foreground,
             TabStatus::Live => theme.success,
-            TabStatus::Retrying => theme.warning,
+            TabStatus::Partial | TabStatus::Retrying => theme.warning,
             TabStatus::Failed => theme.danger,
         };
         let id = tab.id;
@@ -1486,7 +1505,8 @@ impl Dock {
             .when_some(kind, |el, (icon, _)| {
                 el.child(Icon::new(icon).xsmall().flex_none())
             })
-            .child(super::theme::status_dot(dot, true).flex_none())
+            // Hollow until its session runs: a filled muted dot is one that ended.
+            .child(super::theme::status_dot(dot, status != TabStatus::Starting).flex_none())
             // The tab's own tooltip names the context and server.
             .when(tab.names_a_cluster(), |el| {
                 el.child(cluster_chip(

@@ -20,6 +20,7 @@ use flint_core::{
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
+use super::dock_model::TabStatus;
 use super::registry::{SaveScope, SetLogRange};
 
 /// How the virtualized list must change to go from one snapshot's lines to the next: lines
@@ -1050,6 +1051,17 @@ pub fn retention_text(lines: &LogLines, tz: &TimeZone) -> Option<String> {
     Some(text)
 }
 
+/// What a save writes, as its confirmation names it: "All 12,345 lines shown", "17 matching
+/// lines" or "3 selected lines".
+pub fn save_scope_text(scope: SaveScope, count: usize) -> String {
+    match (scope, count) {
+        (SaveScope::All, 1) => "The 1 line shown".to_owned(),
+        (SaveScope::All, n) => format!("All {} shown", line_count(n as u64)),
+        (SaveScope::Matches, n) => plural(n, "matching line"),
+        (SaveScope::Selection, n) => plural(n, "selected line"),
+    }
+}
+
 /// The same, in full, in the status's tooltip.
 pub const TRIMMED_TOOLTIP: &str = "Older lines were dropped to keep all log tabs within \
                                    log_total_mib; the tab shown is trimmed last";
@@ -1146,7 +1158,13 @@ pub fn filter_empty_text(spec: &flint_core::FilterSpec, unleveled: usize) -> Str
         (true, Some(found)) => format!("No {found} match the search"),
         (true, None) => "No lines match the search".to_owned(),
         (false, Some(found)) => format!("No {found}"),
+        (false, None) if spec.exclude.is_some() => "Every line is excluded".to_owned(),
         (false, None) => "No lines".to_owned(),
+    };
+    let text = if spec.exclude.is_some() && spec.picks_lines() {
+        format!("{text} · excluded lines are hidden")
+    } else {
+        text
     };
     match unleveled_text(unleveled) {
         Some(unleveled) => format!("{text} · {unleveled}"),
@@ -1205,6 +1223,7 @@ pub enum Toggle {
     Levels(LevelChoice),
     Regex,
     MatchingOnly,
+    Exclude,
     /// Lines of context around each row a filter shows.
     Context(usize),
 }
@@ -1214,6 +1233,17 @@ pub enum Toggle {
 pub enum MenuRow {
     /// A note, not an entry.
     Label(&'static str),
+    /// What a workload's stream or a container without one has to say, under its entry.
+    StreamNote(String),
+    /// One of a workload's streams: opens its container's logs in a tab of their own, or with
+    /// `retry` reads the failed stream again.
+    Stream {
+        label: String,
+        pod: String,
+        container: String,
+        uid: String,
+        retry: bool,
+    },
     Separator,
     Toggle {
         label: &'static str,
@@ -1251,10 +1281,16 @@ pub struct MenuFacts {
     pub regex: bool,
     /// Only the lines matching the search are shown.
     pub matching_only: bool,
-    /// Lines of context, while a filter is on.
+    /// The field for the text to exclude is open.
+    pub excluding: bool,
+    /// Its text hides lines.
+    pub excluded: bool,
+    /// Lines of context, while a filter picks lines.
     pub context: Option<usize>,
     /// How far back the tab reads.
     pub range: LogRange,
+    /// The lines shown are from an earlier read: `range` has not delivered any.
+    pub range_pending: bool,
 }
 
 /// The Save menu: how lines are written, then a Save entry per scope.
@@ -1289,6 +1325,8 @@ pub fn menu_entries(rows: &[MenuRow]) -> Vec<super::menu_record::Entry> {
             MenuRow::Toggle { label, on, .. } => Some(Entry::toggle(*label, *on)),
             MenuRow::Save { label, enabled, .. } => Some(Entry::new(*label, *enabled)),
             MenuRow::Range { label, on, .. } => Some(Entry::toggle(label.clone(), *on)),
+            MenuRow::StreamNote(note) => Some(Entry::new(note.clone(), false)),
+            MenuRow::Stream { label, .. } => Some(Entry::new(label.clone(), true)),
         })
         .collect()
 }
@@ -1321,6 +1359,7 @@ pub fn more_menu(f: &MenuFacts, fit: ToolbarFit) -> Vec<MenuRow> {
         f.matching_only,
         Toggle::MatchingOnly,
     ));
+    rows.push(toggle("Exclude Lines", f.excluding, Toggle::Exclude));
     if let Some(context) = f.context {
         rows.push(MenuRow::Label("Lines around each:"));
         for (lines, label) in CONTEXT_CHOICES.into_iter().zip(CONTEXT_LABELS) {
@@ -1328,7 +1367,11 @@ pub fn more_menu(f: &MenuFacts, fit: ToolbarFit) -> Vec<MenuRow> {
         }
     }
     rows.push(MenuRow::Separator);
-    rows.push(MenuRow::Label("Read:"));
+    rows.push(MenuRow::Label(if f.range_pending {
+        "Read (not applied yet):"
+    } else {
+        "Read:"
+    }));
     rows.extend(range_menu(f.range, f.workload));
     if !fit.pinned && f.can_save {
         rows.push(MenuRow::Separator);
@@ -1346,6 +1389,9 @@ pub fn active_filter_chip(f: &MenuFacts) -> Option<String> {
     }
     if f.matching_only {
         parts.push("Matching".to_owned());
+    }
+    if f.excluded {
+        parts.push("Exclude".to_owned());
     }
     if f.levels != LevelChoice::All {
         parts.push(f.levels.label().to_owned());
@@ -1382,13 +1428,94 @@ pub fn streams_text(status: &PodSetStatus) -> String {
         (status.connecting(), "connecting"),
         (status.waiting, "waiting to start"),
         (status.failed(), "failed"),
-        (status.capped, "not read"),
+        (status.unread(), "not read"),
     ] {
         if n > 0 {
             parts.push(format!("{} {what}", thousands(n as u64)));
         }
     }
     parts.join(" · ")
+}
+
+/// What a log tab should read and does not: one workload's streams, or those of the clusters of a
+/// set together. Each stream counts once ([`flint_core::logs::Reading`]), and a cluster that is not
+/// read as a whole counts instead of its streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Unread {
+    pub failed: usize,
+    /// Streams not read for another reason: past the limit, or opening again after an error.
+    pub unread: usize,
+    /// Streams opening for the first time.
+    pub opening: usize,
+    /// Clusters that were refused or whose session failed.
+    pub clusters: usize,
+    /// Clusters whose session reconnects after an error.
+    pub reconnecting: usize,
+    /// Clusters that have not answered yet.
+    pub connecting: usize,
+}
+
+impl Unread {
+    pub fn of(status: &PodSetStatus) -> Self {
+        Unread {
+            failed: status.failed(),
+            unread: status.unread(),
+            opening: status.opening(),
+            ..Unread::default()
+        }
+    }
+
+    pub fn add(&mut self, other: Unread) {
+        self.failed += other.failed;
+        self.unread += other.unread;
+        self.opening += other.opening;
+        self.clusters += other.clusters;
+        self.reconnecting += other.reconnecting;
+        self.connecting += other.connecting;
+    }
+
+    /// How many streams are not read, not counting those that open for the first time.
+    pub fn streams(&self) -> usize {
+        self.failed + self.unread
+    }
+
+    /// The status of a tab at work that does not read this: live only when nothing is left out,
+    /// and still starting while the rest merely opens for the first time.
+    pub fn status(&self) -> TabStatus {
+        if self.streams() + self.clusters + self.reconnecting > 0 {
+            TabStatus::Partial
+        } else if self.opening + self.connecting > 0 {
+            TabStatus::Starting
+        } else {
+            TabStatus::Live
+        }
+    }
+
+    /// In a few words: "1 stream failed, 2 not read". `None` when everything is read.
+    pub fn text(&self) -> Option<String> {
+        let number = |n: usize| thousands(n as u64);
+        let parts: Vec<String> = [
+            (self.failed, plural(self.failed, "stream"), "failed"),
+            (self.unread, number(self.unread), "not read"),
+            (self.opening, number(self.opening), "connecting"),
+            (self.clusters, plural(self.clusters, "cluster"), "not read"),
+            (
+                self.reconnecting,
+                plural(self.reconnecting, "cluster"),
+                "reconnecting",
+            ),
+            (
+                self.connecting,
+                plural(self.connecting, "cluster"),
+                "connecting",
+            ),
+        ]
+        .into_iter()
+        .filter(|(count, ..)| *count > 0)
+        .map(|(_, what, state)| format!("{what} {state}"))
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
 }
 
 /// One pod container's stream in the list the tab's streams button opens.
@@ -1550,6 +1677,47 @@ pub fn stream_notes(status: &PodSetStatus) -> Vec<String> {
     notes
 }
 
+/// The rows of the list the streams button opens: each stream, and under a failed one what the
+/// server said and Retry while the session can take it (`session_open`); then what the
+/// containers without a stream wait for.
+pub fn stream_menu(status: &PodSetStatus, session_open: bool) -> Vec<MenuRow> {
+    let streams = stream_rows(status);
+    let mut notes = stream_notes(status);
+    if !session_open
+        && streams
+            .iter()
+            .any(|row| row.error.is_some() && !row.pod_deleted)
+    {
+        notes.push(RETRY_ENDED_NOTE.to_owned());
+    }
+    let mut rows = Vec::new();
+    for row in streams {
+        let entry = |label, retry| MenuRow::Stream {
+            label,
+            pod: row.pod.clone(),
+            container: row.container.clone(),
+            uid: row.uid.clone(),
+            retry,
+        };
+        rows.push(entry(row.entry(), false));
+        rows.extend(row.error_shown().map(MenuRow::StreamNote));
+        rows.extend(row.retry_entry(session_open).map(|offer| match offer {
+            RetryEntry::Offer(label) => entry(label, true),
+            RetryEntry::Note(note) => MenuRow::StreamNote(note),
+        }));
+    }
+    rows.push(MenuRow::Separator);
+    rows.extend(notes.into_iter().map(MenuRow::StreamNote));
+    rows
+}
+
+/// The same rows as the "⋯" menu lists them, in a tab too narrow for the streams button.
+pub fn stream_section(status: &PodSetStatus, session_open: bool) -> Vec<MenuRow> {
+    let mut rows = vec![MenuRow::Separator, MenuRow::Label("Streams:")];
+    rows.extend(stream_menu(status, session_open));
+    rows
+}
+
 fn plural(n: usize, noun: &str) -> String {
     match n {
         1 => format!("1 {noun}"),
@@ -1652,6 +1820,27 @@ pub fn tab_title(subject: &LogSubject, previous: bool) -> String {
         title.push_str(" (previous)");
     }
     title
+}
+
+/// What a tab reads and where, in words, for its copied error: `Logs of pod web-1, container app,
+/// in namespace demo on kind-dev`.
+pub fn copied_subject(cluster: &str, subject: &LogSubject, previous: bool) -> String {
+    let (what, container) = match subject {
+        LogSubject::Pod(target) => (format!("pod {}", target.pod), target.container.as_deref()),
+        LogSubject::Workload(WorkloadTarget {
+            pods: PodSet::Workload { kind, name },
+            container,
+            ..
+        }) => (format!("{} {name}", kind.name()), container.as_deref()),
+        LogSubject::Workload(target) => (subject_name(subject).0, target.container.as_deref()),
+    };
+    let container = container.map_or(String::new(), |c| format!(", container {c},"));
+    format!(
+        "{} of {what}{container} in namespace {} on {}",
+        if previous { "Previous logs" } else { "Logs" },
+        subject.namespace(),
+        flint_core::display::single_line(cluster)
+    )
 }
 
 /// The file name suggested for an export, qualified by cluster and namespace.
@@ -1933,11 +2122,12 @@ mod tests {
     // covers UP-45: the header counts a workload session's streams.
     #[test]
     fn stream_counts_leave_out_zeros() {
-        let stream = |state| StreamStatus {
-            source: Arc::new(LineSource::new("web-1", "app")),
-            uid: "uid-web-1".into(),
-            state,
-            queued: false,
+        let stream = |state| {
+            StreamStatus::new(
+                Arc::new(LineSource::new("web-1", "app")),
+                "uid-web-1",
+                state,
+            )
         };
         let mut status = PodSetStatus {
             pods: 3,
@@ -1965,11 +2155,12 @@ mod tests {
     // and says what the containers without a stream wait for.
     #[test]
     fn stream_rows_lead_with_the_failed() {
-        let stream = |pod: &str, state| StreamStatus {
-            source: Arc::new(LineSource::new(pod, "app")),
-            uid: format!("uid-{pod}"),
-            state,
-            queued: false,
+        let stream = |pod: &str, state| {
+            StreamStatus::new(
+                Arc::new(LineSource::new(pod, "app")),
+                format!("uid-{pod}"),
+                state,
+            )
         };
         let ended = |error: Option<&str>| LogState::Ended {
             hop: Default::default(),
@@ -2017,10 +2208,12 @@ mod tests {
         let row = |state, queued| {
             let status = PodSetStatus {
                 streams: vec![StreamStatus {
-                    source: Arc::new(LineSource::new("web-1", "app")),
-                    uid: "uid-web-1".into(),
-                    state,
                     queued,
+                    ..StreamStatus::new(
+                        Arc::new(LineSource::new("web-1", "app")),
+                        "uid-web-1",
+                        state,
+                    )
                 }],
                 ..Default::default()
             };
@@ -2406,11 +2599,12 @@ mod tests {
             pods: pods.len(),
             streams: pods
                 .iter()
-                .map(|(pod, container)| StreamStatus {
-                    source: Arc::new(LineSource::new(pod, container)),
-                    uid: format!("uid-{pod}"),
-                    state: LogState::Streaming,
-                    queued: false,
+                .map(|(pod, container)| {
+                    StreamStatus::new(
+                        Arc::new(LineSource::new(pod, container)),
+                        format!("uid-{pod}"),
+                        LogState::Streaming,
+                    )
                 })
                 .collect(),
             ..Default::default()
@@ -2734,8 +2928,11 @@ mod tests {
             levels: LevelChoice::WarnUp,
             regex: false,
             matching_only: false,
+            excluding: false,
+            excluded: false,
             context: None,
             range: LogRange::Buffer,
+            range_pending: false,
         };
         let pinned_labels: Vec<String> = menu_entries(&more_menu(&facts, toolbar_fit(Some(860.))))
             .into_iter()
@@ -2775,8 +2972,11 @@ mod tests {
             levels: LevelChoice::All,
             regex: false,
             matching_only: false,
+            excluding: false,
+            excluded: false,
             context: None,
             range: LogRange::Buffer,
+            range_pending: false,
         };
         assert_eq!(active_filter_chip(&base), None);
         assert_eq!(
@@ -2787,6 +2987,22 @@ mod tests {
                 ..base
             }),
             Some("Regex · Matching · ±3".to_owned())
+        );
+        assert_eq!(
+            active_filter_chip(&MenuFacts {
+                excluding: true,
+                excluded: true,
+                ..base
+            }),
+            Some("Exclude".to_owned())
+        );
+        // An open field that hides nothing is no filter.
+        assert_eq!(
+            active_filter_chip(&MenuFacts {
+                excluding: true,
+                ..base
+            }),
+            None
         );
         assert_eq!(
             active_filter_chip(&MenuFacts {

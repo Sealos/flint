@@ -75,6 +75,7 @@ use super::terminal_view::{RestartBlocked, TerminalView};
 use super::theme;
 use super::tooltip_text::{SHOW_DELAY, cap_width};
 use super::ui_state::{self, UiState};
+use super::watch_gaps::SettingsProblem;
 use super::write_confirm;
 use flint_core::display::{self, ClusterNames};
 use flint_core::keep_watching::{BackgroundSignIn, KeepWatchView, KeepWatching};
@@ -457,6 +458,8 @@ pub struct Workspace {
     focus: FocusHandle,
     /// The home screen's scope, so Up and Down move between its links.
     home_focus: FocusHandle,
+    /// The stack of write notices and followed rollouts over the dock.
+    write_stack_focus: FocusHandle,
     /// Around the overview's background sign-in switch, so Tab reaches it.
     sign_in_focus: FocusHandle,
     /// The cluster set view's block that stands in for its list when no member has rows.
@@ -675,6 +678,7 @@ impl Workspace {
             _switcher: Task::ready(()),
             switcher_key: None,
             home_focus: cx.focus_handle(),
+            write_stack_focus: cx.focus_handle(),
             sign_in_focus: cx.focus_handle(),
             set_members_focus: cx.focus_handle(),
             sidebar_focus: cx.focus_handle(),
@@ -921,6 +925,66 @@ impl Workspace {
             None => self.shown_server(&request.cluster, cx),
         };
         self.open_logs_bound(request, member, server, focus, window, cx);
+    }
+
+    /// As [`Self::open_logs_read`], of the pod with the uid `opened_on` names only.
+    pub(in crate::ui) fn open_pod_logs_read(
+        &mut self,
+        cluster: String,
+        target: flint_core::LogTarget,
+        member: Option<flint_core::handle::AdmittedMember>,
+        opened_on: (flint_core::handle::ReadOn, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use std::hash::{Hash, Hasher};
+        let core = self.session_core(member.as_ref(), cx);
+        let mut binding = std::collections::hash_map::DefaultHasher::new();
+        (read_binding(&opened_on.0), &opened_on.1).hash(&mut binding);
+        let request = LogRequest {
+            cluster,
+            subject: flint_core::LogSubject::Pod(target.clone()),
+            previous: false,
+        };
+        self.open_log_tab(
+            request,
+            member,
+            binding.finish().max(1),
+            |request, window, cx| {
+                LogView::read_on_pod(core, request, target, opened_on, window, cx)
+            },
+            true,
+            window,
+            cx,
+        );
+    }
+
+    /// What a shell of `request` opened now is on: its cluster's connection, and the uid of its
+    /// pod as its dialog or the detail pane it was asked for in has it. `None` when either is not
+    /// known.
+    fn shell_opens_on(
+        &self,
+        request: &ShellRequest,
+        cx: &App,
+    ) -> Option<(flint_core::handle::ReadOn, String)> {
+        let read_on = self.cluster_summary(&request.cluster, cx)?.read_on()?;
+        let shown = || {
+            let detail = self.detail.as_ref()?.read(cx);
+            let object = detail.object();
+            if object.cluster != request.cluster
+                || object.namespace.as_deref() != Some(request.namespace.as_str())
+            {
+                return None;
+            }
+            detail
+                .shell_pods()
+                .into_iter()
+                .chain(detail.shell_pod())
+                .find(|pod| pod.pod == request.pod)?
+                .uid
+        };
+        let uid = request.uid.clone().or_else(shown)?;
+        (!uid.is_empty()).then_some((read_on, uid))
     }
 
     /// Opens (or shows) the log tab for `request`, its session bound to `member` (a set row's
@@ -1224,12 +1288,17 @@ impl Workspace {
             Some(member) => Some(member.server().to_owned()),
             None => self.shown_server(&request.cluster, cx),
         };
+        let opened_on = self.shell_opens_on(&request, cx);
         let id = self.open_tab(
             key,
             cluster,
             |window, cx| {
                 let session = core.exec(request.exec_request(Default::default()).at(server));
-                DockTab::Shell(cx.new(|cx| TerminalView::new(session, request, window, cx)))
+                DockTab::Shell(cx.new(|cx| {
+                    let mut view = TerminalView::new(session, request, window, cx);
+                    view.set_opened_on(opened_on);
+                    view
+                }))
             },
             focus,
             window,
@@ -2386,34 +2455,28 @@ impl Workspace {
                     el.child(pane_title("", traffic_lights, theme))
                 })
                 .child(
-                    list.when_some(model.settings_error.as_ref(), |list, error| {
-                        list.child(settings_error_marker(error, theme))
-                    })
-                    .children(rows.iter().map(|cluster| {
-                        let name = &cluster.info.name;
-                        let active = model.active.as_ref() == Some(name);
+                    list.children(watch_gaps::collapsed_markers(model, theme))
+                        .children(rows.iter().map(|cluster| {
+                            let name = &cluster.info.name;
+                            let active = model.active.as_ref() == Some(name);
 
-                        self.render_cluster_dot(
-                            name,
-                            names.with_real(name),
-                            model.sidebar_status(cluster),
-                            (active, cursor == Some(name.as_str())),
-                            picking.then(|| self.sets.is_picked(name)),
-                            theme,
-                        )
-                    })),
+                            self.render_cluster_dot(
+                                name,
+                                names.with_real(name),
+                                model.sidebar_status(cluster),
+                                (active, cursor == Some(name.as_str())),
+                                picking.then(|| self.sets.is_picked(name)),
+                                theme,
+                            )
+                        })),
                 )
                 .children(self.render_show_navigation(true, theme, cx));
         }
 
         let open_members = sets::sidebar_set_members(self.sets.running.as_ref());
-        if let Some(error) = &model.settings_error {
-            list = list.child(sidebar_error(
-                "settings-error",
-                "settings.toml is invalid. Until it is fixed, nothing is trusted, and clusters on this machine are protected too.",
-                error,
-                theme,
-            ));
+        if let (Some(problem), Some(error)) = (model.settings_problem(), &model.settings_error) {
+            let still = model.still_watched_note();
+            list = list.child(settings_error_card(problem, error, still.as_deref(), theme));
         }
         if !model.loaded {
             list = list.child(
@@ -3986,7 +4049,7 @@ impl Workspace {
                 .into_any_element();
         }
         let model = self.model.read(cx);
-        if model.loaded && model.clusters.is_empty() {
+        if model.nothing_listed() {
             let text = no_contexts_text(
                 model.kubeconfig_env.as_deref(),
                 !model.kubeconfig_errors.is_empty(),
@@ -4620,48 +4683,27 @@ fn trust_dialog(shown: &str, context: &str, server: &str, previous: Option<&str>
     }
 }
 
-/// An error card at the top of the sidebar. Only a sanitized summary of `error` is shown, in the
-/// card and its tooltip: parse errors can quote the file, which may hold credentials.
-/// The collapsed sidebar's stand-in for the settings error card: a danger marker with the same
-/// message and summary in its tooltip and for assistive technology.
-fn settings_error_marker(error: &str, theme: &Theme) -> AnyElement {
-    let message = "settings.toml is invalid. Until it is fixed, nothing is trusted, and clusters on this machine are protected too.";
-    let summary = safe_error_summary(error);
-    let tip = format!("{message}\n{summary}");
-    div()
-        .id("settings-error")
-        .aria_label(message)
-        .aria_description(summary)
-        .w_full()
-        .h_6()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(theme.danger)
-        .bg(theme.danger.opacity(0.1))
-        .text_color(theme.danger)
-        .child("!")
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        .test_support()
-        .into_any_element()
-}
-
-fn sidebar_error(
-    id: &'static str,
-    message: &'static str,
+/// The settings error card at the top of the sidebar. Only a sanitized summary of `error` is
+/// shown, in the card and its tooltip: parse errors can quote the file, which may hold
+/// credentials. What to do, and what holds until then, is never cut.
+fn settings_error_card(
+    problem: SettingsProblem,
     error: &str,
+    still: Option<&str>,
     theme: &Theme,
 ) -> AnyElement {
-    let summary = safe_error_summary(error);
-    let shown = without_settings_path(&summary).to_owned();
-    let tip = summary.clone();
+    let (message, detail) = watch_gaps::settings_text(problem, error, still);
+    let shown = match problem {
+        SettingsProblem::Invalid => div()
+            .line_clamp(2)
+            .child(without_settings_path(&detail).to_owned()),
+        SettingsProblem::RestartNeeded => div().child(detail.clone()),
+    };
+    let tip = detail.clone();
     div()
-        .id(id)
-        .aria_label(message)
-        .aria_description(summary)
+        .id("settings-error")
+        .aria_label(message.clone())
+        .aria_description(detail)
         .mx_1()
         .mb_2()
         .px_2()
@@ -4673,12 +4715,7 @@ fn sidebar_error(
         .text_xs()
         .text_color(theme.danger)
         .child(message)
-        .child(
-            div()
-                .text_color(theme.muted_foreground)
-                .line_clamp(2)
-                .child(shown),
-        )
+        .child(shown.text_color(theme.muted_foreground))
         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .test_support()
         .into_any_element()
@@ -4687,7 +4724,7 @@ fn sidebar_error(
 /// What the settings error card shows of a parse error: its cause, line and column, without
 /// the path after them, which the card has no room for (its heading names the file, and its
 /// tooltip keeps the whole text). Other errors are shown as they are.
-fn without_settings_path(summary: &str) -> &str {
+pub(in crate::ui) fn without_settings_path(summary: &str) -> &str {
     // The path starts at the first " in " after the cause; an unknown field's name comes before
     // that, and may itself be "in".
     let after_cause = if let Some(rest) = summary.strip_prefix("unknown field ") {
@@ -5470,18 +5507,26 @@ impl Render for Workspace {
                     )
                     .when(!self.dock_maximized, |el| {
                         el.child(
-                            h_flex()
+                            v_flex()
                                 .flex_1()
                                 .min_h_0()
                                 .w_full()
                                 .when(main_under_traffic_lights, |el| el.pt(px(HEADER_HEIGHT)))
-                                .child(self.render_main(window_width, theme, cx)),
+                                .children(self.kubeconfig_notices(theme, cx))
+                                .child(
+                                    h_flex().flex_1().min_h_0().w_full().child(self.render_main(
+                                        window_width,
+                                        theme,
+                                        cx,
+                                    )),
+                                ),
                         )
                     })
                     // Over the dock too, so a refusal or a drain is seen with the dock maximized.
                     .children(resource_actions::drain_strips(
                         || self.cluster_names(cx),
                         window.window_handle().window_id(),
+                        &self.write_stack_focus,
                         theme,
                         cx,
                     ))
@@ -5638,6 +5683,11 @@ mod home_tests;
 
 #[path = "workspace_keys.rs"]
 mod keys;
+
+#[path = "workspace_watch_gaps.rs"]
+mod watch_gaps;
+#[cfg(test)]
+pub(in crate::ui) use watch_gaps::Revealed;
 
 #[path = "workspace_problem_menu.rs"]
 mod problem_menu;

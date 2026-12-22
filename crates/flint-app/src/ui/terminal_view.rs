@@ -14,7 +14,8 @@
 //!   modes the program set; text, including what an input method composes, arrives through the
 //!   platform text input ([`TerminalInput`]). The terminal's key context passes Tab, Esc, the
 //!   arrows and Ctrl combinations on to the shell instead of the app
-//!   (`registry::TERMINAL_PASSTHROUGH`).
+//!   (`registry::TERMINAL_PASSTHROUGH`). Once the shell ended, Tab moves on through the banner's
+//!   buttons and Page Up and Down scroll what it printed (`registry::TERMINAL_ENDED`).
 //! - **Size:** the grid is measured from the element's size and the mono font every frame; a
 //!   change is sent to the pod after [`RESIZE_DELAY`] without further change (the first at once).
 //! - **Mouse:** dragging selects (double click: words, triple click: lines, Option: a block);
@@ -33,8 +34,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use flint_core::exec::InputRefused;
+use flint_core::handle::ReadOn;
 use flint_core::terminal::{Cell, CursorShape, SelectionKind, Side, TermMode, TerminalSize};
-use flint_core::{ExecSession, ExecSnapshot};
+use flint_core::{ExecFailure, ExecSession, ExecSnapshot};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
@@ -42,21 +44,25 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, IconName, Sizable 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use jiff::Timestamp;
 
 use super::cluster_chip::{ClusterChip, cluster_chip};
 use super::cluster_tag::tag_strip;
 use super::detail::{Opening, refused};
 use super::dock::{DockItem, TabKey, TabStatus};
 use super::dock_model;
+use super::error_copy::copied_error;
 use super::icons::FlintIcon;
 use super::log_model::Tone;
 use super::log_view::Note;
 use super::notice::{details_button, error_detail, notice, notice_with, notice_with_disclosure};
-use super::registry::{self, CopyText, PasteText, RestartShell, ScrollToBottom, UnlockCluster};
+use super::registry::{
+    self, CopyText, OpenShellLogs, PasteText, RestartShell, ScrollToBottom, UnlockCluster,
+};
 use super::terminal_keys::{self, ALT_IS_META};
 use super::terminal_model::{
-    self, CellSize, CursorLook, PADDING, Segment, ShellRequest, WheelLines, cell_at, cursor_look,
-    row_segments, spans,
+    self, CellSize, CursorLook, PADDING, PasteCheck, Segment, ShellEnd, ShellRequest, WheelLines,
+    cell_at, cursor_look, row_segments, spans,
 };
 use super::terminal_palette::{CellStyle, TerminalPalette, cell_style};
 
@@ -155,8 +161,12 @@ pub struct TerminalView {
     /// Whether the dock shows this tab now, which a frame on screen can be older than. A tab
     /// outside a dock counts as shown.
     dock_shown: Rc<StdCell<bool>>,
-    /// Why the tab ended the session itself ([`TerminalView::end`]).
-    ended: Option<String>,
+    /// Why the tab ended the session itself, and how its banner says it ([`TerminalView::end`]).
+    ended: Option<(ShellEnd, String)>,
+    /// The connection and the pod it was opened in, when both are known ([`Self::set_opened_on`]).
+    opened_on: Option<(ReadOn, String)>,
+    /// When the state shown began: when a failed shell failed, for its copied error.
+    state_since: Timestamp,
     /// Why Restart Shell cannot run, as the workspace says it: the tab's cluster is protected
     /// (ADR-0015), or its context is gone or has no server. Restart shell is disabled, saying
     /// so, with Unlock… beside it when there is a server to unlock.
@@ -224,6 +234,8 @@ impl TerminalView {
             focus_stint: 0,
             dock_shown: Rc::new(StdCell::new(true)),
             ended: None,
+            opened_on: None,
+            state_since: Timestamp::now(),
             protected: None,
             chip,
             focus,
@@ -286,6 +298,7 @@ impl TerminalView {
         }
         if self.snapshot.state != snapshot.state {
             self.show_error_details = false;
+            self.state_since = Timestamp::now();
         }
         self.snapshot = snapshot;
         cx.notify();
@@ -316,10 +329,10 @@ impl TerminalView {
         &self.chip
     }
 
-    /// Ends the session, saying why in the tab (its context was re-pointed at another server).
-    pub fn end(&mut self, why: String, cx: &mut Context<Self>) {
+    /// Ends the session because of `reason`, saying `why` in the tab's banner.
+    pub fn end(&mut self, reason: ShellEnd, why: String, cx: &mut Context<Self>) {
         self.session.close();
-        self.ended = Some(why);
+        self.ended = Some((reason, why));
         self.marked = None;
         self.clear_shell_input_note();
         cx.notify();
@@ -328,6 +341,36 @@ impl TerminalView {
     /// Whether the command still runs (or starts), so keystrokes reach it.
     pub fn is_live(&self) -> bool {
         self.ended.is_none() && !self.snapshot.state.is_finished()
+    }
+
+    /// Why the tab ended the session itself, if it did.
+    fn ended_by(&self) -> Option<ShellEnd> {
+        self.ended.as_ref().map(|(reason, _)| *reason)
+    }
+
+    /// The failure shown: none once the tab ended the session itself.
+    fn failure(&self) -> Option<&ExecFailure> {
+        match &self.snapshot.state {
+            flint_core::ExecState::Failed(failure) if self.ended.is_none() => Some(failure),
+            _ => None,
+        }
+    }
+
+    /// Notes the connection the shell was opened on and the uid of its pod: what its logs are held
+    /// to.
+    pub(super) fn set_opened_on(&mut self, opened_on: Option<(ReadOn, String)>) {
+        self.opened_on = opened_on;
+    }
+
+    /// What [`Self::set_opened_on`] was told.
+    pub(super) fn opened_on(&self) -> Option<&(ReadOn, String)> {
+        self.opened_on.as_ref()
+    }
+
+    /// Whether the tab offers its container's logs in place of another try: no shell, or not the
+    /// chosen command, is in it. Not when Flint cannot tell that pod from a replacement.
+    pub(super) fn offers_logs(&self) -> bool {
+        self.opened_on.is_some() && self.failure().is_some_and(terminal_model::is_missing)
     }
 
     pub fn has_selection(&self) -> bool {
@@ -572,8 +615,7 @@ impl TerminalView {
     }
 
     fn render_toolbar(&self, theme: &Theme) -> impl IntoElement {
-        let (tone, state) =
-            terminal_model::toolbar_state(&self.snapshot.state, self.ended.is_some());
+        let (tone, state) = terminal_model::toolbar_state(&self.snapshot.state, self.ended_by());
         let color = tone_color(tone, theme);
         let full_state = state.clone();
         let title = self.snapshot.terminal.title.clone();
@@ -737,11 +779,14 @@ impl TerminalView {
         }
     }
 
-    /// Copy Tab Error: puts [`Self::error_text`] on the clipboard.
+    /// Copy Tab Error: puts [`Self::error_text`] on the clipboard, led by where and when it was.
+    /// The command is left out, as a chosen one can hold a secret.
     pub(super) fn copy_error(&mut self, cx: &mut Context<Self>) {
         let Some(text) = self.error_text() else {
             return;
         };
+        let what = format!("Shell in {}", self.request.target());
+        let text = copied_error(&what, self.state_since, &text);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.set_note(Tone::Muted, "Copied the error.".to_owned());
         cx.notify();
@@ -756,9 +801,8 @@ impl TerminalView {
     fn render_notes(&self, theme: &Theme) -> Vec<AnyElement> {
         let mut notes = Vec::new();
         let restart = || -> AnyElement {
-            let button = super::theme::retry_button("terminal-restart", RestartShell)
-                .label("Restart Shell")
-                .tab_stop(false);
+            let button =
+                super::theme::retry_button("terminal-restart", RestartShell).label("Restart Shell");
             let Some(blocked) = &self.protected else {
                 return button
                     .tooltip(format!(
@@ -784,7 +828,6 @@ impl TerminalView {
                         .ghost()
                         .icon(FlintIcon::Lock)
                         .label("Unlock…")
-                        .tab_stop(false)
                         .tooltip(format!(
                             "Unlock {} until Flint quits, after a confirmation naming its server",
                             self.request.cluster
@@ -796,17 +839,16 @@ impl TerminalView {
                 .into_any_element()
         };
         let ended = match &self.snapshot.state {
-            _ if self.ended.is_some() => self.ended.clone().map(|why| (theme.warning, why)),
+            _ if self.ended.is_some() => self.ended.clone().map(|(reason, why)| {
+                let (tone, _) = terminal_model::toolbar_state(&self.snapshot.state, Some(reason));
+                (tone_color(tone, theme), why)
+            }),
             flint_core::ExecState::Exited { code } => Some((
-                theme.muted_foreground,
                 match code {
-                    Some(code) => format!(
-                        "The shell exited with code {code}. Its output stays here until you \
-                         close the tab."
-                    ),
-                    None => "The shell exited. Its output stays here until you close the tab."
-                        .to_owned(),
+                    Some(_) => theme.muted_foreground,
+                    None => theme.warning,
                 },
+                terminal_model::exited_words(*code),
             )),
             flint_core::ExecState::Failed(failure) => {
                 let (headline, detail) =
@@ -830,8 +872,19 @@ impl TerminalView {
                                 "terminal-toggle-details",
                                 self.show_error_details,
                             ))
-                            .child(super::theme::copy_error_button("terminal-copy-error"))
-                            // A shell refused for want of permission fails the same way again.
+                            // Tab stops, unlike a log tab's: Tab walks an ended shell's buttons.
+                            .child(
+                                super::theme::copy_error_button("terminal-copy-error")
+                                    .tab_stop(true),
+                            )
+                            .when(self.offers_logs(), |el| {
+                                el.child(
+                                    super::theme::retry_button("terminal-logs", OpenShellLogs)
+                                        .label("Logs")
+                                        .tooltip("Open the logs of this container"),
+                                )
+                            })
+                            // One that must fail the same way again offers no restart.
                             .when(!terminal_model::restart_is_pointless(failure), |el| {
                                 el.child(restart())
                             }),
@@ -939,6 +992,21 @@ impl DockItem for TerminalView {
         }
     }
 
+    fn tab_status_text(&self) -> String {
+        terminal_model::tab_status_text(
+            &self.snapshot.state,
+            self.ended_by(),
+            &self.request.command,
+        )
+    }
+
+    fn can_restart(&self) -> bool {
+        matches!(self.tab_status(), TabStatus::Ended | TabStatus::Failed)
+            && !self
+                .failure()
+                .is_some_and(terminal_model::restart_is_pointless)
+    }
+
     fn tab_focus(&self) -> FocusHandle {
         self.focus.clone()
     }
@@ -998,7 +1066,11 @@ impl Render for TerminalView {
         .size_full();
         v_flex()
             .id("terminal-view")
-            .key_context(registry::TERMINAL)
+            .key_context(if self.is_live() {
+                registry::TERMINAL
+            } else {
+                registry::TERMINAL_ENDED
+            })
             .track_focus(&self.focus)
             .map(|el| Self::register_actions(el, cx))
             .on_key_down(cx.listener(Self::key_down))
@@ -1339,7 +1411,8 @@ impl InputHandler for TerminalInput {
                 // Return is a key (`terminal_keys`), never committed text: committed text with a
                 // line break (dictation, text services, a text replacement) would run what comes
                 // before it, so it takes the paste's path and asks first.
-                if text.contains(['\r', '\n']) {
+                // So does any other text a paste would ask about.
+                if terminal_model::paste_check(text) != PasteCheck::Paste {
                     if view.is_live() {
                         view.paste(text.to_owned(), window, cx);
                     }

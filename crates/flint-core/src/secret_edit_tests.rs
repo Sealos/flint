@@ -365,3 +365,35 @@ fn a_new_secret_holding_a_mask_is_refused_without_naming_a_value() {
     });
     assert!(check_new(&typed).is_ok());
 }
+
+// covers #1417: a changed data value is told by its decoded size and whether it is text, never by
+// its value: "password" typed as plain text is base64 too, and decodes to bytes that are not text.
+#[test]
+fn a_changed_data_value_is_told_by_its_size_and_whether_it_is_text() {
+    let taken = |key: &str, bytes: usize, is_text: bool| DataTaken {
+        key: key.to_owned(),
+        bytes,
+        is_text,
+    };
+    let mut edited = opened();
+    assert_eq!(data_taken(&edited, &live()), [], "every value is kept");
+    edited["data"]["password"] = json!("password");
+    edited["data"]["new"] = json!(NEW);
+    // The value on the cluster, typed out: nothing changes.
+    edited["data"]["user"] = json!(KEEP);
+    let told = data_taken(&edited, &live());
+    assert_eq!(told, [taken("new", 10, true), taken("password", 6, false)]);
+    let printed = format!("{told:?}").replace("key: \"password\"", "");
+    for value in ["password", NEW, "new-secret"] {
+        assert!(!printed.contains(value), "{printed}");
+    }
+    // stringData replaces it as it is stored, so what data holds is not what is taken.
+    edited["stringData"] = json!({"password": "typed"});
+    assert_eq!(data_taken(&edited, &live()), [taken("new", 10, true)]);
+    // A new Secret has no live value: every data value is taken. A control character is no text.
+    let new = json!({"data": {"a": "AAE=", "b": "bGluZQo="}});
+    assert_eq!(
+        data_taken(&new, &Value::Null),
+        [taken("a", 2, false), taken("b", 5, true)]
+    );
+}

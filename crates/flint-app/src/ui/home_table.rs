@@ -1335,6 +1335,7 @@ mod tests {
             waiting_for: None,
             cancel: false,
             unreachable: None,
+            missing: None,
         }
     }
 

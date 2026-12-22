@@ -22,7 +22,7 @@ const ARN: &str = "arn:aws:eks:us-east-1:123456789012:cluster/payments";
 fn unreachable_kubeconfig(contexts: &[&str]) -> String {
     let mut text = format!(
         "apiVersion: v1\nkind: Config\nclusters:\n- name: nowhere\n  cluster: {{server: \"https://127.0.0.1:{}\"}}\nusers:\n- name: u\n  user: {{}}\ncontexts:\n",
-        closed_port()
+        CLOSED_PORT
     );
     for context in contexts {
         text.push_str(&format!(
@@ -211,7 +211,7 @@ fn up_04_connection_fails_with_a_plain_cause_and_retries() -> Result<()> {
     let two = TwoClusters::start()?;
     let (failing, healthy) = (&two.a, &two.b);
     let others = two.scratch.path().join("others");
-    let nowhere = format!("https://127.0.0.1:{}", closed_port());
+    let nowhere = format!("https://127.0.0.1:{CLOSED_PORT}");
     write(
         &others,
         &format!(
@@ -321,7 +321,7 @@ fn up_06_kubeconfig_changes_on_disk() -> Result<()> {
     })?;
     let state = app.wait_for("/active_cluster", Equals(Value::Null))?;
     assert_eq!(cluster_names(&state), [TwoClusters::B]);
-    let state = app.wait_for("/banners", Any(json!({"id": "last-error"})))?;
+    let state = app.wait_for("/banners", Any(json!({"id": "cluster-removed"})))?;
     assert!(
         state["banners"].to_string().contains("was removed"),
         "{state}"

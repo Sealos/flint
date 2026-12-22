@@ -911,6 +911,15 @@ async fn shells_open_in_the_dock_and_outlive_a_cluster_switch(cx: &mut TestAppCo
     let first = t.workspace.read_with(cx, |ws, cx| {
         ws.dock.read(cx).active_terminal().unwrap().downgrade()
     });
+    // It notes what it was opened on, for its logs.
+    let (on, uid) = first
+        .upgrade()
+        .unwrap()
+        .read_with(cx, |shell, _| shell.opened_on().cloned())
+        .expect("the connection and the pod");
+    assert_eq!(on.server, t.server);
+    let shown = t.detail(cx).unwrap();
+    assert_eq!(shown.read_with(cx, |d, _| d.forward_uid()), Some(uid));
     // `kind-alpha` never connects, so the shell fails at once and says why; the tab stays.
     let failed = first.upgrade().unwrap();
     cx.wait_for(t.window, WAIT, move |_, cx| {
@@ -1019,6 +1028,128 @@ async fn a_failed_shell_restarts_beside_itself(cx: &mut TestAppContext) {
     assert_ne!(now.entity_id(), first.entity_id(), "a new session");
 }
 
+fn failed_shell(kind: flint_core::ExecFailureKind) -> flint_core::ExecState {
+    flint_core::ExecState::Failed(flint_core::ExecFailure::new(kind, "failed"))
+}
+
+// covers UP-33, UP-41: Tab reaches an ended shell's buttons in order and then the next pane, and
+// Return works the one it is on. A running shell keeps Tab.
+#[gpui_kit::test]
+async fn tab_reaches_an_ended_shells_buttons(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    let (_, mut fake) = open_fake_shell(cx, &t);
+    draw_now(cx, &t);
+    let focused = |cx: &mut TestAppContext, id: &'static str| {
+        draw_now(cx, &t);
+        cx.update_window(t.window, |_, window, _| window.find(id).focused())
+            .unwrap()
+    };
+    fake.clear_written();
+    press(cx, &t, "tab");
+    fake.pump();
+    assert_eq!(fake.written(), b"\t", "the shell's while it runs");
+
+    fake.set_state(failed_shell(flint_core::ExecFailureKind::Connection));
+    draw_now(cx, &t);
+    draw_now(cx, &t);
+    for id in [
+        "terminal-toggle-details",
+        "terminal-copy-error",
+        "terminal-restart",
+    ] {
+        press(cx, &t, "tab");
+        assert_eq!(focused(cx, id), Some(true), "{id}");
+    }
+    press(cx, &t, "shift-tab");
+    assert_eq!(focused(cx, "terminal-copy-error"), Some(true));
+    press(cx, &t, "enter");
+    let copied = cx.read_from_clipboard().and_then(|i| i.text()).unwrap();
+    assert!(copied.starts_with("Shell in pod web,"), "{copied}");
+    press(cx, &t, "tab");
+    press(cx, &t, "tab");
+    let left = t.workspace.read_with(cx, |ws, cx| {
+        ws.dock
+            .read(cx)
+            .active_terminal()
+            .unwrap()
+            .read(cx)
+            .tab_focus()
+    });
+    let inside = cx
+        .update_window(t.window, |_, window, cx| left.contains_focused(window, cx))
+        .unwrap();
+    assert!(!inside, "Tab leaves the tab");
+}
+
+// covers UP-41: with no shell in the image, the tab offers the container's logs, on its cluster,
+// and no restart; the logs are refused once the context points at another server.
+#[gpui_kit::test]
+async fn a_container_without_a_shell_offers_its_logs(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    t.open_pods(cx, &[("demo", "web", 0)]).await;
+    let (id, mut fake) = open_fake_shell(cx, &t);
+    let logs = "dock::OpenShellLogs";
+    let unavailable = |action: &str| Err(ActionError::NotAvailable(action.into()));
+    let shell = t.workspace.read_with(cx, |ws, cx| {
+        ws.dock.read(cx).active_terminal().unwrap().clone()
+    });
+    let read_on = t.model.read_with(cx, |model, _| {
+        let mut clusters = model.clusters.iter();
+        let alpha = clusters.find(|c| c.info.name == "kind-alpha").unwrap();
+        alpha.read_on().expect("a whole definition")
+    });
+    assert_eq!(t.dispatch(cx, logs, Value::Null), unavailable(logs));
+    fake.set_state(failed_shell(flint_core::ExecFailureKind::MissingShell));
+    draw_now(cx, &t);
+    assert_eq!(
+        t.dispatch(cx, "dock::RestartShell", Value::Null),
+        unavailable("dock::RestartShell")
+    );
+    assert_eq!(
+        t.dispatch(cx, logs, Value::Null),
+        unavailable(logs),
+        "which pod it was is not known"
+    );
+    shell.update(cx, |shell, cx| {
+        shell.set_opened_on(Some((read_on, "uid-web".into())));
+        cx.notify();
+    });
+    draw_now(cx, &t);
+    t.click(cx, "terminal-logs");
+    let refused = t
+        .workspace
+        .read_with(cx, |ws, _| ws.action_error().map(str::to_owned));
+    assert_eq!(refused, None);
+    assert_eq!(dock_tabs(cx, &t).1, ["demo/web · app", "web · app"]);
+    let key = t.workspace.read_with(cx, |ws, cx| {
+        let dock = ws.dock.read(cx);
+        let tab = dock.active_id().and_then(|id| dock.tab(id)).unwrap();
+        tab.item(cx).tab_key()
+    });
+    assert_eq!(key.context(), "kind-alpha");
+
+    t.dispatch(cx, "dock::ActivateTab", json!({ "tab": id }))
+        .unwrap();
+    // Another user or certificate authority, at the same URL.
+    change_cluster(cx, &t, "kind-alpha", |c| {
+        c.fingerprint = c.fingerprint.map(|f| f.wrapping_add(1));
+    });
+    t.dispatch(cx, logs, Value::Null).unwrap();
+    assert_eq!(dock_tabs(cx, &t).1.len(), 2, "no new tab");
+    let why = t
+        .workspace
+        .read_with(cx, |ws, _| ws.action_error().map(str::to_owned));
+    assert_eq!(
+        why.as_deref(),
+        Some(
+            "Can't open the logs: kind-alpha has changed since this shell was opened. Open the \
+             logs from the pod."
+        )
+    );
+}
+
 // covers UP-42: the tab list opens from the keyboard (Shift-Cmd-J) and the palette, wherever
 // focus is, and shows the tab picked.
 #[gpui_kit::test]
@@ -1118,6 +1249,10 @@ async fn a_re_pointed_context_ends_its_shells(cx: &mut TestAppContext) {
     });
     assert!(fake.is_closed(), "the shell's session ends");
     assert_eq!(tab_status(cx, &t, id), TabStatus::Ended);
+    t.workspace.read_with(cx, |ws, cx| {
+        let item = ws.dock.read(cx).tab(id).unwrap().item(cx);
+        assert_eq!(item.tab_status_text(), "context changed");
+    });
 
     // Restart Shell does not follow the context to its new server: it is refused, naming both,
     // and no tab opens.

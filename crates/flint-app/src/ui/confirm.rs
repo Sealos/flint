@@ -8,6 +8,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher as _;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::dialog::DialogEntrance;
@@ -16,6 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::cluster_tag::{ClusterMark, marks_row};
+use super::confirm_keys;
 use super::write_binding::ConnectionGuard;
 
 /// What a confirmation says.
@@ -37,8 +39,13 @@ pub struct DialogText {
 /// The key context of a [`DialogText::default_cancel`] confirmation's description (which holds
 /// focus while it is open) and of its buttons: Enter and Escape are bound to Cancel there. The
 /// dialog's own keys (Enter confirms) are turned off, so they cannot answer for it either; with
-/// focus on the dialog's own node, [`init`] answers them.
+/// focus on the dialog's own node, [`init`] answers them. Every other confirmation's Cancel button
+/// has it too: Enter presses the button the focus ring is on.
 pub const DEFAULT_CANCEL: &str = "DefaultCancel";
+
+/// The key context of a button beside Cancel and OK ([`open_with_alternative`]): Enter there is
+/// the button's own, not the dialog's Confirm.
+pub const OWN_ENTER: &str = "DialogOwnEnter";
 
 /// What a gated confirmation ([`open_gated_guarded`]) says beside its buttons, and whether it can be
 /// confirmed now.
@@ -107,6 +114,30 @@ pub(in crate::ui) fn open_marked(
     open_dialog(window, cx, dialog, 0, None, None, guards, on_ok);
 }
 
+/// [`open_marked`] for a question whose OK sends input to a live session, with the last `pinned`
+/// lines of the text always on show, under the marks and above the rest, which scrolls. It opens
+/// by itself once the session answered, so a key held or pressed for something else may not answer
+/// it, as for a write ([`confirm_keys`]).
+pub(in crate::ui) fn open_session_input(
+    window: &mut Window,
+    cx: &mut App,
+    dialog: DialogText,
+    pinned: usize,
+    marks: impl Fn(&App) -> Vec<ClusterMark> + 'static,
+    on_ok: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let guards = Guards {
+        marks: Some(Rc::new(marks)),
+        sends_input: true,
+        ..Guards::default()
+    };
+    let on_ok = move |window: &mut Window, cx: &mut App| {
+        on_ok(window, cx);
+        true
+    };
+    open_dialog(window, cx, dialog, pinned, None, None, guards, on_ok);
+}
+
 /// [`open`], with the last `pinned` lines of the text always on show above the rest, which
 /// scrolls: what a write confirmation names as its target must be read without scrolling.
 #[cfg(test)]
@@ -166,6 +197,12 @@ struct Guards {
     /// Told when the dialog is cancelled (Cancel, Escape, or Enter where it cancels), and only
     /// then: not when it closes any other way.
     cancelled: Option<Rc<dyn Fn()>>,
+    /// A third answer, which no key may give too early either.
+    has_alternative: bool,
+    /// It sends input to a live session, which no key may confirm too early either.
+    sends_input: bool,
+    /// Since when it is on screen, for the keys that may answer it.
+    shown: Rc<confirm_keys::Shown>,
 }
 
 /// [`open_with`] for a dialog whose content must stop at once when it is answered or dismissed
@@ -222,10 +259,7 @@ pub(in crate::ui) fn open_pinned_guarded(
 ) {
     let guards = Guards {
         connection: Some(guard),
-        object: None,
-        marks: None,
-        closed: None,
-        cancelled: None,
+        ..Guards::default()
     };
     open_dialog(window, cx, dialog, pinned, content, None, guards, on_ok);
 }
@@ -244,9 +278,7 @@ pub(in crate::ui) fn open_pinned_watched(
     let guards = Guards {
         connection: Some(guard),
         object: Some(object),
-        marks: None,
-        closed: None,
-        cancelled: None,
+        ..Guards::default()
     };
     open_dialog(window, cx, dialog, pinned, None, None, guards, on_ok);
 }
@@ -316,10 +348,7 @@ pub(in crate::ui) fn open_gated_guarded(
         Some(gate),
         Guards {
             connection: Some(guard),
-            object: None,
-            marks: None,
-            closed: None,
-            cancelled: None,
+            ..Guards::default()
         },
         on_ok,
     );
@@ -369,22 +398,27 @@ fn open_dialog(
     #[cfg(any(test, feature = "automation"))]
     remember(window, dialog.clone(), cx);
     let on_ok = Rc::new(on_ok);
-    // Focus moves into the description, whose key context turns Enter into Cancel.
-    let default_cancel = dialog.default_cancel.then(|| cx.focus_handle());
-    let focus = default_cancel.clone();
-    if let Some(focus) = &default_cancel {
+    let default_cancel = dialog.default_cancel;
+    let focuses = FooterFocus::new(cx);
+    if default_cancel {
         cx.default_global::<DefaultCancels>()
             .0
-            .push(focus.downgrade());
+            .push(focuses.description.downgrade());
     }
+    // Where the dialog opens: on what Enter does. Where Enter cancels, that is the description,
+    // whose key context turns Enter into Cancel; where OK can be disabled, the description too,
+    // which draws no ring. Otherwise it is OK, unless the caller focuses a field of `content`.
+    let opens_on = if default_cancel || gate.is_some() {
+        focuses.description.clone()
+    } else {
+        focuses.ok.clone()
+    };
     let (scrolling, target) = split_pinned(&dialog.text, pinned);
     let fitted = Rc::new(RefCell::new(FittedTarget::new(target)));
     let scrolling = SharedString::from(scrolling);
     let scroll = ScrollHandle::new();
     let text_focus = cx.focus_handle();
     let target_height = Rc::new(Cell::new(px(0.)));
-    // What a gated footer's buttons answer from: opening the dialog does not focus it.
-    let gate_focus = gate.as_ref().map(|_| cx.focus_handle());
     let closed = guards.closed.clone();
     let cancelled = guards.cancelled.clone();
     // What it shows of the clusters it would change, read on every frame. Display only.
@@ -397,6 +431,7 @@ fn open_dialog(
         let cancelled = cancelled.clone();
         let gate = gate.clone();
         let (live_ok, live_cancel) = (live.clone(), live.clone());
+        live.drawn(window, cx);
         let gated = gate.as_ref().map(|gate| gate(cx));
         let marks: Vec<ClusterMark> = match (&marked, &named) {
             (Some(guard), _) => guard.marks(cx),
@@ -472,25 +507,20 @@ fn open_dialog(
                         )
                     })
                     .when_some(content.clone(), |this, content| this.child(content))
-                    .when_some(default_cancel.as_ref(), |this, focus| {
-                        this.track_focus(focus).key_context(DEFAULT_CANCEL)
-                    })
-                    .when_some(gate_focus.as_ref(), |this, focus| this.track_focus(focus))
+                    .track_focus(&focuses.description)
+                    .when(default_cancel, |this| this.key_context(DEFAULT_CANCEL))
                     .test_support(),
             )
             .ok_text(dialog.ok.clone())
             .cancel_text(dialog.cancel.clone())
             .when(dialog.cancel.is_empty(), |this| this.show_cancel(false))
-            .when_some(default_cancel.as_ref(), |this, focus| {
-                this.keyboard(false)
-                    .footer(default_cancel_footer(&dialog, focus, cx))
-            })
-            .when_some(
-                gate_focus.as_ref().zip(gated.as_ref()),
-                |this, (focus, state)| this.footer(gated_footer(&dialog, state, focus, cx)),
-            )
+            .when(default_cancel, |this| this.keyboard(false))
+            .footer(footer(&dialog, gated.as_ref(), None, &focuses, window, cx))
             // A press drawn before this dialog was answered must not close the one under it.
             .on_cancel(move |_, window, cx| {
+                if live_cancel.key_held_over(cx) {
+                    return false;
+                }
                 if let Some(closed) = &closed_cancel {
                     closed();
                 }
@@ -514,6 +544,9 @@ fn open_dialog(
                     }
                     return false;
                 }
+                if live_ok.key_too_early(window, cx) {
+                    return false;
+                }
                 if on_ok(window, cx) && live_ok.retire(window, cx) {
                     if let Some(closed) = &closed_ok {
                         closed();
@@ -526,10 +559,8 @@ fn open_dialog(
                 false
             })
     });
-    // The dialog took focus as it opened: hand it on to the description.
-    if let Some(focus) = focus {
-        focus.focus(window, cx);
-    }
+    // The dialog took focus as it opened: hand it on, or it goes to the first control, Cancel.
+    opens_on.focus(window, cx);
     // Whether the text overflows is known once it is laid out.
     window.on_next_frame(|window, _| window.refresh());
 }
@@ -543,7 +574,8 @@ actions!(
 );
 
 /// A confirmation with a third answer beside Cancel and OK: `alternative` (Discard, when OK
-/// saves). Enter confirms and Escape cancels, as in [`open`]; the alternative is its button or
+/// saves). Enter confirms and Escape cancels, as in [`open`], but on a button Tab reached Enter
+/// presses that one, as its footer says; the alternative is its button or
 /// [`ConfirmAlternative`]. The dialog closes before either answer runs.
 pub fn open_with_alternative(
     window: &mut Window,
@@ -558,11 +590,15 @@ pub fn open_with_alternative(
     remember(window, dialog.clone(), cx);
     let on_ok = Rc::new(on_ok);
     let on_alternative = Rc::new(on_alternative);
-    // The buttons answer from here, inside the dialog, whatever holds focus.
-    let focus = cx.focus_handle();
-    let answer_from = focus.clone();
-    let live = LiveDialog::open(window, Guards::default(), cx);
-    window.open_alert_dialog(cx, move |alert, _, _| {
+    let focuses = FooterFocus::new(cx);
+    let opens_on = focuses.description.clone();
+    let guards = Guards {
+        has_alternative: true,
+        ..Guards::default()
+    };
+    let live = LiveDialog::open(window, guards, cx);
+    window.open_alert_dialog(cx, move |alert, window, cx| {
+        live.drawn(window, cx);
         let (on_ok, on_alternative) = (on_ok.clone(), on_alternative.clone());
         let (live_ok, live_cancel, live_alternative) = (live.clone(), live.clone(), live.clone());
         modal(alert)
@@ -572,9 +608,11 @@ pub fn open_with_alternative(
                 div()
                     .id(dialog.id)
                     .aria_label(dialog.text.clone())
-                    .track_focus(&focus)
+                    .track_focus(&focuses.description)
                     .on_action(move |_: &ConfirmAlternative, window, cx| {
-                        if live_alternative.retire(window, cx) {
+                        if !live_alternative.key_too_early(window, cx)
+                            && live_alternative.retire(window, cx)
+                        {
                             window.close_dialog(cx);
                             on_alternative(window, cx);
                         }
@@ -584,51 +622,26 @@ pub fn open_with_alternative(
             )
             .ok_text(dialog.ok.clone())
             .cancel_text(dialog.cancel.clone())
-            .footer(alternative_footer(&dialog, &alternative, &focus))
-            .on_cancel(move |_, window, cx| live_cancel.retire(window, cx))
+            .footer(footer(
+                &dialog,
+                None,
+                Some(&alternative),
+                &focuses,
+                window,
+                cx,
+            ))
+            .on_cancel(move |_, window, cx| {
+                !live_cancel.key_held_over(cx) && live_cancel.retire(window, cx)
+            })
             .on_ok(move |_, window, cx| {
-                if live_ok.retire(window, cx) {
+                if !live_ok.key_too_early(window, cx) && live_ok.retire(window, cx) {
                     window.close_dialog(cx);
                     on_ok(window, cx);
                 }
                 false
             })
     });
-    answer_from.focus(window, cx);
-}
-
-/// The buttons of [`open_with_alternative`]: Cancel, the alternative, and OK.
-fn alternative_footer(
-    dialog: &DialogText,
-    alternative: &str,
-    focus: &FocusHandle,
-) -> impl IntoElement {
-    use gpui_kit::base::actions::{Cancel, Confirm};
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
-    use gpui_kit::component::dialog::DialogFooter;
-
-    use super::registry;
-
-    DialogFooter::new()
-        .child(
-            Button::new("cancel")
-                .label(dialog.cancel.clone())
-                .on_click(registry::on_click_in(focus.clone(), Cancel)),
-        )
-        .child(
-            Button::new("alternative")
-                .label(alternative.to_owned())
-                .on_click(registry::on_click_in(focus.clone(), ConfirmAlternative)),
-        )
-        .child(
-            Button::new("ok")
-                .label(dialog.ok.clone())
-                .primary()
-                .on_click(registry::on_click_in(
-                    focus.clone(),
-                    Confirm { secondary: false },
-                )),
-        )
+    opens_on.focus(window, cx);
 }
 
 /// The confirmations not yet answered, per window, oldest first. A dialog's controls stay on
@@ -674,6 +687,31 @@ impl LiveDialog {
             .is_some_and(|newest| newest.ptr_eq(&Rc::downgrade(&self.0)))
     }
 
+    /// It is being drawn: the first time counts, for keys.
+    fn drawn(&self, window: &Window, cx: &App) {
+        if self.minds_keys() {
+            self.0.shown.draw(entrance_time(cx), window, cx);
+        }
+    }
+
+    /// Whether [`confirm_keys`] holds for this dialog: one that leads to a write (it is held to a
+    /// connection) or sends input to a live session, or that has a third answer. Any other
+    /// question takes every key at once.
+    fn minds_keys(&self) -> bool {
+        self.0.connection.is_some() || self.0.sends_input || self.0.has_alternative
+    }
+
+    /// Whether a key asks for an answer now that may not confirm this dialog ([`confirm_keys`]). Not while a text field has focus, where the keys typed are its own.
+    fn key_too_early(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.minds_keys() && window.focused_input(cx).is_none() && self.0.shown.refuses_confirm(cx)
+    }
+
+    /// Whether a key asks to cancel now that was down before this dialog was drawn: held on from
+    /// answering the one before it, say.
+    fn key_held_over(&self, cx: &App) -> bool {
+        self.minds_keys() && self.0.shown.refuses_cancel(cx)
+    }
+
     /// Whether the connection this dialog is about has changed since it opened.
     fn is_stale(&self, cx: &App) -> bool {
         self.0.connection.as_ref().is_some_and(|g| !g.holds(cx))
@@ -696,8 +734,28 @@ impl LiveDialog {
             .get_mut(&window.window_handle().window_id())
         {
             stack.retain(|d| !d.ptr_eq(&me));
+            draw_again(stack);
         }
         true
+    }
+}
+
+/// The dialog left on top of `stack` counts as drawn anew: the key that answered the one over it
+/// must not answer it too.
+fn draw_again(stack: &[Weak<Guards>]) {
+    if let Some(top) = stack.iter().rev().find_map(Weak::upgrade) {
+        top.shown.again();
+    }
+}
+
+/// The dialogs open in `window` settle anew: it came to the front, and they are read only now.
+pub(super) fn settle_anew(window: &Window, cx: &App) {
+    let id = window.window_handle().window_id();
+    let open = cx
+        .try_global::<LiveDialogs>()
+        .and_then(|live| live.0.get(&id));
+    for dialog in open.into_iter().flatten().filter_map(Weak::upgrade) {
+        dialog.shown.again();
     }
 }
 
@@ -707,6 +765,7 @@ pub fn close_newest(window: &mut Window, cx: &mut App) {
     if let Some(stack) = cx.default_global::<LiveDialogs>().0.get_mut(&id) {
         stack.retain(|d| d.strong_count() > 0);
         stack.pop();
+        draw_again(stack);
     }
     window.close_dialog(cx);
 }
@@ -1005,6 +1064,15 @@ pub(super) fn dialog_entrance() -> DialogEntrance {
     }
 }
 
+/// How long after it is first drawn a dialog is fully visible.
+fn entrance_time(cx: &App) -> Duration {
+    if dialog_entrance() == DialogEntrance::None || cx.reduce_motion() {
+        Duration::ZERO
+    } else {
+        cx.theme().motion_tokens().duration_normal
+    }
+}
+
 /// What every confirmation shares: centred in the window, whatever its height, over the dimmed
 /// content behind it.
 fn modal(
@@ -1105,6 +1173,7 @@ impl Global for DefaultCancels {}
 /// is on the dialog's own node, outside [`DEFAULT_CANCEL`] (a click on the title-bar strip above
 /// it puts it there), where its keys are off and they would do nothing. Call once at startup.
 pub fn init(cx: &mut App) {
+    confirm_keys::init(cx);
     cx.intercept_keystrokes(|event, window, cx| {
         let key = &event.keystroke;
         if !matches!(key.key.as_str(), "enter" | "escape") || key.modifiers.modified() {
@@ -1129,8 +1198,11 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-/// What the footer of a [`DialogText::default_cancel`] confirmation says beside its buttons.
+/// What a confirmation's footer says beside its buttons where Enter cancels.
 const ENTER_CANCELS_HINT: &str = "Enter cancels";
+
+/// The same where Enter confirms.
+const ENTER_CONFIRMS_HINT: &str = "Enter confirms";
 
 /// The look of a confirmation's OK button. Where Enter cancels, OK ends or removes something and
 /// Enter does not press it, so it is drawn as danger and nothing is highlighted as the default;
@@ -1145,63 +1217,64 @@ fn ok_variant(default_cancel: bool) -> gpui_kit::component::button::ButtonVarian
     }
 }
 
-/// The buttons of a [`DialogText::default_cancel`] confirmation, as the dialog's own footer draws
-/// them but under [`DEFAULT_CANCEL`], so Enter on a button Tab reached cancels too, with a hint
-/// that Enter cancels beside them. OK is drawn as danger ([`ok_variant`]). They answer from the
-/// description's `focus`, inside the dialog, whatever holds focus.
-fn default_cancel_footer(dialog: &DialogText, focus: &FocusHandle, cx: &App) -> impl IntoElement {
-    use gpui_kit::base::actions::{Cancel, Confirm};
-    use gpui_kit::component::button::{Button, ButtonVariants as _};
-    use gpui_kit::component::dialog::DialogFooter;
-    use gpui_kit::component::h_flex;
-
-    use super::registry;
-
-    h_flex()
-        .w_full()
-        .items_center()
-        .gap_3()
-        .key_context(DEFAULT_CANCEL)
-        .child(
-            div()
-                .id("confirm-enter-hint")
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .truncate()
-                .text_color(cx.theme().muted_foreground)
-                .aria_label(ENTER_CANCELS_HINT)
-                .child(ENTER_CANCELS_HINT)
-                .test_support(),
-        )
-        .child(
-            div().flex_none().child(
-                DialogFooter::new()
-                    .child(
-                        Button::new("cancel")
-                            .label(dialog.cancel.clone())
-                            .on_click(registry::on_click_in(focus.clone(), Cancel)),
-                    )
-                    .child(
-                        Button::new("ok")
-                            .label(dialog.ok.clone())
-                            .with_variant(ok_variant(true))
-                            .on_click(registry::on_click_in(
-                                focus.clone(),
-                                Confirm { secondary: false },
-                            )),
-                    ),
-            ),
-        )
+/// The focus of a confirmation's parts.
+#[derive(Clone)]
+struct FooterFocus {
+    /// The description, inside the dialog: what the buttons answer from, whatever holds focus.
+    description: FocusHandle,
+    ok: FocusHandle,
+    cancel: FocusHandle,
+    /// The third answer's ([`open_with_alternative`]).
+    alternative: FocusHandle,
 }
 
-/// The buttons of a gated confirmation with its note beside them. They answer from `focus`,
-/// inside the dialog, whatever holds focus.
-fn gated_footer(
+impl FooterFocus {
+    fn new(cx: &mut App) -> Self {
+        FooterFocus {
+            description: cx.focus_handle(),
+            ok: cx.focus_handle(),
+            cancel: cx.focus_handle(),
+            alternative: cx.focus_handle(),
+        }
+    }
+}
+
+/// What Enter does now, for a confirmation's footer to say: nothing where there is no choice (a
+/// notice with only OK), or in an editor, where Enter starts a line.
+fn enter_hint(
     dialog: &DialogText,
-    state: &ConfirmState,
-    focus: &FocusHandle,
-    cx: &App,
+    alternative: Option<&(&str, FocusHandle)>,
+    focuses: &FooterFocus,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<String> {
+    if dialog.cancel.is_empty() {
+        return None;
+    }
+    if dialog.default_cancel || focuses.cancel.is_focused(window) {
+        return Some(ENTER_CANCELS_HINT.to_owned());
+    }
+    if let Some((label, _)) = alternative.filter(|(_, focus)| focus.is_focused(window)) {
+        return Some(format!("Enter chooses {label}"));
+    }
+    let in_editor = window
+        .focused_input(cx)
+        .is_some_and(|input| input.as_editor().is_some());
+    (!in_editor).then(|| ENTER_CONFIRMS_HINT.to_owned())
+}
+
+/// The buttons of a confirmation, as the dialog's own footer draws them, with what is said beside
+/// them: a gated one's note, and what Enter does ([`enter_hint`]) unless OK is disabled. Enter on
+/// a focused Cancel or `alternative` presses it, and where Enter cancels the whole footer is
+/// under [`DEFAULT_CANCEL`], so it does on OK too. They answer from the description's focus,
+/// whatever holds focus.
+fn footer(
+    dialog: &DialogText,
+    gated: Option<&ConfirmState>,
+    alternative: Option<&str>,
+    focuses: &FooterFocus,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
     use gpui_kit::base::actions::{Cancel, Confirm};
     use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -1210,42 +1283,78 @@ fn gated_footer(
 
     use super::registry;
 
-    let color = if state.blocked {
-        cx.theme().danger
-    } else {
-        cx.theme().muted_foreground
-    };
+    let blocked = gated.is_some_and(|state| state.blocked);
+    let alternative = alternative.map(|label| (label, focuses.alternative.clone()));
+    let hint = enter_hint(dialog, alternative.as_ref(), focuses, window, cx).filter(|_| !blocked);
+    let muted = cx.theme().muted_foreground;
+    let beside = div()
+        .flex_1()
+        .min_w_0()
+        .text_xs()
+        .when_some(gated, |this, state| {
+            this.child(
+                div()
+                    .id("confirm-footer-note")
+                    .text_color(if blocked { cx.theme().danger } else { muted })
+                    .aria_label(state.note.clone())
+                    .child(state.note.clone())
+                    .test_support(),
+            )
+        })
+        .when_some(hint, |this, hint| {
+            this.child(
+                div()
+                    .id("confirm-enter-hint")
+                    .truncate()
+                    .text_color(muted)
+                    .aria_label(hint.clone())
+                    .child(hint)
+                    .test_support(),
+            )
+        });
+    let answers = &focuses.description;
     h_flex()
         .w_full()
         .items_center()
         .gap_3()
-        .child(
-            div()
-                .id("confirm-footer-note")
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(color)
-                .aria_label(state.note.clone())
-                .child(state.note.clone())
-                .test_support(),
-        )
+        .when(dialog.default_cancel, |this| {
+            this.key_context(DEFAULT_CANCEL)
+        })
+        .child(beside)
         .child(
             div().flex_none().child(
                 DialogFooter::new()
-                    .child(
-                        Button::new("cancel")
-                            .label(dialog.cancel.clone())
-                            .on_click(registry::on_click_in(focus.clone(), Cancel)),
-                    )
+                    .when(!dialog.cancel.is_empty(), |this| {
+                        this.child(
+                            div().key_context(DEFAULT_CANCEL).child(
+                                Button::new("cancel")
+                                    .label(dialog.cancel.clone())
+                                    .track_focus(&focuses.cancel)
+                                    .on_click(registry::on_click_in(answers.clone(), Cancel)),
+                            ),
+                        )
+                    })
+                    .when_some(alternative, |this, (label, focus)| {
+                        this.child(
+                            div().key_context(OWN_ENTER).child(
+                                Button::new("alternative")
+                                    .label(label.to_owned())
+                                    .track_focus(&focus)
+                                    .on_click(registry::on_click_in(
+                                        answers.clone(),
+                                        ConfirmAlternative,
+                                    )),
+                            ),
+                        )
+                    })
                     .child(
                         Button::new("ok")
                             .label(dialog.ok.clone())
-                            // Never a `default_cancel` one (`open_gated_guarded`): Enter confirms.
-                            .with_variant(ok_variant(false))
-                            .disabled(state.blocked)
+                            .with_variant(ok_variant(dialog.default_cancel))
+                            .track_focus(&focuses.ok)
+                            .disabled(blocked)
                             .on_click(registry::on_click_in(
-                                focus.clone(),
+                                answers.clone(),
                                 Confirm { secondary: false },
                             )),
                     ),
@@ -1388,10 +1497,10 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        DialogEntrance, DialogText, ENTER_CANCELS_HINT, dialog_entrance, escaped_parts, fit_line,
-        ok_variant, open, scrolled_to, shown, split_pinned, title_name,
+        DialogEntrance, DialogText, ENTER_CANCELS_HINT, ENTER_CONFIRMS_HINT, dialog_entrance,
+        escaped_parts, fit_line, ok_variant, open, scrolled_to, shown, split_pinned, title_name,
     };
-    use crate::ui::registry;
+    use crate::ui::{confirm_keys, registry};
 
     #[cfg(not(feature = "automation"))]
     #[test]
@@ -1701,7 +1810,7 @@ mod tests {
     }
 
     // Where Enter cancels, OK is drawn as danger and the footer says Enter cancels; where Enter
-    // confirms, OK stays primary and nothing says otherwise. Enter still cancels with the hint.
+    // confirms, OK stays primary and the footer says so. Enter does what the footer says.
     #[gpui_kit::test]
     async fn a_default_cancel_footer_draws_ok_as_danger_and_says_enter_cancels(
         cx: &mut TestAppContext,
@@ -1732,8 +1841,16 @@ mod tests {
                         .and_then(|e| e.label().map(str::to_owned))
                 })
                 .unwrap();
-            let expected = default_cancel.then(|| ENTER_CANCELS_HINT.to_owned());
-            assert_eq!(hint, expected, "default_cancel {default_cancel}");
+            let expected = if default_cancel {
+                ENTER_CANCELS_HINT
+            } else {
+                ENTER_CONFIRMS_HINT
+            };
+            assert_eq!(
+                hint.as_deref(),
+                Some(expected),
+                "default_cancel {default_cancel}"
+            );
             cx.update_window(window, |_, window, cx| window.press("enter", cx))
                 .unwrap();
             assert_eq!(shown_title(cx, window), None, "Enter closes it");
@@ -1832,6 +1949,117 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert!(confirmed.get());
+    }
+
+    /// Which of the open dialog's buttons has the focus ring, in a freshly drawn frame.
+    fn ringed(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<&'static str> {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            ["ok", "cancel", "alternative"].into_iter().find(|id| {
+                window
+                    .try_find(*id)
+                    .is_some_and(|e| e.focused() == Some(true))
+            })
+        })
+        .unwrap()
+    }
+
+    fn hint(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<String> {
+        cx.update_window(window, |_, window, _| {
+            window
+                .try_find("confirm-enter-hint")
+                .and_then(|e| e.label().map(str::to_owned))
+        })
+        .unwrap()
+    }
+
+    // covers #1404: a confirmation opens with the ring on the button Enter presses, or on none
+    // where Enter cancels, and the button Tab reaches is the one Enter presses.
+    #[gpui_kit::test]
+    async fn enter_presses_the_button_with_the_ring(cx: &mut TestAppContext) {
+        let window = window(cx);
+        let (ok, cancel) = (Some("ok"), Some("cancel"));
+        for (default_cancel, tabs, ring, says, confirms) in [
+            (false, 0, ok, ENTER_CONFIRMS_HINT, true),
+            (false, 1, cancel, ENTER_CANCELS_HINT, false),
+            (false, 2, ok, ENTER_CONFIRMS_HINT, true),
+            (true, 0, None, ENTER_CANCELS_HINT, false),
+            (true, 1, cancel, ENTER_CANCELS_HINT, false),
+        ] {
+            let confirmed = Rc::new(Cell::new(false));
+            let set = confirmed.clone();
+            let dialog = DialogText {
+                default_cancel,
+                ..text("Asked")
+            };
+            cx.update_window(window, |_, window, cx| {
+                open(window, cx, dialog, move |_, _| set.set(true))
+            })
+            .unwrap();
+            ringed(cx, window);
+            for _ in 0..tabs {
+                cx.update_window(window, |_, window, cx| window.press("tab", cx))
+                    .unwrap();
+            }
+            let case = format!("default_cancel {default_cancel}, {tabs} tabs");
+            assert_eq!(ringed(cx, window), ring, "{case}");
+            assert_eq!(hint(cx, window).as_deref(), Some(says), "{case}");
+            cx.update_window(window, |_, window, cx| window.press("enter", cx))
+                .unwrap();
+            assert_eq!(shown_title(cx, window), None, "{case}: Enter closes it");
+            assert_eq!(confirmed.get(), confirms, "{case}: Enter");
+        }
+    }
+
+    // covers #1404: with a third answer too, Enter presses the button with the ring, and saves
+    // while none has it.
+    #[gpui_kit::test]
+    async fn enter_presses_the_ringed_button_of_three(cx: &mut TestAppContext) {
+        let window = window(cx);
+        for (tabs, ring, says, answers) in [
+            (0, None, ENTER_CONFIRMS_HINT, "ok"),
+            (1, Some("cancel"), ENTER_CANCELS_HINT, ""),
+            (
+                2,
+                Some("alternative"),
+                "Enter chooses Discard",
+                "alternative",
+            ),
+            (3, Some("ok"), ENTER_CONFIRMS_HINT, "ok"),
+        ] {
+            let answered = Rc::new(Cell::new(""));
+            let (saved, discarded) = (answered.clone(), answered.clone());
+            cx.update_window(window, |_, window, cx| {
+                super::open_with_alternative(
+                    window,
+                    cx,
+                    text("Asked"),
+                    "Discard".to_owned(),
+                    move |_, _| saved.set("ok"),
+                    move |_, _| discarded.set("alternative"),
+                )
+            })
+            .unwrap();
+            ringed(cx, window);
+            confirm_keys::settle(cx, window);
+            // The Enter before was let go with nothing focused in this empty window.
+            cx.update(|cx| confirm_keys::released("enter", cx));
+            for _ in 0..tabs {
+                cx.update_window(window, |_, window, cx| window.press("tab", cx))
+                    .unwrap();
+            }
+            assert_eq!(ringed(cx, window), ring, "{tabs} tabs");
+            assert_eq!(hint(cx, window).as_deref(), Some(says), "{tabs} tabs");
+            cx.update_window(window, |_, window, cx| window.press("enter", cx))
+                .unwrap();
+            assert_eq!(
+                shown_title(cx, window),
+                None,
+                "{tabs} tabs: Enter closes it"
+            );
+            assert_eq!(answered.get(), answers, "{tabs} tabs: Enter");
+        }
     }
 
     fn focused(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<FocusHandle> {

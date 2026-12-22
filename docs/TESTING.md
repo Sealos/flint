@@ -155,7 +155,7 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     test can read the order of its exit after the socket is gone.
   - `state`: the visible view tree: `focus` (`workspace`, `sidebar`, `navigation`, `list`, `list_filter`,
     `namespace_input`, `detail`, `detail_yaml`,
-    `dock`, `log`, `log_search`, `shell`, `dialog`, `menu`, `palette`, `other` or `none`), `dialog` (`{title, text,
+    `dock`, `log`, `log_search`, `log_exclude`, `shell`, `dialog`, `menu`, `palette`, `other` or `none`), `dialog` (`{title, text,
     buttons}` while one is open: Save logs, a multi-line paste, About Flint with only `OK`), `appearance`,
     `kubeconfig` (`{loaded, paths, env}`), `clusters` (with each one's `label`, `connection`, and `presence`: `live`
     only for the watched cluster, `idle` for one connected but not watched, and `cursor` on the one under the
@@ -220,7 +220,8 @@ A test-only control socket lets e2e tests and agents drive the real app. The cod
     state so a test can wait for a line or a prompt; the channel exists only in debug builds with `--features
     automation`, and the state carries no more than that bounded tail.
   - `state` draws the window before it answers, so menus and dialogs (read from what is drawn) are current even
-    while the window is in the background and gets no frames of its own.
+    while the window is in the background and gets no frames of its own. Each such draw counts as a frame for what
+    waits for the next one, so a test that waits for a confirmation to take keys reads the state meanwhile.
   - `state` always has `background` (`{windows, watching, notice, delivery}`: open windows, clusters kept watching,
     the no-window notice once posted and what the OS answered for it). With no window open (Flint runs on while a
     cluster is kept watching, UP-159) it has only `background` and `alerts`, and `quit_unless_dialog` quits at

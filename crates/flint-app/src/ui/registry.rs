@@ -76,9 +76,9 @@ pub use super::settings_thresholds::{
     EditThreshold, ResetClusterOverrides, TypeThreshold,
 };
 pub use super::settings_view::{
-    ActivateSettingsControl, CloseSettings, EditAppearance, EditDesktopNotifications, EditKeymap,
-    EditWatchMode, NextSettingsControl, OpenSettings, PreviousSettingsControl, RevertSettings,
-    SaveSettings, ShowSettingsSection,
+    ActivateSettingsControl, CloseSettings, CopySettingsPath, EditAppearance,
+    EditDesktopNotifications, EditKeymap, EditWatchMode, NextSettingsControl, OpenSettings,
+    PreviousSettingsControl, RevealSettingsFile, RevertSettings, SaveSettings, ShowSettingsSection,
 };
 pub use super::settings_webhook::{
     AddWebhook, EditWebhookPreset, EditWebhookUrl, RemoveWebhook, SendTestWebhook,
@@ -122,6 +122,10 @@ actions!(
 actions!(
     workspace,
     [
+        /// Dismiss the notice about kubeconfig files whose clusters are not listed.
+        DismissKubeconfigNotice,
+        /// Dismiss the notice that the selected cluster was removed from kubeconfig.
+        DismissRemovedCluster,
         /// Open the active cluster's overview.
         OpenClusterOverview,
         /// Open the active cluster's External Secrets screen.
@@ -417,6 +421,10 @@ actions!(
         ShowDrainReport,
         /// Stop following every rollout this window follows. Nothing is sent to the cluster.
         StopFollowingRollouts,
+        /// Take down every notice of a write that did not end well.
+        DismissWriteNotices,
+        /// Show every notice of a write that did not end well, or only the newest.
+        ToggleWriteNotices,
         /// Stop the selected autoscaler scaling, after a review and a confirmation.
         PauseAutoscaler,
         /// Ask for a replica count to hold the selected autoscaler's workload at, then review
@@ -482,6 +490,8 @@ actions!(
         ReconnectLogs,
         /// Start a new shell once the active shell tab's exited or failed, in a new tab beside it.
         RestartShell,
+        /// Open the logs of the container the active shell tab found no shell in.
+        OpenShellLogs,
         /// Copy the full error text of the active shell or log tab that failed.
         CopyTabError,
         /// Show or hide the full error text of the active shell or log tab that failed.
@@ -507,6 +517,8 @@ actions!(
         ToggleGrouped,
         /// Show only the lines matching the search (with context), or every line.
         ToggleMatchingOnly,
+        /// Hide the lines matching the text to exclude, or show them again.
+        ToggleExclude,
         /// Step through all levels, Warn+ (warnings and errors) and errors only.
         CycleLogLevels,
         /// Read the log search as a regular expression, or as plain text.
@@ -548,6 +560,22 @@ actions!(
 #[action(namespace = workspace, no_json)]
 #[serde(deny_unknown_fields)]
 pub struct StopFollowingRollout {
+    pub id: u64,
+}
+
+/// Open the object of a write that did not end well on its cluster, by its notice.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct OpenWriteNotice {
+    pub id: u64,
+}
+
+/// Take down the notice of a write that did not end well.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct DismissWriteNotice {
     pub id: u64,
 }
 
@@ -613,6 +641,14 @@ pub struct ShowHomeProblems {
 #[serde(deny_unknown_fields)]
 pub struct ToggleSinceLastLookedCluster {
     /// The cluster's context name, or `*` for the fleet-wide summaries.
+    pub cluster: String,
+}
+
+/// Forget the saved watch of a cluster that is no longer in kubeconfig.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Action)]
+#[action(namespace = workspace, no_json)]
+#[serde(deny_unknown_fields)]
+pub struct StopWatchingMissingCluster {
     pub cluster: String,
 }
 
@@ -2490,6 +2526,19 @@ pub fn init(cx: &mut App) {
             Err(e) => tracing::error!(keys, "invalid terminal key: {e}"),
         }
     }
+    // Once the shell ended, Tab goes on to the tab's buttons and the next pane, and the page keys
+    // scroll what it printed. Later than the keys above, so first in precedence. Every other key
+    // stays the tab's: one meant for the program as it ends must not act on the app.
+    let ended = Some(parse(ENDED_SHELL));
+    let ended_keys: [(&str, Box<dyn Action>); 4] = [
+        ("tab", Box::new(FocusNextPane)),
+        ("shift-tab", Box::new(FocusPreviousPane)),
+        ("pageup", Box::new(ScrollPageUp)),
+        ("pagedown", Box::new(ScrollPageDown)),
+    ];
+    for (keys, action) in ended_keys {
+        push(&mut bindings, keys, action, &ended, cx);
+    }
     // The pane toggles are the window's, not a text field's: typing in a field never collapses a
     // pane, whichever keys the field's own editing binds.
     let field = Some(parse(TEXT_FIELD));
@@ -2497,7 +2546,7 @@ pub fn init(cx: &mut App) {
         push(&mut bindings, keys, Box::new(NoAction), &field, cx);
     }
     // In a confirmation whose OK ends sessions, Enter cancels, as Escape does: that dialog's own
-    // keys are off, and these answer for it.
+    // keys are off, and these answer for it. So it does on any confirmation's focused Cancel.
     for keys in ["enter", "escape"] {
         bindings.push(KeyBinding::new(
             keys,
@@ -2505,6 +2554,12 @@ pub fn init(cx: &mut App) {
             Some(super::confirm::DEFAULT_CANCEL),
         ));
     }
+    // A confirmation's third button takes its own Enter, which the dialog would confirm with.
+    bindings.push(KeyBinding::new(
+        "enter",
+        NoAction,
+        Some(super::confirm::OWN_ENTER),
+    ));
     // On a focused background sign-in switch Enter is the switch's own: the Settings dialog binds
     // it to Confirm, which would take it before the switch sees it. The deeper context wins, and
     // no binding there lets the key through. Consent still comes from the switch's handler alone.
@@ -2822,6 +2877,10 @@ const HELM_FIND_INPUT: &str = "HelmText > Input";
 pub const LOG_VIEW: &str = "LogView";
 /// A shell tab's key context.
 pub const TERMINAL: &str = "Terminal";
+/// The same once the shell ended: Tab and the page keys are the app's again.
+pub const TERMINAL_ENDED: &str = "Terminal TerminalEnded";
+/// The identifier [`TERMINAL_ENDED`] adds.
+const ENDED_SHELL: &str = "TerminalEnded";
 /// Plain keys in a log tab, but not while typing in its search field.
 const LOG_PLAIN: &str = "LogView && !Input";
 /// Keys meant for the log tab's search field itself (Esc), which the field passes on.
@@ -2996,6 +3055,7 @@ const SIDEBAR_PIN: &[Arg] = &[
     arg("pinned", "true or false", ArgKind::Bool),
 ];
 const FOLLOW_ID: &[Arg] = &[arg("id", "the followed rollout's line", ArgKind::Number)];
+const WRITE_NOTICE_ID: &[Arg] = &[arg("id", "the write's notice", ArgKind::Number)];
 const ALERT_FILTER: &[Arg] = &[
     arg(
         "field",
@@ -3856,6 +3916,16 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
             "Drop the unsaved edits in Settings and show settings.toml as it is.",
         )
         .of(C::Flint, S::Settings),
+        Spec::unit::<RevealSettingsFile>(
+            "Reveal Settings File",
+            "Show settings.toml in the file manager.",
+        )
+        .of(C::Flint, S::Settings),
+        Spec::unit::<CopySettingsPath>(
+            "Copy Settings File Path",
+            "Copy the path of settings.toml to the clipboard.",
+        )
+        .of(C::Flint, S::Settings),
         Spec::with_args::<ShowSettingsSection>(
             "Show Settings Section…",
             "Show one section of Settings.",
@@ -4334,6 +4404,23 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Cluster, S::Sidebar)
         .keys(&["space"], Some(SIDEBAR_ROW_KEYS)),
+        Spec::with_args::<StopWatchingMissingCluster>(
+            "Stop Watching Missing Cluster…",
+            "Forget the saved watch of a cluster that is no longer in kubeconfig.",
+            CLUSTER,
+        )
+        .of(C::Cluster, S::Workspace)
+        .hidden(),
+        Spec::unit::<DismissKubeconfigNotice>(
+            "Dismiss Kubeconfig Notice",
+            "Hide the notice about kubeconfig files whose clusters are not listed, until they change.",
+        )
+        .of(C::Cluster, S::Workspace),
+        Spec::unit::<DismissRemovedCluster>(
+            "Dismiss Removed Cluster Notice",
+            "Hide the notice that the selected cluster was removed from kubeconfig.",
+        )
+        .of(C::Cluster, S::Workspace),
         Spec::with_args::<ToggleKeepWatching>(
             "Keep Watching Cluster…",
             "Gather overview data and alerts for a cluster while it is not selected, or stop.",
@@ -5576,6 +5663,32 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Detail, S::Workspace)
         .hidden(),
+        Spec::unit::<DismissWriteNotices>(
+            "Dismiss All Write Notices",
+            "Take down every notice of a write that did not end well. Nothing is sent to the \
+             cluster.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::unit::<ToggleWriteNotices>(
+            "Show All Write Notices",
+            "Show every notice of a write that did not end well, or only the newest five.",
+        )
+        .of(C::Detail, S::Workspace),
+        Spec::with_args::<OpenWriteNotice>(
+            "Open Written Object…",
+            "Open the object of a write that did not end well on its cluster, by its notice.",
+            WRITE_NOTICE_ID,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
+        Spec::with_args::<DismissWriteNotice>(
+            "Dismiss Write Notice…",
+            "Take down the notice of a write that did not end well. Nothing is sent to the \
+             cluster.",
+            WRITE_NOTICE_ID,
+        )
+        .of(C::Detail, S::Workspace)
+        .hidden(),
         Spec::unit::<PauseAutoscaler>(
             "Pause Selected Autoscaler",
             "Stop the selected KEDA ScaledObject scaling, at its current replicas, after a \
@@ -5809,14 +5922,21 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<RestartShell>(
             "Restart Shell",
             "Start a new shell once the active shell tab's exited or failed, in a new tab beside \
-             it (the ended tab keeps its output), on the API server its context points at now.",
+             it (the ended tab keeps its output), on the API server the tab was opened on. Not \
+             after a failure that would only repeat.",
         )
         .of(C::Terminal, S::Dock)
         .keys(RESTART_SHELL, Some(DOCK)),
+        Spec::unit::<OpenShellLogs>(
+            "Open Logs of Shell's Container",
+            "Open the logs of the container the active shell tab found no shell in.",
+        )
+        .of(C::Logs, S::Workspace),
         Spec::unit::<CopyTabError>(
             "Copy Tab Error",
             "Copy the full error text of the active shell or log tab that failed, as the tab has \
-             it (anything hidden from the tab stays hidden).",
+             it (anything hidden from the tab stays hidden), under a line saying where and when \
+             it failed.",
         )
         .of(C::View, S::Dock),
         Spec::unit::<ToggleTabErrorDetails>(
@@ -5882,6 +6002,13 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         )
         .of(C::Logs, S::Logs)
         .keys(&["m"], Some(LOG_PLAIN)),
+        Spec::unit::<ToggleExclude>(
+            "Toggle Exclude Lines",
+            "Open the field for a text to exclude and hide the lines containing it, or show them \
+             again.",
+        )
+        .of(C::Logs, S::Logs)
+        .keys(&["x"], Some(LOG_PLAIN)),
         Spec::unit::<CycleLogLevels>(
             "Cycle Log Levels",
             "Step through All Levels, Warn+ (warnings and errors) and Errors Only.",
@@ -5896,7 +6023,7 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .of(C::Logs, S::Logs),
         Spec::unit::<ToggleLogRegex>(
             "Toggle Regex Search",
-            "Read the log search as a regular expression, or as plain text.",
+            "Read the log search and the text to exclude as regular expressions, or as plain text.",
         )
         .of(C::Logs, S::Logs)
         .keys(&["secondary-alt-r"], Some(LOG_VIEW)),
@@ -5985,7 +6112,8 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         .keys(&["escape"], Some(LOG_PLAIN)),
         Spec::unit::<LeaveSearch>(
             "Leave Log Search",
-            "Clear the log search; when it is empty, move focus back to the lines.",
+            "Clear the log search, or the text to exclude; when it is empty, move focus back to \
+             the lines.",
         )
         .of(C::Logs, S::Logs)
         .keys(&["escape"], Some(LOG_SEARCH))

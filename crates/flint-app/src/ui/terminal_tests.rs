@@ -21,7 +21,7 @@ use super::{NoteKind, RESIZE_DELAY, TerminalInput, TerminalView};
 use crate::ui::dock::{DockItem as _, TabKey, TabStatus};
 use crate::ui::registry::{self, SelectText, TERMINAL_COPY, TERMINAL_PASTE};
 use crate::ui::support_tests::WAIT;
-use crate::ui::terminal_model::{MAX_PASTE_BYTES, PADDING, ShellRequest};
+use crate::ui::terminal_model::{MAX_PASTE_BYTES, PADDING, ShellEnd, ShellRequest};
 
 fn request() -> ShellRequest {
     ShellRequest {
@@ -342,8 +342,8 @@ async fn copy_and_paste(cx: &mut TestAppContext) {
     assert_eq!(dialog.title, "Paste and run 1 line?");
     assert!(dialog.default_cancel, "Enter cancels");
     assert!(
-        dialog.text.starts_with(
-            "Into pod web-1, container app, in namespace demo on test:\n\n│ rm -rf /data\n"
+        dialog.text.ends_with(
+            "\n│ rm -rf /data\n\nContext: test\nNamespace: demo\nPod: web-1\nContainer: app"
         ),
         "{}",
         dialog.text
@@ -481,6 +481,10 @@ async fn an_exited_shell_shows_its_code_and_keeps_its_screen(cx: &mut TestAppCon
         assert!(window.try_find("terminal-paste").is_some());
     })
     .unwrap();
+    assert_eq!(
+        shell.view.read_with(cx, |v, _| v.tab_status_text()),
+        "exited, code 3"
+    );
     assert_eq!(shell.screen(cx).row_text(0), "$ exit 3");
     shell.input(cx, "ls");
     shell.press(cx, "enter");
@@ -524,6 +528,15 @@ async fn an_exited_shell_shows_its_code_and_keeps_its_screen(cx: &mut TestAppCon
 #[gpui_kit::test]
 async fn a_failed_shell_says_why_once_in_plain_words(cx: &mut TestAppContext) {
     let mut shell = open(cx);
+    // Its connection and pod are known, so a missing shell can offer the logs.
+    let read_on = flint_core::handle::ReadOn {
+        server: "https://10.0.0.1:6443".into(),
+        definition: 1,
+        fingerprint: 1,
+    };
+    shell.view.update(cx, |view, _| {
+        view.set_opened_on(Some((read_on, "uid-1".into())))
+    });
     let forbidden = format!(
         "Forbidden: pods \"web-1\" is forbidden: User \"system:serviceaccount:{}:viewer\" \
          cannot create resource \"pods/exec\" in API group \"\" in the namespace \"demo\"",
@@ -538,7 +551,7 @@ async fn a_failed_shell_says_why_once_in_plain_words(cx: &mut TestAppContext) {
         (
             ExecFailureKind::Connection,
             "the exec connection broke: reset",
-            "The connection to the shell broke.",
+            "The connection to the shell broke. Anything you started may still be running in the pod.",
         ),
         (
             ExecFailureKind::Upgrade,
@@ -590,10 +603,12 @@ async fn a_failed_shell_says_why_once_in_plain_words(cx: &mut TestAppContext) {
         cx.update_window(window, |_, window, cx| {
             assert!(window.try_find("terminal-ended-detail").is_none());
             assert!(window.try_find("terminal-copy-error").is_some());
+            let missing = kind == ExecFailureKind::MissingShell;
             assert_eq!(
                 window.try_find("terminal-restart").is_some(),
-                kind != ExecFailureKind::Server
+                kind != ExecFailureKind::Server && !missing
             );
+            assert_eq!(window.try_find("terminal-logs").is_some(), missing);
             assert_eq!(
                 window.find("terminal-toggle-details").label(),
                 Some("Show details")
@@ -686,6 +701,237 @@ async fn a_failed_shell_never_shows_a_bearer_token(cx: &mut TestAppContext) {
     let copied = cx.read_from_clipboard().and_then(|i| i.text()).unwrap();
     assert!(copied.contains("pods is forbidden"), "{copied}");
     assert!(!copied.contains("abcdefghijklmnop0123"), "{copied}");
+    assert!(
+        copied.starts_with("Shell in pod web-1, container app, in namespace demo on test, 20"),
+        "{copied}"
+    );
+}
+
+/// Puts `text` on the clipboard and pastes it with the tab's key; what the tab sent by then.
+async fn paste(cx: &mut TestAppContext, shell: &mut Shell, text: &str) -> Vec<u8> {
+    cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+    shell.press(cx, TERMINAL_PASTE[0]);
+    let sent = shell.sent(cx);
+    cx.wait_for(shell.window, WAIT, |window, cx| {
+        window.has_active_dialog(cx)
+    })
+    .await;
+    sent
+}
+
+// covers UP-41: a control character acts as a key even in a program that takes pastes bracketed,
+// so the question comes first there too, with the character drawn. Enter sends nothing.
+#[gpui_kit::test]
+async fn a_paste_with_a_control_character_asks_first(cx: &mut TestAppContext) {
+    let mut shell = open(cx);
+    shell.print(cx, b"\x1b[?2004h");
+    assert_eq!(paste(cx, &mut shell, "make\x03").await, b"");
+    let dialog = cx
+        .update_window(shell.window, |_, window, cx| {
+            crate::ui::confirm::shown(window, cx)
+        })
+        .unwrap()
+        .expect("the paste question");
+    assert_eq!(dialog.title, "Paste control characters?");
+    assert!(dialog.default_cancel, "Enter cancels");
+    assert!(dialog.text.contains("│ make␃\n"), "{}", dialog.text);
+    shell.press(cx, "enter");
+    assert!(!shell.has_dialog(cx));
+    assert_eq!(shell.sent(cx), b"", "Enter sent nothing");
+
+    let view = shell.view.clone();
+    cx.wait_for(shell.window, WAIT, move |window, cx| {
+        view.read(cx).focus.is_focused(window)
+    })
+    .await;
+    assert_eq!(paste(cx, &mut shell, "make\x03").await, b"");
+    shell.dispatch(cx, "ui::Confirm", json!(null)).unwrap();
+    assert_eq!(shell.sent(cx), b"\x1b[200~make\x03\x1b[201~");
+    // Committed text takes the same path.
+    let view = shell.view.clone();
+    cx.wait_for(shell.window, WAIT, move |window, cx| {
+        view.read(cx).focus.is_focused(window)
+    })
+    .await;
+    commit(cx, &shell, "make\x03");
+    assert_eq!(shell.sent(cx), b"", "nothing before the answer");
+    cx.wait_for(shell.window, WAIT, |window, cx| {
+        window.has_active_dialog(cx)
+    })
+    .await;
+}
+
+// covers UP-41: the question opens by itself once the shell answered, so a key pressed before it
+// could be read does not send the paste, even on its button; a later press does.
+#[gpui_kit::test]
+async fn an_early_key_does_not_send_a_paste(cx: &mut TestAppContext) {
+    let mut shell = open(cx);
+    assert_eq!(paste(cx, &mut shell, "make\x03\n").await, b"");
+    shell.settle(cx);
+    let on_ok = |cx: &mut TestAppContext| {
+        cx.update_window(shell.window, |_, window, _| {
+            window.find("ok").focused() == Some(true)
+        })
+        .unwrap()
+    };
+    for _ in 0..4 {
+        if on_ok(cx) {
+            break;
+        }
+        shell.press(cx, "tab");
+        cx.update_window(shell.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+    assert!(on_ok(cx), "Tab reaches the button");
+    shell.press(cx, "space");
+    assert!(shell.has_dialog(cx), "too early");
+    assert_eq!(shell.sent(cx), b"");
+    crate::ui::confirm_keys::settle(cx, shell.window);
+    shell.press(cx, "space");
+    assert_eq!(shell.sent(cx), b"make\x03\r");
+    assert!(!shell.has_dialog(cx));
+}
+
+// covers UP-41: the question draws the text as it arrives: a shell that takes pastes as one text
+// gets it without its escape characters, and the question says that they are left out.
+#[gpui_kit::test]
+async fn a_paste_question_shows_what_arrives(cx: &mut TestAppContext) {
+    let mut shell = open(cx);
+    shell.print(cx, b"\x1b[?2004h");
+    assert_eq!(paste(cx, &mut shell, "a\x1b[Ab").await, b"");
+    let text = cx
+        .update_window(shell.window, |_, window, cx| {
+            crate::ui::confirm::shown(window, cx)
+        })
+        .unwrap()
+        .expect("the paste question")
+        .text;
+    assert!(text.contains("│ a[Ab\n"), "{text}");
+    assert!(text.contains("escape characters are left out"), "{text}");
+    shell.dispatch(cx, "ui::Confirm", json!(null)).unwrap();
+    assert_eq!(shell.sent(cx), b"\x1b[200~a[Ab\x1b[201~");
+}
+
+// covers UP-41: the question describes how the shell takes pastes; once that changes, confirming
+// sends nothing and says so, whichever way it changed.
+#[gpui_kit::test]
+async fn a_paste_question_holds_only_in_its_mode(cx: &mut TestAppContext) {
+    let (on, off) = (b"\x1b[?2004h", b"\x1b[?2004l");
+    for (asked_in, then, ok) in [(on, off, "Paste"), (off, on, "Paste and Run")] {
+        let mut shell = open(cx);
+        shell.print(cx, asked_in);
+        assert_eq!(paste(cx, &mut shell, "a\x1b[A\nb\x03\n").await, b"");
+        let dialog = cx
+            .update_window(shell.window, |_, window, cx| {
+                crate::ui::confirm::shown(window, cx)
+            })
+            .unwrap()
+            .expect("the paste question");
+        assert_eq!(dialog.ok, ok, "{}", dialog.text);
+        assert_eq!(dialog.text.contains("runs as soon"), asked_in == off);
+        assert_eq!(
+            dialog.text.contains('␛'),
+            asked_in == off,
+            "{}",
+            dialog.text
+        );
+        // The answer may come before the tab has drawn the change.
+        shell.fake.print(then);
+        shell.dispatch(cx, "ui::Confirm", json!(null)).unwrap();
+        assert_eq!(shell.sent(cx), b"");
+        let kind = shell.view.read_with(cx, |v, _| v.note_kind);
+        assert!(kind == NoteKind::PasteDiscarded, "it says so");
+    }
+}
+
+// covers UP-41: a paste asked about for its control characters goes to no shell started since.
+#[gpui_kit::test]
+async fn a_control_character_paste_never_reaches_another_shell(cx: &mut TestAppContext) {
+    let mut shell = open(cx);
+    assert_eq!(paste(cx, &mut shell, "make\x03").await, b"");
+    shell.fake.fallback();
+    shell.fake.set_state(ExecState::Running {
+        command: vec!["/bin/sh".into()],
+    });
+    shell.settle(cx);
+    shell.dispatch(cx, "ui::Confirm", json!(null)).unwrap();
+    assert_eq!(shell.sent(cx), b"");
+    let kind = shell.view.read_with(cx, |v, _| v.note_kind);
+    assert!(kind == NoteKind::PasteDiscarded, "it says so");
+}
+
+// covers UP-41: a long paste scrolls in its question, wrapping its long lines, while the pod,
+// namespace and context stay on show above it and the buttons below.
+#[gpui_kit::test]
+async fn a_long_paste_scrolls_under_its_target(cx: &mut TestAppContext) {
+    let mut shell = open(cx);
+    let mut text: String = (1..=40).map(|n| format!("echo {n}\n")).collect();
+    text.push_str(&"wide ".repeat(200));
+    text.push('\n');
+    assert_eq!(paste(cx, &mut shell, &text).await, b"");
+    shell.settle(cx);
+    shell.settle(cx);
+    cx.update_window(shell.window, |_, window, _| {
+        let view = window.find("confirm-text").bounds();
+        let body = window.find("confirm-text-body").bounds();
+        assert!(
+            body.size.height > view.size.height * 2.,
+            "{body:?} {view:?}"
+        );
+        assert!(
+            body.size.width <= view.size.width,
+            "it wraps: {body:?} {view:?}"
+        );
+        for (ix, line) in [
+            "Context: test",
+            "Namespace: demo",
+            "Pod: web-1",
+            "Container: app",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let shown = window.find(("confirm-target-text", ix));
+            assert_eq!(shown.label(), Some(line));
+            assert!(shown.bounds().bottom() <= view.top(), "above the text");
+        }
+        let ok = window.find("ok").bounds();
+        assert!(
+            ok.top() >= view.bottom() && ok.bottom() <= px(400.),
+            "{ok:?}"
+        );
+        assert_eq!(window.find("ok").label(), Some("Paste and Run"));
+    })
+    .unwrap();
+}
+
+// covers UP-41: Page Up and Page Down scroll what an ended shell printed; a live one gets them.
+#[gpui_kit::test]
+async fn page_keys_scroll_an_ended_shell(cx: &mut TestAppContext) {
+    let mut shell = open(cx);
+    shell.print(cx, &b"line\r\n".repeat(200));
+    for key in ["pageup", "tab", "shift-tab"] {
+        shell.press(cx, key);
+    }
+    assert_eq!(
+        shell.sent(cx),
+        b"\x1b[5~\t\x1b[Z",
+        "the program's while it runs"
+    );
+    assert!(shell.fake.scrolls().is_empty());
+
+    shell.fake.set_state(ExecState::Exited { code: Some(0) });
+    shell.settle(cx);
+    shell.press(cx, "pageup");
+    shell.press(cx, "pageup");
+    shell.fake.pump();
+    shell.settle(cx);
+    let up = shell.screen(cx).display_offset;
+    assert!(up > 0);
+    shell.press(cx, "pagedown");
+    shell.fake.pump();
+    shell.settle(cx);
+    assert!(shell.screen(cx).display_offset < up);
 }
 
 // covers UP-41: the bell flashes the screen for a moment.
@@ -956,8 +1202,8 @@ async fn committed_text_with_a_line_break_asks_like_a_paste(cx: &mut TestAppCont
     assert_eq!(dialog.title, "Paste and run 1 line?");
     assert!(dialog.default_cancel, "Enter cancels");
     assert!(
-        dialog.text.starts_with(
-            "Into pod web-1, container app, in namespace demo on test:\n\n│ rm -rf /data\n"
+        dialog.text.ends_with(
+            "\n│ rm -rf /data\n\nContext: test\nNamespace: demo\nPod: web-1\nContainer: app"
         ),
         "{}",
         dialog.text
@@ -1091,9 +1337,9 @@ async fn the_state_reports_the_screen_and_the_exit(cx: &mut TestAppContext) {
 
     // A shell the tab ended itself says why.
     let mut other = open_window(cx, TerminalSize::default());
-    other
-        .view
-        .update(cx, |v, cx| v.end("Repointed.".into(), cx));
+    other.view.update(cx, |v, cx| {
+        v.end(ShellEnd::ContextMoved, "Repointed.".into(), cx)
+    });
     other.settle(cx);
     let s = state(cx, &other);
     assert_eq!(
@@ -1340,7 +1586,7 @@ async fn the_input_not_replayed_note_clears_when_the_shell_ends(cx: &mut TestApp
             shell.settle(cx);
         } else {
             shell.view.update(cx, |view, cx| {
-                view.end("The context changed.".into(), cx);
+                view.end(ShellEnd::ContextMoved, "The context changed.".into(), cx);
             });
         }
 
