@@ -48,7 +48,10 @@ pub use super::alert_center::{
 };
 use super::compare::COMPARE_VIEW;
 pub use super::compare::{
-    CompareObject, OpenCompare, RefreshCompare, ToggleCompareSame, ToggleCompareVolatile,
+    CollapseCompareRow, CompareObject, CopyComparePath, CopyCompareValue, OpenCompare,
+    PageDownCompareField, PageUpCompareField, RefreshCompare, ScrollToCompareFieldEnd,
+    ScrollToCompareFieldStart, SelectCompareRow, SelectNextCompareRow, SelectPreviousCompareRow,
+    ToggleCompareRow, ToggleCompareSame, ToggleCompareVolatile,
 };
 pub use super::confirm::ConfirmAlternative;
 pub use super::dashboard::set::{OpenSetMember, OpenSetProblem};
@@ -2778,6 +2781,7 @@ const RECORDINGS_PLAIN: &str = "Recordings && !Input";
 pub const ACTION_LOG: &str = "ActionLog";
 /// The Action Log screen, outside a text field.
 const ACTION_LOG_PLAIN: &str = "ActionLog && !Input";
+const COMPARE_PLAIN: &str = "Compare && !Input";
 /// Tab between panes: outside text fields, and in the cluster filter, which is a stop of its own.
 const PANE_KEYS: &str = "(Workspace && !Input) || (ClusterFilter > Input)";
 /// The sidebar's rows without its filter or buttons, where Space types a space or clicks a button.
@@ -3323,6 +3327,7 @@ const ROW: &[Arg] = &[
     arg("name", "object name", ArgKind::Text),
 ];
 const RECORDING: &[Arg] = &[arg("id", "the recording's number", ArgKind::Number)];
+const COMPARE_ROW: &[Arg] = &[arg("path", "the field's path", ArgKind::Text)];
 const ACTION_LOG_ENTRY: &[Arg] = &[arg("id", "the entry's id", ArgKind::Text)];
 const RECORD_OBJECT: &[Arg] = &[
     arg("cluster", "kubeconfig context name", ArgKind::Cluster),
@@ -5416,6 +5421,69 @@ static REGISTRY: LazyLock<Vec<ActionSpec>> = LazyLock::new(|| {
         Spec::unit::<ToggleCompareVolatile>(
             "Toggle Cluster-Assigned Fields",
             "Include the fields each cluster assigns for itself.",
+        )
+        .of(C::Detail, S::Compare),
+        Spec::with_args::<SelectCompareRow>(
+            "Show Compared Field…",
+            "Read one compared field's path and values in full, or close it.",
+            COMPARE_ROW,
+        )
+        .of(C::Detail, S::Compare)
+        .hidden(),
+        Spec::unit::<SelectNextCompareRow>(
+            "Select Next Compared Field",
+            "Move to the next field of the comparison.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["down"], Some(COMPARE_PLAIN)),
+        Spec::unit::<SelectPreviousCompareRow>(
+            "Select Previous Compared Field",
+            "Move to the previous field of the comparison.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["up"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ToggleCompareRow>(
+            "Toggle Full Field Values",
+            "Read the selected field's path and values in full, or close them.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["enter"], Some(COMPARE_PLAIN)),
+        Spec::unit::<CollapseCompareRow>(
+            "Close Full Field Values",
+            "Close the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["escape"], Some(COMPARE_PLAIN)),
+        Spec::unit::<PageUpCompareField>(
+            "Page Up in Full Field Values",
+            "Scroll the field read in full up by a page.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["pageup"], Some(COMPARE_PLAIN)),
+        Spec::unit::<PageDownCompareField>(
+            "Page Down in Full Field Values",
+            "Scroll the field read in full down by a page.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["pagedown"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ScrollToCompareFieldStart>(
+            "Scroll to Start of Field Values",
+            "Scroll to the start of the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["home"], Some(COMPARE_PLAIN)),
+        Spec::unit::<ScrollToCompareFieldEnd>(
+            "Scroll to End of Field Values",
+            "Scroll to the end of the field read in full.",
+        )
+        .of(C::Detail, S::Compare)
+        .keys(&["end"], Some(COMPARE_PLAIN)),
+        Spec::unit::<CopyComparePath>("Copy Field Path", "Copy the selected field's full path.")
+            .of(C::Detail, S::Compare),
+        Spec::with_args::<CopyCompareValue>(
+            "Copy Field Value…",
+            "Copy the opened field's full value on one cluster. A hidden value is not copied.",
+            CLUSTER,
         )
         .of(C::Detail, S::Compare),
         Spec::with_args::<ToggleFleetTarget>(

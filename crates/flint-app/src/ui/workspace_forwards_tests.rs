@@ -2066,3 +2066,152 @@ async fn a_recording_notification_that_cant_open_says_why(cx: &mut TestAppContex
     assert_eq!(cx.windows().len(), 1, "a window opens first");
     assert_eq!(error(cx).as_deref(), Some(RECORDING_NO_WINDOW));
 }
+
+/// The marks the open question shows, in order.
+async fn asked_marks(cx: &mut TestAppContext, t: &TestWorkspace) -> Vec<String> {
+    t.wait_for_element(cx, ("confirm-cluster-mark", 0usize))
+        .await;
+    (0usize..)
+        .map_while(|ix| t.label(cx, ("confirm-cluster-mark", ix)))
+        .collect()
+}
+
+/// Gives `cluster` the colour `tag` on the server it is on now.
+async fn tag(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &'static str, tag: &str) {
+    t.dispatch(
+        cx,
+        "workspace::SetClusterTag",
+        json!({"cluster": cluster, "tag": tag}),
+    )
+    .unwrap();
+    let (model, wanted) = (t.model.clone(), tag.to_owned());
+    cx.wait_for(t.window, WAIT, move |_, cx| {
+        let model = model.read(cx);
+        let mut clusters = model.clusters.iter();
+        let summary = clusters.find(|c| c.info.name == cluster).unwrap();
+        model
+            .cluster_tag(summary)
+            .is_some_and(|tag| tag.label().to_lowercase() == wanted)
+    })
+    .await;
+}
+
+// covers UP-42: Stop All is about forwards, so a log left open on the server a context has left
+// adds no mark beside the forward's own server.
+#[gpui_kit::test]
+async fn stop_all_marks_only_the_servers_of_its_forwards(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
+    show_web(cx, &t).await;
+    tag(cx, &t, "kind-alpha", "red").await;
+    t.dispatch(cx, "detail::OpenLogs", Value::Null).unwrap();
+    t.model.update(cx, |model, cx| {
+        let mut clusters = model.clusters.iter_mut();
+        let alpha = clusters.find(|c| c.info.name == "kind-alpha").unwrap();
+        alpha.info.server = Some("https://127.0.0.1:7443".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    tag(cx, &t, "kind-alpha", "blue").await;
+    let workspace = t.workspace.clone();
+    let view = cx
+        .update_window(t.window, |_, window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_forwards("kind-alpha".into(), false, window, cx)
+            })
+        })
+        .unwrap()
+        .expect("the forwards tab");
+    adopt(cx, &t, &view, 1);
+
+    t.dispatch(cx, "port_forward::StopAllPortForwards", Value::Null)
+        .unwrap();
+    shown_dialog(cx, &t).await;
+    assert_eq!(
+        asked_marks(cx, &t).await,
+        ["kind-alpha: colour tag Blue"],
+        "the log on the red server is not part of it"
+    );
+}
+
+// covers UP-42: disconnecting leads with the cluster it disconnects, though only another one's
+// forward ends, then marks that one.
+#[gpui_kit::test]
+async fn disconnect_leads_with_the_cluster_it_disconnects(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
+    show_web(cx, &t).await;
+    tag(cx, &t, "kind-alpha", "red").await;
+    let beta = beta_panel(cx, &t);
+    adopt(cx, &t, &beta, 1);
+    t.dispatch(
+        cx,
+        "workspace::DisconnectCluster",
+        json!({"cluster": "kind-alpha"}),
+    )
+    .unwrap();
+    shown_dialog(cx, &t).await;
+    assert_eq!(
+        asked_marks(cx, &t).await,
+        ["kind-alpha: colour tag Red", "kind-beta: no colour tag"]
+    );
+}
+
+// covers UP-42: with a set open and only a merged log on the selected cluster, disconnecting it
+// marks it first, and once, then the member whose forward ends.
+#[gpui_kit::test]
+async fn disconnect_marks_a_cluster_with_only_a_merged_log(cx: &mut TestAppContext) {
+    use crate::ui::dock::{DockTab, TabKey};
+    use crate::ui::dock_model::TabCluster;
+    use crate::ui::set_log_view::{MemberLogs, SetLogRequest, SetLogView};
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace_with(cx, dir.path(), alpha_and_beta).await;
+    show_web(cx, &t).await;
+    tag(cx, &t, "kind-alpha", "red").await;
+    let beta = beta_panel(cx, &t);
+    adopt(cx, &t, &beta, 1);
+    open_alpha_beta_set(cx, &t).await;
+    let request = SetLogRequest {
+        origin: "kind-beta".into(),
+        subject: flint_core::LogSubject::Pod(flint_core::LogTarget {
+            namespace: "demo".into(),
+            pod: "web".into(),
+            container: None,
+        }),
+        clusters: vec!["kind-beta".into(), "kind-alpha".into()],
+    };
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
+    let members: Vec<_> = request
+        .clusters
+        .iter()
+        .map(|cluster| MemberLogs {
+            cluster: cluster.clone(),
+            shown: cluster.to_string(),
+            source: Ok(core.open_logs(cluster, request.subject.clone(), SetLogRequest::options(2))),
+        })
+        .collect();
+    cx.update_window(t.window, |_, window, cx| {
+        let dock = t.workspace.read(cx).dock_view();
+        dock.update(cx, |dock, cx| {
+            let key = TabKey::SetLogs(request.clone());
+            let origin = TabCluster::new("kind-beta", None);
+            let build = |_: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<_>| {
+                DockTab::SetLogs(cx.new(|cx| SetLogView::new(request, members, cx)))
+            };
+            dock.open(key, origin, build, window, cx)
+        })
+    })
+    .unwrap();
+    t.dispatch(
+        cx,
+        "workspace::DisconnectCluster",
+        json!({"cluster": "kind-alpha"}),
+    )
+    .unwrap();
+    let asked = shown_dialog(cx, &t).await;
+    assert!(asked.text.contains("1 log stream"), "{}", asked.text);
+    assert_eq!(
+        asked_marks(cx, &t).await,
+        ["kind-alpha: colour tag Red", "kind-beta: no colour tag"]
+    );
+}

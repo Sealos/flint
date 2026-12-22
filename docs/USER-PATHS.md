@@ -128,6 +128,9 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
 - **When** I open Pods (all namespaces) on the active cluster.
 - **Then** the list shows the same columns `kubectl get` shows, and changes appear within about a second: scaling,
   deleting, a pod going from Pending to Running. Age keeps counting.
+- In a 1280 px window with both sidebars open, every default column of Pods and Deployments is in view, CPU and Memory
+  included: the namespace, the usage bars and then the name narrow first, and a cut name is whole in its tooltip.
+  Columns that still do not fit are reached by scrolling sideways, and the name stays in view.
 - Tests: cluster, ui.
 
 ### UP-21 Find what I'm looking for
@@ -362,7 +365,13 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   the app menu, the palette or the tray asks even when only watching stops, and
   closing the last window leaves Flint running with no window (UP-159). Cmd-J shows and hides the
   dock, and its height is remembered. Every tab names its cluster beside its title, and two clusters never read the
-  same. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`; a
+  same. The cluster's name leads with its colour tag, if it has one, also in the tab list, a shell's toolbar and the
+  port-forward form; an open shell has the tag's strip along its top. The questions before a paste, closing a running
+  shell, stopping forwards, disconnecting and a move that ends forwards show the marks of the clusters whose sessions
+  or forwards end, each on the server it runs on; Disconnect leads with the cluster it disconnects. Setting or clearing the tag shows at once. The tag is
+  that of the server the session runs on, so a context pointed elsewhere lends no colour to an older tab. When another
+  cluster is selected than the one a shell runs on, its toolbar says "Not the selected cluster"; with a set open it
+  says when the shell is not on the selected row's cluster, or not on a member. Log and shell tabs lead with a kind icon and use the same title pattern, such as `web-1 · app`; a
   shell's title leads with its namespace, such as `demo/web-1 · app`. Previous logs add `(previous)`, and copies are numbered, such as `web-1 · app #2`. With many tabs, the tab I open
   or show stays in view, also when the window is resized, and the tab list (Shift-Cmd-J, or the button at the
   strip's end) shows every tab with its kind, cluster and status. Accessible tab labels also name the kind.
@@ -857,7 +866,9 @@ M5.5 was added after M5 and M6 were numbered, so it shares the 7x block with M5 
   crashing ones first. The group-by-cluster toggle shows one section per cluster instead. Opening a row shows its
   detail from its own cluster. Right-clicking a row (or Shift-F10 on the selected one) opens its menu on its own
   cluster, as on a single cluster's list; an action that needs that cluster open (Show Pods) is disabled with the
-  reason, and once the row's cluster changes or leaves the set, the menu closes and its actions are refused.
+  reason, and once the row's cluster changes or leaves the set, the menu closes and its actions are refused. The
+  columns fit by the rules of a single cluster's list (UP-20), and the cluster and the name both stay in view when the
+  table is scrolled sideways.
 - From the keyboard, once I am choosing (after a Cmd-click, or Choose Several Clusters), Space on the sidebar adds the
   cluster under the cursor to the choice or takes it out, as a click does, and Enter does not connect. Open Together
   takes at most five. A 33rd cluster is refused with a notice, whether the sidebar is open or collapsed. Space on a

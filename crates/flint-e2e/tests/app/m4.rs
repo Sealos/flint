@@ -74,12 +74,31 @@ fn up_61_with_metrics_server_the_pod_and_workload_lists_show_cpu_and_memory() ->
         Any(json!({"name": "broken-image", "cells_by_column": {"CPU": "—", "Memory": "—"}})),
     )?;
     app.screenshot_themes("up61-pod-usage-bars")?;
+    // Every default column is in view in a smaller window too (#1422).
+    app.request("resize_window", json!({"width": 1280.0, "height": 800}))?;
+    memory_in_view(&app)?;
+    app.screenshot("up61-pods-1280")?;
 
     // The workload lists carry the same columns, as totals over their pods.
     app.open_view("deployments")?;
     app.wait_for("/list/sync", Equals("live".into()))?;
     app.wait_for("/list/columns", Contains(json!("CPU")))?;
     app.wait_for("/list/columns", Contains(json!("Memory")))?;
+    memory_in_view(&app)?;
+    app.screenshot("up61-deployments-1280")?;
+    Ok(())
+}
+
+/// Fails unless the Memory column, the last one, ends inside the list's pane.
+fn memory_in_view(app: &App) -> Result<()> {
+    let [x, _, width, _] = app.wait_for_stable_bounds("sort-Memory")?;
+    let [left, _, pane, _] = app.wait_for_stable_bounds("list-hscroll")?;
+    anyhow::ensure!(
+        x + width <= left + pane,
+        "Memory ends at {}, the list at {}",
+        x + width,
+        left + pane
+    );
     Ok(())
 }
 
