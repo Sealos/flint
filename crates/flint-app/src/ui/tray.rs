@@ -138,8 +138,8 @@ fn state(
     if watching == 0 {
         return blocked(sign_in, stopped);
     }
-    // A saved watch that is not listed is checked by nothing either.
-    let watching = watching + stopped.missing + stopped.unlisted;
+    // One that waits for a sign-in, or is not listed, is checked by nothing either.
+    let watching = watching + sign_in.len() + stopped.missing + stopped.unlisted;
     let mut total = ProblemBadge::default();
     let mut read = 0;
     for counts in checked {

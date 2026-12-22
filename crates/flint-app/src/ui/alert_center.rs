@@ -373,6 +373,9 @@ pub enum Reading<'a> {
     SignIn,
     /// It is kept watching, and its context left kubeconfig: nothing can read it.
     Missing,
+    /// It is kept watching on another server or proxy than its context has now: nothing reads it
+    /// until a person confirms that.
+    Moved,
     /// Its connection failed or is starting.
     Lost,
     /// It has no feed: it is neither selected, in the running set nor kept watching, or its
@@ -443,8 +446,17 @@ fn unlisted_watches(model: &ClustersModel) -> Vec<(MissingWatch, bool)> {
         let unsure = missing.unreadable();
         (missing, unsure)
     });
-    let held = model.held_watches().into_iter().map(|held| (held, true));
-    missing.chain(held).collect()
+    let mut unlisted: Vec<_> = missing.collect();
+    for held in model.held_watches() {
+        // One watched for this session as well is known to be.
+        if !unlisted
+            .iter()
+            .any(|(known, _)| known.cluster == held.cluster)
+        {
+            unlisted.push((held, true));
+        }
+    }
+    unlisted
 }
 
 /// Whether it is not known now if the listed `cluster`, which nothing watches, is meant to be kept
@@ -455,9 +467,11 @@ fn watch_unsure(model: &ClustersModel, cluster: &str) -> bool {
     };
     match view.status {
         KeepWatching::Off => {
-            // The core says Off too until it hears of settings that read again.
+            // The core says Off too while it has no settings that read, and does not know the entry
+            // then. One it knows and does not watch was stopped, though that could not be saved, or
+            // is past the cap.
             let saved = model.settings.watched_cluster(cluster).is_some();
-            view.session.is_none() && (model.settings_error.is_some() || saved)
+            view.session.is_none() && !view.saved && (model.settings_error.is_some() || saved)
         }
         // It waits for its turn, for a file, or to be confirmed on another route.
         _ => true,
@@ -967,9 +981,12 @@ impl AlertTracker {
     ) -> bool {
         let keep = |at| now.duration_since(at) <= incident_history::DEFAULT_MAX_AGE;
         let before = (self.recent.len(), self.waiting.len());
-        // One still hidden is kept, or it could not be told once it shows.
-        self.recent.retain(|r| keep(r.at) || r.suppressed);
-        self.waiting.retain(|i| keep(i.at) || i.suppressed);
+        // One still hidden is kept, or it could not be told once it shows, and an outage until it is
+        // over, or it would be told again.
+        self.recent
+            .retain(|r| keep(r.at) || r.suppressed || r.is_kept_outage());
+        self.waiting
+            .retain(|i| keep(i.at) || i.suppressed || i.is_open_outage());
         let mut resumed = before != (self.recent.len(), self.waiting.len());
         for incident in std::mem::take(&mut self.waiting) {
             let context = present(&incident.cluster);
@@ -1841,12 +1858,19 @@ impl AlertCenter {
                 let slot = verified_discovery(found, summary.generation);
                 let on = model.settings.alerts_on_while(id, server, any_watching);
                 let view = model.keep_watching(id);
-                let watching = !summary.paused && kept_watching(view);
+                let provisional = summary.paused || !summary.confirmed;
+                // Only a kubeconfig that could be read says that it moved.
+                let moved = !provisional && view.is_some_and(super::clusters::watch_moved);
+                let watching = !summary.paused && (kept_watching(view) || moved);
                 let reading = kept_reading(
                     view.map(|view| view.status),
-                    watching,
+                    watching && !moved,
                     feed_reading(summary, feed.as_ref(), slot),
                 );
+                let reading = match reading {
+                    Reading::Lost | Reading::NotWatched if moved => Reading::Moved,
+                    reading => reading,
+                };
                 let held = Held::of(
                     reading,
                     feed.as_ref().map(|feed| &feed.snapshot),
@@ -1866,7 +1890,7 @@ impl AlertCenter {
                     label,
                     unsure: !watching && (summary.paused || watch_unsure(model, id)),
                     untold,
-                    provisional: summary.paused || !summary.confirmed,
+                    provisional,
                     left: !watching
                         && (summary.paused
                             || matches!(summary.state, ConnectionState::Disconnected)),

@@ -58,10 +58,11 @@ impl AlertEngine {
                 state.unavailable_reported,
                 state.unavailable_announced,
                 state.outage_reason,
+                state.unknown_since,
             )
         });
         self.forget(cluster);
-        let Some((since @ Some(_), reported, announced, reason)) = old else {
+        let Some((since @ Some(_), reported, announced, reason, unknown)) = old else {
             return;
         };
         let mut state = ClusterState::new(now);
@@ -71,6 +72,7 @@ impl AlertEngine {
         state.unavailable_reported = reported;
         state.unavailable_announced = announced;
         state.outage_reason = reason;
+        state.unknown_since = unknown;
         self.clusters.insert(Arc::clone(cluster), state);
     }
 
@@ -99,11 +101,25 @@ impl AlertEngine {
             .is_some_and(|state| state.kept && state.unavailable_since.is_some())
     }
 
-    /// [`Self::mark_unknown`] of a cluster of which nothing is known now: an outage that runs
-    /// keeps running.
-    pub fn mark_groups_unknown(&mut self, cluster: &str) {
+    /// [`Self::mark_unknown`] of a cluster of which nothing is known from `now` on. Its outage stays,
+    /// and the time until the next pass that knows something does not count for its grace.
+    pub fn pause(&mut self, cluster: &str, now: Timestamp) {
         if let Some(state) = self.clusters.get_mut(cluster) {
             state.mark_groups_unknown();
+            state.pause(now);
+        }
+    }
+
+    /// The caller holds no open outage of `cluster`: one this engine told of is over, and another
+    /// starts with the next check missed.
+    pub fn let_go_of_outage(&mut self, cluster: &str) {
+        if let Some(state) = self.clusters.get_mut(cluster)
+            && state.unavailable_reported
+            && state.outage_reason.take().is_some()
+        {
+            state.unavailable_reported = false;
+            state.unavailable_since = None;
+            state.unavailable_announced = None;
         }
     }
 
@@ -119,6 +135,20 @@ impl ClusterState {
     pub(super) fn mark_groups_unknown(&mut self) {
         for entry in self.tracked.values_mut() {
             entry.status = Status::Unknown;
+        }
+    }
+
+    /// Nothing is known of the cluster from `now` on.
+    pub(super) fn pause(&mut self, now: Timestamp) {
+        self.unknown_since.get_or_insert(now);
+    }
+
+    /// Something is known again: the grace goes on where it was.
+    pub(super) fn go_on(&mut self, now: Timestamp) {
+        if let Some(paused) = self.unknown_since.take()
+            && let Some(since) = &mut self.unavailable_since
+        {
+            *since += now.duration_since(paused);
         }
     }
 

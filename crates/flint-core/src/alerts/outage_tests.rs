@@ -142,6 +142,37 @@ fn an_untold_loss_runs_and_is_told_by_the_next_check_missed() {
     };
     assert_eq!((untold(0), untold(10), untold(60)), (0, 0, 0));
     assert!(engine.has_outage("prod"));
-    engine.mark_groups_unknown("prod");
     assert_eq!(lose(&mut engine, 61, SignIn), 1);
+}
+
+#[test]
+fn unknown_time_neither_ends_the_grace_nor_counts_for_it() {
+    let mut engine = engine();
+    lose(&mut engine, 0, SignIn);
+    engine.pause("prod", at(5));
+    engine.pause("prod", at(50));
+    // A new slot meanwhile changes nothing of that.
+    engine.restart(&name(), at(60));
+    assert_eq!(lose(&mut engine, 65, SignIn), 0, "five minutes are left");
+    assert_eq!(lose(&mut engine, 69, SignIn), 0);
+    assert_eq!(lose(&mut engine, 70, SignIn), 1);
+    // Told, it stays told.
+    engine.pause("prod", at(71));
+    assert_eq!(lose(&mut engine, 500, SignIn), 0);
+}
+
+#[test]
+fn an_outage_nobody_holds_open_starts_over() {
+    let mut engine = engine();
+    lose(&mut engine, 0, SignIn);
+    assert_eq!(lose(&mut engine, 10, SignIn), 1);
+    engine.let_go_of_outage("prod");
+    assert_eq!(changes(&mut engine), []);
+    assert_eq!(lose(&mut engine, 11, SignIn), 0);
+    assert_eq!(lose(&mut engine, 21, SignIn), 1);
+    // One not told yet is nobody's to hold.
+    let mut pending = AlertEngine::new(AlertConfig::default());
+    lose(&mut pending, 0, SignIn);
+    pending.let_go_of_outage("prod");
+    assert_eq!(lose(&mut pending, 10, SignIn), 1);
 }

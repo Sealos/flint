@@ -651,6 +651,8 @@ pub enum CoverageLoss {
     Incomplete,
     /// Its context left the kubeconfig files.
     NotInKubeconfig,
+    /// Its context points at another server or proxy than the one it is kept watching on.
+    Moved,
 }
 
 impl CoverageLoss {
@@ -665,6 +667,10 @@ impl CoverageLoss {
             Self::NotInKubeconfig => {
                 "No longer in kubeconfig, so it is not watched. Restore its context or stop \
                  watching it on Home."
+            }
+            Self::Moved => {
+                "Its server or proxy changed, so it is not watched. Turn Keep Watching off and on \
+                 again to watch it there."
             }
         }
     }
@@ -915,6 +921,9 @@ struct ClusterState {
     unavailable_reported: bool,
     /// When it was last reported unavailable, so a flapping cluster reports once per window.
     unavailable_announced: Option<Timestamp>,
+    /// Since when nothing is known of the cluster, if so: time that does not count for the grace of
+    /// its outage.
+    unknown_since: Option<Timestamp>,
     /// Why the outage reported goes on, while it is one of a watched cluster: see [`outage`].
     outage_reason: Option<CoverageLoss>,
     /// What happened to it and was not taken yet.
@@ -1137,6 +1146,7 @@ impl ClusterState {
             unavailable_since: None,
             unavailable_reported: false,
             unavailable_announced: None,
+            unknown_since: None,
             outage_reason: None,
             outage_changes: Vec::new(),
             last_untracked: HashMap::new(),
@@ -1163,6 +1173,7 @@ impl ClusterState {
         self.window.start = self.window.start.min(now);
         self.unavailable_since = self.unavailable_since.map(|since| since.min(now));
         self.unavailable_announced = self.unavailable_announced.map(|at| at.min(now));
+        self.unknown_since = self.unknown_since.map(|since| since.min(now));
         for first in self.first_seen.values_mut() {
             *first = (*first).min(now);
         }
@@ -1292,6 +1303,12 @@ impl AlertEngine {
         } else {
             policy
         };
+        if let Some(state) = self.clusters.get_mut(cluster) {
+            match policy {
+                Policy::Unsure => state.pause(now),
+                _ => state.go_on(now),
+            }
+        }
         match snapshot {
             ClusterSnapshot::Unavailable => {
                 let kept = match policy {

@@ -552,10 +552,12 @@ impl ClustersModel {
         self.keep_watching.clone()
     }
 
-    /// Whether any cluster is meant to be kept watching: a session-only watch, and one that
-    /// kubeconfig no longer lists, included. What every screen says of alerts never chosen.
+    /// Whether any cluster is meant to be kept watching: a session-only watch, one that waits to be
+    /// confirmed on another server, and one that kubeconfig no longer lists, included. What every screen says of alerts never chosen.
     pub fn any_kept_watching(&self) -> bool {
-        any_watching(&self.keep_watching) || !self.missing_watches().is_empty()
+        any_watching(&self.keep_watching)
+            || self.keep_watching.values().any(watch_moved)
+            || !self.missing_watches().is_empty()
     }
 
     /// The sign-ins of several watched clusters asked for at once, until dismissed.
@@ -2105,6 +2107,14 @@ pub(super) fn watch_enabled(view: &KeepWatchView) -> bool {
         KeepWatching::NeedsConfirming => view.route.is_some() && view.route == view.grant_route,
         KeepWatching::Paused | KeepWatching::Off => false,
     }
+}
+
+/// Whether a watch waits to be confirmed because its context has another server or proxy now.
+pub(super) fn watch_moved(view: &KeepWatchView) -> bool {
+    view.status == KeepWatching::NeedsConfirming
+        && view.route.is_some()
+        && view.grant_route.is_some()
+        && view.route != view.grant_route
 }
 
 /// Whether any of `views` is a cluster kept watching now.

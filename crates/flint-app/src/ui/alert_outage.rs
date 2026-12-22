@@ -1,6 +1,6 @@
 //! One outage of a watched cluster is one alert, from the first check it misses to its next full
 //! check, whatever keeps it from being checked: it is not in kubeconfig, it needs a sign-in, it
-//! can't be reached, or some of it can't be read.
+//! can't be reached, it points at another server than the watched one, or some of it can't be read.
 //!
 //! The open entry of the inbox is the outage. It is saved with the inbox, and every pass hands it
 //! to the engine ([`flint_core::alerts::AlertEngine::recall_outage`]), so nothing else has to
@@ -14,13 +14,16 @@
 //! | open | another check is missed for the same reason | nothing |
 //! | open | the reason changes | the entry's text changes, with the time; nothing is sent |
 //! | open | Flint restarts | it stays open: told before, and with the same start |
-//! | open | the context is back in a new slot on the same server | it stays open |
+//! | open | the context is back in a new slot on the same server | it stays open, and opens the cluster as it is now |
 //! | open | a full check | it closes, and the recovery is told |
 //! | open | the context points at another server | it closes as ended; no recovery is told |
-//! | open | its watch is stopped, and nothing else reads it | as above |
+//! | open | its watch is stopped, saved or not, and nothing else reads it | as above |
 //! | open | its watch is stopped while it is the open cluster | as any open cluster: it recovers when it is read |
 //! | open | its watch is stopped while it is not in kubeconfig | it is dropped with the rest of that cluster |
-//! | none, in the grace | nothing is known of its watch: a kubeconfig file or `settings.toml` can't be read, the core has not said yet, or it waits for its turn to connect | nothing is told, and the grace runs on: the first check missed once it is known tells it |
+//! | none, in the grace | nothing is known of its watch: a kubeconfig file or `settings.toml` can't be read, the core has not said yet, or it waits for its turn to connect | nothing is told, and that time does not count: the grace goes on where it was once it is known. A server that shows behind a file that can't be read is no move |
+//! | none | a confirmed change of its server or proxy waits for the person to confirm the watch | a check missed, on the new server |
+//! | open | the inbox closed it beside a pass that was dropped | it is over; the next check missed starts another |
+//! | open | it lasts longer than the history keeps | it stays |
 //! | open | the same | nothing: no change and no close, except by a full check |
 //! | none | it is watched, and the grace is over while `settings.toml` can't be read | it waits, as that file says whether to notify; told once it reads again, if the outage lasts |
 //!
@@ -93,6 +96,20 @@ impl RecentAlert {
             && self.history.resolved_at.is_none()
     }
 
+    /// [`Self::is_open_outage`] of a watched cluster, which the engine goes on from.
+    pub(super) fn is_kept_outage(&self) -> bool {
+        let watched = |event: &AlertEvent| {
+            matches!(
+                event,
+                AlertEvent::ClusterUnavailable {
+                    reason: Some(_),
+                    ..
+                }
+            )
+        };
+        self.is_open_outage() && watched(&self.event)
+    }
+
     /// When its outage closed, or else when its reason last changed, in words.
     pub(super) fn outage_note(&self, now: Timestamp, zone: &jiff::tz::TimeZone) -> Option<String> {
         if !matches!(self.event, AlertEvent::ClusterUnavailable { .. }) {
@@ -129,7 +146,16 @@ impl AlertTracker {
                 self.end_outages_elsewhere(cluster, &standing.origin, now);
             }
             let server = standing.origin.pin.server.as_deref();
-            if let Some(open) = self.open_outage(cluster, server).map(|at| &self.recent[at])
+            let open = self.open_outage(cluster, server);
+            if let Some(open) = open.map(|at| &mut self.recent[at])
+                && open.origin != standing.origin
+                && !standing.provisional
+            {
+                // It opens the cluster as it is now, not the slot it was told for.
+                open.origin = standing.origin.clone();
+                open.changed();
+            }
+            if let Some(open) = open.map(|at| &self.recent[at])
                 && let AlertEvent::ClusterUnavailable {
                     reason: Some(reason),
                     ..
@@ -192,8 +218,6 @@ impl AlertTracker {
                 }
                 entry.notification.body = entry.event.text();
                 entry.history.last_seen = now;
-                // It opens the cluster as it is now, not the slot it was told for.
-                entry.origin = of.origin.clone();
                 entry.changed();
             }
         }

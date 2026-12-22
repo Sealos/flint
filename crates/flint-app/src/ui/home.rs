@@ -938,14 +938,18 @@ fn kubeconfig_paths_button(cluster: &str, shown: &str) -> Button {
         }))
 }
 
-/// Forgets the saved watch of a cluster that is not in kubeconfig.
-fn stop_missing_button(cluster: &str, shown: &str) -> Button {
+/// Forgets the watch of a cluster that is not in kubeconfig, `session`: one for this session only.
+fn stop_missing_button(cluster: &str, shown: &str, session: bool) -> Button {
     Button::new(SharedString::from(format!("home-stop-missing-{cluster}")))
         .xsmall()
         .ghost()
         .label("Stop Watching")
         .accessibility_label(format!("Stop watching {shown}"))
-        .tooltip("Forget this saved watch. It does not start again if the context returns.")
+        .tooltip(if session {
+            "Remove this row. The watch was for this session only and does not start again."
+        } else {
+            "Forget this saved watch. It does not start again if the context returns."
+        })
         .on_click(registry::on_click(StopWatchingMissingCluster {
             cluster: cluster.to_owned(),
         }))
@@ -1118,8 +1122,9 @@ fn render_attention(
                     if watched.missing.is_some() {
                         // Nothing to open. Its files first, so moving across Home's clusters
                         // never lands on the button that forgets one.
-                        el.child(kubeconfig_paths_button(cluster, shown))
-                            .child(stop_missing_button(cluster, shown))
+                        el.child(kubeconfig_paths_button(cluster, shown)).child(
+                            stop_missing_button(cluster, shown, watched.session.is_some()),
+                        )
                     } else {
                         el.child(open_button(format!("home-open-{cluster}"), cluster, shown))
                             .child(watched_actions(watched, on_sign_in))

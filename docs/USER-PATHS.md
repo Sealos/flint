@@ -1043,16 +1043,19 @@ Deferred until cluster sets are scheduled (#199).
   alert. A problem that started while suppressed, or that recovered and came back, is told in both cases. All of this
   holds after a restart too. While suppressed, an alert is marked so and not counted as new.
 - Alert history includes clusters with alerts off and lasts up to 30 days, subject to limits of 4096 events
-  and 4 MiB on disk. A problem that returns on the same object after resolution counts as a recurrence.
+  and 4 MiB on disk; an outage that still lasts stays longer. A problem that returns on the same object after resolution counts as a recurrence.
   Each entry says when it was raised. One from an earlier run says so too, keeps its acknowledgement and
   snooze, and shows once its context points at the API server it was raised on; opening it goes to that context only while it still does. A
   history file that cannot be read starts the view empty and never stops Flint from starting.
 - One outage of a watched cluster is one alert, from the first check it misses to its next full check, also through a
-  restart of Flint. When what keeps it from being checked changes (not in kubeconfig, sign-in, unreachable), the
-  alert's text and the time of the change follow, with no second notification. It closes with a recovery at a full
-  check, or as ended when I stop watching the cluster or its context points at another server. While `settings.toml`
-  or a kubeconfig file can't be read, no such alert is told, changed or closed; an outage that still lasts is told
-  once the file reads again.
+  restart of Flint. When what keeps it from being checked changes (not in kubeconfig, sign-in, unreachable, another
+  server that I have not confirmed), the alert's text and the time of the change follow, with no second notification.
+  It closes with a recovery at a full check, or as ended when I stop watching the cluster or its context points at
+  another server. Stopping the watch of a cluster that is not in kubeconfig removes its alerts.
+- What depends on a file rests while that file can't be read: a kubeconfig file for the clusters it may define, and
+  `settings.toml` for the saved watches. For those no such alert is told, changed or closed, and the time does not
+  count for the grace. A cluster watched for this session is still checked while `settings.toml` can't be read; its
+  outage is told once the file reads again, if it still lasts.
 - **Send Test Notification** in Settings > Alerts (or the command palette, which opens that page) works even with desktop alerts off, and never asks the system for permission: only turning notifications on does. Settings shows the system's answer beside the test button and reports delivery for real alerts separately. The last permission answer and the last real delivery stay shown after alerts are turned off; a refusal is shown once. Clicking a test notification does not bring Flint forward.
 - Tests: e2e (`flint-e2e/tests/app/notifications.rs`), ui (`ui/alert_inbox_tests.rs`).
 

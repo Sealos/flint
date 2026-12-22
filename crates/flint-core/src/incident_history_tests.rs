@@ -481,6 +481,25 @@ fn a_suppressed_entry_outlives_the_age_limit() {
     assert_eq!(kept, [hidden]);
 }
 
+#[test]
+fn an_open_outage_outlives_the_age_limit_until_it_is_over() {
+    let outage = |minute, reason| {
+        let event = AlertEvent::ClusterUnavailable {
+            cluster: Arc::from("prod"),
+            open: 0,
+            reason,
+        };
+        incident("prod", minute, event)
+    };
+    let open = outage(0, Some(crate::alerts::CoverageLoss::SignIn));
+    let mut over = outage(1, Some(crate::alerts::CoverageLoss::SignIn));
+    over.history.resolved_at = Some(at(2));
+    // Of a cluster only looked at: nothing goes on from it.
+    let looked_at = outage(3, None);
+    let all = vec![open.clone(), over, looked_at];
+    assert_eq!(bounded_at(all, at(60 * 24 * 40), DEFAULT_MAX_AGE), [open]);
+}
+
 /// As the version before entries could be suppressed wrote it.
 #[test]
 fn a_file_without_the_mark_loads_with_nothing_suppressed() {

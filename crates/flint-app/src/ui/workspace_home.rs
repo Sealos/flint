@@ -640,7 +640,8 @@ impl Workspace {
 
     /// Switches Home between compact table and cards, saving the choice in `state.toml`.
     pub(super) fn toggle_home_layout(&mut self, cx: &mut Context<Self>) {
-        let watched_count = self.home_plan(cx).watched.len();
+        let missing = self.model.read(cx).missing_watches().len();
+        let watched_count = self.home_plan(cx).watched.len() + missing;
         let current = home_table::resolve_layout(self.ui_state.home_layout(), watched_count);
         let next = match current {
             HomeLayout::Cards => HomeLayout::Compact,
