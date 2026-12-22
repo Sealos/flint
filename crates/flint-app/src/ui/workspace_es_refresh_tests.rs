@@ -4,7 +4,8 @@
 use flint_core::SectionKind;
 use flint_core::external_secrets::refresh::{MAX_TARGETS, RefreshResult, RefreshTarget};
 use flint_core::external_secrets::{
-    ExternalSecret, GROUP, Inventory, KindRead, SecretPresence, SecretStore, StoreKey, StoreScope,
+    ExternalSecret, GROUP, Inventory, KindRead, Readiness, SecretPresence, SecretStore, StoreKey,
+    StoreScope,
 };
 use flint_core::handle::PinnedReadError;
 use flint_core::write::WriteError;
@@ -379,6 +380,13 @@ async fn the_workspace_opens_and_closes_a_group(cx: &mut TestAppContext) {
         .workspace
         .read_with(cx, |ws, _| ws.external_secrets_view())
         .unwrap();
+    // `vault` breaks, so what fails behind it is grouped under it.
+    let mut broken = inventory();
+    let KindRead::Listed(stores) = &mut broken.secret_stores else {
+        panic!("stores are listed");
+    };
+    stores[1].ready = Readiness::NotReady { reason: None };
+    view.update(cx, |view, cx| view.apply(Ok(broken), now(), cx));
     let rows = |cx: &mut TestAppContext| {
         view.read_with(cx, |view, _| view.model_at(now()).attention.len())
     };
