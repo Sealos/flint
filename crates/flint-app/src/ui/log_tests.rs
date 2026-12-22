@@ -890,11 +890,12 @@ async fn a_workload_tab_shows_sources_and_stream_counts(cx: &mut TestAppContext)
         line.source = Some(Arc::new(LineSource::new(pod, "app")));
         buffer.push(line);
     }
-    let stream = |pod: &str, state| StreamStatus {
-        source: Arc::new(LineSource::new(pod, "app")),
-        uid: format!("uid-{pod}"),
-        state,
-        queued: false,
+    let stream = |pod: &str, state| {
+        StreamStatus::new(
+            Arc::new(LineSource::new(pod, "app")),
+            format!("uid-{pod}"),
+            state,
+        )
     };
     let pods = PodSetStatus {
         selector: Some("app=web".into()),
@@ -1155,11 +1156,12 @@ async fn the_toolbar_is_one_row_and_notices_replace_each_other(cx: &mut TestAppC
             line.source = Some(Arc::new(LineSource::new(pod, "api")));
             buffer.push(line);
         }
-        let stream = |pod: &str| StreamStatus {
-            source: Arc::new(LineSource::new(pod, "api")),
-            uid: format!("uid-{pod}"),
-            state: LogState::Streaming,
-            queued: false,
+        let stream = |pod: &str| {
+            StreamStatus::new(
+                Arc::new(LineSource::new(pod, "api")),
+                format!("uid-{pod}"),
+                LogState::Streaming,
+            )
         };
         let pods = PodSetStatus {
             selector: Some("app=api".into()),
@@ -2080,11 +2082,12 @@ async fn the_state_reports_a_workloads_streams_and_sources(cx: &mut TestAppConte
     let mut line = LogLine::parse("2024-05-01T12:00:00Z WARN slow", false);
     line.source = Some(Arc::new(LineSource::new("web-2", "app")));
     buffer.push(line);
-    let stream = |pod: &str, state| StreamStatus {
-        source: Arc::new(LineSource::new(pod, "app")),
-        uid: format!("uid-{pod}"),
-        state,
-        queued: false,
+    let stream = |pod: &str, state| {
+        StreamStatus::new(
+            Arc::new(LineSource::new(pod, "app")),
+            format!("uid-{pod}"),
+            state,
+        )
     };
     let pods = PodSetStatus {
         selector: Some("app=web".into()),
@@ -3379,11 +3382,12 @@ async fn an_empty_filtered_tab_jumps_and_clears_its_selection(cx: &mut TestAppCo
 async fn the_streams_list_shows_each_pod_and_why_one_failed(cx: &mut TestAppContext) {
     let (core, _dir) = core();
     let (window, view) = open_request(cx, core, workload_request());
-    let stream = |pod: &str, state| StreamStatus {
-        source: Arc::new(LineSource::new(pod, "app")),
-        uid: format!("uid-{pod}"),
-        state,
-        queued: false,
+    let stream = |pod: &str, state| {
+        StreamStatus::new(
+            Arc::new(LineSource::new(pod, "app")),
+            format!("uid-{pod}"),
+            state,
+        )
     };
     let pods = PodSetStatus {
         selector: Some("app=web".into()),
@@ -3567,15 +3571,16 @@ async fn a_workload_with_no_remaining_reader_shows_the_stream_failure(cx: &mut T
     let (window, view) = open_request(cx, core, workload_request());
     let mut fresh = Feed::new(10);
     let mut failed = fresh.streaming();
-    let stream = |pod: &str, reason: &str| StreamStatus {
-        source: Arc::new(LineSource::new(pod, "app")),
-        uid: format!("uid-{pod}"),
-        state: LogState::Ended {
-            error: Some(reason.into()),
-            hop: Default::default(),
-            pod_deleted: false,
-        },
-        queued: false,
+    let stream = |pod: &str, reason: &str| {
+        StreamStatus::new(
+            Arc::new(LineSource::new(pod, "app")),
+            format!("uid-{pod}"),
+            LogState::Ended {
+                error: Some(reason.into()),
+                hop: Default::default(),
+                pod_deleted: false,
+            },
+        )
     };
     Arc::make_mut(&mut failed).pods = Some(Arc::new(PodSetStatus {
         pods: 2,

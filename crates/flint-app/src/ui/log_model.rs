@@ -20,6 +20,7 @@ use flint_core::{
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
+use super::dock_model::TabStatus;
 use super::registry::{SaveScope, SetLogRange};
 
 /// How the virtualized list must change to go from one snapshot's lines to the next: lines
@@ -1427,7 +1428,7 @@ pub fn streams_text(status: &PodSetStatus) -> String {
         (status.connecting(), "connecting"),
         (status.waiting, "waiting to start"),
         (status.failed(), "failed"),
-        (status.capped, "not read"),
+        (status.unread(), "not read"),
     ] {
         if n > 0 {
             parts.push(format!("{} {what}", thousands(n as u64)));
@@ -1437,58 +1438,76 @@ pub fn streams_text(status: &PodSetStatus) -> String {
 }
 
 /// What a log tab should read and does not: one workload's streams, or those of the clusters of a
-/// set together. A stream counts once.
+/// set together. Each stream counts once ([`flint_core::logs::Reading`]), and a cluster that is not
+/// read as a whole counts instead of its streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Unread {
     pub failed: usize,
-    /// Failed streams opened again and not read yet.
-    pub retrying: usize,
-    /// Containers past the stream limit.
-    pub capped: usize,
+    /// Streams not read for another reason: past the limit, or opening again after an error.
+    pub unread: usize,
+    /// Streams opening for the first time.
+    pub opening: usize,
     /// Clusters that were refused or whose session failed.
     pub clusters: usize,
-    /// Clusters whose session is reconnecting.
+    /// Clusters whose session reconnects after an error.
     pub reconnecting: usize,
+    /// Clusters that have not answered yet.
+    pub connecting: usize,
 }
 
 impl Unread {
     pub fn of(status: &PodSetStatus) -> Self {
         Unread {
             failed: status.failed(),
-            retrying: status.retrying,
-            capped: status.capped,
+            unread: status.unread(),
+            opening: status.opening(),
             ..Unread::default()
         }
     }
 
     pub fn add(&mut self, other: Unread) {
         self.failed += other.failed;
-        self.retrying += other.retrying;
-        self.capped += other.capped;
+        self.unread += other.unread;
+        self.opening += other.opening;
         self.clusters += other.clusters;
         self.reconnecting += other.reconnecting;
+        self.connecting += other.connecting;
     }
 
-    /// How many streams are not read.
+    /// How many streams are not read, not counting those that open for the first time.
     pub fn streams(&self) -> usize {
-        self.failed + self.retrying + self.capped
+        self.failed + self.unread
     }
 
-    /// In a few words: "1 stream failed, 2 not read". `None` when nothing is missing.
+    /// The status of a tab at work that does not read this: live only when nothing is left out,
+    /// and still starting while the rest merely opens for the first time.
+    pub fn status(&self) -> TabStatus {
+        if self.streams() + self.clusters + self.reconnecting > 0 {
+            TabStatus::Partial
+        } else if self.opening + self.connecting > 0 {
+            TabStatus::Starting
+        } else {
+            TabStatus::Live
+        }
+    }
+
+    /// In a few words: "1 stream failed, 2 not read". `None` when everything is read.
     pub fn text(&self) -> Option<String> {
+        let number = |n: usize| thousands(n as u64);
         let parts: Vec<String> = [
             (self.failed, plural(self.failed, "stream"), "failed"),
-            (
-                self.retrying,
-                plural(self.retrying, "stream"),
-                "being retried",
-            ),
-            (self.capped, thousands(self.capped as u64), "not read"),
+            (self.unread, number(self.unread), "not read"),
+            (self.opening, number(self.opening), "connecting"),
             (self.clusters, plural(self.clusters, "cluster"), "not read"),
             (
                 self.reconnecting,
                 plural(self.reconnecting, "cluster"),
                 "reconnecting",
+            ),
+            (
+                self.connecting,
+                plural(self.connecting, "cluster"),
+                "connecting",
             ),
         ]
         .into_iter()
@@ -2082,11 +2101,12 @@ mod tests {
     // covers UP-45: the header counts a workload session's streams.
     #[test]
     fn stream_counts_leave_out_zeros() {
-        let stream = |state| StreamStatus {
-            source: Arc::new(LineSource::new("web-1", "app")),
-            uid: "uid-web-1".into(),
-            state,
-            queued: false,
+        let stream = |state| {
+            StreamStatus::new(
+                Arc::new(LineSource::new("web-1", "app")),
+                "uid-web-1",
+                state,
+            )
         };
         let mut status = PodSetStatus {
             pods: 3,
@@ -2114,11 +2134,12 @@ mod tests {
     // and says what the containers without a stream wait for.
     #[test]
     fn stream_rows_lead_with_the_failed() {
-        let stream = |pod: &str, state| StreamStatus {
-            source: Arc::new(LineSource::new(pod, "app")),
-            uid: format!("uid-{pod}"),
-            state,
-            queued: false,
+        let stream = |pod: &str, state| {
+            StreamStatus::new(
+                Arc::new(LineSource::new(pod, "app")),
+                format!("uid-{pod}"),
+                state,
+            )
         };
         let ended = |error: Option<&str>| LogState::Ended {
             hop: Default::default(),
@@ -2166,10 +2187,12 @@ mod tests {
         let row = |state, queued| {
             let status = PodSetStatus {
                 streams: vec![StreamStatus {
-                    source: Arc::new(LineSource::new("web-1", "app")),
-                    uid: "uid-web-1".into(),
-                    state,
                     queued,
+                    ..StreamStatus::new(
+                        Arc::new(LineSource::new("web-1", "app")),
+                        "uid-web-1",
+                        state,
+                    )
                 }],
                 ..Default::default()
             };
@@ -2555,11 +2578,12 @@ mod tests {
             pods: pods.len(),
             streams: pods
                 .iter()
-                .map(|(pod, container)| StreamStatus {
-                    source: Arc::new(LineSource::new(pod, container)),
-                    uid: format!("uid-{pod}"),
-                    state: LogState::Streaming,
-                    queued: false,
+                .map(|(pod, container)| {
+                    StreamStatus::new(
+                        Arc::new(LineSource::new(pod, container)),
+                        format!("uid-{pod}"),
+                        LogState::Streaming,
+                    )
                 })
                 .collect(),
             ..Default::default()

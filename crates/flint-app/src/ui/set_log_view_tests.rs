@@ -209,12 +209,11 @@ fn only_new_lines_of_the_tab_shown_are_merged(cx: &mut TestAppContext) {
 /// `pods` with one stream that failed.
 fn one_failed(pods: PodSetStatus) -> PodSetStatus {
     PodSetStatus {
-        streams: vec![StreamStatus {
-            source: Arc::new(LineSource::new("web-1", "app")),
-            uid: "uid-web-1".into(),
-            state: ended(Some("boom")),
-            queued: false,
-        }],
+        streams: vec![StreamStatus::new(
+            Arc::new(LineSource::new("web-1", "app")),
+            "uid-web-1",
+            ended(Some("boom")),
+        )],
         ..pods
     }
 }
@@ -289,6 +288,24 @@ fn a_member_with_unread_streams_makes_the_tab_live_only_in_part(cx: &mut TestApp
             Some("1 cluster not read"),
         );
         check(ended(Some("a")), ended(Some("b")), TabStatus::Failed, None);
+    });
+}
+
+// covers UP-45: a member that has not answered yet is not read, so the merged tab is not live.
+#[gpui_kit::test]
+fn a_member_still_resolving_keeps_the_tab_connecting(cx: &mut TestAppContext) {
+    use crate::ui::dock::{DockItem as _, TabStatus};
+    let (view, _core, _dir) = open(cx);
+    let mut resolving = (*streaming(Default::default())).clone();
+    resolving.state = LogState::Connecting;
+    resolving.pods = None;
+    view.update(cx, |view, cx| {
+        view.set_snapshot(0, streaming(Default::default()), cx);
+        view.set_snapshot(1, Arc::new(resolving), cx);
+        assert_eq!(view.tab_status(), TabStatus::Starting);
+        assert_eq!(view.tab_gap().as_deref(), Some("1 cluster connecting"));
+        view.set_snapshot(1, streaming(Default::default()), cx);
+        assert_eq!(view.tab_status(), TabStatus::Live);
     });
 }
 

@@ -19,11 +19,12 @@ fn workload(streams: Vec<(&str, LogState)>, capped: usize) -> Arc<LogSnapshot> {
         pods: streams.len(),
         streams: streams
             .into_iter()
-            .map(|(pod, state)| StreamStatus {
-                source: Arc::new(LineSource::new(pod, "app")),
-                uid: format!("uid-{pod}"),
-                state,
-                queued: false,
+            .map(|(pod, state)| {
+                StreamStatus::new(
+                    Arc::new(LineSource::new(pod, "app")),
+                    format!("uid-{pod}"),
+                    state,
+                )
             })
             .collect(),
         capped,
@@ -75,6 +76,18 @@ async fn a_tab_with_unread_streams_is_live_only_in_part(cx: &mut TestAppContext)
             ),
             TabStatus::Live,
             "Streaming",
+        ),
+        // A pod's log opening for the first time: not read, and nothing went wrong.
+        (
+            workload(
+                vec![
+                    ("web-1", LogState::Streaming),
+                    ("web-2", LogState::Connecting),
+                ],
+                0,
+            ),
+            TabStatus::Starting,
+            "Streaming, 1 connecting",
         ),
     ] {
         feed(cx, &view, snapshot);
@@ -295,6 +308,121 @@ async fn a_refused_log_names_who_was_refused_where(cx: &mut TestAppContext) {
     }
 }
 
+/// The tab's status and text once it has taken its session's newest snapshot.
+fn tab_now(cx: &mut TestAppContext, view: &Entity<LogView>) -> (TabStatus, String) {
+    view.update(cx, |v, cx| {
+        let snapshot = v.session.peek();
+        v.set_snapshot(snapshot, cx);
+        (v.tab_status(), v.tab_status_text())
+    })
+}
+
+/// The logs of every pod labelled `app=talker`.
+fn talkers() -> LogSubject {
+    LogSubject::Workload(WorkloadTarget {
+        namespace: "demo".into(),
+        pods: PodSet::Selector("app=talker".into()),
+        container: None,
+    })
+}
+
+/// `fault` for the log of `pod` alone.
+fn on_log_of(fault: flint_e2e::fake_api::Fault, pod: &str) -> flint_e2e::fake_api::Fault {
+    fault
+        .on(&flint_e2e::fake_api::Gvr::new("", "v1", "pods"))
+        .named(pod)
+        .subresource("log")
+}
+
+fn state_of(pods: &PodSetStatus, pod: &str) -> Option<LogState> {
+    let stream = pods.streams.iter().find(|s| s.source.pod() == pod)?;
+    Some(stream.state.clone())
+}
+
+// covers UP-45: a stream whose request fails again and again never ends, and is not read either.
+#[gpui_kit::test]
+async fn a_stream_that_keeps_failing_to_open_is_not_read(cx: &mut TestAppContext) {
+    use flint_e2e::fake_api::{FakePod, Fault};
+    let (server, _dir, _window, view) = on_fake_api_with(cx, talkers(), |server| {
+        server.add_pod(FakePod::new("demo", "slow", &["app"]).label("app", "talker"));
+        server.inject(on_log_of(Fault::status(500), "slow"));
+    });
+    until_pods(cx, &view, |p| {
+        p.live() == 1
+            && matches!(
+                state_of(p, "slow"),
+                Some(LogState::Reconnecting { error: Some(_), .. })
+            )
+    })
+    .await;
+    let (dot, text) = tab_now(cx, &view);
+    assert_eq!(dot, TabStatus::Partial, "{text}");
+    assert_eq!(text, "Streaming, 1 not read");
+
+    server.clear_faults();
+    until_pods(cx, &view, |p| p.live() == 2).await;
+    assert_eq!(tab_now(cx, &view), (TabStatus::Live, "Streaming".into()));
+}
+
+// covers UP-45: a container that waited for a free stream is not read until its log is, also once
+// it has its turn.
+#[gpui_kit::test]
+async fn a_queued_container_stays_unread_until_its_log_opens(cx: &mut TestAppContext) {
+    use flint_core::logs::MAX_STREAMS;
+    use flint_e2e::fake_api::{FakePod, Fault};
+    let (hold, held) = Fault::hold();
+    let (server, _dir, _window, view) = on_fake_api_with(cx, talkers(), |server| {
+        // `talker` is there already, and `zz` comes last.
+        for n in 1..MAX_STREAMS {
+            let name = format!("p{n:02}");
+            server.add_pod(FakePod::new("demo", &name, &["app"]).label("app", "talker"));
+        }
+        server.add_pod(FakePod::new("demo", "zz", &["app"]).label("app", "talker"));
+        server.inject(on_log_of(hold, "zz"));
+    });
+    until_pods(cx, &view, |p| p.live() == MAX_STREAMS && p.capped == 1).await;
+    let waiting = (TabStatus::Partial, "Streaming, 1 not read".to_owned());
+    assert_eq!(tab_now(cx, &view), waiting);
+
+    server.delete_pod("demo", "p01");
+    server.finish_delete("demo", "p01");
+    until_pods(cx, &view, |p| {
+        p.capped == 0 && state_of(p, "zz") == Some(LogState::Connecting)
+    })
+    .await;
+    assert_eq!(tab_now(cx, &view), waiting);
+
+    held.release();
+    until_pods(cx, &view, |p| p.live() == MAX_STREAMS).await;
+    assert_eq!(tab_now(cx, &view).0, TabStatus::Live);
+}
+
+// covers UP-45: a container that restarts cleanly leaves nothing unread: the tab stays green.
+#[gpui_kit::test]
+async fn a_clean_restart_does_not_turn_the_tab_amber(cx: &mut TestAppContext) {
+    use flint_e2e::fake_api::ContainerLog;
+    let (server, _dir, _window, view) = on_fake_api(cx, talkers());
+    until_pods(cx, &view, |p| p.live() == 1).await;
+    assert_eq!(tab_now(cx, &view).0, TabStatus::Live);
+
+    server.crash_container("demo", "talker", "app");
+    until_pods(cx, &view, |p| p.live() == 0).await;
+    assert_eq!(tab_now(cx, &view), (TabStatus::Live, "Streaming".into()));
+    server.start_container("demo", "talker", "app");
+    server.append_log(&ContainerLog::new("demo", "talker"), "again\n");
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        assert_eq!(tab_now(cx, &view), (TabStatus::Live, "Streaming".into()));
+        if view.read_with(cx, |v, _| {
+            v.snapshot.pods.as_ref().is_some_and(|p| p.live() == 1)
+        }) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "never read again");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 // covers UP-45: Retry alone does not make a tab complete: it stays amber until the stream it
 // asked for again is read.
 #[gpui_kit::test]
@@ -315,13 +443,7 @@ async fn a_tab_stays_amber_until_a_retried_stream_is_read(cx: &mut TestAppContex
         server.add_pod(FakePod::new("demo", "refused", &["app"]).label("app", "talker"));
         server.inject(log(Fault::forbidden()));
     });
-    let status = |cx: &mut TestAppContext| {
-        view.update(cx, |v, cx| {
-            let snapshot = v.session.peek();
-            v.set_snapshot(snapshot, cx);
-            (v.tab_status(), v.tab_status_text())
-        })
-    };
+    let status = |cx: &mut TestAppContext| tab_now(cx, &view);
     until_pods(cx, &view, |p| p.failed() == 1 && p.live() == 1).await;
     assert_eq!(status(cx).0, TabStatus::Partial);
 
@@ -337,7 +459,7 @@ async fn a_tab_stays_amber_until_a_retried_stream_is_read(cx: &mut TestAppContex
     until_pods(cx, &view, |p| p.failed() == 0 && p.live() == 1).await;
     let (dot, text) = status(cx);
     assert_eq!(dot, TabStatus::Partial, "{text}");
-    assert!(text.ends_with(", 1 stream being retried"), "{text}");
+    assert!(text.ends_with(", 1 not read"), "{text}");
 
     held.release();
     until_pods(cx, &view, |p| p.live() == 2).await;

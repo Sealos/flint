@@ -431,6 +431,18 @@ fn from_words(text: &str) -> Classification {
         let end = tail.find(|c| !word_char(c)).unwrap_or(tail.len());
         let (word, after) = tail.split_at(end);
         let before = &text[..text.len() - tail.len()];
+        // A thread's name says nothing of the line when the level follows it.
+        if leading
+            && !word.starts_with(|c: char| c.is_ascii_digit())
+            && let Some(end) = thread_name_end(before, tail)
+            && names_no_level(&text[..end])
+            && starts_with_level(&text[end..])
+        {
+            leading = false;
+            thread_end = Some(end);
+            rest = &text[end..];
+            continue;
+        }
         let after_thread = thread_end
             .take_if(|end| before.len() >= *end)
             .is_some_and(|end| !known && before[end..].trim().is_empty());
@@ -481,7 +493,7 @@ fn from_words(text: &str) -> Classification {
 /// Where the thread's name ends in a line such as logback's `12:00:00 [main] INFO …`: one word in
 /// brackets, padded or not, after a time. `before` and `tail` are the line's text on either side
 /// of the first word that is not a number. Without a time the brackets are ordinary text. Called
-/// at most once for a line, so it may read all of it.
+/// at most twice for a line, so it may read all of it.
 fn thread_name_end(before: &str, tail: &str) -> Option<usize> {
     let (time, opened) = before.split_at(before.rfind('[')?);
     let start = opened[1..].trim_start();
@@ -489,6 +501,24 @@ fn thread_name_end(before: &str, tail: &str) -> Option<usize> {
     let one_word = !start.contains(|c: char| c.is_whitespace() || c == ']')
         && !tail[..close].trim_end().contains(char::is_whitespace);
     (one_word && time.split_whitespace().any(is_time)).then(|| before.len() + close + 1)
+}
+
+/// Whether the brackets `text` ends with hold something else than a level (`[crit]`, or Apache's
+/// `[core:crit]`).
+fn names_no_level(text: &str) -> bool {
+    let name = text.trim_end_matches(']').trim_end();
+    let name = name.rsplit(['[', ':']).next().unwrap_or(name).trim_start();
+    named_level(name).is_none()
+}
+
+/// Whether `text` starts with a level in capitals.
+fn starts_with_level(text: &str) -> bool {
+    let text = text.trim_start();
+    let end = text
+        .find(|c: char| !c.is_ascii_uppercase())
+        .unwrap_or(text.len());
+    let ends = !text[end..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+    ends && named_level(&text[..end]).is_some()
 }
 
 /// Whether `word` is a time of day such as `12:00`, `12:00:00,123` or `12:00:00.5+02:00`, alone or
@@ -912,6 +942,19 @@ mod tests {
             ("[2024-05-01 12:00:00,123] [main] INFO x", Normal, true),
             ("2024-05-01T12:00:00.5+02:00 [main] INFO x", Normal, true),
             ("12:00:00 [a  b] INFO x", Normal, false),
+            // A level word in the thread's name is not the line's level, which follows it.
+            ("12:00:00 [error-handler] INFO c.e.App - x", Normal, true),
+            ("12:00:00 [warn-pool-1] DEBUG c.e.App - x", Normal, true),
+            ("12:00:00 [error-handler] WARN c.e.App - x", Warning, true),
+            ("12:00:00 [info-pool] ERROR c.e.App - x", Error, true),
+            (
+                "12:00:00 [error-handler] INFO failed: IOException",
+                Error,
+                true,
+            ),
+            ("12:00:00 [error-handler] stopped", Error, true),
+            ("12:00:00 [error] INFO x", Error, true),
+            ("[error-handler] INFO x", Error, true),
             // An address, a ratio or a count is no time.
             ("10.0.0.1:8080 [audit] ALERT rule saved", Normal, false),
             ("10.0.0.10:20 [audit] ALERT rule saved", Normal, false),

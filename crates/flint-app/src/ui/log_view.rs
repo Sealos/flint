@@ -2630,8 +2630,10 @@ impl DockItem for LogView {
         match &self.snapshot.state {
             _ if self.snapshot.workload_stream_error().is_some() => TabStatus::Failed,
             LogState::Connecting => TabStatus::Starting,
-            LogState::Streaming if self.tab_gap().is_some() => TabStatus::Partial,
-            LogState::Streaming => TabStatus::Live,
+            LogState::Streaming => {
+                let pods = self.snapshot.pods.as_ref();
+                pods.map_or(TabStatus::Live, |pods| log_model::Unread::of(pods).status())
+            }
             LogState::Reconnecting { .. } | LogState::Waiting { .. } => TabStatus::Retrying,
             LogState::Ended { error: Some(_), .. } => TabStatus::Failed,
             LogState::Ended { .. } | LogState::PodReplaced { .. } => TabStatus::Ended,

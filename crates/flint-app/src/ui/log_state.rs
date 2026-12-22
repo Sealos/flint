@@ -401,11 +401,12 @@ mod tests {
 
     #[test]
     fn streams_are_counted_as_the_toolbar_counts_them() {
-        let stream = |pod: &str, state| StreamStatus {
-            source: Arc::new(LineSource::new(pod, "app")),
-            uid: format!("uid-{pod}"),
-            state,
-            queued: false,
+        let stream = |pod: &str, state| {
+            StreamStatus::new(
+                Arc::new(LineSource::new(pod, "app")),
+                format!("uid-{pod}"),
+                state,
+            )
         };
         let counts = stream_counts(&PodSetStatus {
             selector: Some("app=web".into()),

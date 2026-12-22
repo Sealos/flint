@@ -994,15 +994,13 @@ async fn a_tab_says_which_streams_it_does_not_read(cx: &mut TestAppContext) {
         pod_deleted: false,
     };
     let read = |cx: &mut TestAppContext, states: [LogState; 3]| {
-        let streams = states
-            .into_iter()
-            .enumerate()
-            .map(|(n, state)| StreamStatus {
-                source: std::sync::Arc::new(LineSource::new(&format!("web-{n}"), "app")),
-                uid: format!("uid-{n}"),
+        let streams = states.into_iter().enumerate().map(|(n, state)| {
+            StreamStatus::new(
+                std::sync::Arc::new(LineSource::new(&format!("web-{n}"), "app")),
+                format!("uid-{n}"),
                 state,
-                queued: false,
-            });
+            )
+        });
         let pods = PodSetStatus {
             pods: 3,
             streams: streams.collect(),

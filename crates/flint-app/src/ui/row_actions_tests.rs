@@ -770,11 +770,12 @@ async fn a_workload_rows_logs_merge_its_pods(cx: &mut TestAppContext) {
         line.source = Some(Arc::new(LineSource::new(pod, "app")));
         buffer.push(line);
     }
-    let stream = |pod: &str| StreamStatus {
-        source: Arc::new(LineSource::new(pod, "app")),
-        uid: format!("uid-{pod}"),
-        state: LogState::Streaming,
-        queued: false,
+    let stream = |pod: &str| {
+        StreamStatus::new(
+            Arc::new(LineSource::new(pod, "app")),
+            format!("uid-{pod}"),
+            LogState::Streaming,
+        )
     };
     let status = PodSetStatus {
         selector: Some("app=web".into()),
@@ -2908,12 +2909,11 @@ async fn open_web_workload(
     let pods = PodSetStatus {
         selector: Some("app=web".into()),
         pods: 1,
-        streams: vec![StreamStatus {
-            source: Arc::new(LineSource::new("web-1", "app")),
-            uid: "uid-web-1".into(),
-            state: LogState::Streaming,
-            queued: false,
-        }],
+        streams: vec![StreamStatus::new(
+            Arc::new(LineSource::new("web-1", "app")),
+            "uid-web-1",
+            LogState::Streaming,
+        )],
         ..Default::default()
     };
     view.update(cx, |v, cx| {

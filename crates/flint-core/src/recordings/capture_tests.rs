@@ -269,12 +269,7 @@ fn pods_streaming(sources: &[&Arc<LineSource>]) -> PodSetStatus {
     PodSetStatus {
         streams: sources
             .iter()
-            .map(|s| StreamStatus {
-                source: Arc::clone(s),
-                uid: "u".into(),
-                state: LogState::Streaming,
-                queued: false,
-            })
+            .map(|s| StreamStatus::new(Arc::clone(s), "u", LogState::Streaming))
             .collect(),
         ..PodSetStatus::default()
     }

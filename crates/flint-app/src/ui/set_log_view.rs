@@ -160,7 +160,7 @@ impl Member {
         session.zip(pods).into_iter().flat_map(|(session, pods)| {
             pods.streams
                 .iter()
-                .filter(|s| failed_stream(s))
+                .filter(|s| s.has_failed())
                 .map(move |stream| (session, stream))
         })
     }
@@ -211,26 +211,20 @@ pub fn merge<'a>(members: impl IntoIterator<Item = &'a [SetLine]>) -> Vec<SetLin
 /// What a member's session does not read.
 fn unread_by(member: &Member) -> Unread {
     let mut unread = Unread::default();
-    match member.snapshot.as_ref().map(|s| &s.state) {
-        None | Some(LogState::Ended { error: Some(_), .. } | LogState::PodReplaced { .. }) => {
-            unread.clusters = 1;
-        }
-        Some(LogState::Reconnecting { .. }) => unread.reconnecting = 1,
-        Some(_) => {}
-    }
-    if let Some(snapshot) = &member.snapshot
-        && !snapshot.state.has_ended()
-        && let Some(pods) = &snapshot.pods
-    {
-        unread.add(Unread::of(pods));
+    match &member.snapshot {
+        None => unread.clusters = 1,
+        Some(snapshot) => match (&snapshot.state, &snapshot.pods) {
+            (LogState::Ended { error: Some(_), .. } | LogState::PodReplaced { .. }, _) => {
+                unread.clusters = 1;
+            }
+            (LogState::Ended { .. }, None) => {}
+            (LogState::Reconnecting { error: Some(_), .. }, _) => unread.reconnecting = 1,
+            // Its pods are not known yet.
+            (LogState::Connecting, _) | (_, None) => unread.connecting = 1,
+            (_, Some(pods)) => unread = Unread::of(pods),
+        },
     }
     unread
-}
-
-/// Whether a pod stream ended on an error and is not already waiting to be read again: what
-/// Retry failed streams starts again.
-fn failed_stream(stream: &flint_core::StreamStatus) -> bool {
-    matches!(&stream.state, LogState::Ended { error: Some(_), .. }) && !stream.queued
 }
 
 /// What a member's session says of itself, in a few words.
@@ -254,10 +248,8 @@ pub fn member_status(snapshot: &LogSnapshot) -> String {
     let mut parts = vec![base];
     // The containers past the stream limit are said below, with the limit.
     parts.extend(snapshot.pods.as_ref().and_then(|pods| {
-        let unread = Unread {
-            capped: 0,
-            ..Unread::of(pods)
-        };
+        let mut unread = Unread::of(pods);
+        unread.unread -= pods.capped;
         unread.text()
     }));
     // Containers with no stream at all: what is not read is said, never left out.
@@ -277,8 +269,8 @@ pub fn member_status(snapshot: &LogSnapshot) -> String {
     parts.join(", ")
 }
 
-/// The tab's status from its members': live while any reads, but only in part while something of
-/// any member is not read, and failed once none can.
+/// The tab's status from its members': while any reads, what all of them leave unread decides
+/// ([`Unread::status`]), and it failed once none can read.
 fn combined_status(members: &[Member]) -> TabStatus {
     let mut any = (false, false, false, false);
     for member in members {
@@ -294,8 +286,7 @@ fn combined_status(members: &[Member]) -> TabStatus {
         }
     }
     match any {
-        (_, true, _, _) if unread(members).text().is_some() => TabStatus::Partial,
-        (_, true, _, _) => TabStatus::Live,
+        (_, true, _, _) => unread(members).status(),
         (_, _, true, _) => TabStatus::Retrying,
         (true, _, _, _) => TabStatus::Starting,
         (_, _, _, true) => TabStatus::Ended,

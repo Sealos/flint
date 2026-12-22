@@ -403,7 +403,8 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   (`[crit]`, `CRITICAL:root:`), not in running text, and so do `INFO`, `DEBUG`, `TRACE` and `NOTICE`, which anywhere
   else say nothing about the line. An error field whose whole value is null, empty, false or 0, and "no error
   found", are not errors. One word in brackets may stand between a time and the level, as logback writes its thread
-  (`12:00:00 [main] INFO`); without a time before them, brackets are ordinary text. A level field Flint does not understand never makes a line harmless. When in doubt a line
+  (`12:00:00 [main] INFO`); without a time before them, brackets are ordinary text. A level word
+  in the thread's name does not count when the level follows it. A level field Flint does not understand never makes a line harmless. When in doubt a line
   is an error, or has no level and is counted (UP-48). Timestamps appear and disappear without reloading the
   stream; they show muted, in local time to the millisecond (the toggle's tooltip names the zone), all one width,
   with the full timestamp on hover and in copies and saves, and a dated separator where a day begins. Wrapped lines hang past the timestamp. Searching keeps the highlighting, and the current match
@@ -428,10 +429,13 @@ The full strategy is in [`TESTING.md`](./TESTING.md).
   has several, in a colour of its own. The
   full pod and container are on hover and in copies, and the prefix can be hidden. Pods that start, restart or replace deleted ones are followed without
   reopening the tab. A pod whose stream fails does not stop the others, and the tab shows how many streams are
-  live, failed or over the limit. While some failed or are over the limit, the tab's dot is amber, not green, and its
-  tooltip and the tab list say how many ("Streaming, 1 stream failed"), also while another tab is shown. Retry alone does
-  not clear it ("1 stream being retried"), and the merged tab of a cluster set says it for all its clusters; it is green
-  again once they are read. In a dock too narrow for the counts, a warning sign with the number of streams not read
+  live, failed or not read. A stream is read when its log was opened and it streams, or when it ended cleanly;
+  everything else is not read, and counts once. The tab's dot is green only while everything is read. It shows
+  connecting while the rest only opens for the first time, and amber as soon as a stream failed, was refused,
+  reconnects after an error or waits for a free stream, until that stream is read: Retry alone does not clear it. A
+  container that restarts without an error stays as it was. The tooltip and the tab list say how many ("Streaming,
+  1 stream failed, 2 not read"), also while another tab is shown. The merged tab of a cluster set says the same for all
+  its clusters, and a cluster that has not answered, was refused or reconnects after an error is not read as a whole. In a dock too narrow for the counts, a warning sign with the number of streams not read
   stays on the toolbar and opens the list of streams with Retry, which the "⋯" menu has too. Search, severity, timestamps and selection work as for one pod.
 - Tests: unit, cluster, ui.
 

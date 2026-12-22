@@ -54,11 +54,8 @@ pub struct PodSetStatus {
     pub streams: Vec<StreamStatus>,
     /// Selected containers that have not started yet (following only).
     pub waiting: usize,
-    /// Streams that failed and are opened again, by a retry or because their container restarted,
-    /// but not read yet: a retry alone does not make up for what is missing.
-    pub retrying: usize,
     /// Containers not read because [`PodSetStatus::max_streams`] streams are already running.
-    /// They start as other streams end. Failed streams waiting to be read again are among them.
+    /// They start as other streams end. Streams waiting to be read again are among them.
     pub capped: usize,
     /// Most streams read at once.
     pub max_streams: usize,
@@ -77,6 +74,60 @@ pub struct StreamStatus {
     /// It is to be read again (a retry, or its container restarted) but waits for a slot:
     /// [`PodSetStatus::max_streams`] streams are reading. `state` is still how it ended.
     pub queued: bool,
+    /// Whether its log is read, which `state` alone does not tell: a stream that opens again may
+    /// have failed before, or not.
+    pub reading: Reading,
+}
+
+impl StreamStatus {
+    /// A stream first seen in `state`.
+    pub fn new(source: Arc<LineSource>, uid: impl Into<String>, state: LogState) -> Self {
+        StreamStatus {
+            reading: Reading::default().after(&state),
+            source,
+            uid: uid.into(),
+            state,
+            queued: false,
+        }
+    }
+
+    /// It ended on an error, and is not waiting for its turn to be read again.
+    pub fn has_failed(&self) -> bool {
+        !self.queued && matches!(self.state, LogState::Ended { error: Some(_), .. })
+    }
+}
+
+/// Whether a stream's log is read. A log view is complete only while every stream is, so
+/// everything not known to be read counts as not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Reading {
+    /// It opens for the first time, and nothing went wrong so far.
+    #[default]
+    Opening,
+    /// Its request was opened, or it ended cleanly.
+    Read,
+    /// It failed, was refused, reconnects after an error or waited for a free stream, and was not
+    /// read since.
+    Missing,
+}
+
+impl Reading {
+    /// The same stream once it is in `state`. A stream that starts over without an error (its
+    /// container restarted, or is waiting to) stays as it was: nothing it logged is missing.
+    #[must_use]
+    pub fn after(self, state: &LogState) -> Self {
+        match state {
+            LogState::Streaming | LogState::Ended { error: None, .. } => Reading::Read,
+            // The kubelet's own wait before the next run of a container whose log was read.
+            LogState::Reconnecting { back_off: true, .. } if self == Reading::Read => self,
+            LogState::Ended { error: Some(_), .. }
+            | LogState::Reconnecting { error: Some(_), .. } => Reading::Missing,
+            LogState::Connecting
+            | LogState::Reconnecting { error: None, .. }
+            | LogState::Waiting { .. }
+            | LogState::PodReplaced { .. } => self,
+        }
+    }
 }
 
 impl PodSetStatus {
@@ -85,23 +136,41 @@ impl PodSetStatus {
         self.count(|s| matches!(s, LogState::Streaming))
     }
 
-    /// Streams opening or waiting to reopen.
+    /// Streams opening or waiting to reopen with nothing missing: one that failed before counts in
+    /// [`PodSetStatus::unread`].
     pub fn connecting(&self) -> usize {
-        self.count(|s| {
-            matches!(
-                s,
-                LogState::Connecting | LogState::Reconnecting { .. } | LogState::Waiting { .. }
-            )
-        })
+        self.streams
+            .iter()
+            .filter(|s| s.reading != Reading::Missing)
+            .filter(|s| {
+                matches!(
+                    s.state,
+                    LogState::Connecting | LogState::Reconnecting { .. } | LogState::Waiting { .. }
+                )
+            })
+            .count()
+    }
+
+    /// Streams opening for the first time.
+    pub fn opening(&self) -> usize {
+        self.streams
+            .iter()
+            .filter(|s| !s.queued && s.reading == Reading::Opening)
+            .count()
+    }
+
+    /// Streams that are not read, besides the [`PodSetStatus::failed`] ones: past the stream
+    /// limit, or opening again after an error or a wait. Each counts once.
+    pub fn unread(&self) -> usize {
+        let missing =
+            |s: &&StreamStatus| !s.queued && s.reading == Reading::Missing && !s.has_failed();
+        self.capped + self.streams.iter().filter(missing).count()
     }
 
     /// Streams that ended on an error. One waiting for its turn to be read again counts in
     /// [`PodSetStatus::capped`] instead.
     pub fn failed(&self) -> usize {
-        self.streams
-            .iter()
-            .filter(|s| !s.queued && matches!(s.state, LogState::Ended { error: Some(_), .. }))
-            .count()
+        self.streams.iter().filter(|s| s.has_failed()).count()
     }
 
     /// Streams that ended without one (the container finished, or everything was read).
@@ -153,19 +222,8 @@ struct Key {
 struct Entry {
     key: Key,
     stream: Stream,
-    /// It failed and has not been read since.
-    failed: bool,
-}
-
-impl Entry {
-    /// Takes in how the stream is doing now.
-    fn note_failure(&mut self) {
-        match self.stream.state() {
-            LogState::Ended { error, .. } => self.failed = error.is_some(),
-            LogState::Streaming => self.failed = false,
-            _ => {}
-        }
-    }
+    /// Whether its log is read, brought up to date with every status ([`WorkloadFeed::finish`]).
+    reading: Reading,
 }
 
 /// A request to read one failed stream again: the pod container as the status listed it, so a
@@ -502,7 +560,7 @@ impl WorkloadFeed {
         self.streams.push(Entry {
             key,
             stream,
-            failed: false,
+            reading: Reading::default(),
         });
         self.status_dirty = true;
     }
@@ -531,7 +589,11 @@ impl WorkloadFeed {
                 break;
             };
             let key = waiting.remove(at).expect("found in the queue");
-            self.admit(key);
+            self.admit(key.clone());
+            // It waited, so it is not read until its log opens.
+            if let Some(entry) = self.streams.iter_mut().find(|e| e.key == key) {
+                entry.reading = Reading::Missing;
+            }
         }
         // What could not start keeps its place, ahead of anything queued meanwhile.
         waiting.append(&mut self.queue);
@@ -586,6 +648,7 @@ impl WorkloadFeed {
                     uid: e.key.uid.clone(),
                     state: e.stream.state().clone(),
                     queued: self.queue.contains(&e.key),
+                    reading: e.reading,
                 };
                 (order, status)
             })
@@ -614,11 +677,6 @@ impl WorkloadFeed {
             pods: self.known.len(),
             streams: streams.into_iter().map(|(_, s)| s).collect(),
             waiting,
-            retrying: self
-                .streams
-                .iter()
-                .filter(|e| e.failed && !e.stream.is_done())
-                .count(),
             capped: self.queue.len(),
             max_streams: self.config.max_streams,
         }
@@ -629,7 +687,9 @@ impl WorkloadFeed {
         out.set_state(&self.state);
         if self.status_dirty {
             self.status_dirty = false;
-            self.streams.iter_mut().for_each(Entry::note_failure);
+            for entry in &mut self.streams {
+                entry.reading = entry.reading.after(entry.stream.state());
+            }
             out.set_pods(Arc::new(self.status()));
         }
     }
@@ -1415,17 +1475,45 @@ mod tests {
             .until(|s| {
                 let pods = pods_of(s);
                 assert!(
-                    pods.capped == 1 || pods.retrying == 1 || {
-                        let a = stream_of(&pods, "web-a");
-                        !a.queued && a.state == LogState::Streaming
-                    },
+                    pods.unread() == 1 || stream_of(&pods, "web-a").reading == Reading::Read,
                     "never complete before it reads: {pods:?}"
                 );
                 let a = stream_of(&pods_of(s), "web-a").clone();
                 !a.queued && a.state == LogState::Streaming
             })
             .await;
-        assert_eq!((pods_of(&s).capped, pods_of(&s).retrying), (0, 0));
+        assert_eq!((pods_of(&s).capped, pods_of(&s).unread()), (0, 0));
+    }
+
+    // covers UP-45: what a stream's state says of whether its log is read, given what it was before.
+    #[test]
+    fn only_an_opened_or_cleanly_ended_stream_is_read() {
+        use Reading::{Missing, Opening, Read};
+        let ended = |error: Option<&str>| LogState::Ended {
+            error: error.map(str::to_owned),
+            hop: FailedHop::Unknown,
+            pod_deleted: false,
+        };
+        let reconnecting = |error: Option<&str>, back_off| LogState::Reconnecting {
+            error: error.map(str::to_owned),
+            hop: FailedHop::Unknown,
+            attempt: 1,
+            back_off,
+        };
+        // The state, and what a stream that was opening, read or missing is in it.
+        for (state, after) in [
+            (LogState::Streaming, [Read, Read, Read]),
+            (ended(None), [Read, Read, Read]),
+            (ended(Some("no")), [Missing, Missing, Missing]),
+            (reconnecting(Some("no"), false), [Missing, Missing, Missing]),
+            (reconnecting(None, false), [Opening, Read, Missing]),
+            (reconnecting(None, true), [Opening, Read, Missing]),
+            (reconnecting(Some("no"), true), [Missing, Read, Missing]),
+            (LogState::Connecting, [Opening, Read, Missing]),
+        ] {
+            let got = [Opening, Read, Missing].map(|before| before.after(&state));
+            assert_eq!(got, after, "{state:?}");
+        }
     }
 
     // covers UP-45
