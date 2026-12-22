@@ -476,12 +476,15 @@ impl Plan {
         });
     }
 
-    /// Every member as the plan draws it, in run order.
+    /// Every member as the plan draws it, each with its place in the run. They stay in the order
+    /// they were planned in, whichever goes first: a row never moves from under the pointer, so a
+    /// second click asks for the same cluster again.
     pub(in crate::ui) fn rows(&self) -> Vec<PlanRow> {
         let shared = shared_change(&self.acting());
-        let mut place = 0;
-        self.lines
+        let runs_on = self.runs_on();
+        self.order
             .iter()
+            .filter_map(|cluster| self.lines.iter().find(|line| line.cluster == *cluster))
             .map(|line| {
                 let mut row = PlanRow {
                     cluster: line.cluster.clone(),
@@ -505,8 +508,8 @@ impl Plan {
                     ..
                 } = &line.verdict
                 {
-                    place += 1;
-                    row.place = Some(place);
+                    let at = runs_on.iter().position(|cluster| *cluster == line.cluster);
+                    row.place = at.map(|at| at + 1);
                     if shared.is_none() {
                         row.change = change.join(" ");
                     }
@@ -514,7 +517,7 @@ impl Plan {
                     row.diff = diff.iter().take(DIFF_SHOWN).cloned().collect();
                     row.cut = diff_cut(diff).map(|more| {
                         format!(
-                            "… {} not shown here. View Full Diff below shows them all.",
+                            "… {} not shown here. View Full Diff shows them all.",
                             line_count(more)
                         )
                     });
@@ -587,11 +590,12 @@ impl Plan {
             return (nothing_to_run(choice, &self.object, &self.lines), 0);
         }
         let name = confirm::title_name(&single_line(&self.object.name));
-        let mut text = self.intro();
+        // As it is drawn: the order leads, and the sentence after it goes by it.
+        let mut text = vec![self.order_text()];
+        text.extend(self.intro());
         text.push(String::new());
         text.extend(self.rows().iter().flat_map(PlanRow::lines));
         text.push(String::new());
-        text.push(self.order_text());
         let pinned = pinned_lines(&self.object);
         let count = pinned.len();
         text.extend(pinned);
@@ -752,6 +756,11 @@ impl RunAbout {
         confirm::title_name(&single_line(&self.object.name))
     }
 
+    /// The object, a line for each part, as a plan pins it.
+    pub(in crate::ui) fn pinned(&self) -> Vec<String> {
+        pinned_lines(&self.object)
+    }
+
     /// The whole object: "deployments.apps web in namespace demo".
     fn object_text(&self) -> String {
         let object = &self.object;
@@ -775,25 +784,34 @@ impl RunAbout {
             FleetAction::Delete => format!("Deleting {name}"),
             _ => format!("Restarting {name}"),
         };
-        let acting = clusters(lines.iter().filter(|l| !l.outcome.left_out()).count());
+        let acting = lines.iter().filter(|l| !l.earlier && !l.outcome.left_out());
+        let acting = clusters(acting.count());
         match self.pause {
             true => format!("{doing} on 1 of {acting}, then pausing"),
             false => format!("{doing} on {acting}"),
         }
     }
 
-    /// The title once it has ended: how, then what was done and on how many of all its clusters.
+    /// The title once it has ended: how, then what was done and on how many of all its clusters. What
+    /// is not known to have been done, or was done otherwise, is not counted as done.
     fn done(&self, lines: &[ResultLine], stopped: bool) -> String {
-        let any = |f: fn(&Outcome) -> bool| lines.iter().any(|l| f(&l.outcome));
-        let how = if any(Outcome::failed) {
+        let count = |f: fn(&Outcome) -> bool| lines.iter().filter(|l| f(&l.outcome)).count();
+        let (maybe, altered) = (count(Outcome::maybe_written), count(Outcome::altered));
+        let how = if altered > 0
+            || count(|o| matches!(o, Outcome::Failed(_) | Outcome::RolloutFailed(_))) > 0
+        {
             "Failed"
-        } else if any(|o| matches!(o, Outcome::Unknown { .. })) {
+        } else if maybe > 0 {
             "Unclear"
+        } else if count(|o| matches!(o, Outcome::RolloutUnconfirmed(_) | Outcome::Unknown { .. }))
+            > 0
+        {
+            "Not confirmed"
         } else if stopped {
             "Stopped"
         } else if paused(lines) {
             "Paused"
-        } else if any(|o| matches!(o, Outcome::Refused(_) | Outcome::NotTried(_))) {
+        } else if ended_badly(lines, stopped) {
             "Incomplete"
         } else {
             "Finished"
@@ -805,8 +823,27 @@ impl RunAbout {
             FleetAction::Delete => format!("requested deletion of {name}"),
             _ => format!("restarted {name}"),
         };
-        let written = written(lines);
-        format!("{how}: {did} on {written} of {}", clusters(lines.len()))
+        let mut title = format!(
+            "{how}: {did}{} on {} of {}",
+            if maybe > 0 { ", confirmed" } else { "" },
+            count(Outcome::written),
+            clusters(lines.len())
+        );
+        if maybe > 0 {
+            title.push_str(&format!(", {maybe} {}", self.maybe_words()));
+        }
+        if altered > 0 {
+            title.push_str(&format!(", {altered} {ALTERED}"));
+        }
+        title
+    }
+
+    /// What is said of a cluster that may or may not have taken its write.
+    fn maybe_words(&self) -> &'static str {
+        match self.is_delete() {
+            true => "may have been deleted",
+            false => "may have changed",
+        }
     }
 
     /// What the strip names once it has ended: "Restart of deployments.apps web in namespace demo".
@@ -821,75 +858,107 @@ impl RunAbout {
     }
 }
 
-/// How many members were written, however their rollout then went.
-fn written(lines: &[ResultLine]) -> usize {
-    lines.iter().filter(|l| l.outcome.written()).count()
-}
+/// What is said of a cluster that took the write and stored something else.
+const ALTERED: &str = "changed otherwise than asked";
 
 /// Whether the run ended at its pause.
 pub(in crate::ui) fn paused(lines: &[ResultLine]) -> bool {
     lines.iter().any(|l| l.outcome == Outcome::NotTried(PAUSED))
 }
 
-/// What the results dialog says above its lines: while the run goes, how it goes and how it stops;
-/// once it has ended, only how it ended.
-pub(in crate::ui) fn run_dialog(
+/// What the results say under their lines: while the run goes, how it goes and how it stops; once
+/// it has ended, only what its end leaves behind.
+pub(in crate::ui) fn run_notes(
     about: &RunAbout,
     lines: &[ResultLine],
     finished: bool,
     stopped: bool,
-) -> DialogText {
-    let mut text = vec![format!("Object: {}", about.object_text())];
-    let title = if finished {
-        let written = written(lines);
-        if about.is_delete() && written > 0 {
-            text.push(
-                "Flint did not wait for removal: an object held by a finalizer may still be there."
+) -> Vec<String> {
+    if !finished {
+        return vec![
+            match about.wait {
+                Some(wait) => format!(
+                    "One cluster at a time, each waiting for its rollout to finish, up to {}; \
+                     the first failure stops the rest.",
+                    wait_text(wait)
+                ),
+                None if about.is_delete() => "One cluster at a time, without waiting for \
+                                              removal; the first failure stops the rest."
                     .to_owned(),
-            );
-        }
-        if ended_badly(lines, stopped) && written > 0 {
-            text.push(match about.is_delete() {
-                true => "Deletions already requested stay requested.".to_owned(),
-                false => "Clusters already changed stay changed.".to_owned(),
-            });
-        }
-        if paused(lines) {
-            text.push(
-                "Continue reviews the rest again, as they are by then, and asks again before \
-                 anything is written there."
-                    .to_owned(),
-            );
-        }
-        about.done(lines, stopped)
-    } else {
-        text.push(match about.wait {
-            Some(wait) => format!(
-                "One cluster at a time, each waiting for its rollout to finish, up to {}; the \
-                 first failure stops the rest.",
-                wait_text(wait)
-            ),
-            None if about.is_delete() => "One cluster at a time, without waiting for removal; \
-                                          the first failure stops the rest."
-                .to_owned(),
-            None => "One cluster at a time; the first failure stops the rest.".to_owned(),
-        });
-        text.push("Closing this only hides it: Show Fleet Run Report opens it again.".to_owned());
-        text.push(
+                None => "One cluster at a time; the first failure stops the rest.".to_owned(),
+            },
+            "Closing this only hides it: Show Fleet Run Report opens it again.".to_owned(),
             "It stops before the next cluster once you stop it, a cluster's connection changes \
              or this window closes."
                 .to_owned(),
+        ];
+    }
+    let any = |f: fn(&Outcome) -> bool| lines.iter().any(|l| f(&l.outcome));
+    let maybe = any(Outcome::maybe_written);
+    let touched = maybe || any(Outcome::written) || any(Outcome::altered);
+    let mut notes = Vec::new();
+    if about.is_delete() && touched {
+        notes.push(
+            "Flint did not wait for removal: an object held by a finalizer may still be there."
+                .to_owned(),
         );
-        about.going(lines)
+    }
+    if ended_badly(lines, stopped) && touched {
+        notes.push(match about.is_delete() {
+            true => "Deletions already requested stay requested.".to_owned(),
+            false => "Clusters already changed stay changed.".to_owned(),
+        });
+    }
+    if maybe {
+        notes.push(
+            "Look at a cluster that may have changed before anything else is done there: Flint \
+             does not send its change again."
+                .to_owned(),
+        );
+    }
+    if paused(lines) {
+        notes.push(
+            "Continue reviews the rest again, as they are by then, and asks again before \
+             anything is written there."
+                .to_owned(),
+        );
+    }
+    notes
+}
+
+/// What the results dialog says: its title and, as its label, the whole report, whose last lines,
+/// as many as the second value, are the object. The rest is drawn by its content.
+pub(in crate::ui) fn run_dialog(
+    about: &RunAbout,
+    lines: &[ResultLine],
+    finished: bool,
+    stopped: Option<&str>,
+) -> (DialogText, usize) {
+    let title = match finished {
+        true => about.done(lines, stopped.is_some()),
+        false => about.going(lines),
     };
-    DialogText {
+    let mut text = Vec::new();
+    if finished {
+        text.push(summary(about, lines, stopped));
+    }
+    let current = current(lines, finished);
+    let rows = lines.iter().enumerate();
+    text.extend(rows.map(|(i, line)| line.text(current == Some(i))));
+    text.extend(run_notes(about, lines, finished, stopped.is_some()));
+    let pinned = about.pinned();
+    let count = pinned.len();
+    text.push(String::new());
+    text.extend(pinned);
+    let dialog = DialogText {
         title,
         text: text.join("\n"),
         ok: "Close".to_owned(),
         cancel: String::new(),
         id: "fleet-run-description",
         default_cancel: false,
-    }
+    };
+    (dialog, count)
 }
 
 /// How one member's part of a run stands.
@@ -897,6 +966,8 @@ pub(in crate::ui) fn run_dialog(
 pub(in crate::ui) enum Outcome {
     /// Its turn has not come.
     Waiting,
+    /// The run pauses before it: it gets no turn in this run.
+    AfterPause,
     /// Changed, and the run waits for its rollout.
     RollingOut,
     Done,
@@ -930,7 +1001,7 @@ pub(in crate::ui) enum Outcome {
 }
 
 impl Outcome {
-    /// Whether the cluster accepted its write.
+    /// Whether the cluster is known to have taken its write as reviewed, however its rollout went.
     fn written(&self) -> bool {
         match self {
             Outcome::RollingOut
@@ -939,16 +1010,30 @@ impl Outcome {
             | Outcome::RolledOut
             | Outcome::NotAwaited
             | Outcome::RolloutFailed(_)
-            | Outcome::RolloutUnconfirmed(_)
-            | Outcome::Altered(_) => true,
+            | Outcome::RolloutUnconfirmed(_) => true,
             Outcome::Unknown { changed, .. } => *changed,
             Outcome::Waiting
+            | Outcome::AfterPause
+            | Outcome::Altered(_)
             | Outcome::Failed(_)
             | Outcome::MaybeChanged(_)
             | Outcome::Refused(_)
             | Outcome::Unchosen
             | Outcome::NotTried(_) => false,
         }
+    }
+
+    /// Whether the cluster may have taken its write, which nothing confirmed.
+    fn maybe_written(&self) -> bool {
+        matches!(
+            self,
+            Outcome::MaybeChanged(_) | Outcome::Unknown { changed: false, .. }
+        )
+    }
+
+    /// Whether the cluster took its write and stored something else.
+    fn altered(&self) -> bool {
+        matches!(self, Outcome::Altered(_))
     }
 
     /// Whether it stopped the run.
@@ -983,6 +1068,44 @@ pub(in crate::ui) struct ResultLine {
     pub cluster: String,
     pub shown: String,
     pub outcome: Outcome,
+    /// How it ended in the run this one continues: this run does not touch it.
+    pub earlier: bool,
+}
+
+impl ResultLine {
+    /// The line in words. `current`: it is this member's turn.
+    pub(in crate::ui) fn text(&self, current: bool) -> String {
+        format!("{}: {}", self.shown, self.says(current))
+    }
+
+    /// What it says after the member's name.
+    pub(in crate::ui) fn says(&self, current: bool) -> String {
+        let said = outcome_text(&self.outcome, current);
+        match self.earlier {
+            true => format!("{said} (in the earlier run)"),
+            false => said,
+        }
+    }
+}
+
+/// The lines of a run that continues the ended one of `ended`: how each cluster ended there, for
+/// those this one does not run again, then `lines`. A report then covers every cluster of both.
+pub(in crate::ui) fn continued(ended: &[ResultLine], lines: Vec<ResultLine>) -> Vec<ResultLine> {
+    let again = |line: &&ResultLine| lines.iter().all(|new| new.cluster != line.cluster);
+    let mut all: Vec<ResultLine> = ended.iter().filter(again).cloned().collect();
+    for line in &mut all {
+        line.earlier = true;
+    }
+    all.extend(lines);
+    all
+}
+
+/// Says of each member after the first that acts that the run pauses before it.
+pub(in crate::ui) fn pause_after_first(lines: &mut [ResultLine]) {
+    let acting = lines.iter_mut().filter(|l| l.outcome == Outcome::Waiting);
+    for line in acting.skip(1) {
+        line.outcome = Outcome::AfterPause;
+    }
 }
 
 /// The results before the run has heard from any member.
@@ -996,13 +1119,17 @@ pub(in crate::ui) fn result_lines(plan: &[PlanLine]) -> Vec<ResultLine> {
                 Verdict::Refused(why) => Outcome::Refused(why.clone()),
                 Verdict::Unchosen => Outcome::Unchosen,
             },
+            earlier: false,
         })
         .collect()
 }
 
 /// Records how `result`'s member ended. A member the plan left out keeps why.
 pub(in crate::ui) fn record(lines: &mut [ResultLine], result: &FleetResult) {
-    let Some(line) = lines.iter_mut().find(|l| l.cluster == result.cluster) else {
+    let Some(line) = lines
+        .iter_mut()
+        .find(|l| !l.earlier && l.cluster == result.cluster)
+    else {
         return;
     };
     line.outcome = match &result.status {
@@ -1056,7 +1183,7 @@ fn rollout_failure(failure: &RolloutFailure) -> Outcome {
         RolloutFailure::Failed(_) => Outcome::RolloutFailed(single_line(&failure.to_string())),
         // Not the write's wording: the change was made, only the check of it failed.
         RolloutFailure::Unread(error) => Outcome::RolloutUnconfirmed(format!(
-            "its rollout could not be checked: {}",
+            "it could not be checked: {}",
             single_line(&error.to_string())
         )),
         other => Outcome::RolloutUnconfirmed(single_line(&other.to_string())),
@@ -1068,6 +1195,7 @@ pub(in crate::ui) fn outcome_text(outcome: &Outcome, current: bool) -> String {
     match outcome {
         Outcome::Waiting if current => "running…".to_owned(),
         Outcome::Waiting => "waiting".to_owned(),
+        Outcome::AfterPause => "not in this run: it pauses before this cluster".to_owned(),
         Outcome::RollingOut => "waiting for rollout…".to_owned(),
         Outcome::Done => "done".to_owned(),
         Outcome::DeletionRequested => "deletion requested".to_owned(),
@@ -1076,8 +1204,9 @@ pub(in crate::ui) fn outcome_text(outcome: &Outcome, current: bool) -> String {
             "changed; the run was stopped before its rollout finished".to_owned()
         }
         Outcome::Failed(why) | Outcome::MaybeChanged(why) => format!("failed: {why}"),
-        Outcome::RolloutFailed(why) | Outcome::RolloutUnconfirmed(why) => {
-            format!("changed, then failed: {why}")
+        Outcome::RolloutFailed(why) => format!("changed, then failed: {why}"),
+        Outcome::RolloutUnconfirmed(why) => {
+            format!("changed; its rollout is not confirmed: {why}")
         }
         Outcome::Altered(why) => format!("changed, but not as reviewed: {why}"),
         Outcome::Refused(why) => format!("left out: {why}"),
@@ -1091,7 +1220,7 @@ pub(in crate::ui) fn outcome_text(outcome: &Outcome, current: bool) -> String {
 pub(in crate::ui) fn ended(lines: &mut [ResultLine]) {
     for line in lines {
         line.outcome = match line.outcome {
-            Outcome::Waiting => Outcome::Unknown {
+            Outcome::Waiting | Outcome::AfterPause => Outcome::Unknown {
                 changed: false,
                 why: "Flint can't tell whether this cluster was changed",
             },
@@ -1115,6 +1244,7 @@ const PAUSED: &str = "not tried: the run paused after its first cluster";
 pub(in crate::ui) fn stop_took_effect(lines: &[ResultLine]) -> bool {
     lines
         .iter()
+        .filter(|l| !l.earlier)
         .any(|l| matches!(l.outcome, Outcome::NotAwaited | Outcome::NotTried(STOPPED)))
 }
 
@@ -1152,12 +1282,13 @@ pub(in crate::ui) fn summary(
         _ => "changed",
     };
     let count = |f: fn(&Outcome) -> bool| lines.iter().filter(|l| f(&l.outcome)).count();
+    let maybe = count(Outcome::maybe_written);
+    // With a cluster nobody knows of, the count is of those known, and says so.
+    let what = if maybe > 0 { "confirmed" } else { what };
     let parts = [
+        (maybe, about.maybe_words()),
+        (count(Outcome::altered), ALTERED),
         (count(|o| matches!(o, Outcome::Failed(_))), "failed"),
-        (
-            count(|o| matches!(o, Outcome::MaybeChanged(_))),
-            "failed and may have changed",
-        ),
         (
             count(|o| matches!(o, Outcome::RolloutFailed(_))),
             "rollout failed",
@@ -1166,20 +1297,16 @@ pub(in crate::ui) fn summary(
             count(|o| matches!(o, Outcome::RolloutUnconfirmed(_))),
             "rollout not confirmed",
         ),
-        (
-            count(|o| matches!(o, Outcome::Altered(_))),
-            "not as reviewed",
-        ),
         (count(|o| *o == Outcome::NotAwaited), "rollout not awaited"),
-        (count(|o| matches!(o, Outcome::Unknown { .. })), "unknown"),
         (
-            count(|o| matches!(o, Outcome::NotTried(_) | Outcome::Waiting)),
-            "not tried",
+            count(|o| matches!(o, Outcome::Unknown { changed: true, .. })),
+            "rollout unknown",
         ),
+        (count(|o| matches!(o, Outcome::NotTried(_))), "not tried"),
         (count(|o| matches!(o, Outcome::Refused(_))), "left out"),
         (count(|o| *o == Outcome::Unchosen), "left out by you"),
     ];
-    let mut said = format!("{} of {} {what}", written(lines), lines.len());
+    let mut said = format!("{} of {} {what}", count(Outcome::written), lines.len());
     for (n, what) in parts.iter().filter(|(n, _)| *n > 0) {
         said.push_str(&format!(", {n} {what}"));
     }
@@ -1213,12 +1340,14 @@ pub(in crate::ui) fn strip_text(
     if let Some(why) = stopped {
         return format!("{title}: stopping after the current cluster ({why})…");
     }
-    let acting = lines.iter().filter(|l| !l.outcome.left_out()).count();
+    // This run's own clusters: not those of the one it continues, nor those after its pause.
+    let own =
+        |l: &&ResultLine| !l.earlier && !l.outcome.left_out() && l.outcome != Outcome::AfterPause;
+    let acting = lines.iter().filter(own).count();
     let ended = lines
         .iter()
-        .filter(|l| {
-            !l.outcome.left_out() && !matches!(l.outcome, Outcome::Waiting | Outcome::RollingOut)
-        })
+        .filter(own)
+        .filter(|l| !matches!(l.outcome, Outcome::Waiting | Outcome::RollingOut))
         .count();
     match current(lines, false) {
         Some(i) => format!(

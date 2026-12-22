@@ -188,8 +188,8 @@ impl ObjectGuard {
 /// Reads the marks of the clusters a confirmation is about.
 type Marks = dyn Fn(&App) -> Vec<ClusterMark>;
 
-/// What a dialog says now, read from its content on every frame: its id, its pinned lines and which
-/// key cancels stay as it opened. `None` once the content is gone, which this must not keep alive:
+/// What a dialog whose content draws its text says now, read from that content on every frame: its
+/// id, its pinned lines and which key cancels stay as it opened. `None` once the content is gone, which this must not keep alive:
 /// then it says what it opened with.
 pub(in crate::ui) type Words = Rc<dyn Fn(&App) -> Option<DialogText>>;
 
@@ -217,13 +217,14 @@ struct Guards {
     shown: Rc<confirm_keys::Shown>,
 }
 
-/// [`open_with`] for a report that says what `words` does now, while it is open. `on_closed` runs
+/// [`open_with`] for a report whose `content` draws it: it says what `words` does now, while it is
+/// open, and only its last `pinned` lines, which must not change, are drawn from it. `on_closed` runs
 /// synchronously when it is answered or dismissed (Close, Escape or Enter), ahead of any exit
 /// animation that keeps the content alive.
 pub(in crate::ui) fn open_report(
     window: &mut Window,
     cx: &mut App,
-    dialog: DialogText,
+    (dialog, pinned): (DialogText, usize),
     words: Words,
     content: AnyView,
     on_closed: impl Fn() + 'static,
@@ -231,13 +232,14 @@ pub(in crate::ui) fn open_report(
     let guards = Guards {
         closed: Some(Rc::new(on_closed)),
         words: Some(words),
+        text_in_content: true,
         ..Guards::default()
     };
     open_dialog(
         window,
         cx,
         dialog,
-        0,
+        pinned,
         Some(content),
         None,
         guards,
@@ -472,7 +474,11 @@ fn open_dialog(
     };
     let (scrolling, target) = split_pinned(&dialog.text, pinned);
     let fitted = Rc::new(RefCell::new(FittedTarget::new(target)));
-    let scrolling = SharedString::from(scrolling);
+    // What the content draws is not drawn here too.
+    let scrolling = match text_in_content {
+        true => SharedString::default(),
+        false => SharedString::from(scrolling),
+    };
     let scroll = ScrollHandle::new();
     let text_focus = cx.focus_handle();
     let target_height = Rc::new(Cell::new(px(0.)));
@@ -517,11 +523,6 @@ fn open_dialog(
             viewport * DESCRIPTION_MAX_SHARE
         };
         // What a pinned line had to shorten is here in full, in the text that scrolls.
-        let scrolling = match (text_in_content, &words) {
-            (true, _) => SharedString::default(),
-            (false, Some(_)) => split_pinned(&dialog.text, pinned).0.into(),
-            (false, None) => scrolling.clone(),
-        };
         let body = fitted.borrow().scrolling_text(&scrolling);
         let text_area = scroll_area(
             "confirm-text",
@@ -1236,7 +1237,7 @@ pub(in crate::ui) fn scroll_area(
 /// `taken`: at least a few lines, and at most half the window.
 pub(in crate::ui) fn height_left(window: &Window, taken: f32) -> Pixels {
     let height = window.viewport_size().height;
-    (height - px(taken)).min(height * 0.5).max(px(72.))
+    (height - px(taken)).min(height * 0.5).max(px(64.))
 }
 
 pub(super) fn scroll_by_key(

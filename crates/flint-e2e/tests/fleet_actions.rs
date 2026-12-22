@@ -1784,6 +1784,31 @@ async fn a_rollout_that_does_not_finish_in_time_stops_the_run() {
     assert_eq!(real_writes(fleet.server("b")), 0);
 }
 
+// covers #1465: an object read back that does not say how its rollout stands is not a finished
+// rollout: the run stops, and says that this one is not confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollout_that_cannot_be_judged_stops_the_run() {
+    let fleet = Fleet::start_rolling().await;
+    let preview = fleet.preview(FleetAction::RolloutRestart).await;
+    let (run, mut heard) = fleet.start_run(preview, FleetCancel::new());
+    until_waiting(&mut heard, "a").await;
+    let a = fleet.server("a");
+    let mut unreadable = live(a);
+    unreadable["status"] = serde_json::json!({"replicas": "many"});
+    a.set_object(&deployments(), unreadable);
+    let results = ends(&tokio::time::timeout(WAIT, run).await.unwrap().unwrap());
+    assert!(
+        matches!(
+            &results[0],
+            FleetStatus::RolloutFailed(RolloutFailure::Unread(error))
+                if error.to_string().contains("does not say how the rollout stands")
+        ),
+        "{results:?}"
+    );
+    assert_eq!(results[1..], [AFTER_FAILURE, AFTER_FAILURE]);
+    assert_eq!(real_writes(fleet.server("b")), 0);
+}
+
 // covers #871: a spec changed again while the rollout is awaited (a GitOps revert, say) is not
 // taken for this change rolling out: the member fails and the run stops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

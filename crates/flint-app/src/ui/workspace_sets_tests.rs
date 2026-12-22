@@ -2864,8 +2864,12 @@ async fn a_stopped_fleet_run_continues_with_the_rest_after_a_new_review(cx: &mut
     let continues = |cx: &mut TestAppContext| t.workspace.read_with(cx, fleet_view::can_continue);
     assert!(!continues(cx));
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "1 of 1 changed.")
-        .await;
+    t.wait_for_label(
+        cx,
+        "fleet-summary",
+        "2 of 2 changed, 1 rollout not awaited.",
+    )
+    .await;
     assert_eq!(row.beta_writes.load(Ordering::SeqCst), 3);
     assert_eq!(row.alpha_writes.load(Ordering::SeqCst), 2);
     assert!(!continues(cx), "nothing is left");
@@ -2897,7 +2901,7 @@ async fn a_canary_runs_first_and_the_rest_waits_for_a_new_review(cx: &mut TestAp
     offer_fleet_restart(cx, t).await;
     let order = |cx: &mut TestAppContext| t.label(cx, "fleet-plan-order").unwrap();
     assert_eq!(order(cx), "Runs on: kind-alpha, kind-beta");
-    t.click(cx, ("fleet-run-first", 1usize));
+    t.click(cx, "fleet-run-first-kind-beta");
     assert_eq!(order(cx), "Runs on: kind-beta, kind-alpha");
     t.click(cx, "fleet-plan-pause");
     assert_eq!(
@@ -2936,9 +2940,16 @@ async fn a_canary_runs_first_and_the_rest_waits_for_a_new_review(cx: &mut TestAp
         "a new dry run, and no write before its OK"
     );
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "1 of 1 changed.")
+    t.wait_for_label(cx, "fleet-summary", "2 of 2 changed.")
         .await;
     assert_eq!(writes(), (3, 2));
+    // The canary is still in the report, which now covers both clusters.
+    let line = |cx: &mut TestAppContext, i: usize| t.label(cx, ("fleet-result", i));
+    assert_eq!(
+        line(cx, 0).as_deref(),
+        Some("kind-beta: rolled out (in the earlier run)")
+    );
+    assert_eq!(line(cx, 1).as_deref(), Some("kind-alpha: rolled out"));
 }
 
 // covers #1465, UP-100: each cluster's row in the plan names its server.
@@ -2958,13 +2969,18 @@ async fn the_fleet_plan_names_each_clusters_server(cx: &mut TestAppContext) {
     }
 }
 
-/// Five members, as a plan that writes each and says a long warning of it.
+/// A cluster's name about as long as a cloud's own.
+fn long_name(name: &str) -> String {
+    format!("example-provider-region-1-000000000000-cluster-payments-production-{name}")
+}
+
+/// Five members with long names, as a plan that writes each and says a long warning of it.
 fn five_members() -> Vec<crate::ui::fleet_plan::PlanLine> {
     use crate::ui::fleet_plan::{PlanLine, Verdict};
     ["one", "two", "three", "four", "five"]
         .map(|name| PlanLine {
-            cluster: format!("cluster-{name}"),
-            shown: format!("cluster-{name}"),
+            cluster: long_name(name),
+            shown: long_name(name),
             server: Some(format!("https://{name}.example.invalid:6443")),
             verdict: Verdict::Acts {
                 change: vec!["Replaces its pods.".to_owned()],
@@ -3034,13 +3050,9 @@ fn assert_rows_scroll_beside(
     all_in_reach(cx);
 }
 
-// covers #1465, UP-100: at the smallest window a plan of five clusters, each with a long warning,
-// keeps the object, the run order, the pause and the buttons in sight; its rows scroll.
-#[gpui_kit::test]
-async fn a_fleet_plan_keeps_its_target_and_buttons_at_the_smallest_window(cx: &mut TestAppContext) {
+/// Opens the plan of [`five_members`] at the smallest window.
+fn open_five_member_plan(cx: &mut TestAppContext, t: &TestWorkspace) {
     use crate::ui::write_binding::ConnectionGuard;
-    let dir = tempfile::tempdir().unwrap();
-    let t = &open_quiet_workspace(cx, dir.path()).await;
     let plan = five_member_plan();
     cx.update_window(t.window, |_, window, cx| {
         let (text, pinned) = plan.dialog();
@@ -3055,14 +3067,146 @@ async fn a_fleet_plan_keeps_its_target_and_buttons_at_the_smallest_window(cx: &m
     })
     .unwrap();
     settle_at(cx, t, crate::ui::workspace::MIN_WINDOW_SIZE);
+}
+
+// covers #1465, UP-100: at the smallest window a plan of five clusters with long names, each with a
+// long warning, keeps the object, the run order, the pause and the buttons in sight, also once it
+// pauses; its rows scroll.
+#[gpui_kit::test]
+async fn a_fleet_plan_keeps_its_target_and_buttons_at_the_smallest_window(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = &open_quiet_workspace(cx, dir.path()).await;
+    open_five_member_plan(cx, t);
     let controls = [
         "confirm-target",
-        "fleet-plan-order",
+        "fleet-plan-order-area",
         "fleet-plan-pause",
         "ok",
         "cancel",
     ];
     assert_rows_scroll_beside(cx, t, "fleet-plan-rows", "fleet-plan-row", &controls);
+    t.click(cx, "fleet-plan-pause");
+    t.click(cx, "fleet-plan-order-area");
+    t.press(cx, "home");
+    settle_at(cx, t, crate::ui::workspace::MIN_WINDOW_SIZE);
+    let bottom = gpui_kit::px(crate::ui::workspace::MIN_WINDOW_SIZE.1);
+    for control in controls {
+        let at = t.find(cx, control).unwrap().bounds();
+        assert!(at.bottom() <= bottom, "{control}: {at:?}");
+    }
+}
+
+// covers #1442: a cluster's Run First, reached by Tab, is scrolled into view, and keeps the focus
+// once pressed: pressing it again changes nothing.
+#[gpui_kit::test]
+async fn run_first_is_in_view_and_keeps_its_focus(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = &open_quiet_workspace(cx, dir.path()).await;
+    open_five_member_plan(cx, t);
+    let last = gpui_kit::SharedString::from(format!("fleet-run-first-{}", long_name("five")));
+    let focused = |cx: &mut TestAppContext| t.find(cx, last.clone()).unwrap().focused();
+    for _ in 0..16 {
+        if focused(cx) == Some(true) {
+            break;
+        }
+        t.press(cx, "tab");
+    }
+    settle_at(cx, t, crate::ui::workspace::MIN_WINDOW_SIZE);
+    assert_eq!(focused(cx), Some(true));
+    let area = t.find(cx, "fleet-plan-rows").unwrap().bounds();
+    let button = t.find(cx, last.clone()).unwrap().bounds();
+    assert!(
+        button.origin.y >= area.origin.y && button.bottom() <= area.bottom(),
+        "{button:?} in {area:?}"
+    );
+    for _ in 0..2 {
+        t.press(cx, "space");
+        let order = t.label(cx, "fleet-plan-order").unwrap();
+        let first = format!("Runs on: {}, {}", long_name("five"), long_name("one"));
+        assert!(order.starts_with(&first), "{order}");
+        assert_eq!(focused(cx), Some(true));
+    }
+}
+
+// covers #1442: the second click of a double click on Run First asks for the same cluster again.
+#[gpui_kit::test]
+async fn a_double_click_on_run_first_moves_one_cluster(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    offer_fleet_restart(cx, t).await;
+    for _ in 0..2 {
+        cx.update_window(t.window, |_, window, cx| {
+            window.render_frame(cx);
+            let at = window.find("fleet-run-first-kind-beta").bounds().center();
+            for click_count in [1, 2] {
+                let (button, modifiers) = (gpui_kit::MouseButton::Left, Modifiers::default());
+                let down = gpui_kit::MouseDownEvent {
+                    button,
+                    position: at,
+                    modifiers,
+                    click_count,
+                    first_mouse: false,
+                };
+                window.dispatch_event(gpui_kit::PlatformInput::MouseDown(down), cx);
+                let up = gpui_kit::MouseUpEvent {
+                    button,
+                    position: at,
+                    modifiers,
+                    click_count,
+                };
+                window.dispatch_event(gpui_kit::PlatformInput::MouseUp(up), cx);
+                window.render_frame(cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            t.label(cx, "fleet-plan-order").as_deref(),
+            Some("Runs on: kind-beta, kind-alpha")
+        );
+    }
+}
+
+// covers #1442: a run that would not write exactly the plan's clusters, in its order, does not
+// follow it, which keeps it from starting.
+#[gpui_kit::test]
+async fn a_preview_that_differs_from_the_plan_does_not_follow_it(cx: &mut TestAppContext) {
+    use crate::ui::fleet_plan::{Plan, plan_lines};
+    use flint_core::fleet::{FleetAction, FleetObject, FleetPlan};
+    let dir = tempfile::tempdir().unwrap();
+    let row = open_beta_row(cx, dir.path()).await;
+    let t = &row.t;
+    let members = t.workspace.read_with(cx, |ws, cx| {
+        let members = ws.set_members_to_act_on(cx).unwrap();
+        members.into_iter().map(|(m, _)| m).collect::<Vec<_>>()
+    });
+    let object = FleetObject {
+        kind: KindId::new("apps", "deployments"),
+        namespace: Some("demo".to_owned()),
+        name: "web".to_owned(),
+    };
+    let core = t.model.read_with(cx, |model, _| model.core().clone());
+    let asked = FleetPlan::new(FleetAction::RolloutRestart, object.clone(), members).unwrap();
+    let mut preview = core.preview_fleet(asked).await;
+    let order = ["kind-alpha", "kind-beta"].map(str::to_owned);
+    let plan = |only: &[String], preview: &flint_core::fleet::FleetPreview| {
+        let lines = plan_lines(only, &[], Some(preview), str::to_owned);
+        Plan::new(FleetAction::RolloutRestart, object.clone(), None, lines)
+    };
+    let (whole, one) = (plan(&order, &preview), plan(&order[..1], &preview));
+    let mut other_order = whole.clone();
+    other_order.lines.reverse();
+    assert!(fleet_view::follow_plan(&mut preview, &whole));
+    assert!(
+        !fleet_view::follow_plan(&mut preview, &one),
+        "it writes beta too"
+    );
+    assert!(fleet_view::follow_plan(&mut preview, &other_order));
+    // A cluster left out since is not written, and the plan says it is.
+    assert!(preview.set_dropped("kind-beta", true));
+    assert!(!fleet_view::follow_plan(&mut preview, &whole));
+    assert!(!fleet_view::follow_plan(&mut preview, &other_order));
 }
 
 // covers #1465, UP-102: at the smallest window the results of five clusters scroll, and Stop Run,
@@ -3079,7 +3223,7 @@ async fn fleet_results_scroll_and_keep_their_buttons(cx: &mut TestAppContext) {
                 results: Vec<(&str, FleetStatus)>| {
         view.update(cx, |view, cx| {
             for (name, status) in results {
-                let cluster = format!("cluster-{name}");
+                let cluster = long_name(name);
                 view.heard(&FleetResult { cluster, status }, cx);
             }
         })
@@ -3103,14 +3247,20 @@ async fn fleet_results_scroll_and_keep_their_buttons(cx: &mut TestAppContext) {
     let shown = view.clone();
     cx.update_window(t.window, |_, window, cx| {
         let read = shown.downgrade();
-        let words: confirm::Words = Rc::new(move |cx| Some(read.upgrade()?.read(cx).words()));
+        let words: confirm::Words = Rc::new(move |cx| Some(read.upgrade()?.read(cx).words().0));
         let text = shown.read(cx).words();
         confirm::open_report(window, cx, text, words, shown.into(), || {});
     })
     .unwrap();
     settle_at(cx, t, crate::ui::workspace::MIN_WINDOW_SIZE);
     let (area, row) = ("fleet-result-rows", "fleet-result");
-    assert_rows_scroll_beside(cx, t, area, row, &["fleet-run-stop", "ok"]);
+    assert_rows_scroll_beside(
+        cx,
+        t,
+        area,
+        row,
+        &["confirm-target", "fleet-run-stop", "ok"],
+    );
 
     hear(
         &view,
@@ -3120,7 +3270,12 @@ async fn fleet_results_scroll_and_keep_their_buttons(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| view.finish(cx));
     t.press(cx, "home");
     settle_at(cx, t, crate::ui::workspace::MIN_WINDOW_SIZE);
-    let controls = ["fleet-summary", "fleet-run-continue", "ok"];
+    let controls = [
+        "confirm-target",
+        "fleet-headline",
+        "fleet-run-continue",
+        "ok",
+    ];
     assert_rows_scroll_beside(cx, t, area, row, &controls);
 }
 
@@ -3820,7 +3975,7 @@ async fn a_healthy_member_can_be_left_out_of_a_fleet_scale(cx: &mut TestAppConte
     t.wait_for_label(
         cx,
         "fleet-summary",
-        "1 of 2 scaled, 1 not as reviewed, 1 left out by you.",
+        "0 of 2 scaled, 1 changed otherwise than asked, 1 left out by you.",
     )
     .await;
     assert_eq!(
@@ -6054,8 +6209,12 @@ async fn a_stopped_fleet_run_from_home_continues_with_the_rest(cx: &mut TestAppC
     assert_eq!(plan.title, "Restart web on 1 of 1 cluster?");
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 2, "a new dry run");
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "1 of 1 changed.")
-        .await;
+    t.wait_for_label(
+        cx,
+        "fleet-summary",
+        "2 of 2 changed, 1 rollout not awaited.",
+    )
+    .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2, "not again");
     assert_eq!(home.beta_writes.load(Ordering::SeqCst), 3);
 }
@@ -6098,8 +6257,12 @@ async fn continue_connects_the_watched_clusters_left_again(cx: &mut TestAppConte
     let plan = keep_restart_targets(cx, t).await;
     assert_eq!(plan.title, "Restart web on 1 of 1 cluster?");
     t.click(cx, "ok");
-    t.wait_for_label(cx, "fleet-summary", "1 of 1 changed.")
-        .await;
+    t.wait_for_label(
+        cx,
+        "fleet-summary",
+        "2 of 2 changed, 1 rollout not awaited.",
+    )
+    .await;
     assert_eq!(home.alpha_writes.load(Ordering::SeqCst), 2, "not again");
     assert_eq!(
         home.beta_writes.load(Ordering::SeqCst),

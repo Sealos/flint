@@ -1,6 +1,6 @@
 //! The plan of a fleet action as its confirmation draws it (#1442, #1465, UP-100): a row per
-//! cluster in run order, with its server and only what differs there, which cluster goes first and
-//! whether the run pauses after it.
+//! cluster, numbered in run order, with its server and only what differs there, which cluster goes
+//! first and whether the run pauses after it.
 //!
 //! What it says is [`Plan`]'s, which is also the dialog's label and title. It starts nothing: the
 //! confirmation reads the plan from here, and the run is made to follow it.
@@ -19,11 +19,11 @@ use super::super::confirm;
 use super::super::fleet_plan::{Plan, PlanRow, cut_diffs};
 use super::super::registry::{self, Bind, OnView, RunFleetFirst, ToggleFleetPause, ViewFleetDiff};
 use super::super::write_binding::ConnectionGuard;
-use super::open_full_diff;
+use super::{HEADLINE_HEIGHT, open_full_diff};
 
 /// The most the dialog takes besides the rows: its title, pinned target, run order, pause, buttons
 /// and the room around them.
-const TAKEN: f32 = 340.;
+const TAKEN: f32 = 380.;
 
 /// The content of a fleet action's confirmation.
 pub(in crate::ui) struct FleetPlanView {
@@ -33,11 +33,26 @@ pub(in crate::ui) struct FleetPlanView {
     marks: ConnectionGuard,
     scroll: ScrollHandle,
     scroll_focus: FocusHandle,
+    order_scroll: ScrollHandle,
+    order_focus: FocusHandle,
+    /// Each member's Run First and View Full Diff, by its cluster: focus stays with the cluster.
+    buttons: Vec<(String, [FocusHandle; 2])>,
+    /// The row whose button had focus when it was drawn last: another one is scrolled into view.
+    focused_row: Option<usize>,
 }
 
 impl FleetPlanView {
     pub(in crate::ui) fn new(plan: Plan, marks: ConnectionGuard, cx: &mut Context<Self>) -> Self {
+        let buttons = plan
+            .lines
+            .iter()
+            .map(|line| (line.cluster.clone(), [cx.focus_handle(), cx.focus_handle()]))
+            .collect();
         FleetPlanView {
+            buttons,
+            focused_row: None,
+            order_scroll: ScrollHandle::new(),
+            order_focus: cx.focus_handle(),
             plan,
             focus: cx.focus_handle(),
             marks,
@@ -64,6 +79,27 @@ impl FleetPlanView {
         })
     }
 
+    /// The focus of `cluster`'s Run First and of its View Full Diff.
+    fn focus_of(&self, cluster: &str) -> Option<&[FocusHandle; 2]> {
+        let mut buttons = self.buttons.iter();
+        buttons.find(|(c, _)| c == cluster).map(|(_, focus)| focus)
+    }
+
+    /// Scrolls the row whose button took focus into view, once: scrolling on is the person's.
+    fn follow_focus(&mut self, rows: &[PlanRow], window: &Window) {
+        let focused = rows.iter().position(|row| {
+            self.focus_of(&row.cluster)
+                .is_some_and(|focus| focus.iter().any(|f| f.is_focused(window)))
+        });
+        if focused != self.focused_row
+            && let Some(at) = focused
+        {
+            // The intro comes before the rows.
+            self.scroll.scroll_to_item(at + 1);
+        }
+        self.focused_row = focused;
+    }
+
     fn row(
         &self,
         i: usize,
@@ -81,11 +117,19 @@ impl FleetPlanView {
             Some(place) => format!("{place}. {}", row.shown),
             None => row.shown.clone(),
         };
-        // The first is first already, and one left out never runs.
-        let can_go_first = row.place.is_some_and(|place| place > 1);
+        // One left out never runs. The first keeps its button, which then changes nothing, so focus
+        // stays on it.
+        let orders = self.plan.has_order() && row.place.is_some();
+        let goes_first = match row.place {
+            Some(1) => "Runs First",
+            _ => "Run First",
+        };
+        let focus = self.focus_of(&row.cluster);
+        let button = |name: &str| SharedString::from(format!("{name}-{}", row.cluster));
         v_flex()
             .id(("fleet-plan-row", i))
             .aria_label(row.lines().join("\n"))
+            .flex_none()
             .pl_2()
             .border_l_2()
             .border_color(if warned { theme.warning } else { theme.border })
@@ -104,15 +148,31 @@ impl FleetPlanView {
                     .children(
                         mark.map(|m| mark_chip(("fleet-plan-mark", i).into(), m, false, theme)),
                     )
-                    .when(can_go_first, |el| {
+                    .when(orders, |el| {
                         el.child(
-                            Button::new(("fleet-run-first", i))
+                            Button::new(button("fleet-run-first"))
                                 .xsmall()
-                                .label("Run First")
-                                .accessibility_label(format!("Run First on {}", row.shown))
+                                .label(goes_first)
+                                .accessibility_label(format!("{goes_first}: {}", row.shown))
+                                .when_some(focus, |button, [first, _]| button.track_focus(first))
                                 .on_click(registry::on_click_in(
                                     self.focus.clone(),
                                     RunFleetFirst {
+                                        cluster: row.cluster.clone(),
+                                    },
+                                )),
+                        )
+                    })
+                    .when(row.cut.is_some(), |el| {
+                        el.child(
+                            Button::new(button("fleet-full-diff"))
+                                .xsmall()
+                                .label("View Full Diff")
+                                .accessibility_label(format!("View Full Diff on {}", row.shown))
+                                .when_some(focus, |button, [_, diff]| button.track_focus(diff))
+                                .on_click(registry::on_click_in(
+                                    self.focus.clone(),
+                                    ViewFleetDiff {
                                         cluster: row.cluster.clone(),
                                     },
                                 )),
@@ -147,19 +207,7 @@ impl FleetPlanView {
                     .child(line.clone())
             }))
             .when_some(row.cut.clone(), |el, cut| {
-                el.child(div().pl_2().text_xs().child(cut)).child(
-                    h_flex().child(
-                        Button::new(("fleet-full-diff", i))
-                            .small()
-                            .label(format!("View Full Diff on {}", row.shown))
-                            .on_click(registry::on_click_in(
-                                self.focus.clone(),
-                                ViewFleetDiff {
-                                    cluster: row.cluster.clone(),
-                                },
-                            )),
-                    ),
-                )
+                el.child(div().pl_2().text_xs().child(cut))
             })
             .test_support()
             .into_any_element()
@@ -173,7 +221,16 @@ impl Render for FleetPlanView {
         let intro = self.plan.intro().join("\n");
         let order = self.plan.order_text();
         let rows = self.plan.rows();
+        self.follow_focus(&rows, window);
         let height = confirm::height_left(window, TAKEN);
+        let order_area = confirm::scroll_area(
+            "fleet-plan-order-area",
+            &self.order_scroll,
+            &self.order_focus,
+            px(HEADLINE_HEIGHT),
+            window,
+            cx,
+        );
         let area = confirm::scroll_area(
             "fleet-plan-rows",
             &self.scroll,
@@ -188,30 +245,33 @@ impl Render for FleetPlanView {
             .gap_1()
             .child(
                 // In sight however far the rows are scrolled: every cluster it writes.
-                div()
-                    .id("fleet-plan-order")
-                    .aria_label(order.clone())
-                    .child(order)
-                    .test_support(),
+                order_area.child(
+                    div()
+                        .id("fleet-plan-order")
+                        .aria_label(order.clone())
+                        .child(order)
+                        .test_support(),
+                ),
             )
             .child(
-                area.child(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .id("fleet-plan-intro")
-                                .aria_label(intro.clone())
-                                .child(intro)
-                                .test_support(),
-                        )
-                        .children(rows.iter().enumerate().map(|(i, row)| {
-                            let mark = marks
-                                .iter()
-                                .find(|m| row.place.is_some() && m.cluster == row.cluster);
-                            self.row(i, row, mark, &theme)
-                        })),
-                ),
+                // Each row is the area's own child, for its scroll handle to find.
+                area.flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("fleet-plan-intro")
+                            .flex_none()
+                            .aria_label(intro.clone())
+                            .child(intro)
+                            .test_support(),
+                    )
+                    .children(rows.iter().enumerate().map(|(i, row)| {
+                        let mark = marks
+                            .iter()
+                            .find(|m| row.place.is_some() && m.cluster == row.cluster);
+                        self.row(i, row, mark, &theme)
+                    })),
             )
             .when(self.plan.has_order(), |el| {
                 el.child(

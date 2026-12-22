@@ -650,7 +650,13 @@ impl CoreHandle {
                     let wait = follow.follow(&outcome, |_| {});
                     Ok(Turn::Waits(async move {
                         match wait.await {
-                            RolloutEnd::NoRollout => FleetStatus::Done,
+                            // Only kinds with rollouts are waited for, so the object read back
+                            // does not say how its rollout stands: never taken for finished.
+                            RolloutEnd::NoRollout => {
+                                FleetStatus::RolloutFailed(RolloutFailure::Unread(
+                                    WriteError::Failed(NO_ROLLOUT_STATE.to_owned()),
+                                ))
+                            }
                             RolloutEnd::RolledOut => FleetStatus::RolledOut,
                             RolloutEnd::Failed(failure) => FleetStatus::RolloutFailed(failure),
                             // Not rolled out: as before, a failure that stops the run.
@@ -665,6 +671,9 @@ impl CoreHandle {
         )
     }
 }
+
+/// Why a rollout that should be there could not be judged.
+const NO_ROLLOUT_STATE: &str = "the cluster's answer does not say how the rollout stands";
 
 /// How many members a preview reviews at once. A preview changes nothing, so its members need
 /// not wait for each other; a run still goes one member at a time.

@@ -83,7 +83,7 @@ fn restart() -> RunAbout {
 fn going(action: &FleetAction, object: &FleetObject, n: usize) -> DialogText {
     let lines: Vec<_> = (0..n).map(|i| acts(&format!("c{i}"), "x")).collect();
     let about = RunAbout::from(&plan(action, object, &lines));
-    run_dialog(&about, &result_lines(&lines), false, false)
+    run_dialog(&about, &result_lines(&lines), false, None).0
 }
 
 fn order(clusters: &[&str]) -> Vec<String> {
@@ -147,17 +147,11 @@ fn the_confirmation_names_the_members_it_runs_on() {
         ),
         "{text:?}"
     );
+    assert_eq!(text[0], "Runs on: alpha, beta");
+    assert_eq!(pinned, 2);
     assert_eq!(
-        pinned, 2,
-        "the object; the run order is drawn over the rows"
-    );
-    assert_eq!(
-        text[text.len() - 3..],
-        [
-            "Runs on: alpha, beta",
-            "Namespace: demo",
-            "Object: deployments.apps web",
-        ]
+        text[text.len() - pinned..],
+        ["Namespace: demo", "Object: deployments.apps web"]
     );
 }
 
@@ -198,7 +192,7 @@ fn texts(lines: &[ResultLine], finished: bool) -> Vec<String> {
     lines
         .iter()
         .enumerate()
-        .map(|(i, l)| format!("{}: {}", l.shown, outcome_text(&l.outcome, now == Some(i))))
+        .map(|(i, line)| line.text(now == Some(i)))
         .collect()
 }
 
@@ -294,7 +288,7 @@ fn each_member_says_where_its_rollout_stands() {
     );
     assert_eq!(
         texts(&lines, true)[0],
-        "a: changed, then failed: the rollout did not finish within 10 minutes"
+        "a: changed; its rollout is not confirmed: the rollout did not finish within 10 minutes"
     );
     record(&mut lines, &result("a", FleetStatus::RolloutNotAwaited));
     assert_eq!(
@@ -621,7 +615,8 @@ fn an_ended_run_is_honest_about_stopped_and_unknown_members() {
     );
     assert_eq!(
         summary(&restart(), &lines, Some("the connection of b changed")),
-        "2 of 4 changed, 2 unknown, 1 left out. Stopped: the connection of b changed."
+        "2 of 4 confirmed, 1 may have changed, 1 rollout unknown, 1 left out. Stopped: the \
+         connection of b changed."
     );
     assert!(ended_badly(&lines, false));
     assert!(
@@ -833,7 +828,7 @@ fn the_plan_cuts_a_large_diff_and_keeps_it_reachable() {
     assert!(!text.text.contains("+line 40\n"), "{}", text.text);
     assert!(
         text.text
-            .contains("    … 4960 lines not shown here. View Full Diff below shows them all."),
+            .contains("    … 4960 lines not shown here. View Full Diff shows them all."),
         "{}",
         text.text
     );
@@ -940,7 +935,7 @@ fn a_fleet_scale_says_which_members_have_an_autoscaler() {
         member("e", &[], Some("No HorizontalPodAutoscaler targets it.")),
     ];
     let (text, _) = plan_dialog(&FleetAction::Scale { to: 5 }, &object(), &lines);
-    let plan: Vec<&str> = text.text.lines().skip(1).take(9).collect();
+    let plan: Vec<&str> = text.text.lines().skip(2).take(9).collect();
     assert_eq!(
         plan,
         [
@@ -1027,9 +1022,9 @@ fn the_plan_puts_a_cluster_first_and_pauses_after_it() {
     assert_eq!(
         places,
         [
-            at("b", Some(1)),
             at("a", Some(2)),
             at("prod", None),
+            at("b", Some(1)),
             at("c", Some(3))
         ]
     );
@@ -1084,7 +1079,7 @@ fn a_paused_run_says_so_and_leaves_the_rest() {
         "1 of 3 changed, 2 not tried. Paused after the first cluster."
     );
     assert!(ended_badly(&lines, false), "not green");
-    let dialog = run_dialog(&restart(), &lines, true, false);
+    let dialog = run_dialog(&restart(), &lines, true, None).0;
     assert_eq!(dialog.title, "Paused: restarted web on 1 of 3 clusters");
     assert!(
         dialog.text.contains("Continue reviews the rest again"),
@@ -1102,7 +1097,7 @@ fn a_fleet_delete_says_only_that_deletion_was_requested() {
     let statuses = ["a", "b"].map(|c| (c, FleetStatus::DeletionRequested));
     let lines = ended_as(&plan_lines, &statuses);
     let about = about(&delete);
-    let report = run_dialog(&about, &lines, true, false);
+    let report = run_dialog(&about, &lines, true, None).0;
     let (plan, _) = plan_dialog(&delete, &object(), &plan_lines);
     assert_eq!(texts(&lines, true)[0], "a: deletion requested");
     assert_eq!(summary(&about, &lines, None), "2 of 2 deletions requested.");
@@ -1152,7 +1147,7 @@ fn a_run_that_left_a_cluster_out_does_not_end_well() {
         "1 of 2 changed, 1 left out."
     );
     assert_eq!(
-        run_dialog(&restart(), &lines, true, false).title,
+        run_dialog(&restart(), &lines, true, None).0.title,
         "Incomplete: restarted web on 1 of 2 clusters"
     );
 }
@@ -1275,26 +1270,31 @@ fn an_ended_report_leads_with_its_outcome() {
         ("c", FleetStatus::Skipped(FleetSkip::AfterFailure)),
     ];
     let lines = ended_as(&plan, &statuses);
-    let object_line = "Object: deployments.apps web in namespace demo";
+    let object_lines = "\nNamespace: demo\nObject: deployments.apps web";
     let running = going(&FleetAction::RolloutRestart, &object(), 3);
     assert_eq!(running.title, "Restarting web on 3 clusters");
-    assert!(running.text.starts_with(object_line), "{}", running.text);
+    assert!(running.text.ends_with(object_lines), "{}", running.text);
     assert!(
         running.text.contains("up to 10 minutes"),
         "{}",
         running.text
     );
 
-    let report = run_dialog(&restart(), &lines, true, false);
-    assert_eq!(report.title, "Failed: restarted web on 2 of 3 clusters");
+    let report = run_dialog(&restart(), &lines, true, None).0;
     assert_eq!(
-        report.text,
-        format!("{object_line}\nClusters already changed stay changed.")
+        report.title,
+        "Not confirmed: restarted web on 2 of 3 clusters"
+    );
+    assert!(report.text.ends_with(object_lines), "{}", report.text);
+    let said = "2 of 3 changed, 1 rollout not confirmed, 1 not tried.";
+    assert!(report.text.starts_with(said), "{}", report.text);
+    assert_eq!(
+        run_notes(&restart(), &lines, true, false),
+        ["Clusters already changed stay changed."]
     );
     assert_eq!(
         strip_text(&restart(), &lines, true, None),
-        "2 of 3 changed, 1 rollout not confirmed, 1 not tried. Restart of deployments.apps web in \
-         namespace demo."
+        format!("{said} Restart of deployments.apps web in namespace demo.")
     );
 }
 
@@ -1309,8 +1309,23 @@ fn a_write_without_an_answer_may_have_changed_its_cluster() {
     );
     assert_eq!(
         summary(&restart(), &lines, None),
-        "0 of 1 changed, 1 failed and may have changed."
+        "0 of 1 confirmed, 1 may have changed."
     );
+    // The title and the notes say so too, for a write and for a run that never said.
+    let title = |lines: &[ResultLine]| run_dialog(&restart(), lines, true, None).0.title;
+    let unclear = "Unclear: restarted web, confirmed on 0 of 1 cluster, 1 may have changed";
+    assert_eq!(title(&lines), unclear);
+    let notes = run_notes(&restart(), &lines, true, false);
+    assert_eq!(notes[0], "Clusters already changed stay changed.");
+    assert!(notes[1].contains("may have changed"), "{notes:?}");
+    assert_eq!(title(&ended_as(&[acts("a", "x")], &[])), unclear);
+    let delete = about(&FleetAction::Delete);
+    assert_eq!(
+        summary(&delete, &lines, None),
+        "0 of 1 confirmed, 1 may have been deleted."
+    );
+    let notes = run_notes(&delete, &lines, true, false);
+    assert!(notes[0].contains("did not wait for removal"), "{notes:?}");
     // One the cluster refused is known not to have changed.
     let refused = FleetStatus::Failed(WriteError::Failed("denied".to_owned()));
     let refused = ended_as(&[acts("a", "x")], &[("a", refused)]);
@@ -1320,4 +1335,101 @@ fn a_write_without_an_answer_may_have_changed_its_cluster() {
         "0 of 1 changed, 1 failed."
     );
     assert!(remaining(&lines).is_empty(), "never tried again");
+}
+
+// covers #1465: a cluster that stored something else than was asked is not counted as if it had it.
+#[test]
+fn an_altered_write_is_not_the_one_asked_for() {
+    let altered = FleetStatus::Altered("the cluster did not keep the 5 replicas".to_owned());
+    let lines = ended_as(
+        &[acts("a", "x"), acts("b", "x")],
+        &[
+            ("a", altered),
+            ("b", FleetStatus::Skipped(FleetSkip::AfterFailure)),
+        ],
+    );
+    let scale = about(&FleetAction::Scale { to: 5 });
+    assert_eq!(
+        summary(&scale, &lines, None),
+        "0 of 2 scaled, 1 changed otherwise than asked, 1 not tried."
+    );
+    assert_eq!(
+        run_dialog(&scale, &lines, true, None).0.title,
+        "Failed: scaled web to 5 on 0 of 2 clusters, 1 changed otherwise than asked"
+    );
+    // It is still a changed cluster.
+    assert_eq!(
+        run_notes(&scale, &lines, true, false),
+        ["Clusters already changed stay changed."]
+    );
+}
+
+// covers #1442: while a run that pauses goes, a cluster after the pause is not said to wait for its
+// turn, and is not counted.
+#[gpui_kit::test]
+fn a_run_that_pauses_says_which_clusters_are_not_in_it(cx: &mut TestAppContext) {
+    let about = RunAbout {
+        pause: true,
+        ..restart()
+    };
+    let lines = result_lines(&[acts("a", "x"), left_out("b", "why"), acts("c", "x")]);
+    let view = cx.new(|cx| FleetRunView::new(about.clone(), lines, FleetCancel::new(), cx));
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.texts(),
+            [
+                "a: running…",
+                "b: left out: why",
+                "c: not in this run: it pauses before this cluster",
+            ]
+        );
+    });
+    let mut lines = result_lines(&[acts("a", "x"), acts("c", "x")]);
+    pause_after_first(&mut lines);
+    assert_eq!(
+        strip_text(&about, &lines, false, None),
+        "Restarting web on 1 of 2 clusters, then pausing: 0 of 1 ended, now on a…"
+    );
+    record(&mut lines, &result("a", FleetStatus::RolledOut));
+    record(&mut lines, &result("c", PAUSED_STATUS));
+    assert_eq!(remaining(&lines), ["c"]);
+}
+
+// covers #1442: a continued run's report keeps how every other cluster of the run before ended, and
+// counts them: it is not well ended while one of them is not.
+#[test]
+fn a_continued_run_reports_the_clusters_of_the_run_before() {
+    let plan = [
+        acts("a", "x"),
+        left_out("b", "b is protected"),
+        acts("c", "x"),
+    ];
+    let first = [("a", FleetStatus::RolledOut), ("c", PAUSED_STATUS)];
+    let before = ended_as(&plan, &first);
+    let mut lines = continued(&before, result_lines(&[acts("c", "x")]));
+    // While it goes, only its own cluster counts.
+    assert_eq!(
+        strip_text(&restart(), &lines, false, None),
+        "Restarting web on 1 cluster: 0 of 1 ended, now on c…"
+    );
+    record(&mut lines, &result("c", FleetStatus::RolledOut));
+    ended(&mut lines);
+    assert_eq!(
+        texts(&lines, true),
+        [
+            "a: rolled out (in the earlier run)",
+            "b: left out: b is protected (in the earlier run)",
+            "c: rolled out",
+        ]
+    );
+    assert_eq!(
+        summary(&restart(), &lines, None),
+        "2 of 3 changed, 1 left out."
+    );
+    assert!(ended_badly(&lines, false), "b was left out before");
+
+    // A stop that the earlier run ended with says nothing of this one.
+    let before = ended_as(&[acts("a", "x")], &[("a", FleetStatus::RolloutNotAwaited)]);
+    let lines = continued(&before, result_lines(&[acts("c", "x")]));
+    assert!(!stop_took_effect(&lines));
 }

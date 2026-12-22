@@ -72,10 +72,10 @@ use super::clusters::ClustersModel;
 use super::confirm::{self, ConfirmState, DialogText};
 use super::detail::{DetailView, protected_reason};
 use super::fleet_plan::{
-    FleetChoice, Outcome, Plan, ResultLine, RunAbout, TargetRow, current, ended, ended_badly,
-    leave_out_changed, nothing_to_run, outcome_text, plan_lines, record, remaining, result_lines,
-    run_dialog, running_write, stop_took_effect, strip_text, summary, target_rows, targets_dialog,
-    targets_state,
+    FleetChoice, Outcome, Plan, ResultLine, RunAbout, TargetRow, continued, current, ended,
+    ended_badly, leave_out_changed, nothing_to_run, pause_after_first, plan_lines, record,
+    remaining, result_lines, run_dialog, run_notes, running_write, stop_took_effect, strip_text,
+    summary, target_rows, targets_dialog, targets_state,
 };
 use super::notice::notice_with;
 use super::registry::{
@@ -1168,7 +1168,7 @@ fn start_run(
         guards,
         origin,
         connection,
-        ..
+        continues: started_from,
     } = started;
     let origin_home = matches!(origin, Origin::Home(_));
     let keys: Vec<WriteKey> = lines
@@ -1204,9 +1204,16 @@ fn start_run(
         .filter(|(cluster, _)| acting.contains(&cluster.as_str()))
         .collect();
     let cancel = FleetCancel::new();
-    let view = cx.new(|cx| {
-        FleetRunView::new(plan.into(), result_lines(lines), cancel.clone(), cx).with_guards(guards)
-    });
+    let mut results = result_lines(lines);
+    // A Continue's report goes on from the ended run's, checked above to be the window's: what became
+    // of its other clusters is not lost with it.
+    if started_from.is_some()
+        && let Some(run) = &ws.fleet_run
+    {
+        results = continued(&run.view.read(cx).lines, results);
+    }
+    let view = cx
+        .new(|cx| FleetRunView::new(plan.into(), results, cancel.clone(), cx).with_guards(guards));
     // A connection that changed between the confirmation and now stops it before any write.
     view.update(cx, |view, cx| view.check_connections(cx));
     // For prompt feedback only: the core checks every acting member's connection itself right
@@ -1349,7 +1356,7 @@ impl FleetRun {
         *self.open.borrow_mut() = Rc::downgrade(&open);
         let read = self.view.downgrade();
         // Read as it is drawn: a report left open, or opened after the end, says how it ended.
-        let words: confirm::Words = Rc::new(move |cx| Some(read.upgrade()?.read(cx).words()));
+        let words: confirm::Words = Rc::new(move |cx| Some(read.upgrade()?.read(cx).words().0));
         let content = self.view.clone().into();
         let text = self.view.read(cx).words();
         confirm::open_report(window, cx, text, words, content, move || open.set(false));
@@ -1576,15 +1583,21 @@ pub(in crate::ui) enum RunTone {
     Look,
 }
 
-/// The most the results' dialog takes besides its lines: its title, text, summary, buttons and
-/// the room around them.
-const RESULTS_TAKEN: f32 = 390.;
+/// The most the results' dialog takes besides its lines: its title, pinned object, summary, buttons
+/// and the room around them.
+const RESULTS_TAKEN: f32 = 385.;
+
+/// The tallest a summary, or a plan's run order, is drawn before it scrolls: long cluster names must
+/// not push the buttons out.
+const HEADLINE_HEIGHT: f32 = 62.;
 
 /// The results of a fleet run, a line per member, under its dialog's text.
 pub(in crate::ui) struct FleetRunView {
     about: RunAbout,
     scroll: ScrollHandle,
     scroll_focus: FocusHandle,
+    summary_scroll: ScrollHandle,
+    summary_focus: FocusHandle,
     lines: Vec<ResultLine>,
     finished: bool,
     cancel: FleetCancel,
@@ -1600,14 +1613,19 @@ pub(in crate::ui) struct FleetRunView {
 impl FleetRunView {
     pub(in crate::ui) fn new(
         about: RunAbout,
-        lines: Vec<ResultLine>,
+        mut lines: Vec<ResultLine>,
         cancel: FleetCancel,
         cx: &mut Context<Self>,
     ) -> Self {
+        if about.pause {
+            pause_after_first(&mut lines);
+        }
         Self {
             about,
             scroll: ScrollHandle::new(),
             scroll_focus: cx.focus_handle(),
+            summary_scroll: ScrollHandle::new(),
+            summary_focus: cx.focus_handle(),
             lines,
             finished: false,
             cancel,
@@ -1617,15 +1635,16 @@ impl FleetRunView {
         }
     }
 
-    /// What its dialog says now.
-    pub(in crate::ui) fn words(&self) -> DialogText {
-        let stopped = self.stopped.is_some();
+    /// What its dialog says now, and how many of its last lines are the object.
+    pub(in crate::ui) fn words(&self) -> (DialogText, usize) {
+        let stopped = self.stopped.as_deref();
         run_dialog(&self.about, &self.lines, self.finished, stopped)
     }
 
     pub(in crate::ui) fn tone(&self) -> RunTone {
         let stopped = self.stopped.is_some();
-        let failed = self.lines.iter().any(|line| line.outcome.failed());
+        let mut own = self.lines.iter().filter(|line| !line.earlier);
+        let failed = own.any(|line| line.outcome.failed());
         match self.finished {
             false if stopped || failed => RunTone::Look,
             false => RunTone::Going,
@@ -1730,13 +1749,7 @@ impl FleetRunView {
         self.lines
             .iter()
             .enumerate()
-            .map(|(i, l)| {
-                format!(
-                    "{}: {}",
-                    l.shown,
-                    outcome_text(&l.outcome, current == Some(i))
-                )
-            })
+            .map(|(i, line)| line.text(current == Some(i)))
             .collect()
     }
 }
@@ -1764,7 +1777,7 @@ impl Render for FleetRunView {
             cx,
         );
         let rows = self.lines.iter().enumerate().map(|(i, line)| {
-            let text = outcome_text(&line.outcome, current == Some(i));
+            let text = line.says(current == Some(i));
             let color = match line.outcome {
                 Outcome::Done | Outcome::RolledOut => theme.success,
                 Outcome::DeletionRequested => theme.info,
@@ -1787,38 +1800,54 @@ impl Render for FleetRunView {
                 .child(div().flex_1().min_w_0().text_color(color).child(text))
                 .test_support()
         });
-        let area = area.child(v_flex().gap_1().children(rows));
+        let notes = run_notes(
+            &self.about,
+            &self.lines,
+            self.finished,
+            self.stopped.is_some(),
+        );
+        let muted = theme.muted_foreground;
+        let notes = notes
+            .into_iter()
+            .map(|note| div().text_xs().text_color(muted).child(note));
+        let area = area.child(v_flex().gap_1().children(rows).children(notes));
+        // How it ended, or that it is stopping and why.
+        let headline = match (self.finished, &self.stopped) {
+            (true, stopped) => Some((
+                "fleet-summary",
+                summary(&self.about, &self.lines, stopped.as_deref()),
+            )),
+            (false, Some(why)) => Some((
+                "fleet-stopping",
+                format!("Stopping after the current cluster: {why}."),
+            )),
+            (false, None) => None,
+        };
+        let headline = headline.map(|(id, said)| {
+            confirm::scroll_area(
+                "fleet-headline",
+                &self.summary_scroll,
+                &self.summary_focus,
+                px(HEADLINE_HEIGHT),
+                window,
+                cx,
+            )
+            .child(
+                div()
+                    .id(id)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .aria_label(said.clone())
+                    .child(said)
+                    .test_support(),
+            )
+        });
         v_flex()
             .id("fleet-results")
             .gap_1()
             .text_sm()
-            // How it ended leads, and stays in sight with the buttons: only the lines scroll.
-            .when(self.finished, |el| {
-                let said = summary(&self.about, &self.lines, self.stopped.as_deref());
-                el.child(
-                    div()
-                        .id("fleet-summary")
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .aria_label(said.clone())
-                        .child(said)
-                        .test_support(),
-                )
-            })
+            // It leads, and stays in sight with the buttons: the lines scroll under it.
+            .children(headline)
             .child(area)
-            .when(!self.finished && self.stopped.is_some(), |el| {
-                let said = format!(
-                    "Stopping after the current cluster: {}.",
-                    self.stopped.as_deref().unwrap_or_default()
-                );
-                el.child(
-                    div()
-                        .id("fleet-stopping")
-                        .pt_1()
-                        .aria_label(said.clone())
-                        .child(said)
-                        .test_support(),
-                )
-            })
             .when(!self.finished && self.stopped.is_none(), |el| {
                 el.child(
                     h_flex().pt_1().child(

@@ -1811,7 +1811,7 @@ Deferred until cluster sets are scheduled (#199).
   Across Set… or Scale Across Set….
 - **Then** Flint dry-runs every member, up to four at once, and lists them, in the set's order, each with what its dry
   run said: those that passed start chosen and can be unchecked, and it goes on only with at least one chosen. One
-  confirmation then has one row per member in run order, with its server, its colour tag and protection, and what only
+  confirmation then has one row per member, numbered in run order, with its server, its colour tag and protection, and what only
   that member needs said, or the reason it is left out; a change that is the same on every member is said once. It says
   that the run waits for each rollout and for how long, and that members already changed stay changed after a failure.
   The run goes only to the chosen ones. When no member can run, it says why at once, with nothing to choose or
@@ -1825,7 +1825,8 @@ Deferred until cluster sets are scheduled (#199).
 - **And** there I can choose Run First on another member, which then goes first with the others in the set's order, and
   tick Pause after the first cluster. The run then ends once the first member's rollout has finished, and no other
   member is written. Going on is Continue with the Remaining N (UP-102), which reviews, dry-runs and confirms the
-  others again. A first member that fails stops the run as it does without a pause.
+  others again. A first member that fails stops the run as it does without a pause. The rows stay where they are
+  when I choose another first member: only their numbers change.
 - Tests: unit (sequencing, stop on failure, partial result), e2e (`flint-e2e/tests/fleet_actions.rs`), ui
   (`workspace_sets_tests.rs`).
 
@@ -1854,7 +1855,9 @@ Deferred until cluster sets are scheduled (#199).
 - **Then** the run goes on in that window, one member at a time, and a strip says where it is. Show Fleet Run Report
   opens the results again, while it runs and after it ends; the report lists each member as done, failed with why,
   left out with why, not tried, or unknown when Flint cannot tell how it ended. A member changed before its rollout
-  failed reads as changed. Once the run has ended, the report's title and the strip lead with how it ended and on how
+  failed reads as changed. One whose write got no clear answer reads as one that may have changed, and one that stored
+  something else is not counted as having what was asked for. A rollout that timed out, could not be read or was
+  superseded reads as not confirmed, and stops the run too. Once the run has ended, the report's title and the strip lead with how it ended and on how
   many of all its members, with the object's kind, namespace and name. The strip is green only when every member got
   what was asked for, apart from those I unticked: a run that failed, stopped, paused or left a member out is not. The
   member lines scroll, and the outcome, Stop Run and Continue stay in sight. Stop Fleet Run stops it before the
@@ -1864,7 +1867,8 @@ Deferred until cluster sets are scheduled (#199).
   starts in that window and its report cannot be dismissed. Closing the window or quitting while it goes asks
   first, and Enter cancels; confirming stops it before its next member and loses its report. After a stop or a pause,
   Continue with the Remaining N reviews, dry-runs and confirms the members not tried again, on their current connections, as
-  a new run; only on the same cluster set, and only one Continue at a time. With another set open, Continue reviews
+  a new run; only on the same cluster set, and only one Continue at a time. Its report keeps how
+  every other member of the earlier run ended, marked so, and counts them. With another set open, Continue reviews
   nothing and says to open that set again.
 - Tests: unit (`fleet_tests.rs`, `closing_tests.rs`, core `fleet_tests.rs`), ui (`workspace_sets_tests.rs`).
 
