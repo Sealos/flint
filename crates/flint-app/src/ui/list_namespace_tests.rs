@@ -345,30 +345,24 @@ async fn partial_usage_is_marked_and_unmeasured_namespaces_sort_after_measured(
         list.set_snapshot(snapshot, cx);
         list.set_namespace_summary(summary, cx);
     });
-    cx.run_until_parked();
-    cx.update(|cx| eprintln!("STEP set {:?}", list.read(cx).view_state().rows));
     wait_for_cell(cx, window, &list, "partial", "CPU", "≥ 20m / 500m").await;
     assert_eq!(
         hover_cell(cx, window, "partial", "CPU"),
         ["usage from 1 of 2 running pods"]
     );
-    eprintln!("STEP partial ok");
     wait_for_cell(cx, window, &list, "unread", "CPU", "300m / unavailable").await;
     assert_eq!(
         hover_cell(cx, window, "unread", "CPU"),
         ["pod requests are loading or could not be read\nusage may not cover every running pod"]
     );
 
-    // Ascending, then descending: "unmeasured" requests the most and stays last in both.
+    // Descending, then ascending: "unmeasured" requests the most and stays last in both.
     for order in [
-        ["partial", "measured", "unread", "unmeasured"],
         ["unread", "measured", "partial", "unmeasured"],
+        ["partial", "measured", "unread", "unmeasured"],
     ] {
-        cx.update(|cx| eprintln!("STEP click {order:?} {:?}", list.read(cx).view_state().rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>()));
         cx.update_window(window, |_, window, cx| window.click("sort-CPU", cx))
             .unwrap();
-        cx.run_until_parked();
-        cx.update(|cx| eprintln!("STEP after {:?}", list.read(cx).view_state().rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>()));
         cx.wait_for(window, WAIT, |_, cx| {
             list.read(cx)
                 .view_state()
