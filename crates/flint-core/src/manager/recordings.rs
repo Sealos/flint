@@ -23,6 +23,7 @@ use kube::{Api, Client};
 use tokio::sync::{OnceCell, oneshot, watch};
 use tokio::task::JoinHandle;
 
+use super::recording_culprits as culprits;
 use super::{ClusterManager, Internal};
 use crate::handle::RecordingRead;
 use crate::keep_watching::KeepWatching;
@@ -589,13 +590,6 @@ impl ClusterManager {
                 return;
             }
         };
-        // What one recording does not read of the failed instances' logs, its timeline says.
-        let most = match reading.max_pods {
-            usize::MAX => MAX_EARLIER_LOGS,
-            pods => pods,
-        };
-        let earlier_left_out = reading.previous.len().saturating_sub(most);
-        reading.previous.truncate(most);
         let opening = Opening {
             shared: self.recordings.shared.clone(),
             config_dir: self.config.config_dir.clone(),
@@ -623,7 +617,7 @@ impl ClusterManager {
             let mut opening = opening;
             let pod_pin = PodPin::default();
             let containers = match &mut subject {
-                LogSubject::Pod(target) => match containers_of(client, target).await {
+                LogSubject::Pod(target) => match containers_of(client.clone(), target).await {
                     Ok((containers, uid)) => match expected.pod(&target.pod, uid, &pod_pin) {
                         Ok(()) => containers,
                         Err(error) => {
@@ -637,7 +631,7 @@ impl ClusterManager {
                     }
                 },
                 LogSubject::Workload(target) => {
-                    if let Err(error) = expected.workload(client, target).await {
+                    if let Err(error) = expected.workload(client.clone(), target).await {
                         let _ = reply.send(Err(error));
                         return;
                     }
@@ -659,6 +653,18 @@ impl ClusterManager {
             if let Watched::Workload { uid, .. } = &mut watched {
                 uid.clone_from(&expected.uid);
             }
+            // Only the bound object's own failed instances, and of those as many as one recording
+            // reads. The timeline says how many are left out.
+            let failed = reading.previous.len();
+            if let Some(uid) = &expected.uid {
+                let culprits = std::mem::take(&mut reading.previous);
+                reading.previous = own_culprits(client, &subject, &watched, uid, culprits).await;
+            }
+            reading.previous.truncate(match reading.max_pods {
+                usize::MAX => MAX_EARLIER_LOGS,
+                pods => pods,
+            });
+            let earlier_left_out = failed - reading.previous.len();
             let (opened, id, stopped, ended) = match opening.start().await {
                 Ok(Started::New(opened, id, stopped, ended)) => (opened, id, stopped, ended),
                 Ok(Started::Running(id)) => {
@@ -1154,6 +1160,44 @@ pub(super) fn check_target(namespace: &str, target: &RecordingTarget) -> Result<
     };
     crate::api_path::validate_names(Some(namespace), name.map(String::as_str))
         .map_err(|_| format!("\"{namespace}\" or the recorded name is not a valid name"))
+}
+
+/// Those of `culprits` in pods of the object with `uid` that `subject` and `watched` name.
+async fn own_culprits(
+    client: Client,
+    subject: &LogSubject,
+    watched: &Watched,
+    uid: &str,
+    culprits: Vec<Culprit>,
+) -> Vec<Culprit> {
+    let target = match subject {
+        LogSubject::Pod(target) => return culprits::of_pod(culprits, &target.pod, uid),
+        LogSubject::Workload(target) => target,
+    };
+    let kind = match watched {
+        Watched::Workload { kind, .. } => workload_kind(kind),
+        _ => None,
+    };
+    match (kind, &target.pods) {
+        (Some(kind), PodSet::Selector(selector)) => {
+            let bound = (kind, uid);
+            culprits::of_workload(client, &target.namespace, selector, bound, culprits).await
+        }
+        // Without its selector its pods can't be told.
+        _ => Vec::new(),
+    }
+}
+
+fn workload_kind(name: &str) -> Option<WorkloadKind> {
+    [
+        WorkloadKind::Deployment,
+        WorkloadKind::StatefulSet,
+        WorkloadKind::DaemonSet,
+        WorkloadKind::ReplicaSet,
+        WorkloadKind::Job,
+    ]
+    .into_iter()
+    .find(|kind| kind.name() == name)
 }
 
 /// How a recording asks the manager for its client.
@@ -1668,15 +1712,7 @@ pub(super) fn subject_of(
 ) -> Option<(LogSubject, Watched)> {
     Some(match target {
         RecordingTarget::Workload { kind, name } => {
-            let kind = [
-                WorkloadKind::Deployment,
-                WorkloadKind::StatefulSet,
-                WorkloadKind::DaemonSet,
-                WorkloadKind::ReplicaSet,
-                WorkloadKind::Job,
-            ]
-            .into_iter()
-            .find(|k| k.name() == kind)?;
+            let kind = workload_kind(kind)?;
             let subject = WorkloadTarget {
                 namespace: namespace.to_owned(),
                 pods: PodSet::Workload {

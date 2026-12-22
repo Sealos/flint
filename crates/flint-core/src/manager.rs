@@ -48,6 +48,7 @@ mod keep_watching_set;
 mod member_sign_in;
 mod presence;
 mod proxy_change;
+mod recording_culprits;
 mod recordings;
 #[cfg(test)]
 mod recordings_tests;

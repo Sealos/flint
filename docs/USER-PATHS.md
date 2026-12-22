@@ -1689,7 +1689,7 @@ Deferred until cluster sets are scheduled (#199).
   logs that led up to the failure, with no pod limit, until I stop it. As an automatic start it is bound to the object
   found under the name when it starts, and it is refused when that object can't be read, once the workload is no longer
   left out, or when its cluster's definition changed. It reads the logs of up to 100 failed instances and an automatic
-  recording up to 10; the timeline says how many more there were. A recording that left pods out at its limit says how many.
+  recording up to 10, and only of pods told to be that object's own; the timeline says how many more there were. A recording that left pods out at its limit says how many.
   The notification follows the cluster's alert choice; with alerts off, the recording is still made and listed. It
   shows at once on the Recordings screen, the detail pane and the row menu.
 - Tests: unit (`recordings/trigger.rs`, `logs/workload.rs` pod cap, `recordings/capture_tests.rs`, `settings.rs`

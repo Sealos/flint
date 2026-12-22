@@ -128,8 +128,8 @@ pub(crate) struct Capture {
     /// For a single pod, the uid its log feeds and its events and usage are all bound to:
     /// whichever finds the pod first sets it.
     pub pod_pin: PodPin,
-    /// How many failed instances' logs are not read, past the most one recording reads: the
-    /// timeline says so.
+    /// How many failed instances' logs are not read: past the most one recording reads, or of
+    /// pods not told to be the recorded object's. The timeline says so.
     pub earlier_left_out: usize,
 }
 
@@ -149,10 +149,8 @@ impl Owed {
 
     fn pay(&self, store: &mut Store, id: RecordingId) {
         store.count_dropped(id, self.lost);
-        if !self.missed.is_empty()
-            && let Err(error) = store.note_checks(id, &self.missed)
-        {
-            tracing::debug!(%error, "a recording's missed checks were not noted");
+        if !self.missed.is_empty() {
+            store.note_checks(id, &self.missed);
         }
     }
 }
@@ -485,7 +483,13 @@ pub(crate) async fn run(
     for log in &mut logs {
         owed.lost += log.streams.take_lost();
     }
-    capture.end(owed).await
+    // Up to its end only if the last check stands and none was missed since.
+    let whole = late.is_none() && !skipped;
+    let to_end = |to: Option<Since>| {
+        whole && matches!(to, Some(Since::At(at)) if (0..=SPAN_STEP_MS).contains(&(now_ms() - at)))
+    };
+    let read = (to_end(seen.events_to), to_end(seen.usage_to));
+    capture.end(owed, read).await
 }
 
 /// A check's write on its way to the store.
@@ -777,7 +781,8 @@ impl Capture {
             object_name,
             message: format!(
                 "The logs of {} more containers' instances that failed are not in this \
-                 recording: it has more than one recording reads",
+                 recording: they are more than one recording reads, or their pods are gone or \
+                 could not be told to be this workload's",
                 self.earlier_left_out
             ),
             count: 1,
@@ -786,14 +791,16 @@ impl Capture {
 
     /// Ends the recording in the store, trying again while the writer is busy. Says whether it
     /// was recorded.
-    async fn end(&self, mut owed: Owed) -> bool {
+    async fn end(&self, mut owed: Owed, (events, usage): (bool, bool)) -> bool {
         let id = self.id;
         for _ in 0..STOP_TRIES {
             let debt = std::mem::take(&mut owed);
             let sent = debt.clone();
             let ended = self.recorder.call(move |s| {
                 sent.pay(s, id);
-                s.stop(id, now_ms())
+                s.stop(id, now_ms())?;
+                s.read_to_end(id, events, usage);
+                Ok::<_, RecordingError>(())
             });
             match ended.await {
                 Ok(Ok(())) => return true,
@@ -1201,7 +1208,10 @@ fn capped(
 }
 
 /// Every page of a list, up to [`LIST_PAGES`] of [`LIST_LIMIT`] items, and whether that was all.
-async fn pages<T, F, Fut>(list: F, params: ListParams) -> Result<(Vec<T>, bool), kube::Error>
+pub(crate) async fn pages<T, F, Fut>(
+    list: F,
+    params: ListParams,
+) -> Result<(Vec<T>, bool), kube::Error>
 where
     T: Clone,
     F: Fn(ListParams) -> Fut,

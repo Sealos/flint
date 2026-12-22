@@ -18,7 +18,7 @@ use rusqlite::{
 use super::identity::ConnectionIdentity;
 use super::schema::{self, ROW_TABLES};
 use super::scrub::{CUT_MARKER, LogSource, gap_text, scrub};
-use super::uncaptured::{CheckReads, note_evicted, save_reads};
+use super::uncaptured::{CheckReads, Missed, note_evicted, save_reads};
 
 /// The database, in Flint's data directory.
 pub const DATABASE_FILE: &str = "recordings.sqlite";
@@ -69,6 +69,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_ATTEMPTS: u32 = 3;
 /// How many recordings can have a dropped-row count waiting to be saved.
 const MAX_DEFERRED_COUNTS: usize = 4096;
+/// How many checks that could not be noted wait, for each recording.
+const MAX_DEFERRED_CHECKS: usize = 1024;
 
 /// How long recorded data is kept, and how much of it. Starred recordings are exempt from age and
 /// are never evicted: once they hold the whole budget, new rows are dropped and counted. A starred
@@ -395,6 +397,9 @@ pub struct Store {
     deferred_drops: BTreeMap<i64, u64>,
     /// Dropped rows there was no room to keep a count for.
     lost_counts: u64,
+    /// Checks nothing of which is stored, not noted yet because the database took no writes: the
+    /// newest [`MAX_DEFERRED_CHECKS`] of each recording.
+    deferred_checks: BTreeMap<i64, Vec<CheckReads>>,
     /// Counts the changes to what its recordings did not capture, to tell those who show it.
     losses: u64,
     /// What the running eviction pass still has to free. A pass runs in steps of one small
@@ -647,6 +652,7 @@ impl Store {
             busy_timeout: BUSY_TIMEOUT,
             deferred_drops: BTreeMap::new(),
             lost_counts: 0,
+            deferred_checks: BTreeMap::new(),
             losses: 0,
             evict_left: 0,
             evict_floor: NO_FLOOR,
@@ -953,6 +959,7 @@ impl Store {
         self.conn
             .execute("DELETE FROM recordings WHERE id = ?1", [id.0])?;
         self.deferred_drops.remove(&id.0);
+        self.deferred_checks.remove(&id.0);
         self.vacuum()
     }
 
@@ -1081,8 +1088,24 @@ impl Store {
         self.append_check(id, current, batch, CheckReads::default())
     }
 
-    /// [`Self::append_whole`] of one check's rows, with how its reads went.
+    /// [`Self::append_whole`] of one check's rows, with how its reads went. One the database
+    /// could not take is noted as not read, now or once it takes writes again: its rows are the
+    /// caller's to offer again.
     pub(crate) fn append_check(
+        &mut self,
+        id: RecordingId,
+        current: &ConnectionIdentity,
+        batch: Batch,
+        reads: CheckReads,
+    ) -> Result<Appended, RecordingError> {
+        let stored = self.try_append_check(id, current, batch, reads);
+        if stored.as_ref().is_err_and(RecordingError::is_storage) {
+            self.defer_checks(id, &[CheckReads::missed(reads.at_ms, Missed::Failed)]);
+        }
+        stored
+    }
+
+    fn try_append_check(
         &mut self,
         id: RecordingId,
         current: &ConnectionIdentity,
@@ -1135,7 +1158,8 @@ impl Store {
                 Err(e) if is_full(&e) => {
                     self.free_for(self.part_frames_bytes(&part))?;
                     match self.write(id, current, part) {
-                        Err(e) if is_full(&e) => {
+                        // A check is offered again: not stored, and not lost.
+                        Err(e) if is_full(&e) && part.reads.is_none() => {
                             close_lines(part.lines);
                             self.count_dropped(id, part.rows());
                             Ok(Appended {
@@ -1216,8 +1240,58 @@ impl Store {
         }
     }
 
-    /// Notes checks none of whose rows could be kept.
-    pub(crate) fn note_checks(
+    /// Notes checks none of whose rows could be kept, now or once the database takes writes.
+    pub(crate) fn note_checks(&mut self, id: RecordingId, checks: &[CheckReads]) {
+        self.defer_checks(id, checks);
+        self.flush_checks();
+    }
+
+    fn defer_checks(&mut self, id: RecordingId, checks: &[CheckReads]) {
+        let waiting = self.deferred_checks.entry(id.0).or_default();
+        waiting.extend_from_slice(checks);
+        waiting.drain(..waiting.len().saturating_sub(MAX_DEFERRED_CHECKS));
+    }
+
+    /// Notes the checks that had to wait, if the database takes writes.
+    fn flush_checks(&mut self) {
+        for (id, checks) in std::mem::take(&mut self.deferred_checks) {
+            if let Err(error) = self.save_checks(RecordingId(id), &checks) {
+                tracing::debug!(%error, "a recording's missed checks are not noted yet");
+                self.defer_checks(RecordingId(id), &checks);
+            }
+        }
+    }
+
+    /// Says a recording just stopped was read up to its end, for each track.
+    pub(crate) fn read_to_end(&mut self, id: RecordingId, events: bool, usage: bool) {
+        self.flush_checks();
+        if self.deferred_checks.contains_key(&id.0) {
+            return;
+        }
+        // Not said is safe: its end then reads as not known.
+        if let Err(error) = self.conn.execute(
+            "UPDATE recordings SET events_to_end = ?2, usage_to_end = ?3 WHERE id = ?1",
+            params![id.0, events, usage],
+        ) {
+            tracing::debug!(%error, "a recording's end is not noted as read");
+        }
+    }
+
+    /// Whether this store knows how the last checks of running recording `id` went: it runs here,
+    /// and none waits to be noted.
+    pub(super) fn knows_checks(&self, id: RecordingId) -> Result<bool, RecordingError> {
+        let owner: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT owner FROM recordings WHERE id = ?1",
+                [id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(owner.as_ref() == Some(&self.owner.token) && !self.deferred_checks.contains_key(&id.0))
+    }
+
+    fn save_checks(
         &mut self,
         id: RecordingId,
         checks: &[CheckReads],
@@ -1270,6 +1344,7 @@ impl Store {
 
     /// Saves the dropped-row counts that had to wait, if the database takes writes.
     pub(super) fn flush_dropped_counts(&mut self) {
+        self.flush_checks();
         if self.deferred_drops.is_empty() || !self.wal_has_room(self.small_write_bytes()) {
             return;
         }

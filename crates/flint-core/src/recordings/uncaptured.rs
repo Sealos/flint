@@ -172,14 +172,19 @@ pub struct ReadWhole {
 /// Whether each track of `id` was read whole from `from_ms` to `to_ms`: one unbroken run of
 /// checks covers it, and nothing in it was removed since. A pause, a check skipped, failed or
 /// partly stored, and a recording that was full all break the run.
+///
+/// The last check may still be due at the end. Of a running recording only its own writer can
+/// say that nothing broke since (`live`), and of an ended one only a clean stop: a crash may have
+/// kept a failed check from being noted.
 pub(super) fn read_whole(
     conn: &Connection,
     id: RecordingId,
-    (from_ms, to_ms): (i64, i64),
+    range: (i64, i64),
+    live: bool,
 ) -> Result<ReadWhole, RecordingError> {
     Ok(ReadWhole {
-        events: track_whole(conn, id, "events", from_ms, to_ms)?,
-        usage: track_whole(conn, id, "usage", from_ms, to_ms)?,
+        events: track_whole(conn, id, "events", range, live)?,
+        usage: track_whole(conn, id, "usage", range, live)?,
     })
 }
 
@@ -187,16 +192,19 @@ fn track_whole(
     conn: &Connection,
     id: RecordingId,
     track: &str,
-    from_ms: i64,
-    to_ms: i64,
+    (from_ms, to_ms): (i64, i64),
+    live: bool,
 ) -> Result<bool, RecordingError> {
-    let found: Option<(i64, Option<i64>)> = conn
+    let found: Option<(i64, Option<i64>, bool, bool)> = conn
         .prepare_cached(&format!(
-            "SELECT started_ms, {track}_evicted_ms FROM recordings WHERE id = ?1"
+            "SELECT started_ms, {track}_evicted_ms, ended_ms IS NOT NULL, {track}_to_end
+             FROM recordings WHERE id = ?1"
         ))?
-        .query_row([id.0], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_row([id.0], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
         .optional()?;
-    let Some((started, evicted)) = found else {
+    let Some((started, evicted, ended, to_end)) = found else {
         return Ok(false);
     };
     if evicted.is_some_and(|upto| upto >= from_ms) || from_ms < started - EDGE_MS {
@@ -216,7 +224,8 @@ fn track_whole(
     if read_to >= to_ms {
         return Ok(true);
     }
-    if to_ms - read_to > EDGE_MS {
+    let end_known = if ended { to_end } else { live };
+    if !end_known || to_ms - read_to > EDGE_MS {
         return Ok(false);
     }
     // The end no check has reached yet: nothing may have broken the run there.
@@ -670,7 +679,7 @@ mod tests {
     }
 
     fn whole(store: &Store, id: RecordingId, from_ms: i64, to_ms: i64) -> bool {
-        read_whole(&store.conn, id, (from_ms, to_ms))
+        read_whole(&store.conn, id, (from_ms, to_ms), true)
             .unwrap()
             .events
     }
@@ -713,7 +722,7 @@ mod tests {
                     .unwrap(),
                 "miss" => {
                     let missed = CheckReads::missed(at, Missed::Failed);
-                    store.note_checks(id, &[missed]).unwrap();
+                    store.note_checks(id, &[missed]);
                 }
                 // Read, but not for every pod: the recording may stop right after it.
                 "pods left out" => {
@@ -752,6 +761,105 @@ mod tests {
         let next = covering(last + 30_000, Since::At(last + 15_000));
         check(&mut store, id, next);
         assert!(!whole(&store, id, 0, last + 30_000));
+    }
+
+    // The end of a recording no check has reached yet counts as read only after a clean stop that
+    // says so: after a crash, or read by another Flint, a failed check may not have been noted.
+    #[test]
+    fn an_end_nobody_vouches_for_is_not_read() {
+        let end = 5 * MINUTE + 20_000;
+        let ask = |store: &Store, id| {
+            let query = Query::ReadWhole {
+                id,
+                from_ms: 0,
+                to_ms: end,
+            };
+            match store.query(query).unwrap() {
+                Answer::ReadWhole(whole) => whole.events,
+                _ => panic!("not an answer"),
+            }
+        };
+        for (vouched, crashed) in [(true, false), (false, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut store, id) = five_minutes(dir.path());
+            assert!(ask(&store, id), "it runs here");
+            let reader = Reader::open(dir.path()).unwrap().unwrap();
+            let query = Query::ReadWhole {
+                id,
+                from_ms: 0,
+                to_ms: end,
+            };
+            let elsewhere = reader.query(query).unwrap();
+            assert_eq!(elsewhere, Answer::ReadWhole(ReadWhole::default()));
+            drop(reader);
+            if !crashed {
+                store.stop(id, end).unwrap();
+                store.read_to_end(id, vouched, vouched);
+            }
+            drop(store);
+            let store = Store::open(dir.path(), small()).unwrap();
+            assert_eq!(ask(&store, id), vouched, "crashed: {crashed}");
+            assert!(whole(&store, id, 0, 5 * MINUTE), "what was read stays so");
+        }
+    }
+
+    // A check a full database could not take is not stored: its rows are offered again, and its
+    // time is not read, told once there is room.
+    #[test]
+    fn a_check_a_full_database_refused_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let tight = Retention {
+            max_total_bytes: 1024 * 1024,
+            ..Retention::default()
+        };
+        let (mut store, id) = started(dir.path(), tight);
+        store.set_starred(id, true).unwrap();
+        check(&mut store, id, covering(100, Since::Start(5)));
+        let other = RecordingTarget::Pod { name: "big".into() };
+        let big = store.start(&on(), "shop", &other, 0).unwrap();
+        store.set_starred(big, true).unwrap();
+        let text = "x".repeat(8 * 1024);
+        let mut full = false;
+        for at in 0..400 {
+            let source = LogSource::new("big", "app");
+            let done = store.append(big, &on(), lines(&source, at, &text)).unwrap();
+            full |= done.dropped > 0;
+        }
+        assert!(full, "only starred data is left");
+
+        let event = || Batch {
+            events: vec![EventRow {
+                at_ms: 15_000,
+                kind: EventKind::Warning,
+                reason: "BackOff".into(),
+                object_kind: "Pod".into(),
+                object_name: "p".into(),
+                message: "m".repeat(20 * 1024),
+                count: 1,
+            }],
+            ..Batch::default()
+        };
+        assert!(whole(&store, id, 0, 16_000), "before the check");
+        let reads = covering(15_100, Since::At(100));
+        let refused = store.append_check(id, &on(), event(), reads);
+        assert!(refused.is_err(), "nothing of it is stored: {refused:?}");
+        let query = Query::ReadWhole {
+            id,
+            from_ms: 0,
+            to_ms: 16_000,
+        };
+        let unread = Answer::ReadWhole(ReadWhole::default());
+        assert_eq!(store.query(query.clone()).unwrap(), unread);
+
+        // Room again: the rows are stored, and the time before stays unread.
+        store.set_starred(big, false).unwrap();
+        let again = covering(30_000, Since::At(30_000));
+        let done = store.append_check(id, &on(), event(), again).unwrap();
+        assert_eq!((done.stored, done.dropped), (1, 0));
+        assert_eq!(store.query(query).unwrap(), unread);
+        let missing = listed(&store, id);
+        assert_eq!(missing.events.map(|e| e.missed), Some(1));
+        assert_eq!(missing.dropped_rows, 0, "stored after all");
     }
 
     // Events that made room for newer rows are gone: that time is no longer known.
