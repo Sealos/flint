@@ -53,8 +53,38 @@ async fn wait_for(
     until_within(session, Duration::from_secs(30), what, pred).await
 }
 
+/// Whether a row shows exactly `line`, but for the terminal's answer in front of it: busybox asks
+/// for the cursor's place after each prompt, and typing can arrive before the answer does. The
+/// answer then comes while the command runs, and the TTY echoes it, as in any terminal.
 fn has_line(snap: &ExecSnapshot, line: &str) -> bool {
-    (0..snap.terminal.size.rows).any(|r| snap.terminal.row_text(r) == line)
+    (0..snap.terminal.size.rows).any(|r| after_cursor_report(&snap.terminal.row_text(r)) == line)
+}
+
+/// `row` without the cursor position report (`ESC [ row ; column R`) echoed at its start, if any.
+fn after_cursor_report(row: &str) -> &str {
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    row.strip_prefix("^[[")
+        .and_then(|report| report.split_once('R'))
+        .filter(|(at, _)| {
+            at.split_once(';')
+                .is_some_and(|(row, column)| number(row) && number(column))
+        })
+        .map_or(row, |(_, rest)| rest)
+}
+
+#[test]
+fn only_a_cursor_report_is_taken_off_a_row() {
+    for (row, rest) in [
+        ("^[[1;5R42", "42"),
+        ("^[[1;5R", ""),
+        ("42", "42"),
+        ("^[[15R42", "^[[15R42"),
+        ("^[[1;R42", "^[[1;R42"),
+        ("^[[1;5~42", "^[[1;5~42"),
+        ("a^[[1;5R42", "a^[[1;5R42"),
+    ] {
+        assert_eq!(after_cursor_report(row), rest);
+    }
 }
 
 async fn shell_sessions(core: &Core, context: &str, namespace: &str) {
