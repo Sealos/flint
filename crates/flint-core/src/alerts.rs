@@ -887,7 +887,7 @@ impl RateWindow {
 #[derive(Clone, Debug)]
 struct ClusterState {
     tracked: HashMap<Arc<AlertKey>, Tracked>,
-    /// Of each group that shows while part of it is hidden: what shows, each problem as a hash of its id, as
+    /// Of each open group of which a part was hidden: what shows, each problem as a hash of its id, as
     /// last seen. So a problem that recovers beside a hidden one is told from one now hidden too.
     beside: HashMap<AlertKey, HashSet<u64>>,
     /// What happened to hidden groups and was not taken yet.

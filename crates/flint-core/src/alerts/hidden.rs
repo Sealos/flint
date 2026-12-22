@@ -81,10 +81,12 @@ impl AlertEngine {
             return;
         };
         for (key, told) in marked {
-            let has_room = state.has_room_to_hide();
             match state.tracked.get_mut(key) {
                 Some(entry) if entry.hidden => entry.raised = told,
-                None if has_room => {
+                Some(_) => {}
+                // Also past the bound on hidden groups: without it, the first check would take the
+                // group as one that was there before. The inbox bounds the marks.
+                None => {
                     let entry = Tracked {
                         status: Status::Unknown,
                         raised: told,
@@ -94,7 +96,6 @@ impl AlertEngine {
                     };
                     state.tracked.insert(Arc::new(key.clone()), entry);
                 }
-                _ => {}
             }
         }
     }
@@ -169,8 +170,8 @@ pub(super) fn meet(
     Met::Known
 }
 
-/// Keeps [`ClusterState::beside`] in line with `pass`. A group leaves it when all of it shows, or
-/// when something that showed is hidden now: then all of it is.
+/// Keeps [`ClusterState::beside`] in line with `pass`. A group stays in it until it is over, or
+/// until something that showed is hidden now: then all of it is.
 pub(super) fn keep_cooldowns(
     state: &mut ClusterState,
     cluster: &Arc<str>,
@@ -193,11 +194,16 @@ pub(super) fn keep_cooldowns(
         let now = groups.get(&key.borrowed());
         tracked
             && (!checked(key)
-                || now.is_none_or(|[hidden, shown]| shown.is_empty() && hidden.is_disjoint(before)))
+                || now
+                    .is_none_or(|[hidden, shown]| !shown.is_empty() || hidden.is_disjoint(before)))
     });
     for (key, [hidden, shown]) in groups {
-        if !hidden.is_empty() && !shown.is_empty() {
-            state.beside.insert(key.to_key(), shown);
+        if shown.is_empty() {
+            continue;
+        }
+        let key = key.to_key();
+        if !hidden.is_empty() || state.beside.contains_key(&key) {
+            state.beside.insert(key, shown);
         }
     }
 }

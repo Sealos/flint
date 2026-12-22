@@ -403,6 +403,89 @@ fn many_hidden_problems_due_at_once_are_all_open_and_the_rest_in_a_summary() {
     assert_eq!(open.count(), pods.len());
 }
 
+/// Told, left alone, and due again at once when their suppressions expire: more than are told one
+/// by one.
+#[test]
+fn an_alert_only_a_summary_tells_again_is_open_as_a_new_one() {
+    let pods: Vec<Problem> = (0..7)
+        .map(|n| pod(&format!("p{n}"), &format!("d{n}")))
+        .collect();
+    let pods: Vec<&Problem> = pods.iter().collect();
+    for snoozed in WAYS {
+        let mut run = Run::calm(false);
+        // Two at a time, so each has its own alert.
+        for (n, second) in (1..=pods.len()).zip((600..).step_by(1000)) {
+            assert_eq!(run.pods(&pods[..n], &[], second), 1);
+        }
+        let tags: Vec<String> = run
+            .tracker
+            .recent()
+            .map(|r| r.notification.tag.clone())
+            .collect();
+        for tag in &tags {
+            assert!(if snoozed {
+                run.tracker.snooze(tag, at(8000), 24)
+            } else {
+                run.tracker.acknowledge(tag)
+            });
+        }
+        run.pods(&[], &pods, 8000);
+        assert!(
+            run.pods(&pods, &[], 9000) < pods.len(),
+            "some only in a summary"
+        );
+        let mut open: Vec<_> = run
+            .tracker
+            .recent()
+            .filter(|r| !r.suppressed && !r.acknowledged && r.snoozed_until.is_none())
+            .filter_map(|r| match &r.event {
+                AlertEvent::Raised(alert) => Some(alert.key.clone()),
+                _ => None,
+            })
+            .collect();
+        open.sort();
+        open.dedup();
+        assert_eq!(open.len(), pods.len(), "snoozed: {snoozed}");
+    }
+}
+
+/// It recovers and fails again at one check, and the file lists what is of one instant by id.
+#[test]
+fn a_problem_that_recurs_while_hidden_is_told_once_and_not_after_every_restart() {
+    let mut run = Run::told(false);
+    run.check(N1::Hidden, 620);
+    run.check(N1::Fine, 640);
+    assert_eq!(run.check(N1::Hidden, 1300), 0);
+    let recent = &mut run.tracker.inbox.recent;
+    let last = recent.len() - 1;
+    assert_eq!(recent[last].at, recent[last - 1].at);
+    recent.swap(last, last - 1);
+    run.restart();
+    assert_eq!((run.check(N1::Shown, 1400), run.open()), (1, 1));
+    run.restart();
+    assert_eq!((run.check(N1::Shown, 1500), run.open()), (0, 1));
+}
+
+#[test]
+fn an_inbox_full_of_suppressed_entries_changes_none_of_them_for_a_new_one() {
+    let mut run = Run::told(false);
+    let of = [input(&run.prod, Reading::Lost)];
+    let first = run.tracker.recent().next().unwrap().event.clone();
+    while run.tracker.recent().count() < MAX_INCIDENTS {
+        run.tracker.record(first.clone(), &of[0], at(610));
+    }
+    for entry in &mut run.tracker.inbox.recent {
+        (entry.suppressed, entry.delivery) = (true, Delivery::Accepted);
+    }
+    let web = pod("web-1", "web");
+    run.pods(&[], &[&web], 620);
+    let told = run
+        .tracker
+        .recent()
+        .filter(|r| r.delivery == Delivery::Accepted);
+    assert_eq!(told.count(), MAX_INCIDENTS);
+}
+
 #[test]
 fn a_suppressed_entry_is_kept_past_the_bounds_of_the_inbox() {
     const LATER: i64 = 600 + 40 * 86_400;
