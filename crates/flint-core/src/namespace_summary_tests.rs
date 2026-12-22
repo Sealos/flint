@@ -371,14 +371,14 @@ fn a_change_of_the_running_pods_alone_recounts_the_sum() {
         requests: Arc::new(NamespaceRequests::for_tests(true, []).with_running("dev", running)),
         metrics: metrics.clone(),
     };
-    let first = inputs(&[("one", 0)]);
+    let first = inputs(&[("two", 0)]);
     let summary = first.summarise(None);
     assert_eq!(
         summary.row("dev").usage,
-        NamespaceUsage::Current(usage("10m", "1Mi"))
+        NamespaceUsage::Unmeasured { running: 1 }
     );
 
-    // Only the requests watch reported: the second pod came to run.
+    // Only the requests watch reported: the pod that has a sample came to run.
     let next = NamespaceInputs {
         requests: inputs(&[("one", 0), ("two", 0)]).requests,
         pods: first.pods.clone(),
