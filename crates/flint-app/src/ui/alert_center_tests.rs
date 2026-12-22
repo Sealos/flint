@@ -118,6 +118,7 @@ pub(super) fn snapshot(cluster: &str, problems: Vec<Problem>, now: Timestamp) ->
         metrics: MetricsCheck::Waiting,
         held: Default::default(),
         capacity: None,
+        unready_nodes: Default::default(),
         pods: None,
         inventory: Default::default(),
         rollouts: Default::default(),
@@ -226,7 +227,10 @@ impl AlertTracker {
         now: Timestamp,
     ) {
         let tags = self.inbox.hidden_by_alone(rule, others, seen, now);
-        let opened = self.inbox.open_again(&tags);
+        let judge = Arc::clone(&self.judge);
+        let followed = |key: &flint_core::alerts::AlertKey| judge.hides(&rule.cluster, key);
+        let opened = self.inbox.open_again(&tags, followed, now);
+        drop(judge);
         Arc::make_mut(&mut self.judge).open_again(&rule.cluster, &opened);
     }
 

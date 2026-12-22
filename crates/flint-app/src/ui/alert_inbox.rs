@@ -203,7 +203,7 @@ impl Row {
             },
             unsent: matches!(
                 alert.delivery,
-                super::Delivery::Off | super::Delivery::Suppressed
+                super::Delivery::Off | super::Delivery::Suppressed | super::Delivery::Summarised
             )
             .then(|| alert.delivery.text()),
             replay: None,

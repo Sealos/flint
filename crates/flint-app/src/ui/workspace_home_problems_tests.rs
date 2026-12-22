@@ -782,3 +782,33 @@ fn a_feed_with_every_problem_kind_denied_is_unavailable_and_not_starting() {
     assert_eq!(why(Availability::Partial, &pods, false), None);
     assert_eq!(why(Availability::Partial, &pods, true), Some("starting"));
 }
+
+/// A paused cluster takes no pinned request. Its row opens it all the same, as the sidebar does.
+#[gpui_kit::test]
+async fn a_paused_clusters_row_opens_it_as_the_sidebar_does(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open_workspace(cx, dir.path()).await;
+    watch(cx, &t, &[("kind-beta", KeepWatching::Paused)]);
+    t.model.update(cx, |model, cx| {
+        let beta = model
+            .clusters
+            .iter_mut()
+            .find(|c| c.info.name == "kind-beta");
+        beta.unwrap().paused = true;
+        model.sent.clear();
+        cx.notify();
+    });
+    let picked = t.workspace.read_with(cx, |ws, cx| {
+        let row = ws.problem_choices(cx).0.remove(0);
+        assert_eq!(row.detail.as_deref(), Some("Open the cluster: paused"));
+        row.value
+    });
+    t.dispatch(cx, "workspace::SelectProblem", json!({"problem": picked}))
+        .unwrap();
+    t.model.read_with(cx, |model, _| {
+        let asked = |command: &flint_core::Command| {
+            matches!(command, flint_core::Command::Activate(name) if name == "kind-beta")
+        };
+        assert!(model.sent.iter().any(asked), "{:?}", model.sent);
+    });
+}

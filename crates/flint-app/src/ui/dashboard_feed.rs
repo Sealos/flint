@@ -674,6 +674,7 @@ fn waiting_snapshot(cluster: &str, now: Timestamp) -> TelemetrySnapshot {
         metrics: MetricsCheck::Waiting,
         held: Arc::default(),
         capacity: None,
+        unready_nodes: Default::default(),
         pods: None,
         inventory: Inventory::default(),
         rollouts: Arc::default(),

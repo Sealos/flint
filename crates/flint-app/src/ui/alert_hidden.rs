@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use flint_core::alerts::{AlertEvent, AlertKey, HiddenChange};
+use flint_core::incident_history::DEFAULT_MAX_AGE;
 use flint_core::problems::Problem;
 use flint_core::suppressions::{Suppression, hides};
 use jiff::Timestamp;
@@ -126,15 +127,11 @@ impl AlertTracker {
                 let Some(entry) = self.suppressed_entry(cluster, server, &key) else {
                     return;
                 };
-                // Open as a new alert would be. An acknowledgement is never taken back, so an
-                // acknowledged entry gives way to one of its own.
-                let (event, delivery) = (entry.event.clone(), entry.delivery.clone());
-                entry.suppressed = false;
-                entry.snoozed_until = None;
-                entry.changed();
-                if entry.acknowledged {
-                    let tag = self.enter(event, &of.origin, &of.label, false, now).tag;
-                    self.delivered(&tag, delivery);
+                // Entered as any alert that is due, only not sent on its own.
+                let event = entry.event.clone();
+                let tag = self.enter(event, &of.origin, &of.label, false, now).tag;
+                if of.deliver {
+                    self.delivered(&tag, Delivery::Summarised);
                 }
             }
         }
@@ -177,15 +174,24 @@ impl AlertTracker {
     }
 
     /// A person ended the suppression that alone hid the entries `tags`: their problems go on
-    /// without being told again. One that was never told keeps its mark, and is told. Returns the
-    /// alerts opened, for [`AlertJudge::open_again`](super::AlertJudge::open_again).
-    pub(super) fn open_again(&mut self, tags: &[String]) -> Vec<AlertKey> {
+    /// without being told again. Returns the alerts opened, for
+    /// [`AlertJudge::open_again`](super::AlertJudge::open_again). The others keep their mark and are
+    /// told: one that was never told, one not `followed` by the engine yet, whose recovery could not
+    /// be told, and one past the age limit, which the inbox would drop with its mark.
+    pub(super) fn open_again(
+        &mut self,
+        tags: &[String],
+        followed: impl Fn(&AlertKey) -> bool,
+        now: Timestamp,
+    ) -> Vec<AlertKey> {
         let mut opened = Vec::new();
         for entry in &mut self.recent {
             if let AlertEvent::Raised(alert) = &entry.event
                 && entry.suppressed
                 && entry.delivery != Delivery::Suppressed
                 && tags.contains(&entry.notification.tag)
+                && now.duration_since(entry.at) <= DEFAULT_MAX_AGE
+                && followed(&alert.key)
             {
                 opened.push(alert.key.clone());
                 entry.suppressed = false;
@@ -208,7 +214,8 @@ impl AlertTracker {
         let server = origin.pin.server.as_deref();
         let at = self.open_entry(&alert.cluster, server, &alert.key)?;
         let entry = self.recent.get_mut(at).filter(|entry| entry.suppressed)?;
-        if entry.delivery == Delivery::Suppressed {
+        // An acknowledgement is never taken back, so an acknowledged one gives way to a new entry.
+        if entry.delivery == Delivery::Suppressed && !entry.acknowledged {
             return self.recent.remove(at);
         }
         entry.suppressed = false;

@@ -594,6 +594,8 @@ pub enum Delivery {
     Dropped,
     /// Never sent: a suppression hid its problem.
     Suppressed,
+    /// Not sent on its own: a summary counted it.
+    Summarised,
 }
 
 impl Delivery {
@@ -609,6 +611,7 @@ impl Delivery {
                 "Not sent: too many alerts were waiting for permission to notify.".to_owned()
             }
             Self::Suppressed => "Not sent: its problem was suppressed.".to_owned(),
+            Self::Summarised => "Not sent on its own: a summary counted it.".to_owned(),
         }
     }
 
@@ -618,6 +621,7 @@ impl Delivery {
             Self::Off => IncidentDelivery::Off,
             Self::Dropped => IncidentDelivery::Dropped,
             Self::Suppressed => IncidentDelivery::Suppressed,
+            Self::Summarised => IncidentDelivery::Summarised,
             Self::Accepted => IncidentDelivery::Accepted,
             Self::Cancelled => IncidentDelivery::Cancelled,
             Self::Refused(DeliveryError::NotPermitted) => IncidentDelivery::NotPermitted,
@@ -634,6 +638,7 @@ impl Delivery {
             IncidentDelivery::Off => Self::Off,
             IncidentDelivery::Dropped => Self::Dropped,
             IncidentDelivery::Suppressed => Self::Suppressed,
+            IncidentDelivery::Summarised => Self::Summarised,
             IncidentDelivery::Accepted => Self::Accepted,
             IncidentDelivery::Cancelled => Self::Cancelled,
             IncidentDelivery::NotPermitted => Self::Refused(DeliveryError::NotPermitted),
@@ -655,6 +660,7 @@ impl Delivery {
             Self::Off => "off",
             Self::Dropped => "dropped",
             Self::Suppressed => "suppressed",
+            Self::Summarised => "summarised",
             Self::Refused(DeliveryError::NotPermitted) => "not_permitted",
             Self::Refused(DeliveryError::NeedsAppBundle) => "needs_app_bundle",
             Self::Refused(DeliveryError::Unanswered) => "unknown",
@@ -1268,9 +1274,9 @@ pub struct AlertCenter {
     pass_again: bool,
     /// The last pass ended less than [`PASS_GAP`] ago, or failed less than [`PASS_EVERY`] ago.
     resting: bool,
-    /// Suppressions being ended. No pass starts until their marks are cleared, or it would take
+    /// The suppressions being ended, by [`Suppression::id`]. No pass starts until their marks are cleared, or it would take
     /// one that is gone for one that expired.
-    ending: usize,
+    ending: Vec<String>,
     /// What the clusters' feeds hold, in place of the core's.
     #[cfg(test)]
     read_for_test: Option<Box<dyn Fn() -> TelemetrySnapshot>>,
@@ -1566,7 +1572,7 @@ impl AlertCenter {
             running: None,
             pass_again: false,
             resting: false,
-            ending: 0,
+            ending: Vec::new(),
             #[cfg(test)]
             read_for_test: None,
             earlier: Vec::new(),
@@ -1944,7 +1950,7 @@ impl AlertCenter {
         if self.tracker.expire_snoozes(now) || rules_changed {
             cx.notify();
         }
-        if self.running.is_some() || self.resting || self.ending > 0 {
+        if self.running.is_some() || self.resting || !self.ending.is_empty() {
             self.pass_again = true;
             return;
         }
@@ -1962,8 +1968,8 @@ impl AlertCenter {
             })
             .and_then(|(_, held)| held.problems_of(rule.kind));
         let mut others = self.model.read(cx).core().problem_suppressions();
-        let id = rule.id();
-        others.retain(|other| other.id() != id);
+        // This one and those that go with it.
+        others.retain(|other| !self.ending.contains(&other.id()));
         (self.tracker).hidden_by_alone(rule, &others, seen.as_deref(), Timestamp::now())
     }
 
@@ -1974,19 +1980,25 @@ impl AlertCenter {
         rule: Suppression,
         cx: &mut Context<Self>,
     ) -> async_channel::Receiver<bool> {
-        self.ending += 1;
+        let id = rule.id();
+        self.ending.push(id.clone());
         let (done, saved) = async_channel::bounded(1);
         let core = self.model.read(cx).core().clone();
         // Decided on what is hidden now: once the rule is gone, its feed shows it at any moment.
         let tags = self.hidden_by_alone(&rule, cx);
-        let cluster = rule.cluster.clone();
-        let ended = cx.background_spawn(async move { core.end_suppression(&rule.id()) });
+        let (cluster, ended_id) = (rule.cluster.clone(), id.clone());
+        let ended = cx.background_spawn(async move { core.end_suppression(&id) });
         cx.spawn(async move |this, cx| {
             let ended = ended.await;
             let _ = this.update(cx, |this, cx| {
-                this.ending -= 1;
+                if let Some(at) = this.ending.iter().position(|ending| *ending == ended_id) {
+                    this.ending.swap_remove(at);
+                }
                 if matches!(ended, Ok(true)) {
-                    let opened = this.tracker.open_again(&tags);
+                    let judge = Arc::clone(&this.judge);
+                    let followed = |key: &AlertKey| judge.hides(&cluster, key);
+                    let opened = this.tracker.open_again(&tags, followed, Timestamp::now());
+                    drop(judge);
                     Arc::make_mut(&mut this.judge).open_again(&cluster, &opened);
                 }
                 cx.notify();
@@ -2000,7 +2012,7 @@ impl AlertCenter {
     }
 
     fn start_pass(&mut self, cx: &mut Context<Self>) {
-        if self.ending > 0 {
+        if !self.ending.is_empty() {
             self.pass_again = true;
             return;
         }

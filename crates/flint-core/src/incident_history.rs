@@ -58,6 +58,8 @@ pub enum IncidentDelivery {
     Dropped,
     /// Never sent: a suppression hid its problem.
     Suppressed,
+    /// Not sent on its own: a summary counted it.
+    Summarised,
 }
 
 /// Snapshot for an object and problem on one pinned cluster. A recurrence is a

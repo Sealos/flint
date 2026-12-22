@@ -23,6 +23,8 @@ struct Run {
     repeated: bool,
     /// When the suppressions expire.
     expiry: i64,
+    /// When a person ends them.
+    ends_at: i64,
 }
 
 /// What a check finds of `n1`.
@@ -63,6 +65,7 @@ impl Run {
             n1,
             repeated,
             expiry: 1_000_000,
+            ends_at: 630,
         }
     }
 
@@ -119,7 +122,7 @@ impl Run {
     }
 
     fn end_with(&mut self, rule: &Suppression, others: &[Suppression], seen: Option<&[Problem]>) {
-        self.tracker.end(rule, others, seen, at(630));
+        self.tracker.end(rule, others, seen, at(self.ends_at));
     }
 
     /// The app is closed and started again: only what is saved is left.
@@ -160,6 +163,14 @@ impl Run {
     fn tag(&self) -> String {
         let newest = self.tracker.recent().next().unwrap();
         newest.notification.tag.clone()
+    }
+
+    /// Those of them that raise a problem.
+    fn raised_and_listed(&self) -> usize {
+        let listed = self.tracker.recent().filter(|r| !r.never_told());
+        listed
+            .filter(|r| matches!(r.event, AlertEvent::Raised(_)))
+            .count()
     }
 
     /// The entries the Alerts view lists.
@@ -484,6 +495,52 @@ fn an_inbox_full_of_suppressed_entries_changes_none_of_them_for_a_new_one() {
         .recent()
         .filter(|r| r.delivery == Delivery::Accepted);
     assert_eq!(told.count(), MAX_INCIDENTS);
+}
+
+/// The inbox drops an entry of that age with its mark, so the problem gets a new one.
+#[test]
+fn ending_a_suppression_past_the_age_limit_never_loses_the_alert() {
+    const LATER: i64 = 600 + 40 * 86_400;
+    let mut run = Run::told(false);
+    (run.expiry, run.ends_at) = (LATER + 1000, LATER + 10);
+    run.check(N1::Hidden, 620);
+    assert_eq!(run.check(N1::Hidden, LATER), 0);
+    run.end(true);
+    assert_eq!((run.check(N1::Shown, LATER + 20), run.open()), (1, 1));
+    assert_eq!((run.check(N1::Shown, LATER + 40), run.open()), (0, 1));
+
+    // Also where only a summary tells it.
+    let pods: Vec<Problem> = (0..7)
+        .map(|n| pod(&format!("p{n}"), &format!("d{n}")))
+        .collect();
+    let pods: Vec<&Problem> = pods.iter().collect();
+    let mut run = Run::calm(false);
+    run.expiry = LATER + 10;
+    run.pods(&[], &pods, 600);
+    run.pods(&[], &pods, LATER);
+    run.pods(&pods, &[], LATER + 20);
+    run.pods(&pods, &[], LATER + 40);
+    assert_eq!(run.raised_and_listed(), pods.len());
+}
+
+#[test]
+fn an_alert_only_a_summary_told_stays_listed_once_acknowledged() {
+    let pods: Vec<Problem> = (0..7)
+        .map(|n| pod(&format!("p{n}"), &format!("d{n}")))
+        .collect();
+    let pods: Vec<&Problem> = pods.iter().collect();
+    let mut run = Run::calm(false);
+    run.pods(&[], &pods, 600);
+    run.pods(&pods, &[], 700);
+    let held_back = |r: &&RecentAlert| r.delivery == Delivery::Suppressed;
+    assert_eq!(
+        run.tracker.recent().filter(held_back).count(),
+        0,
+        "it says why"
+    );
+    let all = run.tracker.bulk_action();
+    run.tracker.acknowledge_all(&all);
+    assert_eq!(run.raised_and_listed(), pods.len());
 }
 
 #[test]
