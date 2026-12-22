@@ -383,7 +383,9 @@ impl ShellState {
 
 /// The `PATH` `shell` has as an interactive login shell, killed once it answered or `deadline`
 /// passed. `run` is never locked while the shell starts, so a quit never waits for that, and a
-/// shell that starts after the quit is ended at once.
+/// shell that starts after the quit, while Flint still runs, is ended at once. One that starts
+/// only after Flint has exited is ended by nothing: it stops once it writes its answer into the
+/// pipe nobody reads (`SIGPIPE`), unless its rc files hang first.
 fn shell_path(shell: &str, deadline: Instant, run: &ShellRun) -> Result<String, String> {
     let script = format!("echo {BEGIN_MARKER}; env; echo {END_MARKER}");
     let mut command = Command::new(shell);

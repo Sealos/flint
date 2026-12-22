@@ -5,8 +5,6 @@
 //! shell that sets `PATH` and then replaces itself with the command, which so is found on that
 //! `PATH` and passes it on to what it starts (`gcloud` finds its Python that way).
 
-use std::os::unix::fs::PermissionsExt as _;
-
 use kube::config::AuthInfo;
 
 /// The shell, by a path every system Flint runs on has.
@@ -59,78 +57,86 @@ pub(crate) fn give_path(auth: &mut AuthInfo, path: &str) {
         return;
     };
     let args = config.get("cmd-args").map_or("", String::as_str);
-    let script = script(path, &program(command, path), args);
+    let script = script(path, &program(command), args);
     config.insert("cmd-args".to_owned(), format!("-c {script}"));
     config.insert("cmd-path".to_owned(), SHELL.to_owned());
 }
 
-/// What `command` names, looked up on `path` as running it would.
+/// How the script finds the provider's command.
 #[derive(Debug, PartialEq, Eq)]
 enum Program {
-    /// By a path that starts with `/` or `.`, so the shell can never read it as an option.
+    /// A path (it has a slash), relative or not: run as it is, `./` before one that starts with
+    /// `-`, so the shell can never read it as an option.
     At(String),
+    /// A name, searched for on the `PATH` at each start by the shell's `exec`, as kube's own start
+    /// does. A name that starts with `-` is run by the path the search found, for the same reason.
+    Named(String),
     NotFound,
-    NotRunnable,
 }
 
-/// `command` as the shell runs it. A name without a slash is looked up on `path` here, the way
-/// `execvp` does: the first executable file wins, and one that is there but can't be run counts
-/// only if no other can.
-fn program(command: &str, path: &str) -> Program {
-    let anchored = |at: String| match at.starts_with(['/', '.']) {
-        true => at,
-        false => format!("./{at}"),
-    };
-    if command.contains('/') {
-        return Program::At(anchored(command.to_owned()));
-    }
+fn program(command: &str) -> Program {
     if command.is_empty() {
-        return Program::NotFound;
-    }
-    let mut there = false;
-    for dir in path.split(':') {
-        let dir = if dir.is_empty() { "." } else { dir };
-        let at = std::path::Path::new(dir).join(command);
-        let Ok(meta) = std::fs::metadata(&at) else {
-            continue;
-        };
-        there = true;
-        if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
-            return Program::At(anchored(at.display().to_string()));
-        }
-    }
-    if there {
-        Program::NotRunnable
-    } else {
         Program::NotFound
+    } else if !command.contains('/') {
+        Program::Named(command.to_owned())
+    } else if command.starts_with('-') {
+        Program::At(format!("./{command}"))
+    } else {
+        Program::At(command.to_owned())
     }
 }
 
 /// A script that runs `program` with `args`, split as kube splits them, with `path` as its
 /// `PATH`. It holds no space, since kube splits its own arguments at each one: tabs and newlines
 /// separate its words, and `$s` is a space inside one. A program that is not there, or can't be
-/// run, when the script runs is said on its own output, as [`NotRun`] reads it.
+/// run, is said on its own output just before the `exec`, as [`NotRun`] reads it: a name is
+/// looked for on `PATH` as a file this user may execute (`[ -x ]`), never as a builtin or a
+/// function, and `exec` itself runs only a program. The `exec` then searches by itself, so what
+/// runs is what kube's own start would run.
 fn script(path: &str, program: &Program, args: &str) -> String {
     let say = |what: &str, status: u8| format!("printf\t'%s'\t{}\nexit\t{status}", quoted(what));
-    let run = match program {
+    let mut run = match program {
         Program::NotFound => say(NOT_FOUND, 127),
-        Program::NotRunnable => say(NOT_RUNNABLE, 126),
         Program::At(at) => {
             let at = quoted(at);
-            let mut run = format!(
+            format!(
                 "if\t[\t!\t-e\t{at}\t];\tthen\n{}\nfi\n\
                  if\t[\t-d\t{at}\t]\t||\t[\t!\t-x\t{at}\t];\tthen\n{}\nfi\n\
                  exec\t{at}",
                 say(NOT_FOUND, 127),
                 say(NOT_RUNNABLE, 126),
+            )
+        }
+        Program::Named(name) => {
+            // `x`: the first file on `PATH` this user may run, `f`: whether one is there at all.
+            // No globbing, and `PATH` split at its colons, an empty entry being the current
+            // directory.
+            let search = format!(
+                "set\t-f\nc={}\nx=\nf=\nIFS=:\n\
+                 for\td\tin\t$PATH;\tdo\n\
+                 if\t[\t-z\t\"$d\"\t];\tthen\td=.;\tfi\n\
+                 if\t[\t-f\t\"$d/$c\"\t]\t&&\t[\t-x\t\"$d/$c\"\t];\tthen\tx=\"$d/$c\";\tbreak;\tfi\n\
+                 if\t[\t-e\t\"$d/$c\"\t];\tthen\tf=1;\tfi\n\
+                 done\n\
+                 if\t[\t-z\t\"$x\"\t]\t&&\t[\t-n\t\"$f\"\t];\tthen\n{}\nfi\n\
+                 if\t[\t-z\t\"$x\"\t];\tthen\n{}\nfi\n",
+                quoted(name),
+                say(NOT_RUNNABLE, 126),
+                say(NOT_FOUND, 127),
             );
-            for arg in args.trim().split(' ') {
-                run.push('\t');
-                run.push_str(&quoted(arg));
+            if name.starts_with('-') {
+                format!("{search}case\t\"$x\"\tin\t-*)\tx=\"./$x\";;\tesac\nexec\t\"$x\"")
+            } else {
+                format!("{search}exec\t{}", quoted(name))
             }
-            run
         }
     };
+    if !matches!(program, Program::NotFound) {
+        for arg in args.trim().split(' ') {
+            run.push('\t');
+            run.push_str(&quoted(arg));
+        }
+    }
     format!(
         "s=$(printf\t'\\040')\nPATH={}\nexport\tPATH\n{run}",
         quoted(path)
@@ -145,6 +151,8 @@ fn quoted(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use kube::config::AuthProviderConfig;
 
     use super::*;
@@ -169,10 +177,31 @@ mod tests {
 
     /// Runs the command of `auth` exactly as kube does.
     fn run(auth: &AuthInfo) -> std::process::Output {
-        std::process::Command::new(setting(auth, "cmd-path"))
+        run_in(auth, setting(auth, "cmd-path"))
+    }
+
+    /// [`run`], the script run by `shell` in place of `/bin/sh`.
+    fn run_in(auth: &AuthInfo, shell: &str) -> std::process::Output {
+        std::process::Command::new(shell)
             .args(setting(auth, "cmd-args").trim().split(' '))
             .output()
             .unwrap()
+    }
+
+    /// The shells the script is tried with: `/bin/sh`, and `dash` where the system has it.
+    fn shells() -> Vec<&'static str> {
+        ["/bin/sh", "/bin/dash"]
+            .into_iter()
+            .filter(|shell| std::path::Path::new(shell).exists())
+            .collect()
+    }
+
+    /// What the command of `auth` printed, run by each of [`shells`].
+    fn printed(auth: &AuthInfo) -> Vec<String> {
+        shells()
+            .into_iter()
+            .map(|shell| String::from_utf8(run_in(auth, shell).stdout).unwrap())
+            .collect()
     }
 
     // covers UP-05: the program is the one on the given PATH, with its own arguments, and what it
@@ -214,15 +243,23 @@ mod tests {
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// What Flint says when the command of `auth`, run as kube does, failed.
+    /// What Flint says when the command of `auth`, run as kube does, failed, the same with each
+    /// of [`shells`].
     fn failure(auth: &AuthInfo) -> String {
-        let out = run(auth);
-        assert!(!out.status.success(), "{out:?}");
-        let failed = kube::client::AuthError::AuthExecRun {
-            cmd: "the command".to_owned(),
-            out: Box::new(out),
-        };
-        crate::cluster::ClusterError::kube(kube::Error::Auth(failed)).to_string()
+        let said: Vec<String> = shells()
+            .into_iter()
+            .map(|shell| {
+                let out = run_in(auth, shell);
+                assert!(!out.status.success(), "{shell}: {out:?}");
+                let failed = kube::client::AuthError::AuthExecRun {
+                    cmd: "the command".to_owned(),
+                    out: Box::new(out),
+                };
+                crate::cluster::ClusterError::kube(kube::Error::Auth(failed)).to_string()
+            })
+            .collect();
+        assert!(said.windows(2).all(|two| two[0] == two[1]), "{said:?}");
+        said[0].clone()
     }
 
     // #1166: a command named like an option is still the program run, never an option of the
@@ -234,13 +271,45 @@ mod tests {
         let path = format!("{}:/usr/bin:/bin", scratch.path().display());
         let mut auth = provider("gcp", &[("cmd-path", "-c"), ("cmd-args", "/bin/echo hi")]);
         give_path(&mut auth, &path);
-        let out = run(&auth);
+        for shell in shells() {
+            let out = run_in(&auth, shell);
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                "the tool|/bin/echo hi",
+                "{shell}: {:?}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    // #1166: a name is searched for at each start as kube's own start does: a copy this user may
+    // not run is passed over for the next one, and one removed since the last start is too.
+    #[test]
+    fn a_name_is_searched_for_at_each_start_as_before() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (first, second) = (scratch.path().join("first"), scratch.path().join("second"));
+        for dir in [&first, &second] {
+            std::fs::create_dir(dir).unwrap();
+            let name = dir.file_name().unwrap().to_str().unwrap();
+            tool(dir, "gtool", &format!("printf '{name}'\n"));
+        }
+        let path = format!("{}:{}:/usr/bin:/bin", first.display(), second.display());
+        let mut auth = provider("gcp", &[("cmd-path", "gtool"), ("cmd-args", "")]);
+        give_path(&mut auth, &path);
+        let both = |name: &str| vec![name.to_owned(); shells().len()];
+        assert_eq!(printed(&auth), both("first"));
+
+        // Executable for others, not for this user.
+        let first_copy = first.join("gtool");
+        std::fs::set_permissions(&first_copy, std::fs::Permissions::from_mode(0o077)).unwrap();
         assert_eq!(
-            String::from_utf8(out.stdout).unwrap(),
-            "the tool|/bin/echo hi",
-            "{:?}",
-            String::from_utf8_lossy(&out.stderr)
+            printed(&auth),
+            both("second"),
+            "a copy this user may not run"
         );
+
+        std::fs::remove_file(&first_copy).unwrap();
+        assert_eq!(printed(&auth), both("second"), "a copy removed since");
     }
 
     // #1166: a command that is not there, or can't be run, is said to be so. A command that
@@ -259,7 +328,8 @@ mod tests {
             failure(&auth)
         };
         let gone = format!("{}/gone", dir.display());
-        for missing in ["flint-no-such-command", gone.as_str()] {
+        // A builtin is no program: `export` is one in every shell, and a file nowhere.
+        for missing in ["flint-no-such-command", "export", gone.as_str()] {
             let said = command(missing);
             assert!(said.contains("not found on PATH"), "{missing}: {said}");
         }
