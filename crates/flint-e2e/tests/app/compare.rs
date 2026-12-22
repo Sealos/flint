@@ -278,7 +278,7 @@ fn compare_marks_the_odd_cluster_and_reopens_a_moved_one() -> Result<()> {
         Equals(true.into()),
     )?;
     app.screenshot_themes("compare_moved")?;
-    app.click("compare-reopen#2")?;
+    app.click("compare-reopen-2")?;
     let state = app.wait_for(
         "/dock/tabs/0/compare/rows",
         Equals(json!(["data.mode: blue, blue, red"])),

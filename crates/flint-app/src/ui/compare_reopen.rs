@@ -185,7 +185,7 @@ impl CompareView {
                 .child(text)
         });
         let reopen = note.reopen.clone().map(|reopen| {
-            let button = Button::new((id, ix))
+            let button = Button::new(SharedString::from(format!("{id}-{ix}")))
                 .xsmall()
                 .label("Reopen")
                 .disabled(reopen.is_err());

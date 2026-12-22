@@ -1529,8 +1529,8 @@ fn a_refresh_does_not_read_a_changed_connection(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find(("compare-reopen", 1usize)).is_some());
-        assert!(window.try_find(("compare-reopen", 0usize)).is_none());
+        assert!(window.try_find("compare-reopen-1").is_some());
+        assert!(window.try_find("compare-reopen-0").is_none());
     })
     .unwrap();
 }
@@ -1754,7 +1754,7 @@ fn move_cluster(cx: &mut TestAppContext, t: &TestWorkspace, cluster: &str, state
 fn click_reopen(cx: &mut TestAppContext, t: &TestWorkspace, side: usize) {
     cx.update_window(t.window, |_, window, cx| {
         window.render_frame(cx);
-        window.click(("compare-reopen", side), cx);
+        window.click(SharedString::from(format!("compare-reopen-{side}")), cx);
     })
     .unwrap();
 }
