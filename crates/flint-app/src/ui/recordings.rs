@@ -93,7 +93,7 @@ pub const EMPTY: &str = "No recordings yet. To keep a workload's or pod's logs, 
      problem on Home. Automatic recording on trouble is turned on per cluster in Settings.";
 /// Said in place of the rows when the search and filters leave none.
 pub const NO_MATCH: &str = "No recordings match this search and these filters.";
-const FILTER_HINT: &str = "Filter by workload, namespace or cluster…";
+const FILTER_HINT: &str = "Search workload or cluster…";
 /// The most of a filter's value its button shows.
 const FILTER_CHARS: usize = 22;
 pub const NO_LINES: &str = "No log lines in this stretch.";
