@@ -921,7 +921,8 @@ Deferred until cluster sets are scheduled (#199).
   still queued: a selected cluster or a Sign in click whose sign-in waits says "waiting for the sign-in of" that
   cluster (or "waiting for background sign-ins to finish"), on its home card, set chip and in the sidebar. While a
   click waits, its card or chip offers Cancel instead of Sign in: Cancel withdraws it and runs nothing. A click
-  that waited past its 60 s asks for a sign-in again without running anything, and a definition changed during
+  that waited past its 60 s, time the computer slept included, asks for a sign-in again without running anything,
+  and a definition changed during
   the wait runs nothing.
 - When two or more watched clusters need a sign-in for the same reason through the same credential source, Home
   shows them as one group with "Sign in to these N". The row names the command and every cluster it runs for. The click
