@@ -1604,7 +1604,7 @@ fn cluster_details_without_source(
         .map_or_else(String::new, |t| format!("\n{}", cluster_tag::tag_text(t)));
     let route = route_text(&cluster.info).map_or_else(String::new, |route| format!("\n{route}"));
     format!(
-        "{name}\n{}{route}\n{state}\n{}{tag_line}",
+        "{name}\n{}\n{state}\n{}{route}{tag_line}",
         server_text(cluster.info.server.as_deref()),
         if model.writes_paused(cluster) {
             WRITES_PAUSED_TIP.to_owned()
