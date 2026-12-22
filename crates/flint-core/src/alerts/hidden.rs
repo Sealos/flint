@@ -75,13 +75,14 @@ impl AlertEngine {
             return;
         };
         for (key, told) in listed {
+            let has_room = state.has_room_to_hide();
             match state.tracked.get_mut(key) {
                 Some(entry) if entry.hidden => entry.told = told,
                 Some(_) => state.changes.push(HiddenChange::Returned {
                     key: key.clone(),
                     told: true,
                 }),
-                None if state.has_room_to_hide() => {
+                None if has_room => {
                     let entry = Tracked {
                         status: Status::Unknown,
                         raised: told,
