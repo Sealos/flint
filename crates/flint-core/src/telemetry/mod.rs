@@ -310,6 +310,12 @@ pub struct TelemetrySnapshot {
     pub problems: Arc<[Problem]>,
     /// Fully suppressed groups to retire silently from alert tracking.
     pub suppressed: Vec<AlertKey>,
+    /// Every current problem a suppression hides: in none of [`Self::problems`], the counts and
+    /// the alerts. A view that shows few or no problems says how many of these there are.
+    pub hidden: Arc<[Problem]>,
+    /// How many of [`Self::hidden`] would be counted if nothing hid them: one still in its
+    /// hold-down would not be.
+    pub suppressed_count: usize,
     /// Problem kinds this pass could not fully determine.
     pub unchecked: Vec<ProblemKind>,
     /// Of [`Self::unchecked`], the kinds whose problems found are certain though others may be
@@ -378,6 +384,8 @@ impl TelemetrySnapshot {
             kinds: WatchedKind::ALL.map(|kind| (kind, KindCheck::Starting)),
             problems: Arc::from([]),
             suppressed: Vec::new(),
+            hidden: Arc::default(),
+            suppressed_count: 0,
             unchecked: problems::ALL_PROBLEM_KINDS.to_vec(),
             unverified: Vec::new(),
             partial: Vec::new(),
@@ -477,6 +485,7 @@ impl TelemetrySnapshot {
                 unchecked: &self.unchecked,
                 unverified: &self.unverified,
                 partial: &self.partial,
+                hidden: &self.hidden,
             },
             Availability::Starting | Availability::CannotBeChecked(_) => {
                 ClusterSnapshot::Unavailable
@@ -490,6 +499,8 @@ impl TelemetrySnapshot {
             && self.kinds == other.kinds
             && self.problems == other.problems
             && self.suppressed == other.suppressed
+            && self.hidden == other.hidden
+            && self.suppressed_count == other.suppressed_count
             && self.unchecked == other.unchecked
             && self.unverified == other.unverified
             && self.partial == other.partial

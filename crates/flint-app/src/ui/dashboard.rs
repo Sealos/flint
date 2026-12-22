@@ -349,7 +349,9 @@ actions!(
         /// Move focus to the next link on the cluster overview.
         FocusNextLink,
         /// Move focus to the previous link on the cluster overview.
-        FocusPreviousLink
+        FocusPreviousLink,
+        /// Show every problem row of the cluster overview, or only its top rows.
+        ToggleOverviewProblems
     ]
 );
 
@@ -679,8 +681,9 @@ impl DashboardModel {
                 .map(|category| tile(category, input))
                 .collect(),
             problems: problems_panel(
-                snapshot.counted_problems(),
+                &cluster_card::counted_problems(snapshot),
                 snapshot.settling.len(),
+                snapshot.suppressed_count,
                 readable,
                 !snapshot.unchecked.is_empty() || !snapshot.unverified.is_empty(),
                 &scope,
@@ -1490,6 +1493,8 @@ fn cleaned(text: &str) -> String {
 /// Draws a [`DashboardModel`].
 pub struct DashboardView {
     range: HistoryRange,
+    /// Every problem row is shown, and not only the top ones.
+    problems_expanded: bool,
     model: DashboardModel,
     /// The objects behind each tile, read together with `model`.
     lists: ProblemLists,
@@ -1507,6 +1512,7 @@ impl DashboardView {
         Self {
             model,
             range: HistoryRange::default(),
+            problems_expanded: false,
             lists: ProblemLists::new(),
             focus: cx.focus_handle(),
             blocks: RevealBlocks::default(),
@@ -1523,6 +1529,10 @@ impl DashboardView {
             .bind::<SetHistoryRange>(|this, action, _, cx| {
                 this.range = action.range;
                 cx.emit(DashboardEvent::HistoryRangeChanged(action.range));
+                cx.notify();
+            })
+            .bind::<ToggleOverviewProblems>(|this, _, _, cx| {
+                this.problems_expanded = !this.problems_expanded;
                 cx.notify();
             })
             .bind::<FocusNextLink>(|this, _, window, cx| this.move_focus(true, window, cx))
@@ -1685,6 +1695,7 @@ impl Render for DashboardView {
             ))
             .child(tiles::problems_section(
                 &self.model.problems,
+                self.problems_expanded,
                 &links,
                 starting,
                 theme,

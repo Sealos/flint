@@ -199,7 +199,7 @@ pub(super) fn build<'a>(
     let mut total_resolved = 0usize;
 
     for alert in recent {
-        if alert.acknowledged || alert.snoozed_until.is_some() {
+        if alert.acknowledged || alert.suppressed || alert.snoozed_until.is_some() {
             continue;
         }
         if let Some(cutoff) = since

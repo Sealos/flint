@@ -269,12 +269,7 @@ fn pods_streaming(sources: &[&Arc<LineSource>]) -> PodSetStatus {
     PodSetStatus {
         streams: sources
             .iter()
-            .map(|s| StreamStatus {
-                source: Arc::clone(s),
-                uid: "u".into(),
-                state: LogState::Streaming,
-                queued: false,
-            })
+            .map(|s| StreamStatus::new(Arc::clone(s), "u", LogState::Streaming))
             .collect(),
         ..PodSetStatus::default()
     }
@@ -924,6 +919,15 @@ async fn a_failed_instance_not_read_is_marked_on_the_timeline() {
         hop: Default::default(),
         pod_deleted: false,
     };
+    let refused = LogState::Ended {
+        error: Some(
+            "Forbidden: pods \"api-3\" is forbidden: User \"jane\" cannot get resource \"pods/log\" \
+             in API group \"\" in the namespace \"demo\""
+                .into(),
+        ),
+        hop: Default::default(),
+        pod_deleted: false,
+    };
     let read_whole = LogState::Ended {
         error: None,
         hop: Default::default(),
@@ -941,6 +945,7 @@ async fn a_failed_instance_not_read_is_marked_on_the_timeline() {
         earlier(gone, "api-0"),
         earlier(read_whole, "api-2"),
         earlier(replaced, "api-1"),
+        earlier(refused, "api-3"),
     ];
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(run(capture, logs, async {
@@ -956,14 +961,25 @@ async fn a_failed_instance_not_read_is_marked_on_the_timeline() {
             .map(|e| e.object_name.clone())
             .collect();
         pods.sort();
-        (pods.len() >= 2).then_some((pods, c))
+        (pods.len() >= 3).then_some((pods, c))
     })
     .await;
     assert_eq!(
         marked.0,
-        ["api-0", "api-1"],
+        ["api-0", "api-1", "api-3"],
         "the one read whole is not marked"
     );
+    // A recording stores no names from a refusal: it keeps the shorter text.
+    let events = &marked.1.events;
+    let refused = events.iter().find(|e| e.object_name == "api-3").unwrap();
+    assert!(
+        refused
+            .message
+            .contains("User \"…\" cannot get resource \"…\""),
+        "{}",
+        refused.message
+    );
+    assert!(!refused.message.contains("jane"), "{}", refused.message);
     let message = &marked.1.events[0].message;
     assert!(message.contains("container app"), "{message}");
     stop.send(()).unwrap();
