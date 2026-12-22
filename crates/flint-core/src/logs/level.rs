@@ -381,8 +381,8 @@ mod tests {
             // Cut off mid-line: the level before the cut still counts.
             (r#"{"level":"error","msg":"a very lo"#, Error, true),
             // A nested or quoted level is not the line's.
-            (r#"{"alert":{"level":"error"},"msg":"ok"}"#, Normal, false),
-            (r#"{"msg":"set \"level\":\"error\""}"#, Normal, false),
+            (r#"{"alert":{"level":"crit"},"msg":"ok"}"#, Normal, false),
+            (r#"{"msg":"set \"level\":\"crit\""}"#, Normal, false),
             // A level nothing recognizes leaves the words to decide.
             (r#"{"level":"loud","msg":"boom error"}"#, Error, true),
             (r#"{"level":"loud","msg":"boom"}"#, Normal, false),
@@ -429,7 +429,7 @@ mod tests {
             // Prose that mentions a level: its words decide.
             ("ERROR could not set level=debug", Error, true),
             ("built with -O level=3", Normal, false),
-            (r#"msg="use level=error" ok=1"#, Normal, false),
+            (r#"msg="use level=crit" ok=1"#, Normal, false),
         ]);
     }
 
