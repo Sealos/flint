@@ -9,15 +9,15 @@ use super::super::list_model::{
 };
 use super::super::list_usage::{self, UsageWidths};
 use super::{
-    SCROLLBAR_TRACK, SQUEEZED_NAMESPACE_CHARS, SQUEEZED_STATUS_CHARS, USAGE_BAR_WIDTH,
-    fit_beside_detail,
+    SCROLLBAR_TRACK, SQUEEZED_NAMESPACE_CHARS, SQUEEZED_STATUS_CHARS, USAGE_BAR_GAP,
+    USAGE_GROUP_GAP, fit_beside_detail,
 };
 
 /// The least the Cluster column of a set's list keeps, in characters, its colour tag included.
 const CLUSTER_MIN_CHARS: usize = 14;
 
 /// How narrow a usage bar gets before the names beside it are cut.
-pub(super) const USAGE_BAR_MIN_WIDTH: f32 = 24.;
+pub(super) const USAGE_BAR_MIN_WIDTH: f32 = 20.;
 
 /// What a list's columns have to fit.
 pub(super) struct Fit<'a> {
@@ -78,13 +78,22 @@ impl Fit<'_> {
                     list_usage::is_usage(columns[i].role) && self.usage.has_bars(columns[i].role)
                 })
                 .collect(),
-            by: USAGE_BAR_WIDTH - USAGE_BAR_MIN_WIDTH,
+            by: list_usage::BAR_CHARS as f32 * CHAR_WIDTH - USAGE_BAR_GAP - USAGE_BAR_MIN_WIDTH,
+        };
+        let group_gap = Give {
+            columns: drawn
+                .iter()
+                .map(|&(i, _)| i)
+                .filter(|&i| columns[i].role == ColumnRole::MemoryUsage)
+                .collect(),
+            by: USAGE_GROUP_GAP,
         };
         // Namespaces repeat down the list and a bar is a hint beside its number, so both give
         // way before the names that tell rows apart.
         let gives = [
             narrows_to(ColumnRole::Namespace, namespace_min),
             bars,
+            group_gap,
             narrows_to(ColumnRole::Name, name_min),
         ];
         squeeze_identity(drawn, columns, room, &gives);
@@ -136,7 +145,8 @@ mod tests {
             column("Namespace", ColumnRole::Namespace, ColumnType::String),
             column("Ready", ColumnRole::Value, ColumnType::String),
             column("Status", ColumnRole::Value, ColumnType::String),
-            column("Restarts", ColumnRole::Value, ColumnType::Integer),
+            // The server prints it as text: "5 (3m ago)".
+            column("Restarts", ColumnRole::Value, ColumnType::String),
             column("Age", ColumnRole::Age, ColumnType::Date),
             column("CPU", ColumnRole::CpuUsage, ColumnType::Number),
             column("Memory", ColumnRole::MemoryUsage, ColumnType::Number),
@@ -204,7 +214,11 @@ mod tests {
         let drawn = fitted(None, chars, false, LIST_AT_1280, bars);
         assert_eq!(drawn.len(), 8, "{drawn:?}");
         assert!(total(&drawn) <= LIST_AT_1280 - SCROLLBAR_TRACK, "{drawn:?}");
-        assert_eq!(width_of(&drawn, "CPU") + 20.5, width_of(&drawn, "Memory"));
+        // The columns differ by the longer Memory value alone: their bars are equally narrow.
+        assert_eq!(
+            width_of(&drawn, "CPU") + CHAR_WIDTH,
+            width_of(&drawn, "Memory")
+        );
 
         // Without bars the names keep more of their text.
         let none = UsageWidths::for_tests([4, 5], false);
