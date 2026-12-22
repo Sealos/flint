@@ -535,4 +535,8 @@ async fn over_home_down_reaches_the_helm_section_and_shift_right_scrolls_it(
     let before = offset(cx);
     t.press(cx, "shift-right");
     assert!(offset(cx) < before, "{} {before}", offset(cx));
+    // Offered by name here too, not only on a running set's dashboard.
+    t.dispatch(cx, "cluster_sets::ScrollSetHelmLeft", Value::Null)
+        .expect("available over Home");
+    assert_eq!(offset(cx), before);
 }
